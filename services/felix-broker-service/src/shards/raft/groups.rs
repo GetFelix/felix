@@ -1,7 +1,6 @@
 //! Consumer groups on this broker's Raft stream shards: the
 //! [`GroupConsensus`] the broker's [`RaftGroups`] reader runs over.
 
-use felix_storage::log::Index;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -97,7 +96,7 @@ impl GroupConsensus for OnRaft {
             .propose_groups(&shard_of(key), term, now_micros(), entries)
             .await
             .map_err(proposal_error)?;
-        Ok(proposed_of(written))
+        proposed_of(written)
     }
 
     async fn applied(
@@ -132,19 +131,23 @@ async fn within(
 
 /// Where a group write landed: its entry, as the engine names it, and the
 /// offset after it. An entry need not take one offset, so neither is
-/// derived from the other.
-fn proposed_of(written: Written) -> Proposed {
-    Proposed {
+/// derived from the other: a write that names no entry may still commit,
+/// and is unsettled rather than waited for at a guessed one.
+fn proposed_of(written: Written) -> felix_broker::Result<Proposed> {
+    let Some(index) = written.index else {
+        return Err(BrokerError::WriteUnsettled {
+            timed_out: false,
+            detail: NO_ENTRY.to_owned(),
+        });
+    };
+    Ok(Proposed {
         term: written.generation,
-        // Every write the engine proposes names its entry; one that did
-        // not landed past offset 0.
-        index: written
-            .index
-            .or_else(|| felix_replication::raft::entry_below_offset(written.end).map(Index::get))
-            .unwrap_or(0),
+        index,
         end: written.end,
-    }
+    })
 }
+
+const NO_ENTRY: &str = "the group write was written but names no log entry to wait on";
 
 /// The write `proposed` names, for the wait on its commit at its entry.
 fn written_of(proposed: Proposed) -> Written {

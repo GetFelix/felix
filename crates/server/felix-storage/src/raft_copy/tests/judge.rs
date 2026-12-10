@@ -313,7 +313,7 @@ async fn a_copy_whose_flush_failed_rotates() {
         "the new copy never voted"
     );
     assert_eq!(
-        crate::raft_log::last_point(&reopened.log)
+        crate::raft_log::last_point(&reopened.log, reopened.log.dir())
             .await
             .expect("last"),
         None,

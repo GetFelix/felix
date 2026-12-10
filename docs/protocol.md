@@ -2176,8 +2176,8 @@ carries its offset:
 - an idempotent batch; a duplicate is answered with the offset of the batch
   already in the log, which the log's producer marks keep;
 - a forwarded batch, which the entry broker answers only once the owner has,
-  with the offset the owner wrote it at when the owner is recent enough to say
-  (see `FORWARD_OFFSETS` in `docs/internal-protocol.md`).
+  with the offset the owner wrote it at (see `FORWARD_OFFSETS` in
+  `docs/internal-protocol.md`).
 
 So whether an ack has an offset depends on the stream and the broker. An
 in-memory stream's publish comes back without an offset from the shard's owner

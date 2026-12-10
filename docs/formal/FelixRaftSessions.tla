@@ -23,7 +23,7 @@
 (* (`OnRaft::propose`, services/felix-broker-service/src/shards/raft/      *)
 (* groups.rs:61), answered once it is applied as the entry that term       *)
 (* wrote there (`OnRaft::applied`, groups.rs:80, waiting on                *)
-(* `commit::committed`, raft/commit.rs:372). The read the coordinator      *)
+(* `commit::committed`, raft/commit.rs:473). The read the coordinator      *)
 (* decides from (`OnRaft::fresh`) is FelixRaftReads' read, checked there,  *)
 (* so the group configs run no read. A poll of a group whose claims the    *)
 (* leader holds writes nothing for a first delivery: it is that read and   *)

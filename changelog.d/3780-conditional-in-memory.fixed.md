@@ -1,0 +1,1 @@
+- A conditional publish or commit to an in-memory stream is refused before it is dispatched, with the error it always gave. It no longer reaches the shard, where on a standalone broker the dispatch alone opened the stream's memory group (#3780).

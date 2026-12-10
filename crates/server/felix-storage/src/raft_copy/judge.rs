@@ -455,7 +455,7 @@ async fn judge_log(
     if !vote.at_or_above(&mark.vote) {
         return Ok(Some(RotateReason::VoteBelowMark));
     }
-    if log_below(crate::raft_log::last_point(log).await?, mark.log) {
+    if log_below(crate::raft_log::last_point(log, log.dir()).await?, mark.log) {
         return Ok(Some(RotateReason::LogBelowMark));
     }
     Ok(None)

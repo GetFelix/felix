@@ -107,7 +107,7 @@ async fn opened(dir: &Path) -> Opened {
     let mut raft = open(dir);
     let state = raft.log_state().await.expect("state");
     let opened = Opened {
-        first: crate::raft_log::RaftStore::base_offset(raft.frame_store()),
+        first: raft.frame_store().base_offset(),
         purged: state.last_purged_log_id,
         last: state.last_log_id,
         vote: raft.reader().read_vote().await.expect("vote"),

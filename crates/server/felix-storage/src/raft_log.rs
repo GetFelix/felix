@@ -92,6 +92,7 @@ use openraft::type_config::alias::LogIdOf;
 use self::flush_queue::FlushQueue;
 use self::hide::{Bounds, Covering, PastSnapshot};
 pub(crate) use self::store::RaftStore;
+use self::store::Setup;
 use self::tail_cache::Tail;
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
@@ -198,6 +199,7 @@ impl Positions {
 
 struct Shared<K, S: RaftStore = DiskLog> {
     log: S,
+    setup: Setup,
     codec: K,
     positions: Positions,
     /// The last purged entry.
@@ -355,7 +357,8 @@ where
     /// As [`Self::new`], with this log's tail cache counted against `budget`
     /// instead of the process's. Every log of one broker shares one.
     pub fn with_tail_budget(log: DiskLog, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        Self::over(log, codec, budget)
+        let setup = Setup::of_disk_log(&log)?;
+        Self::over(log, setup, codec, budget)
     }
 
     /// The log underneath.
@@ -373,7 +376,8 @@ where
     /// Use `store`, a log of batch frames, as a Raft log, with the rules
     /// [`RaftLog::new`] states for a [`DiskLog`]. No group opens on one yet.
     pub fn on_frames(store: FrameStore, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        Self::over(store, codec, budget)
+        let setup = Setup::of_frames(&store);
+        Self::over(store, setup, codec, budget)
     }
 
     /// The frame log underneath.
@@ -389,30 +393,24 @@ where
     K: EntryCodec<C>,
 {
     /// [`RaftLog::with_tail_budget`] over any store.
-    pub(crate) fn over(log: S, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        if !log.is_raft_log() {
-            return Err(invalid(format!(
-                "{} was not opened as a Raft log",
-                log.label()
-            )));
-        }
-        let written_commit = log.fsync_mode() != FsyncMode::OnCommit;
-        if written_commit && !crate::run_state::rotates_on_crash(log.dir()) {
+    fn over(log: S, setup: Setup, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
+        let dir = setup.dir.as_path();
+        let written_commit = setup.fsync_mode != FsyncMode::OnCommit;
+        if written_commit && !crate::run_state::rotates_on_crash(dir) {
             return Err(invalid(format!(
                 "{} is a Raft log under {:?} on a root whose run does not rotate on a crash; it must fsync on commit",
-                log.label(),
-                log.fsync_mode()
+                setup.label, setup.fsync_mode
             )));
         }
-        let purged = purged::load(log.dir())?;
+        let purged = purged::load(dir)?;
         // The purged id the install wrote ends an adopted base's hiding;
         // a crash before the mark went leaves it behind.
-        let adopted = adopted::held(log.dir())?;
+        let adopted = adopted::held(dir)?;
         if adopted && purged.is_some() {
-            adopted::remove(log.dir())?;
+            adopted::remove(dir)?;
         }
         let shown_from = (adopted && purged.is_none()).then(|| log.tail_index_now());
-        let mut reserved = reserved::load(log.dir())?;
+        let mut reserved = reserved::load(dir)?;
         // Raft counts every entry it finds at start as flushed, so the
         // reservation covers them before the log is handed over, in every
         // fsync mode. A copy written by a build that reserved only under
@@ -425,7 +423,7 @@ where
             // A blocking synced write, like the loads above: this
             // constructor is not async and runs once per open, before
             // the log takes any traffic.
-            reserved::store(log.dir(), next)?;
+            reserved::store(dir, next)?;
             reserved = Some(next);
         }
         Ok(Self {
@@ -441,6 +439,7 @@ where
                     });
                 Shared {
                     log,
+                    setup,
                     codec,
                     positions: Positions::default(),
                     bounds: parking_lot::Mutex::new(Bounds {
@@ -489,7 +488,7 @@ where
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("{}: the log already keeps marks", self.shared.log.label()),
+                    format!("{}: the log already keeps marks", self.shared.label()),
                 )
             })?;
         if let LogMarkMode::Batched(interval) = mode {
@@ -509,7 +508,7 @@ where
         };
         let log = &self.shared.log;
         log.sync().await.map_err(writer::io_error)?;
-        let last = last_point(log).await?;
+        let last = last_point(log, self.shared.dir()).await?;
         if last.is_some() {
             marking.marks.raise_log(last).await?;
         }
@@ -599,7 +598,6 @@ where
     }
 
     fn bound_purges(&self, snapshots: &SnapshotStore, past: PastSnapshot) -> io::Result<()> {
-        let log = &self.shared.log;
         let purged = self.shared.bounds.lock().on_disk;
         let covered = snapshots.covers().map(|last| last.index);
         if let Some(purged) = purged
@@ -607,7 +605,7 @@ where
         {
             return Err(invalid(format!(
                 "{}: purged through index {}, past its snapshot, which covers {covered:?}",
-                log.label(),
+                self.shared.label(),
                 purged.index
             )));
         }
@@ -618,7 +616,10 @@ where
         self.shared.covering.set(covering).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{}: a snapshot already bounds its purges", log.label()),
+                format!(
+                    "{}: a snapshot already bounds its purges",
+                    self.shared.label()
+                ),
             )
         })
     }
@@ -688,11 +689,14 @@ pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>
 /// The last entry `log` holds as a Raft log, or the purged id when it holds
 /// none above it. What a member opening the directory would report as its
 /// last log id: none for an adopted base no install has purged over.
-pub(crate) async fn last_point(log: &impl RaftStore) -> io::Result<Option<LogPoint>> {
-    let purged = purged::load(log.dir())?;
+pub(crate) async fn last_point(
+    log: &impl RaftStore,
+    dir: &std::path::Path,
+) -> io::Result<Option<LogPoint>> {
+    let purged = purged::load(dir)?;
     // The base is hidden from openraft, so no mark may claim it: a discard
     // that drops it would read as a log below its mark.
-    if purged.is_none() && adopted::held(log.dir())? {
+    if purged.is_none() && adopted::held(dir)? {
         return Ok(None);
     }
     let first = match purged {
@@ -716,6 +720,16 @@ pub(crate) async fn last_point(log: &impl RaftStore) -> io::Result<Option<LogPoi
 }
 
 impl<K, S: RaftStore> Shared<K, S> {
+    /// The name the log reports under.
+    fn label(&self) -> &str {
+        &self.setup.label
+    }
+
+    /// The directory the log lives in.
+    fn dir(&self) -> &std::path::Path {
+        &self.setup.dir
+    }
+
     /// Wait for every queued flush. On a written-commit log a queued flush
     /// waits for a sync it does not start, and under `None` none comes, so
     /// this syncs first.
@@ -749,7 +763,7 @@ impl<K, S: RaftStore> Shared<K, S> {
             return Ok(());
         }
         let next = index.forward(reserved::STEP);
-        let dir = self.log.dir().to_path_buf();
+        let dir = self.dir().to_path_buf();
         felix_common::blocking::spawn(move || reserved::store(&dir, next))
             .await
             .map_err(io::Error::other)??;

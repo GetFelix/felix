@@ -74,9 +74,6 @@ pub use engine::{
     CacheCondition, CacheOp, CacheReplay, CacheReplayed, CacheReply, CacheWatchPoint,
     GroupWriteError, ProducerRequest, RaftEngine,
 };
-pub use felix_storage::log::position::one_per_entry::{
-    entry_below as entry_below_offset, offset_after,
-};
 pub use group::driver::MembershipProgress;
 pub use group::placed::Placement;
 pub use membership::{Target, TargetVersion};

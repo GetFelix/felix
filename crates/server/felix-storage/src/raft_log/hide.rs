@@ -140,7 +140,7 @@ impl<K, S: RaftStore> Shared<K, S> {
                 debug_assert!(
                     !self.known_switched_below(index),
                     "{}: entry {index} is past the offset-rule marker, so one past its index is not its end",
-                    log.label()
+                    self.label()
                 );
                 one_per_entry::offset_after(index)
             }
@@ -185,7 +185,7 @@ impl<K, S: RaftStore> Shared<K, S> {
         debug_assert!(
             covered.is_some() || !self.known_switched_below(first),
             "{}: entry {first} is past the offset-rule marker with no end below it",
-            self.log.label()
+            self.label()
         );
         Ok(covered.map_or(one_per_entry::offset_at(first), |(_, end)| end))
     }
@@ -225,7 +225,7 @@ impl<K, S: RaftStore> Shared<K, S> {
         if held != asked {
             return Err(invalid(format!(
                 "{}: asked to purge through index {} of term {asked}, but the entry there is of term {held}",
-                log.label(),
+                self.label(),
                 id.index
             )));
         }
@@ -246,7 +246,8 @@ impl<K, S: RaftStore> Shared<K, S> {
                 .map_err(io_error)
         } else {
             if behind {
-                self.removals.behind(log, first);
+                self.removals
+                    .behind(log, Arc::clone(&self.setup.label), first);
                 return Ok(());
             }
             log.trim_before(first).await.map(drop).map_err(io_error)
@@ -263,10 +264,10 @@ impl<K, S: RaftStore> Shared<K, S> {
         if log.is_poisoned() {
             return Err(io::Error::other(format!(
                 "{}: the log is stopped",
-                log.label()
+                self.label()
             )));
         }
-        let dir = log.dir().to_path_buf();
+        let dir = self.dir().to_path_buf();
         let adopted = self.bounds.lock().shown_from.is_some();
         // Refused once closed: the directory may already be another log's.
         let writer = log.clone();
@@ -364,7 +365,7 @@ impl<K, S: RaftStore> Shared<K, S> {
                 invalid(format!(
                     "{}: an append at index {first} {why} (entries on disk end at {tail}, purged \
                  through {:?} on disk and {:?} in memory, snapshot through {:?})",
-                    log.label(),
+                    self.label(),
                     bounds.on_disk.map(|purged| purged.index),
                     bounds.hidden.map(|purged| purged.index),
                     covered.map(|stored| stored.index),

@@ -469,10 +469,7 @@ async fn switched_copy() -> TempDir {
     ];
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(3, 5))).await.expect("save");
-    assert_eq!(
-        crate::raft_log::RaftStore::tail_offset_now(raft.frame_store()),
-        3
-    );
+    assert_eq!(raft.frame_store().tail_offset_now(), 3);
     raft.frame_store().close().await.expect("close");
     dir
 }

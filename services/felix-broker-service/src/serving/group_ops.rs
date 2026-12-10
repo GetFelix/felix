@@ -100,9 +100,6 @@ async fn poll_rechecking(
     visibility: Option<Duration>,
     new_claims: felix_broker::ClaimsSetting,
 ) -> Result<Vec<GroupRecord>, ClientError> {
-    #[cfg(not(feature = "raft"))]
-    let _ = new_claims;
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -263,7 +260,6 @@ pub(crate) async fn dead_letters(
     shard: u32,
     group: &str,
 ) -> Result<Vec<u64>, ClientError> {
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -300,7 +296,6 @@ pub(crate) async fn manage_dead_letter(
     offset: u64,
     redrive: bool,
 ) -> Result<(), ClientError> {
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -355,9 +350,6 @@ pub(crate) async fn seek(
     if_new: bool,
     new_claims: felix_broker::ClaimsSetting,
 ) -> Result<felix_broker::Seek, ClientError> {
-    #[cfg(not(feature = "raft"))]
-    let _ = new_claims;
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -421,7 +413,6 @@ pub(crate) async fn describe(
     shard: u32,
     group: &str,
 ) -> Result<(felix_broker::GroupSnapshot, u64), ClientError> {
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -457,7 +448,6 @@ pub(crate) async fn delete(
     shard: u32,
     group: &str,
 ) -> Result<bool, ClientError> {
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -484,7 +474,6 @@ pub(crate) async fn delete(
 /// Set how a group holds its claims on one shard. Returns the setting now
 /// in force.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(feature = "raft"), allow(unused_variables))]
 pub(crate) async fn configure(
     broker: &Broker,
     publish_ctx: &PublishContext,
@@ -495,7 +484,6 @@ pub(crate) async fn configure(
     group: &str,
     claims: felix_broker::ClaimsSetting,
 ) -> Result<felix_broker::ClaimsSetting, ClientError> {
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -589,7 +577,6 @@ pub(crate) async fn settle(
     offset: u64,
     action: Settle,
 ) -> Result<(), ClientError> {
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -666,7 +653,6 @@ pub(crate) async fn extend(
     attempts: u32,
     by: Duration,
 ) -> Result<(), ClientError> {
-    #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
         publish_ctx,
@@ -868,7 +854,6 @@ fn no_storage(message: &str) -> ClientError {
     ClientError::internal(message).with_retry(felix_wire::RetryClass::Fatal)
 }
 
-#[cfg(feature = "raft")]
 mod raft;
 #[cfg(test)]
 mod tests;

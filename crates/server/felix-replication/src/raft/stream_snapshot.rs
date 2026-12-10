@@ -44,7 +44,6 @@
 //! is not a cut batch's.
 
 use felix_storage::log::Index;
-use felix_storage::log::position::one_per_entry;
 use std::io;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -195,7 +194,7 @@ impl StreamSnapshot {
         // the marker.
         debug_assert!(self.next_offset.is_some() || !self.switched);
         self.next_offset
-            .unwrap_or_else(|| one_per_entry::offset_after(Index::new(index)))
+            .unwrap_or_else(|| super::commit::end_without_marker(Index::new(index)))
     }
 
     /// Refused when the data is not one of the layouts above: a member that

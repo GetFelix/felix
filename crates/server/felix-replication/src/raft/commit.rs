@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::offsets;
 use super::propose::{self, Leading, Lost};
+use super::types::Applied;
 use crate::engine::{CommitError, Written};
 
 /// Changes of term remembered. A wait asks about a record written moments
@@ -265,22 +266,44 @@ impl Commits {
     /// by another entry where its next piece belongs holds no record, so its
     /// pieces join the run below the next record. Both follow
     /// `log::conditional::resolve`, which disk reads apply to the same log.
+    ///
+    /// Answers the entry's base offset and the offset after it, which is
+    /// what its write is told. An entry at or below the last applied one
+    /// changes nothing and takes no offsets.
     pub(crate) fn apply(
         &mut self,
         at: LogPoint,
         holds: Holds,
         quiet: &mut std::ops::Range<u64>,
         skipped: &mut Vec<(u64, u64)>,
-    ) {
+    ) -> Applied {
         if self
             .applied
             .is_some_and(|applied| at.index <= applied.index)
         {
-            return;
+            return Applied {
+                base: self.end,
+                end: self.end,
+            };
         }
-        // Everything below is in offsets: the entry's base offset, and
-        // where the offsets it takes end.
-        let index = self.base_of(at.index.get());
+        let base = self.base_of(at.index.get());
+        self.count(at, holds, base, quiet, skipped);
+        Applied {
+            base,
+            end: self.end,
+        }
+    }
+
+    /// [`Self::apply`] for an entry above the last applied one, whose base
+    /// offset is `base`.
+    fn count(
+        &mut self,
+        at: LogPoint,
+        holds: Holds,
+        base: u64,
+        quiet: &mut std::ops::Range<u64>,
+        skipped: &mut Vec<(u64, u64)>,
+    ) {
         // The marker switches itself, so it takes no offset.
         self.switched |= holds == Holds::Marker;
         self.advance(at, offsets::taken(holds, self.switched));
@@ -304,11 +327,11 @@ impl Commits {
                     return;
                 }
                 _ => {
-                    self.holds_no_record(open.first..index);
+                    self.holds_no_record(open.first..base);
                     if quiet.end != open.first || quiet.is_empty() {
                         quiet.start = open.first;
                     }
-                    quiet.end = index;
+                    quiet.end = base;
                 }
             }
         }
@@ -316,7 +339,7 @@ impl Commits {
             Holds::Record => true,
             Holds::Piece { position, len } if position + 1 < len => {
                 self.batch = Some(OpenBatch {
-                    first: index,
+                    first: base,
                     next: position + 1,
                     len,
                 });
@@ -328,14 +351,14 @@ impl Commits {
             Holds::Nothing | Holds::Marker => false,
         };
         if record {
-            if quiet.end == index && !quiet.is_empty() {
-                skipped.push((index, index - quiet.start));
+            if quiet.end == base && !quiet.is_empty() {
+                skipped.push((base, base - quiet.start));
             }
             *quiet = end..end;
         } else {
-            self.holds_no_record(index..end);
-            if quiet.end != index {
-                quiet.start = index;
+            self.holds_no_record(base..end);
+            if quiet.end != base {
+                quiet.start = base;
             }
             quiet.end = end;
         }
@@ -432,6 +455,15 @@ impl Commits {
     }
 }
 
+/// The offset after the entry at `index` of a log with no offset-rule
+/// marker at or below it, counted as [`Commits::apply`] counts from the
+/// group's first entry: every entry there took one offset. A cache shard's
+/// log never holds the marker, and a stream snapshot that carries no end
+/// was taken below it.
+pub(crate) fn end_without_marker(index: Index) -> u64 {
+    one_per_entry::offset_at(index) + offsets::taken(Holds::Nothing, false)
+}
+
 /// Wait until the record just below `written.end` is committed as the entry
 /// `written.generation` wrote there. A write that names its entry is
 /// checked at that entry: an entry that takes no offset has no record below
@@ -497,3 +529,6 @@ pub(crate) async fn committed(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,7 +2,9 @@
 //!
 //! Every mapping between an entry's index and its offsets lives in
 //! `felix_storage::log::position`; this only says how many records an
-//! applied entry holds, which takes the shard's own entry kinds.
+//! applied entry holds, which takes the shard's own entry kinds. An applied
+//! entry's offsets come from `commit::Commits`, which counts them with
+//! [`taken`].
 
 use felix_storage::log::position::offsets_taken;
 

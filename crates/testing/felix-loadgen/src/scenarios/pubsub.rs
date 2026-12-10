@@ -50,6 +50,11 @@ impl Route {
     }
 }
 
+/// The gap between batches of `batch` records for `rate` records a second.
+fn batch_interval(rate: u64, batch: usize) -> Duration {
+    Duration::from_secs_f64(batch.max(1) as f64 / rate.max(1) as f64)
+}
+
 /// Publish/subscribe: `fanout` subscribers, one publisher, and both latencies
 /// that matter — the acknowledgement round trip (batch 1) and the
 /// publish-to-delivery path (always).
@@ -61,6 +66,7 @@ pub(crate) async fn pubsub(
     stream: &str,
     binary: bool,
     via_entry: bool,
+    rate: Option<u64>,
 ) -> Result<serde_json::Value> {
     let epoch = Instant::now();
     let use_ack = common.batch <= 1 && !binary;
@@ -184,7 +190,14 @@ pub(crate) async fn pubsub(
     let mut measured_started = None;
     let mut seq = 0u64;
     let total = common.warmup + common.total;
+    // Batches are scheduled from the start, so a slow send is made up later.
+    let pace = rate.map(|rate| batch_interval(rate, common.batch));
+    let mut sent_batches = 0u32;
     while (seq as usize) < total {
+        if let Some(pace) = pace {
+            tokio::time::sleep_until((publish_started + pace * sent_batches).into()).await;
+            sent_batches += 1;
+        }
         if seq as usize == common.warmup {
             measured_started = Some(Instant::now());
         }
@@ -371,6 +384,7 @@ pub(crate) async fn pubsub(
         "subscriber_connections": subscriber_connections,
         "unaccounted": unaccounted,
         "publish_retries": publish_retries,
+        "target_rate_msg_s": rate,
         "publish_throughput_msg_s": publish_throughput,
         "effective_throughput_msg_s": measured_throughput,
         "delivered_throughput_msg_s": delivered_throughput,
@@ -391,3 +405,6 @@ pub(crate) async fn pubsub(
         })),
     }))
 }
+
+#[cfg(test)]
+mod tests;

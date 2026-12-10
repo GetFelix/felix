@@ -197,6 +197,7 @@ fn pubsub(stream: &str) -> Scenario {
         stream: stream.to_string(),
         binary: false,
         via_entry: false,
+        rate: None,
     }
 }
 

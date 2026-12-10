@@ -28,7 +28,7 @@ tasks:
       - "cargo check -p felix-replication"
       # Each broker-service feature alone on top of its defaults, for the same
       # reason: unification hides a gate that needs another crate's feature.
-      # (--no-default-features does not build yet.)
+      - "cargo check -p felix-broker-service --no-default-features"
       - "for f in demo telemetry perf_debug fault-injection; do cargo check -p felix-broker-service --features $f || exit 1; done"
       # felix-broker must not depend on openraft, and openraft's types stay
       # in the Raft log adapter, the per-shard runtime and the control
