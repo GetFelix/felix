@@ -63,7 +63,7 @@ pub(crate) fn usage() -> ! {
   --start-at <unix-secs>      ingest, subscribe, mqtt-subscribe, mqtt-publish with
                               --rate: connect, then start at this wall-clock
                               time (fractional seconds), so generators overlap
-  --rate <n>                  ingest, mqtt-publish: publish n records/s in total across publishers
+  --rate <n>                  ingest, mqtt-publish, pubsub: publish n records/s in total across publishers
                               (default: as fast as acks allow)
   --stamp-send-time           ingest: put the wall-clock send time in each payload's first
                               8 bytes; subscribe: report delivery latency from it (needs
@@ -244,6 +244,7 @@ pub(crate) fn parse_args() -> Result<Args> {
             stream,
             binary,
             via_entry,
+            rate: ingest.rate,
         },
         "cache" => Scenario::Cache { cache },
         "counter" => Scenario::Counter { cache },
