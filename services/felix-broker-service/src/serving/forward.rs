@@ -178,31 +178,15 @@ pub async fn forward_publish(
         }
         // Nothing has been sent on this attempt yet, so running out here is
         // still "nothing was sent" and the caller may re-send.
-        let Some(remaining) = remaining(deadline) else {
+        if remaining(deadline).is_none() {
             metrics::record_forward(metrics::OUTCOME_EXHAUSTED);
             return Err(ForwardError::Refused {
                 stream: key.stream.clone(),
                 code: last_code,
                 detail: budget_spent(&target.node_id, budget, attempt, &last),
             });
-        };
-        let incarnation =
-            match tokio::time::timeout(remaining, named_incarnation(pool, &target)).await {
-                Ok(Ok(incarnation)) => incarnation,
-                // Nothing was sent, so the attempt is retried like any other
-                // pre-write failure, never sent without the incarnation.
-                Ok(Err(err)) => {
-                    last = err.to_string();
-                    last_code = None;
-                    sleep_within(retry_delay(attempt), deadline).await;
-                    continue;
-                }
-                Err(_) => {
-                    last = format!("no handshake with {} within the budget", target.node_id);
-                    last_code = None;
-                    continue;
-                }
-            };
+        }
+        let incarnation = named_incarnation(&target);
         let request = InternalMessage::ForwardPublish(ForwardPublish {
             // The pool assigns the real id; it owns the connection this lands on.
             correlation_id: 0,
@@ -267,13 +251,7 @@ pub async fn forward_publish(
         match answer {
             Ok(InternalMessage::ForwardPublishOk(ok)) => {
                 metrics::record_forward(metrics::OUTCOME_OK);
-                // An owner that predates the capability answered a stream with
-                // no log with `0..=0`, so its offsets cannot be told from a
-                // real one and are not passed on.
-                let placed = pool
-                    .recorded_capabilities(&target.node_id)
-                    .is_some_and(|offered| offered.contains(PeerCapabilities::FORWARD_OFFSETS));
-                return Ok(ok.offsets().filter(|_| placed));
+                return Ok(ok.offsets());
             }
             Ok(InternalMessage::NotLeader(moved)) => {
                 // The owner refused, so nothing was applied, and it named where
@@ -400,25 +378,9 @@ pub async fn forward_publish(
 }
 
 /// The incarnation a forward to `target` names: the route's, once there is
-/// one (incarnations exist only once the fleet finalized them) and the owner
-/// offered to read it. A broker that predates the envelope around a forward
-/// refuses the frame, so it is sent the plain kind and checks generation
-/// alone, as it always did.
-///
-/// An owner whose capabilities cannot be learned is an error, not a plain
-/// forward: sending one would skip the check for exactly the owner that may
-/// hold another incarnation. Nothing has been sent when this fails.
-async fn named_incarnation(
-    pool: &impl PeerRequester,
-    target: &ForwardTarget,
-) -> Result<Option<u64>, PeerError> {
-    if target.incarnation == 0 {
-        return Ok(None);
-    }
-    Ok(offered(pool, target)
-        .await?
-        .contains(PeerCapabilities::FORWARD_INCARNATION)
-        .then_some(target.incarnation))
+/// one (incarnations exist only once the fleet finalized them).
+fn named_incarnation(target: &ForwardTarget) -> Option<u64> {
+    (target.incarnation != 0).then_some(target.incarnation)
 }
 
 /// `request` with the client's certificate chain around it, when the client
@@ -426,8 +388,10 @@ async fn named_incarnation(
 /// owner that binds token subjects refuses: it cannot tell a client that had
 /// no certificate from a forwarder that dropped it.
 ///
-/// Like [`named_incarnation`], an owner whose capabilities cannot be learned
-/// is an error rather than a guess, and nothing has been sent when it fails.
+/// `CLIENT_CERTS` is not in the baseline: it says the owner binds token
+/// subjects, which is configuration. An owner whose capabilities cannot be
+/// learned is an error rather than a guess, and nothing has been sent when it
+/// fails.
 async fn certified(
     pool: &impl PeerRequester,
     target: &ForwardTarget,
@@ -637,18 +601,7 @@ async fn forward_cache(
         if attempt > 0 {
             metrics::record_forward_retry();
         }
-        // Bounded by the pool's handshake timeout, as the request's own dial
-        // would be.
-        let incarnation = match named_incarnation(pool, &target).await {
-            Ok(incarnation) => incarnation,
-            // Nothing was sent: retried like any other pre-write failure.
-            Err(err) => {
-                last = err.to_string();
-                last_code = None;
-                tokio::time::sleep(retry_delay(attempt)).await;
-                continue;
-            }
-        };
+        let incarnation = named_incarnation(&target);
         let op = ForwardCacheOp {
             correlation_id: 0,
             shard: ShardRef {

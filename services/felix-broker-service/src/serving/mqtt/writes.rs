@@ -27,7 +27,7 @@ use felix_broker::{Attribution, Broker, BrokerError, PublishOutcome, SequenceReu
 use felix_mqtt::{Refusal, Unwritten, WriteBatch, WriteError, Writes};
 use felix_replication::engine::CommitError;
 use felix_replication::peer::{PeerPool, PeerRequester};
-use felix_wire::internal::{AckMode, ErrorCode, ForwardProducer, PeerCapabilities};
+use felix_wire::internal::{AckMode, ErrorCode, ForwardProducer};
 
 use crate::cluster::client_endpoints::ClientEndpoints;
 use crate::observability::tenants;
@@ -259,15 +259,15 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
     }
 
     /// Forward `batch` whole to the leader of the shard's Raft group, when
-    /// this broker is a member that does not lead it and the leader takes a
-    /// record per sequence. `None` when nothing was sent.
+    /// this broker is a member that does not lead it. `None` when nothing was
+    /// sent.
     async fn forward_whole(
         &self,
         batch: &WriteBatch,
         key: &ShardKey,
         deadline: Option<Instant>,
     ) -> Option<Sent> {
-        let forwarding = self.forwarding.as_ref()?;
+        self.forwarding.as_ref()?;
         if !self.engine.on_raft(key) || self.engine.raft_term(key).is_some() {
             return None;
         }
@@ -281,13 +281,6 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         else {
             return None;
         };
-        let takes = forwarding
-            .peers
-            .recorded_capabilities(&node_id)
-            .is_some_and(|offered| offered.contains(PeerCapabilities::RECORD_SEQUENCED_FORWARDS));
-        if !takes {
-            return None;
-        }
         let target = ForwardTarget {
             node_id,
             advertise_addr,
