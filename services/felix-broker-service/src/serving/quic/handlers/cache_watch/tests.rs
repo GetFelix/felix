@@ -57,5 +57,4 @@ async fn a_watch_registered_after_its_shard_stopped_serving_is_let_go() {
     assert!(stopped_serving(Some(&lapsed.ingress), &key).is_some());
 }
 
-#[cfg(feature = "raft")]
 mod raft;

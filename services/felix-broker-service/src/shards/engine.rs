@@ -24,7 +24,6 @@ pub struct StreamEngine {
     /// The fleet's features, for the paths that wait for one. `None` outside
     /// a cluster.
     fleet: Option<Arc<felix_common::fleet::FleetGate>>,
-    #[cfg(feature = "raft")]
     raft: std::sync::OnceLock<Arc<super::raft::RaftShards>>,
 }
 
@@ -34,7 +33,6 @@ impl StreamEngine {
         Self {
             local: local::Local::new(serving),
             fleet: None,
-            #[cfg(feature = "raft")]
             raft: std::sync::OnceLock::new(),
         }
     }
@@ -59,21 +57,18 @@ impl StreamEngine {
 
     /// Send the shards `raft` holds to their groups. Only the first call
     /// counts.
-    #[cfg(feature = "raft")]
     pub(crate) fn set_raft(&self, raft: Arc<super::raft::RaftShards>) {
         let _ = self.raft.set(raft);
     }
 
     /// `shard`'s Raft group on this broker, looked up once: what its writes
     /// and reads go through. `None` when no Raft member runs it here.
-    #[cfg(feature = "raft")]
     pub fn raft(&self, shard: &ShardKey) -> Option<felix_replication::raft::RaftShard> {
         self.raft.get()?.shard_for(shard)
     }
 
     /// The term this broker leads `shard`'s Raft group in and may take its
     /// writes at.
-    #[cfg(feature = "raft")]
     pub fn raft_term(&self, shard: &ShardKey) -> Option<u64> {
         self.raft.get()?.leading(shard)
     }
@@ -81,7 +76,6 @@ impl StreamEngine {
     /// This broker's member of `shard`'s Raft group as it last saw the group,
     /// for `shard_inspect`.
     pub(crate) fn raft_view(&self, shard: &ShardKey) -> Option<felix_wire::InspectedRaft> {
-        #[cfg(feature = "raft")]
         {
             use felix_replication::raft::Role;
             let shards = self.raft.get()?;
@@ -128,11 +122,6 @@ impl StreamEngine {
                 stopped,
             })
         }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = shard;
-            None
-        }
     }
 
     /// The leader's account of each other member of `shard`'s Raft group,
@@ -141,7 +130,6 @@ impl StreamEngine {
         &self,
         shard: &ShardKey,
     ) -> Option<Vec<felix_wire::InspectedReplica>> {
-        #[cfg(feature = "raft")]
         {
             let followers = self.raft(shard)?.followers()?;
             Some(
@@ -173,20 +161,9 @@ impl StreamEngine {
                     .collect(),
             )
         }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = shard;
-            None
-        }
-    }
-
-    #[cfg(not(feature = "raft"))]
-    pub fn raft_term(&self, _shard: &ShardKey) -> Option<u64> {
-        None
     }
 
     /// The consumer groups of `shard`, when a Raft group runs it here.
-    #[cfg(feature = "raft")]
     pub(crate) fn raft_groups(&self, shard: &ShardKey) -> Option<&Arc<super::raft::RaftGroups>> {
         let raft = self.raft.get()?;
         raft.holds(shard).then(|| raft.groups())
@@ -202,15 +179,9 @@ impl StreamEngine {
         shard: &ShardKey,
         term: u64,
     ) -> Option<Result<(), CommitError>> {
-        #[cfg(feature = "raft")]
         {
             let raft = self.raft(shard)?;
             Some(raft.confirm_read(term).await)
-        }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = (shard, term);
-            None
         }
     }
 }
@@ -274,14 +245,8 @@ pub struct RaftPublish(Option<felix_broker::ProposedPublish<CommitError>>);
 /// A shard's Raft group as one lookup found it ([`StreamEngine::raft_shard`]).
 /// Held past a close or a re-form of the shard, it refuses every publish
 /// as finding no group would.
-#[cfg(feature = "raft")]
 #[derive(Clone)]
 pub(crate) struct RaftShard(felix_replication::raft::RaftShard);
-
-/// No shard is on Raft in this build.
-#[cfg(not(feature = "raft"))]
-#[derive(Clone)]
-pub(crate) enum RaftShard {}
 
 impl RaftPublish {
     /// Arm no deadline for the answer: the caller answers a publish still
@@ -343,10 +308,8 @@ impl RaftTrim {
 }
 
 /// An idempotent batch on its way to an answer from a Raft shard.
-#[cfg(feature = "raft")]
 pub struct RaftIdempotentPublish(felix_replication::raft::IdempotentPublish);
 
-#[cfg(feature = "raft")]
 impl RaftIdempotentPublish {
     /// Wait for the commit of the batch, or of the one the log already
     /// held under its sequence. Returns the first and the last record's
@@ -374,35 +337,10 @@ impl RaftIdempotentPublish {
     }
 }
 
-/// What an idempotent publish waits on when no Raft group can run a shard.
-#[cfg(not(feature = "raft"))]
-pub enum RaftIdempotentPublish {}
-
-#[cfg(not(feature = "raft"))]
-impl RaftIdempotentPublish {
-    pub async fn complete(self) -> Result<Option<(u64, u64)>, CommitError> {
-        match self {}
-    }
-
-    pub async fn complete_outcome(self) -> Result<felix_broker::IdempotentOutcome, CommitError> {
-        match self {}
-    }
-
-    pub async fn complete_then(self, _: impl FnOnce(Result<Option<(u64, u64)>, CommitError>)) {
-        match self {}
-    }
-}
-
 impl StreamEngine {
     /// Whether a Raft group runs `shard` on this broker.
     pub fn on_raft(&self, shard: &ShardKey) -> bool {
-        #[cfg(feature = "raft")]
-        return self.raft.get().is_some_and(|raft| raft.holds(shard));
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = shard;
-            false
-        }
+        self.raft.get().is_some_and(|raft| raft.holds(shard))
     }
 
     /// Where a request for `key` goes on a broker with no ingress router,
@@ -412,31 +350,18 @@ impl StreamEngine {
         if self.serving().is_some() {
             return None;
         }
-        #[cfg(feature = "raft")]
         {
             use super::routing::EngineShards;
             // A single voter forwards nowhere, so no broker has an address.
             self.raft.get()?.dispatch(key, &|_| None)
         }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = key;
-            None
-        }
     }
 
     /// Whether a memory group serves `shard` on this broker.
     pub(crate) fn serves_in_memory(&self, shard: &ShardKey) -> bool {
-        #[cfg(feature = "raft")]
-        return self
-            .raft
+        self.raft
             .get()
-            .is_some_and(|raft| raft.memory().serves(shard));
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = shard;
-            false
-        }
+            .is_some_and(|raft| raft.memory().serves(shard))
     }
 
     /// [`Self::standalone_dispatch`] for a write: an in-memory stream
@@ -453,16 +378,8 @@ impl StreamEngine {
         if let Some(dispatch) = self.standalone_dispatch(key) {
             return Some(dispatch);
         }
-        #[cfg(feature = "raft")]
-        {
-            let generation = self.raft.get()?.serve_alone_in_memory(key).await?;
-            Some(super::routing::Dispatch::Local { generation })
-        }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = key;
-            None
-        }
+        let generation = self.raft.get()?.serve_alone_in_memory(key).await?;
+        Some(super::routing::Dispatch::Local { generation })
     }
 
     /// Pass a write to an in-memory shard through the shard's memory group,
@@ -484,7 +401,6 @@ impl StreamEngine {
         payloads: &[bytes::Bytes],
         headers: Option<&[Option<bytes::Bytes>]>,
     ) -> Result<MemoryTurn, CommitError> {
-        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft.get()
             && (self.serving().is_some() || shard.is_some())
         {
@@ -520,18 +436,13 @@ impl StreamEngine {
                 detail: "no memory group serves the shard here",
             });
         }
-        #[cfg(not(feature = "raft"))]
-        let _ = (shard, generation, payloads, headers);
         Ok(MemoryTurn::fenced())
     }
 
     /// Whether this broker runs stream shards on Raft groups. Another
     /// broker's shard it forwards to may be on one too.
     pub fn runs_raft(&self) -> bool {
-        #[cfg(feature = "raft")]
-        return self.raft.get().is_some();
-        #[cfg(not(feature = "raft"))]
-        false
+        self.raft.get().is_some()
     }
 
     /// Refuse `what` on a shard a Raft group runs here. Its log takes plain
@@ -551,13 +462,7 @@ impl StreamEngine {
     /// [`Self::publish_to_raft`] given it looks the shard up no more. `None`
     /// when no Raft member runs it here.
     pub(crate) fn raft_shard(&self, shard: &ShardKey) -> Option<RaftShard> {
-        #[cfg(feature = "raft")]
-        return self.raft(shard).map(RaftShard);
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = shard;
-            None
-        }
+        self.raft(shard).map(RaftShard)
     }
 
     /// Propose a plain publish to `shard`'s Raft group, at the `term`
@@ -608,7 +513,6 @@ impl StreamEngine {
         attribution: felix_broker::Attribution,
         timeout: Duration,
     ) -> Result<RaftPublish, RaftRefusal> {
-        #[cfg(feature = "raft")]
         {
             use felix_replication::raft::{AckAt, AnswerAt};
             // A term is served only once its stream is at the committed
@@ -649,11 +553,6 @@ impl StreamEngine {
                 .map(|proposed| RaftPublish(Some(proposed)))
                 .map_err(RaftRefusal::Broker)
         }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = (broker, handle, shard, term, payloads, attribution, timeout);
-            match *raft {}
-        }
     }
 }
 
@@ -679,7 +578,6 @@ impl StreamEngine {
         expected: u64,
         timeout: Duration,
     ) -> Option<Result<RaftPublish, RaftRefusal>> {
-        #[cfg(feature = "raft")]
         {
             use felix_replication::raft::AckAt;
             let raft = self.raft_shard(shard)?.0;
@@ -706,20 +604,6 @@ impl StreamEngine {
                     .map_err(RaftRefusal::Broker),
             )
         }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = (
-                broker,
-                handle,
-                shard,
-                term,
-                payloads,
-                attribution,
-                expected,
-                timeout,
-            );
-            None
-        }
     }
 }
 
@@ -743,7 +627,6 @@ impl StreamEngine {
         expected: Option<u64>,
         timeout: Duration,
     ) -> Option<Result<RaftPublish, RaftRefusal>> {
-        #[cfg(feature = "raft")]
         {
             use felix_replication::raft::AckAt;
             let raft = self.raft_shard(shard)?.0;
@@ -770,13 +653,6 @@ impl StreamEngine {
                     .map_err(RaftRefusal::Broker),
             )
         }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = (
-                broker, handle, shard, term, event, ops, publisher, expected, timeout,
-            );
-            None
-        }
     }
 }
 
@@ -801,7 +677,6 @@ impl StreamEngine {
         headers: bytes::Bytes,
         timeout: Duration,
     ) -> Option<Result<RaftTrim, RaftRefusal>> {
-        #[cfg(feature = "raft")]
         {
             use felix_replication::raft::AckAt;
             let raft = self.raft_shard(shard)?.0;
@@ -824,13 +699,6 @@ impl StreamEngine {
                 )
                 .await;
             Some(proposed.map(RaftTrim).map_err(RaftRefusal::Broker))
-        }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = (
-                broker, handle, shard, term, before, expected, headers, timeout,
-            );
-            None
         }
     }
 }
@@ -857,7 +725,6 @@ impl StreamEngine {
         attribution: felix_broker::Attribution,
         timeout: Duration,
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
-        #[cfg(feature = "raft")]
         {
             let raft = self.raft_shard(shard)?.0;
             // As for a plain publish: only the term the write was routed at.
@@ -880,22 +747,6 @@ impl StreamEngine {
                     .map(RaftIdempotentPublish)
                     .map_err(RaftRefusal::Broker),
             )
-        }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = (
-                broker,
-                handle,
-                shard,
-                term,
-                turn,
-                sequence,
-                reuse,
-                payloads,
-                attribution,
-                timeout,
-            );
-            None
         }
     }
 }
@@ -920,7 +771,6 @@ impl StreamEngine {
         reuse: felix_broker::SequenceReuse,
         timeout: Duration,
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
-        #[cfg(feature = "raft")]
         {
             let raft = self.raft_shard(shard)?.0;
             if self.raft_term(shard) != Some(term) {
@@ -943,22 +793,6 @@ impl StreamEngine {
                     .map_err(RaftRefusal::Broker),
             )
         }
-        #[cfg(not(feature = "raft"))]
-        {
-            let _ = (
-                broker,
-                handle,
-                shard,
-                term,
-                turn,
-                first_sequence,
-                payloads,
-                attribution,
-                reuse,
-                timeout,
-            );
-            None
-        }
     }
 }
 
@@ -978,7 +812,6 @@ impl StreamEngine {
     pub fn committed_bound(&self, shard: &ShardKey) -> felix_broker::ReadBound {
         // Asked once per publish, before the broker releases the batch: one
         // lookup, not one to pick the engine and one to read it.
-        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft_shard(shard) {
             return felix_broker::ReadBound::Committed(raft.0.read_bound());
         }
@@ -1017,7 +850,6 @@ impl StreamEngine {
         shard: &ShardKey,
     ) -> Result<Option<u64>, Unreadable> {
         // One bound for every level: nothing above the commit index is read.
-        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft_shard(shard) {
             return Ok(Some(raft.0.read_bound()));
         }
@@ -1027,7 +859,6 @@ impl StreamEngine {
     /// `end`, a bound of `shard`, less the offsets just below it that hold
     /// no record. See `felix_broker::ReadBounds::records_end`.
     pub fn records_end(&self, shard: &ShardKey, end: u64) -> u64 {
-        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft(shard) {
             return raft.records_end(end);
         }
@@ -1101,7 +932,6 @@ fn stream_key(tenant_id: &str, namespace: &str, stream: &str, shard: u32) -> Sha
 pub(crate) struct MemoryTurn {
     /// Set when the Raft engine serves the shard: the group's write order,
     /// and the check its answer must pass.
-    #[cfg(feature = "raft")]
     write: Option<felix_replication::raft::MemoryWrite>,
 }
 
@@ -1109,19 +939,13 @@ impl MemoryTurn {
     /// A write with no memory group to pass: on a broker without the Raft
     /// engine, or a standalone one whose stream has no group.
     fn fenced() -> Self {
-        Self {
-            #[cfg(feature = "raft")]
-            write: None,
-        }
+        Self { write: None }
     }
 
     /// Whether the Raft engine serves the shard, so the group, not the
     /// fence, gates the write.
     pub(crate) fn on_engine(&self) -> bool {
-        #[cfg(feature = "raft")]
-        return self.write.is_some();
-        #[cfg(not(feature = "raft"))]
-        false
+        self.write.is_some()
     }
 
     /// `result`, checked right before the answer goes out: by the memory
@@ -1133,7 +957,6 @@ impl MemoryTurn {
         key: Option<&ShardKey>,
         result: Result<T, E>,
     ) -> Result<T, E> {
-        #[cfg(feature = "raft")]
         if let Some(write) = &self.write {
             return result.and_then(|value| write.answer().map(|()| value).map_err(E::from));
         }
@@ -1143,7 +966,6 @@ impl MemoryTurn {
     /// The lease check a path makes before it answers: the memory group's
     /// answer check when the engine serves the shard.
     pub(crate) fn answer_lease(&self, ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
-        #[cfg(feature = "raft")]
         if let Some(write) = &self.write {
             return write.answer();
         }

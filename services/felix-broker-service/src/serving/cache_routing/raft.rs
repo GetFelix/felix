@@ -34,13 +34,11 @@ pub(crate) enum NotServed {
     Commit(#[from] CommitError),
     /// A put or an add the shard refused because its state is at its
     /// bound. Nothing was written.
-    #[cfg(feature = "raft")]
     #[error(
         "the cache shard {0} is full: delete keys or let them expire before writing more; \
          nothing was written"
     )]
     Full(String),
-    #[cfg(feature = "raft")]
     #[error("the Raft cache shard answered {0}")]
     Unexpected(String),
 }
@@ -52,9 +50,7 @@ impl NotServed {
         match self {
             Self::Refused(refused) => refused.into_anyhow(),
             Self::Commit(err) => ClientError::from_anyhow(&err.into()).into(),
-            #[cfg(feature = "raft")]
             Self::Full(_) => ClientError::cache_full(self.to_string()).into(),
-            #[cfg(feature = "raft")]
             Self::Unexpected(_) => ClientError::internal(self.to_string()).into(),
         }
     }
@@ -87,7 +83,6 @@ pub(crate) async fn apply(
     request: &CacheRequest,
     timeout: Duration,
 ) -> Option<Result<Answered, NotServed>> {
-    #[cfg(feature = "raft")]
     {
         let raft = engine.raft(shard)?;
         // Only the term the operation was routed at, as for a publish. A
@@ -97,14 +92,8 @@ pub(crate) async fn apply(
         }
         Some(on_group(&raft, shard, key, request, timeout).await)
     }
-    #[cfg(not(feature = "raft"))]
-    {
-        let _ = (engine, shard, term, key, request, timeout);
-        None
-    }
 }
 
-#[cfg(feature = "raft")]
 async fn on_group(
     raft: &felix_replication::raft::RaftShard,
     shard: &ShardKey,
@@ -208,11 +197,9 @@ async fn on_group(
 
 /// How many times a plain delete reads and deletes on the version it read
 /// before it deletes whatever is there.
-#[cfg(feature = "raft")]
 const DELETE_ROUNDS: usize = 3;
 
 /// A plain delete, answered with the value it removed as the hybrid's is.
-#[cfg(feature = "raft")]
 async fn delete(
     raft: &felix_replication::raft::RaftShard,
     key: &str,
@@ -226,7 +213,6 @@ async fn delete(
 /// again. A key written faster than it can be read and deleted would starve
 /// the delete, so after `rounds` it removes the key whatever it holds, and
 /// answers the value it last read, which a later write may have replaced.
-#[cfg(feature = "raft")]
 pub(crate) async fn delete_within(
     raft: &felix_replication::raft::RaftShard,
     key: &str,

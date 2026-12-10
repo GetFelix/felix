@@ -25,7 +25,6 @@ use tempfile::TempDir;
 use super::*;
 
 mod client_certs;
-#[cfg(feature = "raft")]
 mod memory_group;
 
 const TENANT: &str = "t1";
@@ -935,7 +934,6 @@ async fn a_forward_for_another_incarnation_is_refused_and_writes_nothing() {
     assert_eq!(tail().await, 2);
 }
 
-#[cfg(feature = "raft")]
 mod on_raft {
     use super::*;
     use crate::shards::raft::tests as fixture;
@@ -1636,7 +1634,7 @@ mod on_raft {
                 (member.name.to_string(), handler)
             })
             .collect();
-        let handlers = Handlers::new(by_node, PeerCapabilities::FORWARD_OFFSETS);
+        let handlers = Handlers::new(by_node, PeerCapabilities::BASELINE);
         let follower = &members[(leader + 1) % members.len()];
         fixture::until("the follower knows who leads", || {
             matches!(
@@ -1688,12 +1686,10 @@ mod on_raft {
     }
 
     /// **An MQTT batch written on a member that does not lead goes to the
-    /// leader in one forward, which it proposes in one proposal, when the
-    /// leader takes records that each take a sequence, and one forward per
-    /// record when it does not.** Either way
-    /// the records land once, in order, each at its own sequence.
+    /// leader in one forward, which it proposes in one proposal.** The
+    /// records land once, in order, each at its own sequence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_mqtt_batch_is_forwarded_whole_only_to_a_leader_that_takes_it() {
+    async fn an_mqtt_batch_is_forwarded_whole_to_the_leader() {
         use crate::serving::mqtt::BrokerWrites;
         use felix_mqtt::{MountedTopic, Record, WriteBatch, Writes};
         use felix_wire::internal::Kind;
@@ -1771,9 +1767,7 @@ mod on_raft {
             let engine = shards.shard_for(&orders).expect("a member here");
             engine.proposals()
         };
-        let current = handlers(
-            PeerCapabilities::FORWARD_OFFSETS.union(PeerCapabilities::RECORD_SEQUENCED_FORWARDS),
-        );
+        let current = handlers(PeerCapabilities::BASELINE);
         let before = proposals();
         writes(&current)
             .write(batch(0, &["a", "b", "c"]))
@@ -1783,18 +1777,6 @@ mod on_raft {
         assert_eq!(
             *current.kinds.lock().expect("lock"),
             [Kind::RecordSequencedForwardPublish]
-        );
-
-        let older = handlers(PeerCapabilities::FORWARD_OFFSETS);
-        writes(&older)
-            .write(batch(3, &["d", "e"]))
-            .await
-            .expect("written");
-        let kinds = older.kinds.lock().expect("lock").clone();
-        assert_eq!(kinds.len(), 2, "{kinds:?}");
-        assert!(
-            !kinds.contains(&Kind::RecordSequencedForwardPublish),
-            "{kinds:?}"
         );
 
         let read: Vec<_> = members[leader]
@@ -1807,7 +1789,7 @@ mod on_raft {
             .collect();
         assert_eq!(
             read,
-            ["a", "b", "c", "d", "e"]
+            ["a", "b", "c"]
                 .map(|payload: &'static str| Bytes::from_static(payload.as_bytes()))
                 .to_vec()
         );
@@ -1819,7 +1801,6 @@ mod on_raft {
 /// but has no member of the shard open yet is refused as retryable**, which
 /// the requester's client sees as not ready, and the hybrid's stores take
 /// nothing.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_forwarded_cache_op_with_no_raft_member_open_is_not_ready() {
     let root = tempfile::tempdir().expect("tempdir");

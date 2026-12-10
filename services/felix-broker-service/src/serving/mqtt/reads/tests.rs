@@ -122,7 +122,6 @@ async fn reads_start_at_the_tail_and_return_what_is_written_after() {
 
 /// **On Raft a subscription reads what the group has committed**, with the
 /// headers it was proposed with, from the tail.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_shard_is_read_up_to_its_commit_index() {
     use crate::shards::raft::tests as fixture;
@@ -181,11 +180,9 @@ async fn a_raft_shard_is_read_up_to_its_commit_index() {
 }
 
 /// A read bound a test moves by hand, standing in for the commit index.
-#[cfg(feature = "raft")]
 #[derive(Debug, Default)]
 struct HeldBound(std::sync::atomic::AtomicU64);
 
-#[cfg(feature = "raft")]
 impl felix_broker::ReadBounds for HeldBound {
     fn stream_bound(&self, _: &str, _: &str, _: &str, _: u32) -> felix_broker::ReadBound {
         felix_broker::ReadBound::Committed(self.0.load(std::sync::atomic::Ordering::SeqCst))
@@ -194,7 +191,6 @@ impl felix_broker::ReadBounds for HeldBound {
 
 /// **A record the group has not committed is not read**, and is once it is.
 /// Removing the read bound from `read_range` fails the first assertion.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_shard_withholds_a_record_until_it_is_committed() {
     use crate::shards::raft::tests as fixture;

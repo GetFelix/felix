@@ -74,7 +74,6 @@ async fn every_component_holds_the_one_engine() {
 /// feed.** That check may rotate the storage id, which removes the mark log,
 /// so the gate must not have it open before. Once the root passes, the
 /// heartbeat reports it, the routing feed is woken and the member opens.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn the_raft_root_opens_after_the_restore_check_and_reaches_the_heartbeat() {
     use crate::cluster::membership::RootSequenceSlot;
@@ -147,7 +146,6 @@ async fn the_raft_root_opens_after_the_restore_check_and_reaches_the_heartbeat()
 /// answered: the run witness stands in for it, and the member votes so that
 /// the copies still up can elect (#3102). It leads nothing before the
 /// broker registers (`raft::tests::a_member_of_an_unregistered_broker_votes_but_does_not_lead`).
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_view_start_under_the_pin_rule_opens_its_raft_root_before_the_restore_check() {
     use crate::cluster::membership::RootSequenceSlot;
@@ -214,7 +212,6 @@ async fn a_view_start_under_the_pin_rule_opens_its_raft_root_before_the_restore_
 /// **A root found behind the control plane's copy at open is given a new
 /// storage id and the broker stops.** This run registered under the old id,
 /// so nothing opens on the new one until the restart registers it.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_root_behind_the_control_plane_rotates_and_stops_the_broker() {
     use crate::cluster::membership::RootSequenceSlot;
@@ -297,7 +294,6 @@ async fn a_raft_root_behind_the_control_plane_rotates_and_stops_the_broker() {
 /// broker instead of opening.** That is the root a rotation leaves when it
 /// fails after writing the new id: the gate passes it at sequence 0, and the
 /// retry must not open members the control plane never heard of.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_root_under_an_unregistered_storage_id_stops_the_broker() {
     use crate::cluster::membership::RootSequenceSlot;

@@ -631,7 +631,6 @@ fn an_owner_refusal_naming_the_raft_gate_is_passed_on() {
     assert!(!client.message().contains("raft_record_headers"), "{err}");
 }
 
-#[cfg(feature = "raft")]
 mod on_raft {
     use super::*;
     use crate::serving::quic::handlers::publish::AdmissionPermit;

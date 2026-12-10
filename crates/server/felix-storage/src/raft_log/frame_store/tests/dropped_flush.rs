@@ -47,7 +47,7 @@ async fn a_dropped_flush_keeps_its_turn_until_its_sync_returns() {
     put(&store, 0, 3).await;
     store.sync().await.expect("sync");
     put(&store, 3, 2).await;
-    let durable = store.durable_through();
+    let durable = store.durable_next_index();
 
     store.hold_fsyncs();
     store.hold_seal(SealStep::SyncFailed);
@@ -69,7 +69,7 @@ async fn a_dropped_flush_keeps_its_turn_until_its_sync_returns() {
     let failed = until(|| store.seal_reached(SealStep::SyncFailed) == 1).await;
     store.release_fsyncs();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let through = store.durable_through();
+    let through = store.durable_next_index();
     let early = second.is_finished();
     store.release_seals();
 
@@ -111,7 +111,7 @@ async fn a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing() {
     let _release = Releasing(store.clone());
     spare_ready(&store).await;
     roll_to(&mut raft, &super::seal::history(0..40), Stop::Renamed).await;
-    let durable = store.durable_through();
+    let durable = store.durable_next_index();
     assert!(
         durable < store.tail_index_now(),
         "nothing for the seal to raise"
@@ -124,7 +124,7 @@ async fn a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing() {
     let failed = until(|| store.seal_reached(SealStep::SpareSyncFailed) == 1).await;
     store.release_seal(SealStep::Renamed);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let through = store.durable_through();
+    let through = store.durable_next_index();
     store.release_seals();
 
     assert!(failed, "the spare's directory sync did not fail");
@@ -143,7 +143,7 @@ async fn a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing() {
     );
     assert!(sim_fs::flush_failed(&root.0).expect("root"));
     assert!(store.sync().await.is_err(), "a poisoned store synced");
-    assert_eq!(store.durable_through(), durable);
+    assert_eq!(store.durable_next_index(), durable);
 }
 
 /// **A vote is not saved on a directory sync that passed after another

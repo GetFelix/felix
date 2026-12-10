@@ -24,6 +24,7 @@ use openraft::type_config::alias::VoteOf;
 use openraft::vote::{RaftLeaderId, RaftVote};
 use tempfile::tempdir;
 
+use super::writer::{AppendStep, apply_extensions};
 use super::*;
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::{append, append_flushed};
@@ -192,7 +193,7 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, first).await;
     let next = until(|| store.fsyncs_started() > started + 1).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     let early = second.as_mut().now_or_never().is_some();
     store.release_fsyncs();
     answered.expect("fires after its fsync").expect("flushed");
@@ -209,7 +210,7 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
         .await
         .expect("fires after its fsync")
         .expect("flushed");
-    assert_eq!(store.inner.durable.borrow().through, 3);
+    assert_eq!(store.durable_next_index(), 3);
 }
 
 /// **A cut during an fsync keeps that fsync from vouching for the ids the
@@ -241,7 +242,7 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
     // Let the first fsync through, and hold the one after it.
     store.pass_fsyncs(1);
     let second = until(|| store.fsyncs_started() > started + 1).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     let early = syncing.is_finished();
     store.release_fsyncs();
     assert!(reached, "the sync never reached its fsync");
@@ -260,7 +261,7 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
         .expect("synced")
         .expect("task")
         .expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, 5);
+    assert_eq!(store.durable_next_index(), 5);
 }
 
 /// **A truncation below the log's first index is refused**, and the log
@@ -305,9 +306,9 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     // step so a form that lags one move shows.
     let check = |tail: u64, base: u64, committed: u64, durable: u64| {
         assert_eq!(RaftStore::tail_index_now(&store), tail, "tail index");
-        assert_eq!(RaftStore::tail_offset_now(&store), tail, "tail offset");
+        assert_eq!(store.tail_offset_now(), tail, "tail offset");
         assert_eq!(RaftStore::base_index(&store), base, "base index");
-        assert_eq!(RaftStore::base_offset(&store), base, "base offset");
+        assert_eq!(store.base_offset(), base, "base offset");
         assert_eq!(store.committed_next_index(), committed, "committed index");
         assert_eq!(store.committed_offset(), committed, "committed offset");
         assert_eq!(store.durable_next_index(), durable, "durable index");
@@ -332,7 +333,7 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     assert_eq!(RaftStore::next_offset_after(&store, 5).expect("offset"), 6);
 
     store.trim_before(2).await.expect("purge");
-    assert_eq!(RaftStore::tail_offset_now(&store), 6);
+    assert_eq!(store.tail_offset_now(), 6);
     assert_eq!(store.durable_offset(), 6);
 
     store.reset_to(100, 100, false).await.expect("reset");
@@ -469,7 +470,7 @@ async fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
         RaftStore::base_index(&store) > 12,
         "the purge dropped nothing"
     );
-    assert!(RaftStore::base_offset(&store) > 12);
+    assert!(store.base_offset() > 12);
     // The lookup's first look, from before the purge.
     *store.inner.tail_at.lock() = stale;
     assert_eq!(store.inner.exact_offset_at(12).expect("lookup"), None);
@@ -537,14 +538,14 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let rolled = store.seals() > 0;
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, syncing).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     store.release_fsyncs();
     assert!(reached, "the sync never reached its fsync");
     assert!(rolled, "the appends did not roll a segment");
     answered.expect("synced").expect("task").expect("sync");
     assert_eq!(through, 2, "the bound passed what the held fsync covered");
     store.sync().await.expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, tail);
+    assert_eq!(store.durable_next_index(), tail);
 }
 
 /// Append `count` one-record entries at `first`, written by generation 1.
@@ -1266,7 +1267,7 @@ async fn a_reader_between_an_appends_stores_sees_one_tail() {
     // The state `moved` leaves for a moment: the new tail index is out, the
     // pair is not yet.
     store.inner.tail.store(5, Ordering::Release);
-    assert_eq!(RaftStore::tail_offset_now(&store), 3);
+    assert_eq!(store.tail_offset_now(), 3);
     store.inner.tail.store(3, Ordering::Release);
 }
 

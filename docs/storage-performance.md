@@ -408,8 +408,10 @@ paces a leader at 150 KB/s: the writes take what their bytes take at that
 rate, none waits more than about 60 ms, and the core answers within a few
 ms. `a_follower_core_never_waits_on_a_pending_seal` holds one follower's
 flushes the same way: its core answers within about 20 ms, against 1.7 s
-when a follower waits at the ceiling like a leader. The pacing tests are in `raft_log/frame_store/tests/admission.rs`, the
-writeback tests in `raft_log/frame_store/tests/writeback.rs`.
+when a follower waits at the ceiling like a leader. The pacing tests are
+in `raft_log/frame_store/tests/admission.rs`, and the pacing rule and the
+ceiling's budget on their own in `raft_log/frame_store/writer/tests.rs`.
+The writeback tests are in `raft_log/frame_store/tests/writeback.rs`.
 `a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix` and
 `a_process_crash_past_the_ceiling_keeps_every_written_entry`
 (`raft_log/frame_store/tests/crash_points.rs`) cut the power, or kill the

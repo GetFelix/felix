@@ -15,7 +15,6 @@
 
 mod engine;
 pub mod lifecycle;
-#[cfg(feature = "raft")]
 pub(crate) mod raft;
 pub mod routing;
 pub mod watch;

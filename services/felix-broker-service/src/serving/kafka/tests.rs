@@ -211,7 +211,6 @@ async fn sasl_binds_a_delegated_token_to_its_actors_certificate() {
 /// **A Kafka produce to a shard on Raft is proposed to its group**, and an
 /// idempotent producer's re-send lands once: each record is its own batch
 /// at its own sequence, as the hybrid stores it.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_produce_to_a_raft_shard_lands_once() {
     use crate::shards::raft::tests as fixture;
@@ -306,7 +305,6 @@ async fn a_produce_to_a_raft_shard_lands_once() {
 /// **Keys and headers for a Raft shard are refused until the fleet stores
 /// them**, not dropped: the listener asks before charging the quota, and a
 /// produce that reaches the group with them is refused too.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn keys_and_headers_for_a_raft_shard_wait_for_the_fleet() {
     use crate::shards::raft::tests as fixture;
@@ -373,7 +371,6 @@ async fn keys_and_headers_for_a_raft_shard_wait_for_the_fleet() {
 }
 
 /// A cluster whose `orders` shard 0 is led by a Raft group on this broker.
-#[cfg(feature = "raft")]
 struct OnRaft {
     _root: tempfile::TempDir,
     broker: Arc<Broker>,
@@ -383,7 +380,6 @@ struct OnRaft {
     handle: StreamHandle,
 }
 
-#[cfg(feature = "raft")]
 impl OnRaft {
     const SHARD: ShardRef<'static> = ShardRef {
         tenant_id: "t1",
@@ -479,7 +475,6 @@ impl OnRaft {
 /// **An idempotent producer's records go to the group as one proposal**,
 /// not one per record, and re-sends of the whole batch or of an overlap
 /// are answered from the log with the original offsets.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn an_idempotent_produce_is_one_proposal() {
     let raft = OnRaft::start().await;
@@ -515,7 +510,6 @@ async fn an_idempotent_produce_is_one_proposal() {
 /// **A produce cancelled while it waits for its producer's turn writes all
 /// of its records or none.** The turn is taken once for the whole batch,
 /// so another of the producer's batches never gets in between its records.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_cancelled_produce_writes_its_records_whole_or_not_at_all() {
     let raft = OnRaft::start().await;
@@ -559,7 +553,6 @@ async fn a_cancelled_produce_writes_its_records_whole_or_not_at_all() {
 /// index**, at every consistency level: the bound covers every acknowledged
 /// record and a produce moves it, so a consumer sees what it was acknowledged
 /// and a log-end query never points below it.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_shard_bounds_kafka_reads_by_its_commit_index() {
     use felix_kafka::Cluster as _;

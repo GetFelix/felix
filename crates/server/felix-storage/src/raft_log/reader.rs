@@ -151,7 +151,7 @@ where
                     if index != next {
                         return Err(invalid(format!(
                             "{}: the log holds no entry at index {next}, below one at {index}",
-                            log.label()
+                            self.shared.label()
                         )));
                     }
                     entries.push(entry_from_record::<C, K>(
@@ -219,7 +219,7 @@ where
                 let Some(term) = term_of_generation(generation) else {
                     return Err(invalid(format!(
                         "{}: a vote for {leader:?} was accepted at no generation",
-                        log.label()
+                        self.shared.label()
                     )));
                 };
                 let node_id = self.shared.codec.decode_node_id(&leader)?;
@@ -228,7 +228,7 @@ where
             }
             (generation, leader, _) => Err(invalid(format!(
                 "{}: generation {generation} was accepted from {leader:?}, which is no vote",
-                log.label()
+                self.shared.label()
             ))),
         }
     }

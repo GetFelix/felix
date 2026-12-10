@@ -550,7 +550,6 @@ async fn raft_join(
     filter: &CacheWatchFilter,
     entries: bool,
 ) -> Result<Option<RaftJoin>, &'static str> {
-    #[cfg(feature = "raft")]
     {
         let keep = |name: &str| entries && filter.matches(name);
         let Some(raft) = engine.raft(key) else {
@@ -570,11 +569,6 @@ async fn raft_join(
             entries: point.entries,
         }))
     }
-    #[cfg(not(feature = "raft"))]
-    {
-        let _ = (engine, key, filter, entries);
-        Ok(None)
-    }
 }
 
 /// The changes a watch resuming from `from` missed on `key`'s Raft member
@@ -585,7 +579,6 @@ async fn raft_replay(
     filter: &CacheWatchFilter,
     from: u64,
 ) -> Option<RaftReplay> {
-    #[cfg(feature = "raft")]
     {
         let replay = engine
             .raft(key)?
@@ -596,27 +589,16 @@ async fn raft_replay(
             changes: replay.changes,
         })
     }
-    #[cfg(not(feature = "raft"))]
-    {
-        let _ = (engine, key, filter, from);
-        None
-    }
 }
 
 /// Tell `key`'s Raft member here that a watch of it ended.
 fn raft_watch_ended(engine: &crate::shards::routing::StreamEngine, key: &crate::shards::ShardKey) {
-    #[cfg(feature = "raft")]
     if let Some(raft) = engine.raft(key) {
         raft.cache_watch_ended();
     }
-    #[cfg(not(feature = "raft"))]
-    let _ = (engine, key);
 }
 
-#[cfg(feature = "raft")]
 type RaftChange = felix_replication::raft::CacheReplayed;
-#[cfg(not(feature = "raft"))]
-type RaftChange = std::convert::Infallible;
 
 /// See [`raft_replay`].
 struct RaftReplay {
@@ -630,7 +612,6 @@ async fn write_raft_changes(
     event_send: &mut quinn::SendStream,
     changes: Vec<RaftChange>,
 ) -> Result<()> {
-    #[cfg(feature = "raft")]
     for change in changes {
         write_message(
             event_send,
@@ -643,8 +624,6 @@ async fn write_raft_changes(
         )
         .await?;
     }
-    #[cfg(not(feature = "raft"))]
-    let _ = (event_send, changes);
     Ok(())
 }
 
@@ -656,7 +635,6 @@ async fn raft_reaches(
     from: u64,
     timeout: std::time::Duration,
 ) -> bool {
-    #[cfg(feature = "raft")]
     {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -671,11 +649,6 @@ async fn raft_reaches(
                 Some(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
             }
         }
-    }
-    #[cfg(not(feature = "raft"))]
-    {
-        let _ = (engine, key, from, timeout);
-        false
     }
 }
 
@@ -694,7 +667,6 @@ async fn raft_never_reaches(
     from: u64,
     timeout: std::time::Duration,
 ) -> bool {
-    #[cfg(feature = "raft")]
     {
         let (Some(term), Some(raft)) = (engine.raft_term(key), engine.raft(key)) else {
             return false;
@@ -708,11 +680,6 @@ async fn raft_never_reaches(
         // Read after the round, so it covers every entry committed before it.
         raft.status()
             .is_some_and(|status| from > status.last_index.map_or(0, |last| last + 1))
-    }
-    #[cfg(not(feature = "raft"))]
-    {
-        let _ = (engine, key, from, timeout);
-        false
     }
 }
 
