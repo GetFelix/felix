@@ -345,8 +345,13 @@ class Workflow(unittest.TestCase):
 
     def test_queue_cells_size_the_drain_and_the_baseline_gets_the_scenario(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("QUEUE_TOTAL=$queue_total BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
+        self.assertIn("QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
         self.assertIn("scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline", text)
+
+    def test_the_paced_fanout_cell_sets_a_rate_and_the_baseline_gets_it(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;", text)
+        self.assertIn("scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline", text)
 
     def test_parallel_plans_one_job_per_cell(self):
         code, out, _ = self.plan_step(PARALLEL="true")
