@@ -868,7 +868,7 @@ async fn a_batch_of_one_record_shares_no_tally() {
     let applied = |index| {
         Ok(ClientWriteResponse::<ShardTypes> {
             log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
-            data: super::super::types::Applied::default(),
+            data: super::super::types::Applied::of_index(index),
             membership: None,
         })
     };
@@ -907,7 +907,7 @@ async fn a_batch_written_in_part_is_told_so() {
     let applied = |index| {
         let applied = ClientWriteResponse::<ShardTypes> {
             log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
-            data: super::super::types::Applied::default(),
+            data: super::super::types::Applied::of_index(index),
             membership: None,
         };
         Ok(applied)
@@ -1688,10 +1688,7 @@ async fn an_applied_write_ends_where_the_machine_says() {
         .expect("a responder");
     responder.on_complete(Ok(ClientWriteResponse::<ShardTypes> {
         log_id: LogIdOf::<ShardTypes>::new(3.into(), 9),
-        data: super::super::types::Applied {
-            base: Some(4),
-            end: Some(4),
-        },
+        data: super::super::types::Applied { base: 4, end: 4 },
         membership: None,
     }));
     let ends = WrittenPoint {

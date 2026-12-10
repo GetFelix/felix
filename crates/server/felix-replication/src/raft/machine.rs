@@ -1348,10 +1348,7 @@ impl Machine {
             self.wake();
         }
         for (responder, base, end) in answers {
-            responder.send(Applied {
-                base: Some(base),
-                end: Some(end),
-            });
+            responder.send(Applied { base, end });
         }
         // After the publish and the answers, so neither is held by it.
         self.fold_back(written);

@@ -1164,21 +1164,14 @@ fn write_outcome(
     match result {
         Some(Ok(applied)) => {
             felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
-            // The state machine answers where the entry starts and ends. A
-            // memory group does not, and its offsets are its indexes.
+            // The state machine answers where the entry starts and ends.
             Ok(WrittenPoint {
                 point: LogPoint {
                     term: **applied.log_id.committed_leader_id(),
                     index: applied.log_id.index,
                 },
-                base_offset: applied
-                    .data
-                    .base
-                    .unwrap_or_else(|| offsets::at(applied.log_id.index)),
-                next_offset: applied
-                    .data
-                    .end
-                    .unwrap_or_else(|| offsets::after(applied.log_id.index)),
+                base_offset: applied.data.base,
+                next_offset: applied.data.end,
             })
         }
         // Refused before anything was appended: openraft answers an

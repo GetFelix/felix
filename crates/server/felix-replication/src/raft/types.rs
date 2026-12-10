@@ -363,12 +363,23 @@ impl fmt::Display for Command {
 
 /// What applying an entry answers: its base offset and the offset after
 /// it, which the entry's index does not tell once an entry can take other
-/// than one offset. `None` from a group that keeps no offsets of its own.
+/// than one offset. Plain offsets rather than options, since the answer is
+/// moved once per record and a larger one costs a copy each time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Applied {
-    #[serde(default)]
-    pub(crate) base: Option<u64>,
-    pub(crate) end: Option<u64>,
+    pub(crate) base: u64,
+    pub(crate) end: u64,
+}
+
+impl Applied {
+    /// The answer of a group that keeps no offsets of its own, whose
+    /// offsets are its indexes.
+    pub(crate) fn of_index(index: u64) -> Self {
+        Self {
+            base: super::offsets::at(index),
+            end: super::offsets::after(index),
+        }
+    }
 }
 
 /// The voter sets and learners of a group, as openraft's own type holds them.
