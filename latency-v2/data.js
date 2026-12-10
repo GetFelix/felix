@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796870817631,
+  "lastUpdate": 1796873763806,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -106590,6 +106590,72 @@ window.BENCHMARK_DATA = {
             "range": "686.04",
             "unit": "us",
             "extra": "trials: 5\nmedian: 558.00\nmean: 884.00\nstdev: 686.04\ncv: 77.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "da4a69cb6da28278e123e3ffd4a98c59d0158212",
+          "message": "perf(storage): align periodic flushes across logs on one grid (Refs #3452) (#3777)\n\n* perf(storage): align periodic flushes across logs on one grid\n\nUnder Periodic each log's flush timer started when the log opened, so a\nbroker with many groups spread its fdatasyncs across the interval and each\none paid for an ext4 journal commit of its own. Flush deadlines now sit on\none grid per runtime (the sweeper's start plus whole intervals), so every\nlog with a flush due syncs at the same moment and the syncs can share a\ncommit. Raft frame logs move off their task per log onto the same sweeper.\n\nThe Periodic promise is unchanged: a write is flushed within one interval\nplus the flush itself. A flush that overruns runs again at once and then\nreturns to the grid. Retention passes stay unaligned.\n\nPreallocating with the size changed was left out: it would put zeros past\nthe last record and break recovery's \"valid bytes end at EOF\".\n\nRefs #3452\n\nSpec-Unaffected: flush timing only; no model covers when a periodic flush runs.\n\n* changelog: aligned periodic flushes\n\nRefs #3452\n\nSpec-Unaffected: changelog only.\n\n* storage: allow the detached sweeper entry to go unused without raft\n\nRefs #3452\n\nSpec-Unaffected: lint attribute only.\n\n* storage: keep a log on the flush grid when its finished check panics (Refs #3452)\n\nA panic in a job's finished() ended the entry, taking the log off\nperiodic sync for good. Log it and treat the log as not finished, as a\npanic in start already does.\n\nSpec-Unaffected: periodic flush scheduling only\n\n* test(storage): let one paced admission take up to a third of the run\n\na_log_ahead_of_its_disk_spreads_the_wait_across_writes failed on two PRs\nwith one admission at 0.18 and 0.23 of the run, from a scheduler stall on\na loaded runner rather than the pacing. The bug it guards against is one\nwrite taking nearly the whole run, which a third still catches.",
+          "timestamp": "2026-12-09T20:30:49-07:00",
+          "tree_id": "e44d0c9f58614a301d4a2d07842d898145e71751",
+          "url": "https://github.com/GetFelix/felix/commit/da4a69cb6da28278e123e3ffd4a98c59d0158212"
+        },
+        "date": 1796873749206,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 64.40\nstdev: 1.14\ncv: 1.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 115,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 114.80\nstdev: 0.84\ncv: 0.73%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 140,
+            "range": "4.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 140.00\nmean: 141.40\nstdev: 4.83\ncv: 3.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 78.20\nstdev: 1.10\ncv: 1.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 172,
+            "range": "4.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 170.80\nstdev: 4.82\ncv: 2.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 257,
+            "range": "27.56",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 257.00\nmean: 256.40\nstdev: 27.56\ncv: 10.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
