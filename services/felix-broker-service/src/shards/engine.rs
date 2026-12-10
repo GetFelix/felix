@@ -993,7 +993,7 @@ impl StreamEngine {
     /// its replicas, or when `shard` is `None`. An error means this broker
     /// cannot say the batch is committed, not that it is lost. A Raft
     /// shard's publish waits through its `RaftShard` instead.
-    pub async fn await_commit(
+    pub fn check_acknowledgeable(
         &self,
         handle: &felix_broker::StreamHandle,
         shard: Option<&ShardKey>,
@@ -1006,7 +1006,7 @@ impl StreamEngine {
         }
         Ok(self
             .local
-            .await_commit(handle.consistency(), shard, outcome.offsets)?)
+            .check_acknowledgeable(handle.consistency(), shard, outcome.offsets)?)
     }
 
     /// The end of what a reader of `shard` may see, or `None` when its reads

@@ -321,8 +321,7 @@ impl Cluster for BrokerCluster {
         let key = serving.map(|_| Self::key(shard));
         let committed = self
             .replication
-            .await_commit(handle, key.as_ref(), outcome)
-            .await;
+            .check_acknowledgeable(handle, key.as_ref(), outcome);
         fence::answer(serving.map(|ingress| &**ingress), key.as_ref(), committed).map_err(|err| {
             match err.downcast_ref::<CommitError>() {
                 Some(CommitError::TimedOut { .. }) => WriteError::QuorumTimeout,

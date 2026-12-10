@@ -235,8 +235,7 @@ pub(crate) async fn finish_claimed(
         // One wait for the last offset: the mark is monotonic, so it covers
         // every record in the claim.
         Ok(outcome) => engine
-            .await_commit(handle, shard, &outcome)
-            .await
+            .check_acknowledgeable(handle, shard, &outcome)
             .map(|()| first_offset(&outcome)),
         Err(err) => Err(err.into()),
     };

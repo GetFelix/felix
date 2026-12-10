@@ -415,8 +415,7 @@ where
     };
     publish_ctx
         .engine
-        .await_commit(&handle, publish_ctx.ingress.as_ref().map(|_| key), &outcome)
-        .await
+        .check_acknowledgeable(&handle, publish_ctx.ingress.as_ref().map(|_| key), &outcome)
         .map_err(|err| ClientError::from_anyhow(&err))?;
     fence::answer::<_, anyhow::Error>(publish_ctx.ingress.as_deref(), Some(key), Ok(offset))
         .map_err(|err| ClientError::from_anyhow(&err).into())

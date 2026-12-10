@@ -115,14 +115,14 @@ reaches it through the shard's `RaftShard`, which `StreamEngine::raft` looks
 up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 `services/felix-broker-service/src/shards/engine.rs`). Any other shard, in
 memory or on a standalone broker without durable storage, has no follower to
-wait on, and `StreamEngine::await_commit` only checks that it may answer:
+wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:754` `await_commit` and `:849` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:238` `await_commit`
-- MQTT: `serving/mqtt/writes.rs:462` `await_commit`
-- Kafka: `serving/kafka.rs:324` `await_commit`
-- Atomic commits: `serving/commit_ops.rs:418` `await_commit`
-- Forwarded writes: `serving/forward/owner.rs:281` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:754` `check_acknowledgeable` and `:848` `check_acknowledgeable`,
+  `serving/quic/handlers/publish/direct.rs:238` `check_acknowledgeable`
+- MQTT: `serving/mqtt/writes.rs:462` `check_acknowledgeable`
+- Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
+- Atomic commits: `serving/commit_ops.rs:418` `check_acknowledgeable`
+- Forwarded writes: `serving/forward/owner.rs:281` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
 `RaftShard::admit_local_ack` (`raft/engine.rs:187` `admit_local_ack`) says the lease holds;
@@ -168,8 +168,8 @@ core's readers take it through `StreamEngine::committed_bound`
 reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
-lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:341` `read_bound`,
-`serving/group_ops.rs:286` `confirm_read_leader` and `:445` `confirm_read_leader`, `serving/commit_ops.rs:465` `confirm_read_leader`,
+lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:340` `read_bound`,
+`serving/group_ops.rs:286` `confirm_read_leader` and `:445` `confirm_read_leader`, `serving/commit_ops.rs:464` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
@@ -180,7 +180,7 @@ methods of `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs`)
 
 | Question | `StreamEngine` method | What the service does |
 | --- | --- | --- |
-| Commit mark | `await_commit(handle, shard, outcome, generation, timeout)` | Waits on the commit index for a `Quorum` stream, returns at once for a stream that does not acknowledge by its replicas |
+| Commit mark | `check_acknowledgeable(handle, shard, outcome)` | For a shard no Raft member runs here: refuses a `Quorum` batch once this broker stops serving the shard, passes at once for a stream that does not acknowledge by its replicas. A Raft shard waits on the commit index through its `RaftShard` |
 | Read bound | `read_bound(consistency, shard)` | The commit index, at every level |
 | Leadership for a read | `confirm_read(shard)` | The lease check on the broker's serving state, for an in-memory shard. A Raft shard's reader takes a read-index round instead |
 
@@ -1329,7 +1329,7 @@ path takes its bound from it:
 
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
-- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:341` `read_bound`).
+- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:340` `read_bound`).
 - Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
 - Group reads and atomic-commit state reads take a read-index round on a
   Raft shard (`serving/group_ops/raft.rs` `confirmed_end`,
