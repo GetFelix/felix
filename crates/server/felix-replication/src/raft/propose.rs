@@ -7,6 +7,7 @@
 //! away leaves its batch in place and the one behind keeps its offsets. See
 //! `docs/per-shard-raft.md`, "Writing through openraft".
 
+use felix_storage::log::{Index, Offset};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -259,7 +260,9 @@ impl Span {
     pub(super) fn written(self, records: u64) -> Result<Written, CommitError> {
         let Self { first, last } = self;
         let (first, last) = (first.point, last.point);
-        if first.term != last.term || last.index.checked_sub(first.index) != Some(records - 1) {
+        if first.term != last.term
+            || last.index.get().checked_sub(first.index.get()) != Some(records - 1)
+        {
             tracing::error!(?first, ?last, records, "a proposed batch is not one run");
             return Err(lost(UNKNOWN));
         }
@@ -267,7 +270,7 @@ impl Span {
             first: self.first.base_offset,
             end: self.last.next_offset,
             generation: last.term,
-            index: Some(last.index),
+            index: Some(last.index.get()),
         })
     }
 
@@ -892,7 +895,7 @@ impl ProposeLog {
             let Ok(Some(last)) = last else {
                 return;
             };
-            while self.store.next_position().0 <= last {
+            while self.store.next_position().0 <= Index::new(last) {
                 if self.positions.changed().await.is_err() {
                     return;
                 }
@@ -954,7 +957,7 @@ pub(super) async fn write(
 pub(super) fn expected_last(
     term: u64,
     expected: u64,
-    (next_index, next_offset): (u64, u64),
+    (next_index, next_offset): (Index, Offset),
 ) -> LogIdOf<ShardTypes> {
     let never = LogIdOf::<ShardTypes>::new(0_u64.into(), 0);
     let Some(ahead) = expected.checked_sub(next_offset) else {
@@ -963,6 +966,7 @@ pub(super) fn expected_last(
     // An offset no log reaches, such as `u64::MAX`, overflows once indexes
     // run ahead of offsets.
     match next_index
+        .get()
         .checked_add(ahead)
         .and_then(|end| end.checked_sub(1))
     {
@@ -1175,7 +1179,7 @@ fn write_outcome(
             Ok(WrittenPoint {
                 point: LogPoint {
                     term: **applied.log_id.committed_leader_id(),
-                    index: applied.log_id.index,
+                    index: Index::new(applied.log_id.index),
                 },
                 base_offset: applied.data.base,
                 next_offset: applied.data.end,
@@ -1200,7 +1204,7 @@ fn write_outcome(
                 ..
             },
         ))) => Err(CommitError::OffsetMismatch {
-            tail: offsets::after(actual.index),
+            tail: offsets::after(Index::new(actual.index)),
         }),
         Some(Err(ClientWriteError::PreconditionFailed(_))) => Err(lost(NO_TERM)),
         Some(Err(_)) => Err(lost(DISCARDED)),
@@ -1305,7 +1309,7 @@ fn unled(why: Lost, unwritten: bool) -> CommitError {
 pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send>(
     waiting: Waiting<W>,
     positions: watch::Receiver<LogPositions>,
-    flush_waiters: Waiters<(u64, u64)>,
+    flush_waiters: Waiters<(u64, Index)>,
     mut leading: impl Leading,
     stop: CancellationToken,
 ) -> Result<Written, Unacknowledged> {

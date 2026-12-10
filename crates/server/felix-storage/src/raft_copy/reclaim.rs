@@ -32,6 +32,7 @@ use crate::StorageError;
 use crate::disk_log::WriterAt;
 use crate::disk_log::layout::KEPT_DIR;
 use crate::incarnation::kept_gauges;
+use crate::log::Index;
 use crate::log::{LogConfig, UNKNOWN_WRITER};
 use crate::raft_log::{FrameStore, RaftStore};
 use crate::raft_log::{held, reserved};
@@ -53,7 +54,7 @@ pub struct HeldCopy {
     /// The copy id it held, if it had one.
     pub copy: Option<u64>,
     /// The last log index it holds. None when it could not be read.
-    pub last_index: Option<u64>,
+    pub last_index: Option<Index>,
     /// Why it was left.
     pub reason: HeldReason,
     /// Its `raft-reserved` and the current copy's, as the pass read them.
@@ -78,7 +79,7 @@ pub enum ReservationRead {
     /// No file: the copy never reserved.
     Absent,
     /// The highest reserved Raft index.
-    At(u64),
+    At(Index),
     /// Present but not readable or not decodable. The value is unknown.
     Unreadable,
 }
@@ -107,7 +108,7 @@ pub enum HeldReason {
 }
 
 impl ReservationRead {
-    fn of(read: &io::Result<Option<u64>>) -> Self {
+    fn of(read: &io::Result<Option<Index>>) -> Self {
         match read {
             Ok(None) => Self::Absent,
             Ok(Some(index)) => Self::At(*index),
@@ -154,7 +155,7 @@ impl KeptReport {
     /// The highest last index among the directories held for want of a
     /// commit: the committed index at which another pass would reclaim them
     /// all. A directory held for another reason is not waited for.
-    pub fn wait_for(&self) -> Option<u64> {
+    pub fn wait_for(&self) -> Option<Index> {
         self.held
             .iter()
             .filter(|held| held.reason == HeldReason::Behind)
@@ -169,14 +170,14 @@ impl KeptReport {
 pub struct CurrentCopy {
     log: FrameStore,
     copy: Option<u64>,
-    first_index: Arc<dyn Fn() -> u64 + Send + Sync>,
+    first_index: Arc<dyn Fn() -> Index + Send + Sync>,
 }
 
 impl CurrentCopy {
     pub fn new(
         log: FrameStore,
         copy: Option<u64>,
-        first_index: Arc<dyn Fn() -> u64 + Send + Sync>,
+        first_index: Arc<dyn Fn() -> Index + Send + Sync>,
     ) -> Self {
         Self {
             log,
@@ -189,19 +190,19 @@ impl CurrentCopy {
     /// a restart reads it back, and the group vouches for this copy's log up
     /// to it, so a kept copy deleted on a commit still in memory could lose
     /// acknowledged entries with the power.
-    pub fn committed(&self) -> Option<u64> {
-        self.log.saved_committed_next_index().checked_sub(1)
+    pub fn committed(&self) -> Option<Index> {
+        self.log.saved_committed_next_index().prev()
     }
 
     /// The committed index in memory, which the saved one follows.
-    pub fn committed_in_memory(&self) -> Option<u64> {
-        self.log.committed_next_index().checked_sub(1)
+    pub fn committed_in_memory(&self) -> Option<Index> {
+        self.log.committed_next_index().prev()
     }
 
     /// The last index on disk, whether or not the adapter has reported a
     /// flush since it opened.
-    pub fn flushed_last(&self) -> Option<u64> {
-        self.log.durable_next_index().checked_sub(1)
+    pub fn flushed_last(&self) -> Option<Index> {
+        self.log.durable_next_index().prev()
     }
 }
 

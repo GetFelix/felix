@@ -30,6 +30,7 @@
 mod alone;
 mod machine;
 
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -233,7 +234,7 @@ impl MemoryGroup {
         self.answer()?;
         Ok(LogPoint {
             term: written.leader_id.term,
-            index: written.index,
+            index: Index::new(written.index),
         })
     }
 
@@ -260,7 +261,7 @@ impl MemoryGroup {
         Ok(MemoryWrite {
             point: LogPoint {
                 term: written.leader_id.term,
-                index: written.index,
+                index: Index::new(written.index),
             },
             group: self,
             _order: order,

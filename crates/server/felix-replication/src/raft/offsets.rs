@@ -6,7 +6,7 @@
 //! through here, so every site that assumes the two are equal is one call
 //! to find.
 
-use felix_storage::log::Offset;
+use felix_storage::log::{Index, Offset};
 
 use super::commit::Holds;
 
@@ -25,27 +25,27 @@ pub(crate) fn taken(holds: Holds, switched: bool) -> u64 {
 }
 
 /// The base offset of the entry at `index`.
-pub(crate) fn at(index: u64) -> Offset {
-    index
+pub(crate) fn at(index: Index) -> Offset {
+    index.get()
 }
 
 /// The offset after the entry at `index`: its next entry's base offset, and
 /// one past a read that must include it.
-pub fn after(index: u64) -> Offset {
-    index + 1
+pub fn after(index: Index) -> Offset {
+    index.get() + 1
 }
 
 /// The index of the entry whose last record sits just below `end`, or
 /// `None` for an `end` of 0, which has no entry below it.
-pub fn entry_below(end: Offset) -> Option<u64> {
-    end.checked_sub(1)
+pub fn entry_below(end: Offset) -> Option<Index> {
+    end.checked_sub(1).map(Index::new)
 }
 
 /// The base offset of the entry at `index` in a log that starts with no
 /// snapshot below it: a group's first entries, where the first offset is the
 /// first index.
-pub(crate) fn genesis_offset(index: u64) -> Offset {
-    index
+pub(crate) fn genesis_offset(index: Index) -> Offset {
+    index.get()
 }
 
 #[cfg(test)]
@@ -69,9 +69,9 @@ mod tests {
 
     #[test]
     fn an_entry_takes_one_offset() {
-        assert_eq!(after(0), 1);
-        assert_eq!(after(41), 42);
-        assert_eq!(entry_below(after(41)), Some(41));
+        assert_eq!(after(Index::new(0)), 1);
+        assert_eq!(after(Index::new(41)), 42);
+        assert_eq!(entry_below(after(Index::new(41))), Some(Index::new(41)));
         assert_eq!(entry_below(0), None);
     }
 }

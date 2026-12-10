@@ -1,5 +1,6 @@
 //! The report as it crosses the wire between a broker and `felixctl`.
 
+use crate::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
@@ -31,7 +32,7 @@ fn copy(path: &str, rotated_by: Option<RotatedBy>, floor: Option<CarriedFloor>) 
         }),
         last: Some(LogPoint {
             term: 4,
-            index: 1_200,
+            index: Index::new(1_200),
         }),
         purged: Some(900),
         committed: Some(1_150),

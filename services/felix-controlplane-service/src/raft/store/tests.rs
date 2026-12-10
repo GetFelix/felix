@@ -337,7 +337,10 @@ async fn a_received_snapshot_is_installed_from_its_file() {
     let mut staged = store
         .snapshots()
         .begin_receive(
-            Some(SnapshotId { term: 1, index: 7 }),
+            Some(SnapshotId {
+                term: 1,
+                index: felix_storage::log::Index::new(7),
+            }),
             meta_bytes.into(),
             14,
         )

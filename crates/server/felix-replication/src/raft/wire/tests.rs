@@ -1,3 +1,4 @@
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -213,7 +214,10 @@ fn every_request() -> Vec<RaftRequest> {
         ))),
         request(Request::Written {
             from: member("c"),
-            at: LogPoint { term: 2, index: 7 },
+            at: LogPoint {
+                term: 2,
+                index: Index::new(7),
+            },
         }),
         RaftRequest {
             report: crate::raft::network::Ask::Written,

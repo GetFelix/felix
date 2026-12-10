@@ -278,7 +278,7 @@ pub(crate) fn probes<B>(
     for report in reports.values() {
         for read in std::iter::once(&report.copies.current).chain(&report.copies.kept) {
             ends.insert(read.committed.map_or(0, |c| c + 1));
-            ends.insert(read.last.map_or(0, |last| last.index + 1));
+            ends.insert(read.last.map_or(0, |last| last.index.get() + 1));
         }
     }
     out.extend(ends.into_iter().filter_map(|end| end.checked_sub(1)));
@@ -817,18 +817,18 @@ impl<B: Clone> Rule<'_, B> {
             source,
             read,
             epoch,
-            end: read.last.map_or(0, |last| last.index + 1),
+            end: read.last.map_or(0, |last| last.index.get() + 1),
             last: None,
         };
         if epoch.is_some()
             && let Some(last) = read.last
         {
-            match self.epoch_at(&copy, last.index) {
+            match self.epoch_at(&copy, last.index.get()) {
                 EpochAt::Entry(e) => copy.last = Some((e, last.term)),
                 EpochAt::Gap(_) => {
                     return Err(Refused::RecordInGap {
                         broker: broker.clone(),
-                        index: last.index,
+                        index: last.index.get(),
                     });
                 }
             }
@@ -855,7 +855,7 @@ impl<B: Clone> Rule<'_, B> {
 
     fn term(&self, copy: &Copy<'_, B>, index: u64) -> Result<Option<u64>, Refused<B>> {
         if let Some(last) = copy.read.last
-            && last.index == index
+            && last.index.get() == index
         {
             return Ok(Some(last.term));
         }

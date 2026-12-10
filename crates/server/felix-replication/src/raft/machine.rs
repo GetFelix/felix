@@ -11,6 +11,7 @@
 //! ([`StreamSnapshot`]); a cache shard's is its projection as of the
 //! snapshot's last entry.
 
+use felix_storage::log::Index;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
@@ -279,7 +280,7 @@ fn carried_end(
     if carry || switched {
         return Ok(Some(end));
     }
-    let implied = index.map_or(0, offsets::after);
+    let implied = index.map_or(0, |index| offsets::after(Index::new(index)));
     if end != implied {
         return Err(invalid(format!(
             "a stream snapshot at entry {index:?} ends at offset {end}, which a fleet that has not finalized raft_snapshot_offsets reads as {implied}"
@@ -296,11 +297,14 @@ fn rule_after(log: &FrameStore, snapshots: &SnapshotStore, index: Option<u64>) -
     let Some(index) = index else {
         return Ok(false);
     };
-    if let Some(switched) = log.switched_after(index).map_err(io::Error::other)? {
+    if let Some(switched) = log
+        .switched_after(Index::new(index))
+        .map_err(io::Error::other)?
+    {
         return Ok(switched);
     }
     match (snapshots.covered_point(), log.empty_rule()) {
-        (Some((last, carried)), _) if last.index == index => Ok(carried.switched),
+        (Some((last, carried)), _) if last.index == Index::new(index) => Ok(carried.switched),
         // An empty log under a machine that applied entries it never held:
         // only tests build one. The log's own start is then the rule.
         (_, Some(switched)) => Ok(switched),
@@ -459,7 +463,10 @@ where
 
 fn point(id: &LogIdOf<ShardTypes>) -> LogPoint {
     let (term, index) = term_index(id);
-    LogPoint { term, index }
+    LogPoint {
+        term,
+        index: Index::new(index),
+    }
 }
 
 /// A snapshot's metadata as stored, in JSON.
@@ -529,7 +536,10 @@ async fn store(
     let stored = StoredSnapshot {
         last: meta.last_log_id.as_ref().map(|id| {
             let (term, index) = term_index(id);
-            SnapshotId { term, index }
+            SnapshotId {
+                term,
+                index: Index::new(index),
+            }
         }),
         meta: serde_json::to_vec(&StoredMeta::of(meta))
             .map_err(io::Error::other)?
@@ -546,7 +556,7 @@ pub(crate) fn base_snapshot(
     base: LogPoint,
     voters: &std::collections::BTreeSet<super::types::MemberId>,
 ) -> io::Result<StoredSnapshot> {
-    let at = Some((base.term, base.index));
+    let at = Some((base.term, base.index.get()));
     let meta = StoredMeta {
         last_applied: at,
         membership_at: at,
@@ -586,7 +596,7 @@ pub(crate) async fn gap_snapshot(
     carry_offsets: bool,
 ) -> io::Result<StoredSnapshot> {
     let label = dir.display().to_string();
-    let at = Some((gap_end.term, gap_end.index));
+    let at = Some((gap_end.term, gap_end.index.get()));
     let meta: Bytes = serde_json::to_vec(&StoredMeta {
         last_applied: at,
         membership_at: at,
@@ -616,7 +626,7 @@ pub(crate) async fn gap_snapshot(
                 id.index
             )));
         }
-        Some(id) => id.index + 1,
+        Some(id) => id.index.get() + 1,
         None => 0,
     };
     let data = stored.map(|stored| stored.data).unwrap_or_default();
@@ -673,8 +683,8 @@ async fn fold_through(
             )?;
         let mut reader = raft.reader();
         let mut next = from;
-        while next <= base.index {
-            let end = base.index.min(next.saturating_add(FOLD_READ - 1));
+        while next <= base.index.get() {
+            let end = base.index.get().min(next.saturating_add(FOLD_READ - 1));
             let entries = reader.try_get_log_entries(next..end + 1).await?;
             if entries.len() as u64 != end + 1 - next {
                 return Err(invalid(format!(
@@ -730,7 +740,7 @@ async fn fold_through(
         cuts,
         groups: groups.table().clone(),
         purge,
-        next_offset: carried_end(carry_offsets, switched, Some(gap_end.index), end)?,
+        next_offset: carried_end(carry_offsets, switched, Some(gap_end.index.get()), end)?,
         switched,
     }
     .encode())
@@ -741,7 +751,7 @@ async fn fold_through(
 /// the gap snapshot and one that keeps the base must agree on it.
 fn gap_end_offset(log: &FrameStore, base: Option<LogPoint>, gap_end: LogPoint) -> io::Result<u64> {
     let base = base.map(|base| base.index);
-    log.epoch_first_offset(base, gap_end.index + 1)
+    log.epoch_first_offset(base, gap_end.index.next())
         .map_err(io::Error::other)?
         .ok_or_else(|| {
             invalid(format!(
@@ -772,14 +782,17 @@ pub(crate) async fn replay_from_log(
     'fold: for _ in 0..3 {
         // The covered index is kept in memory: a resume the snapshot covers
         // is answered without reading the file.
-        if snapshots.covers().is_some_and(|id| id.index >= from) {
+        if snapshots
+            .covers()
+            .is_some_and(|id| id.index >= Index::new(from))
+        {
             return Ok(None);
         }
         let (start, data) = match snapshots.open_current().await? {
             Some(reader) => {
                 let start = match reader.last() {
-                    Some(id) if id.index >= from => return Ok(None),
-                    Some(id) => id.index + 1,
+                    Some(id) if id.index >= Index::new(from) => return Ok(None),
+                    Some(id) => id.index.get() + 1,
                     None => 0,
                 };
                 (start, read_snapshot_data(reader).await?)
@@ -963,7 +976,9 @@ impl Builder {
             // no longer holds `at` lost it to an install, which the fold
             // below finds.
             let held_end = match from <= at {
-                true => log.end_offset_of(at).map_err(io::Error::other)?,
+                true => log
+                    .end_offset_of(Index::new(at))
+                    .map_err(io::Error::other)?,
                 false => None,
             };
             let below_floor = log
@@ -1020,9 +1035,12 @@ impl Builder {
                 next = end + 1;
             }
             let held = log
-                .end_offset_of(at)
+                .end_offset_of(Index::new(at))
                 .map_err(io::Error::other)?
-                .zip(log.switched_after(at).map_err(io::Error::other)?);
+                .zip(
+                    log.switched_after(Index::new(at))
+                        .map_err(io::Error::other)?,
+                );
             match held {
                 Some((end, switched)) => break (state, groups, end, switched),
                 None if self.snapshots.current().await?.map(|now| now.last)
@@ -1196,7 +1214,9 @@ impl Machine {
     /// reads it from memory and not back from the segments.
     fn report_applied(&self) {
         if let Some(reader) = &self.reader {
-            reader.applied_below(self.state.last_applied.map_or(0, |id| id.index + 1));
+            reader.applied_below(Index::new(
+                self.state.last_applied.map_or(0, |id| id.index + 1),
+            ));
         }
     }
 
@@ -1480,7 +1500,7 @@ impl Machine {
                 }
                 debug_assert!(next_offset.is_some() || !switched, "FLSW carries its end");
                 let base = meta.last_log_id.map_or(0, |id| {
-                    next_offset.unwrap_or_else(|| offsets::after(id.index))
+                    next_offset.unwrap_or_else(|| offsets::after(Index::new(id.index)))
                 });
                 installed_end = Some(base);
                 installed_rule = switched;

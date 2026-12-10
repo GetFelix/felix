@@ -1,5 +1,6 @@
 //! Cutting a Raft copy back to a backup point.
 
+use crate::log::Index;
 use openraft::storage::RaftLogStorage;
 use tempfile::TempDir;
 
@@ -61,7 +62,10 @@ async fn a_cut_copy_vouches_for_exactly_the_entries_below_the_point() {
 async fn a_snapshot_past_the_point_refuses_the_cut() {
     let dir = committed_copy().await;
     let stored = StoredSnapshot {
-        last: Some(SnapshotId { term: 1, index: 7 }),
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(7),
+        }),
         meta: bytes::Bytes::new(),
         data: bytes::Bytes::new(),
     };
@@ -75,7 +79,10 @@ async fn a_snapshot_past_the_point_refuses_the_cut() {
 
     // One at or below the point's last entry is fine.
     let below = StoredSnapshot {
-        last: Some(SnapshotId { term: 1, index: 5 }),
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(5),
+        }),
         ..stored
     };
     snapshot::store_in(dir.path(), &below).expect("store");
@@ -234,7 +241,10 @@ async fn snapshotted_idle_copy(term: u64) -> TempDir {
     append_flushed(&mut raft, &entries).await;
     let snapshots = crate::raft_log::SnapshotStore::open(dir.path()).expect("snapshots");
     let stored = StoredSnapshot {
-        last: Some(SnapshotId { term, index: 5 }),
+        last: Some(SnapshotId {
+            term,
+            index: Index::new(5),
+        }),
         meta: bytes::Bytes::new(),
         data: bytes::Bytes::new(),
     };
@@ -305,14 +315,16 @@ async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
     };
     let dir = tempfile::tempdir().expect("dir");
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    log.reset_to_at_for_tests(4, 2).await.expect("reset");
-    log.append_for_tests(4, records(1), 1)
+    log.reset_to_at_for_tests(Index::new(4), 2)
+        .await
+        .expect("reset");
+    log.append_for_tests(Index::new(4), records(1), 1)
         .await
         .expect("entry 4");
-    log.append_batch_for_tests(5, records(2), 1)
+    log.append_batch_for_tests(Index::new(5), records(2), 1)
         .await
         .expect("batch");
-    log.append_for_tests(6, records(2), 1)
+    log.append_for_tests(Index::new(6), records(2), 1)
         .await
         .expect("entries 6, 7");
     log.close().await.expect("close");
@@ -329,9 +341,9 @@ async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
         .expect("restore");
 
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("reopen");
-    assert_eq!(log.tail_index_now(), 6);
-    assert_eq!(log.next_offset_after(5).expect("read"), Some(5));
-    assert_eq!(RaftStore::committed(&log).0, 6);
+    assert_eq!(log.tail_index_now(), Index::new(6));
+    assert_eq!(log.next_offset_after(Index::new(5)).expect("read"), Some(5));
+    assert_eq!(RaftStore::committed(&log).0, Index::new(6));
     log.close().await.expect("close");
 }
 
@@ -379,9 +391,9 @@ async fn a_point_at_an_epochs_first_offset_is_where_its_entry_starts() {
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     assert_eq!(
         log.index_at_point(100).expect("the epoch's first entry"),
-        100
+        Index::new(100)
     );
-    assert_eq!(log.index_at_point(102).expect("the end"), 102);
+    assert_eq!(log.index_at_point(102).expect("the end"), Index::new(102));
     log.close().await.expect("close");
     let err = restore_copy(dir.path(), "t/ns/raft/0", 100, None, broker_config(), None)
         .await
@@ -407,7 +419,10 @@ async fn a_refused_cut_writes_nothing_to_the_copy() {
     snapshot::store_in(
         dir.path(),
         &StoredSnapshot {
-            last: Some(SnapshotId { term: 1, index: 7 }),
+            last: Some(SnapshotId {
+                term: 1,
+                index: Index::new(7),
+            }),
             meta: bytes::Bytes::new(),
             data: bytes::Bytes::new(),
         },
@@ -484,9 +499,9 @@ async fn a_point_after_the_marker_keeps_the_blanks_that_end_at_it() {
         .await
         .unwrap_or_else(|err| panic!("restore at term {term}: {err}"));
         let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("reopen");
-        assert_eq!(log.tail_index_now(), 5, "term {term}");
+        assert_eq!(log.tail_index_now(), Index::new(5), "term {term}");
         assert_eq!(log.tail_offset_now(), 2, "term {term}");
-        assert_eq!(RaftStore::committed(&log).0, 5, "term {term}");
+        assert_eq!(RaftStore::committed(&log).0, Index::new(5), "term {term}");
         log.close().await.expect("close");
     }
     let dir = switched_copy().await;
@@ -514,7 +529,7 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
         data: bytes::Bytes::copy_from_slice(&[end]),
     };
     let dir = switched_copy().await;
-    snapshot::store_in(dir.path(), &stored(4, 2)).expect("store");
+    snapshot::store_in(dir.path(), &stored(Index::new(4), 2)).expect("store");
     restore_copy(
         dir.path(),
         "t/ns/raft/0",
@@ -527,7 +542,7 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
     .expect("restore");
 
     let dir = switched_copy().await;
-    snapshot::store_in(dir.path(), &stored(5, 3)).expect("store");
+    snapshot::store_in(dir.path(), &stored(Index::new(5), 3)).expect("store");
     let err = restore_copy(
         dir.path(),
         "t/ns/raft/0",

@@ -9,6 +9,7 @@ use openraft::entry::{Entry, EntryPayload, RaftEntry};
 use openraft::type_config::alias::CommittedLeaderIdOf;
 
 use super::{LogTypes, WrittenToken, generation_of, invalid, log_id, term_of};
+use crate::log::Index;
 use crate::log::{AppendRecord, CondPiece, LogRecord, Offset, RecordMark};
 
 /// How one user of the log stores what only it understands: its commands,
@@ -69,9 +70,9 @@ pub trait EntryCodec<C: RaftTypeConfig>: Send + Sync + 'static {
 /// or predates the Raft log, and is never an entry.
 pub(super) fn entry_from_record<C, K>(
     codec: &K,
-    index: u64,
+    index: Index,
     record: LogRecord,
-    first_index: u64,
+    first_index: Index,
 ) -> io::Result<C::Entry>
 where
     C: LogTypes,

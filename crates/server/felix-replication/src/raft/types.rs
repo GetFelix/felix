@@ -1,6 +1,7 @@
 //! What names a group and a member, and the openraft type config every
 //! shard group shares.
 
+use felix_storage::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
@@ -376,8 +377,8 @@ impl Applied {
     /// offsets are its indexes.
     pub(crate) fn of_index(index: u64) -> Self {
         Self {
-            base: super::offsets::at(index),
-            end: super::offsets::after(index),
+            base: super::offsets::at(Index::new(index)),
+            end: super::offsets::after(Index::new(index)),
         }
     }
 }

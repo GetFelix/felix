@@ -1,6 +1,7 @@
 //! A broker's re-form report: the voter sets of every membership of the
 //! group's epoch, from log entries and from the snapshot.
 
+use crate::log::Index;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
@@ -86,7 +87,7 @@ fn snapshot_holding(dir: &Path, last: u64, index: u64, joint: &[&[u64]]) {
     let stored = StoredSnapshot {
         last: Some(SnapshotId {
             term: 1,
-            index: last,
+            index: Index::new(last),
         }),
         meta: Bytes::from(serde_json::to_vec(&(index, joint)).expect("meta")),
         data: Bytes::new(),
@@ -187,7 +188,10 @@ async fn a_membership_that_does_not_decode_fails_the_report() {
     let raft = write(dir.path(), &[]).await;
     raft.frame_store().close().await.expect("close");
     let stored = StoredSnapshot {
-        last: Some(SnapshotId { term: 1, index: 1 }),
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(1),
+        }),
         meta: Bytes::from_static(b"not json"),
         data: Bytes::new(),
     };

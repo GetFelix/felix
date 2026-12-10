@@ -11,6 +11,7 @@
 //! Built only with the `sim` feature; CI runs it in the coverage job
 //! (`--all-features`).
 
+use crate::log::Index;
 use std::future::Future;
 
 use openraft::type_config::alias::VoteOf;
@@ -67,7 +68,10 @@ fn entries(range: std::ops::Range<u64>) -> Vec<TestEntry> {
 
 pub(super) fn snapshot(term: u64, index: u64) -> StoredSnapshot {
     StoredSnapshot {
-        last: Some(SnapshotId { term, index }),
+        last: Some(SnapshotId {
+            term,
+            index: Index::new(index),
+        }),
         meta: bytes::Bytes::from_static(b"meta"),
         data: bytes::Bytes::from(format!("state through {index}").repeat(40)),
     }
@@ -213,11 +217,14 @@ async fn reopen(sim: &Sim, kept: &Kept, at: &str) -> (Store, Vec<TestEntry>) {
     let vote = store.reader().read_vote().await.expect("vote");
     assert!(vote >= kept.vote, "{at}: the vote went down to {vote:?}");
     let covered = store.snapshots().covers().map(|last| last.index);
-    assert!(covered >= kept.snapshot, "{at}: the snapshot went back");
+    assert!(
+        covered >= kept.snapshot.map(Index::new),
+        "{at}: the snapshot went back"
+    );
     let state = log.log_state().await.expect("state");
     let purged = state.last_purged_log_id.map(|id| id.index);
     assert!(
-        purged.is_none() || purged <= covered,
+        purged.is_none() || purged <= covered.map(Index::get),
         "{at}: the log starts after its snapshot: purged {purged:?}, snapshot {covered:?}"
     );
     let found = all(&log).await.expect("read");
@@ -231,7 +238,7 @@ async fn reopen(sim: &Sim, kept: &Kept, at: &str) -> (Store, Vec<TestEntry>) {
         );
     }
     for entry in &kept.flushed {
-        if Some(entry.log_id.index) > covered {
+        if Some(entry.log_id.index) > covered.map(Index::get) {
             assert!(
                 found.contains(entry),
                 "{at}: flushed entry {} is gone",
@@ -616,7 +623,7 @@ async fn a_follower_installs(inside: bool) -> [usize; 4] {
             .map(|id| id.index);
         for entry in &found {
             let index = Some(entry.log_id.index);
-            let applies = index > covered && index <= committed;
+            let applies = index > covered.map(Index::get) && index <= committed;
             assert!(
                 !applies || !written[COMMITTED + 1..].contains(entry),
                 "{at}: a restart would apply {} of the unconfirmed tail",

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::{File, OpenOptions};
 use crate::io::{preallocate, sync_data, sync_dir, write_at};
-use crate::log::Offset;
+use crate::log::{Index, Offset};
 use crate::segment::format::INDEX_HEADER_LEN;
 use crate::segment::frame::index::{FRAME_INDEX_ENTRY_LEN, FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::scan::FrameScan;
@@ -35,7 +35,7 @@ pub struct FrameWriter {
     index_end: Option<u64>,
     size: u64,
     synced: u64,
-    next_index: u64,
+    next_index: Index,
     next_offset: Offset,
     last_generation: Option<u64>,
     poisoned: Option<String>,
@@ -265,7 +265,7 @@ impl FrameWriter {
     }
 
     /// The Raft index the next frame must have.
-    pub fn next_index(&self) -> u64 {
+    pub fn next_index(&self) -> Index {
         self.next_index
     }
 
@@ -314,7 +314,7 @@ impl FrameWriter {
             if generation.is_some_and(|last| frame.generation() < last) {
                 return Err(StorageError::Unsupported("frame generation fell"));
             }
-            index += 1;
+            index = index.next();
             offset = frame.end_offset().ok_or_else(|| {
                 StorageError::Unsupported("frame offsets run past the largest offset")
             })?;

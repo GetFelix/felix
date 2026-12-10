@@ -31,6 +31,7 @@ use felix_common::random::{HashMap, HashSet};
 use tokio::sync::watch;
 
 use super::{ShardMarks, VoteMark, log_below};
+use crate::log::Index;
 use crate::raft_log::{LogPoint, LogPositions, state_file};
 use crate::run_state::witness;
 use crate::{StorageId, metrics_names};
@@ -1290,7 +1291,7 @@ fn encode_frame(sequence: u64, records: &[(&Arc<str>, &ShardMarks)]) -> io::Resu
         }
         if let Some(point) = marks.log {
             body.extend_from_slice(&point.term.to_be_bytes());
-            body.extend_from_slice(&point.index.to_be_bytes());
+            body.extend_from_slice(&point.index.get().to_be_bytes());
         }
     }
     if body.len() > MAX_BODY {
@@ -1351,7 +1352,7 @@ fn decode_frame(bytes: &[u8]) -> Option<Frame> {
         let log = if flags & FLAG_LOG != 0 {
             Some(LogPoint {
                 term: at.u64()?,
-                index: at.u64()?,
+                index: Index::new(at.u64()?),
             })
         } else {
             None

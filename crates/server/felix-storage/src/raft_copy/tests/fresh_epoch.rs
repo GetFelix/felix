@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::disk_log::layout::KEPT_DIR;
+use crate::log::Index;
 use crate::raft_log::RaftLog;
 use crate::raft_log::reserved;
 use crate::raft_log::tests::writes::append;
@@ -142,7 +143,7 @@ async fn a_spent_stop_marker_is_not_a_stop() {
 async fn a_reservation_or_a_kept_copy_is_refused() {
     let root = Root::new();
     let dir = opened_once(&root).await;
-    reserved::store(&dir, reserved::STEP).expect("reserve");
+    reserved::store(&dir, Index::new(reserved::STEP)).expect("reserve");
     assert!(matches!(write(&dir, 1), FreshEpoch::Refused(_)));
     assert_eq!(group_epoch(&dir).expect("read"), None);
 
@@ -277,16 +278,16 @@ async fn an_abandoned_copy_starts_at_the_first_index() {
         .expect("due")
     );
     assert!(start_abandoned(&root, &dir, copy).await.expect("start"));
-    assert!(reserved::load(&dir).expect("reserved") >= Some(ABANDONED_AT - 1));
+    assert!(reserved::load(&dir).expect("reserved") >= Some(Index::new(ABANDONED_AT - 1)));
     let held =
         crate::raft_log::held::read(&dir, LABEL, config().index_spacing_bytes).expect("held");
-    assert_eq!(held.purged, Some(ABANDONED_AT - 1));
+    assert_eq!(held.purged, Some(Index::new(ABANDONED_AT - 1)));
     assert_eq!(held.last_record, None);
     assert_eq!(
         crate::raft_log::frame_store::saved_committed(&dir)
             .expect("commit")
             .0,
-        ABANDONED_AT
+        Index::new(ABANDONED_AT)
     );
     assert!(started_in(&dir, 1).expect("started"));
     // Started once: a second call, as after a crash past the start, leaves it.
@@ -369,7 +370,7 @@ async fn an_abandon_start_cut_at_any_step_finishes_when_run_again() {
             crate::raft_log::frame_store::saved_committed(&dir)
                 .expect("commit")
                 .0,
-            ABANDONED_AT
+            Index::new(ABANDONED_AT)
         );
         assert!(started_in(&dir, 1).expect("started"));
         cut_at += 1;

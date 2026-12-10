@@ -6,6 +6,7 @@
 //! change on every heartbeat answer and would wake every waiter. See
 //! `docs/per-shard-raft.md`, "Reads" and "Acknowledging a write".
 
+use felix_storage::log::Index;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -278,7 +279,7 @@ impl Commits {
         }
         // Everything below is in offsets: the entry's base offset, and
         // where the offsets it takes end.
-        let index = self.base_of(at.index);
+        let index = self.base_of(at.index.get());
         // The marker switches itself, so it takes no offset.
         self.switched |= holds == Holds::Marker;
         self.advance(at, offsets::taken(holds, self.switched));
@@ -348,7 +349,7 @@ impl Commits {
         {
             return;
         }
-        self.end = self.base_of(at.index);
+        self.end = self.base_of(at.index.get());
         if self
             .starts
             .back()
@@ -397,20 +398,23 @@ impl Commits {
         // with its first offset at its first index. A member that resumes
         // anywhere else does so from a snapshot, with `applied` set.
         match self.applied {
-            None => self.end.max(offsets::genesis_offset(index)),
+            None => self.end.max(offsets::genesis_offset(Index::new(index))),
             Some(_) => self.end,
         }
     }
 
     /// The term of the entry at `index`, once it is applied.
     pub(crate) fn term_of_entry(&self, index: u64) -> TermAt {
-        if self.applied.is_none_or(|applied| applied.index < index) {
+        if self
+            .applied
+            .is_none_or(|applied| applied.index < Index::new(index))
+        {
             return TermAt::Pending;
         }
         self.starts
             .iter()
             .rev()
-            .find(|(start, _)| start.index <= index)
+            .find(|(start, _)| start.index <= Index::new(index))
             .map_or(TermAt::Forgotten, |(start, _)| TermAt::Term(start.term))
     }
 

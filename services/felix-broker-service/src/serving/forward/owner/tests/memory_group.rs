@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::test_support::memory_groups::set_raft_without_groups;
+use felix_storage::log::Index;
 
 #[tokio::test]
 async fn a_forward_to_an_in_memory_shard_without_a_group_is_refused() {
@@ -149,7 +150,11 @@ async fn a_forward_to_an_engine_served_in_memory_shard_lands_in_its_group() {
         matches!(answer, InternalMessage::ForwardPublishOk(_)),
         "a forward to an engine-served shard was not acknowledged: {answer:?}"
     );
-    assert_eq!(probe(&runtime).await, before + 2, "the group missed it");
+    assert_eq!(
+        probe(&runtime).await,
+        Index::new(before.get() + 2),
+        "the group missed it"
+    );
 }
 
 /// **A forwarded write to an in-memory shard whose lease has lapsed is
@@ -263,7 +268,7 @@ async fn a_forward_to_an_in_memory_shard_whose_lease_lapsed_is_refused() {
     lease.renew();
     assert_eq!(
         probe(&runtime).await,
-        before + 1,
+        Index::new(before.get() + 1),
         "the refused write landed"
     );
 }

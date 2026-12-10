@@ -1,3 +1,4 @@
+use crate::log::Index;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -20,7 +21,7 @@ pub(super) fn data(index: u64, base_offset: Offset, count: u64) -> Frame {
     Frame {
         switched: false,
         kind: FrameKind::Data { producer: None },
-        index,
+        index: Index::new(index),
         generation: 2,
         base_offset,
         body: FrameBody::Records(
@@ -35,7 +36,7 @@ pub(super) fn blank(index: u64, base_offset: Offset) -> Frame {
     Frame {
         switched: false,
         kind: FrameKind::Blank,
-        index,
+        index: Index::new(index),
         generation: 2,
         base_offset,
         body: FrameBody::Opaque(Bytes::new()),
@@ -46,7 +47,7 @@ pub(super) fn segment_header(first_index: u64, base_offset: Offset) -> FrameSegm
     FrameSegmentHeader {
         switched: false,
         base_offset,
-        first_index,
+        first_index: Index::new(first_index),
         created_at_micros: 7,
     }
 }
@@ -102,7 +103,7 @@ fn every_kind_of_frame_round_trips() {
     let opaque = |kind| Frame {
         switched: false,
         kind,
-        index: 9,
+        index: Index::new(9),
         generation: 4,
         base_offset: 30,
         body: FrameBody::Opaque(Bytes::from_static(b"engine bytes")),

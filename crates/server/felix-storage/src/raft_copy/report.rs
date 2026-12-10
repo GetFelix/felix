@@ -14,6 +14,7 @@ use bytes::Bytes;
 
 use super::reform::{CopyRead, read_copies};
 use super::vouch::BrokerReport;
+use crate::log::Index;
 use crate::raft_log::{held, snapshot};
 
 /// The voter sets of one membership: one, or both halves of a joint one,
@@ -121,7 +122,7 @@ fn epoch_memberships<B>(
         && stored
             .as_ref()
             .and_then(|stored| stored.last)
-            .is_none_or(|last| last.index < purged)
+            .is_none_or(|last| last.index.get() < purged)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -135,7 +136,10 @@ fn epoch_memberships<B>(
         out.push((index, sets));
     }
     let from = read.purged.map_or(first, |purged| first.max(purged + 1));
-    for (index, payload) in held::memberships(&read.path, &label, index_spacing_bytes, from)? {
+    for (index, payload) in
+        held::memberships(&read.path, &label, index_spacing_bytes, Index::new(from))?
+    {
+        let index = index.get();
         out.push((index, decode(reader, &payload, index, &label)?));
     }
     Ok(Some(out))

@@ -6,6 +6,7 @@
 //! before anything is sized from it. The layout is in
 //! `docs/internal-protocol.md`, "Raft messages".
 
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 use std::io;
 use std::time::Duration;
@@ -309,7 +310,7 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
         Request::Written { from, at } => {
             put_member(&mut buf, from)?;
             buf.put_u64(at.term);
-            buf.put_u64(at.index);
+            buf.put_u64(at.index.get());
         }
         Request::BasePull {
             from,
@@ -443,7 +444,10 @@ pub(crate) fn decode_request(mut buf: Bytes) -> io::Result<RaftRequest> {
             let index = take_u64(&mut buf)?;
             Request::Written {
                 from,
-                at: LogPoint { term, index },
+                at: LogPoint {
+                    term,
+                    index: Index::new(index),
+                },
             }
         }
         READ_INDEX => Request::ReadIndex,

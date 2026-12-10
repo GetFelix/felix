@@ -1,6 +1,7 @@
 //! Consumer groups on this broker's Raft stream shards: the
 //! [`GroupConsensus`] the broker's [`RaftGroups`] reader runs over.
 
+use felix_storage::log::Index;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -139,7 +140,7 @@ fn proposed_of(written: Written) -> Proposed {
         // not landed past offset 0.
         index: written
             .index
-            .or_else(|| felix_replication::raft::entry_below_offset(written.end))
+            .or_else(|| felix_replication::raft::entry_below_offset(written.end).map(Index::get))
             .unwrap_or(0),
         end: written.end,
     }

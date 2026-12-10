@@ -32,6 +32,7 @@ use super::wire::WireStart;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{crash_point, durable_mark};
+use crate::log::Index;
 use crate::log::LogConfig;
 use crate::raft_log::snapshot::{SnapshotId, StoredSnapshot};
 use crate::raft_log::{
@@ -279,7 +280,7 @@ impl CopyRoot {
         let mark = match role {
             Role::Voter => base.base_last.map(|last| LogPoint {
                 term: last.term,
-                index: last.index,
+                index: Index::new(last.index),
             }),
             Role::Learner => None,
         };
@@ -377,13 +378,13 @@ pub(super) async fn start_with(
     // Before the first append, so an offset below the first index is never
     // given out again (#2640).
     if let Some(top) = gap_end
-        && reserved::load(dir)? < Some(top)
+        && reserved::load(dir)? < Some(Index::new(top))
     {
-        reserved::store(dir, top)?;
+        reserved::store(dir, Index::new(top))?;
         step()?;
     }
     let held = held::read(dir, &label, index_spacing_bytes)?;
-    let record_last = held.last_record.map(|(index, _)| index);
+    let record_last = held.last_record.map(|(index, _)| index.get());
     let base_last = base.base_last.map(|last| last.index);
     match start.role {
         Role::Learner => {
@@ -398,8 +399,8 @@ pub(super) async fn start_with(
             // An empty learner must not claim a commit: it would count
             // entries it lacks once it opens. Checked on its own so a start
             // cut right after the emptying still clears it when run again.
-            if (!keeps || held.last.is_none()) && super::commit_id::load(dir)?.0 > 0 {
-                super::commit_id::store(dir, 0, 0)?;
+            if (!keeps || held.last.is_none()) && super::commit_id::load(dir)?.0 > Index::ZERO {
+                super::commit_id::store(dir, Index::ZERO, 0)?;
                 step()?;
             }
         }
@@ -409,7 +410,7 @@ pub(super) async fn start_with(
             // Both logs' claims count: the voter's own log is replaced too.
             // A kept directory is read whole before anything here is touched,
             // so a missing or damaged one fails with the voter's log intact.
-            let (mut commit, _) = super::commit_id::load(dir)?;
+            let mut commit = super::commit_id::load(dir)?.0.get();
             if let Some(kept) = &start.kept {
                 if !crate::fs::try_exists(kept)? {
                     return Err(invalid(format!(
@@ -427,7 +428,7 @@ pub(super) async fn start_with(
                         kept.display()
                     )));
                 }
-                commit = commit.max(super::commit_id::load(kept)?.0);
+                commit = commit.max(super::commit_id::load(kept)?.0.get());
             }
             if commit > base.first_index && !start.accept_loss.accepts() {
                 return Err(invalid(format!(
@@ -441,9 +442,9 @@ pub(super) async fn start_with(
                 // Rebuilding drops what either log holds past the base. The
                 // own log's commit counts only for records it holds there:
                 // a rerun finds its commit at the first index, over the base.
-                let (own, _) = super::commit_id::load(dir)?;
+                let own = super::commit_id::load(dir)?.0.get();
                 let own = if record_last > base_last { own } else { 0 };
-                let kept_commit = super::commit_id::load(kept)?.0;
+                let kept_commit = super::commit_id::load(kept)?.0.get();
                 commit = own.max(kept_commit);
                 if commit > base.base_end() && !start.accept_loss.accepts() {
                     return Err(invalid(format!(
@@ -455,7 +456,7 @@ pub(super) async fn start_with(
                 copy_kept(kept, dir, &step)?;
                 record_last = held::read(dir, &label, index_spacing_bytes)?
                     .last_record
-                    .map(|(index, _)| index);
+                    .map(|(index, _)| index.get());
             }
             if record_last > base_last {
                 // A committed record past the base is acknowledged; cutting
@@ -469,10 +470,10 @@ pub(super) async fn start_with(
                 }
                 // An open refuses to cut below its commit; this one is the
                 // loss just accepted. A kept copy's was zeroed already.
-                if super::commit_id::load(dir)?.0 > base.base_end() {
+                if super::commit_id::load(dir)?.0.get() > base.base_end() {
                     let term = base.base_last.map_or(0, |last| last.term);
                     let generation = crate::raft_log::generation_of(term)?;
-                    super::commit_id::store(dir, base.base_end(), generation)?;
+                    super::commit_id::store(dir, Index::new(base.base_end()), generation)?;
                     step()?;
                 }
                 lock = cut_to(dir, &label, config, base.base_end(), lock).await?;
@@ -485,7 +486,9 @@ pub(super) async fn start_with(
                     generation.and_then(crate::raft_log::term_of_generation),
                 )
             });
-            let want = base.base_last.map(|last| (last.index, Some(last.term)));
+            let want = base
+                .base_last
+                .map(|last| (Index::new(last.index), Some(last.term)));
             if last != want {
                 return Err(invalid(format!(
                     "{label}: the log ends at {last:?}, the base at {want:?}"
@@ -498,11 +501,11 @@ pub(super) async fn start_with(
             let tail;
             (tail, lock) = tail_of(dir, &label, config, lock).await?;
             if tail > base.base_end() {
-                let (commit, _) = super::commit_id::load(dir)?;
+                let commit = super::commit_id::load(dir)?.0.get();
                 if commit > base.base_end() {
                     let term = base.base_last.map_or(0, |last| last.term);
                     let generation = crate::raft_log::generation_of(term)?;
-                    super::commit_id::store(dir, base.base_end(), generation)?;
+                    super::commit_id::store(dir, Index::new(base.base_end()), generation)?;
                     step()?;
                 }
                 lock = cut_to(dir, &label, config, base.base_end(), lock).await?;
@@ -522,13 +525,17 @@ pub(super) async fn start_with(
     let (folded, gap_end_at) = match (start.role, gap_end) {
         (Role::Voter, Some(index)) => {
             let term = base.base_last.map_or(0, |last| last.term);
-            let at = LogPoint { term, index };
+            let at = LogPoint {
+                term,
+                index: Index::new(index),
+            };
             let base_last = base.base_last.map(|last| LogPoint {
                 term: last.term,
-                index: last.index,
+                index: Index::new(last.index),
             });
             let log = open_under(dir, &label, config, lock)?;
-            let end = log.epoch_first_offset(base_last.map(|last| last.index), index + 1);
+            let end =
+                log.epoch_first_offset(base_last.map(|last| last.index), Index::new(index + 1));
             let switched = log.epoch_switched(base_last.map(|last| last.index));
             let folded = match fold {
                 Some(fold) => Some(fold.fold(dir, &log, base_last, at).await),
@@ -544,7 +551,11 @@ pub(super) async fn start_with(
             let switched = switched.map_err(io::Error::other)?.ok_or_else(gone)?;
             let folded = folded.transpose()?;
             if let Some(folded) = &folded
-                && folded.last != Some(SnapshotId { term, index })
+                && folded.last
+                    != Some(SnapshotId {
+                        term,
+                        index: Index::new(index),
+                    })
             {
                 return Err(invalid(format!(
                     "{label}: the snapshot folded for the gap's end {index} is at {:?}",
@@ -568,15 +579,18 @@ pub(super) async fn start_with(
         crate::raft_log::snapshot::store_in(
             dir,
             &folded.unwrap_or_else(|| StoredSnapshot {
-                last: Some(SnapshotId { term, index }),
+                last: Some(SnapshotId {
+                    term,
+                    index: Index::new(index),
+                }),
                 meta: start.meta.clone(),
                 data: start.data.clone(),
             }),
         )?;
         step()?;
-        crate::raft_log::store_purged(dir, index, generation, end, switched)?;
+        crate::raft_log::store_purged(dir, Index::new(index), generation, end, switched)?;
         step()?;
-        super::commit_id::store(dir, base.first_index, generation)?;
+        super::commit_id::store(dir, Index::new(base.first_index), generation)?;
         step()?;
         // A voter that never voted (a restored or wiped copy) would
         // campaign at term 1, at or below the base's last term, and openraft
@@ -601,14 +615,14 @@ pub(super) fn check_started(dir: &Path, start: &Start) -> io::Result<()> {
     };
     let label = dir.display();
     if let Some(top) = base.first_index.checked_sub(1)
-        && reserved::load(dir)? < Some(top)
+        && reserved::load(dir)? < Some(Index::new(top))
     {
         return Err(invalid(format!(
             "{label}: started without a reservation through {top}"
         )));
     }
     if start.role == Role::Voter {
-        let (commit, _) = super::commit_id::load(dir)?;
+        let commit = super::commit_id::load(dir)?.0.get();
         if commit < base.base_end() {
             return Err(invalid(format!(
                 "{label}: started with a saved commit of {commit}, below the base's end {}",
@@ -625,6 +639,7 @@ fn in_a_gap(held: &held::Held, epoch: &EpochFile) -> bool {
     let (Some(lowest), Some((last, _))) = (held.lowest, held.last_record) else {
         return false;
     };
+    let (lowest, last) = (lowest.get(), last.get());
     epoch.bases.iter().any(|base| {
         base.base_end() < base.first_index && lowest < base.first_index && last >= base.base_end()
     })
@@ -643,10 +658,13 @@ fn prefix_matches(
     let (Some(lowest), Some((last, _))) = (held.lowest, held.last_record) else {
         return Ok(true);
     };
+    let (lowest, last) = (lowest.get(), last.get());
     let term_at = |index: u64| -> io::Result<Option<u64>> {
-        Ok(held::generation_at(dir, label, index_spacing_bytes, index)?
-            .flatten()
-            .and_then(crate::raft_log::term_of_generation))
+        Ok(
+            held::generation_at(dir, label, index_spacing_bytes, Index::new(index))?
+                .flatten()
+                .and_then(crate::raft_log::term_of_generation),
+        )
     };
     let base_term = |index: u64| {
         base_terms
@@ -727,7 +745,7 @@ pub(super) fn copy_kept(
             dir.display()
         )));
     }
-    super::commit_id::store(dir, 0, 0)?;
+    super::commit_id::store(dir, Index::ZERO, 0)?;
     empty_log(dir)?;
     step()?;
     // The kept log's forgotten batches and floor come with its records.
@@ -795,7 +813,7 @@ pub fn adopt_staged(
             super::staging::discard(dir)?;
             return Ok(false);
         }
-        super::commit_id::store(dir, 0, 0)?;
+        super::commit_id::store(dir, Index::ZERO, 0)?;
         empty_log(dir)?;
         step()?;
         let file = crate::fs::File::create(&marker)?;
@@ -926,7 +944,7 @@ async fn tail_of(
     // entry need not take one offset.
     let tail = RaftStore::tail_index(&log).await.map_err(io::Error::other);
     let lock = close_keeping(&log, dir).await?;
-    Ok((tail?, lock))
+    Ok((tail?.get(), lock))
 }
 
 /// Cut every record at or after `end` from `dir`'s log.
@@ -940,13 +958,13 @@ async fn cut_to(
     // An earlier re-form's purged id hides the base on a frame log, and a
     // cut cannot reach below it. The start stores its own after the cut.
     if let Some(purged) = crate::raft_log::purged_point(dir)?
-        && purged.index >= end
+        && purged.index.get() >= end
     {
         state_file::remove(dir, crate::raft_log::purged::FILE_NAME)?;
         crate::io::sync_dir(dir)?;
     }
     let log = open_under(dir, label, config, lock)?;
-    let cut = RaftStore::truncate(&log, end)
+    let cut = RaftStore::truncate(&log, Index::new(end))
         .await
         .map_err(io::Error::other);
     let lock = close_keeping(&log, dir).await?;

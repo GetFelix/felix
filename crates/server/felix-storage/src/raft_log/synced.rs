@@ -8,12 +8,12 @@ use std::collections::VecDeque;
 
 use super::RaftStore;
 use super::{LogPoint, Shared};
-use crate::log::Offset;
+use crate::log::Index;
 
 pub(super) struct Synced {
     /// Appends their sync has not covered yet, oldest first: the durable
     /// bound each needs and its last entry.
-    waiting: parking_lot::Mutex<VecDeque<(Offset, LogPoint)>>,
+    waiting: parking_lot::Mutex<VecDeque<(Index, LogPoint)>>,
     /// The log tells this log of its syncs. Without it, appends go through
     /// the flush queue.
     pub(super) told: bool,
@@ -31,7 +31,7 @@ impl Synced {
 impl<K, S: RaftStore> Shared<K, S> {
     /// Raise `flushed` to `last` once the log's own syncs cover `target`,
     /// after every append handed here before it.
-    pub(super) fn raise_when_synced(&self, target: Offset, last: LogPoint) {
+    pub(super) fn raise_when_synced(&self, target: Index, last: LogPoint) {
         let mut waiting = self.synced.waiting.lock();
         waiting.push_back((target, last));
         self.settle_synced(waiting);
@@ -63,10 +63,7 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// the positions watch take (the durable watch, the failure mutex),
     /// none of which is held across a call into this. It never calls back
     /// into the log: a failure `synced_now` reports has already stopped it.
-    fn settle_synced(
-        &self,
-        mut waiting: parking_lot::MutexGuard<'_, VecDeque<(Offset, LogPoint)>>,
-    ) {
+    fn settle_synced(&self, mut waiting: parking_lot::MutexGuard<'_, VecDeque<(Index, LogPoint)>>) {
         let mut newest = None;
         while let Some(&(target, last)) = waiting.front() {
             match self.log.synced_now(target) {

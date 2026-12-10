@@ -21,7 +21,7 @@ use std::io;
 use std::path::Path;
 
 use super::{invalid, state_file};
-use crate::log::Offset;
+use crate::log::{Index, Offset};
 
 /// `"FLPG"`.
 const MAGIC: u32 = 0x464C_5047;
@@ -40,7 +40,7 @@ pub(crate) const FILE_NAME: &str = "raft-purged";
 /// term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Purged {
-    pub(super) index: Offset,
+    pub(super) index: Index,
     pub(super) generation: u64,
     /// The offset after the entry, when it is not `index + 1`. Build with
     /// [`Purged::ending_at`] so one end has one spelling.
@@ -52,11 +52,11 @@ pub(super) struct Purged {
 impl Purged {
     /// The purged id at `index` whose entry ends at offset `end`, with
     /// `switched` when the entry after it comes after the offset-rule marker.
-    pub(super) fn ending_at(index: Offset, generation: u64, end: Offset, switched: bool) -> Self {
+    pub(super) fn ending_at(index: Index, generation: u64, end: Offset, switched: bool) -> Self {
         Self {
             index,
             generation,
-            end: (switched || end != index.saturating_add(1)).then_some(end),
+            end: (switched || end != index.saturating_next().get()).then_some(end),
             switched,
         }
     }
@@ -64,7 +64,7 @@ impl Purged {
     /// The offset after the purged entry, where a log emptied by the purge
     /// starts.
     pub(super) fn end(&self) -> Offset {
-        self.end.unwrap_or(self.index.saturating_add(1))
+        self.end.unwrap_or(self.index.saturating_next().get())
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
@@ -76,7 +76,7 @@ impl Purged {
         let mut out = vec![0u8; len];
         out[0..4].copy_from_slice(&MAGIC.to_be_bytes());
         out[4..6].copy_from_slice(&version.to_be_bytes());
-        out[8..16].copy_from_slice(&self.index.to_be_bytes());
+        out[8..16].copy_from_slice(&self.index.get().to_be_bytes());
         out[16..24].copy_from_slice(&self.generation.to_be_bytes());
         if let Some(end) = self.end {
             out[24..32].copy_from_slice(&end.to_be_bytes());
@@ -108,7 +108,7 @@ impl Purged {
         if crate::segment::format::crc32(&[&bytes[..len - 4]]) != crc {
             return None;
         }
-        let index = u64::from_be_bytes(bytes[8..16].try_into().ok()?);
+        let index = Index::new(u64::from_be_bytes(bytes[8..16].try_into().ok()?));
         let generation = u64::from_be_bytes(bytes[16..24].try_into().ok()?);
         let end = match version {
             VERSION => None,
@@ -116,7 +116,7 @@ impl Purged {
                 let end = u64::from_be_bytes(bytes[24..32].try_into().ok()?);
                 // An end that is index + 1 is written as version 1 unless
                 // the id is switched.
-                if version == VERSION_END && end == index.saturating_add(1) {
+                if version == VERSION_END && end == index.saturating_next().get() {
                     return None;
                 }
                 Some(end)
