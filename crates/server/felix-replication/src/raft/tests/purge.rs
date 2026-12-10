@@ -291,7 +291,7 @@ async fn a_read_bound_is_where_the_committed_entry_ends_in_the_log() {
     // Past the log, or below it with nothing applied there: no bound.
     assert_eq!(end_after(&log, &none, 20), None);
     assert_eq!(end_after(&log, &none, 3), None);
-    let applied = Commits::resumed(Some(LogPoint { term: 1, index: 13 }), 8);
+    let applied = Commits::resumed(Some(LogPoint { term: 1, index: 13 }), 8, false);
     assert_eq!(end_after(&log, &applied, 3), Some(8));
     log.close().await.expect("close");
 }
@@ -646,13 +646,31 @@ async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
     log.close().await.expect("close");
 }
 
+/// **A conditional batch expects the entry its offset follows, found
+/// through the log.** Entries 10 to 13 hold offsets 4 to 7, so a batch
+/// expected at 8 follows entry 13; one below the offset, entry 7, would
+/// refuse every conditional on this log. Past the log's end each entry not
+/// yet in it counts one offset; below it nothing can match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conditional_batch_expects_the_entry_its_offset_follows() {
+    use crate::raft::propose::expected_last;
+    let dir = tempfile::tempdir().expect("dir");
+    let log = behind_its_indexes(dir.path()).await;
+    let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
+    assert_eq!(log.next_position(), (14, 8));
+    assert_eq!(expected_last(3, 8, log.next_position()), at(3, 13));
+    assert_eq!(expected_last(3, 10, log.next_position()), at(3, 15));
+    assert_eq!(expected_last(3, 6, log.next_position()), at(0, 0));
+    log.close().await.expect("close");
+}
+
 /// **A re-form's gap snapshot ends where the epoch's first entry starts.**
 /// The base's entries 10 to 13 hold offsets 4 to 7, and the gap runs from
-/// index 14 to 19, one offset each, so the epoch starts at offset 14, as
-/// the frame log derives it. One past the gap end's index, 20, would have
-/// a member that installs the snapshot count past records the base's
-/// holders never wrote. A fleet that has not finalized snapshot offsets
-/// would read the older layout that way, so it refuses the fold.
+/// index 14 to 19, one offset each, which ends at 14. The epoch starts no
+/// lower than its first index, so at offset 20, as the frame log derives
+/// it, and a member that installs the snapshot agrees with the base's
+/// holders. That is also where the older layout reads it, so a fleet that
+/// has not finalized snapshot offsets folds it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gap_snapshot_ends_where_the_epoch_starts() {
     use felix_storage::raft_log::{LogPoint, SnapshotId, SnapshotStore, StoredSnapshot};
@@ -684,7 +702,65 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
     };
     let folded = fold(true).await.expect("fold");
     let snapshot = StreamSnapshot::decode(&folded.data).expect("decode");
-    assert_eq!(snapshot.end_after(19), 14);
-    assert!(fold(false).await.is_err(), "the older layout would read 20");
+    assert_eq!(snapshot.end_after(19), 20);
+    let older = fold(false).await.expect("the older layout reads 20 too");
+    let older = StreamSnapshot::decode(&older.data).expect("decode");
+    assert_eq!(older.end_after(19), 20);
+    log.close().await.expect("close");
+}
+
+/// A switched (FLSW) snapshot ending at `next_offset`.
+fn switched_snapshot(next_offset: u64) -> Bytes {
+    StreamSnapshot {
+        next_offset: Some(next_offset),
+        switched: true,
+        ..StreamSnapshot::default()
+    }
+    .encode()
+}
+
+/// **An install past the marker resets the commit table by index, and a
+/// snapshot built over it says it is switched.** Entries 4 and 5 are blanks
+/// that took no offset, so the snapshot at 5 ends at the same offset as the
+/// one at 3. Compared by end, the table would stay at entry 3 and openraft
+/// would apply 4 and 5 again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_install_past_the_marker_at_the_same_end_moves_the_table_on() {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = open_log(dir.path(), "m", 0, log_config());
+    // Read as a stream group reads its store, so the stored snapshot's
+    // rule is known to the builder.
+    let snapshots = felix_storage::raft_log::SnapshotStore::open_reading_ends(
+        dir.path(),
+        crate::raft::stream_snapshot_end,
+    )
+    .expect("store");
+    let opened = Machine::open(snapshots, ShardKind::Stream, Some(&log), None)
+        .await
+        .expect("open");
+    let (mut machine, commits) = (opened.machine, opened.commits);
+    machine.carry_offsets_when(std::sync::Arc::new(|| true));
+    machine
+        .install_snapshot(&meta(3), data(switched_snapshot(2)))
+        .await
+        .expect("install at 3");
+    assert_eq!(commits.borrow().applied().map(|at| at.index), Some(3));
+    machine
+        .install_snapshot(&meta(5), data(switched_snapshot(2)))
+        .await
+        .expect("install at 5");
+    let table = commits.borrow().clone();
+    assert_eq!(table.applied().map(|at| at.index), Some(5));
+    assert_eq!(table.applied_end(), 2);
+    assert!(table.switched());
+
+    let built = machine
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build");
+    let built = StreamSnapshot::decode(&built.snapshot.bytes).expect("decode");
+    assert_eq!((built.next_offset, built.switched), (Some(2), true));
     log.close().await.expect("close");
 }

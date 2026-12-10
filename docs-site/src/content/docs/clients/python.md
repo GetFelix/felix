@@ -1464,8 +1464,8 @@ coroutines.
 `trim_before` hides the records of one shard of a durable stream below an
 offset, for a single writer that owns the shard's history, such as a state
 machine that has snapshotted. It is conditional like `publish_if`: it writes
-only if the shard's next offset is the one you expect, and the trim is a record
-of its own that lands there.
+only if the shard's next offset is the one you expect. The trim takes no
+offset of its own, so the next write still expects that offset.
 
 ```python
 import logging
@@ -1488,13 +1488,13 @@ def trim_history(client, floor, next_offset):
     if not result.trimmed:
         raise RuntimeError(f"another writer has the shard; its next offset is {result.tail}")
     log.info("reads now start at %d", result.oldest)
-    # A trim that landed took an offset, so the next write expects the one after it.
-    return next_offset if result.offset is None else result.offset + 1
+    # The trim takes no offset, so the next write expects the same one.
+    return next_offset
 ```
 
 `floor` can be at most `next_offset`. A `ConditionalTrim` has `trimmed`, then
-`oldest` (the offset reads of the shard start at now) and `offset` (where the
-trim record landed, `None` when the floor already stood at or past `floor` and
+`oldest` (the offset reads of the shard start at now) and `offset` (the
+expected offset the trim was written at, `None` when the floor already stood at or past `floor` and
 nothing was written), or `tail` when refused. A stale tail is a result, not an
 error, and writes nothing. It is not retried.
 
@@ -1508,10 +1508,11 @@ Every other refusal raises a `FelixError` carrying the broker's `code`:
 | `forbidden` | the token lacks `stream.trim` (raised as `AuthError`) | never |
 | `unacknowledged` | the broker stopped waiting for the trim to commit (`trim_timed_out`), raised as `OutcomeUnknownError` | outcome unknown |
 
-Do not send a timed-out trim again as it is. If it landed, the same call is
-refused with a tail one past the trim, which looks like a lost race. Read the
-shard's earliest offset, or read below the floor you asked for, to tell the two
-apart. A read below the floor raises `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
+A timed-out trim can be sent again as it is. If it landed, the same call finds
+its floor in force and returns `trimmed` with no `offset`; if it did not, it is
+written now. A stale tail then means another writer moved the shard. To tell
+whether the first one landed, read the shard's earliest offset, or read below
+the floor you asked for. A read below the floor raises `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
 `stream.trim` permission, which `stream.manage` includes.
 `AsyncClient.trim_before` is the same call as a coroutine.
 

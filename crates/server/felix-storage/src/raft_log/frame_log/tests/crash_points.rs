@@ -107,7 +107,7 @@ fn a_cut_after_a_restart_starts_at_the_snapshot() {
             index: 51,
             offset: 51,
         };
-        log.restart_at(start).expect("restart");
+        log.restart_at(start, false).expect("restart");
         drop(log);
         sim_fs::crash(&sim.0, seed).expect("crash");
 

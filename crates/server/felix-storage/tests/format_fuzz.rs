@@ -538,6 +538,7 @@ fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
         Frame, FrameBody, FrameKind, FrameRecord, FrameSegmentHeader, encode_frame,
     };
     let mut bytes = FrameSegmentHeader {
+        switched: false,
         base_offset: 40,
         first_index: 3,
         created_at_micros: 1,
@@ -555,6 +556,7 @@ fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
             })
             .collect();
         let frame = Frame {
+            switched: false,
             kind: if records.is_empty() {
                 FrameKind::Blank
             } else {

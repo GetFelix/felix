@@ -260,10 +260,13 @@ lead the shard answers `not_leader` to a client that offered
 bidirectional stream, and only to a broker that advertised
 `FEATURE_HEAD_TRIM`.
 
-A trim whose answer was lost, or that timed out, may have landed. A retry with
-the same `expected_offset` is then refused with `offset_mismatch`, because the
-trim record took that offset. The writer reads the shard to learn which:
-below `before` is `too_old` once the trim landed. On a `Leader` stream an
+A trim whose answer was lost, or that timed out, may have landed. On a Raft
+shard past the offset-rule marker the trim takes no offset, so a retry with
+the same `expected_offset` finds its floor in force and is answered with
+`trim_ok` without an `offset`. Before the marker the trim took that offset,
+and the retry is refused with `offset_mismatch`. Either way the writer can
+read the shard to learn whether it landed: below `before` is `too_old` once
+it did. On a `Leader` stream an
 acknowledged trim can be lost at a failover, like any record there; on a
 `Quorum` stream it cannot. Every later reader, including `earliest`, starts at
 the floor. See
@@ -273,7 +276,9 @@ the floor. See
 ```
 { "type": "trim_ok", "request_id": <u64>, "offset": <u64, optional>, "oldest": <u64> }
 ```
-`offset` is where the trim record landed, so the shard's next offset is
+`offset` is the offset the trim was written at, `expected_offset`. Past the
+offset-rule marker the trim takes no offset and the shard's next offset is
+still `offset`; before it the trim took that offset and the next is
 `offset + 1`. It is absent for a no-op, which wrote nothing. `oldest` is where
 reads of the shard start now: at least `before`.
 
@@ -2811,6 +2816,14 @@ counter records storage format v9 defines, and the consumer group writes a
 Raft shard keeps in its log, are skipped the same way and
 counted in `skipped_before` like a generation start (`docs/storage-format.md`,
 "Record kinds").
+
+On a Raft shard of a fleet that has finalized `raft_snapshot_offsets`, the
+shard's leader appends one offset-rule marker. From it on a shard's offsets
+count records only: the marker, a new leader's blank entry, a membership
+change, a trim and a group write take no offset, so they leave no gap and add
+nothing to `skipped_before`
+(`docs/per-shard-raft.md`, "The offset rule"). Offsets below the marker keep
+the numbers they were given.
 
 When `flags & 0x0800 != 0` (only ever alongside `0x0020`), a `u64 skipped_before`
 follows `base_offset`:

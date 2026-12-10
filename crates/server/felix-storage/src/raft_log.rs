@@ -74,8 +74,8 @@ pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
 pub use reader::LogReader;
 pub use snapshot::{
-    SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore, StagedSnapshot,
-    StoredReader, StoredSnapshot,
+    CarriedEnd, SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore,
+    StagedSnapshot, StoredReader, StoredSnapshot,
 };
 pub use tail_cache::TailBudget;
 pub use written::{WrittenAt, WrittenPoint, WrittenToken};
@@ -641,21 +641,32 @@ where
 }
 
 /// Write `dir`'s purged id: the log starts after `index`, whose entry is
-/// of generation `generation` and ends at offset `end`. For a directory no
+/// of generation `generation` and ends at offset `end`; `switched` when the
+/// entry after it comes after the offset-rule marker. For a directory no
 /// log has open.
 pub(crate) fn store_purged(
     dir: &std::path::Path,
     index: Offset,
     generation: u64,
     end: Offset,
+    switched: bool,
 ) -> io::Result<()> {
-    purged::store(dir, &purged::Purged::ending_at(index, generation, end))
+    purged::store(
+        dir,
+        &purged::Purged::ending_at(index, generation, end, switched),
+    )
 }
 
 /// The index the log in `dir` restarts at after its purged id, if one is
 /// saved.
 pub(crate) fn first_after_purged(dir: &std::path::Path) -> io::Result<Option<Offset>> {
     Ok(purged::load(dir)?.map(|purged| purged.index + 1))
+}
+
+/// The purged index saved in `dir` and the offset after its entry. For a
+/// directory no log has open.
+pub(crate) fn purged_end(dir: &std::path::Path) -> io::Result<Option<(Offset, Offset)>> {
+    Ok(purged::load(dir)?.map(|purged| (purged.index, purged.end())))
 }
 
 /// The purged id saved in `dir`, as a log id. For a directory no log has
@@ -795,11 +806,11 @@ pub fn term_of_generation(generation: u64) -> Option<u64> {
     generation.checked_sub(1)
 }
 
-/// The term of the record at `offset`, from the generation in its header.
-fn term_of(generation: u64, offset: Offset) -> io::Result<u64> {
+/// The term of the entry at `index`, from the generation in its header.
+fn term_of(generation: u64, index: u64) -> io::Result<u64> {
     term_of_generation(generation).ok_or_else(|| {
         invalid(format!(
-            "the writer of the record at offset {offset} is unknown, so it has no term"
+            "the writer of the entry at index {index} is unknown, so it has no term"
         ))
     })
 }

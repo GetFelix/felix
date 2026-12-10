@@ -67,14 +67,14 @@ impl RaftStateMachine<ShardTypes> for MemoryMachine {
                     StoredMembershipOf::<ShardTypes>::new(Some(entry.log_id), membership);
             }
             last = Some(entry.log_id);
-            answers.extend(responder);
+            answers.extend(responder.map(|responder| (responder, entry.log_id.index)));
         }
         // Applied, so the log may drop what it holds past its bound.
         if let Some(applied) = last {
             self.log.applied(applied);
         }
-        for responder in answers {
-            responder.send(Applied::default());
+        for (responder, index) in answers {
+            responder.send(Applied::of_index(index));
         }
         Ok(())
     }

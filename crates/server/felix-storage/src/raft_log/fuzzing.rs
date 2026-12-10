@@ -96,7 +96,7 @@ pub(crate) fn record(bytes: &[u8]) {
         headers: None,
         generation,
     };
-    if let Ok(entry) = entry_from_record::<Types, _>(&Codec, record, first_index) {
+    if let Ok(entry) = entry_from_record::<Types, _>(&Codec, offset, record, first_index) {
         assert_eq!(entry.index(), offset);
         assert!(offset >= first_index);
         if let EntryPayload::Blank = entry.payload {

@@ -148,6 +148,10 @@ pub enum RecordMark {
     /// in log order into the same group table. The payload is the broker's
     /// (`GroupEntry`). Only a Raft log takes one.
     Group,
+    /// The offset-rule marker on a Raft frame log: after the first one,
+    /// entries that hold no record take no offset. The payload is the
+    /// engine's. A record log refuses it.
+    OffsetRule,
 }
 
 /// An idempotent producer's batch, as its first record describes it.
@@ -211,7 +215,8 @@ impl RecordMark {
             | Self::Membership
             | Self::CounterDelta
             | Self::CounterCheckpoint
-            | Self::Group => false,
+            | Self::Group
+            | Self::OffsetRule => false,
         }
     }
 
@@ -226,6 +231,7 @@ impl RecordMark {
                 | Self::CounterDelta
                 | Self::CounterCheckpoint
                 | Self::Group
+                | Self::OffsetRule
         )
     }
 
@@ -243,6 +249,11 @@ impl RecordMark {
     /// Whether the record is a consumer group's write.
     pub fn is_group(&self) -> bool {
         matches!(self, Self::Group)
+    }
+
+    /// Whether the record is the offset-rule marker.
+    pub fn is_offset_rule(&self) -> bool {
+        matches!(self, Self::OffsetRule)
     }
 
     /// Whether the record is a head trim.

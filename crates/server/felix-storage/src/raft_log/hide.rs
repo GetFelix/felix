@@ -134,8 +134,31 @@ impl<K, S: RaftStore> Shared<K, S> {
             .and_then(|covering| covering.snapshots.covered_end());
         Ok(match covered {
             Some((last, end)) if last.index == index => end,
-            _ => index.saturating_add(1),
+            _ => {
+                debug_assert!(
+                    !self.known_switched_below(index),
+                    "{}: entry {index} is past the offset-rule marker, so one past its index is not its end",
+                    log.label()
+                );
+                index.saturating_add(1)
+            }
         })
+    }
+
+    /// Whether the purged id or the stored snapshot says the entries after
+    /// it, up to `index`, come after the offset-rule marker.
+    fn known_switched_below(&self, index: u64) -> bool {
+        let purged = self
+            .bounds
+            .lock()
+            .purged()
+            .is_some_and(|purged| purged.switched && purged.index < index);
+        purged
+            || self
+                .covering
+                .get()
+                .and_then(|covering| covering.snapshots.covered_point())
+                .is_some_and(|(last, carried)| carried.switched && last.index < index)
     }
 
     /// The offset of the entry at `first` that an append starts with. Past
@@ -155,7 +178,33 @@ impl<K, S: RaftStore> Shared<K, S> {
             .get()
             .and_then(|covering| covering.snapshots.covered_end())
             .filter(|(last, _)| last.index == below);
+        debug_assert!(
+            covered.is_some() || !self.known_switched_below(first),
+            "{}: entry {first} is past the offset-rule marker with no end below it",
+            self.log.label()
+        );
         Ok(covered.map_or(first, |(_, end)| end))
+    }
+
+    /// Whether the entry at `first` an append starts with comes after the
+    /// offset-rule marker, from the same place [`Self::append_offset`]
+    /// takes its offset: the log, else the purged id just below, else the
+    /// stored snapshot that ends there. With none of them below `first`
+    /// nothing was switched: the marker is an entry, and some member's log
+    /// or snapshot below it would say so.
+    pub(super) fn append_rule(&self, first: u64) -> io::Result<bool> {
+        if first <= self.log.tail_index_now() {
+            return self.log.switched_at(first).map_err(io_error);
+        }
+        let below = first - 1;
+        if let Some(purged) = self.bounds.lock().purged().filter(|p| p.index == below) {
+            return Ok(purged.switched);
+        }
+        Ok(self
+            .covering
+            .get()
+            .and_then(|covering| covering.snapshots.covered_point())
+            .is_some_and(|(last, carried)| last.index == below && carried.switched))
     }
 
     /// Fails when the log holds an entry at `id`'s index with another term.
@@ -186,7 +235,9 @@ impl<K, S: RaftStore> Shared<K, S> {
         let log = &self.log;
         let first = purged.index + 1;
         if first >= log.tail_index().await.map_err(io_error)? {
-            log.reset_to(first, purged.end()).await.map_err(io_error)
+            log.reset_to(first, purged.end(), purged.switched)
+                .await
+                .map_err(io_error)
         } else {
             if behind {
                 self.removals.behind(log, first);
@@ -318,7 +369,7 @@ impl<K, S: RaftStore> Shared<K, S> {
             self.remove_through(purge, false).await?;
         }
         if first > log.tail_index().await.map_err(io_error)? {
-            log.reset_to(first, self.append_offset(first)?)
+            log.reset_to(first, self.append_offset(first)?, self.append_rule(first)?)
                 .await
                 .map_err(io_error)?;
         }
@@ -387,12 +438,13 @@ fn admission(
 /// where the snapshot does.
 fn stored(snapshots: &SnapshotStore) -> io::Result<Option<Purged>> {
     snapshots
-        .covered_end()
-        .map(|(last, end)| {
+        .covered_point()
+        .map(|(last, carried)| {
             Ok(Purged::ending_at(
                 last.index,
                 generation_of(last.term)?,
-                end,
+                carried.end,
+                carried.switched,
             ))
         })
         .transpose()

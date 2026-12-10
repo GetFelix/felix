@@ -309,8 +309,8 @@ What atomic does and does not cover is in
 `trim_before` hides the records of one shard of a durable stream below an
 offset, for a single writer that owns the shard's history, such as a state
 machine that has snapshotted. It is conditional like `publish_if`: it writes
-only if the shard's next offset is the one the caller expects, and the trim is
-a record of its own that lands there.
+only if the shard's next offset is the one the caller expects. The trim takes
+no offset of its own, so the next write still expects `next`.
 
 ```rust
 use anyhow::bail;
@@ -323,12 +323,9 @@ let trimmed = client
     .await;
 match trimmed {
     Ok(ConditionalTrim::Trimmed { offset, oldest }) => {
-        // Reads of the shard start at `oldest` now. A trim that landed took
-        // an offset, so the next write expects the one after it.
-        if let Some(offset) = offset {
-            next = offset + 1;
-        }
-        tracing::info!(oldest, "trimmed");
+        // Reads of the shard start at `oldest` now. `offset` is `next` when
+        // the trim was written, and the next write still expects `next`.
+        tracing::info!(?offset, oldest, "trimmed");
     }
     Ok(ConditionalTrim::Refused { tail }) => {
         bail!("the shard moved on; its next offset is {tail}")
@@ -343,7 +340,7 @@ match trimmed {
 }
 ```
 
-`ConditionalTrim::Trimmed` carries where the trim record landed, absent when
+`ConditionalTrim::Trimmed` carries the expected offset the trim was written at, absent when
 the floor already stood at or past `before` and nothing was written, and the
 oldest offset reads start at now. A stale tail comes back as `Refused` and
 writes nothing. `trim_before` is not retried on it.
@@ -358,10 +355,11 @@ Every other refusal is a `BrokerError`:
 | `forbidden` | the token lacks `stream.trim` | never |
 | `unacknowledged` | the broker stopped waiting for the trim to commit (`trim_timed_out`) | outcome unknown |
 
-Don't send a timed-out trim again as it is. If it landed, the same call is
-refused with a tail one past the trim, which looks like a lost race. Read the
-shard's earliest offset, or read below the floor you asked for, to tell the two
-apart. `Client` follows the leader and asks again only after a coded
+A timed-out trim can be sent again as it is. If it landed, the same call finds
+its floor in force and returns `Trimmed` with no `offset`; if it did not, it is
+written now. A stale tail then means another writer moved the shard. To tell
+whether the first one landed, read the shard's earliest offset, or read below
+the floor you asked for. `Client` follows the leader and asks again only after a coded
 `not_leader`. A `shard_unavailable` or `not_found` from the entry broker comes
 back without a backoff; nothing was written, so it is safe to call again.
 

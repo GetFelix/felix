@@ -10,7 +10,7 @@ use super::*;
 use crate::disk_log::crash_point;
 use crate::log::ReadRange;
 use crate::raft_log::tests::writes::append_flushed;
-use crate::raft_log::tests::{Codec, Types, log_id, normal};
+use crate::raft_log::tests::{Codec, Types, blank, log_id, normal};
 use crate::raft_log::{LogPoint, RaftLog, held, reserved};
 
 const SPACING: u64 = 4096;
@@ -188,7 +188,7 @@ async fn a_voter_never_starts_from_a_kept_adopted_base() {
     assert!(err.to_string().contains("adopted base"), "{err}");
     assert_eq!(held::read(dir.path(), "t", SPACING).expect("read"), own);
 
-    crate::raft_log::store_purged(kept.path(), 4, 2, 5).expect("purged");
+    crate::raft_log::store_purged(kept.path(), 4, 2, 5, false).expect("purged");
     start_copy(dir.path(), &from_kept, &config())
         .await
         .expect("an installed base is copied");
@@ -1164,12 +1164,13 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
         let mut staging = Staging::<crate::raft_log::FrameStore>::begin(
             &dir,
             0,
+            at_index(0),
             &crate::raft_log::FrameStoreConfig::from(&config()),
         )
         .await
         .expect("begin");
         staging
-            .append::<Types, Codec>(&Codec, &entries, 5)
+            .append::<Types, Codec>(&Codec, &entries, at_index(0), 5)
             .await
             .expect("append");
         match case {
@@ -1258,12 +1259,13 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
     let mut staging = Staging::<crate::raft_log::FrameStore>::begin(
         &dir,
         0,
+        at_index(0),
         &crate::raft_log::FrameStoreConfig::from(&config()),
     )
     .await
     .expect("begin");
     staging
-        .append::<Types, Codec>(&Codec, &entries, 5)
+        .append::<Types, Codec>(&Codec, &entries, at_index(0), 5)
         .await
         .expect("append");
     staging.finish(last).await.expect("finish");
@@ -1426,8 +1428,11 @@ async fn a_frame_log_holds_its_directory_while_open() {
 }
 
 /// Reads a snapshot's end from the first 8 bytes of its data.
-fn data_end(data: &[u8]) -> Option<crate::log::Offset> {
-    Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+fn data_end(data: &[u8]) -> Option<crate::raft_log::CarriedEnd> {
+    Some(crate::raft_log::CarriedEnd {
+        end: u64::from_be_bytes(data.get(..8)?.try_into().ok()?),
+        switched: data.get(8) == Some(&1),
+    })
 }
 
 /// Folds a snapshot that carries the gap's end offset in its data, as a
@@ -1517,7 +1522,7 @@ async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
     let snapshot = crate::raft_log::snapshot::read(voter.path())
         .expect("read")
         .expect("a snapshot");
-    assert_eq!(data_end(&snapshot.data), Some(9));
+    assert_eq!(data_end(&snapshot.data).map(|carried| carried.end), Some(9));
     let mut raft = raft_on(voter.path());
     append_flushed(&mut raft, &[normal(2, 8, "next")]).await;
     let on_voter = (
@@ -1543,6 +1548,59 @@ async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
     assert_eq!(on_learner, on_voter);
 }
 
+/// **A re-formed voter whose base holds the offset-rule marker starts the
+/// epoch under the rule.** The purged id it writes at the gap's end says so,
+/// so an entry after the gap that holds no record takes no offset, as it
+/// does on every member that read the marker from the log.
+#[tokio::test]
+async fn a_re_formed_voter_over_the_marker_starts_the_epoch_switched() {
+    use crate::log::{AppendRecord, RecordMark};
+    let dir = tempfile::tempdir().expect("dir");
+    let record = |mark| AppendRecord {
+        payload: Bytes::from_static(b"r"),
+        timestamp_micros: 1,
+        mark,
+        publisher: None,
+        headers: None,
+    };
+    let generation = crate::raft_log::generation_of(1).expect("generation");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    log.append_for_tests(
+        0,
+        vec![
+            record(RecordMark::None),
+            record(RecordMark::None),
+            record(RecordMark::OffsetRule),
+            record(RecordMark::None),
+            record(RecordMark::None),
+        ],
+        generation,
+    )
+    .await
+    .expect("entries 0 to 4");
+    log.close().await.expect("close");
+    let lock = crate::disk_log::dir_lock::DirLock::take(dir.path()).expect("lock");
+    crate::raft_copy::start::start_with(
+        dir.path(),
+        &start(Role::Voter),
+        &config(),
+        Some(&CarriesEnd),
+        None,
+        lock,
+    )
+    .await
+    .expect("start");
+    let mut raft = raft_on(dir.path());
+    append_flushed(&mut raft, &[blank(2, 8), normal(2, 9, "next")]).await;
+    let store = raft.frame_store();
+    // The base ends at offset 5; the gap still reserves one offset per
+    // index it skips, so entry 8 starts at 8 and, holding no record, takes
+    // none.
+    assert_eq!(store.next_offset_after(8).expect("end"), Some(8));
+    assert_eq!(store.next_offset_after(9).expect("end"), Some(9));
+    store.close().await.expect("close");
+}
+
 /// **A re-formed voter's first append refuses a purged id that ends the
 /// gap anywhere but where the base does, before it opens the gap.** Its
 /// conditionals are decided at the purged id's end, so opening the gap at
@@ -1552,7 +1610,7 @@ async fn a_purged_id_that_disagrees_with_the_bases_end_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     started_over_a_batch(dir.path()).await;
     let generation = crate::raft_log::generation_of(1).expect("generation");
-    crate::raft_log::store_purged(dir.path(), 7, generation, 8).expect("purged");
+    crate::raft_log::store_purged(dir.path(), 7, generation, 8, false).expect("purged");
     let mut raft = raft_on(dir.path());
     let refused = crate::raft_log::tests::writes::append(&mut raft, &[normal(2, 8, "next")])
         .await
@@ -1568,4 +1626,12 @@ async fn a_purged_id_that_disagrees_with_the_bases_end_is_refused() {
         6
     );
     raft.frame_store().close().await.expect("close");
+}
+
+/// Where an entry starts while every entry takes one offset.
+fn at_index(index: u64) -> crate::raft_log::CarriedEnd {
+    crate::raft_log::CarriedEnd {
+        end: index,
+        switched: false,
+    }
 }

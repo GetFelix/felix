@@ -833,7 +833,7 @@ mod trimming_a_shard_s_head_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
 
-    async fn example(client: &Client, floor: u64, mut next: u64) -> Result<()> {
+    async fn example(client: &Client, floor: u64, next: u64) -> Result<()> {
         use anyhow::bail;
         use felix_client::{BrokerError, ConditionalTrim, RetryClass};
 
@@ -844,12 +844,9 @@ mod trimming_a_shard_s_head_1 {
             .await;
         match trimmed {
             Ok(ConditionalTrim::Trimmed { offset, oldest }) => {
-                // Reads of the shard start at `oldest` now. A trim that landed took
-                // an offset, so the next write expects the one after it.
-                if let Some(offset) = offset {
-                    next = offset + 1;
-                }
-                tracing::info!(oldest, "trimmed");
+                // Reads of the shard start at `oldest` now. `offset` is `next` when
+                // the trim was written, and the next write still expects `next`.
+                tracing::info!(?offset, oldest, "trimmed");
             }
             Ok(ConditionalTrim::Refused { tail }) => {
                 bail!("the shard moved on; its next offset is {tail}")

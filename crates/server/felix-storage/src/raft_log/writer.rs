@@ -248,8 +248,10 @@ where
             ..Batch::default()
         };
         let mut next = None;
-        // The base offset of the next entry in this append.
+        // The base offset of the next entry in this append, and whether it
+        // comes after the offset-rule marker.
         let mut base = None;
+        let mut switched = None;
         let mut last = None;
         // Proposers waiting to hear where their entry was written.
         let mut tokens = Vec::new();
@@ -278,8 +280,29 @@ where
                 Some(base) => base,
                 None => shared.append_offset(index)?,
             };
-            let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, at, now)?;
-            base = Some(log.offset_after_record(index, at, &record)?);
+            let rule = match switched {
+                Some(rule) => rule,
+                None => shared.append_rule(index)?,
+            };
+            // The piece below, for a conditional piece's run: the record
+            // just appended, or for the first entry the log's own.
+            let mut below = || match &batch
+                .records
+                .last()
+                .or(earlier.last().and_then(|b| b.records.last()))
+            {
+                Some(below) => Ok(match below.mark {
+                    RecordMark::CondPiece(piece) => Some(piece),
+                    _ => None,
+                }),
+                None => log
+                    .cond_piece_at(index.wrapping_sub(1))
+                    .map_err(io::Error::other),
+            };
+            let (record, generation) =
+                record_from_entry::<C, K>(&shared.codec, &entry, at, now, &mut below)?;
+            base = Some(log.offset_after_record(index, at, &record, rule)?);
+            switched = Some(rule || record.mark.is_offset_rule());
             let bytes = record_header
                 + record.payload.len() as u64
                 + record
@@ -377,7 +400,11 @@ where
                                 )));
                             }
                             GapCheck::Other(_) => log
-                                .reset_to(first, shared.append_offset(first)?)
+                                .reset_to(
+                                    first,
+                                    shared.append_offset(first)?,
+                                    shared.append_rule(first)?,
+                                )
                                 .await
                                 .map_err(io_error)?,
                         }
@@ -463,8 +490,16 @@ where
         // write that failed returned above and dropped its tokens unresolved.
         let mut written = Vec::with_capacity(tokens.len());
         for (token, point) in tokens {
+            let base_offset = first_offset(log, point.index)?;
             let next_offset = log.next_offset_after(point.index).map_err(io_error)?;
-            written.push((token, WrittenPoint { point, next_offset }));
+            written.push((
+                token,
+                WrittenPoint {
+                    point,
+                    base_offset,
+                    next_offset,
+                },
+            ));
         }
         for (token, point) in written {
             token.resolve(point);
@@ -629,7 +664,13 @@ where
             shared.drain_flushes().await?;
         }
         let term = **log_id.committed_leader_id();
-        let purged = Purged::ending_at(index, generation_of(term)?, shared.end_of(index)?);
+        let next = index.saturating_add(1);
+        let purged = Purged::ending_at(
+            index,
+            generation_of(term)?,
+            shared.end_of(index)?,
+            shared.append_rule(next)?,
+        );
         if shared
             .bounds
             .lock()

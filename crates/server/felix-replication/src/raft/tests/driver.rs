@@ -1191,6 +1191,7 @@ async fn a_transfer_for_a_term_not_led_is_not_asked() {
     let status = leader.status();
     assert_eq!((status.role, status.term), (Role::Leader, term));
     let record = Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"still leading"),
         written: None,
@@ -1215,6 +1216,7 @@ async fn a_move_off_the_leader_grows_transfers_and_shrinks() {
     let (mut cluster, leader) = pair().await;
     let lead = leader.member.broker.to_string();
     let record = Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"before the move"),
         written: None,

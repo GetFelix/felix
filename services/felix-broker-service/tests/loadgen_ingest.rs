@@ -194,7 +194,29 @@ async fn fire_and_forget_ingest_publishes_exactly_what_the_broker_accepts() -> R
         limits,
     ));
     // A Raft log opens with entries that hold no record, so the run's records
-    // are counted from where the tail stands once the group leads.
+    // are counted from where the tail stands once the group leads and has
+    // applied the offset-rule marker, which itself takes an offset.
+    let engine = groups.cluster().engine;
+    let shard = felix_broker_service::shards::ShardKey {
+        tenant_id: "t1".to_string(),
+        namespace: "default".to_string(),
+        stream: "orders".to_string(),
+        shard: 0,
+        kind: Default::default(),
+    };
+    standalone::until(
+        "the offset-rule marker",
+        Duration::from_secs(30),
+        || async {
+            let switched = engine
+                .raft(&shard)
+                .and_then(|raft| raft.status(&shard))
+                .is_some_and(|status| status.offset_rule);
+            anyhow::ensure!(switched, "not yet");
+            Ok(())
+        },
+    )
+    .await?;
     let probe = felix_client::Connection::connect(
         addr,
         "localhost",

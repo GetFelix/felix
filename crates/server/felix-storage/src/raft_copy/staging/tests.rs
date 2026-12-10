@@ -108,16 +108,16 @@ async fn source_in<S: Store>(dir: &Path) -> Vec<TestEntry> {
 
 /// Stage `entries[1..]` in `copy` in two chunks and finish.
 async fn stage<S: Store>(copy: &Path, entries: &[TestEntry]) {
-    let mut staging = Staging::<S>::begin(copy, 1, &S::test_config())
+    let mut staging = Staging::<S>::begin(copy, 1, at_index(1), &S::test_config())
         .await
         .expect("begin");
     // Another time than the source's: only blanks take it.
     staging
-        .append::<Types, Codec>(&Codec, &entries[1..3], 5)
+        .append::<Types, Codec>(&Codec, &entries[1..3], at_index(1), 5)
         .await
         .expect("first chunk");
     staging
-        .append::<Types, Codec>(&Codec, &entries[3..], 5)
+        .append::<Types, Codec>(&Codec, &entries[3..], at_index(3), 5)
         .await
         .expect("second chunk");
     staging.finish(BASE).await.expect("finish");
@@ -217,11 +217,11 @@ async fn a_crash_in_the_adoption_leaves_the_copy_blank_or_rolls_forward<S: Store
 async fn an_unfinished_or_other_base_is_discarded<S: Store>() {
     let (_source, entries) = source::<S>().await;
     let copy = tempdir().expect("copy");
-    let mut staging = Staging::<S>::begin(copy.path(), 1, &S::test_config())
+    let mut staging = Staging::<S>::begin(copy.path(), 1, at_index(1), &S::test_config())
         .await
         .expect("begin");
     staging
-        .append::<Types, Codec>(&Codec, &entries[1..3], 5)
+        .append::<Types, Codec>(&Codec, &entries[1..3], at_index(1), 5)
         .await
         .expect("chunk");
     drop(staging);
@@ -239,21 +239,21 @@ async fn an_unfinished_or_other_base_is_discarded<S: Store>() {
 async fn a_chunk_out_of_place_is_refused_and_a_restart_empties<S: Store>() {
     let (_source, entries) = source::<S>().await;
     let copy = tempdir().expect("copy");
-    let mut staging = Staging::<S>::begin(copy.path(), 1, &S::test_config())
+    let mut staging = Staging::<S>::begin(copy.path(), 1, at_index(1), &S::test_config())
         .await
         .expect("begin");
     let skipped = staging
-        .append::<Types, Codec>(&Codec, &entries[2..3], 5)
+        .append::<Types, Codec>(&Codec, &entries[2..3], at_index(2), 5)
         .await;
     assert!(skipped.is_err());
     staging
-        .append::<Types, Codec>(&Codec, &entries[1..3], 5)
+        .append::<Types, Codec>(&Codec, &entries[1..3], at_index(1), 5)
         .await
         .expect("chunk");
-    staging.restart(4).await.expect("restart");
+    staging.restart(4, at_index(4)).await.expect("restart");
     assert_eq!(staging.next(), 4);
     staging
-        .append::<Types, Codec>(&Codec, &entries[4..], 5)
+        .append::<Types, Codec>(&Codec, &entries[4..], at_index(4), 5)
         .await
         .expect("after the restart");
     staging.finish(BASE).await.expect("finish");
@@ -338,5 +338,13 @@ mod power_cuts {
                 }
             }
         }
+    }
+}
+
+/// Where an entry starts while every entry takes one offset.
+fn at_index(index: u64) -> crate::raft_log::CarriedEnd {
+    crate::raft_log::CarriedEnd {
+        end: index,
+        switched: false,
     }
 }

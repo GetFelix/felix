@@ -832,10 +832,15 @@ async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
         .expect("group")
         .positions();
     let counted = || group.reports().from(&member_of(silent));
-    assert!(
-        counted().is_some(),
-        "the unmarked copy's answers were not counted"
-    );
+    // A commit index can reach the follower on a heartbeat before the
+    // leader has counted its answer to the append.
+    while counted().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unmarked copy's answers were not counted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let log = &logs[BROKERS
         .iter()
         .position(|broker| *broker == silent)
@@ -1718,6 +1723,7 @@ async fn a_poisoned_single_copy_group_comes_back_empty_and_serves_nothing() {
         let member = runtime.group(&shard(0)).expect("group");
         async move {
             let command = Command {
+                offset_rule: false,
                 timestamp_micros: 1_700_000_000,
                 payload: Bytes::from_static(payload),
                 producer: None,
@@ -2243,6 +2249,7 @@ async fn a_follower_reopens_at_once_after_a_close_under_load() {
             tokio::spawn(async move {
                 for _ in 0..50 {
                     let command = Command {
+                        offset_rule: false,
                         timestamp_micros: 1_700_000_000,
                         payload: Bytes::from_static(b"load"),
                         producer: None,

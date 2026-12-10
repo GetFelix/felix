@@ -367,7 +367,7 @@ fn recovered_blocks_count_toward_the_budget() {
 fn a_released_trim_behind_a_gap_on_a_deposed_broker_keeps_the_sequence() {
     let stream = stream().on_engine_log();
     stream.append_batch(&[Bytes::from_static(b"a"), Bytes::from_static(b"b")], 16);
-    assert!(stream.apply_trim(5, 1, None));
+    assert!(stream.apply_trim(5, TrimRecord { floor: 1, taken: 1 }, None));
     {
         let state = stream.log_state.lock();
         assert_eq!(state.next_seq, 2);
@@ -376,8 +376,23 @@ fn a_released_trim_behind_a_gap_on_a_deposed_broker_keeps_the_sequence() {
     }
 
     stream.leads_engine_log.store(true, Ordering::Release);
-    assert!(stream.apply_trim(5, 1, None));
+    assert!(stream.apply_trim(5, TrimRecord { floor: 1, taken: 1 }, None));
     assert_eq!(stream.log_state.lock().next_seq, 6);
+}
+
+/// **A trim past the offset-rule marker moves the sequence past no offset.**
+/// It took none, so the next record lands at the trim's own offset; moved
+/// past it, the stream would wait for an offset the log never fills.
+#[test]
+fn a_trim_that_took_no_offset_keeps_the_sequence() {
+    let stream = stream().on_engine_log();
+    stream.leads_engine_log.store(true, Ordering::Release);
+    stream.append_batch(&[Bytes::from_static(b"a"), Bytes::from_static(b"b")], 16);
+    assert!(stream.apply_trim(2, TrimRecord { floor: 1, taken: 0 }, None));
+    let state = stream.log_state.lock();
+    assert_eq!(state.next_seq, 2);
+    let seqs = state.log.iter().map(|entry| entry.seq).collect::<Vec<_>>();
+    assert_eq!(seqs, vec![1], "the floor still applies");
 }
 
 /// **A conditional publish of three records blanked by the engine releases

@@ -2275,10 +2275,10 @@ impl EngineShards for RaftShards {
                 let status = self.runtime.status(&key)?;
                 let (voter_sets, membership_at) = self.runtime.voter_sets(&key)?;
                 let acked = (self.leading(&key) == Some(status.term))
-                    .then(|| self.runtime.led_acked(&key))
+                    .then(|| self.runtime.led_acked_end(&key))
                     .flatten()
-                    .filter(|(term, _)| *term == status.term)
-                    .map(|(_, last)| last);
+                    .filter(|(term, _, _)| *term == status.term)
+                    .map(|(_, last, end)| (last, end));
                 Some(super::routing::BackupMember {
                     key,
                     incarnation: group.epoch,
@@ -2286,9 +2286,8 @@ impl EngineShards for RaftShards {
                     term: status.term,
                     voter_sets,
                     membership_at,
-                    committed_end: acked
-                        .map(|last| felix_replication::raft::offset_after(last.index)),
-                    end_term: acked.map(|last| last.term),
+                    committed_end: acked.map(|(_, end)| end),
+                    end_term: acked.map(|(last, _)| last.term),
                 })
             })
             .collect()
