@@ -828,7 +828,9 @@ impl FrameStore {
                     let carried = inner.producers.lock().carried_from();
                     (log.oldest_index(), log.oldest_index(), carried)
                 };
-                while one_per_entry::offset_at(from) < base {
+                // Stopped by the records' offsets: past the offset-rule
+                // marker an entry's index says nothing about them.
+                loop {
                     let frames = {
                         let log = inner.log.read();
                         inner.check_usable()?;
@@ -839,10 +841,10 @@ impl FrameStore {
                     };
                     let Some(last) = frames.last() else { break };
                     from = last.index.next();
-                    'frames: for frame in frames {
+                    for frame in frames {
                         for record in records_from_frame(frame).map_err(StorageError::Io)? {
                             if record.offset >= base {
-                                break 'frames;
+                                return Ok(carried.finish(base));
                             }
                             carried.observe(record.offset, record.mark, &record.payload);
                         }

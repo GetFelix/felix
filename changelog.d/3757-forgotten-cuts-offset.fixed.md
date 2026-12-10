@@ -1,0 +1,1 @@
+- A Raft copy started from a snapshot now learns every idempotent batch the leader cut below the snapshot when the stream's offsets run behind its entry indexes, as they do past the offset-rule marker or after a re-form. The leader's scan stopped by entry index and could miss those cuts, so a retry of one could be taken as new (#3757).

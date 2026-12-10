@@ -96,6 +96,23 @@ async fn the_producer_table_survives_a_reopen() {
     assert_eq!(store.forgotten_cuts_from(5).await.expect("cuts"), cuts);
 }
 
+/// **The scan for forgotten cuts runs by offset.** With entries 10..=12
+/// at offsets 4..=6, a copy starting at offset 7 still has to refuse the
+/// batch cut at 6; read as an index, the oldest entry is already past 7.
+#[tokio::test]
+async fn forgotten_cuts_are_read_up_to_an_offset_behind_the_indexes() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    store
+        .reset_to(Index::new(10), 4, false)
+        .await
+        .expect("reset");
+    write(&store, 10, vec![piece(1, 0, 3, "c"), piece(1, 1, 3, "d")]).await;
+    put(&store, 12, 1).await;
+    let cuts = store.forgotten_cuts_from(7).await.expect("cuts");
+    assert_eq!(cuts.sequence(9), Some(1));
+}
+
 /// **A truncation reads the table again.** Cutting off the record that cut
 /// batch 1 leaves it open, with its next record due at the tail.
 #[tokio::test]
