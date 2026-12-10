@@ -491,7 +491,6 @@ async fn a_start_that_fails_after_storage_opened_lets_go_once_stopped() -> Resul
 /// start**, before it waits on the control plane or opens storage. Its
 /// `copy-trust` record is left byte for byte, so a rollback to 0.7 still
 /// knows which copies it doubted.
-#[cfg(feature = "raft")]
 #[tokio::test]
 #[serial_test::serial]
 async fn a_clustered_start_on_a_hybrid_root_is_refused_and_keeps_copy_trust() -> Result<()> {

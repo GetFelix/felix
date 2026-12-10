@@ -464,19 +464,25 @@ async fn a_registration_closes_the_connections_answered_before_it() {
     listener.stop().await;
 }
 
-/// **A responder that gives no identity reads as `None`**, whether it
-/// predates the bits or simply has none to give.
+/// **A broker from before 0.8 is refused at the handshake.** It refuses the
+/// capable `Hello`, and greeting it the old way would leave a peer without
+/// the baseline every forward now assumes.
 #[tokio::test]
-async fn a_responder_without_an_identity_gives_none() {
+async fn a_broker_from_before_the_baseline_is_refused() {
     let old = OldBroker::start(PEER).await;
     let pool = pool(config());
-    assert_eq!(
-        pool.identity(PEER, old.addr).await.expect("handshake"),
-        PeerIdentity::default()
-    );
+    let err = pool
+        .identity(PEER, old.addr)
+        .await
+        .expect_err("an old broker is no peer");
+    assert!(err.to_string().contains("predates 0.8"), "{err}");
     pool.shutdown().await;
     old.stop();
+}
 
+/// **A responder that gives no identity reads as `None`.**
+#[tokio::test]
+async fn a_responder_without_an_identity_gives_none() {
     let (listener, _noted) = listener_noting().await;
     let pool = super::pool(config());
     assert_eq!(

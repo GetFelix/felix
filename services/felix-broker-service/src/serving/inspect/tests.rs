@@ -179,7 +179,6 @@ fn a_raft_leader_reports_its_groups_members() {
 
 /// **A Raft shard's leader reports its log's tail.** The log is opened at the
 /// shard's incarnation, which the unversioned lookup does not find.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_leader_reports_its_tail() {
     use std::sync::Arc;

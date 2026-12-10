@@ -42,7 +42,7 @@ where
 
     async fn get_log_state(&mut self) -> io::Result<LogState<C>> {
         let shared = &self.shared;
-        let _timed = shared.slow.time(shared.log.label(), "get_log_state");
+        let _timed = shared.slow.time(shared.label(), "get_log_state");
         self.log_state().await
     }
 
@@ -55,7 +55,7 @@ where
     /// after the vote: a crash between the two leaves a vote above its mark,
     /// which passes and was never answered.
     async fn save_vote(&mut self, vote: &VoteOf<C>) -> io::Result<()> {
-        let _timed = self.shared.slow.time(self.shared.log.label(), "save_vote");
+        let _timed = self.shared.slow.time(self.shared.label(), "save_vote");
         let leader_id = vote.leader_id();
         let generation = generation_of(leader_id.term())?;
         let leader = self.shared.codec.encode_node_id(leader_id.node_id());
@@ -102,10 +102,7 @@ where
     /// [`crate::disk_log::COMMIT_PERSIST_INTERVAL`]: after a crash the id
     /// read back may be older, never newer.
     async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> io::Result<()> {
-        let _timed = self
-            .shared
-            .slow
-            .time(self.shared.log.label(), "save_committed");
+        let _timed = self.shared.slow.time(self.shared.label(), "save_committed");
         match committed {
             None => Ok(()),
             Some(id) => self
@@ -136,7 +133,7 @@ where
         if generation_of(term)? != saved {
             return Err(invalid(format!(
                 "{}: index {index} was saved as committed at {}, but the entry there is of term {term}",
-                log.label(),
+                self.shared.label(),
                 match term_of_generation(saved) {
                     Some(term) => format!("term {term}"),
                     None => "no term".to_string(),
@@ -225,7 +222,7 @@ where
     {
         crate::hops::mark(crate::hops::Stage::AppendBegin);
         let shared = &self.shared;
-        let mut timed = shared.slow.time(shared.log.label(), "append");
+        let mut timed = shared.slow.time(shared.label(), "append");
         // A batched log mark that stopped moving would let the log run ahead
         // of it without bound: the append waits while the mark is too far
         // behind, and fails once a mark write failed. Exact marks fail each
@@ -237,7 +234,10 @@ where
         let now = now_micros();
         // The log writes a batch into one segment whole, so the entries go
         // down in batches of about a segment each.
-        let batch_bytes = log.segment_size_bytes().saturating_sub(SEGMENT_HEADER_LEN);
+        let batch_bytes = shared
+            .setup
+            .segment_bytes
+            .saturating_sub(SEGMENT_HEADER_LEN);
         let record_header = RECORD_HEADER_LEN;
         // Only an append larger than a segment fills `earlier`.
         let mut earlier: Vec<Batch> = Vec::new();
@@ -270,7 +270,7 @@ where
             if next.is_some_and(|next| next != index) {
                 return Err(invalid(format!(
                     "{}: an append skips to index {index}",
-                    log.label()
+                    shared.label()
                 )));
             }
             next = Some(index + 1);
@@ -338,7 +338,7 @@ where
         if shared.bounds.lock().shown_from.is_some() {
             return Err(invalid(format!(
                 "{}: an append at index {first} before a snapshot installed over the adopted base",
-                log.label()
+                shared.label()
             )));
         }
 
@@ -357,7 +357,7 @@ where
                     if purged.is_some_and(|purged| purged.index + 1 != first) {
                         return Err(invalid(format!(
                             "{}: an append at index {first} does not follow the purged id",
-                            log.label()
+                            shared.label()
                         )));
                     }
                     if first > tail {
@@ -369,7 +369,7 @@ where
                         // The epoch's own first append never starts afresh
                         // over records: no snapshot below the first index
                         // carries a stream's base, so that would drop it.
-                        match reform_gap(log.dir(), tail, first).await? {
+                        match reform_gap(shared.dir(), tail, first).await? {
                             GapCheck::Gap => {
                                 // The entries' conditionals were decided at
                                 // the purged id's end. A gap ending anywhere
@@ -385,7 +385,7 @@ where
                                     return Err(invalid(format!(
                                         "{}: the purged id ends the re-form's gap at offset \
                                          {at}, but the base ends it at {derived}",
-                                        log.label()
+                                        shared.label()
                                     )));
                                 }
                                 log.open_gap(first, at).await.map_err(io_error)?
@@ -396,7 +396,7 @@ where
                                 return Err(invalid(format!(
                                     "{}: the epoch's first append at {first} finds the log \
                                      ending at {tail}, not at its base's end",
-                                    log.label()
+                                    shared.label()
                                 )));
                             }
                             GapCheck::Other(_) => log
@@ -448,6 +448,7 @@ where
         for mut batch in earlier.into_iter().chain([batch]) {
             let (appended, records) = write_until_taken(
                 log,
+                shared.label(),
                 &shared.stopping,
                 &mut batch,
                 &clock,
@@ -457,7 +458,7 @@ where
             .ok_or_else(|| {
                 invalid(format!(
                     "{}: an append at index {} does not continue the log, which ended at {tail}",
-                    log.label(),
+                    shared.label(),
                     batch.first
                 ))
             })?;
@@ -476,7 +477,7 @@ where
                 return Err(invalid(format!(
                     "{}: the append through index {} ends at offset {stored}, \
                      but its entries were decided up to {derived}",
-                    log.label(),
+                    shared.label(),
                     last.index
                 )));
             }
@@ -581,7 +582,7 @@ where
 
     async fn truncate_entries(&mut self, last_log_id: Option<LogIdOf<C>>) -> io::Result<()> {
         let log = &self.shared.log;
-        let _timed = self.shared.slow.time(log.label(), "truncate_after");
+        let _timed = self.shared.slow.time(self.shared.label(), "truncate_after");
         let first = self.shared.first_index();
         let kept = last_log_id.as_ref().map(|id| LogPoint {
             term: **id.committed_leader_id(),
@@ -606,7 +607,7 @@ where
                         _ => {
                             return Err(invalid(format!(
                                 "{}: asked to keep through index {index}, below the log's first index {first}",
-                                log.label()
+                                self.shared.label()
                             )));
                         }
                     }
@@ -614,7 +615,7 @@ where
                 if held.is_some_and(|term| term != asked) {
                     return Err(invalid(format!(
                         "{}: asked to keep through index {index} of term {asked}, but the entry there is of term {}",
-                        log.label(),
+                        self.shared.label(),
                         held.unwrap_or_default()
                     )));
                 }
@@ -653,7 +654,7 @@ where
     async fn purge_entries(&mut self, log_id: LogIdOf<C>) -> io::Result<()> {
         let shared = &self.shared;
         let log = &shared.log;
-        let _timed = shared.slow.time(log.label(), "purge");
+        let _timed = shared.slow.time(shared.label(), "purge");
         let index = log_id.index();
         // A purge past the end drops entries a flush may still be waiting
         // on, as a truncation does, and so may a hidden purge's admit. One
@@ -679,7 +680,7 @@ where
         {
             return Err(invalid(format!(
                 "{}: asked to purge through index {index}, inside the adopted base",
-                log.label()
+                shared.label()
             )));
         }
         if let Some(snapshots) = shared.hides() {
@@ -698,7 +699,7 @@ where
             if covered.is_none_or(|covered| covered < index) {
                 return Err(invalid(format!(
                     "{}: asked to purge through index {index}, past the stored snapshot, which covers {covered:?}",
-                    log.label()
+                    shared.label()
                 )));
             }
         }
@@ -707,7 +708,7 @@ where
         if index.saturating_add(1) < log.base_index() {
             return Err(invalid(format!(
                 "{}: asked to purge through index {index}, below the log's base {}",
-                log.label(),
+                shared.label(),
                 log.base_index()
             )));
         }
@@ -720,7 +721,7 @@ where
         if index.saturating_add(1) >= tail
             && log.base_index() < tail
             && matches!(
-                reform_gap(log.dir(), tail, index.saturating_add(1)).await?,
+                reform_gap(shared.dir(), tail, index.saturating_add(1)).await?,
                 GapCheck::Gap
             )
         {
@@ -845,6 +846,7 @@ const REFUSED_WRITE_RETRY: Duration = Duration::from_secs(60);
 /// backoff to `backed_off`, so a slow append's warning says which it was.
 async fn write_until_taken<S: RaftStore>(
     log: &S,
+    label: &str,
     stopping: &tokio::sync::watch::Sender<bool>,
     batch: &mut Batch,
     clock: &Arc<WriteClock>,
@@ -875,7 +877,7 @@ async fn write_until_taken<S: RaftStore>(
             _ => return Err(io_error(refused.error)),
         }
         tracing::warn!(
-            shard = %log.label(),
+            shard = %label,
             index = batch.first,
             error = %refused.error,
             "a Raft log write was refused; retrying"
