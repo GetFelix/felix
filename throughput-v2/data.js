@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796908866625,
+  "lastUpdate": 1796909399358,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84188,6 +84188,58 @@ window.BENCHMARK_DATA = {
             "range": "61695.63",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 837345.31\nmean: 813931.55\nstdev: 61695.63\ncv: 7.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "03b33e1f928c835e1f6a8fdf046b06cb03f36097",
+          "message": "test(membership): hold the unused port while the startup lookup waits (#3787)\n\n* test(membership): hold the unused port while the startup lookup waits\n\nThe test dropped its listener and expected the port to stay unanswered,\nbut another test could bind it in between and answer the lookup. Keep\nthe socket bound and not listening, so connects are refused and nothing\nelse can take the port.\n\n* test(membership): rustfmt",
+          "timestamp": "2026-12-10T06:14:53-07:00",
+          "tree_id": "184be3ab351a59eb97c0f2c7b8203c5888ac1a01",
+          "url": "https://github.com/GetFelix/felix/commit/03b33e1f928c835e1f6a8fdf046b06cb03f36097"
+        },
+        "date": 1796909398545,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 496906.67,
+            "range": "20162.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 496906.67\nmean: 498334.72\nstdev: 20162.82\ncv: 4.05%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 496906.67,
+            "range": "20162.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 496906.67\nmean: 498334.72\nstdev: 20162.82\ncv: 4.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 125782.67,
+            "range": "2243.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 125782.67\nmean: 126010.85\nstdev: 2243.25\ncv: 1.78%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1257826.7,
+            "range": "22432.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1257826.70\nmean: 1260108.47\nstdev: 22432.55\ncv: 1.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
