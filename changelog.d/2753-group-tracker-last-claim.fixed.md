@@ -1,0 +1,1 @@
+- A consumer group no longer hands out a record again while its extended claim still stands, after a shorter claim beside it lapses (#2753).
