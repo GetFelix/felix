@@ -23,6 +23,7 @@
 //! cargo +nightly fuzz run segment_recovery -- -max_total_time=300
 //! ```
 
+use felix_storage::log::Index;
 use felix_storage::log::{LogConfig, RecordMark};
 use felix_storage::segment::format::{
     MAX_PAYLOAD_BYTES, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record,
@@ -538,8 +539,9 @@ fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
         Frame, FrameBody, FrameKind, FrameRecord, FrameSegmentHeader, encode_frame,
     };
     let mut bytes = FrameSegmentHeader {
+        switched: false,
         base_offset: 40,
-        first_index: 3,
+        first_index: Index::new(3),
         created_at_micros: 1,
     }
     .encode()
@@ -555,12 +557,13 @@ fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
             })
             .collect();
         let frame = Frame {
+            switched: false,
             kind: if records.is_empty() {
                 FrameKind::Blank
             } else {
                 FrameKind::Data { producer: None }
             },
-            index: 3 + i as u64,
+            index: Index::new(3 + i as u64),
             generation: 1,
             base_offset: offset,
             body: if records.is_empty() {
@@ -609,7 +612,7 @@ fn damaging_a_frame_segment_keeps_whole_frames_or_refuses() {
         match scan_frames(&path, 0, "fuzz/shard/0", 64, repair) {
             Ok(scan) => {
                 assert!(scan.valid_bytes <= bytes.len() as u64, "{iteration}");
-                assert_eq!(scan.next_index - 3, scan.frame_count, "{iteration}");
+                assert_eq!(scan.next_index.get() - 3, scan.frame_count, "{iteration}");
                 if scan.torn_tail.is_none() {
                     assert_eq!(scan.valid_bytes, bytes.len() as u64, "{iteration}");
                 }

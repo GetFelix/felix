@@ -159,6 +159,40 @@ class Run(unittest.TestCase):
     def verdicts(self, res):
         return {m["id"]: m["verdict"] for m in res["cells"][0]["metrics"] if m["gates"]}
 
+    def fanout(self, p99, deliv=40000, held=10000, target=10000):
+        return {"delivered_throughput_msg_s": deliv, "publish_throughput_msg_s": held,
+                "target_rate_msg_s": target,
+                "delivery_latency_us": {"p50": p99 // 4, "p99": p99, "p999": p99 * 2}}
+
+    def test_paced_fanout_gates_delivery_latency(self):
+        rows = []
+        for rnd in (1, 2, 3):
+            rows.append((rnd, "rf3-fanout", "hybrid", "ok", self.fanout(8000)))
+            rows.append((rnd, "rf3-fanout", "raft", "ok", self.fanout(20000)))
+        res = s.summarize(self.write(rows))
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertEqual(self.verdicts(res)["deliv_p99"], "FAIL")
+
+    def test_paced_fanout_publisher_under_95_percent_of_target_fails(self):
+        # Short on both sides, so the ratio between them is 1 and only the floor catches it.
+        rows = []
+        for rnd in (1, 2, 3):
+            rows.append((rnd, "rf3-fanout", "hybrid", "ok", self.fanout(8000, held=9000)))
+            rows.append((rnd, "rf3-fanout", "raft", "ok", self.fanout(8000, held=9000)))
+        res = s.summarize(self.write(rows))
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertEqual(self.verdicts(res)["fanout_rate_attain"], "FAIL")
+
+    def test_unpaced_fanout_reports_delivery_p99_without_gating_it(self):
+        rows = []
+        for rnd in (1, 2, 3):
+            rows.append((rnd, "rf3-fanout-tput", "hybrid", "ok", self.fanout(370000, deliv=300000)))
+            rows.append((rnd, "rf3-fanout-tput", "raft", "ok", self.fanout(820000, deliv=580000)))
+        res = s.summarize(self.write(rows))
+        self.assertEqual(res["verdict"], "PASS")
+        self.assertNotIn("deliv_p99", self.verdicts(res))
+        self.assertIn("deliv_p99", [m["id"] for m in res["cells"][0]["metrics"]])
+
     def test_kafka_tail_gates_consumed_throughput(self):
         rows = []
         for rnd in (1, 2, 3):

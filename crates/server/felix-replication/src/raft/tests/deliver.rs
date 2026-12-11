@@ -7,13 +7,14 @@ use felix_broker::{
     StreamHandle, StreamMetadata, SubscriptionGuard, SubscriptionReceiver,
 };
 use felix_storage::EphemeralCache;
+use felix_storage::log::Index;
 use felix_storage::log::{AppendOnlyLog, CondPiece, ReadRange, RecordMark};
 use tokio::sync::oneshot;
 
 use super::super::deliver::{Proposed, settled};
 use super::super::lease;
 use super::super::propose::{Heard, Unacknowledged};
-use super::commit::{Led, led, led_with, lost};
+use super::commit::{Led, led, led_switched, led_with, lost};
 use super::propose::{cut_after_first, write_each};
 use super::*;
 use crate::engine::{CommitError, Written};
@@ -144,7 +145,7 @@ async fn a_record_is_delivered_only_once_a_majority_holds_it() {
     let published = publish(&led, &broker, &handle, payload.clone());
     eventually(|| {
         let status = led.status();
-        (status.flushed?.index > led.committed).then_some(())
+        (status.flushed?.index > Index::new(led.committed)).then_some(())
     })
     .await;
     nothing(&mut receiver).await;
@@ -175,7 +176,7 @@ async fn a_record_a_later_leader_replaced_reaches_no_subscriber() {
     let published = publish(&led, &broker, &handle, Bytes::from_static(b"mine"));
     eventually(|| {
         let status = led.status();
-        (status.flushed?.index > led.committed).then_some(())
+        (status.flushed?.index > Index::new(led.committed)).then_some(())
     })
     .await;
 
@@ -458,7 +459,6 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
             skips: None,
             group: engine.looked_up(&shard(0)),
             term: Some(term),
-            count: 2,
             timeout: PATIENCE,
             on_lease: None,
             on_majority: None,
@@ -594,7 +594,6 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
             skips: None,
             group: engine.looked_up(&shard(0)),
             term,
-            count: 1,
             timeout: PATIENCE,
             on_lease: Some((AckAt::Flushed, on_lease)),
             on_majority: None,
@@ -690,7 +689,7 @@ async fn a_leader_publish_outside_the_lease_waits_for_its_commit() {
     assert!(
         led.status()
             .flushed
-            .is_some_and(|at| at.index > led.committed)
+            .is_some_and(|at| at.index > Index::new(led.committed))
     );
     tokio::time::sleep(timers().lease + Duration::from_millis(100)).await;
     held.go.send(()).expect("held");
@@ -760,7 +759,6 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
         skips: None,
         group: led.engine.looked_up(&shard(0)),
         term: Some(written.generation + 1),
-        count: 1,
         timeout: PATIENCE,
         on_lease: Some((AckAt::Flushed, on_lease)),
         on_majority: None,
@@ -992,7 +990,7 @@ async fn an_entry_cut_from_a_deposed_leaders_log_reaches_no_subscriber() {
     let mine = led.propose(1).await;
     eventually(|| {
         let status = led.status();
-        (status.flushed?.index > led.committed).then_some(())
+        (status.flushed?.index > Index::new(led.committed)).then_some(())
     })
     .await;
     nothing(&mut receiver).await;
@@ -1168,6 +1166,50 @@ async fn a_refused_conditional_publish_appends_nothing() {
     led.cluster.stop().await;
 }
 
+/// **Past the offset-rule marker, a conditional publish at an offset the
+/// log has passed or will never reach is refused and the group goes on.**
+/// A second marker takes no offset, so the log's next index runs ahead of
+/// its next offset. The refusals name the next offset, nothing is appended,
+/// and a conditional publish at the tail lands there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_conditional_publish_past_the_marker_is_refused_and_the_group_goes_on() {
+    let mut led = led_switched().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    let group = led.cluster.runtime(&led.leader.broker).group(&shard(0));
+    let group = group.expect("group");
+    let again = group.raft().client_write(Command::offset_rule_marker());
+    let again = again.await.expect("a second marker").log_id.index;
+    eventually(|| (group.commits().borrow().applied()?.index >= Index::new(again)).then_some(()))
+        .await;
+    let publish_at = |at: u64, payload: &'static [u8]| {
+        let proposed = led.engine.publish_at(
+            &broker,
+            &handle,
+            &shard(0),
+            Some(led.term),
+            vec![Bytes::from_static(payload)],
+            Default::default(),
+            at,
+            AckAt::Flushed,
+            PATIENCE,
+        );
+        tokio::spawn(proposed.expect("proposed").complete())
+    };
+    let at = led.engine.read_bound(&shard(0)).expect("bound");
+    let never = publish_at(u64::MAX, b"never").await.expect("joined");
+    assert_eq!(never, Err(CommitError::OffsetMismatch { tail: at }));
+    let landed = publish_at(at, b"first").await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((at, at)));
+    let refused = publish_at(at, b"stale").await.expect("joined");
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 1 }));
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at + 1, at + 1)));
+    let landed = publish_at(at + 2, b"at the tail").await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((at + 2, at + 2)));
+    led.cluster.stop().await;
+}
+
 /// **A conditional entry that reaches the leader's append off its offset is
 /// a blank on every member, and the next record counts it as skipped.** The
 /// propose task's precondition makes this unreachable; the append's own rule
@@ -1183,6 +1225,7 @@ async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
     let at = led.committed + 1;
     let raft = leader_member(&led).raft().clone();
     let off = Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"off"),
         producer: None,
@@ -1198,7 +1241,7 @@ async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
     let told = write_each(&raft, vec![off], Some(led.term)).await;
     for answer in told {
         let span = answer.await.expect("answered").expect("written");
-        assert_eq!(span.first.point.index, at);
+        assert_eq!(span.first.point.index, Index::new(at));
     }
     for marks in marks_on_every_member(&led, at, 1).await {
         assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
@@ -1224,6 +1267,7 @@ async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
     let raft = leader_member(&led).raft().clone();
     let (token, _written) = felix_storage::raft_log::WrittenToken::channel();
     let off = Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"off"),
         producer: None,
@@ -1243,7 +1287,7 @@ async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
         .await
         .expect("running");
     let span = told.await.expect("answered").expect("written");
-    assert_eq!(span.first.point.index, at);
+    assert_eq!(span.first.point.index, Index::new(at));
     for marks in marks_on_every_member(&led, at, 1).await {
         assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
     }
@@ -1811,6 +1855,133 @@ async fn a_trim_entry_is_counted_as_skipped() {
     let envelope = next(&mut receiver).await;
     assert_eq!(envelope.base_offset(), Some(at + 2));
     assert_eq!(envelope.skipped_before(), 1, "the trim's offset was a drop");
+    led.cluster.stop().await;
+}
+
+/// **Past the offset-rule marker a trim takes no offset.** It is answered at
+/// the offset it expected, a retry finds its floor in force, and the next
+/// record lands at that same offset with nothing reported skipped. The
+/// trim's entry still takes an index, so the offsets run behind the indexes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trim_past_the_marker_takes_no_offset() {
+    let mut led = led_switched().await;
+    let leader = led.leader.broker.to_string();
+    let (broker, handle) = broker_on_log_of(&led, &leader).await;
+    broker.allow_raft_head_trims_when(|| true);
+    let (mut receiver, _guard) = subscriber(&broker).await;
+
+    let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
+    let outcome = first.await.expect("joined").expect("committed");
+    let (at, _) = outcome.offsets.expect("offsets");
+    let key = shard(0);
+    let trim = |before: u64, expected: u64| {
+        led.engine.trim_at(
+            &broker,
+            &handle,
+            &key,
+            None,
+            before,
+            expected,
+            Bytes::from_static(b"holder"),
+            AckAt::Flushed,
+            PATIENCE,
+        )
+    };
+    let trimmed = trim(at, at + 1).await.expect("proposed").complete().await;
+    let trimmed = trimmed.expect("trimmed");
+    assert_eq!((trimmed.offset, trimmed.oldest), (Some(at + 1), at));
+    let again = trim(at, at + 1).await.expect("proposed").complete().await;
+    assert_eq!(again.expect("a floor in force").offset, None);
+
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(
+        outcome.offsets,
+        Some((at + 1, at + 1)),
+        "the trim took none"
+    );
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(at));
+    let envelope = next(&mut receiver).await;
+    assert_eq!(envelope.base_offset(), Some(at + 1));
+    assert_eq!(envelope.skipped_before(), 0, "the trim took no offset");
+    led.cluster.stop().await;
+}
+
+/// **A trim whose floor is the tail hides every record and the group goes
+/// on.** Past the marker an earlier trim took no offset, so the tail is still
+/// where the last record ended, and the floor may sit there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trim_to_the_tail_past_the_marker_hides_everything_and_the_group_goes_on() {
+    let mut led = led_switched().await;
+    let leader = led.leader.broker.to_string();
+    let (broker, handle) = broker_on_log_of(&led, &leader).await;
+    broker.allow_raft_head_trims_when(|| true);
+
+    let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
+    let outcome = first.await.expect("joined").expect("committed");
+    let (at, _) = outcome.offsets.expect("offsets");
+    let tail = at + 1;
+    let key = shard(0);
+    let trim = |before: u64, expected: u64| {
+        led.engine.trim_at(
+            &broker,
+            &handle,
+            &key,
+            None,
+            before,
+            expected,
+            Bytes::from_static(b"holder"),
+            AckAt::Flushed,
+            PATIENCE,
+        )
+    };
+    let below = trim(at, tail).await.expect("proposed").complete().await;
+    assert_eq!(below.expect("trimmed").oldest, at);
+    let all = trim(tail, tail).await.expect("proposed").complete().await;
+    assert_eq!(all.expect("trimmed to the tail").oldest, tail);
+
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((tail, tail)));
+    led.cluster.stop().await;
+}
+
+/// **A conditional publish queued right behind a trim lands at the tail
+/// the trim left.** Past the marker the trim takes no offset, so the tail
+/// is where the last record ended. The precondition must not count an
+/// offset for the trim while openraft holds it and the log does not yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conditional_publish_behind_a_trim_in_flight_lands_at_the_tail() {
+    let mut led = led_switched().await;
+    let leader = led.leader.broker.to_string();
+    let (broker, handle) = broker_on_log_of(&led, &leader).await;
+    broker.allow_raft_head_trims_when(|| true);
+    let key = shard(0);
+    for round in 0..20 {
+        let written = publish(&led, &broker, &handle, Bytes::from_static(b"record"));
+        let outcome = written.await.expect("joined").expect("committed");
+        let (_, last) = outcome.offsets.expect("offsets");
+        let tail = last + 1;
+        let trim = led
+            .engine
+            .trim_below(
+                &broker,
+                &handle,
+                &key,
+                None,
+                tail,
+                Bytes::from_static(b"holder"),
+                AckAt::Flushed,
+                PATIENCE,
+            )
+            .await
+            .expect("proposed");
+        let landed = publish_at_within(&led, &broker, &handle, b"behind", tail, PATIENCE);
+        trim.complete().await.expect("trimmed");
+        let landed = landed.await.expect("joined");
+        let landed = landed.map(|outcome| outcome.offsets);
+        assert_eq!(landed, Ok(Some((tail, tail))), "round {round}");
+    }
     led.cluster.stop().await;
 }
 

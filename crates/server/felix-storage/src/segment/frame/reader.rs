@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use crate::fs::File;
-use crate::log::{Offset, SegmentId};
+use crate::log::{Index, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry};
 use crate::segment::frame::{
@@ -59,7 +59,7 @@ impl FrameReader {
     pub fn frame_at_index(
         &self,
         index: &FrameIndex,
-        raft_index: u64,
+        raft_index: Index,
         end: u64,
     ) -> Result<Option<Frame>> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
@@ -82,8 +82,8 @@ impl FrameReader {
     pub fn read_index_range(
         &self,
         index: &FrameIndex,
-        from: u64,
-        until: u64,
+        from: Index,
+        until: Index,
         end: u64,
     ) -> Result<Vec<Frame>> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
@@ -102,16 +102,16 @@ impl FrameReader {
         Ok(frames)
     }
 
-    /// Each frame's Raft index, base offset and record count in
+    /// Each frame's Raft index, base offset and next offset in
     /// `from..until`, in order, looking no further than byte `end`. Reads
     /// verified headers only, no bodies.
     pub fn index_bases(
         &self,
         index: &FrameIndex,
-        from: u64,
-        until: u64,
+        from: Index,
+        until: Index,
         end: u64,
-        mut each: impl FnMut(u64, Offset, u32),
+        mut each: impl FnMut(Index, Offset, Option<Offset>),
     ) -> Result<()> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
         let mut position = self.start(&mut cursor, index.seek_index(from), end);
@@ -121,7 +121,7 @@ impl FrameReader {
                 break;
             }
             if header.index >= from {
-                each(header.index, header.base_offset, header.count);
+                each(header.index, header.base_offset, header.next_offset());
             }
             position += header.total_len;
         }
@@ -136,7 +136,7 @@ impl FrameReader {
         index: &FrameIndex,
         offset: Offset,
         end: u64,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<Index>> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
         // Seeks below `offset`: a frame holding no record shares its base
         // offset with the next, and the index may name that next one.
@@ -159,7 +159,7 @@ impl FrameReader {
     pub fn position_of(
         &self,
         index: &FrameIndex,
-        raft_index: u64,
+        raft_index: Index,
         end: u64,
     ) -> Result<Option<u64>> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
@@ -197,7 +197,7 @@ impl FrameReader {
                 return Ok(None);
             };
             if let Some(before) = last {
-                let follows = header.index == before.index + 1
+                let follows = header.index == before.index.next()
                     && before
                         .end_offset()
                         .is_some_and(|end| header.base_offset >= end)

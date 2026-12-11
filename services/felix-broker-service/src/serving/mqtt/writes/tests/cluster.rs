@@ -334,7 +334,6 @@ async fn a_batch_that_cannot_be_forwarded_is_refused_as_not_owner() {
 /// that runs Raft.** Only a Raft group here without a leader is waited out;
 /// an anonymous forward or an owner's refusal of a shard on the default
 /// engine is not.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_lasting_refusal_is_answered_at_once_on_a_broker_that_runs_raft() {
     use crate::shards::raft::tests as fixture;
@@ -409,7 +408,6 @@ async fn a_forward_whose_owner_was_deposed_is_sent_again() {
 /// shard's memory group**, so with Raft set and no group here nothing is
 /// written and the batch is refused. `write` itself refuses a stream without
 /// a log, so the batch is handed to the local write step directly.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_batch_for_an_in_memory_shard_without_a_group_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");

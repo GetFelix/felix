@@ -7,6 +7,8 @@
 //! away leaves its batch in place and the one behind keeps its offsets. See
 //! `docs/per-shard-raft.md`, "Writing through openraft".
 
+use felix_storage::log::position::one_per_entry;
+use felix_storage::log::{Index, Offset};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -30,7 +32,6 @@ use super::cache::{self, CacheCommand};
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
-use super::offsets;
 use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
@@ -259,14 +260,17 @@ impl Span {
     pub(super) fn written(self, records: u64) -> Result<Written, CommitError> {
         let Self { first, last } = self;
         let (first, last) = (first.point, last.point);
-        if first.term != last.term || last.index.checked_sub(first.index) != Some(records - 1) {
+        if first.term != last.term
+            || last.index.get().checked_sub(first.index.get()) != Some(records - 1)
+        {
             tracing::error!(?first, ?last, records, "a proposed batch is not one run");
             return Err(lost(UNKNOWN));
         }
         Ok(Written {
+            first: self.first.base_offset,
             end: self.last.next_offset,
             generation: last.term,
-            index: Some(last.index),
+            index: Some(last.index.get()),
         })
     }
 
@@ -518,6 +522,7 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
             };
             bytes += record.payload.len() + record.headers.as_ref().map_or(0, Bytes::len);
             Command {
+                offset_rule: false,
                 timestamp_micros: record.timestamp_micros,
                 payload: record.payload,
                 producer: first.map(|first| match per_record {
@@ -561,6 +566,7 @@ pub(crate) fn split_group(
     let commands = entries
         .into_iter()
         .map(|payload| Command {
+            offset_rule: false,
             timestamp_micros,
             payload,
             producer: None,
@@ -577,12 +583,25 @@ pub(crate) fn split_group(
     queued(commands, Vec::new(), Some(term), bytes, AckAt::Written)
 }
 
+/// The offset-rule marker, appended only while this member leads `term`.
+/// Acknowledged once written; whether it took is read from the apply.
+pub(crate) fn split_marker(term: u64) -> Result<(Proposal, Waiting), CommitError> {
+    queued(
+        vec![Command::offset_rule_marker()],
+        Vec::new(),
+        Some(term),
+        0,
+        AckAt::Written,
+    )
+}
+
 /// The same for a cache shard's writes. Each is one entry, and the batch
 /// is acknowledged once written: its caller waits for the commit.
 pub(crate) fn split_cache(writes: Vec<Unstamped>) -> Result<(Proposal, Waiting), CommitError> {
     let commands = writes
         .iter()
         .map(|_| Command {
+            offset_rule: false,
             timestamp_micros: 0,
             payload: Bytes::new(),
             producer: None,
@@ -731,7 +750,7 @@ pub(crate) async fn run(
     calls: Arc<AtomicU64>,
     lease: Lease,
     mut stamper: Option<Stamper>,
-    log: FrameStore,
+    mut log: Box<ProposeLog>,
 ) {
     let mut held = None;
     loop {
@@ -776,8 +795,8 @@ pub(crate) async fn run(
             // Paced here, off the Raft core: a leader whose log is ahead of
             // its disk spreads the wait across writes, and the core keeps
             // sending heartbeats. Followers append what they are sent.
-            if log.paced()
-                && until_stopped(log.admit(bytes as u64), &stop)
+            if log.store.paced()
+                && until_stopped(log.store.admit(bytes as u64), &stop)
                     .await
                     .is_none()
             {
@@ -818,12 +837,25 @@ pub(crate) async fn run(
         {
             return;
         }
+        if expected.is_some()
+            && until_stopped(Box::pin(log.caught_up(&raft, lease.length)), &stop)
+                .await
+                .is_none()
+        {
+            return;
+        }
         calls.fetch_add(1, Ordering::Relaxed);
         let responders = respond(answers, term.is_some());
         // A write cut short by `stop` drops its responders, which answer
         // their batches as stopped.
         let Some(sent) = until_stopped(
-            Box::pin(write(&raft, commands, responders, term, expected)),
+            Box::pin(write(
+                &raft,
+                commands,
+                responders,
+                term,
+                expected.map(|expected| (expected, &log.store)),
+            )),
             &stop,
         )
         .await
@@ -839,6 +871,40 @@ pub(crate) async fn run(
     }
 }
 
+/// The shard's log as the propose task reads it. Boxed, so the task's
+/// future, which every group keeps, stays small.
+pub(crate) struct ProposeLog {
+    pub(crate) store: FrameStore,
+    pub(crate) positions: watch::Receiver<LogPositions>,
+}
+
+impl ProposeLog {
+    /// Wait, for up to `patience`, until the log holds every entry openraft
+    /// does, so [`expected_last`] reads the next offset from the log instead
+    /// of guessing one per entry still in flight. Past the offset-rule
+    /// marker a trim or blank in flight takes no offset, and the guess would
+    /// refuse a conditional batch at the right one. openraft's last entry is
+    /// read through its core, behind every write this task already handed
+    /// it; its metrics can lag those. Given up on, the guess stands: a wrong
+    /// one only refuses.
+    async fn caught_up(&mut self, raft: &Raft<ShardTypes, Machine>, patience: Duration) {
+        let wait = async {
+            let last = raft
+                .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+                .await;
+            let Ok(Some(last)) = last else {
+                return;
+            };
+            while self.store.next_position().0 <= Index::new(last) {
+                if self.positions.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(patience, wait).await;
+    }
+}
+
 /// Hand `commands` to openraft, in order, as one write, each with the
 /// responder at its place. With a term, the
 /// write is appended only if this member still leads that term, which
@@ -846,16 +912,17 @@ pub(crate) async fn run(
 /// never lands in another. openraft admits or refuses the write whole, for
 /// the term and for its lease alike, and appends it at consecutive indexes.
 ///
-/// A conditional batch (`expected`) is also appended only if the leader's
-/// last log id is `(term, expected - 1)`, which openraft checks in the same
-/// step: exactly when its first record would land at `expected`. Otherwise
-/// nothing is appended and the batch is refused with the log id there.
+/// A conditional batch (`expected`, with the leader's log) is also appended
+/// only if the leader's last log id is the one [`expected_last`] resolves,
+/// which openraft checks in the same step: exactly when its first record
+/// would land at `expected`. Otherwise nothing is appended and the batch is
+/// refused with the log id there.
 pub(super) async fn write(
     raft: &Raft<ShardTypes, Machine>,
     commands: Vec<Command>,
     responders: Vec<Respond<ClientWriteResult<ShardTypes>>>,
     term: Option<u64>,
-    expected: Option<u64>,
+    expected: Option<(u64, &FrameStore)>,
 ) -> Result<(), Fatal<ShardTypes>> {
     debug_assert_eq!(commands.len(), responders.len());
     let option = match term {
@@ -863,7 +930,9 @@ pub(super) async fn write(
         None => WriteOption::default(),
     };
     let option = match (term, expected) {
-        (Some(term), Some(expected)) => option.with_last_log_id(expected_last(term, expected)),
+        (Some(term), Some((expected, log))) => {
+            option.with_last_log_id(expected_last(term, expected, log.next_position()))
+        }
         _ => option,
     };
     let writes = commands.into_iter().zip(responders.into_iter().map(Some));
@@ -871,14 +940,38 @@ pub(super) async fn write(
 }
 
 /// The last log id a leader of `term` has when its next entry lands at
-/// `expected`. A leader appends a blank of its own term before it takes any
-/// write, so its last entry is always of its own term and the index alone
-/// decides. With `expected` 0 no entry can land there: term 0 is never a
-/// leader's, so nothing matches.
-pub(super) fn expected_last(term: u64, expected: u64) -> LogIdOf<ShardTypes> {
-    match offsets::entry_below(expected) {
+/// `expected`, from its log's next index and offset, `next`. Offsets are
+/// not indexes (a re-form's gap, a snapshot's end, blanks past the
+/// offset-rule marker), so the entry is found through the log: the one
+/// before `next` when the log ends at `expected`. The propose task first
+/// waits for the log to hold what openraft does ([`ProposeLog::caught_up`]).
+/// Should that wait give up, past the log's end this counts one offset for
+/// each entry openraft holds that the log does not yet; a guess that is
+/// wrong only refuses the batch, and the log's own check at the offset
+/// (`blank_at`) still stops a batch at the wrong place. A leader
+/// appends a blank of its own term before it takes any write, so its last
+/// entry is of its own term and the index decides.
+///
+/// Below the log's end, or with no entry before `expected`, no last log id
+/// can match: term 0 is never a leader's.
+pub(super) fn expected_last(
+    term: u64,
+    expected: u64,
+    (next_index, next_offset): (Index, Offset),
+) -> LogIdOf<ShardTypes> {
+    let never = LogIdOf::<ShardTypes>::new(0_u64.into(), 0);
+    let Some(ahead) = expected.checked_sub(next_offset) else {
+        return never;
+    };
+    // An offset no log reaches, such as `u64::MAX`, overflows once indexes
+    // run ahead of offsets.
+    match next_index
+        .get()
+        .checked_add(ahead)
+        .and_then(|end| end.checked_sub(1))
+    {
         Some(index) => LogIdOf::<ShardTypes>::new(term.into(), index),
-        None => LogIdOf::<ShardTypes>::new(0_u64.into(), 0),
+        None => never,
     }
 }
 
@@ -1082,17 +1175,14 @@ fn write_outcome(
     match result {
         Some(Ok(applied)) => {
             felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
-            // The state machine answers where the entry ends. A memory
-            // group does not, and its offsets are its indexes.
+            // The state machine answers where the entry starts and ends.
             Ok(WrittenPoint {
                 point: LogPoint {
                     term: **applied.log_id.committed_leader_id(),
-                    index: applied.log_id.index,
+                    index: Index::new(applied.log_id.index),
                 },
-                next_offset: applied
-                    .data
-                    .end
-                    .unwrap_or_else(|| offsets::after(applied.log_id.index)),
+                base_offset: applied.data.base,
+                next_offset: applied.data.end,
             })
         }
         // Refused before anything was appended: openraft answers an
@@ -1114,7 +1204,7 @@ fn write_outcome(
                 ..
             },
         ))) => Err(CommitError::OffsetMismatch {
-            tail: offsets::after(actual.index),
+            tail: one_per_entry::offset_after(Index::new(actual.index)),
         }),
         Some(Err(ClientWriteError::PreconditionFailed(_))) => Err(lost(NO_TERM)),
         Some(Err(_)) => Err(lost(DISCARDED)),
@@ -1219,7 +1309,7 @@ fn unled(why: Lost, unwritten: bool) -> CommitError {
 pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send>(
     waiting: Waiting<W>,
     positions: watch::Receiver<LogPositions>,
-    flush_waiters: Waiters<(u64, u64)>,
+    flush_waiters: Waiters<(u64, Index)>,
     mut leading: impl Leading,
     stop: CancellationToken,
 ) -> Result<Written, Unacknowledged> {

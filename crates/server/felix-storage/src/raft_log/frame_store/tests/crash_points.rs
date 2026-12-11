@@ -5,10 +5,12 @@
 //!
 //! Built only with the `sim` feature.
 
+use crate::log::Index;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
+use crate::raft_log::frame_store::writer::APPEND_WAIT;
 use crate::raft_log::tests::TestEntry;
 use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAME_SEGMENT_SUFFIX, FrameSegmentHeader};
 use crate::sim_fs;
@@ -238,7 +240,7 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
         let mut positions = raft.positions();
         tokio::time::timeout(
             BOUND,
-            positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == 19)),
+            positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == Index::new(19))),
         )
         .await
         .expect("flushed")
@@ -247,7 +249,11 @@ async fn a_cut_under_written_commit_keeps_everything_flushed_named() {
         let landed = arm(&sim, seed);
         append_flushed(&mut raft, &written[20..]).await;
         let flushed = raft.positions().borrow().flushed.map(|at| at.index);
-        assert_eq!(flushed, Some(19), "{at}: flushed ran ahead of the sync");
+        assert_eq!(
+            flushed,
+            Some(Index::new(19)),
+            "{at}: flushed ran ahead of the sync"
+        );
         let store = raft.frame_store().clone();
         store.poison("cut".to_owned());
         store.crash_for_tests();
@@ -329,7 +335,7 @@ async fn a_cut_at_each_step_of_a_seal_keeps_the_durable_prefix() {
                 append_flushed(&mut raft, &written[..2]).await;
                 spare_ready(&store).await;
                 let appended = 2 + roll_to(&mut raft, &written[2..], stop).await;
-                let durable = store.durable_through() as usize;
+                let durable = store.durable_next_index().get() as usize;
                 store.poison("cut".to_owned());
                 sim_fs::crash(&sim.0, seed).expect("crash");
                 release(&store);
@@ -381,11 +387,12 @@ async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
                     .is_some_and(|ok| ok.is_ok()),
                 "{at}"
             );
-            let WriterAt::Generation(generation) = store.writer_at(last).await.expect("writer")
+            let WriterAt::Generation(generation) =
+                store.writer_at(Index::new(last)).await.expect("writer")
             else {
                 panic!("{at}: no writer at {last}");
             };
-            RaftStore::save_committed(&store, last, generation)
+            RaftStore::save_committed(&store, Index::new(last), generation)
                 .await
                 .expect("save");
             store.commit_written().await;
@@ -400,7 +407,7 @@ async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
                 "{at}: a written entry was lost"
             );
             assert!(
-                reopened.frame_store().committed().0 > last,
+                reopened.frame_store().committed().0 > Index::new(last),
                 "{at}: the commit id went back to {:?}",
                 reopened.frame_store().committed()
             );
@@ -422,7 +429,7 @@ impl Drop for Dead {
 
 fn written_at(index: u64) -> FramePending {
     FramePending {
-        target: index + 1,
+        target: Index::new(index + 1),
         holds_trim: false,
     }
 }
@@ -459,7 +466,7 @@ async fn a_flush_from_before_the_roll_leaves_the_seal_alone() {
         store.release_seal(SealStep::Synced);
         let _ = tokio::time::timeout(BOUND, f0).await.expect("F0 finished");
         assert!(store.sealing().is_some(), "{at}: F0 finished the seal");
-        let durable = store.durable_through() as usize;
+        let durable = store.durable_next_index().get() as usize;
         store.poison("cut".to_owned());
         sim_fs::crash(&sim.0, seed).expect("crash");
         release(&store);
@@ -499,7 +506,7 @@ async fn a_failed_seal_sync_poisons_the_log_and_renames_nothing() {
                 .any(|path| sim_fs::file_len(&sim.0, path).expect("len") > Some(0)),
             "{at}: the new segment lost its provisional name"
         );
-        let durable = store.durable_through() as usize;
+        let durable = store.durable_next_index().get() as usize;
         sim_fs::crash(&sim.0, seed).expect("crash");
         drop((raft, store));
 
@@ -529,10 +536,14 @@ async fn a_truncation_against_a_stopped_seal_keeps_exactly_what_it_kept() {
                     .expect("append"),
             );
             let first = store.active_first();
-            let kept = if below { first - 1 } else { first + 1 };
+            let kept = if below {
+                first.get() - 1
+            } else {
+                first.get() + 1
+            };
             // The store's own truncation: the Raft log's waits for the
             // flushes the stopped seal holds back.
-            store.truncate(kept).await.expect("truncate");
+            store.truncate(Index::new(kept)).await.expect("truncate");
             if below {
                 // The truncation gave the seal up; its flush must find it gone.
                 assert_eq!(store.sealing(), None, "{at}");
@@ -624,7 +635,7 @@ async fn a_poison_waits_for_a_truncation_it_raced() {
         store.hold_seal(SealStep::CutChecked);
         let truncation = {
             let store = store.clone();
-            tokio::spawn(async move { store.truncate(5).await })
+            tokio::spawn(async move { store.truncate(Index::new(5)).await })
         };
         until("the truncation's poison check", || {
             store.seal_reached(SealStep::CutChecked) > 0
@@ -755,7 +766,7 @@ fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Dur
         );
         assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
         assert_eq!((store.seals(), store.sealing()), (seals, sealing));
-        assert_eq!(store.tail_index_now(), appended as u64 + 10);
+        assert_eq!(store.tail_index_now(), Index::new(appended as u64 + 10));
         drop(turn);
         until("the seal", || store.sealing().is_none()).await;
         let more = appended + 10;
@@ -821,7 +832,7 @@ async fn a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix(
             let _release = Releasing(store.clone());
             let written = history(0..120);
             let (appended, turn, waiting) = past_the_ceiling(&mut raft, &store, &written).await;
-            let durable = store.durable_through() as usize;
+            let durable = store.durable_next_index().get() as usize;
             let landed = arm(&sim, seed);
             let torn = append(&mut raft, &written[appended..appended + 10])
                 .await
@@ -889,7 +900,7 @@ async fn a_roll_returns_without_waiting_on_a_slow_sync() {
             let mut longest = Duration::ZERO;
             while reading.load(Ordering::Acquire) {
                 let asked = std::time::Instant::now();
-                store.read_held(0, 2).expect("read");
+                store.read_held(Index::new(0), Index::new(2)).expect("read");
                 longest = longest.max(asked.elapsed());
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -938,7 +949,7 @@ async fn a_restore_whose_commit_flush_fails_poisons_the_log() {
     spare_ready(&store).await;
     sim_fs::fail_flush(&sim.0, 0).expect("fail");
     store
-        .restore_to(2, None, None)
+        .restore_to(Index::new(2), None, None)
         .await
         .expect_err("the commit flush failed");
     assert!(sim_fs::flush_failed(&sim.0).expect("failed"));

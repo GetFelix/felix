@@ -383,6 +383,14 @@ pub(crate) struct ReadSource {
     pub(crate) log_capacity: usize,
 }
 
+/// A trim record: the floor it sets, and how many offsets it took. One
+/// below the offset-rule marker and on the hybrid's log, none past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrimRecord {
+    pub(crate) floor: u64,
+    pub(crate) taken: u64,
+}
+
 /// One publish batch, durable and waiting for the mark.
 #[derive(Debug)]
 pub(crate) struct HeldBatch {
@@ -395,9 +403,9 @@ pub(crate) struct HeldBatch {
     pub(crate) first_offset: u64,
     /// A commit's state updates, applied when the event is released.
     pub(crate) commit: Option<std::sync::Arc<[crate::commit::StateOp]>>,
-    /// The floor of a trim record, which is the batch's one record and is
-    /// applied to the ring rather than appended to it.
-    pub(crate) trim: Option<u64>,
+    /// A trim record, the batch's one record, which is applied to the ring
+    /// rather than appended to it.
+    pub(crate) trim: Option<TrimRecord>,
     /// Told once the batch reaches the ring: a trim's floor, or a commit's
     /// state updates.
     pub(crate) ring_applied: Option<tokio::sync::oneshot::Sender<()>>,
@@ -472,9 +480,15 @@ impl HeldBatch {
         self.payloads.iter().map(Bytes::len).sum()
     }
 
-    /// One past the batch's last offset.
+    /// One past the batch's last offset. A trim's headers are its one
+    /// payload, but it takes only the offsets it took: none past the
+    /// offset-rule marker, where waiting for the bound to pass its record
+    /// would wait for the next publish.
     pub(crate) fn end(&self) -> u64 {
-        self.first_offset + self.payloads.len() as u64 + self.blanks
+        match self.trim {
+            Some(trim) => self.first_offset + trim.taken,
+            None => self.first_offset + self.payloads.len() as u64 + self.blanks,
+        }
     }
 }
 

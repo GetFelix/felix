@@ -57,15 +57,17 @@ export default function register(ctx) {
           );
           assert.deepEqual(trimmed, { trimmed: true, offset: tail, oldest: tail - 1n, tail: null });
 
-          // The trim took the offset the first one expected.
+          // The trim took no offset, so sent again it finds its floor in force.
           const again = await trimmer.trimBefore(
             tenant, namespace, stream, 0, tail - 1n, tail, Buffer.from("who"),
           );
-          assert.deepEqual(again, { trimmed: false, offset: null, oldest: null, tail: tail + 1n });
+          assert.deepEqual(again, { trimmed: true, offset: null, oldest: tail - 1n, tail: null });
 
           // At or below the floor nothing is written, but the tail must still match.
-          const noop = await trimmer.trimBefore(tenant, namespace, stream, 0, tail - 2n, tail + 1n);
+          const noop = await trimmer.trimBefore(tenant, namespace, stream, 0, tail - 2n, tail);
           assert.deepEqual(noop, { trimmed: true, offset: null, oldest: tail - 1n, tail: null });
+          const stale = await trimmer.trimBefore(tenant, namespace, stream, 0, tail - 2n, tail - 1n);
+          assert.deepEqual(stale, { trimmed: false, offset: null, oldest: null, tail });
 
           // A reader refused below the floor learns where to resume and who trimmed.
           await assert.rejects(trimmer.read(tenant, namespace, stream, 0, tail - 2n), (err) => {

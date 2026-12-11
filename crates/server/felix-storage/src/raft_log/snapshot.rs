@@ -24,7 +24,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::{generation_of, invalid, state_file, term_of_generation};
+use crate::log::Index;
 use crate::log::Offset;
+use crate::log::position::one_per_entry;
 
 /// `"FLSS"`.
 const MAGIC: u32 = 0x464C_5353;
@@ -44,7 +46,7 @@ const RECEIVE_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotId {
     pub term: u64,
-    pub index: Offset,
+    pub index: Index,
 }
 
 /// Reads the offset after a snapshot's last entry from the first
@@ -52,7 +54,19 @@ pub struct SnapshotId {
 /// shorter), `None` when the data carries none. The group that writes the
 /// data knows its layout; a store opened without one counts an entry as one
 /// offset.
-pub type SnapshotEnd = fn(&[u8]) -> Option<Offset>;
+pub type SnapshotEnd = fn(&[u8]) -> Option<CarriedEnd>;
+
+/// What a snapshot's data says about the entry after its last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarriedEnd {
+    /// The offset after the last entry.
+    pub end: Offset,
+    /// Whether the next entry comes after the offset-rule marker. A log
+    /// restarted past the snapshot takes its rule from here, never from a
+    /// default, or a blank after it would take an offset on this member and
+    /// none on the others.
+    pub switched: bool,
+}
 
 /// How much of a snapshot's data a [`SnapshotEnd`] is shown.
 pub const SNAPSHOT_END_PREFIX: usize = 16;
@@ -122,7 +136,7 @@ struct Shared {
     /// The last entry the stored snapshot covers and the offset after it
     /// when the data says, behind a lock that is never held across I/O. A
     /// purge reads it on a runtime worker.
-    covered: parking_lot::Mutex<Option<(SnapshotId, Option<Offset>)>>,
+    covered: parking_lot::Mutex<Option<(SnapshotId, Option<CarriedEnd>)>>,
     ends: Option<SnapshotEnd>,
     /// Set under `stored`, so an install either finishes before the close
     /// or is refused.
@@ -150,7 +164,7 @@ impl Shared {
         &self,
         last: Option<SnapshotId>,
         data: &[u8],
-    ) -> Option<(SnapshotId, Option<Offset>)> {
+    ) -> Option<(SnapshotId, Option<CarriedEnd>)> {
         let end = self.ends.and_then(|ends| ends(prefix(data)));
         last.map(|last| (last, end))
     }
@@ -299,10 +313,23 @@ impl SnapshotStore {
     /// [`Self::covers`] with the offset after that entry: what the data
     /// carries, else its index plus one.
     pub fn covered_end(&self) -> Option<(SnapshotId, Offset)> {
-        self.shared
-            .covered
-            .lock()
-            .map(|(last, end)| (last, end.unwrap_or(last.index.saturating_add(1))))
+        self.covered_point()
+            .map(|(last, carried)| (last, carried.end))
+    }
+
+    /// [`Self::covered_end`] with the offset rule of the entry after it.
+    /// Data that carries no end predates the marker: the next entry is not
+    /// switched.
+    pub fn covered_point(&self) -> Option<(SnapshotId, CarriedEnd)> {
+        self.shared.covered.lock().map(|(last, carried)| {
+            (
+                last,
+                carried.unwrap_or(CarriedEnd {
+                    end: one_per_entry::offset_after(last.index),
+                    switched: false,
+                }),
+            )
+        })
     }
 
     /// Take the lock an install or a read holds across its file I/O.
@@ -353,6 +380,25 @@ impl SnapshotStore {
     }
 }
 
+/// The stored snapshot's last id in `dir`, which no store has open, and the
+/// offset after it: read by `ends` when its data carries one, else one
+/// past its index, which holds only before the offset-rule marker.
+pub(crate) fn end_in(
+    dir: &Path,
+    ends: Option<SnapshotEnd>,
+) -> io::Result<Option<(SnapshotId, Offset)>> {
+    Ok(read(dir)?.and_then(|stored| {
+        let last = stored.last?;
+        let carried = ends.and_then(|ends| ends(prefix(&stored.data)));
+        Some((
+            last,
+            carried.map_or(one_per_entry::offset_after(last.index), |carried| {
+                carried.end
+            }),
+        ))
+    }))
+}
+
 /// What a [`SnapshotEnd`] is shown of `data`.
 fn prefix(data: &[u8]) -> &[u8] {
     &data[..data.len().min(SNAPSHOT_END_PREFIX)]
@@ -383,7 +429,7 @@ fn header_without_crc(
 ) -> io::Result<[u8; HEADER_LEN]> {
     let (index, generation) = match last {
         None => (0, 0),
-        Some(last) => (last.index, generation_of(last.term)?),
+        Some(last) => (last.index.get(), generation_of(last.term)?),
     };
     let meta_len = u32::try_from(meta_len)
         .map_err(|_| invalid("snapshot metadata is over 4 GiB".to_string()))?;
@@ -419,7 +465,10 @@ fn decode_header(header: &[u8]) -> Option<Header> {
     let index = u64::from_be_bytes(header[8..16].try_into().ok()?);
     let generation = u64::from_be_bytes(header[16..24].try_into().ok()?);
     let last = match term_of_generation(generation) {
-        Some(term) => Some(SnapshotId { term, index }),
+        Some(term) => Some(SnapshotId {
+            term,
+            index: Index::new(index),
+        }),
         None if index == 0 => None,
         None => return None,
     };

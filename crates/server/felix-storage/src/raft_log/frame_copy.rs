@@ -36,7 +36,7 @@ impl ClosedFrameLog {
     pub(crate) async fn close(store: FrameStore) -> crate::Result<Self> {
         store.close().await?;
         Ok(Self {
-            dir: crate::raft_log::RaftStore::dir(&store).to_path_buf(),
+            dir: store.dir().to_path_buf(),
         })
     }
 

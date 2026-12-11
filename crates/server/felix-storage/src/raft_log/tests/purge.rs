@@ -1,5 +1,6 @@
 //! Purge and the purged id.
 
+use crate::log::Index;
 use openraft::storage::RaftLogStorage;
 
 use super::machine::Machine;
@@ -257,7 +258,7 @@ async fn a_purge_stays_within_the_stored_snapshot() {
     assert!(
         machine
             .snapshots
-            .install(snapshot(8))
+            .install(snapshot(Index::new(8)))
             .await
             .expect("install")
     );
@@ -273,7 +274,7 @@ async fn a_purge_stays_within_the_stored_snapshot() {
     assert!(
         machine
             .snapshots
-            .install(snapshot(3))
+            .install(snapshot(Index::new(3)))
             .await
             .expect("install")
     );
@@ -402,7 +403,8 @@ async fn a_purge_that_only_wrote_its_id_reads_as_done() {
         raft.disk_log().close().await.expect("close");
         drop(raft);
         let id = Purged {
-            index: purged.index,
+            switched: false,
+            index: Index::new(purged.index),
             generation: **purged.committed_leader_id() + 1,
             end: None,
         };
@@ -435,9 +437,9 @@ async fn the_first_index_reader_follows_a_purge() {
     let mut raft = open(&dir);
     let first = raft.first_index_reader();
     append_flushed(&mut raft, &thirty()[..12]).await;
-    assert_eq!(first(), 0);
+    assert_eq!(first(), Index::new(0));
     raft.purge(log_id(3, 40)).await.expect("purge");
-    assert_eq!(first(), 41);
+    assert_eq!(first(), Index::new(41));
 }
 
 /// A re-formed voter keeps its base, gets a purged id at the gap's end, and
@@ -483,7 +485,8 @@ async fn a_re_formed_voters_base_stays_below_the_gap() {
         purged::store(
             dir.path(),
             &Purged {
-                index: first - 1,
+                switched: false,
+                index: Index::new(first - 1),
                 generation: 2,
                 end: None,
             },
@@ -672,7 +675,10 @@ async fn an_adopted_base_is_hidden_until_the_gap_purge() {
 
 /// The base's last entry, as the gap snapshot's install looks for it.
 async fn base_page(raft: &RaftLog<Types, Codec, FrameStore>) -> Vec<TestEntry> {
-    raft.reader().base_page(11, 13).await.expect("base")
+    raft.reader()
+        .base_page(Index::new(11), Index::new(13))
+        .await
+        .expect("base")
 }
 
 /// A call that outlasts the threshold is warned about; one under it, and
@@ -705,14 +711,20 @@ async fn a_call_longer_than_the_threshold_is_warned_about() {
 }
 
 /// Reads a test snapshot's end: its data is the end as 8 bytes.
-fn test_end(data: &[u8]) -> Option<crate::log::Offset> {
-    Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+fn test_end(data: &[u8]) -> Option<crate::raft_log::CarriedEnd> {
+    Some(crate::raft_log::CarriedEnd {
+        end: u64::from_be_bytes(data.get(..8)?.try_into().ok()?),
+        switched: data.get(8) == Some(&1),
+    })
 }
 
 /// A snapshot of `index` in term 3 whose last entry ends at `end`.
 fn ending_snapshot(index: u64, end: u64) -> StoredSnapshot {
     StoredSnapshot {
-        last: Some(SnapshotId { term: 3, index }),
+        last: Some(SnapshotId {
+            term: 3,
+            index: Index::new(index),
+        }),
         meta: Bytes::new(),
         data: Bytes::copy_from_slice(&end.to_be_bytes()),
     }
@@ -739,10 +751,12 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
             .expect("install")
     );
     raft.purge(log_id(3, 40)).await.expect("purge");
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 57);
+    assert_eq!(raft.frame_store().tail_offset_now(), 57);
     append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(41).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(41))
+            .expect("read"),
         Some(58)
     );
     raft.frame_store().close().await.expect("close");
@@ -750,7 +764,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
 
     // The purged id was written and the restart never ran: the next
     // append restarts the log.
-    let id = Purged::ending_at(40, 4, 57);
+    let id = Purged::ending_at(Index::new(40), 4, 57, false);
     assert_eq!(id.end, Some(57));
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
@@ -761,7 +775,9 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
     let mut raft = open_frames(&dir);
     append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(40).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(40))
+            .expect("read"),
         Some(57)
     );
     raft.frame_store().close().await.expect("close");
@@ -777,11 +793,8 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
     )
     .expect("open");
     assert_eq!(
-        (
-            RaftStore::tail_index_now(&store),
-            RaftStore::tail_offset_now(&store)
-        ),
-        (41, 57)
+        (RaftStore::tail_index_now(&store), store.tail_offset_now()),
+        (Index::new(41), 57)
     );
     store.close().await.expect("close");
 }
@@ -791,7 +804,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
 /// last entry ends.
 #[tokio::test]
 async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
-    use crate::raft_log::{RaftStore, SnapshotStore};
+    use crate::raft_log::SnapshotStore;
 
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
@@ -813,8 +826,194 @@ async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
     );
     append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(40).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(40))
+            .expect("read"),
         Some(57)
     );
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 58);
+    assert_eq!(raft.frame_store().tail_offset_now(), 58);
+}
+
+/// **A purge through the whole log past the offset-rule marker keeps the
+/// rule.** The purged id says the next entry is switched, so after a
+/// reopen a blank takes no offset, as it would have in the log.
+#[tokio::test]
+async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(
+        &mut raft,
+        &[
+            normal(1, 1, "a"),
+            normal(1, 2, "b"),
+            normal(1, 3, "c"),
+            normal(1, 4, "rule"),
+            blank(2, 5),
+            normal(2, 6, "d"),
+        ],
+    )
+    .await;
+    assert_eq!(raft.frame_store().tail_offset_now(), 5);
+    raft.purge(log_id(1, 4)).await.expect("purge below the end");
+    raft.purge(log_id(2, 6))
+        .await
+        .expect("purge through the end");
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    let mut raft = open_frames(&dir);
+    assert_eq!(raft.frame_store().tail_offset_now(), 5);
+    append_flushed(&mut raft, &[blank(3, 7), normal(3, 8, "e")]).await;
+    assert_eq!(
+        raft.frame_store()
+            .next_offset_after(Index::new(7))
+            .expect("read"),
+        Some(5)
+    );
+    assert_eq!(
+        raft.frame_store()
+            .next_offset_after(Index::new(8))
+            .expect("read"),
+        Some(6)
+    );
+    raft.frame_store().close().await.expect("close");
+}
+
+/// **A log that ends below the marker and installs a snapshot past it takes
+/// the snapshot's rule.** The purge past its end restarts it switched, so
+/// the next blank takes no offset, as on the members that hold the marker.
+#[tokio::test]
+async fn a_snapshot_past_the_marker_restarts_a_log_below_it_switched() {
+    use crate::raft_log::SnapshotStore;
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(&mut raft, &thirty()[..4]).await;
+    let snapshots = SnapshotStore::open_reading_ends(dir.path(), test_end).expect("snapshots");
+    raft.purge_within(&snapshots).expect("nothing purged");
+    let mut snapshot = ending_snapshot(40, 30);
+    snapshot.data = Bytes::copy_from_slice(&[&30u64.to_be_bytes()[..], &[1]].concat());
+    assert!(snapshots.install(snapshot).await.expect("install"));
+    raft.purge(log_id(3, 40)).await.expect("purge");
+    append_flushed(&mut raft, &[blank(4, 41), normal(4, 42, "next")]).await;
+    assert_eq!(
+        raft.frame_store()
+            .next_offset_after(Index::new(41))
+            .expect("read"),
+        Some(30)
+    );
+    assert_eq!(raft.frame_store().tail_offset_now(), 31);
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+    let raft = open_frames(&dir);
+    assert_eq!(raft.frame_store().tail_offset_now(), 31);
+    raft.frame_store().close().await.expect("close");
+}
+
+/// **Entries past the offset-rule marker read back from the segments at
+/// their indexes.** Blanks past the marker take no offset, so offsets fall
+/// behind indexes; a reopen empties the tail cache, so every read here
+/// goes to the segments and must step by index.
+#[tokio::test]
+async fn entries_past_the_marker_read_back_by_index_after_a_reopen() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let entries = vec![
+        normal(1, 1, "a"),
+        normal(1, 2, "b"),
+        normal(1, 3, "rule"),
+        blank(2, 4),
+        normal(2, 5, "c"),
+        blank(3, 6),
+        normal(3, 7, "d"),
+        blank(4, 8),
+        blank(5, 9),
+    ];
+    append_flushed(&mut raft, &entries).await;
+    // The marker and the four blanks after it took no offset.
+    assert_eq!(raft.frame_store().tail_offset_now(), 5);
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    let raft = open_frames(&dir);
+    assert_eq!(all(&raft).await.expect("read"), entries);
+    assert_eq!(
+        raft.reader()
+            .try_get_log_entries(3..=8)
+            .await
+            .expect("read across the marker"),
+        entries[2..=7]
+    );
+    assert_eq!(
+        raft.reader()
+            .try_get_log_entries(7..)
+            .await
+            .expect("read the trailing blanks"),
+        entries[6..]
+    );
+    assert_eq!(
+        raft.log_state().await.expect("state").last_log_id,
+        Some(log_id(5, 9))
+    );
+    raft.frame_store().close().await.expect("close");
+}
+
+/// **Past the marker, an entry that takes no offset is not in a read by
+/// offset.** A blank there shares its base offset with the record after
+/// it, so a reader handed both would count the blank's offset as holding no
+/// event and then see a record at it.
+#[tokio::test]
+async fn a_read_by_offset_past_the_marker_holds_only_entries_that_take_one() {
+    use crate::log::{AppendOnlyLog, ReadRange};
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let entries = vec![
+        normal(1, 1, "a"),
+        normal(1, 2, "rule"),
+        blank(2, 3),
+        normal(2, 4, "c"),
+        blank(3, 5),
+        normal(3, 6, "d"),
+        blank(4, 7),
+    ];
+    append_flushed(&mut raft, &entries).await;
+    let store = raft.frame_store();
+    let offsets = |records: Vec<crate::log::LogRecord>| {
+        records
+            .into_iter()
+            .map(|record| (record.offset, record.payload))
+            .collect::<Vec<_>>()
+    };
+    let with_trims = store
+        .read_range_with_trims(ReadRange {
+            start: 1,
+            max_bytes: 1 << 20,
+        })
+        .await
+        .expect("read");
+    assert_eq!(
+        with_trims
+            .iter()
+            .map(|record| record.offset)
+            .collect::<Vec<_>>(),
+        [1, 2, 3],
+        "one record per offset"
+    );
+    let at = |offset| {
+        store.read_range(ReadRange {
+            start: offset,
+            max_bytes: 1,
+        })
+    };
+    assert_eq!(
+        offsets(at(2).await.expect("read").records)[0],
+        (2, bytes::Bytes::from_static(b"c"))
+    );
+    assert_eq!(
+        offsets(at(3).await.expect("read").records)[0],
+        (3, bytes::Bytes::from_static(b"d"))
+    );
+    assert!(at(4).await.expect("read at the tail").records.is_empty());
+    store.close().await.expect("close");
 }

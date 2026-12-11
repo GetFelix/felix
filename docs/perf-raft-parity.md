@@ -177,7 +177,8 @@ and every setting.
 | `rf3-kafka` | Kafka's own `kafka-producer-perf-test`, `acks=all`, 64 KiB batches, same settings on both engines. |
 | `rf3-mqtt` | MQTT 3.1.1 QoS 1 publishes, a window of 64 per connection, to a stream mounted at `bench/`. |
 | `rf3-mqtt-lat` | One authenticated MQTT connection on the shard leader, one QoS 1 publish in flight, 1 KiB, one shard. Reports publish to PUBACK p50, p99 and p999; p50 and p99 gate, p999 is shown. The connection is on the leader so the number is the engine's and not the forwarding hop, which `rf3-mqtt` covers. |
-| `rf3-fanout` | One publisher, four subscribers. Gates delivered throughput and delivery p99. |
+| `rf3-fanout` | One publisher held to `FANOUT_RATE` (10000) records a second with `pubsub --rate`, four subscribers. Gates delivery p50 and p99, delivered throughput, broker CPU per message, and the publisher's rate against 95% of the target. The rate is under what both engines ingest, so the latency is the delivery path's ([#3688](https://github.com/GetFelix/felix/issues/3688)). v0.7.3's loadgen has no `--rate`, so `build.sh` adds it to the baseline's copy with `scripts/ci/gate-baseline-fanout-rate.sh`. |
+| `rf3-fanout-tput` | The same publisher unpaced. Gates delivered throughput and broker CPU per message. Its delivery p99 is reported, not gated: both engines shed most publishes at ingress and the subscribers lag and replay, so the number is the backlog (`docs/perf-investigation-fanout-p99.md`). |
 | `rf3-kafka-tail` | One shard. `kafka-console-consumer` (partition 0, no consumer group, because Felix's Kafka layer refuses groups) tails the topic while `kafka-producer-perf-test` publishes at a fixed rate (`KAFKA_TAIL_RATE`, 15000 records/s; Raft's single-shard Kafka produce holds about 17000, [#2704](https://github.com/GetFelix/felix/issues/2704)). Gates the consumed rate over the producer's run time, and that the consumer got every record produced. The fetch rate over the consumer's own run includes the seconds before the producer starts, so it is recorded but not gated. There are no latency percentiles. |
 | `rf3-mqtt-tail` | One shard. `TAIL_SUBS` MQTT subscribers (QoS 1, filter `bench/#`) sit on the shard's leader, because a broker serves a SUBSCRIBE only for a shard it leads, while `TAIL_PUBLISHERS` QoS 1 connections publish at a fixed rate (`MQTT_TAIL_RATE`, 15000 messages/s) for exactly the subscribers' window. Gates delivered throughput and the publisher's rate against 95% of the target. |
 | `rf3-resume` | A resume loop on the shard's leader: each pass subscribes at a seed-derived offset in the first `RESUME_HISTORY` records (20000, written before the window opens, the same on both engines), reads `RESUME_SPAN` records and drops the subscription, over `RESUME_WORKERS` loops. Gates replayed throughput and the p50 and p99 from the subscribe to the first record, which is where the leader's read check (a lease or a read index round on Raft) lands. A publisher runs beside it. |
@@ -326,7 +327,10 @@ The two sides use different loadgens: head's ingest runs a `learn_owners` warm-u
 Failover, MQTT, resume and follower tail cannot run against v0.7.3 (its loadgen lacks the
 scenarios), so they ran on Raft only. The failover loadgen number (first ack after the kill, 0.06 to 1.4 ms) is the gap to the next ack on any shard, not a leader election time, so it is not reported; the raw JSON is in `loadgen-json/`. `rf3-mqtt-tail` did not measure on Raft in any round, and
 `rf3-idle-tput` did not measure on v0.7.3 in any round (its loadgen reported no publish for 30 s with 2,000 idle groups beside it; cause not determined, and v0.7.3's loadgen has no retry for shards still opening). The periodic-fsync RF 3 batched cells are a repeatable gap in all four
-rounds, not noise; their root cause is not measured here.
+rounds, not noise; their root cause is not measured here. The fanout delivery p99 is not a
+delivery-path regression: this run's `rf3-fanout` was unpaced and overloaded both engines, and
+below saturation Raft's delivery p99 is lower than v0.7.3's (`docs/perf-investigation-fanout-p99.md`,
+#3688). The cell is now paced, and the unpaced run is `rf3-fanout-tput`.
 
 Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size):
 

@@ -129,10 +129,17 @@ a peer that still sends one is refused as "Retired numbers" describes.
 A build that has something to offer beyond the base protocol says so in the
 handshake. The caller sends `HelloCapable` (kind 27), which is `Hello` followed
 by a `u64` of capability bits, and a responder that knows the kind answers
-`HelloCapableOk` (kind 28), `HelloOk` followed by its own bits. A responder that
-predates them refuses kind 27 as `UnsupportedKind`, and the caller greets it
-again with the plain `Hello`. A peer greeted either way with the plain kinds has
-no capabilities, and the plain kinds stay byte for byte what they were.
+`HelloCapableOk` (kind 28), `HelloOk` followed by its own bits.
+
+Every 0.8 broker offers a baseline as a listener, whatever its configuration:
+`FORWARD_OFFSETS`, `PING`, `FORWARD_INCARNATION`, `RECORD_HEADERS`,
+`SEQUENCED_FORWARDS`, `PLAIN_SEQUENCED_FORWARDS` and
+`RECORD_SEQUENCED_FORWARDS`. The caller closes the connection to a peer whose
+answer lacks any of them, and to one that refuses kind 27 as `UnsupportedKind`,
+which only a build from before capabilities does. So nothing that needs a
+baseline bit has a fallback for an older owner. A listener still answers a plain
+`Hello` with the plain `HelloOk`, byte for byte as before, and notes that caller
+as having no capabilities.
 
 Each bit says a peer answers some request. None changes how a body is read, so a
 bit this build does not know is carried and never asked about, rather than
@@ -661,13 +668,11 @@ sequenceDiagram
     participant B as Broker B
 
     A->>B: HelloCapable(correlation, node_id = A, bits)
-    alt B knows the kind
+    alt B offers the baseline
         B-->>A: HelloCapableOk(correlation, node_id = B, bits)
-    else B predates it
-        B-->>A: UnsupportedKind(correlation)
-        A->>B: Hello(correlation', node_id = A)
-        B-->>A: HelloOk(correlation', node_id = B)
-        Note over A: B has no capabilities
+    else B predates 0.8
+        B-->>A: UnsupportedKind(correlation), or bits without the baseline
+        Note over A: closes the connection
     end
 ```
 
@@ -702,19 +707,10 @@ only, around a forward whose correlation id matches; anything else is
 malformed.
 
 A forwarded publish or cache op names the incarnation of the assignment the
-ingress broker routed it by, in the same envelope, when it is not 0 and the
-owner offered `FORWARD_INCARNATION`. Here a capability bit is needed: a broker
-can report `stream_incarnations` and still predate the envelope around a
-forward, which it refuses as malformed. To an owner without the bit, and for a
+ingress broker routed it by, in the same envelope, when it is not 0. Every
+owner it reaches offered `FORWARD_INCARNATION`, which is in the baseline. For a
 stream or cache from before incarnations, the forward is its own kind byte for
 byte and is checked by generation alone.
-
-If the ingress broker cannot learn what the owner reads, the attempt fails
-before anything is sent and is retried. It is never sent without the
-incarnation. If the owner restarts onto an older build between the handshake
-and the send, its decoder rejects the envelope and its listener ends the request
-stream. Every forward in flight on that stream is then reported indeterminate,
-but none was applied.
 
 The owner compares the named incarnation with the one its own routes give the
 shard, before the generation. If its routes are behind, it waits for them as it
@@ -870,7 +866,8 @@ The answer has the same first byte, then:
 | 4 transferred | `u8` 0 accepted; 1 the vote changed (expected and actual votes); 2 the log is not flushed yet (expected and actual last log ids, optional) |
 | 5 written position taken | nothing |
 | 6 read index | the index (optional `u64`): one past the last entry the follower must apply before it reads. Absent when the member cannot give one: it does not lead, or a majority did not confirm in time that it still does |
-| 9 base | the lowest index the voter serves `u64` (the higher of its log's first entry and the trim floor at the base), then a `u32` count (at most 4,096) and that many entries. The entries run in order from the asked index and stop at the base's last entry, at the asked count, or past the asked bytes (8 MiB at most), but always carry the first. Empty when that index is above the asked one, and the learner starts again there |
+| 9 base | the lowest index the voter serves `u64` (the higher of its log's first entry and the trim floor at the base), then a `u32` count (at most 4,096) and that many entries. The entries run in order from the asked index and stop at the base's last entry, at the asked count, or past the asked bytes (8 MiB at most), but always carry the first. Empty when that index is above the asked one, and the learner starts again there. The first entry starts at its index under the older offset rule |
+| 10 base at | as 9 base, with the first entry's offset `u64` and offset rule `u8` (1 after the offset-rule marker, else 0) between the lowest index and the count. Sent instead of 9 only when the first entry does not start at its index under the older rule, which only a fleet that finalized `raft_snapshot_offsets` writes. The learner stages the base at that offset and refuses a voter whose next chunk starts anywhere but where its staged log ends |
 | 16 unreachable | a reason (name layout, up to 1,024 bytes) |
 | 17 no such member | the group and member. The broker holds no member for that copy and epoch |
 | 18 stopped | the group and member, and a reason |
@@ -1053,10 +1050,8 @@ is as safe on the owner as a local publish would have been on the ingress
 broker.
 
 The ingress broker passes the owner's `first_offset` on to a client that asked
-for ack offsets, but only from an owner that offered `FORWARD_OFFSETS`. An older
-owner answers a stream with no log with `0..=0`, which cannot be told from a
-batch written at offset 0, so its answer is relayed without an offset. The
-message's layout is unchanged, and an older ingress broker ignores the offsets.
+for ack offsets. Every owner offers `FORWARD_OFFSETS`, so a stream with no log
+is answered with the empty range and relayed without an offset.
 
 ## Retrying a forwarded publish
 

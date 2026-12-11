@@ -9,7 +9,8 @@ use openraft::entry::{Entry, EntryPayload, RaftEntry};
 use openraft::type_config::alias::CommittedLeaderIdOf;
 
 use super::{LogTypes, WrittenToken, generation_of, invalid, log_id, term_of};
-use crate::log::{AppendRecord, LogRecord, Offset, RecordMark};
+use crate::log::Index;
+use crate::log::{AppendRecord, CondPiece, LogRecord, Offset, RecordMark};
 
 /// How one user of the log stores what only it understands: its commands,
 /// its membership and its node ids.
@@ -29,11 +30,18 @@ pub trait EntryCodec<C: RaftTypeConfig>: Send + Sync + 'static {
     fn decode_data(&self, record: LogRecord) -> io::Result<C::D>;
 
     /// Whether `data`, as an entry whose base offset is `offset`, is stored
-    /// as a blank entry instead of its record. It must depend on `data` and
-    /// `offset` alone: the leader's append decides at the entry's final
-    /// place, and followers copy what it stored.
-    fn blank_at(&self, _data: &C::D, _offset: Offset) -> bool {
-        false
+    /// as a blank entry instead of its record. It must depend on `data`,
+    /// `offset` and the entry below alone: the leader's append decides at
+    /// the entry's final place, and followers copy what it stored. `below`
+    /// reads the kept conditional piece the entry just below is, if it is
+    /// one; a codec asks only for a piece past a batch's first.
+    fn blank_at(
+        &self,
+        _data: &C::D,
+        _offset: Offset,
+        _below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
+    ) -> io::Result<bool> {
+        Ok(false)
     }
 
     /// The token `data` carries, when its proposer waits to hear where it
@@ -56,26 +64,27 @@ pub trait EntryCodec<C: RaftTypeConfig>: Send + Sync + 'static {
     fn decode_node_id(&self, leader: &str) -> io::Result<C::NodeId>;
 }
 
-/// The entry the record holds. `first_index` is the log's first index: a
-/// record below it was purged, or predates the Raft log, and is never an
-/// entry.
+/// The entry at `index` that holds the record. The index is given, not
+/// read from the record's offset: past the offset-rule marker the two part.
+/// `first_index` is the log's first index: an entry below it was purged,
+/// or predates the Raft log, and is never an entry.
 pub(super) fn entry_from_record<C, K>(
     codec: &K,
+    index: Index,
     record: LogRecord,
-    first_index: Offset,
+    first_index: Index,
 ) -> io::Result<C::Entry>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
     K: EntryCodec<C>,
 {
-    let offset = record.offset;
-    if offset < first_index {
+    if index < first_index {
         return Err(invalid(format!(
-            "the record at offset {offset} is below the log's first index {first_index}"
+            "the entry at index {index} is below the log's first index {first_index}"
         )));
     }
-    let term = term_of(record.generation, offset)?;
+    let term = term_of(record.generation, index)?;
     let payload = match record.mark {
         RecordMark::GenerationStart => {
             // The payload repeats the generation. One that disagrees with
@@ -83,7 +92,7 @@ where
             let stamped = generation_of(term)?.to_be_bytes();
             if record.payload.as_ref() != stamped.as_slice() {
                 return Err(invalid(format!(
-                    "the generation-start record at offset {offset} names another generation than its header"
+                    "the generation-start record at index {index} names another generation than its header"
                 )));
             }
             EntryPayload::Blank
@@ -93,7 +102,7 @@ where
         }
         _ => EntryPayload::Normal(codec.decode_data(record)?),
     };
-    Ok(C::Entry::new(log_id::<C>(term, offset), payload))
+    Ok(C::Entry::new(log_id::<C>(term, index), payload))
 }
 
 /// An entry of `C`'s log as [`record_from_entry`] takes it.
@@ -103,12 +112,13 @@ pub(crate) type LogEntry<C> = Entry<
 >;
 
 /// The record that holds `entry`, whose base offset is `base_offset`, and
-/// the generation to stamp it with.
+/// the generation to stamp it with. `below` is [`EntryCodec::blank_at`]'s.
 pub(crate) fn record_from_entry<C, K>(
     codec: &K,
     entry: &LogEntry<C>,
     base_offset: Offset,
     timestamp_micros: u64,
+    below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
 ) -> io::Result<(AppendRecord, u64)>
 where
     C: LogTypes,
@@ -129,8 +139,12 @@ where
             Bytes::copy_from_slice(&generation.to_be_bytes()),
         )
     };
+    let blanked = match &entry.payload {
+        EntryPayload::Normal(data) => codec.blank_at(data, base_offset, below)?,
+        _ => false,
+    };
     let record = match &entry.payload {
-        EntryPayload::Normal(data) if codec.blank_at(data, base_offset) => blank(generation),
+        _ if blanked => blank(generation),
         EntryPayload::Blank => blank(generation),
         EntryPayload::Membership(membership) => {
             internal(RecordMark::Membership, codec.encode_membership(membership)?)

@@ -74,8 +74,8 @@ pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
 pub use reader::LogReader;
 pub use snapshot::{
-    SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore, StagedSnapshot,
-    StoredReader, StoredSnapshot,
+    CarriedEnd, SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore,
+    StagedSnapshot, StoredReader, StoredSnapshot,
 };
 pub use tail_cache::TailBudget;
 pub use written::{WrittenAt, WrittenPoint, WrittenToken};
@@ -92,9 +92,11 @@ use openraft::type_config::alias::LogIdOf;
 use self::flush_queue::FlushQueue;
 use self::hide::{Bounds, Covering, PastSnapshot};
 pub(crate) use self::store::RaftStore;
+use self::store::Setup;
 use self::tail_cache::Tail;
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
+use crate::log::Index;
 use crate::log::{FsyncMode, Offset};
 #[cfg(doc)]
 use crate::log::{LogConfig, RecordMark, UNKNOWN_WRITER};
@@ -147,7 +149,7 @@ pub struct RaftLog<C, K, S: RaftStore = DiskLog> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogPoint {
     pub term: u64,
-    pub index: u64,
+    pub index: Index,
 }
 
 /// How far a Raft log has got since it was opened, by the last entry of
@@ -179,8 +181,8 @@ impl LogPositions {
 #[derive(Default)]
 struct Positions {
     sent: tokio::sync::watch::Sender<LogPositions>,
-    written: Queue<(u64, u64)>,
-    flushed: Queue<(u64, u64)>,
+    written: Queue<(u64, Index)>,
+    flushed: Queue<(u64, Index)>,
 }
 
 impl Positions {
@@ -197,6 +199,7 @@ impl Positions {
 
 struct Shared<K, S: RaftStore = DiskLog> {
     log: S,
+    setup: Setup,
     codec: K,
     positions: Positions,
     /// The last purged entry.
@@ -232,7 +235,7 @@ struct Shared<K, S: RaftStore = DiskLog> {
     written_commit: bool,
     /// The copy's reservation (`raft-reserved`): no callback fires for an
     /// entry above it.
-    reserved: tokio::sync::Mutex<Option<u64>>,
+    reserved: tokio::sync::Mutex<Option<Index>>,
     /// The root's head-trim marker is known to be on disk.
     trim_marked: std::sync::atomic::AtomicBool,
     /// The root's record-headers marker is known to be on disk.
@@ -354,7 +357,8 @@ where
     /// As [`Self::new`], with this log's tail cache counted against `budget`
     /// instead of the process's. Every log of one broker shares one.
     pub fn with_tail_budget(log: DiskLog, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        Self::over(log, codec, budget)
+        let setup = Setup::of_disk_log(&log)?;
+        Self::over(log, setup, codec, budget)
     }
 
     /// The log underneath.
@@ -372,7 +376,8 @@ where
     /// Use `store`, a log of batch frames, as a Raft log, with the rules
     /// [`RaftLog::new`] states for a [`DiskLog`]. No group opens on one yet.
     pub fn on_frames(store: FrameStore, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        Self::over(store, codec, budget)
+        let setup = Setup::of_frames(&store);
+        Self::over(store, setup, codec, budget)
     }
 
     /// The frame log underneath.
@@ -388,41 +393,37 @@ where
     K: EntryCodec<C>,
 {
     /// [`RaftLog::with_tail_budget`] over any store.
-    pub(crate) fn over(log: S, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        if !log.is_raft_log() {
-            return Err(invalid(format!(
-                "{} was not opened as a Raft log",
-                log.label()
-            )));
-        }
-        let written_commit = log.fsync_mode() != FsyncMode::OnCommit;
-        if written_commit && !crate::run_state::rotates_on_crash(log.dir()) {
+    fn over(log: S, setup: Setup, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
+        let dir = setup.dir.as_path();
+        let written_commit = setup.fsync_mode != FsyncMode::OnCommit;
+        if written_commit && !crate::run_state::rotates_on_crash(dir) {
             return Err(invalid(format!(
                 "{} is a Raft log under {:?} on a root whose run does not rotate on a crash; it must fsync on commit",
-                log.label(),
-                log.fsync_mode()
+                setup.label, setup.fsync_mode
             )));
         }
-        let purged = purged::load(log.dir())?;
+        let purged = purged::load(dir)?;
         // The purged id the install wrote ends an adopted base's hiding;
         // a crash before the mark went leaves it behind.
-        let adopted = adopted::held(log.dir())?;
+        let adopted = adopted::held(dir)?;
         if adopted && purged.is_some() {
-            adopted::remove(log.dir())?;
+            adopted::remove(dir)?;
         }
         let shown_from = (adopted && purged.is_none()).then(|| log.tail_index_now());
-        let mut reserved = reserved::load(log.dir())?;
+        let mut reserved = reserved::load(dir)?;
         // Raft counts every entry it finds at start as flushed, so the
         // reservation covers them before the log is handed over, in every
         // fsync mode. A copy written by a build that reserved only under
         // written commit can hold entries above it.
         let tail = log.tail_index_now();
-        if tail > 0 && reserved.is_none_or(|reserved| reserved < tail - 1) {
-            let next = (tail - 1).saturating_add(reserved::STEP);
+        if let Some(last) = tail.prev()
+            && reserved.is_none_or(|reserved| reserved < last)
+        {
+            let next = last.forward(reserved::STEP);
             // A blocking synced write, like the loads above: this
             // constructor is not async and runs once per open, before
             // the log takes any traffic.
-            reserved::store(log.dir(), next)?;
+            reserved::store(dir, next)?;
             reserved = Some(next);
         }
         Ok(Self {
@@ -438,6 +439,7 @@ where
                     });
                 Shared {
                     log,
+                    setup,
                     codec,
                     positions: Positions::default(),
                     bounds: parking_lot::Mutex::new(Bounds {
@@ -486,7 +488,7 @@ where
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("{}: the log already keeps marks", self.shared.log.label()),
+                    format!("{}: the log already keeps marks", self.shared.label()),
                 )
             })?;
         if let LogMarkMode::Batched(interval) = mode {
@@ -506,7 +508,7 @@ where
         };
         let log = &self.shared.log;
         log.sync().await.map_err(writer::io_error)?;
-        let last = last_point(log).await?;
+        let last = last_point(log, self.shared.dir()).await?;
         if last.is_some() {
             marking.marks.raise_log(last).await?;
         }
@@ -532,18 +534,18 @@ where
 
     /// Waiters on [`LogPositions::written`], keyed by `(term, index)`, woken
     /// only once the position reaches their key.
-    pub fn written_waiters(&self) -> Waiters<(u64, u64)> {
+    pub fn written_waiters(&self) -> Waiters<(u64, Index)> {
         self.shared.positions.written.waiters()
     }
 
     /// Waiters on [`LogPositions::flushed`], as [`Self::written_waiters`].
-    pub fn flushed_waiters(&self) -> Waiters<(u64, u64)> {
+    pub fn flushed_waiters(&self) -> Waiters<(u64, Index)> {
         self.shared.positions.flushed.waiters()
     }
 
     /// The first index the log holds or will hold, read live: one past a
     /// purge that is hidden or on disk, else where the oldest segment starts.
-    pub fn first_index_reader(&self) -> Arc<dyn Fn() -> Offset + Send + Sync>
+    pub fn first_index_reader(&self) -> Arc<dyn Fn() -> Index + Send + Sync>
     where
         K: Send + Sync + 'static,
     {
@@ -596,7 +598,6 @@ where
     }
 
     fn bound_purges(&self, snapshots: &SnapshotStore, past: PastSnapshot) -> io::Result<()> {
-        let log = &self.shared.log;
         let purged = self.shared.bounds.lock().on_disk;
         let covered = snapshots.covers().map(|last| last.index);
         if let Some(purged) = purged
@@ -604,7 +605,7 @@ where
         {
             return Err(invalid(format!(
                 "{}: purged through index {}, past its snapshot, which covers {covered:?}",
-                log.label(),
+                self.shared.label(),
                 purged.index
             )));
         }
@@ -615,7 +616,10 @@ where
         self.shared.covering.set(covering).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{}: a snapshot already bounds its purges", log.label()),
+                format!(
+                    "{}: a snapshot already bounds its purges",
+                    self.shared.label()
+                ),
             )
         })
     }
@@ -641,21 +645,32 @@ where
 }
 
 /// Write `dir`'s purged id: the log starts after `index`, whose entry is
-/// of generation `generation` and ends at offset `end`. For a directory no
+/// of generation `generation` and ends at offset `end`; `switched` when the
+/// entry after it comes after the offset-rule marker. For a directory no
 /// log has open.
 pub(crate) fn store_purged(
     dir: &std::path::Path,
-    index: Offset,
+    index: Index,
     generation: u64,
     end: Offset,
+    switched: bool,
 ) -> io::Result<()> {
-    purged::store(dir, &purged::Purged::ending_at(index, generation, end))
+    purged::store(
+        dir,
+        &purged::Purged::ending_at(index, generation, end, switched),
+    )
 }
 
 /// The index the log in `dir` restarts at after its purged id, if one is
 /// saved.
-pub(crate) fn first_after_purged(dir: &std::path::Path) -> io::Result<Option<Offset>> {
-    Ok(purged::load(dir)?.map(|purged| purged.index + 1))
+pub(crate) fn first_after_purged(dir: &std::path::Path) -> io::Result<Option<Index>> {
+    Ok(purged::load(dir)?.map(|purged| purged.index.next()))
+}
+
+/// The purged index saved in `dir` and the offset after its entry. For a
+/// directory no log has open.
+pub(crate) fn purged_end(dir: &std::path::Path) -> io::Result<Option<(Index, Offset)>> {
+    Ok(purged::load(dir)?.map(|purged| (purged.index, purged.end())))
 }
 
 /// The purged id saved in `dir`, as a log id. For a directory no log has
@@ -674,15 +689,18 @@ pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>
 /// The last entry `log` holds as a Raft log, or the purged id when it holds
 /// none above it. What a member opening the directory would report as its
 /// last log id: none for an adopted base no install has purged over.
-pub(crate) async fn last_point(log: &impl RaftStore) -> io::Result<Option<LogPoint>> {
-    let purged = purged::load(log.dir())?;
+pub(crate) async fn last_point(
+    log: &impl RaftStore,
+    dir: &std::path::Path,
+) -> io::Result<Option<LogPoint>> {
+    let purged = purged::load(dir)?;
     // The base is hidden from openraft, so no mark may claim it: a discard
     // that drops it would read as a log below its mark.
-    if purged.is_none() && adopted::held(log.dir())? {
+    if purged.is_none() && adopted::held(dir)? {
         return Ok(None);
     }
     let first = match purged {
-        Some(purged) => log.base_index().max(purged.index + 1),
+        Some(purged) => log.base_index().max(purged.index.next()),
         None => log.base_index(),
     };
     match log.last_writer().await.map_err(io::Error::other)? {
@@ -702,6 +720,16 @@ pub(crate) async fn last_point(log: &impl RaftStore) -> io::Result<Option<LogPoi
 }
 
 impl<K, S: RaftStore> Shared<K, S> {
+    /// The name the log reports under.
+    fn label(&self) -> &str {
+        &self.setup.label
+    }
+
+    /// The directory the log lives in.
+    fn dir(&self) -> &std::path::Path {
+        &self.setup.dir
+    }
+
     /// Wait for every queued flush. On a written-commit log a queued flush
     /// waits for a sync it does not start, and under `None` none comes, so
     /// this syncs first.
@@ -729,13 +757,13 @@ impl<K, S: RaftStore> Shared<K, S> {
 
     /// Raise the reservation, synced, to [`reserved::STEP`] past `index`
     /// unless it already covers `index`. Never lowered.
-    async fn reserve_through(&self, index: u64) -> io::Result<()> {
+    async fn reserve_through(&self, index: Index) -> io::Result<()> {
         let mut reserved = self.reserved.lock().await;
         if reserved.is_some_and(|reserved| reserved >= index) {
             return Ok(());
         }
-        let next = index.saturating_add(reserved::STEP);
-        let dir = self.log.dir().to_path_buf();
+        let next = index.forward(reserved::STEP);
+        let dir = self.dir().to_path_buf();
         felix_common::blocking::spawn(move || reserved::store(&dir, next))
             .await
             .map_err(io::Error::other)??;
@@ -747,14 +775,14 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// purged id, or where the oldest segment starts when nothing was
     /// purged, and never below an adopted base's end. Records below it are
     /// never read as entries.
-    fn first_index(&self) -> Offset {
+    fn first_index(&self) -> Index {
         let base = self.log.base_index();
         let bounds = self.bounds.lock();
         let first = match bounds.purged() {
-            Some(purged) => base.max(purged.index + 1),
+            Some(purged) => base.max(purged.index.next()),
             None => base,
         };
-        first.max(bounds.shown_from.unwrap_or(0))
+        first.max(bounds.shown_from.unwrap_or(Index::ZERO))
     }
 
     fn purged_id<C>(&self) -> io::Result<Option<LogIdOf<C>>>
@@ -772,12 +800,12 @@ impl<K, S: RaftStore> Shared<K, S> {
     }
 }
 
-fn log_id<C>(term: u64, index: Offset) -> LogIdOf<C>
+fn log_id<C>(term: u64, index: Index) -> LogIdOf<C>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
 {
-    LogIdOf::<C>::new(CommittedLeaderIdOf::<C>::from(term), index)
+    LogIdOf::<C>::new(CommittedLeaderIdOf::<C>::from(term), index.get())
 }
 
 /// The generation that stands for `term`, in a record header and in the
@@ -795,21 +823,19 @@ pub fn term_of_generation(generation: u64) -> Option<u64> {
     generation.checked_sub(1)
 }
 
-/// The term of the record at `offset`, from the generation in its header.
-fn term_of(generation: u64, offset: Offset) -> io::Result<u64> {
+/// The term of the entry at `index`, from the generation in its header.
+fn term_of(generation: u64, index: Index) -> io::Result<u64> {
     term_of_generation(generation).ok_or_else(|| {
         invalid(format!(
-            "the writer of the record at offset {offset} is unknown, so it has no term"
+            "the writer of the entry at index {index} is unknown, so it has no term"
         ))
     })
 }
 
-fn term_at(writer: WriterAt, offset: Offset) -> io::Result<u64> {
+fn term_at(writer: WriterAt, index: Index) -> io::Result<u64> {
     match writer {
-        WriterAt::Absent => Err(invalid(format!(
-            "the log holds no record at offset {offset}"
-        ))),
-        WriterAt::Generation(generation) => term_of(generation, offset),
+        WriterAt::Absent => Err(invalid(format!("the log holds no entry at index {index}"))),
+        WriterAt::Generation(generation) => term_of(generation, index),
     }
 }
 

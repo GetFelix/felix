@@ -200,7 +200,6 @@ async fn a_sequence_gap_is_not_told_to_the_client() {
 /// **An MQTT message for a shard on Raft is proposed to its group** as the
 /// connection's idempotent batch, with its key and headers, and a re-send
 /// of it lands once.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_message_for_a_raft_shard_lands_once_with_its_headers() {
     use crate::shards::raft::tests as fixture;
@@ -262,7 +261,6 @@ async fn a_message_for_a_raft_shard_lands_once_with_its_headers() {
 /// proposes nothing. The next batch starts at the sequence after its last
 /// record. A proposal per record costs a turn on the log per record, which
 /// is what kept a Raft shard's MQTT throughput well under the hybrid's.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_batch_for_a_raft_shard_takes_a_sequence_per_record() {
     use crate::shards::raft::tests as fixture;
@@ -354,7 +352,6 @@ impl felix_replication::peer::PeerRequester for NoPeers {
 /// one** within the forward budget, as the hybrid's dispatch waits for a
 /// shard that is not ready, rather than being refused `not_owner`. Written
 /// as the group opens, before it has elected anyone.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_message_for_a_raft_shard_between_leaders_waits_for_the_next() {
     use crate::shards::raft::tests as fixture;

@@ -1,5 +1,6 @@
 //! Raft over real peer listeners and pools on loopback.
 
+use felix_storage::log::Index;
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -493,6 +494,7 @@ async fn a_snapshot_crosses_the_peer_transport_in_pieces() {
             },
         };
         let command = Command {
+            offset_rule: false,
             timestamp_micros: sequence,
             payload: put.encode(),
             producer: None,
@@ -601,7 +603,10 @@ async fn answering_refuses_an_append_or_written_in_another_brokers_name() {
     });
     let written = Request::Written {
         from: MemberId::new("b", 1),
-        at: felix_storage::raft_log::LogPoint { term: 1, index: 1 },
+        at: felix_storage::raft_log::LogPoint {
+            term: 1,
+            index: Index::new(1),
+        },
     };
     for body in [append, written] {
         let mut request = vote_for(group.clone(), to.clone());

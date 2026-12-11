@@ -10,22 +10,28 @@
 
 use bytes::Bytes;
 
-use crate::log::Offset;
+use crate::log::{Index, Offset};
 use crate::segment::format::{
     DecodeResult, FORMAT_VERSION, MAX_PAYLOAD_BYTES, MAX_PUBLISHER_BYTES, SEGMENT_MAGIC, crc32,
 };
 use crate::{Corruption, CorruptionKind};
 
-/// One past the offsets of a frame at `base_offset` holding `count`
-/// records: the base offset the frame after it must carry in the same
-/// segment. `None` past `u64::MAX`.
-///
-/// Every frame takes at least one offset, records or not, so a Raft log's
-/// offsets still equal its indexes. Frames that hold no record stop taking
-/// one in a later change, and this is the one place it changes.
-pub fn offset_after(base_offset: Offset, count: u32) -> Option<Offset> {
-    base_offset.checked_add(u64::from(count.max(1)))
+/// The offset rule for frames: see [`crate::log::position::offset_after`].
+pub use crate::log::position::offset_after;
+
+/// Whether a frame of `kind` is switched, `rule` when the frame below it is.
+/// The first marker is switched itself, so it takes no offset.
+pub(crate) fn stamp(rule: bool, kind: FrameKind) -> bool {
+    rule || kind == FrameKind::OffsetRule
 }
+
+/// The bit in a frame's `stream` word that says the frame is its log's
+/// offset-rule marker or comes after it. Every other bit of the word stays 0.
+pub const FRAME_SWITCHED: u32 = 1;
+
+/// The segment header flag that says the segment's first frame comes after
+/// the offset-rule marker. Older builds refuse it as an unknown flag.
+pub const SEGMENT_SWITCHED_FLAG: u16 = 1 << 2;
 
 pub mod index;
 pub mod reader;
@@ -60,7 +66,8 @@ const RECORD_LEN_MASK: u32 = RECORD_HEADERS - 1;
 /// ```text
 ///  0   4  magic              u32  "FLSG"
 ///  4   2  version            u16  9
-///  6   2  flags              u16  FRAMES_FLAG
+///  6   2  flags              u16  FRAMES_FLAG, plus SEGMENT_SWITCHED_FLAG
+///                                 when the first frame follows the marker
 ///  8   8  base_offset        u64  no frame here holds an offset below it
 /// 16   8  created_at_micros  u64
 /// 24   8  first_index        u64  the Raft index of the segment's first frame
@@ -69,8 +76,11 @@ const RECORD_LEN_MASK: u32 = RECORD_HEADERS - 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameSegmentHeader {
     pub base_offset: Offset,
-    pub first_index: u64,
+    pub first_index: Index,
     pub created_at_micros: u64,
+    /// The frame at `first_index` comes after the offset-rule marker. An
+    /// empty segment keeps the rule here, since no frame says it.
+    pub switched: bool,
 }
 
 impl FrameSegmentHeader {
@@ -78,16 +88,22 @@ impl FrameSegmentHeader {
         let mut buf = [0u8; FRAME_SEGMENT_HEADER_LEN as usize];
         buf[0..4].copy_from_slice(&SEGMENT_MAGIC.to_be_bytes());
         buf[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
-        buf[6..8].copy_from_slice(&FRAMES_FLAG.to_be_bytes());
+        let flags = if self.switched {
+            FRAMES_FLAG | SEGMENT_SWITCHED_FLAG
+        } else {
+            FRAMES_FLAG
+        };
+        buf[6..8].copy_from_slice(&flags.to_be_bytes());
         buf[8..16].copy_from_slice(&self.base_offset.to_be_bytes());
         buf[16..24].copy_from_slice(&self.created_at_micros.to_be_bytes());
-        buf[24..32].copy_from_slice(&self.first_index.to_be_bytes());
+        buf[24..32].copy_from_slice(&self.first_index.get().to_be_bytes());
         let crc = crc32(&[&buf[0..32]]);
         buf[32..36].copy_from_slice(&crc.to_be_bytes());
         buf
     }
 
-    /// Only a v9 header with exactly [`FRAMES_FLAG`] is a frame segment.
+    /// Only a v9 header with exactly [`FRAMES_FLAG`], and perhaps
+    /// [`SEGMENT_SWITCHED_FLAG`], is a frame segment.
     pub fn decode(buf: &[u8]) -> DecodeResult<Self> {
         if (buf.len() as u64) < FRAME_SEGMENT_HEADER_LEN {
             return Err(truncated(FRAME_SEGMENT_HEADER_LEN, buf.len() as u64));
@@ -105,7 +121,7 @@ impl FrameSegmentHeader {
             }));
         }
         let flags = read_u16(buf, 6);
-        if flags != FRAMES_FLAG {
+        if flags & !SEGMENT_SWITCHED_FLAG != FRAMES_FLAG {
             return Err(Corruption::new(CorruptionKind::SegmentFlags {
                 found: flags,
             }));
@@ -121,7 +137,8 @@ impl FrameSegmentHeader {
         Ok(Self {
             base_offset: read_u64(buf, 8),
             created_at_micros: read_u64(buf, 16),
-            first_index: read_u64(buf, 24),
+            first_index: Index::new(read_u64(buf, 24)),
+            switched: flags & SEGMENT_SWITCHED_FLAG != 0,
         })
     }
 }
@@ -157,6 +174,10 @@ pub enum FrameKind {
     /// publish is one entry; until then a reader puts the batch back
     /// together from its pieces.
     Piece(PieceTag),
+    /// The offset-rule marker: frames after the first one in a log take no
+    /// offset when they hold no record. See `docs/storage-format.md`,
+    /// "The offset rule".
+    OffsetRule,
 }
 
 /// Where a record sits in a batch stored as an entry per record: an
@@ -211,6 +232,7 @@ impl FrameKind {
             Self::Group => 7,
             Self::Refused { .. } => 8,
             Self::Piece(_) => 9,
+            Self::OffsetRule => 10,
         }
     }
 
@@ -221,7 +243,7 @@ impl FrameKind {
             (1, true) => Some(16),
             (6 | 8, false) => Some(8),
             (9, false) => Some(PIECE_TAG_LEN),
-            (1..=8, false) => Some(0),
+            (1..=8 | 10, false) => Some(0),
             _ => None,
         }
     }
@@ -281,6 +303,7 @@ impl FrameKind {
                 len: read_u32(tag, 20),
                 flags: read_u32(tag, 24),
             }),
+            10 => Self::OffsetRule,
             _ => Self::Refused {
                 expected: read_u64(tag, 0),
             },
@@ -353,9 +376,10 @@ impl RecordRef<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameRef<'a> {
     pub(crate) kind: FrameKind,
-    pub(crate) index: u64,
+    pub(crate) index: Index,
     pub(crate) generation: u64,
     pub(crate) base_offset: Offset,
+    pub(crate) switched: bool,
     pub(crate) body: BodyRef<'a>,
 }
 
@@ -370,9 +394,12 @@ pub(crate) enum BodyRef<'a> {
 /// What writing a frame needs of it: a [`Frame`], or a frame this crate
 /// borrows from the records it was handed.
 pub trait WriteFrame {
-    fn index(&self) -> u64;
+    fn index(&self) -> Index;
     fn generation(&self) -> u64;
     fn base_offset(&self) -> Offset;
+    /// Whether the frame is the offset-rule marker or comes after it.
+    fn switched(&self) -> bool;
+    fn kind(&self) -> FrameKind;
     /// Records in the frame: the offsets it holds.
     fn count(&self) -> u32;
     /// Bytes the frame takes on disk.
@@ -390,7 +417,7 @@ pub trait WriteFrame {
 }
 
 impl WriteFrame for Frame {
-    fn index(&self) -> u64 {
+    fn index(&self) -> Index {
         self.index
     }
 
@@ -400,6 +427,14 @@ impl WriteFrame for Frame {
 
     fn base_offset(&self) -> Offset {
         self.base_offset
+    }
+
+    fn switched(&self) -> bool {
+        self.switched
+    }
+
+    fn kind(&self) -> FrameKind {
+        self.kind
     }
 
     fn count(&self) -> u32 {
@@ -421,7 +456,7 @@ impl WriteFrame for Frame {
 
 #[cfg(feature = "raft")]
 impl WriteFrame for FrameRef<'_> {
-    fn index(&self) -> u64 {
+    fn index(&self) -> Index {
         self.index
     }
 
@@ -431,6 +466,14 @@ impl WriteFrame for FrameRef<'_> {
 
     fn base_offset(&self) -> Offset {
         self.base_offset
+    }
+
+    fn switched(&self) -> bool {
+        self.switched
+    }
+
+    fn kind(&self) -> FrameKind {
+        self.kind
     }
 
     fn count(&self) -> u32 {
@@ -459,7 +502,13 @@ impl WriteFrame for FrameRef<'_> {
 
     fn encode(&self, out: &mut Vec<u8>) -> u64 {
         debug_assert_eq!(self.check(), Ok(()));
-        let head = (self.kind, self.index, self.generation, self.base_offset);
+        let head = (
+            self.kind,
+            self.index,
+            self.generation,
+            self.base_offset,
+            self.switched,
+        );
         encode_parts(
             out,
             head,
@@ -486,12 +535,15 @@ pub enum FrameBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub kind: FrameKind,
-    pub index: u64,
+    pub index: Index,
     /// The generation (term plus one) of the leader that wrote it.
     pub generation: u64,
     /// The offset of the first record, or for a frame with none, the next
     /// offset.
     pub base_offset: Offset,
+    /// The frame is its log's offset-rule marker or comes after it; see
+    /// [`offset_after`].
+    pub switched: bool,
     pub body: FrameBody,
 }
 
@@ -600,9 +652,11 @@ fn check_frame<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     pub kind: FrameKind,
-    pub index: u64,
+    pub index: Index,
     pub generation: u64,
     pub base_offset: Offset,
+    /// See [`Frame::switched`].
+    pub switched: bool,
     pub count: u32,
     /// Bytes the whole frame takes, header included.
     pub total_len: u64,
@@ -614,6 +668,12 @@ impl FrameHeader {
     /// `u64::MAX`.
     pub fn end_offset(&self) -> Option<Offset> {
         self.base_offset.checked_add(u64::from(self.count))
+    }
+
+    /// The base offset the entry after this one carries, by the offset
+    /// rule; `None` past `u64::MAX`.
+    pub fn next_offset(&self) -> Option<Offset> {
+        offset_after(self.base_offset, self.count, self.switched)
     }
 
     fn header_len(&self) -> u64 {
@@ -630,7 +690,8 @@ impl FrameHeader {
 /// 12   8  generation   u64
 /// 20   8  base_offset  u64
 /// 28   4  count        u32
-/// 32   4  stream       u32  always 0 until a group holds several streams
+/// 32   4  stream       u32  bit 0: the marker or after it; the rest 0
+///                           until a group holds several streams
 /// 36   t  kind tag          producer id and first sequence, a trim floor,
 ///                           or a refused batch's expected offset
 /// 36+t 4  header_crc   u32  over bytes 0..36+t
@@ -649,7 +710,13 @@ impl FrameHeader {
 /// ```
 pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
     debug_assert_eq!(frame.check(), Ok(()));
-    let head = (frame.kind, frame.index, frame.generation, frame.base_offset);
+    let head = (
+        frame.kind,
+        frame.index,
+        frame.generation,
+        frame.base_offset,
+        frame.switched,
+    );
     encode_parts(
         out,
         head,
@@ -666,13 +733,13 @@ pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
     )
 }
 
-/// A frame's kind, index, generation and base offset.
-type HeadParts = (FrameKind, u64, u64, Offset);
+/// A frame's kind, index, generation, base offset and offset rule.
+type HeadParts = (FrameKind, Index, u64, Offset, bool);
 
 /// [`encode_frame`] from a frame's parts: `body` appends its body.
 fn encode_parts(
     out: &mut Vec<u8>,
-    (kind, index, generation, base_offset): HeadParts,
+    (kind, index, generation, base_offset, switched): HeadParts,
     count: u32,
     total: u64,
     body: impl FnOnce(&mut Vec<u8>),
@@ -683,11 +750,12 @@ fn encode_parts(
         (kind.code() << KIND_SHIFT) | if producer { FLAG_PRODUCER } else { 0 } | (total - 4) as u32;
     out.reserve(total as usize);
     out.extend_from_slice(&word.to_be_bytes());
-    out.extend_from_slice(&index.to_be_bytes());
+    out.extend_from_slice(&index.get().to_be_bytes());
     out.extend_from_slice(&generation.to_be_bytes());
     out.extend_from_slice(&base_offset.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
-    out.extend_from_slice(&0u32.to_be_bytes());
+    let stream = if switched { FRAME_SWITCHED } else { 0 };
+    out.extend_from_slice(&stream.to_be_bytes());
     kind.write_tag(out);
     // The checksum covers the header and its crc first, so it goes on from
     // the header's hash instead of reading the header twice.
@@ -777,8 +845,9 @@ pub fn decode_frame_header(buf: &[u8]) -> DecodeResult<FrameHeader> {
     let count = read_u32(buf, 28);
     let stream = read_u32(buf, 32);
     // Another stream's offsets read as this one's would be wrong offsets, so
-    // a frame for one is refused until groups hold several streams.
-    if stream != 0 {
+    // a frame for one is refused until groups hold several streams. The
+    // offset-rule bit is the only one in use.
+    if stream & !FRAME_SWITCHED != 0 {
         return Err(shape("names a stream other than 0", u64::from(stream)));
     }
     let fits = match kind {
@@ -791,9 +860,10 @@ pub fn decode_frame_header(buf: &[u8]) -> DecodeResult<FrameHeader> {
     }
     Ok(FrameHeader {
         kind,
-        index: read_u64(buf, 4),
+        index: Index::new(read_u64(buf, 4)),
         generation: read_u64(buf, 12),
         base_offset: read_u64(buf, 20),
+        switched: stream & FRAME_SWITCHED != 0,
         count,
         total_len,
         checksum: read_u32(buf, crc_at + 4),
@@ -837,6 +907,7 @@ pub fn decode_frame_after(header: FrameHeader, buf: &[u8]) -> DecodeResult<Frame
         index: header.index,
         generation: header.generation,
         base_offset: header.base_offset,
+        switched: header.switched,
         body,
     })
 }
@@ -921,8 +992,11 @@ pub(crate) const FRAME_SEGMENT_SUFFIX: &str = ".frames";
 
 /// The first index a frame segment's file name names, if it is one.
 #[cfg(any(feature = "raft", feature = "sim"))]
-pub(crate) fn parse_frame_segment_file_name(name: &str) -> Option<u64> {
-    name.strip_suffix(FRAME_SEGMENT_SUFFIX)?.parse().ok()
+pub(crate) fn parse_frame_segment_file_name(name: &str) -> Option<Index> {
+    name.strip_suffix(FRAME_SEGMENT_SUFFIX)?
+        .parse()
+        .ok()
+        .map(Index::new)
 }
 
 /// A provisional frame segment's name starts with this, then its number: a

@@ -1,6 +1,7 @@
 //! The written-at-index signal: a token on a command resolves with the
 //! entry's index and term once the entry is written, before the fsync.
 
+use crate::log::Index;
 use std::fmt;
 
 use futures_util::FutureExt;
@@ -126,14 +127,21 @@ async fn append_flushed(raft: &mut TokenLog, entries: Vec<TokenEntry>) {
 }
 
 fn at(term: u64, index: u64) -> Option<LogPoint> {
-    Some(LogPoint { term, index })
+    Some(LogPoint {
+        term,
+        index: Index::new(index),
+    })
 }
 
 /// What a token resolves to: an entry takes one offset until a later
 /// change, so the next offset follows the index.
 fn written_at(term: u64, index: u64) -> Option<WrittenPoint> {
     Some(WrittenPoint {
-        point: LogPoint { term, index },
+        point: LogPoint {
+            term,
+            index: Index::new(index),
+        },
+        base_offset: index,
         next_offset: index + 1,
     })
 }

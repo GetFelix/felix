@@ -92,7 +92,7 @@ def read_cpu(cell_dir):
 # Metrics that are not compared Raft against hybrid: a count that must be zero on both
 # engines, or a ratio that must reach a floor on both. Anything else fails the cell.
 MUST_BE_ZERO = {"resume_errors", "short_reads", "bad_first", "gaps"}
-FLOORS = {"completeness": 1.0, "rate_attain": 0.95}
+FLOORS = {"completeness": 1.0, "rate_attain": 0.95, "fanout_rate_attain": 0.95}
 
 METRICS = {
     "msg_s": ("throughput (msg/s)", lambda d: d.get("throughput_msg_s"), True),
@@ -102,9 +102,10 @@ METRICS = {
     "failed": ("failed sends", lambda d: d.get("failed_sends"), False),
     "pub_msg_s": ("publish throughput (msg/s)", lambda d: d.get("publish_throughput_msg_s"), True),
     "deliv_msg_s": ("delivered throughput (msg/s)", lambda d: d.get("delivered_throughput_msg_s"), True),
-    "pubsub_ack_p99": ("ack p99 (us)", _lat("ack_latency_us", "p99"), False),
     "deliv_p99": ("delivery p99 (us)", _lat("delivery_latency_us", "p99"), False),
     "deliv_p50": ("delivery p50 (us)", _lat("delivery_latency_us", "p50"), False),
+    "fanout_rate_attain": ("publisher rate / target",
+                           lambda d: _ratio(d, "publish_throughput_msg_s", "target_rate_msg_s"), True),
     "gaps": ("offset gaps (dropped records)", lambda d: d.get("gaps"), False),
     "replay_msg_s": ("replayed throughput (msg/s)", lambda d: d.get("replayed_throughput_msg_s"), True),
     "resume_p50": ("resume to first record p50 (us)", _lat("resume_latency_us", "p50"), False),
@@ -146,9 +147,16 @@ CELLS["rf3-failover"] = ("RF 3, Quorum on_commit, leader kill recovery",
                          [("first_commit", True), ("caught_up", True)])
 CELLS["rf3-kafka"] = ("RF 3, Quorum on_commit, Kafka produce", TPUT)
 CELLS["rf3-mqtt"] = ("RF 3, Quorum on_commit, MQTT QoS 1 publish", TPUT_NOFAIL)
-CELLS["rf3-fanout"] = ("RF 3, Quorum on_commit, consumer fanout",
-                       [("deliv_msg_s", True), ("pub_msg_s", False), ("pubsub_ack_p99", True),
-                        ("deliv_p99", True), ("cpu_kmsg", True)])
+# The publisher held at FANOUT_RATE, under what both engines ingest, so the delivery latency is
+# the delivery path's. At a fixed rate delivered throughput gates completeness.
+CELLS["rf3-fanout"] = ("RF 3, Quorum on_commit, consumer fanout, paced publisher",
+                       [("deliv_p50", True), ("deliv_p99", True), ("deliv_msg_s", True),
+                        ("fanout_rate_attain", True), ("pub_msg_s", False), ("cpu_kmsg", True)])
+# Unpaced: both engines shed publishes and their subscribers lag, so the delivery p99 is the
+# backlog and is reported, not gated (docs/perf-investigation-fanout-p99.md).
+CELLS["rf3-fanout-tput"] = ("RF 3, Quorum on_commit, consumer fanout, unpaced publisher",
+                            [("deliv_msg_s", True), ("pub_msg_s", False), ("deliv_p99", False),
+                             ("cpu_kmsg", True)])
 CELLS["rf3-kafka-tail"] = ("RF 3, Quorum on_commit, Kafka consumer tailing a steady produce",
                            [("consume_msg_s", True), ("completeness", True), ("rate_attain", True),
                             ("pub_msg_s", False), ("cpu_kmsg", True)])
@@ -533,6 +541,8 @@ def markdown(res):
   The order of the sides rotates by round, each cell on a fresh cluster.
 - `throughput` is what the publishers sent and the brokers acknowledged; `delivered
   throughput` (fanout only) counts subscriber deliveries and differs by the fanout factor.
+  rf3-fanout holds its publisher to a fixed rate and its delivery latency is the delivery path's;
+  rf3-fanout-tput is unpaced, so its delivery p99 is the backlog and does not gate.
 - Batched cells measure a throughput profile; their ack latency is per batch and says
   nothing about request latency. The batch 1 cells are the latency profile.
 - A gap that does not pass ships only with its root cause measured and shown to be an

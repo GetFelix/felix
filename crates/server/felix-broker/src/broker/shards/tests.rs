@@ -412,7 +412,7 @@ mod engine_log {
             })
             .collect();
         frames
-            .append_for_tests(0, records, 1)
+            .append_for_tests(felix_storage::log::Index::ZERO, records, 1)
             .await
             .expect("append");
         let log = StreamLog::from_frames(frames);
@@ -529,6 +529,7 @@ mod engine_log {
                 Duration::MAX,
                 |_| async {
                     Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                        first: 1 - 1,
                         end: 1,
                         skipped_before: 0,
                     })
@@ -770,6 +771,7 @@ mod engine_log {
                 |_| async {
                     let _ = committed.await;
                     Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                        first: 1 - 1,
                         end: 1,
                         skipped_before: 0,
                     })
@@ -920,6 +922,7 @@ mod engine_log {
                 Duration::MAX,
                 |_| async {
                     Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                        first: 1 - 1,
                         end: 1,
                         skipped_before: 0,
                     })
@@ -1017,6 +1020,7 @@ mod engine_log {
                 |_| async {
                     let _ = committed.await;
                     Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                        first: 2 - 1,
                         end: 2,
                         skipped_before: 0,
                     })
@@ -1069,6 +1073,7 @@ mod engine_log {
         let proposed = broker
             .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
                 Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    first: 1 - 1,
                     end: 1,
                     skipped_before: 0,
                 })
@@ -1123,6 +1128,7 @@ mod engine_log {
         let proposed = broker
             .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
                 Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    first: 1 - 1,
                     end: 1,
                     skipped_before: 0,
                 })
@@ -1166,6 +1172,7 @@ mod engine_log {
         let proposed = broker
             .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
                 Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    first: 1 - 1,
                     end: 1,
                     skipped_before: 0,
                 })
@@ -1255,6 +1262,7 @@ mod engine_log {
                 Duration::MAX,
                 |_| async {
                     Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                        first: 2 - 1,
                         end: 2,
                         skipped_before: 0,
                     })
@@ -1649,6 +1657,7 @@ mod engine_log {
                 |_| async {
                     let _ = committed.await;
                     Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                        first: 1 - 1,
                         end: 1,
                         skipped_before: 0,
                     })

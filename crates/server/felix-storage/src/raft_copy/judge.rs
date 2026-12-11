@@ -14,6 +14,7 @@ use crate::StorageId;
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::layout::{KEPT_DIR, kept_name, kept_of};
 use crate::disk_log::{crash_point, engine_marker};
+use crate::log::Index;
 use crate::log::LogConfig;
 use crate::raft_log::{FrameStore, FrameStoreConfig, RaftStore, held, reserved, state_file};
 use felix_common::random::HashMap;
@@ -362,7 +363,7 @@ pub fn highest_reserved(dir: &Path) -> io::Result<Option<u64>> {
     for kept in kept_copies(dir)? {
         highest = highest.max(reserved::load(&kept.path)?);
     }
-    Ok(highest)
+    Ok(highest.map(Index::get))
 }
 
 /// The newest `raft-epoch` among the copy in `dir` and every copy
@@ -454,7 +455,7 @@ async fn judge_log(
     if !vote.at_or_above(&mark.vote) {
         return Ok(Some(RotateReason::VoteBelowMark));
     }
-    if log_below(crate::raft_log::last_point(log).await?, mark.log) {
+    if log_below(crate::raft_log::last_point(log, log.dir()).await?, mark.log) {
         return Ok(Some(RotateReason::LogBelowMark));
     }
     Ok(None)
@@ -625,7 +626,7 @@ fn rotate(
     if let Some(index) = carried {
         reserved::mark_carried(dir)?;
         step()?;
-        reserved::store(dir, index)?;
+        reserved::store(dir, Index::new(index))?;
         step()?;
     }
     copy_file::store(

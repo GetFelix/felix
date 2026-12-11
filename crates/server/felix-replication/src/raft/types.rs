@@ -1,6 +1,8 @@
 //! What names a group and a member, and the openraft type config every
 //! shard group shares.
 
+use felix_storage::log::Index;
+use felix_storage::log::position::one_per_entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
@@ -223,6 +225,13 @@ pub(crate) struct Command {
     /// unset, so a peer sees the same message an older build sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cond: Option<CondPlace>,
+    /// Set on the offset-rule marker, which names nothing else and holds no
+    /// record. Entries after the first marker in a log take one offset per
+    /// record they hold, so an entry that holds none takes none; later
+    /// markers change nothing. See `docs/per-shard-raft.md`, "The offset
+    /// rule".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) offset_rule: bool,
 }
 
 /// A record's place in a conditional batch: see `log::conditional`.
@@ -248,6 +257,7 @@ impl PartialEq for Command {
             headers,
             written: _,
             cond,
+            offset_rule,
         } = self;
         *timestamp_micros == other.timestamp_micros
             && *payload == other.payload
@@ -259,6 +269,7 @@ impl PartialEq for Command {
             && *publisher == other.publisher
             && *headers == other.headers
             && *cond == other.cond
+            && *offset_rule == other.offset_rule
     }
 }
 
@@ -276,11 +287,67 @@ impl Command {
             .is_some_and(|expected| expected.checked_add(position) != Some(offset))
     }
 
+    /// Whether a conditional piece past its batch's first is blanked because
+    /// the piece before it was not kept: a batch is kept as one run from its
+    /// first piece or not at all. Past the offset-rule marker a missed piece
+    /// takes no offset, so the next one could land at its own expected
+    /// offset; below the marker this never changes an outcome. `below`
+    /// reads the kept piece the entry below is, if any.
+    pub(crate) fn misses_its_run(
+        &self,
+        below: &mut dyn FnMut() -> std::io::Result<Option<felix_storage::log::CondPiece>>,
+    ) -> std::io::Result<bool> {
+        let (Some(_), Some(cond)) = (self.expected, self.cond) else {
+            return Ok(false);
+        };
+        if cond.position == 0 {
+            return Ok(false);
+        }
+        let kept = below()?
+            .is_some_and(|piece| piece.len == cond.len && piece.position + 1 == cond.position);
+        Ok(!kept)
+    }
+
     /// Whether the command, as an entry whose base offset is `offset`,
     /// holds a client record. A trim holds only its floor and headers, and
     /// a group's write only the group's.
     pub(crate) fn holds_record_at(&self, offset: u64) -> bool {
-        self.trim.is_none() && !self.group && !self.blank_at(offset)
+        self.trim.is_none() && !self.group && !self.offset_rule && !self.blank_at(offset)
+    }
+
+    /// The offset-rule marker a leader proposes once its fleet finalized
+    /// `raft_snapshot_offsets`. Its frame stores no time, so it has none.
+    pub(crate) fn offset_rule_marker() -> Self {
+        Self {
+            timestamp_micros: 0,
+            payload: Bytes::new(),
+            producer: None,
+            expected: None,
+            trim: None,
+            commit: false,
+            group: false,
+            publisher: None,
+            headers: None,
+            written: None,
+            cond: None,
+            offset_rule: true,
+        }
+    }
+
+    /// Whether the command is a marker that names nothing else, the only
+    /// marker the codec and the wire take.
+    pub(crate) fn is_bare_marker(&self) -> bool {
+        self.offset_rule
+            && self.timestamp_micros == 0
+            && self.payload.is_empty()
+            && self.producer.is_none()
+            && self.expected.is_none()
+            && self.trim.is_none()
+            && !self.commit
+            && !self.group
+            && self.publisher.is_none()
+            && self.headers.is_none()
+            && self.cond.is_none()
     }
 }
 
@@ -290,17 +357,31 @@ impl fmt::Display for Command {
             Some(before) => write!(f, "trim below {before}"),
             None if self.commit => write!(f, "commit of {} bytes", self.payload.len()),
             None if self.group => write!(f, "group write of {} bytes", self.payload.len()),
+            None if self.offset_rule => write!(f, "offset-rule marker"),
             None => write!(f, "record of {} bytes", self.payload.len()),
         }
     }
 }
 
-/// What applying an entry answers: the offset after it, which the entry's
-/// index does not tell once an entry can take other than one offset. `None`
-/// from a group that keeps no offsets of its own.
+/// What applying an entry answers: its base offset and the offset after
+/// it, which the entry's index does not tell once an entry can take other
+/// than one offset. Plain offsets rather than options, since the answer is
+/// moved once per record and a larger one costs a copy each time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Applied {
-    pub(crate) end: Option<u64>,
+    pub(crate) base: u64,
+    pub(crate) end: u64,
+}
+
+impl Applied {
+    /// The answer of a group that keeps no offsets of its own, whose
+    /// offsets are its indexes.
+    pub(crate) fn of_index(index: u64) -> Self {
+        Self {
+            base: one_per_entry::offset_at(Index::new(index)),
+            end: one_per_entry::offset_after(Index::new(index)),
+        }
+    }
 }
 
 /// The voter sets and learners of a group, as openraft's own type holds them.

@@ -13,7 +13,7 @@ use openraft::{OptionalSend, RaftTypeConfig};
 use super::codec::entry_from_record;
 use super::{EntryCodec, LogTypes, RaftStore, Shared, invalid, term_of_generation};
 use crate::DiskLog;
-use crate::log::{Offset, ReadRange};
+use crate::log::Index;
 
 /// Payload bytes one read of the log asks for. A range larger than this is
 /// read in pages, and a read that is not of the whole range returns one
@@ -55,14 +55,14 @@ where
     /// bound, so apply reads them without a read of the segments. Only
     /// moves up. Until a state machine reports, the cache keeps only its
     /// capacity.
-    pub fn applied_below(&self, next: Offset) {
+    pub fn applied_below(&self, next: Index) {
         self.shared.tail.applied_below(next);
     }
 
     /// The first page of entries in `start..end`, below the purged id too.
     /// A re-formed voter's purged id sits at the gap's end with the base
     /// still on disk below it, which it serves to a learner that pulls it.
-    pub async fn base_page(&self, start: Offset, end: Offset) -> io::Result<Vec<C::Entry>> {
+    pub async fn base_page(&self, start: Index, end: Index) -> io::Result<Vec<C::Entry>> {
         self.entries(start, end, false, true).await
     }
 
@@ -77,8 +77,8 @@ where
     /// too unless it is `whole`.
     async fn entries(
         &self,
-        start: Offset,
-        end: Offset,
+        start: Index,
+        end: Index,
         whole: bool,
         below_purged: bool,
     ) -> io::Result<Vec<C::Entry>> {
@@ -110,13 +110,15 @@ where
                 if log.cuts() != cuts || self.shared.first_index() != shown {
                     continue 'read;
                 }
+                // The cache keys its records by index.
                 for record in records {
                     entries.push(entry_from_record::<C, K>(
                         &self.shared.codec,
+                        next,
                         record,
                         first,
                     )?);
-                    next += 1;
+                    next = next.next();
                 }
                 // Memory holds the log's newest entries, so past them
                 // there is nothing for the segments to add.
@@ -129,12 +131,7 @@ where
                 self.shared
                     .segment_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let page = log
-                    .read_range_with_trims(ReadRange {
-                        start: next,
-                        max_bytes: PAGE_BYTES,
-                    })
-                    .await;
+                let page = log.read_entries(next, PAGE_BYTES).await;
                 // Checked before the error: a head removed under the read
                 // fails it as `Trimmed`, and openraft takes a range missing
                 // its start, so the read starts again above the new head. A purge
@@ -147,23 +144,23 @@ where
                 if page.is_empty() {
                     break;
                 }
-                for record in page {
-                    if record.offset >= end {
+                for (index, record) in page {
+                    if index >= end {
                         return Ok(entries);
                     }
-                    if record.offset != next {
+                    if index != next {
                         return Err(invalid(format!(
-                            "{}: the log holds no record at offset {next}, below one at {}",
-                            log.label(),
-                            record.offset
+                            "{}: the log holds no entry at index {next}, below one at {index}",
+                            self.shared.label()
                         )));
                     }
                     entries.push(entry_from_record::<C, K>(
                         &self.shared.codec,
+                        index,
                         record,
                         first,
                     )?);
-                    next += 1;
+                    next = next.next();
                 }
                 if !whole {
                     break;
@@ -200,7 +197,8 @@ where
         range: RB,
     ) -> Result<Vec<C::Entry>, io::Error> {
         let (start, end) = bounds(&range);
-        self.entries(start, end, true, false).await
+        self.entries(Index::new(start), Index::new(end), true, false)
+            .await
     }
 
     async fn limited_get_log_entries(
@@ -208,7 +206,8 @@ where
         start: u64,
         end: u64,
     ) -> Result<Vec<C::Entry>, io::Error> {
-        self.entries(start, end, false, false).await
+        self.entries(Index::new(start), Index::new(end), false, false)
+            .await
     }
 
     /// The vote as the ballot file holds it: the accepted generation is the
@@ -222,7 +221,7 @@ where
                 let Some(term) = term_of_generation(generation) else {
                     return Err(invalid(format!(
                         "{}: a vote for {leader:?} was accepted at no generation",
-                        log.label()
+                        self.shared.label()
                     )));
                 };
                 let node_id = self.shared.codec.decode_node_id(&leader)?;
@@ -231,14 +230,14 @@ where
             }
             (generation, leader, _) => Err(invalid(format!(
                 "{}: generation {generation} was accepted from {leader:?}, which is no vote",
-                log.label()
+                self.shared.label()
             ))),
         }
     }
 }
 
 /// `range` as a first index and one past the last.
-fn bounds(range: &impl RangeBounds<u64>) -> (Offset, Offset) {
+fn bounds(range: &impl RangeBounds<u64>) -> (u64, u64) {
     let start = match range.start_bound() {
         Bound::Included(start) => *start,
         Bound::Excluded(start) => start.saturating_add(1),
@@ -247,7 +246,7 @@ fn bounds(range: &impl RangeBounds<u64>) -> (Offset, Offset) {
     let end = match range.end_bound() {
         Bound::Included(end) => end.saturating_add(1),
         Bound::Excluded(end) => *end,
-        Bound::Unbounded => Offset::MAX,
+        Bound::Unbounded => u64::MAX,
     };
     (start, end)
 }

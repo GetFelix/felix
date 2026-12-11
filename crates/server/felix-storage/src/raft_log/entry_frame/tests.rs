@@ -1,12 +1,15 @@
 use super::*;
+use crate::log::Index;
 use crate::log::{BatchPiece, CondPiece};
 use crate::raft_log::tests::{Codec, TestEntry, Types, blank, membership, normal};
 
 type MembershipOf = <Types as openraft::RaftTypeConfig>::Membership;
 
 fn round_trip(entry: &TestEntry, base_offset: Offset) -> Frame {
-    let frame = frame_from_entry::<Types, Codec>(&Codec, entry, base_offset, 7).expect("frame");
-    let back = entry_from_frame::<Types, Codec>(&Codec, frame.clone(), 1).expect("entry");
+    let frame =
+        frame_from_entry::<Types, Codec>(&Codec, entry, base_offset, false, 7).expect("frame");
+    let back =
+        entry_from_frame::<Types, Codec>(&Codec, frame.clone(), Index::new(1)).expect("entry");
     assert_eq!(&back, entry);
     frame
 }
@@ -33,7 +36,7 @@ fn every_kind_of_entry_round_trips_as_its_frame() {
         assert_eq!((frame.kind, frame.count()), (kind, count), "{entry:?}");
         assert_eq!(
             (frame.index, frame.generation, frame.base_offset),
-            (entry.log_id.index, 3, 40)
+            (Index::new(entry.log_id.index), 3, 40)
         );
     }
 }
@@ -41,8 +44,8 @@ fn every_kind_of_entry_round_trips_as_its_frame() {
 #[test]
 fn a_conditional_that_misses_its_index_is_a_blank() {
     let frame = round_trip(&blank(2, 5), 5);
-    let missed =
-        frame_from_entry::<Types, Codec>(&Codec, &normal(2, 5, "at:4"), 5, 7).expect("frame");
+    let missed = frame_from_entry::<Types, Codec>(&Codec, &normal(2, 5, "at:4"), 5, false, 7)
+        .expect("frame");
     assert_eq!(missed, frame);
 }
 
@@ -52,24 +55,25 @@ fn a_conditional_that_misses_its_index_is_a_blank() {
 /// did not ask for and refuse the one it did.
 #[test]
 fn a_conditional_is_decided_at_its_base_offset_not_its_index() {
-    let landed =
-        frame_from_entry::<Types, Codec>(&Codec, &normal(2, 9, "at:4"), 4, 7).expect("frame");
+    let landed = frame_from_entry::<Types, Codec>(&Codec, &normal(2, 9, "at:4"), 4, false, 7)
+        .expect("frame");
     assert_eq!(landed.kind, FrameKind::Data { producer: None });
-    assert_eq!((landed.index, landed.base_offset), (9, 4));
-    let missed =
-        frame_from_entry::<Types, Codec>(&Codec, &normal(2, 9, "at:9"), 4, 7).expect("frame");
+    assert_eq!((landed.index, landed.base_offset), (Index::new(9), 4));
+    let missed = frame_from_entry::<Types, Codec>(&Codec, &normal(2, 9, "at:9"), 4, false, 7)
+        .expect("frame");
     assert_eq!(missed.kind, FrameKind::Blank);
 }
 
 #[test]
 fn a_frame_below_the_first_index_or_with_a_foreign_blank_is_refused() {
-    let frame = frame_from_entry::<Types, Codec>(&Codec, &blank(2, 5), 5, 7).expect("frame");
-    entry_from_frame::<Types, Codec>(&Codec, frame.clone(), 6).expect_err("purged");
+    let frame = frame_from_entry::<Types, Codec>(&Codec, &blank(2, 5), 5, false, 7).expect("frame");
+    entry_from_frame::<Types, Codec>(&Codec, frame.clone(), Index::new(6)).expect_err("purged");
     let foreign = Frame {
         generation: 4,
         ..frame
     };
-    entry_from_frame::<Types, Codec>(&Codec, foreign, 1).expect_err("another generation");
+    entry_from_frame::<Types, Codec>(&Codec, foreign, Index::new(1))
+        .expect_err("another generation");
 }
 
 /// [`Codec`] with every command's record marked `mark`.
@@ -106,8 +110,8 @@ impl EntryCodec<Types> for Marked {
 
 /// The mark the frame for a command marked `mark` reads back with.
 fn mark_read_back(mark: RecordMark) -> io::Result<RecordMark> {
-    let frame = frame_from_entry::<Types, Marked>(&Marked(mark), &normal(1, 1, "x"), 1, 7)?;
-    let back = entry_from_frame::<Types, Marked>(&Marked(mark), frame.clone(), 1)?;
+    let frame = frame_from_entry::<Types, Marked>(&Marked(mark), &normal(1, 1, "x"), 1, false, 7)?;
+    let back = entry_from_frame::<Types, Marked>(&Marked(mark), frame.clone(), Index::new(1))?;
     assert_eq!(back, normal(1, 1, "x"));
     let record = record_of(frame.kind, frame.body, frame.index, 1, frame.generation)?;
     Ok(record.mark)
@@ -146,6 +150,7 @@ fn every_mark_the_raft_path_writes_reads_back_the_same() {
         &Marked(RecordMark::Piece(piece)),
         &normal(1, 1, "x"),
         1,
+        false,
         7,
     )
     .expect("frame");
@@ -166,7 +171,8 @@ fn a_mark_nothing_writes_on_a_raft_log_is_refused() {
 
 #[test]
 fn a_piece_frame_outside_its_batch_is_refused() {
-    let frame = frame_from_entry::<Types, Codec>(&Codec, &normal(1, 1, "x"), 1, 7).expect("frame");
+    let frame =
+        frame_from_entry::<Types, Codec>(&Codec, &normal(1, 1, "x"), 1, false, 7).expect("frame");
     let piece = PieceTag {
         producer_id: 9,
         sequence: 4,
@@ -178,7 +184,8 @@ fn a_piece_frame_outside_its_batch_is_refused() {
         kind: FrameKind::Piece(piece),
         ..frame
     };
-    entry_from_frame::<Types, Codec>(&Codec, bad.clone(), 1).expect_err("past its batch");
+    entry_from_frame::<Types, Codec>(&Codec, bad.clone(), Index::new(1))
+        .expect_err("past its batch");
     let with_producer = PieceTag {
         position: 0,
         flags: crate::segment::frame::PIECE_CONDITIONAL,
@@ -188,7 +195,7 @@ fn a_piece_frame_outside_its_batch_is_refused() {
         kind: FrameKind::Piece(with_producer),
         ..bad
     };
-    entry_from_frame::<Types, Codec>(&Codec, bad, 1)
+    entry_from_frame::<Types, Codec>(&Codec, bad, Index::new(1))
         .expect_err("a conditional piece has no producer");
 }
 
@@ -245,8 +252,8 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
             publisher: (holds_record && !bare).then(|| Bytes::from_static(b"me")),
             headers: (holds_record && !bare).then(|| Box::new(Bytes::from_static(b"hdr"))),
         };
-        let built = frame_from_record(record.clone(), 3, 11, 40).expect("frame");
-        let borrowed = frame_ref(&record, 3, 11, 40).expect("frame");
+        let built = frame_from_record(record.clone(), 3, Index::new(11), 40, false).expect("frame");
+        let borrowed = frame_ref(&record, 3, Index::new(11), 40, false).expect("frame");
         assert_eq!(borrowed.check(), Ok(()), "{mark:?} bare {bare}");
         assert_eq!(
             (borrowed.count(), WriteFrame::encoded_len(&borrowed)),

@@ -1,5 +1,6 @@
 //! The groups one broker holds, and their lifecycle.
 
+use felix_storage::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -531,6 +532,9 @@ pub struct GroupStatus {
     pub client_writes: u64,
     /// Where the membership stands against the control plane's target.
     pub membership: MembershipProgress,
+    /// The member's applied log holds the offset-rule marker: from here on
+    /// an entry that holds no record takes no offset.
+    pub offset_rule: bool,
 }
 
 /// A leader's replication to one other member of its group.
@@ -1032,20 +1036,21 @@ impl GroupRuntime {
         let (mut commits, mut positions) = (group.commits(), group.positions());
         let covers = |group: &Group, wait: u64| {
             let at = group.current_copy();
-            at.committed().is_some_and(|at| at >= wait)
-                && at.flushed_last().is_some_and(|at| at >= wait)
+            at.committed().is_some_and(|at| at >= Index::new(wait))
+                && at.flushed_last().is_some_and(|at| at >= Index::new(wait))
         };
         // The saved commit follows the one in memory with nothing to wake
         // on, so a wait that lacks only the save polls for it.
         let saving = |group: &Group, wait: u64| {
             let at = group.current_copy();
-            at.committed_in_memory().is_some_and(|at| at >= wait)
-                && !at.committed().is_some_and(|at| at >= wait)
+            at.committed_in_memory()
+                .is_some_and(|at| at >= Index::new(wait))
+                && !at.committed().is_some_and(|at| at >= Index::new(wait))
         };
         tokio::spawn(async move {
             loop {
-                while !covers(&group, wait) {
-                    let poll = saving(&group, wait);
+                while !covers(&group, wait.get()) {
+                    let poll = saving(&group, wait.get());
                     tokio::select! {
                         () = stop.cancelled() => return,
                         () = stopped.cancelled() => return,
@@ -1071,7 +1076,7 @@ impl GroupRuntime {
                 };
                 // Covered, yet still held: the pass saw an older state. Wait
                 // for the next change instead of spinning.
-                if covers(&group, next) {
+                if covers(&group, next.get()) {
                     tokio::select! {
                         () = stop.cancelled() => return,
                         () = stopped.cancelled() => return,
@@ -1779,6 +1784,16 @@ impl GroupRuntime {
     /// reads.
     pub fn led_acked(&self, shard: &ShardKey) -> Option<(u64, LogPoint)> {
         self.group(shard)?.led_acked()
+    }
+
+    /// [`Self::led_acked`] with the offset after that entry, read from the
+    /// log: where a backup point ends. After the offset-rule marker an
+    /// entry need not take one offset, so the index cannot say. `None` also
+    /// when the log cannot say.
+    pub fn led_acked_end(&self, shard: &ShardKey) -> Option<(u64, LogPoint, u64)> {
+        let group = self.group(shard)?;
+        let (term, last) = group.led_acked()?;
+        Some((term, last, group.offset_after_entry(last.index.get())?))
     }
 
     /// What `shard`'s log holds, as it changes: written as soon as an

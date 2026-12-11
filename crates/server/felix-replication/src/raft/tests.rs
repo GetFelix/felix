@@ -1,6 +1,7 @@
 //! Three runtimes in one process, joined by a transport that hands each
 //! message straight to the runtime of the broker it names.
 
+use felix_storage::log::Index;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ mod idempotent;
 mod identity;
 mod lease;
 mod membership;
+mod offset_rule;
 mod pipeline;
 mod propose;
 mod purge;
@@ -702,6 +704,7 @@ impl Cluster {
                 .group(&shard(n))
                 .expect("group");
             let command = Command {
+                offset_rule: false,
                 timestamp_micros: 1_700_000_000,
                 payload: Bytes::from_static(payload),
                 producer: None,
@@ -738,6 +741,7 @@ impl Cluster {
         for _ in 0..count.div_ceil(100) {
             let writes = (0..100).map(|_| {
                 member.raft().client_write(Command {
+                    offset_rule: false,
                     timestamp_micros: 1_700_000_000,
                     payload: Bytes::from_static(b"record"),
                     producer: None,
@@ -801,7 +805,7 @@ impl Cluster {
         let applied = member.raft().metrics().borrow_watched().last_applied;
         applied.map(|id| LogPoint {
             term: **id.committed_leader_id(),
-            index: id.index,
+            index: Index::new(id.index),
         })
     }
 
@@ -2155,12 +2159,15 @@ async fn a_write_is_reported_written_and_flushed() {
     let mut positions = runtime.log_positions(&shard(0)).expect("group");
     let index = cluster.write(0, b"record").await;
     let flushed = positions
-        .wait_for(|at| at.flushed.is_some_and(|flushed| flushed.index >= index))
+        .wait_for(|at| {
+            at.flushed
+                .is_some_and(|flushed| flushed.index >= Index::new(index))
+        })
         .await
         .expect("open")
         .to_owned();
     let written = flushed.written.expect("written before it is flushed");
-    assert!(written.index >= index);
+    assert!(written.index >= Index::new(index));
     cluster.committed_everywhere(0, index).await;
     // openraft counts a follower's entry toward its local commit once the
     // append is accepted, which can be before the log has written it.
@@ -2168,13 +2175,23 @@ async fn a_write_is_reported_written_and_flushed() {
         cluster
             .statuses(0)
             .iter()
-            .all(|status| status.flushed.is_some_and(|at| at.index >= index))
+            .all(|status| {
+                status
+                    .flushed
+                    .is_some_and(|at| at.index >= Index::new(index))
+            })
             .then_some(())
     })
     .await;
     for status in cluster.statuses(0) {
         let term = status.term;
-        assert_eq!(status.written, Some(LogPoint { term, index }));
+        assert_eq!(
+            status.written,
+            Some(LogPoint {
+                term,
+                index: Index::new(index)
+            })
+        );
         assert_eq!(status.flushed, status.written, "{}", status.member);
     }
     cluster.stop().await;
@@ -2257,6 +2274,7 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
     }
     let (token, written) = WrittenToken::channel();
     let command = Command {
+        offset_rule: false,
         expected: None,
         trim: None,
         commit: false,
@@ -2281,8 +2299,9 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
         felix_storage::raft_log::WrittenPoint {
             point: LogPoint {
                 term,
-                index: before + 1
+                index: Index::new(before + 1)
             },
+            base_offset: before + 1,
             next_offset: before + 2,
         }
     );
@@ -2312,6 +2331,7 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
 fn a_commands_token_is_not_serialized() {
     let (token, _written) = WrittenToken::channel();
     let command = Command {
+        offset_rule: false,
         expected: None,
         trim: None,
         commit: false,
@@ -2747,6 +2767,7 @@ async fn a_restarted_member_reads_back_publisher_and_headers() {
     let publisher = Bytes::from_static(b"svc-orders");
     let headers = Bytes::from_static(b"\x00\x01k\x00\x01v");
     let command = Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"headered"),
         producer: None,
@@ -2913,6 +2934,7 @@ async fn a_follower_far_behind_catches_up_over_a_gigabit_link() {
     let mut last = first;
     for _ in 0..48 {
         let command = Command {
+            offset_rule: false,
             timestamp_micros: 1_700_000_000,
             payload: record.clone(),
             producer: None,
@@ -3139,6 +3161,7 @@ async fn a_healed_cut_commits_within_about_a_heartbeat() {
     let raft = member.raft().clone();
     let write = tokio::spawn(async move {
         raft.client_write(Command {
+            offset_rule: false,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(b"after the cut"),
             producer: None,
@@ -3659,6 +3682,7 @@ async fn an_entry_waiting_on_dead_brokers_commits_within_about_a_heartbeat_of_on
     let raft = member.raft().clone();
     let write = tokio::spawn(async move {
         raft.client_write(Command {
+            offset_rule: false,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(b"while b and c are down"),
             producer: None,
@@ -3790,6 +3814,7 @@ async fn late_open_to_first_commit(wake: bool) -> Duration {
                 .clone();
             tokio::spawn(async move {
                 raft.client_write(Command {
+                    offset_rule: false,
                     timestamp_micros: 1_700_000_000,
                     payload: Bytes::from_static(b"after the restart"),
                     producer: None,
@@ -4093,6 +4118,7 @@ fn a_membership_stored_before_versions_reads_as_the_zero_version() {
 #[test]
 fn a_group_write_round_trips_through_its_record() {
     let group = || Command {
+        offset_rule: false,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"an encoded group entry"),
         producer: None,
@@ -4192,6 +4218,7 @@ fn a_dropped_tick_is_counted_for_the_broker() {
 fn a_conditional_piece_round_trips_through_its_record() {
     use felix_storage::log::{CondPiece, LogRecord, RecordMark};
     let piece = |expected| Command {
+        offset_rule: false,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"b"),
         producer: None,

@@ -14,6 +14,7 @@ use super::epoch_file::{self, EpochFile};
 use super::judge::{KeptCopy, kept_copies};
 use super::rotated_by::{self, RotatedBy};
 use crate::disk_log::CarriedFloor;
+use crate::log::Index;
 use crate::raft_log::{LogPoint, held, reserved};
 
 /// One kept copy as a re-form reads it.
@@ -56,11 +57,11 @@ pub(crate) fn read_kept(path: &Path, index_spacing_bytes: u64) -> io::Result<Kep
     let label = path.display().to_string();
     let held = held::read(path, &label, index_spacing_bytes)?;
     let (saved, generation) = super::commit_id::load(path)?;
-    let tail = held.last.map_or(0, |last| last + 1);
+    let tail = held.last.map_or(Index::ZERO, Index::next);
     // openraft saves a commit behind the call, so a relaxed copy's saved
     // commit can name an entry its last sync never covered.
     let lowered = saved > tail;
-    let committed = match saved.min(tail).checked_sub(1) {
+    let committed = match saved.min(tail).prev() {
         None => None,
         // Below every record: purged, so committed, as an open reads it.
         Some(index) if held.lowest.is_none_or(|lowest| index < lowest) => Some(index),
@@ -81,8 +82,8 @@ pub(crate) fn read_kept(path: &Path, index_spacing_bytes: u64) -> io::Result<Kep
     Ok(KeptLog {
         path: path.to_path_buf(),
         copy: None,
-        last: held.last,
-        committed,
+        last: held.last.map(Index::get),
+        committed: committed.map(Index::get),
     })
 }
 
@@ -197,7 +198,7 @@ pub(crate) fn read_copy(
             purged: None,
             committed: None,
             vote,
-            reserved: reserved::load(path)?,
+            reserved: reserved::load(path)?.map(Index::get),
             floor: None,
             rotated_by: None,
             terms: probes.iter().map(|index| (*index, None)).collect(),
@@ -207,7 +208,7 @@ pub(crate) fn read_copy(
         Some((index, generation)) if purged.is_none_or(|purged| index > purged.index) => {
             Some(LogPoint {
                 index,
-                term: term_of(generation, index, &label)?,
+                term: term_of(generation, index.get(), &label)?,
             })
         }
         _ => purged,
@@ -216,10 +217,11 @@ pub(crate) fn read_copy(
     // to the end of the gap, and keeps its base below it. That purged id is
     // no entry: the copy's log is its base, read from its records (#2640).
     if let Some(top) = epoch.as_ref().and_then(|file| file.bases.last())
-        && purged.is_some_and(|purged| purged.index.checked_add(1) == Some(top.first_index))
+        && purged
+            .is_some_and(|purged| purged.index.checked_next() == Some(Index::new(top.first_index)))
     {
         let base_last = top.base_last.map(|last| last.index);
-        let record_last = held.last_record.map(|(index, _)| index);
+        let record_last = held.last_record.map(|(index, _)| index.get());
         if record_last >= Some(top.first_index) {
             purged = None;
         } else if record_last == base_last {
@@ -229,7 +231,7 @@ pub(crate) fn read_copy(
             purged = None;
             last = match (top.base_last, held.last_record) {
                 (Some(want), Some((index, generation))) => {
-                    let term = term_of(generation, index, &label)?;
+                    let term = term_of(generation, index.get(), &label)?;
                     if term != want.term {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -246,7 +248,7 @@ pub(crate) fn read_copy(
         }
     }
     let recorded = match kept.committed {
-        Some(through) => held::trim_floor(path, &label, index_spacing_bytes, through)?,
+        Some(through) => held::trim_floor(path, &label, index_spacing_bytes, Index::new(through))?,
         None => None,
     };
     let floor = [crate::disk_log::carried_floor::load(path)?, recorded]
@@ -254,26 +256,27 @@ pub(crate) fn read_copy(
         .flatten()
         .max_by_key(|floor| floor.floor);
     let mut terms = BTreeMap::new();
-    for &index in probes {
+    for &probe in probes {
+        let index = Index::new(probe);
         let term = match purged {
             Some(purged) if index == purged.index => Some(purged.term),
             Some(purged) if index < purged.index => None,
             _ => match held::generation_at(path, &label, index_spacing_bytes, index)? {
-                Some(generation) => Some(term_of(generation, index, &label)?),
+                Some(generation) => Some(term_of(generation, probe, &label)?),
                 None => None,
             },
         };
-        terms.insert(index, term);
+        terms.insert(probe, term);
     }
     Ok(CopyRead {
         path: path.to_path_buf(),
         copy: None,
         epoch,
         last,
-        purged: purged.map(|purged| purged.index),
+        purged: purged.map(|purged| purged.index.get()),
         committed: kept.committed,
         vote,
-        reserved: reserved::load(path)?,
+        reserved: reserved::load(path)?.map(Index::get),
         floor,
         rotated_by: None,
         terms,

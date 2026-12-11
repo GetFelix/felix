@@ -2552,7 +2552,9 @@ turn. A refusal is `OffsetMismatch` with the tail, and writes nothing.
   for 30 seconds; after that the trim answers `TrimTimedOut`, and may still
   land.
 - **A trim whose caller stopped waiting may have landed.** A retry with the
-  same `expected` is then refused as `OffsetMismatch`.
+  same `expected` is then refused as `OffsetMismatch` on a log where the trim
+  record took an offset. On a Raft shard past the offset-rule marker it took
+  none, and the retry finds its floor in force and writes nothing.
 
 When the record reaches the ring, the ring drops every entry below the floor
 under its lock, so no resume is served below it from memory once the trim is

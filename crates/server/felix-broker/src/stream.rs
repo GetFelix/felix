@@ -25,7 +25,7 @@ pub use subscription::{SubscriberDrops, Subscription, SubscriptionGuard, Subscri
 pub use budget::HeldBytes;
 pub(crate) use budget::{QueueBytes, SubscriberBytes};
 pub(crate) use catch_up::CatchUp;
-pub(crate) use committed::{HeldBatch, Pass, ReadSource};
+pub(crate) use committed::{HeldBatch, Pass, ReadSource, TrimRecord};
 pub(crate) use delivery::QueuedDelivery;
 pub(crate) use producers::Sequenced;
 pub(crate) use ring::RingBytes;

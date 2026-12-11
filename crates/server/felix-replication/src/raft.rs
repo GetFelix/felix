@@ -79,7 +79,6 @@ pub use group::placed::Placement;
 pub use membership::{Target, TargetVersion};
 pub use memory_group::{BrokerLease, MemoryRefusal, MemoryWrite};
 pub use network::{Addressee, AgreeingPeers, RaftReply, RaftRequest, RaftTransport, Refused};
-pub use offsets::{after as offset_after, entry_below as entry_below_offset};
 pub use peer::{PeerAddresses, PeerTransport};
 pub use propose::{AckAt, AnswerAt, Batch, Record, Sequenced};
 pub use reform::{GapSnapshot, reform_report};
@@ -88,6 +87,7 @@ pub use runtime::{
     ElectionLoad, FollowerProgress, GroupRuntime, GroupStatus, InitializeError, InvalidTimers,
     NotBlank, OpenError, OpenedMember, Role, RuntimeConfig,
 };
+pub use stream_snapshot::stream_snapshot_end;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::UncheckedRecord;
 pub(crate) use wire::order_key;

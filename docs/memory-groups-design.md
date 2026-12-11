@@ -64,7 +64,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1019` `durable_rf`,
 `shards/raft.rs:1038` `Durable`), and `take` skips it
 (`shards/raft.rs:1686` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1131` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1132` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
@@ -118,7 +118,7 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/routing.rs:224` `require_lease`). The lease is bound to the
-ingress router at startup (`felix-broker-service/src/node.rs:268` `bind_lease`),
+ingress router at startup (`felix-broker-service/src/node.rs:264` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
@@ -141,8 +141,8 @@ one is seeded from the restore incarnation and the change sequence
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
 | `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
-| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:140-141` `reader_and_log`, `serving/group_ops.rs:729` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2356` `head`, `shards/raft.rs:2373` `placement`) | Kept, reduced (see "The fence") |
+| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:137-138` `reader_and_log`, `serving/group_ops.rs:715` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2372` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
@@ -191,10 +191,10 @@ tests for the move:
 
 Nothing openraft can use. `RaftLog` is a log of records read as an
 openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
-opens on yet (`raft_log.rs:141` `RaftLog`,
-`raft_log/store.rs:30` `RaftStore`). The
+opens on yet (`raft_log.rs:143` `RaftLog`,
+`raft_log/store.rs:75` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
-(`felix-storage/src/log.rs:26` `AppendOnlyLog`), and `RaftLog` holds the
+(`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
 
 The memory filesystem the issue names, `fs/mem.rs`, is the simulator's. It
@@ -374,7 +374,7 @@ So a memory group is a **replaceable** group: it may admit or answer a write
 only while the broker's control-plane lease holds. The check moves from the
 fence into the engine, at the two places every Raft write already passes:
 admission into `propose` (next to the term check) and the answer
-(`raft/group.rs:2754` `admit`).
+(`raft/group.rs:2818` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
@@ -563,16 +563,20 @@ or returns offsets. Today's documented behaviour is kept for each one:
 
 | Request | Today on an in-memory stream | Raft path it would reach | Decision |
 | --- | --- | --- | --- |
-| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:193-194` `None`) | `serving/group_ops/raft.rs:52` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
+| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:190-191` `None`) | `serving/group_ops/raft.rs:52` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
 | Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:304-308` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
-| Trim | Not available without a log | `serving/commit_ops.rs:298` `trim_at_on_raft` | Refuse |
+| Atomic commit | Refused (`CommitNeedsDurableStream`) | `serving/commit_ops.rs` `commit_on_raft` | Refuse with the same error before dispatching |
+| Trim | Not available without a log | `serving/commit_ops.rs:300` `trim_at_on_raft` | Refuse |
 | Replay, bounded subscribe, `offset_for_time` | Refused: needs a durable stream (`docs/protocol.md`) | Raft log reads | Refuse |
 
 The engine gets one question for these, whether the shard has a durable log,
 asked before `on_raft`; `on_raft` keeps meaning "this engine runs it". A
 failing-first test, `a_memory_group_refuses_every_offset_bearing_request`,
-drives each row.
+drives each row. A conditional publish or commit that takes the path
+for shards not on Raft (`serving/commit_ops.rs` `leader_write`) is refused
+before its dispatch, which on a standalone broker would open the stream's
+memory group (`a_conditional_write_to_an_in_memory_stream_never_reaches_its_group`).
 
 ## The control plane
 
@@ -681,9 +685,9 @@ members toward the 5,000 gate. Today the same shards cost their ring and a
 few map entries.
 
 Each member also runs its own tasks: the leadership task
-(`raft/group.rs:958` `lead`), the target driver
-(`raft/group.rs:1045` `driver`), the propose queue
-(`raft/group.rs:2810` `spawn`), and openraft's core and state machine worker.
+(`raft/group.rs:969` `lead`), the target driver
+(`raft/group.rs:1058` `driver`), the propose queue
+(`raft/group.rs:2877` `spawn`), and openraft's core and state machine worker.
 That is five tasks a group, 5,000 at 1,000 memory shards.
 
 A memory group needs less of this, and PR 3 builds it lighter. It has no

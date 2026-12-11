@@ -23,6 +23,7 @@ fn record(index: u64) -> EntryOf<ShardTypes> {
     EntryOf::<ShardTypes>::new_normal(
         log_id(index),
         Command {
+            offset_rule: false,
             timestamp_micros: 1,
             payload: Bytes::from_static(b"r"),
             producer: None,

@@ -486,7 +486,8 @@ impl ProducerState {
             | RecordMark::Membership
             | RecordMark::CounterDelta
             | RecordMark::CounterCheckpoint
-            | RecordMark::Group => self.cut_open(),
+            | RecordMark::Group
+            | RecordMark::OffsetRule => self.cut_open(),
         }
     }
 
@@ -1263,7 +1264,8 @@ pub(crate) fn marked_digest(mark: RecordMark, payload: &[u8]) -> u64 {
         | RecordMark::Membership
         | RecordMark::CounterDelta
         | RecordMark::CounterCheckpoint
-        | RecordMark::Group => 0,
+        | RecordMark::Group
+        | RecordMark::OffsetRule => 0,
         RecordMark::Opens(_) | RecordMark::Continues | RecordMark::Piece(_) => {
             crate::log::record_digest(payload)
         }

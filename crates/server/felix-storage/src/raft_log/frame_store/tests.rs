@@ -15,6 +15,7 @@ mod reads;
 mod seal;
 mod writeback;
 
+use crate::log::Index;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use openraft::type_config::alias::VoteOf;
 use openraft::vote::{RaftLeaderId, RaftVote};
 use tempfile::tempdir;
 
+use super::writer::{AppendStep, apply_extensions};
 use super::*;
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::{append, append_flushed};
@@ -63,7 +65,7 @@ fn open_written(root: &Path, mode: FsyncMode) -> Raft {
 
 fn written(index: u64) -> FramePending {
     FramePending {
-        target: index + 1,
+        target: Index::new(index + 1),
         holds_trim: false,
     }
 }
@@ -130,7 +132,7 @@ async fn a_callback_and_flushed_wait_for_the_sync() {
     );
     assert_eq!(
         raft.positions().borrow().flushed.map(|at| at.index),
-        Some(0)
+        Some(Index::new(0))
     );
     drop(held);
     tokio::time::timeout(BOUND, flushed)
@@ -139,7 +141,7 @@ async fn a_callback_and_flushed_wait_for_the_sync() {
         .expect("flushed");
     assert_eq!(
         raft.positions().borrow().flushed.map(|at| at.index),
-        Some(2)
+        Some(Index::new(2))
     );
 }
 
@@ -192,13 +194,14 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, first).await;
     let next = until(|| store.fsyncs_started() > started + 1).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     let early = second.as_mut().now_or_never().is_some();
     store.release_fsyncs();
     answered.expect("fires after its fsync").expect("flushed");
     assert!(next, "entry 2 started no fsync of its own");
     assert_eq!(
-        through, 2,
+        through,
+        Index::new(2),
         "the durable bound passed what the fsync covered"
     );
     assert!(
@@ -209,7 +212,7 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
         .await
         .expect("fires after its fsync")
         .expect("flushed");
-    assert_eq!(store.inner.durable.borrow().through, 3);
+    assert_eq!(store.durable_next_index(), Index::new(3));
 }
 
 /// **A cut during an fsync keeps that fsync from vouching for the ids the
@@ -234,14 +237,14 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
         async move { store.sync().await }
     });
     let reached = until(|| store.fsyncs_started() > started).await;
-    let cut = tokio::time::timeout(Duration::from_secs(2), store.truncate(2)).await;
+    let cut = tokio::time::timeout(Duration::from_secs(2), store.truncate(Index::new(2))).await;
     if cut.is_ok() {
         put(&store, 2, 3).await;
     }
     // Let the first fsync through, and hold the one after it.
     store.pass_fsyncs(1);
     let second = until(|| store.fsyncs_started() > started + 1).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     let early = syncing.is_finished();
     store.release_fsyncs();
     assert!(reached, "the sync never reached its fsync");
@@ -252,7 +255,8 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
     );
     assert!(second, "the sync did not fsync again after the cut");
     assert_eq!(
-        through, 2,
+        through,
+        Index::new(2),
         "an fsync from before the cut vouched for an id written after it"
     );
     tokio::time::timeout(BOUND, syncing)
@@ -260,7 +264,7 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
         .expect("synced")
         .expect("task")
         .expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, 5);
+    assert_eq!(store.durable_next_index(), Index::new(5));
 }
 
 /// **A truncation below the log's first index is refused**, and the log
@@ -271,27 +275,27 @@ async fn a_truncation_below_the_first_index_is_refused() {
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     put(&store, 0, 5).await;
     store.sync().await.expect("sync");
-    store.trim_before(3).await.expect("purge");
-    assert_eq!(store.inner.log.read().first_index(), 3);
+    store.trim_before(Index::new(3)).await.expect("purge");
+    assert_eq!(store.inner.log.read().first_index(), Index::new(3));
 
     let err = store
-        .truncate(1)
+        .truncate(Index::new(1))
         .await
         .expect_err("a truncation below the first index was taken");
     assert!(
         err.to_string().contains("below the log's first index"),
         "{err}"
     );
-    assert_eq!(store.tail_index_now(), 5);
+    assert_eq!(store.tail_index_now(), Index::new(5));
     assert_eq!(
         store.inner.log.read().last_held().map(|last| last.index),
-        Some(4)
+        Some(Index::new(4))
     );
     store
-        .truncate(3)
+        .truncate(Index::new(3))
         .await
         .expect("a truncation at the first index");
-    assert_eq!(store.tail_index_now(), 3);
+    assert_eq!(store.tail_index_now(), Index::new(3));
 }
 
 /// **Each position has an index form and an offset form.** The offset
@@ -304,43 +308,74 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     // Every entry takes one offset, so each pair is equal. Checked at each
     // step so a form that lags one move shows.
     let check = |tail: u64, base: u64, committed: u64, durable: u64| {
-        assert_eq!(RaftStore::tail_index_now(&store), tail, "tail index");
-        assert_eq!(RaftStore::tail_offset_now(&store), tail, "tail offset");
-        assert_eq!(RaftStore::base_index(&store), base, "base index");
-        assert_eq!(RaftStore::base_offset(&store), base, "base offset");
-        assert_eq!(store.committed_next_index(), committed, "committed index");
+        assert_eq!(
+            RaftStore::tail_index_now(&store),
+            Index::new(tail),
+            "tail index"
+        );
+        assert_eq!(store.tail_offset_now(), tail, "tail offset");
+        assert_eq!(
+            RaftStore::base_index(&store),
+            Index::new(base),
+            "base index"
+        );
+        assert_eq!(store.base_offset(), base, "base offset");
+        assert_eq!(
+            store.committed_next_index(),
+            Index::new(committed),
+            "committed index"
+        );
         assert_eq!(store.committed_offset(), committed, "committed offset");
-        assert_eq!(store.durable_next_index(), durable, "durable index");
+        assert_eq!(
+            store.durable_next_index(),
+            Index::new(durable),
+            "durable index"
+        );
         assert_eq!(store.durable_offset(), durable, "durable offset");
         assert_eq!(
             store.saved_committed_offset(),
-            store.saved_committed_next_index()
+            store.saved_committed_next_index().get()
         );
     };
     check(0, 0, 0, 0);
     put(&store, 0, 3).await;
     check(3, 0, 0, 0);
-    assert_eq!(RaftStore::next_offset_after(&store, 0).expect("offset"), 1);
-    assert_eq!(RaftStore::next_offset_after(&store, 2).expect("offset"), 3);
+    assert_eq!(
+        RaftStore::next_offset_after(&store, Index::new(0)).expect("offset"),
+        1
+    );
+    assert_eq!(
+        RaftStore::next_offset_after(&store, Index::new(2)).expect("offset"),
+        3
+    );
     put(&store, 3, 3).await;
     store.sync().await.expect("sync");
-    RaftStore::save_committed(&store, 3, 1)
+    RaftStore::save_committed(&store, Index::new(3), 1)
         .await
         .expect("commit");
     check(6, 0, 4, 6);
-    assert_eq!(RaftStore::next_offset_after(&store, 3).expect("offset"), 4);
-    assert_eq!(RaftStore::next_offset_after(&store, 5).expect("offset"), 6);
+    assert_eq!(
+        RaftStore::next_offset_after(&store, Index::new(3)).expect("offset"),
+        4
+    );
+    assert_eq!(
+        RaftStore::next_offset_after(&store, Index::new(5)).expect("offset"),
+        6
+    );
 
-    store.trim_before(2).await.expect("purge");
-    assert_eq!(RaftStore::tail_offset_now(&store), 6);
+    store.trim_before(Index::new(2)).await.expect("purge");
+    assert_eq!(store.tail_offset_now(), 6);
     assert_eq!(store.durable_offset(), 6);
 
-    store.reset_to(100, 100).await.expect("reset");
+    store
+        .reset_to(Index::new(100), 100, false)
+        .await
+        .expect("reset");
     check(100, 100, 4, 100);
     put(&store, 100, 2).await;
     check(102, 100, 4, 100);
     assert_eq!(
-        RaftStore::next_offset_after(&store, 100).expect("offset"),
+        RaftStore::next_offset_after(&store, Index::new(100)).expect("offset"),
         101
     );
 }
@@ -352,7 +387,9 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
 async fn an_append_decides_a_conditional_at_the_derived_offset() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, Index::new(10), 4, false)
+        .await
+        .expect("reset");
     let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
         .expect("a Raft log");
     let entries = [normal(1, 10, "at:4"), blank(1, 11), normal(1, 12, "at:6")];
@@ -362,8 +399,14 @@ async fn an_append_decides_a_conditional_at_the_derived_offset() {
         .await
         .expect("flushed");
     assert_eq!(all(&raft).await.expect("read"), entries);
-    assert_eq!(store.next_offset_after(12).expect("offset"), Some(7));
-    assert_eq!(store.next_offset_after(10).expect("offset"), Some(5));
+    assert_eq!(
+        store.next_offset_after(Index::new(12)).expect("offset"),
+        Some(7)
+    );
+    assert_eq!(
+        store.next_offset_after(Index::new(10)).expect("offset"),
+        Some(5)
+    );
 }
 
 /// **An append whose stored offsets differ from those its entries were
@@ -373,7 +416,9 @@ async fn an_append_decides_a_conditional_at_the_derived_offset() {
 async fn an_append_the_store_counts_differently_fails() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, Index::new(10), 4, false)
+        .await
+        .expect("reset");
     let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
         .expect("a Raft log");
     store.skew_offset_after_record(1);
@@ -395,16 +440,18 @@ async fn reopen(dir: &Path, store: FrameStore) -> FrameStore {
 /// up have their offsets in memory.
 async fn reopened_behind_its_commit(dir: &Path) -> FrameStore {
     let store = open_store(dir, FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, Index::new(10), 4, false)
+        .await
+        .expect("reset");
     put(&store, 10, 20).await;
     store.sync().await.expect("sync");
-    RaftStore::save_committed(&store, 14, 1)
+    RaftStore::save_committed(&store, Index::new(14), 1)
         .await
         .expect("commit");
     let store = reopen(dir, store).await;
-    assert_eq!(store.committed_next_index(), 15);
+    assert_eq!(store.committed_next_index(), Index::new(15));
     assert_eq!(store.committed_offset(), 9);
-    assert!(store.inner.tail_at.lock().offsets.known_from() > 11);
+    assert!(store.inner.tail_at.lock().offsets.known_from() > Index::new(11));
     store
 }
 
@@ -415,10 +462,22 @@ async fn reopened_behind_its_commit(dir: &Path) -> FrameStore {
 async fn a_reopened_store_reads_an_offset_below_its_commit() {
     let dir = tempdir().expect("dir");
     let store = reopened_behind_its_commit(dir.path()).await;
-    assert_eq!(store.next_offset_after(11).expect("offset"), Some(6));
-    assert_eq!(store.next_offset_after(9).expect("offset"), Some(4));
-    assert_eq!(store.next_offset_after(28).expect("offset"), Some(23));
-    assert_eq!(store.next_offset_after(8).expect("offset"), None);
+    assert_eq!(
+        store.next_offset_after(Index::new(11)).expect("offset"),
+        Some(6)
+    );
+    assert_eq!(
+        store.next_offset_after(Index::new(9)).expect("offset"),
+        Some(4)
+    );
+    assert_eq!(
+        store.next_offset_after(Index::new(28)).expect("offset"),
+        Some(23)
+    );
+    assert_eq!(
+        store.next_offset_after(Index::new(8)).expect("offset"),
+        None
+    );
 }
 
 /// **A failed read of an entry's offset fails a caller that keeps the
@@ -430,14 +489,24 @@ async fn a_failed_offset_read_fails_the_exact_lookup_and_holds_a_bound_back() {
     let store = reopened_behind_its_commit(dir.path()).await;
     store.fail_offset_reads(true);
     store
-        .next_offset_after(11)
+        .next_offset_after(Index::new(11))
         .expect_err("an offset the log could not read");
-    RaftStore::next_offset_after(&store, 11).expect_err("an offset the log could not read");
-    assert_eq!(store.inner.next_offset_at(12), store.base_offset());
+    RaftStore::next_offset_after(&store, Index::new(11))
+        .expect_err("an offset the log could not read");
+    assert_eq!(
+        store.inner.next_offset_at(Index::new(12)),
+        store.base_offset()
+    );
     // What memory keeps needs no read.
-    assert_eq!(store.next_offset_after(20).expect("offset"), Some(15));
+    assert_eq!(
+        store.next_offset_after(Index::new(20)).expect("offset"),
+        Some(15)
+    );
     store.fail_offset_reads(false);
-    assert_eq!(store.next_offset_after(11).expect("offset"), Some(6));
+    assert_eq!(
+        store.next_offset_after(Index::new(11)).expect("offset"),
+        Some(6)
+    );
 }
 
 /// **A purge between a lookup's two looks leaves the index below the log.**
@@ -455,19 +524,22 @@ async fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
             offsets: at.offsets.clone(),
         }
     };
-    RaftStore::save_committed(&store, 28, 1)
+    RaftStore::save_committed(&store, Index::new(28), 1)
         .await
         .expect("commit");
-    store.trim_before(25).await.expect("purge");
+    store.trim_before(Index::new(25)).await.expect("purge");
     assert!(
-        RaftStore::base_index(&store) > 12,
+        RaftStore::base_index(&store) > Index::new(12),
         "the purge dropped nothing"
     );
-    assert!(RaftStore::base_offset(&store) > 12);
+    assert!(store.base_offset() > 12);
     // The lookup's first look, from before the purge.
     *store.inner.tail_at.lock() = stale;
-    assert_eq!(store.inner.exact_offset_at(12).expect("lookup"), None);
-    assert_eq!(store.inner.next_offset_at(12), 12);
+    assert_eq!(
+        store.inner.exact_offset_at(Index::new(12)).expect("lookup"),
+        None
+    );
+    assert_eq!(store.inner.next_offset_at(Index::new(12)), 12);
 }
 
 /// **A truncation below the commit is refused**, as a record log refuses
@@ -477,12 +549,12 @@ async fn a_truncation_below_the_commit_is_refused() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     put(&store, 0, 6).await;
-    RaftStore::save_committed(&store, 3, 1)
+    RaftStore::save_committed(&store, Index::new(3), 1)
         .await
         .expect("commit");
 
     let err = store
-        .truncate(2)
+        .truncate(Index::new(2))
         .await
         .expect_err("a truncation below the commit was taken");
     assert!(
@@ -495,9 +567,12 @@ async fn a_truncation_below_the_commit_is_refused() {
         ),
         "{err}"
     );
-    assert_eq!(store.tail_index_now(), 6);
-    store.truncate(4).await.expect("a truncation at the commit");
-    assert_eq!(store.tail_index_now(), 4);
+    assert_eq!(store.tail_index_now(), Index::new(6));
+    store
+        .truncate(Index::new(4))
+        .await
+        .expect("a truncation at the commit");
+    assert_eq!(store.tail_index_now(), Index::new(4));
 }
 
 /// **A roll during an fsync does not let the bound pass what was synced.**
@@ -531,14 +606,18 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let rolled = store.seals() > 0;
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, syncing).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     store.release_fsyncs();
     assert!(reached, "the sync never reached its fsync");
     assert!(rolled, "the appends did not roll a segment");
     answered.expect("synced").expect("task").expect("sync");
-    assert_eq!(through, 2, "the bound passed what the held fsync covered");
+    assert_eq!(
+        through,
+        Index::new(2),
+        "the bound passed what the held fsync covered"
+    );
     store.sync().await.expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, tail);
+    assert_eq!(store.durable_next_index(), Index::new(tail));
 }
 
 /// Append `count` one-record entries at `first`, written by generation 1.
@@ -557,7 +636,7 @@ async fn put(store: &FrameStore, first: u64, count: u64) {
         start_offset: 0,
     }]);
     let appended = store
-        .append_pending_at_timed(first, records, writers, None)
+        .append_pending_at_timed(Index::new(first), records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append");
@@ -583,7 +662,7 @@ async fn put_big(store: &FrameStore, at: u64) {
         start_offset: 0,
     }]);
     store
-        .append_pending_at_timed(at, records, writers, None)
+        .append_pending_at_timed(Index::new(at), records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append")
@@ -623,7 +702,7 @@ async fn a_written_commit_append_is_counted_at_once_and_flushed_after_the_sync()
     let mut positions = raft.positions();
     tokio::time::timeout(
         BOUND,
-        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == 1)),
+        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == Index::new(1))),
     )
     .await
     .expect("flushed follows the sync")
@@ -645,7 +724,7 @@ async fn a_periodic_sync_raises_flushed() {
     let mut positions = raft.positions();
     tokio::time::timeout(
         BOUND,
-        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == 1)),
+        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == Index::new(1))),
     )
     .await
     .expect("flushed follows the periodic sync")
@@ -667,7 +746,7 @@ async fn a_trim_is_synced_under_written_commit() {
     let mut positions = raft.positions();
     tokio::time::timeout(
         BOUND,
-        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == 1)),
+        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == Index::new(1))),
     )
     .await
     .expect("the trim's own sync raises flushed")
@@ -691,7 +770,7 @@ async fn a_poisoned_store_fails_its_waiters() {
         .expect("answered")
         .expect_err("a stopped log syncs nothing");
     assert_eq!(raft.positions().borrow().flushed, None);
-    assert!(store.synced_now(1).expect("stopped").is_err());
+    assert!(store.synced_now(Index::new(1)).expect("stopped").is_err());
 }
 
 /// **A poisoned frame log forgets the boot,** as a record log's poison does: a
@@ -744,7 +823,7 @@ async fn a_commit_at_the_purged_id_is_kept_at_open() {
     raft.frame_store().commit_written().await;
     raft.purge(log_id(1, 2)).await.expect("purge");
     let saved = saved_committed(dir.path()).expect("saved");
-    assert_eq!(saved.0, 3);
+    assert_eq!(saved.0, Index::new(3));
     raft.frame_store().crash_for_tests();
     drop(raft);
 
@@ -777,10 +856,10 @@ async fn a_commit_held_back_by_the_interval_is_written_later_and_at_close() {
         .await
         .expect("second");
     // The second came inside the interval, so only the first is on disk.
-    assert_eq!(saved_committed(dir.path()).expect("saved").0, 2);
+    assert_eq!(saved_committed(dir.path()).expect("saved").0, Index::new(2));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while saved_committed(dir.path()).expect("saved").0 < 4 {
+    while saved_committed(dir.path()).expect("saved").0 < Index::new(4) {
         assert!(tokio::time::Instant::now() < deadline, "never written");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -788,11 +867,11 @@ async fn a_commit_held_back_by_the_interval_is_written_later_and_at_close() {
     raft.save_committed(Some(log_id(1, 5)))
         .await
         .expect("third");
-    assert_eq!(saved_committed(dir.path()).expect("saved").0, 4);
+    assert_eq!(saved_committed(dir.path()).expect("saved").0, Index::new(4));
     raft.frame_store().close().await.expect("close");
     assert_eq!(
         saved_committed(dir.path()).expect("saved").0,
-        6,
+        Index::new(6),
         "the close writes the last commit"
     );
 }
@@ -818,7 +897,7 @@ async fn a_commit_save_returns_while_its_write_is_held() {
     held.1.recv().expect("the fence is held");
     let saved = tokio::time::timeout(
         Duration::from_secs(2),
-        RaftStore::save_committed(&store, 4, 1),
+        RaftStore::save_committed(&store, Index::new(4), 1),
     )
     .await;
     drop(release.0);
@@ -826,9 +905,9 @@ async fn a_commit_save_returns_while_its_write_is_held() {
     saved
         .expect("the save waited on the commit file's write")
         .expect("save");
-    assert_eq!(RaftStore::committed(&store), (5, 1));
+    assert_eq!(RaftStore::committed(&store), (Index::new(5), 1));
     assert!(
-        until(|| saved_committed(dir.path()).is_ok_and(|saved| saved == (5, 1))).await,
+        until(|| saved_committed(dir.path()).is_ok_and(|saved| saved == (Index::new(5), 1))).await,
         "the commit was never written"
     );
 }
@@ -873,7 +952,7 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
     raft.frame_store().crash_for_tests();
     drop(raft);
     let (offset, generation) = saved_committed(dir.path()).expect("saved");
-    store_committed(dir.path(), offset + 5, generation).expect("store");
+    store_committed(dir.path(), offset.forward(5), generation).expect("store");
     let mut raft = open_frames(&dir);
     assert_eq!(
         raft.read_committed().await.expect("committed"),
@@ -907,7 +986,7 @@ async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
         start_offset: 0,
     }]);
     let appended = store
-        .append_pending_at_timed(4, large, writers, None)
+        .append_pending_at_timed(Index::new(4), large, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append");
@@ -935,7 +1014,7 @@ async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
         1,
         "an append that finds the lock taken goes to the pool"
     );
-    assert_eq!(store.inner.log.read().next_index(), 6);
+    assert_eq!(store.inner.log.read().next_index(), Index::new(6));
 
     // The producers table is held through an fsync by a snapshot install,
     // so an inline append that finds it taken goes to the pool as well.
@@ -959,7 +1038,7 @@ async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
         1,
         "an append that finds the producers taken goes to the pool"
     );
-    assert_eq!(store.inner.log.read().next_index(), 7);
+    assert_eq!(store.inner.log.read().next_index(), Index::new(7));
 }
 
 /// **A close waits for a write already past its check.** Once the close
@@ -1000,7 +1079,7 @@ async fn nothing_reaches_the_directory_after_a_close() {
     let held = store.inner.seal.lock();
     let purge = tokio::spawn({
         let store = store.clone();
-        async move { store.trim_before(3).await }
+        async move { store.trim_before(Index::new(3)).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let closing = tokio::spawn({
@@ -1139,7 +1218,7 @@ fn a_flush_records_the_storage_flush_metrics() {
         start_offset: 0,
     }]);
     let appended = runtime
-        .block_on(store.append_pending_at_timed(5, vec![blank], writers, None))
+        .block_on(store.append_pending_at_timed(Index::new(5), vec![blank], writers, None))
         .map_err(|_| "refused")
         .expect("append");
     assert!(appended.is_some());
@@ -1229,7 +1308,7 @@ async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
         };
         let step = store
             .inner
-            .append_inline(index, vec![record], writers())
+            .append_inline(Index::new(index), vec![record], writers())
             .map_err(|_| "not inline")
             .expect("inline");
         assert!(matches!(step, Ok(AppendStep::Done(..))));
@@ -1260,7 +1339,7 @@ async fn a_reader_between_an_appends_stores_sees_one_tail() {
     // The state `moved` leaves for a moment: the new tail index is out, the
     // pair is not yet.
     store.inner.tail.store(5, Ordering::Release);
-    assert_eq!(RaftStore::tail_offset_now(&store), 3);
+    assert_eq!(store.tail_offset_now(), 3);
     store.inner.tail.store(3, Ordering::Release);
 }
 
@@ -1276,7 +1355,63 @@ async fn a_restore_between_a_moves_stores_checks_one_base() {
     // The state `moved` leaves for a moment: a new base is out, the triple
     // is not yet.
     store.inner.base.store(2, Ordering::Release);
-    let restored = store.restore_to(1, None, None).await;
+    let restored = store.restore_to(Index::new(1), None, None).await;
     store.inner.base.store(0, Ordering::Release);
     restored.expect("point 1 is inside the log");
+}
+
+/// A restore point is an index, so the log's index range bounds it, not its
+/// offsets. Entries 4 to 7 hold offsets 2 to 6, entry 5 two of them: the
+/// log's next index 8 is its tail and 9 is past it, though offset 7 ends the
+/// log. Index 4, its first, has offset 2 at the base.
+#[tokio::test]
+async fn a_restore_point_is_bounded_by_the_logs_indexes() {
+    let records = |count| {
+        vec![
+            AppendRecord {
+                payload: bytes::Bytes::from_static(b"r"),
+                timestamp_micros: 1,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            };
+            count
+        ]
+    };
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    store
+        .reset_to_at_for_tests(Index::new(4), 2)
+        .await
+        .expect("reset");
+    store
+        .append_for_tests(Index::new(4), records(1), 1)
+        .await
+        .expect("entry 4");
+    store
+        .append_batch_for_tests(Index::new(5), records(2), 1)
+        .await
+        .expect("batch");
+    store
+        .append_for_tests(Index::new(6), records(2), 1)
+        .await
+        .expect("entries 6, 7");
+
+    let past = store.restore_to(Index::new(9), Some(1), None).await;
+    assert!(
+        matches!(past, Err(StorageError::OutsideLog { .. })),
+        "{past:?}"
+    );
+    store
+        .restore_to(Index::new(8), Some(1), None)
+        .await
+        .expect("the tail is in the log");
+    assert_eq!(RaftStore::committed(&store).0, Index::new(8));
+    assert_eq!(store.tail_index_now(), Index::new(8));
+    store
+        .restore_to(Index::new(4), None, Some(1))
+        .await
+        .expect("the first index is in the log");
+    assert_eq!(store.tail_index_now(), Index::new(4));
+    store.close().await.expect("close");
 }

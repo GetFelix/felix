@@ -239,6 +239,7 @@ impl GroupConsensus for GroupsOnRaft {
         deadline: std::time::Instant,
     ) -> felix_broker::Result<()> {
         let written = Written {
+            first: proposed.end,
             end: proposed.end,
             generation: proposed.term,
             index: Some(proposed.index),

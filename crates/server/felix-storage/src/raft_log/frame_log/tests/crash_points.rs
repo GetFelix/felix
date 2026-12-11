@@ -6,6 +6,7 @@
 //!
 //! Built only with the `sim` feature.
 
+use crate::log::Index;
 use std::path::PathBuf;
 
 use super::*;
@@ -43,12 +44,24 @@ impl Drop for Sim {
 fn recover(sim: &Sim, purged: Option<u64>, kept: u64, written: u64, at: &str) -> u64 {
     let mut log = open(&sim.dir(), purged).unwrap_or_else(|err| panic!("{at}: {err}"));
     let first = log.first_index();
-    let held = log.next_index() - 1;
-    assert!(held >= kept, "{at}: {held} of {kept} kept");
-    assert!(held <= written, "{at}: {held} past the {written} written");
-    assert_eq!(entries(&log, first, held + 1), history(first, held), "{at}");
+    let held = log.next_index().get() - 1;
     assert!(
-        bases(&log, first).iter().all(|(index, base)| index == base),
+        held >= Index::new(kept).get(),
+        "{at}: {held} of {kept} kept"
+    );
+    assert!(
+        held <= Index::new(written).get(),
+        "{at}: {held} past the {written} written"
+    );
+    assert_eq!(
+        entries(&log, first.get(), held + 1),
+        history(first.get(), held),
+        "{at}"
+    );
+    assert!(
+        bases(&log, first.get())
+            .iter()
+            .all(|(index, base)| index == base),
         "{at}: an offset that was not derived"
     );
     append(&mut log, &[normal(1_000, held + 1, "after the cut")]).expect("append");
@@ -68,7 +81,7 @@ fn a_cut_after_appends_keeps_every_synced_entry_and_rolled_segment() {
                 log.sync().expect("sync");
             }
         }
-        assert_eq!(log.synced(), Some(30));
+        assert_eq!(log.synced(), Some(Index::new(30)));
         append(&mut log, &history(31, 40)).expect("unsynced");
         drop(log);
         sim_fs::crash(&sim.0, seed).expect("crash");
@@ -85,7 +98,7 @@ fn a_cut_after_a_truncation_brings_none_of_it_back() {
         append(&mut log, &history(1, 30)).expect("append");
         log.sync().expect("sync");
         assert!(segment_files(&sim.dir()).len() > 3);
-        log.truncate_after(Some(7)).expect("truncate");
+        log.truncate_after(Some(Index::new(7))).expect("truncate");
         drop(log);
         sim_fs::crash(&sim.0, seed).expect("crash");
 
@@ -102,19 +115,19 @@ fn a_cut_after_a_restart_starts_at_the_snapshot() {
         append(&mut log, &history(1, 30)).expect("append");
         log.sync().expect("sync");
         // The caller's purged id is on disk before the purge.
-        log.purge_through(50).expect("purge");
+        log.purge_through(Index::new(50)).expect("purge");
         let start = LogStart {
-            index: 51,
+            index: Index::new(51),
             offset: 51,
         };
-        log.restart_at(start).expect("restart");
+        log.restart_at(start, false).expect("restart");
         drop(log);
         sim_fs::crash(&sim.0, seed).expect("crash");
 
         let log = open(&sim.dir(), Some(50)).expect("reopen");
         assert_eq!(
             (log.next_index(), log.next_offset()),
-            (51, 51),
+            (Index::new(51), 51),
             "seed {seed}"
         );
         assert_eq!(segment_files(&sim.dir()), vec![51], "seed {seed}");
@@ -128,18 +141,18 @@ fn a_cut_between_a_purge_past_the_end_and_its_restart_restarts_on_open() {
         let mut log = open(&sim.dir(), None).expect("open");
         append(&mut log, &history(1, 30)).expect("append");
         log.sync().expect("sync");
-        log.purge_through(50).expect("purge");
+        log.purge_through(Index::new(50)).expect("purge");
         drop(log);
         sim_fs::crash(&sim.0, seed).expect("crash");
 
         let start = LogStart {
-            index: 51,
+            index: Index::new(51),
             offset: 51,
         };
         let mut log = open_at(&sim.dir(), Some(50), start).expect("reopen");
         assert_eq!(
             (log.next_index(), log.next_offset()),
-            (51, 51),
+            (Index::new(51), 51),
             "seed {seed}"
         );
         append(&mut log, &history(51, 52)).expect("the next entry");
@@ -162,7 +175,7 @@ fn a_cut_while_a_segment_is_created_leaves_the_log_before_it() {
             .create_new(true)
             .open(segment_path(&sim.dir(), next))
             .expect("create");
-        crate::io::write_at(&file, &segment_header(next, next), 0).expect("header");
+        crate::io::write_at(&file, &segment_header(next.get(), next.get()), 0).expect("header");
         drop(file);
         sim_fs::crash(&sim.0, seed).expect("crash");
 
@@ -258,11 +271,17 @@ fn cut_unsynced_pages(
 
         let mut log =
             open_wide(&sim.dir(), segment_bytes).unwrap_or_else(|err| panic!("{at}: {err}"));
-        let held = log.next_index() - 1;
-        assert!(held >= kept, "{at}: {held} of {kept} kept");
-        assert!(held <= written, "{at}: {held} past the {written} written");
+        let held = log.next_index().get() - 1;
+        assert!(
+            held >= Index::new(kept).get(),
+            "{at}: {held} of {kept} kept"
+        );
+        assert!(
+            held <= Index::new(written).get(),
+            "{at}: {held} past the {written} written"
+        );
         let mut expected = wide(1, kept.min(held), 1);
-        if held > kept {
+        if held > Index::new(kept).get() {
             expected.extend(wide(kept + 1, held, 2));
         }
         assert_eq!(entries(&log, 1, held + 1), expected, "{at}");
@@ -308,7 +327,7 @@ fn a_cut_after_a_truncation_reads_the_pages_past_the_cut_as_a_torn_tail() {
         log.sync().expect("sync");
         drop(log);
         let mut log = open_wide(&sim.dir(), 1 << 20).expect("reopen");
-        log.truncate_after(Some(20)).expect("truncate");
+        log.truncate_after(Some(Index::new(20))).expect("truncate");
         log
     });
 }
@@ -337,18 +356,23 @@ fn a_truncated_provisional_segment_stays_gone() {
         let point = log.sync_point().expect("point");
         point.sync_sealed().expect("sync N");
         point.sync().expect("sync N+1");
-        log.truncate_after(Some(first - 2)).expect("truncate");
+        log.truncate_after(Some(Index::new(first - 2)))
+            .expect("truncate");
         assert_eq!(log.sealing(), None, "{at}");
         assert!(provisional_files(&sim.dir()).is_empty(), "{at}");
         let newer = normal(100, first - 1, "newer term");
         append(&mut log, std::slice::from_ref(&newer)).expect("refill");
-        assert_eq!(log.next_index(), first, "{at}");
+        assert_eq!(log.next_index(), Index::new(first), "{at}");
         log.sync().expect("sync");
         drop(log);
         sim_fs::crash(&sim.0, seed).expect("crash");
 
         let log = open(&sim.dir(), None).unwrap_or_else(|err| panic!("{at}: {err}"));
-        assert_eq!(log.next_index(), first, "{at}: an old entry came back");
+        assert_eq!(
+            log.next_index(),
+            Index::new(first),
+            "{at}: an old entry came back"
+        );
         assert_eq!(entries(&log, first - 1, first), vec![newer], "{at}");
     }
 }

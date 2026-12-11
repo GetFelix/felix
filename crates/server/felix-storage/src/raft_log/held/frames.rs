@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 
 use crate::disk_log::carried_floor::CarriedFloor;
-use crate::log::Offset;
+use crate::log::Index;
 use crate::raft_log::frame_log::{segment_firsts, segment_path, unfinished};
 use crate::segment::frame::reader::FrameReader;
 use crate::segment::frame::scan::{FrameScan, scan_frames};
@@ -21,7 +21,7 @@ use crate::segment::scan::TailRepair;
 
 /// A directory's frame segments, oldest first, with what scanning one needs.
 pub(super) struct FrameSegments<'a> {
-    files: Vec<(u64, PathBuf)>,
+    files: Vec<(Index, PathBuf)>,
     label: &'a str,
     index_spacing_bytes: u64,
 }
@@ -46,10 +46,10 @@ impl<'a> FrameSegments<'a> {
         })
     }
 
-    fn scan(&self, first: u64, path: &Path) -> io::Result<FrameScan> {
+    fn scan(&self, first: Index, path: &Path) -> io::Result<FrameScan> {
         scan_frames(
             path,
-            first,
+            first.get(),
             self.label,
             self.index_spacing_bytes,
             TailRepair {
@@ -62,17 +62,18 @@ impl<'a> FrameSegments<'a> {
 
     /// Every frame of every segment whose last index is at or above `from`,
     /// in index order.
-    fn frames_from(&self, from: u64) -> io::Result<Vec<Frame>> {
+    fn frames_from(&self, from: Index) -> io::Result<Vec<Frame>> {
         let mut out = Vec::new();
         for (first, path) in &self.files {
             let scanned = self.scan(*first, path)?;
             if scanned.last_header.is_none_or(|last| last.index < from) {
                 continue;
             }
-            let reader = FrameReader::open(path, *first, self.label).map_err(io::Error::other)?;
+            let reader =
+                FrameReader::open(path, first.get(), self.label).map_err(io::Error::other)?;
             out.extend(
                 reader
-                    .read_index_range(&scanned.index, from, u64::MAX, scanned.valid_bytes)
+                    .read_index_range(&scanned.index, from, Index::MAX, scanned.valid_bytes)
                     .map_err(io::Error::other)?,
             );
         }
@@ -83,8 +84,8 @@ impl<'a> FrameSegments<'a> {
 /// The first index of the oldest segment that holds a frame, and the last
 /// frame's index and generation.
 pub(super) struct Ends {
-    pub(super) lowest: Option<u64>,
-    pub(super) last: Option<(u64, u64)>,
+    pub(super) lowest: Option<Index>,
+    pub(super) last: Option<(Index, u64)>,
 }
 
 pub(super) fn ends(segments: &FrameSegments<'_>) -> io::Result<Ends> {
@@ -107,7 +108,7 @@ pub(super) fn ends(segments: &FrameSegments<'_>) -> io::Result<Ends> {
 }
 
 /// The generation of the frame at `index`: `None` when no segment holds it.
-pub(super) fn generation_at(segments: &FrameSegments<'_>, index: u64) -> io::Result<Option<u64>> {
+pub(super) fn generation_at(segments: &FrameSegments<'_>, index: Index) -> io::Result<Option<u64>> {
     for (first, path) in segments.files.iter().rev() {
         let scanned = segments.scan(*first, path)?;
         if scanned.header.first_index > index {
@@ -116,7 +117,8 @@ pub(super) fn generation_at(segments: &FrameSegments<'_>, index: u64) -> io::Res
         if scanned.last_header.is_none_or(|last| last.index < index) {
             return Ok(None);
         }
-        let reader = FrameReader::open(path, *first, segments.label).map_err(io::Error::other)?;
+        let reader =
+            FrameReader::open(path, first.get(), segments.label).map_err(io::Error::other)?;
         return Ok(reader
             .frame_at_index(&scanned.index, index, scanned.valid_bytes)
             .map_err(io::Error::other)?
@@ -128,10 +130,10 @@ pub(super) fn generation_at(segments: &FrameSegments<'_>, index: u64) -> io::Res
 /// The trim frame at or below `through` with the highest floor.
 pub(super) fn trim_floor(
     segments: &FrameSegments<'_>,
-    through: u64,
+    through: Index,
 ) -> io::Result<Option<CarriedFloor>> {
     let mut highest: Option<CarriedFloor> = None;
-    for frame in segments.frames_from(0)? {
+    for frame in segments.frames_from(Index::ZERO)? {
         if frame.index > through {
             break;
         }
@@ -139,7 +141,7 @@ pub(super) fn trim_floor(
             && highest.as_ref().is_none_or(|held| floor > held.floor)
         {
             highest = Some(CarriedFloor {
-                offset: frame.index,
+                offset: frame.index.get(),
                 floor,
                 headers,
             });
@@ -151,8 +153,8 @@ pub(super) fn trim_floor(
 /// The payload of every membership frame at or after `from`.
 pub(super) fn memberships(
     segments: &FrameSegments<'_>,
-    from: Offset,
-) -> io::Result<Vec<(Offset, Bytes)>> {
+    from: Index,
+) -> io::Result<Vec<(Index, Bytes)>> {
     Ok(segments
         .frames_from(from)?
         .into_iter()

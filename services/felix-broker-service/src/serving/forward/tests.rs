@@ -37,15 +37,9 @@ impl ScriptedOwner {
             kinds: Mutex::new(Vec::new()),
             incarnations: Mutex::new(Vec::new()),
             chains: Mutex::new(Vec::new()),
-            offered: Some(PeerCapabilities::FORWARD_OFFSETS),
+            offered: Some(PeerCapabilities::BASELINE),
             unreachable: false,
         }
-    }
-
-    /// The same owner, as a build from before `FORWARD_OFFSETS`.
-    fn predating_offsets(mut self) -> Self {
-        self.offered = Some(PeerCapabilities::PING);
-        self
     }
 
     /// The same owner, offering `offered` too.
@@ -222,18 +216,6 @@ async fn a_batch_to_a_stream_without_a_log_returns_no_offsets() {
     ))]);
 
     assert_eq!(forward(&owner).await.expect("accepted"), None);
-}
-
-/// An owner from before `FORWARD_OFFSETS` answered a stream with no log with
-/// `0..=0`, which looks like a real offset, so nothing it says is passed on.
-#[tokio::test]
-async fn an_owner_that_predates_forwarded_offsets_returns_none() {
-    let owner = ScriptedOwner::new([Ok(accepted(10, 12))]).predating_offsets();
-    assert_eq!(forward(&owner).await.expect("accepted"), None);
-
-    let mut unknown = ScriptedOwner::new([Ok(accepted(10, 12))]);
-    unknown.offered = None;
-    assert_eq!(forward(&unknown).await.expect("accepted"), None);
 }
 
 /// A redirect is followed, at the generation the new owner named — the refusal
@@ -783,19 +765,16 @@ async fn a_lease_claim_fails_closed_on_an_owner_that_predates_it() {
         .expect_err("a plain answer to a lease claim is refused");
 }
 
-/// **A forward names its route's incarnation only to an owner that offered
-/// to read it**, and only once there is one: a broker that predates the
-/// envelope around a forward refuses the frame, and a stream or cache from
-/// before incarnations travels as it always did.
+/// **A forward names its route's incarnation once there is one**, whatever
+/// the owner's handshake recorded: every owner it reaches offered to read it.
+/// A stream or cache from before incarnations travels as it always did.
 #[tokio::test]
-async fn a_forward_names_its_incarnation_only_to_an_owner_that_reads_it() {
-    let reads = PeerCapabilities::FORWARD_OFFSETS.union(PeerCapabilities::FORWARD_INCARNATION);
+async fn a_forward_names_its_incarnation_once_there_is_one() {
     let cases = [
-        (9, Some(reads), Some(9)),
-        (9, Some(PeerCapabilities::FORWARD_OFFSETS), None),
-        (0, Some(reads), None),
-        // No handshake recorded, and the default requester reports nothing.
-        (9, None, None),
+        (9, Some(PeerCapabilities::BASELINE), Some(9)),
+        (0, Some(PeerCapabilities::BASELINE), None),
+        // No handshake recorded yet: still named, nothing is looked up.
+        (9, None, Some(9)),
     ];
     for (incarnation, offered, named) in cases {
         let target = ForwardTarget {
@@ -838,14 +817,15 @@ async fn a_forward_names_its_incarnation_only_to_an_owner_that_reads_it() {
 }
 
 /// **An owner whose capabilities cannot be learned is never sent a plain
-/// forward for an incarnated stream or cache.** It may be the restarted owner
-/// of another incarnation, which generation alone would not refuse. The
-/// attempt fails before anything is sent, and is retried as one.
+/// forward for a client that presented a certificate chain.** It may bind
+/// subjects and refuse the forward, or worse, be sent none of the chain it
+/// checks. The attempt fails before anything is sent, and is retried as one.
 #[tokio::test]
 async fn a_failed_capability_lookup_never_sends_a_plain_forward() {
-    let target = ForwardTarget {
-        incarnation: 9,
-        ..target()
+    let target = target();
+    let certified = ForwardCredential {
+        token: "token".into(),
+        client_chain: Some(vec![Bytes::from_static(b"leaf")].into()),
     };
     let owner = ScriptedOwner {
         offered: None,
@@ -857,7 +837,7 @@ async fn a_failed_capability_lookup_never_sends_a_plain_forward() {
         &target,
         &key(),
         AckMode::OnCommit,
-        "token",
+        certified.clone(),
         vec![Bytes::from_static(b"an order")],
         None,
         None,
@@ -866,15 +846,11 @@ async fn a_failed_capability_lookup_never_sends_a_plain_forward() {
     .await
     .expect_err("never learned what the owner reads");
     assert!(matches!(err, ForwardError::Refused { .. }), "{err}");
-    let err = forward_cache_op(&owner, &target, &key(), "k", "token", &CacheRequest::Get)
+    let err = forward_cache_op(&owner, &target, &key(), "k", &certified, &CacheRequest::Get)
         .await
         .expect_err("never learned what the owner reads");
     assert!(matches!(err, ForwardError::Refused { .. }), "{err}");
-    assert_eq!(
-        owner.attempts(),
-        0,
-        "a forward went out without its incarnation"
-    );
+    assert_eq!(owner.attempts(), 0, "a forward went out without the chain");
 }
 
 async fn forward_with_headers(

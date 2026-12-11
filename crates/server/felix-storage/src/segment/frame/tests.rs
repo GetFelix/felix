@@ -1,3 +1,4 @@
+use crate::log::Index;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -18,8 +19,9 @@ pub(super) fn record(i: u64) -> FrameRecord {
 
 pub(super) fn data(index: u64, base_offset: Offset, count: u64) -> Frame {
     Frame {
+        switched: false,
         kind: FrameKind::Data { producer: None },
-        index,
+        index: Index::new(index),
         generation: 2,
         base_offset,
         body: FrameBody::Records(
@@ -32,8 +34,9 @@ pub(super) fn data(index: u64, base_offset: Offset, count: u64) -> Frame {
 
 pub(super) fn blank(index: u64, base_offset: Offset) -> Frame {
     Frame {
+        switched: false,
         kind: FrameKind::Blank,
-        index,
+        index: Index::new(index),
         generation: 2,
         base_offset,
         body: FrameBody::Opaque(Bytes::new()),
@@ -42,8 +45,9 @@ pub(super) fn blank(index: u64, base_offset: Offset) -> Frame {
 
 pub(super) fn segment_header(first_index: u64, base_offset: Offset) -> FrameSegmentHeader {
     FrameSegmentHeader {
+        switched: false,
         base_offset,
-        first_index,
+        first_index: Index::new(first_index),
         created_at_micros: 7,
     }
 }
@@ -97,8 +101,9 @@ fn round_trip(frame: &Frame) {
 #[test]
 fn every_kind_of_frame_round_trips() {
     let opaque = |kind| Frame {
+        switched: false,
         kind,
-        index: 9,
+        index: Index::new(9),
         generation: 4,
         base_offset: 30,
         body: FrameBody::Opaque(Bytes::from_static(b"engine bytes")),
@@ -422,4 +427,52 @@ fn a_piece_tag_that_is_not_a_place_in_a_batch_is_refused() {
         };
         round_trip(&frame);
     }
+}
+
+#[test]
+fn a_frame_after_the_marker_keeps_its_bit_and_takes_only_its_records() {
+    let marker = Frame {
+        kind: FrameKind::OffsetRule,
+        body: FrameBody::Opaque(Bytes::from_static(b"rule")),
+        ..blank(4, 4)
+    };
+    round_trip(&marker);
+    let after = Frame {
+        switched: true,
+        ..blank(5, 5)
+    };
+    round_trip(&after);
+    let mut bytes = Vec::new();
+    encode_frame(&mut bytes, &after);
+    assert_eq!(bytes[32..36], FRAME_SWITCHED.to_be_bytes());
+    // Before the marker every frame takes at least one offset; after it an
+    // empty frame takes none and a frame of records takes one per record.
+    assert_eq!(offset_after(5, 0, false), Some(6));
+    assert_eq!(offset_after(5, 0, true), Some(5));
+    assert_eq!(offset_after(5, 3, true), Some(8));
+    assert_eq!(offset_after(5, 3, false), Some(8));
+}
+
+#[test]
+fn a_switched_segment_keeps_its_flag_and_an_unknown_one_is_refused() {
+    let header = FrameSegmentHeader {
+        switched: true,
+        ..segment_header(5, 40)
+    };
+    let bytes = header.encode();
+    assert_eq!(
+        u16::from_be_bytes([bytes[6], bytes[7]]),
+        FRAMES_FLAG | SEGMENT_SWITCHED_FLAG
+    );
+    assert_eq!(FrameSegmentHeader::decode(&bytes), Ok(header));
+    let mut unknown = header;
+    unknown.switched = false;
+    let mut bytes = unknown.encode();
+    bytes[6..8].copy_from_slice(&(FRAMES_FLAG | 1 << 3).to_be_bytes());
+    let crc = crc32(&[&bytes[0..32]]);
+    bytes[32..36].copy_from_slice(&crc.to_be_bytes());
+    assert!(matches!(
+        FrameSegmentHeader::decode(&bytes).expect_err("flag").kind,
+        CorruptionKind::SegmentFlags { .. }
+    ));
 }

@@ -151,6 +151,12 @@ refused at registration with 409 naming the feature, and exits, rather than
 being let in to switch the fleet's routing back. That holds for a broker that
 was down during the finalize too.
 
+Once `raft_snapshot_offsets` is finalized, each Raft stream shard's leader
+writes a marker into its log that changes how later entries number their
+offsets. Do not start an older build on a data directory after that: it
+cannot read the log, and it may delete the newest segment, acknowledged
+records included, before it refuses to start.
+
 **A new cluster starts with them finalized.** A cluster that never ran an
 older release has nothing to roll back to, so its first broker registration
 finalizes every feature its brokers report, in order, except

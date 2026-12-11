@@ -117,10 +117,11 @@ async fn writer_trim(
 }
 
 /// **A committed trim outlives its leader.** Ten records are published and the
-/// first six trimmed. After the leader is killed, the promoted broker still
-/// refuses a read below the floor, names the trim that set it, serves every
-/// record above it, and answers a retry of the old trim as a stale tail
-/// rather than writing a second one.
+/// first six trimmed. The trim takes no offset, so a retry of it finds its
+/// floor in force and writes nothing. After the leader is killed, the
+/// promoted broker still refuses a read below the floor, names the trim that
+/// set it, serves every record above it, and answers the old trim as a stale
+/// tail.
 #[serial]
 #[tokio::test]
 async fn a_trim_holds_on_the_leader_promoted_after_it() {
@@ -153,7 +154,7 @@ async fn a_trim_holds_on_the_leader_promoted_after_it() {
     let base: u64 = base.expect("published");
     let (floor_at, trim_at) = (base + 6, base + 10);
 
-    // The trim record takes the offset after the last record.
+    // The trim is answered at the offset it expected and takes none.
     let trimmed = writer_trim(&cluster, floor_at, trim_at, Some(HOLDER)).await;
     assert_eq!(
         trimmed,
@@ -168,11 +169,17 @@ async fn a_trim_holds_on_the_leader_promoted_after_it() {
     assert_eq!(floor.trim_headers.as_deref(), Some(HOLDER));
 
     // A trim whose answer is lost is sent again with the same expected
-    // offset, and is refused with the tail one past the record it wrote.
+    // offset, and finds its floor in force.
     let again = writer_trim(&cluster, floor_at, trim_at, Some(HOLDER)).await;
-    assert_eq!(again, ConditionalTrim::Refused { tail: trim_at + 1 });
+    assert_eq!(
+        again,
+        ConditionalTrim::Trimmed {
+            offset: None,
+            oldest: floor_at
+        }
+    );
     // At the real tail, a floor already in force writes nothing.
-    let noop = writer_trim(&cluster, base + 4, trim_at + 1, None).await;
+    let noop = writer_trim(&cluster, base + 4, trim_at, None).await;
     assert_eq!(
         noop,
         ConditionalTrim::Trimmed {
@@ -186,11 +193,7 @@ async fn a_trim_holds_on_the_leader_promoted_after_it() {
             .publish_via_at(&leader, STREAM, format!("after-{i}").into_bytes())
             .await
             .expect("publish after the trim");
-        assert_eq!(
-            offset,
-            Some(trim_at + 1 + i),
-            "the trim record took an offset"
-        );
+        assert_eq!(offset, Some(trim_at + i), "the trim took no offset");
     }
     // Settled on a majority, so the leader killed next loses nothing a client
     // was told is durable.
@@ -213,25 +216,15 @@ async fn a_trim_holds_on_the_leader_promoted_after_it() {
         .expect("read above the floor");
     let expected: Vec<(u64, String)> = (6..10)
         .map(|i| (base + i, format!("before-{i}")))
-        .chain((0..2).map(|i| (trim_at + 1 + i, format!("after-{i}"))))
+        .chain((0..2).map(|i| (trim_at + i, format!("after-{i}"))))
         .collect();
     assert_eq!(held, expected, "every record above the floor is intact");
 
-    // The old trim is refused by the new leader with its tail. Each leader's
-    // blank entry takes an offset, so the tail is past it, and nothing a
-    // reader is sent lies between.
+    // The old trim is refused by the new leader with its tail, one past the
+    // last record: the promoted leader's blank takes no offset.
     let stale = writer_trim(&cluster, floor_at, trim_at, Some(HOLDER)).await;
-    let ConditionalTrim::Refused { tail } = stale else {
-        panic!("a stale trim is refused, got {stale:?}");
-    };
-    assert!(
-        tail > trim_at + 3,
-        "the promoted leader's blank took an offset: {tail}"
-    );
-    let between = read_until_served(&cluster, &promoted, trim_at + 3)
-        .await
-        .expect("read past the last record");
-    assert_eq!(between, Vec::new(), "only blanks follow the last record");
+    let tail = trim_at + 2;
+    assert_eq!(stale, ConditionalTrim::Refused { tail });
     let next = writer_trim(&cluster, floor_at + 2, tail, Some(b"holder-2")).await;
     assert_eq!(
         next,

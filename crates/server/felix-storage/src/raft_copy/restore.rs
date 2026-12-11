@@ -15,8 +15,9 @@ use std::path::Path;
 use super::{epoch_file, start};
 use crate::disk_log::dir_lock::DirLock;
 use crate::error::{Result, StorageError};
+use crate::log::Index;
 use crate::log::{LogConfig, Offset};
-use crate::raft_log::{FrameStore, FrameStoreConfig, generation_of, snapshot};
+use crate::raft_log::{FrameStore, FrameStoreConfig, SnapshotEnd, generation_of, snapshot};
 
 /// Cut the Raft copy in `dir` back to `point`: entries from `point` on go
 /// through the truncation path and the saved commit is set to the entry
@@ -33,12 +34,16 @@ use crate::raft_log::{FrameStore, FrameStoreConfig, generation_of, snapshot};
 /// names a term, never an index, and the re-form after a restore starts a
 /// new epoch whatever it is. Running it again, after a crash part way or
 /// once it finished, is a no-op.
+///
+/// `ends` reads the offset after a stored snapshot from its data, as the
+/// group's snapshot store does; `None` for data that carries none.
 pub async fn restore_copy(
     dir: &Path,
     label: &str,
     point: Offset,
     term: Option<u64>,
     config: LogConfig,
+    ends: Option<SnapshotEnd>,
 ) -> Result<()> {
     // Before the checks, so the copy cut is the one checked.
     crate::io::create_dir_all_durable(dir)?;
@@ -53,11 +58,10 @@ pub async fn restore_copy(
         return Err(refuse("a re-form start did not finish here".to_string()));
     }
     // Before the open, which can repair a torn tail and settle files: a
-    // refused copy is left as it was found. An entry takes at least one
-    // offset, so the entry at the point has an index at or below it, and
-    // anything past that index is certainly past the entry. `cut_to` checks
-    // again against the exact index.
-    if let Some(why) = past_the_point(dir, point, point)? {
+    // refused copy is left as it was found. Only offsets are compared here,
+    // since after the offset-rule marker an index can be past the offset
+    // its entry starts at. `cut_to` checks again against the exact index.
+    if let Some(why) = ends_past_the_point(dir, point, ends)? {
         return Err(refuse(why));
     }
     let log = FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)?;
@@ -80,7 +84,7 @@ async fn cut_to(
     // A point below the log is past nothing it holds, but a snapshot or a
     // purge may say why: checked from index 0, either refuses.
     let checked = match &at {
-        Err(StorageError::OutsideLog { offset, base, .. }) if offset < base => 0,
+        Err(StorageError::OutsideLog { offset, base, .. }) if offset < base => Index::ZERO,
         Err(_) => return at.map(drop),
         Ok(at) => *at,
     };
@@ -98,55 +102,79 @@ async fn cut_to(
     }
 }
 
-/// The generation of the purged or snapshot id at `point - 1`, an index,
-/// if `dir` stores one there. A log that starts at the point has no record
-/// to read.
-fn id_below(dir: &Path, point: u64) -> io::Result<Option<u64>> {
-    let Some(last) = point.checked_sub(1) else {
-        return Ok(None);
-    };
-    if let Some(purged) = crate::raft_log::purged_point(dir)?
-        && purged.index == last
+/// The generation of the newest purged or snapshot id below `point`, an
+/// index, if `dir` stores one. It stands in for the entries the log no
+/// longer holds when the term check walks past the log's start.
+fn id_below(dir: &Path, point: Index) -> io::Result<Option<u64>> {
+    let purged = crate::raft_log::purged_point(dir)?.map(|id| (id.index, id.term));
+    let snapshot = snapshot::read(dir)?
+        .and_then(|stored| stored.last)
+        .map(|id| (id.index, id.term));
+    [purged, snapshot]
+        .into_iter()
+        .flatten()
+        .filter(|(index, _)| *index < point)
+        .max()
+        .map(|(_, term)| generation_of(term))
+        .transpose()
+}
+
+/// Why `dir` cannot be cut back to offset `point`, from what it saved past
+/// the log: a snapshot or purged entry that ends past the point holds the
+/// entry the cut starts at.
+fn ends_past_the_point(
+    dir: &Path,
+    point: Offset,
+    ends: Option<SnapshotEnd>,
+) -> io::Result<Option<String>> {
+    if let Some((id, end)) = snapshot::end_in(dir, ends)?
+        && end > point
     {
-        return generation_of(purged.term).map(Some);
+        return Ok(Some(covered(id.index)));
     }
-    match snapshot::read(dir)?.and_then(|stored| stored.last) {
-        Some(id) if id.index == last => generation_of(id.term).map(Some),
-        _ => Ok(None),
+    if let Some((index, end)) = crate::raft_log::purged_end(dir)?
+        && end > point
+    {
+        return Ok(Some(purged_through(index)));
     }
+    floor_past(dir, point)
+}
+
+fn covered(index: Index) -> String {
+    format!("its snapshot covers index {index}; copy it again before it snapshots past the point")
+}
+
+fn purged_through(index: Index) -> String {
+    format!("it purged its log through index {index}")
+}
+
+/// Why retention keeps `dir` from going back to offset `point`, if it does.
+fn floor_past(dir: &Path, point: Offset) -> io::Result<Option<String>> {
+    Ok(crate::disk_log::carried_floor::load(dir)?
+        .filter(|floor| floor.floor > point)
+        .map(|floor| format!("retention trimmed it to {}, past the point", floor.floor)))
 }
 
 /// Why `dir` cannot be cut back to the entry at index `point`, which
 /// starts at offset `offset`, if it cannot.
-fn past_the_point(dir: &Path, point: u64, offset: Offset) -> io::Result<Option<String>> {
+fn past_the_point(dir: &Path, point: Index, offset: Offset) -> io::Result<Option<String>> {
     // A snapshot holds the state as of its index, and the entries it
     // covers may be purged, so the state at the point is gone.
     if let Some(id) = snapshot::read(dir)?.and_then(|stored| stored.last)
         && id.index >= point
     {
-        return Ok(Some(format!(
-            "its snapshot covers index {}; copy it again before it snapshots past the point",
-            id.index
-        )));
+        return Ok(Some(covered(id.index)));
     }
     if let Some(purged) = crate::raft_log::purged_point(dir)?
         && purged.index >= point
     {
-        return Ok(Some(format!(
-            "it purged its log through index {}",
-            purged.index
-        )));
+        return Ok(Some(purged_through(purged.index)));
     }
-    if let Some(floor) = crate::disk_log::carried_floor::load(dir)?
-        && floor.floor > offset
-    {
-        return Ok(Some(format!(
-            "retention trimmed it to {}, past the point",
-            floor.floor
-        )));
+    if let Some(why) = floor_past(dir, offset)? {
+        return Ok(Some(why));
     }
     if let Some(top) = epoch_file::load(dir)?.and_then(|file| file.bases.last().cloned())
-        && top.first_index >= point
+        && top.first_index >= point.get()
     {
         return Ok(Some(format!(
             "it re-formed at index {} after the point was taken",

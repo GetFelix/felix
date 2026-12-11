@@ -38,7 +38,6 @@ impl FakeLink {
     }
 
     /// Fail `call` as if the control plane never answered.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn fail(self, call: &'static str) -> Self {
         self.failing.lock().unwrap().insert(call);
         self
@@ -46,32 +45,27 @@ impl FakeLink {
 
     /// Answer `call` only after `delay`, as a control plane that is slow to
     /// answer.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn delay(self, call: &'static str, delay: Duration) -> Self {
         self.delays.lock().unwrap().insert(call, delay);
         self
     }
 
     /// Each raft-floors report's entries, in the order they were sent.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn floors(&self) -> Vec<Vec<felix_replication::controlplane_link::RaftFloor>> {
         self.floors.lock().unwrap().clone()
     }
 
     /// Each raft-copy-id report, in the order it was sent.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn copy_ids(&self) -> Vec<felix_replication::controlplane_link::RaftCopyId> {
         self.copy_ids.lock().unwrap().clone()
     }
 
     /// Each reform-reports body, in the order it was sent.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn reform_reports(&self) -> Vec<serde_json::Value> {
         self.reform_reports.lock().unwrap().clone()
     }
 
     /// Answer `call` by its reply again, not by a status set earlier.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn clear_status(&self, call: &'static str) {
         self.statuses.lock().unwrap().remove(call);
     }

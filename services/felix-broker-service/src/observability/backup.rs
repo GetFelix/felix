@@ -56,7 +56,7 @@ impl BackupOffsets {
                     .iter()
                     .map(|set| set.iter().map(Voter::of).collect())
                     .collect(),
-                membership_at: member.membership_at.map(|at| [at.term, at.index]),
+                membership_at: member.membership_at.map(|at| [at.term, at.index.get()]),
             });
             if let Some(end) = member.committed_end {
                 response.shards.push(ShardOffsets {

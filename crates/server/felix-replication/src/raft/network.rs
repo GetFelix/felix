@@ -205,6 +205,9 @@ pub(crate) enum Reply {
     Base {
         floor: u64,
         entries: Vec<EntryOf<ShardTypes>>,
+        /// The offset and offset rule the first entry starts at
+        /// (`base_pull::BaseChunk::start`).
+        start: felix_storage::raft_log::CarriedEnd,
     },
 }
 

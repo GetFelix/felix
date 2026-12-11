@@ -6,6 +6,8 @@
 //! change on every heartbeat answer and would wake every waiter. See
 //! `docs/per-shard-raft.md`, "Reads" and "Acknowledging a write".
 
+use felix_storage::log::Index;
+use felix_storage::log::position::one_per_entry;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::offsets;
 use super::propose::{self, Leading, Lost};
+use super::types::Applied;
 use crate::engine::{CommitError, Written};
 
 /// Changes of term remembered. A wait asks about a record written moments
@@ -52,6 +55,9 @@ pub(crate) struct Commits {
     /// The conditional batch the applied entries end inside, undecided until
     /// its last piece or another entry is applied. See `log::conditional`.
     batch: Option<OpenBatch>,
+    /// Whether an applied entry is the offset-rule marker, so the next
+    /// entry takes one offset per record it holds: [`offsets::taken`].
+    switched: bool,
 }
 
 /// A conditional batch whose pieces from `first` up to the last applied
@@ -77,6 +83,9 @@ pub(crate) enum Holds {
         len: u32,
     },
     Nothing,
+    /// The offset-rule marker: holds no record, and switches the rule for
+    /// the entries after it.
+    Marker,
 }
 
 /// How many offsets just below each applied record hold no record, as the
@@ -201,16 +210,24 @@ pub(crate) enum TermAt {
 
 impl Commits {
     /// A member that starts with `applied` as its last applied entry and
-    /// `end` as the offset after it. The term is known only from `end` on:
-    /// where the last applied entry's own records start is not known here.
-    pub(crate) fn resumed(applied: Option<LogPoint>, end: u64) -> Self {
+    /// `end` as the offset after it, `switched` when the entries after it
+    /// are past the offset-rule marker. The term is known only from `end`
+    /// on: where the last applied entry's own records start is not known
+    /// here.
+    pub(crate) fn resumed(applied: Option<LogPoint>, end: u64, switched: bool) -> Self {
         Self {
             applied,
             end,
             starts: applied.into_iter().map(|at| (at, end)).collect(),
             quiet: VecDeque::new(),
             batch: None,
+            switched,
         }
+    }
+
+    /// Whether the applied entries hold the offset-rule marker.
+    pub(crate) fn switched(&self) -> bool {
+        self.switched
     }
 
     /// `self` with the last applied entry inside `batch`, as a member that
@@ -249,23 +266,47 @@ impl Commits {
     /// by another entry where its next piece belongs holds no record, so its
     /// pieces join the run below the next record. Both follow
     /// `log::conditional::resolve`, which disk reads apply to the same log.
+    ///
+    /// Answers the entry's base offset and the offset after it, which is
+    /// what its write is told. An entry at or below the last applied one
+    /// changes nothing and takes no offsets.
     pub(crate) fn apply(
         &mut self,
         at: LogPoint,
         holds: Holds,
         quiet: &mut std::ops::Range<u64>,
         skipped: &mut Vec<(u64, u64)>,
-    ) {
+    ) -> Applied {
         if self
             .applied
             .is_some_and(|applied| at.index <= applied.index)
         {
-            return;
+            return Applied {
+                base: self.end,
+                end: self.end,
+            };
         }
-        // Everything below is in offsets: the entry's base offset, and
-        // where the offsets it takes end.
-        let index = self.base_of(at.index);
-        self.advance(at, offsets::taken(holds));
+        let base = self.base_of(at.index.get());
+        self.count(at, holds, base, quiet, skipped);
+        Applied {
+            base,
+            end: self.end,
+        }
+    }
+
+    /// [`Self::apply`] for an entry above the last applied one, whose base
+    /// offset is `base`.
+    fn count(
+        &mut self,
+        at: LogPoint,
+        holds: Holds,
+        base: u64,
+        quiet: &mut std::ops::Range<u64>,
+        skipped: &mut Vec<(u64, u64)>,
+    ) {
+        // The marker switches itself, so it takes no offset.
+        self.switched |= holds == Holds::Marker;
+        self.advance(at, offsets::taken(holds, self.switched));
         let end = self.end;
         if let Some(open) = self.batch.take() {
             match holds {
@@ -286,11 +327,11 @@ impl Commits {
                     return;
                 }
                 _ => {
-                    self.holds_no_record(open.first..index);
+                    self.holds_no_record(open.first..base);
                     if quiet.end != open.first || quiet.is_empty() {
                         quiet.start = open.first;
                     }
-                    quiet.end = index;
+                    quiet.end = base;
                 }
             }
         }
@@ -298,7 +339,7 @@ impl Commits {
             Holds::Record => true,
             Holds::Piece { position, len } if position + 1 < len => {
                 self.batch = Some(OpenBatch {
-                    first: index,
+                    first: base,
                     next: position + 1,
                     len,
                 });
@@ -307,17 +348,17 @@ impl Commits {
             // A last piece with no batch below it is kept, as `resolve`
             // keeps it. One past its batch's length is no batch's.
             Holds::Piece { position, len } => position < len,
-            Holds::Nothing => false,
+            Holds::Nothing | Holds::Marker => false,
         };
         if record {
-            if quiet.end == index && !quiet.is_empty() {
-                skipped.push((index, index - quiet.start));
+            if quiet.end == base && !quiet.is_empty() {
+                skipped.push((base, base - quiet.start));
             }
             *quiet = end..end;
         } else {
-            self.holds_no_record(index..end);
-            if quiet.end != index {
-                quiet.start = index;
+            self.holds_no_record(base..end);
+            if quiet.end != base {
+                quiet.start = base;
             }
             quiet.end = end;
         }
@@ -332,7 +373,7 @@ impl Commits {
         {
             return;
         }
-        self.end = self.base_of(at.index);
+        self.end = self.base_of(at.index.get());
         if self
             .starts
             .back()
@@ -381,20 +422,23 @@ impl Commits {
         // with its first offset at its first index. A member that resumes
         // anywhere else does so from a snapshot, with `applied` set.
         match self.applied {
-            None => self.end.max(offsets::genesis_offset(index)),
+            None => self.end.max(one_per_entry::offset_at(Index::new(index))),
             Some(_) => self.end,
         }
     }
 
     /// The term of the entry at `index`, once it is applied.
     pub(crate) fn term_of_entry(&self, index: u64) -> TermAt {
-        if self.applied.is_none_or(|applied| applied.index < index) {
+        if self
+            .applied
+            .is_none_or(|applied| applied.index < Index::new(index))
+        {
             return TermAt::Pending;
         }
         self.starts
             .iter()
             .rev()
-            .find(|(start, _)| start.index <= index)
+            .find(|(start, _)| start.index <= Index::new(index))
             .map_or(TermAt::Forgotten, |(start, _)| TermAt::Term(start.term))
     }
 
@@ -409,6 +453,15 @@ impl Commits {
             .find(|(_, base)| *base <= offset)
             .map_or(TermAt::Forgotten, |(start, _)| TermAt::Term(start.term))
     }
+}
+
+/// The offset after the entry at `index` of a log with no offset-rule
+/// marker at or below it, counted as [`Commits::apply`] counts from the
+/// group's first entry: every entry there took one offset. A cache shard's
+/// log never holds the marker, and a stream snapshot that carries no end
+/// was taken below it.
+pub(crate) fn end_without_marker(index: Index) -> u64 {
+    one_per_entry::offset_at(index) + offsets::taken(Holds::Nothing, false)
 }
 
 /// Wait until the record just below `written.end` is committed as the entry
@@ -476,3 +529,6 @@ pub(crate) async fn committed(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests;

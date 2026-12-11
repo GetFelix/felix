@@ -1,3 +1,4 @@
+use crate::log::Index;
 use std::path::Path;
 
 use openraft::storage::{RaftLogReader, RaftLogStorage};
@@ -66,7 +67,8 @@ async fn write_source(dir: &Path) {
     purged::store(
         dir,
         &Purged {
-            index: 19,
+            switched: false,
+            index: Index::new(19),
             generation: 2,
             end: None,
         },
@@ -105,7 +107,7 @@ async fn opened(dir: &Path) -> Opened {
     let mut raft = open(dir);
     let state = raft.log_state().await.expect("state");
     let opened = Opened {
-        first: crate::raft_log::RaftStore::base_offset(raft.frame_store()),
+        first: raft.frame_store().base_offset(),
         purged: state.last_purged_log_id,
         last: state.last_log_id,
         vote: raft.reader().read_vote().await.expect("vote"),
@@ -225,11 +227,16 @@ async fn an_adopted_base_is_copied_with_its_mark() {
     let dest = root.path().join("dest");
     crate::io::create_dir_all_durable(&source).expect("dir");
     let base: Vec<_> = (1..=5).map(|index| normal(2, index, "base")).collect();
-    let mut staging = Staging::<FrameStore>::begin(&source, 1, &frame_config(FsyncMode::OnCommit))
-        .await
-        .expect("begin");
+    let at = crate::raft_log::CarriedEnd {
+        end: 1,
+        switched: false,
+    };
+    let mut staging =
+        Staging::<FrameStore>::begin(&source, 1, at, &frame_config(FsyncMode::OnCommit))
+            .await
+            .expect("begin");
     staging
-        .append::<Types, Codec>(&Codec, &base, 5)
+        .append::<Types, Codec>(&Codec, &base, at, 5)
         .await
         .expect("stage");
     staging

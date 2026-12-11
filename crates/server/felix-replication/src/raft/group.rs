@@ -1,5 +1,6 @@
 //! One member of one group: its openraft instance over the shard's log.
 
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -112,8 +113,8 @@ pub(crate) struct Group {
     positions: tokio::sync::watch::Receiver<LogPositions>,
     /// Waits on `positions.written` and `positions.flushed`, woken only
     /// once the position reaches theirs.
-    written_waiters: Waiters<(u64, u64)>,
-    flushed_waiters: Waiters<(u64, u64)>,
+    written_waiters: Waiters<(u64, Index)>,
+    flushed_waiters: Waiters<(u64, Index)>,
     /// What this member has applied, as its state machine reports it.
     commits: tokio::sync::watch::Receiver<Commits>,
     /// Waits on the applied index, woken only once it reaches theirs.
@@ -147,6 +148,11 @@ pub(crate) struct Group {
     incoming: Arc<Incoming>,
     /// What a cache shard's leader stamps entries and judges expiry by.
     clock: Clock,
+    /// Whether the fleet finalized `raft_snapshot_offsets`, which lets this
+    /// member, leading a stream shard, propose the offset-rule marker.
+    rule_gate: Option<machine::CarryOffsets>,
+    /// The term this member last proposed the marker in, and when.
+    rule_offered: parking_lot::Mutex<Option<(u64, u64)>>,
     #[cfg(test)]
     pub(crate) gate: Arc<propose::Gate>,
     #[cfg(test)]
@@ -771,6 +777,10 @@ fn wall_clock_nanos() -> u64 {
 /// Expired values deleted by one pass of the expiry task.
 const EXPIRE_AT_ONCE: usize = 256;
 
+/// How long a leader waits for its offset-rule marker to apply before it
+/// proposes another.
+const RULE_RETRY_MS: u64 = 10_000;
+
 /// How long a stop waits for the member's queued flushes.
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
@@ -880,6 +890,7 @@ impl Group {
             }),
         )
         .await?;
+        let rule_gate = carry_offsets.clone();
         if let Some(gate) = carry_offsets {
             machine.carry_offsets_when(gate);
         }
@@ -996,6 +1007,8 @@ impl Group {
             groups,
             incoming: Arc::default(),
             clock,
+            rule_gate,
+            rule_offered: parking_lot::Mutex::default(),
             #[cfg(test)]
             gate: Arc::default(),
             #[cfg(test)]
@@ -1176,6 +1189,9 @@ impl Group {
         // The ticker found a leader's heartbeat due by its own gap, so it
         // is sent whatever openraft's timer says: that timer runs at the
         // peer deadline, which is longer than the gap.
+        if self.leads() {
+            self.offer_offset_rule();
+        }
         let ticked = match self.leads() {
             true => self.raft.trigger().heartbeat().await,
             false => self.raft.trigger().tick().await,
@@ -1187,6 +1203,37 @@ impl Group {
         {
             tracing::warn!(group = %self.id, member = %self.member, error = %err, "a Raft group stopped and is no longer ticked");
         }
+    }
+
+    /// Propose the offset-rule marker, leading a stream shard whose fleet
+    /// finalized `raft_snapshot_offsets` and whose applied log holds no
+    /// marker yet. Only once the term is open, so the marker follows the
+    /// term's blank. A marker that does not commit is offered again after
+    /// [`RULE_RETRY_MS`]; a second one that does is a no-op. Apply depends
+    /// on the log alone, never on this gate, which members can see change
+    /// at different moments.
+    fn offer_offset_rule(&self) {
+        if self.cache.is_some()
+            || self.commits.borrow().switched()
+            || !self.rule_gate.as_ref().is_some_and(|gate| gate())
+        {
+            return;
+        }
+        let lead = self.leadership.lead();
+        let Some(term) = lead.term.filter(|_| lead.open) else {
+            return;
+        };
+        let now = self.pace.timers.now();
+        {
+            let mut offered = self.rule_offered.lock();
+            if offered.is_some_and(|(at, when)| at == term && now < when + RULE_RETRY_MS) {
+                return;
+            }
+            *offered = Some((term, now));
+        }
+        tracing::info!(group = %self.id, term, "proposing the offset-rule marker");
+        // Its answer is not waited on: the applied log says whether it took.
+        let _ = self.send(propose::split_marker(term));
     }
 
     /// Turn openraft's election timer on: this member's pace has run out,
@@ -1620,7 +1667,7 @@ impl Group {
                 let last = last.log_id();
                 let at = LogPoint {
                     term: last.leader_id.term,
-                    index: last.index,
+                    index: Index::new(last.index),
                 };
                 (rpc.vote.leader_id().node_id().clone(), at)
             }),
@@ -1967,7 +2014,10 @@ impl Group {
         let entries = self
             .log
             .reader()
-            .base_page(last.index, last.index.saturating_add(2))
+            .base_page(
+                Index::new(last.index),
+                Index::new(last.index.saturating_add(2)),
+            )
             .await
             .ok()?;
         let [entry] = entries.as_slice() else {
@@ -2058,8 +2108,21 @@ impl Group {
         // voter's purged id sits at the gap's end, with the base below it.
         let disk = self.log.frame_store().clone();
         let floor = move |last: u64| base_floor(&disk, last);
+        let disk = self.log.frame_store().clone();
+        let start_of = move |index: u64| {
+            disk.start_of(Index::new(index))
+                .map_err(|err| err.to_string())
+        };
         let mut reader = self.log.reader();
-        let chunk = super::base_pull::serve(&mut reader, floor, base, start, max_bytes, max_count)
+        let chunk = super::base_pull::serve(
+            &mut reader,
+            floor,
+            start_of,
+            base,
+            start,
+            max_bytes,
+            max_count,
+        )
             .await
             .map_err(|why| {
                 tracing::warn!(group = %self.id, member = %self.member, learner = %from, start, "refused a base pull: {why}");
@@ -2068,6 +2131,7 @@ impl Group {
         Ok(Reply::Base {
             floor: chunk.floor,
             entries: chunk.entries,
+            start: chunk.start,
         })
     }
 
@@ -2800,7 +2864,10 @@ impl Group {
                     clock: Arc::clone(&self.clock),
                     last: 0,
                 }),
-                self.log.frame_store().clone(),
+                Box::new(propose::ProposeLog {
+                    store: self.log.frame_store().clone(),
+                    positions: self.log.positions(),
+                }),
             );
             #[cfg(test)]
             let run = propose::Polled {
@@ -2949,7 +3016,11 @@ impl Group {
         self.cache.as_ref()?;
         // Answered from the covered index alone, so a resnapshot neither
         // reads the file nor waits behind a replay.
-        if self.snapshots.covers().is_some_and(|id| id.index >= from) {
+        if self
+            .snapshots
+            .covers()
+            .is_some_and(|id| id.index >= Index::new(from))
+        {
             return None;
         }
         // Waiting, not failing: a waiter that falls behind meanwhile ends
@@ -2996,8 +3067,12 @@ impl Group {
         loop {
             self.raft.trigger().snapshot().await.ok()?;
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Some(covered) = self.snapshots.covers().filter(|id| id.index >= applied) {
-                return Some(covered.index);
+            if let Some(covered) = self
+                .snapshots
+                .covers()
+                .filter(|id| id.index >= Index::new(applied))
+            {
+                return Some(covered.index.get());
             }
             if tokio::time::Instant::now() >= deadline {
                 return None;
@@ -3327,6 +3402,7 @@ impl Group {
             dropped_ticks: self.dropped_ticks.load(Ordering::Relaxed),
             client_writes: self.client_writes.load(Ordering::Relaxed),
             membership: self.membership_progress(),
+            offset_rule: self.commits.borrow().switched(),
         }
     }
 
@@ -3377,7 +3453,7 @@ impl Group {
         let committed = metrics.local_committed.as_ref()?;
         let at = LogPoint {
             term: **committed.committed_leader_id(),
-            index: committed.index,
+            index: Index::new(committed.index),
         };
         let stored = &metrics.membership_config;
         let voters = (stored.membership().get_joint_config().len() == 1
@@ -3407,7 +3483,7 @@ impl Group {
             let committed = metrics.local_committed.as_ref()?;
             let at = LogPoint {
                 term: **committed.committed_leader_id(),
-                index: committed.index,
+                index: Index::new(committed.index),
             };
             (metrics.vote.leader_id().term(), at)
         };
@@ -3462,7 +3538,7 @@ impl Group {
         let stored = &metrics.membership_config;
         let at = stored.log_id().as_ref().map(|id| LogPoint {
             term: **id.committed_leader_id(),
-            index: id.index,
+            index: Index::new(id.index),
         });
         (stored.membership().get_joint_config().clone(), at)
     }
@@ -3689,11 +3765,11 @@ async fn read_round(raft: Raft<ShardTypes, Machine>, stop: CancellationToken) ->
 /// log cannot say. An entry already purged below what `commits` applied
 /// ends at or below the applied end, a bound already reached.
 pub(super) fn end_after(store: &FrameStore, commits: &Commits, index: u64) -> Option<u64> {
-    match store.next_offset_after(index) {
+    match store.next_offset_after(Index::new(index)) {
         Ok(Some(end)) => Some(end),
         Ok(None) => commits
             .applied()
-            .filter(|at| at.index >= index)
+            .filter(|at| at.index >= Index::new(index))
             .map(|_| commits.applied_end()),
         Err(_) => None,
     }
@@ -3703,7 +3779,7 @@ pub(super) fn end_after(store: &FrameStore, commits: &Commits, index: u64) -> Op
 /// purge may reach. Found in the log, as an entry need not take one offset.
 /// `None` when nothing is below the floor or the log cannot say.
 pub(super) fn below_floor(store: &FrameStore, floor: Offset) -> Option<u64> {
-    store.index_at_offset(floor).ok()?.checked_sub(1)
+    store.index_at_offset(floor).ok()?.prev().map(Index::get)
 }
 
 /// What `store` holds of a re-form base whose last entry is at `last`, its
@@ -3712,7 +3788,7 @@ pub(super) fn below_floor(store: &FrameStore, floor: Offset) -> Option<u64> {
 pub(super) fn held_base_in(store: &FrameStore, last: u64, first_index: u64) -> Option<HeldBase> {
     Some(HeldBase {
         first: store.base_offset(),
-        end: store.end_offset_of(last).ok()??,
+        end: store.end_offset_of(Index::new(last)).ok()??,
         first_index,
     })
 }
@@ -3725,8 +3801,8 @@ pub(super) fn held_base_in(store: &FrameStore, last: u64, first_index: u64) -> O
 pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
     // From the entry's own frame: on a re-formed copy the index after the
     // base's last entry is a gap.
-    let as_of = match store.end_offset_of(last) {
-        Ok(Some(end)) => end.checked_sub(1).map_or(0, |at| store.floor_as_of(at)),
+    let as_of = match store.end_offset_of(Index::new(last)) {
+        Ok(Some(_)) => store.floor_as_of(Index::new(last)),
         // No floor is better known than the log's base, which a learner
         // must not pull below either.
         Ok(None) | Err(_) => 0,
@@ -3735,7 +3811,8 @@ pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
     // no entry and is refused, and the learner asks again.
     store
         .index_at_offset(store.base_offset().max(as_of))
-        .unwrap_or(0)
+        .unwrap_or(Index::ZERO)
+        .get()
 }
 
 /// What a purge pass to `at` still has to do.
@@ -3859,7 +3936,7 @@ impl Acked {
         Some(Self {
             at: LogPoint {
                 term: written.generation,
-                index,
+                index: Index::new(index),
             },
             end: written.end,
         })

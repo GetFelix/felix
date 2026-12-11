@@ -2,6 +2,7 @@
 //! record log and once on a frame log, and both must answer the same. A
 //! re-form's gap is the exception, since only a frame log takes one.
 
+use crate::log::Index;
 use openraft::storage::RaftLogStorage;
 use openraft::type_config::alias::VoteOf;
 use openraft::vote::{RaftLeaderId, RaftVote};
@@ -92,7 +93,10 @@ async fn a_truncation_is_on_disk_when_it_returns<S: Backend>() {
     assert_eq!(all(&raft).await.expect("read"), entries[..9]);
     assert_eq!(
         raft.positions().borrow().flushed,
-        Some(LogPoint { term: 1, index: 8 })
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(8)
+        })
     );
     S::close(raft).await;
 
@@ -185,7 +189,8 @@ async fn re_formed<S: Backend>(base_end: u64) -> TempDir {
     purged::store(
         dir.path(),
         &Purged {
-            index: 19,
+            switched: false,
+            index: Index::new(19),
             generation: 2,
             end: None,
         },
@@ -234,7 +239,7 @@ async fn base<S: Backend>(raft: &RaftLog<Types, Codec, S>) -> Vec<TestEntry> {
     loop {
         let page = raft
             .reader()
-            .base_page(base.len() as u64, 12)
+            .base_page(Index::new(base.len() as u64), Index::new(12))
             .await
             .expect("base");
         if page.is_empty() {

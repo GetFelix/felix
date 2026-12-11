@@ -28,7 +28,6 @@ pub(super) struct Stored {
 /// standalone or clustered, before storage opens. A start that went on would
 /// remove the hybrid's `copy-trust` record from the root, which a rollback to
 /// 0.7 needs to know which copies it doubted.
-#[cfg(feature = "raft")]
 pub(super) fn refuse_unservable_root(
     root: Option<&std::path::Path>,
     engine: crate::config::ShardEngine,
@@ -42,7 +41,6 @@ pub(super) fn refuse_unservable_root(
 /// Refuse a data root the hybrid engine wrote. A Raft member never opens
 /// such a shard directory, so the broker would come up with every shard
 /// refused. There is no hybrid-to-Raft upgrade in 0.8.
-#[cfg(feature = "raft")]
 pub(super) fn refuse_hybrid_data(root: &std::path::Path) -> Result<()> {
     if let Some(found) = felix_storage::raft_copy::hybrid_data_under(root)? {
         anyhow::bail!(

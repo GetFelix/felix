@@ -1,6 +1,7 @@
 //! Members opened as copies of their shard directories, through a root that
 //! passed the gate.
 
+use felix_storage::log::Index;
 use felix_storage::raft_copy::{
     ControlPlaneCopy, CopyRoot, Evidence, Gate, RotateReason, check, kept_copies,
 };
@@ -313,7 +314,7 @@ async fn the_shipped_log_mark_is_one_write_a_second() {
             .mark_log()
             .marks(&name)
             .and_then(|marks| marks.log)
-            .is_none_or(|at| at.index < last)
+            .is_none_or(|at| at.index < Index::new(last))
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -370,6 +371,7 @@ fn log_mark(roots: &Roots) -> Option<u64> {
         .marks(&runtime::mark_name(&shard(0)))
         .and_then(|marks| marks.log)
         .map(|at| at.index)
+        .map(Index::get)
 }
 
 /// A copy closed before its batch ran comes back with its log mark at what
@@ -832,15 +834,20 @@ async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
         .expect("group")
         .positions();
     let counted = || group.reports().from(&member_of(silent));
-    assert!(
-        counted().is_some(),
-        "the unmarked copy's answers were not counted"
-    );
+    // A commit index can reach the follower on a heartbeat before the
+    // leader has counted its answer to the append.
+    while counted().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unmarked copy's answers were not counted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let log = &logs[BROKERS
         .iter()
         .position(|broker| *broker == silent)
         .expect("silent")];
-    log.fail_flush_past(log.tail_offset().await.expect("tail"));
+    log.fail_flush_past(Index::new(log.tail_offset().await.expect("tail")));
     let held = positions.borrow().written.expect("written").index;
     let batch = Batch {
         expected: None,
@@ -1498,7 +1505,7 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     // Only the flush of R fails: an idle flush in between passes and leaves
     // the failure armed.
     let armed = log.tail_offset().await.expect("tail");
-    log.fail_flush_past(armed);
+    log.fail_flush_past(Index::new(armed));
     cluster.net.cut.lock().insert(other.into());
     cluster.net.muted.lock().insert(other.into());
     // The failing flush would answer the append with an error at once, and
@@ -1718,6 +1725,7 @@ async fn a_poisoned_single_copy_group_comes_back_empty_and_serves_nothing() {
         let member = runtime.group(&shard(0)).expect("group");
         async move {
             let command = Command {
+                offset_rule: false,
                 timestamp_micros: 1_700_000_000,
                 payload: Bytes::from_static(payload),
                 producer: None,
@@ -1838,7 +1846,12 @@ async fn a_kept_copy_is_reclaimed_once_the_new_copy_commits_past_it() {
     );
     assert_eq!(second.kept.reclaimed, Vec::<std::path::PathBuf>::new());
     assert_eq!(second.kept.held.len(), 1, "{:?}", second.kept);
-    assert!(second.kept.wait_for().is_some_and(|held| held >= 5));
+    assert!(
+        second
+            .kept
+            .wait_for()
+            .is_some_and(|held| held >= Index::new(5))
+    );
     assert_eq!(kept_copies(&dir).expect("kept").len(), 1);
 
     let set = BTreeSet::from([second.member.clone()]);
@@ -1847,7 +1860,7 @@ async fn a_kept_copy_is_reclaimed_once_the_new_copy_commits_past_it() {
         .initialize(&shard(0), set)
         .await
         .expect("initialize");
-    while last < second.kept.wait_for().expect("held") + 1 {
+    while last < (second.kept.wait_for().expect("held")).get() + 1 {
         last = cluster.write(0, b"after").await;
     }
     eventually(|| kept_copies(&dir).expect("kept").is_empty().then_some(())).await;
@@ -1894,7 +1907,12 @@ async fn a_kept_copy_is_reclaimed_when_the_last_commit_is_exactly_the_covering_o
     );
     assert_eq!(second.kept.reclaimed, Vec::<std::path::PathBuf>::new());
     assert_eq!(second.kept.held.len(), 1, "{:?}", second.kept);
-    assert!(second.kept.wait_for().is_some_and(|held| held >= 5));
+    assert!(
+        second
+            .kept
+            .wait_for()
+            .is_some_and(|held| held >= Index::new(5))
+    );
     assert_eq!(kept_copies(&dir).expect("kept").len(), 1);
 
     let set = BTreeSet::from([second.member.clone()]);
@@ -1905,7 +1923,7 @@ async fn a_kept_copy_is_reclaimed_when_the_last_commit_is_exactly_the_covering_o
         .expect("initialize");
     // Stop at the wait index: nothing later wakes the watchers, so only the
     // save poll can notice the commit landing on disk.
-    let wait = second.kept.wait_for().expect("held");
+    let wait = second.kept.wait_for().expect("held").get();
     let mut last = 0;
     while last < wait {
         last = cluster.write(0, b"after").await;
@@ -2243,6 +2261,7 @@ async fn a_follower_reopens_at_once_after_a_close_under_load() {
             tokio::spawn(async move {
                 for _ in 0..50 {
                     let command = Command {
+                        offset_rule: false,
                         timestamp_micros: 1_700_000_000,
                         payload: Bytes::from_static(b"load"),
                         producer: None,

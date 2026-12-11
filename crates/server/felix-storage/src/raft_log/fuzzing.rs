@@ -13,6 +13,7 @@ use openraft::entry::{EntryPayload, RaftEntry};
 
 use super::codec::{EntryCodec, entry_from_record};
 use super::{purged, snapshot};
+use crate::log::position::one_per_entry;
 use crate::log::{AppendRecord, LogRecord, Offset, RecordMark};
 
 openraft::declare_raft_types!(
@@ -96,7 +97,12 @@ pub(crate) fn record(bytes: &[u8]) {
         headers: None,
         generation,
     };
-    if let Ok(entry) = entry_from_record::<Types, _>(&Codec, record, first_index) {
+    // A record log keeps each entry at the offset that is its index.
+    let (index, first) = (
+        one_per_entry::entry_at(offset),
+        one_per_entry::entry_at(first_index),
+    );
+    if let Ok(entry) = entry_from_record::<Types, _>(&Codec, index, record, first) {
         assert_eq!(entry.index(), offset);
         assert!(offset >= first_index);
         if let EntryPayload::Blank = entry.payload {

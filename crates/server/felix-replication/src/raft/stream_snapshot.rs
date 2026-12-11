@@ -25,7 +25,13 @@
 //!      (u64 trim's offset, u64 floor, u32 headers length, headers)
 //! u32  cut batches length, then ForgottenCuts::encode (or nothing)
 //! GroupTable::encode, to the end
+//!
+//! u32  magic "FLSW"           the same, after the offset-rule marker
 //! ```
+//!
+//! "FLSW" says the entry after the snapshot's last one comes after the
+//! offset-rule marker, so a member that restarts its log there numbers an
+//! empty entry the way the members that kept the marker do.
 //!
 //! Without a next offset the snapshot's end is one past its last entry's
 //! index, which holds for every snapshot written while an entry took one
@@ -37,6 +43,7 @@
 //! sends. A member that predates purges refuses a purge snapshot: its magic
 //! is not a cut batch's.
 
+use felix_storage::log::Index;
 use std::io;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -48,6 +55,7 @@ use super::codec::invalid;
 const MAGIC: u32 = 0x464C_5354;
 const PURGE_MAGIC: u32 = 0x464C_5350;
 const OFFSET_MAGIC: u32 = 0x464C_534F;
+const SWITCHED_MAGIC: u32 = 0x464C_5357;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamSnapshot {
@@ -62,10 +70,24 @@ pub(crate) struct StreamSnapshot {
     /// The offset after the snapshot's last entry, when its writer's fleet
     /// carries one. `None` means one past the entry's index.
     pub(crate) next_offset: Option<u64>,
+    /// The entry after the snapshot's last one comes after the offset-rule
+    /// marker. Only set with a next offset.
+    pub(crate) switched: bool,
+}
+
+/// The [`felix_storage::raft_log::SnapshotEnd`] of a stream group's
+/// snapshots, for a tool that reads a stopped copy: see
+/// [`StreamSnapshot::next_offset_of`].
+pub fn stream_snapshot_end(data: &[u8]) -> Option<felix_storage::raft_log::CarriedEnd> {
+    StreamSnapshot::next_offset_of(data)
 }
 
 impl StreamSnapshot {
     pub(crate) fn encode(&self) -> Bytes {
+        debug_assert!(
+            !self.switched || self.next_offset.is_some(),
+            "a switched snapshot carries its next offset"
+        );
         if let Some(next_offset) = self.next_offset {
             return self.encode_with_offset(next_offset);
         }
@@ -138,28 +160,41 @@ impl StreamSnapshot {
         body.put_slice(&cuts);
         body.put_slice(&self.groups.encode());
         let mut out = BytesMut::with_capacity(8 + body.len());
-        out.put_u32(OFFSET_MAGIC);
+        out.put_u32(if self.switched {
+            SWITCHED_MAGIC
+        } else {
+            OFFSET_MAGIC
+        });
         out.put_u32(crc32fast::hash(&body));
         out.put_slice(&body);
         out.freeze()
     }
 
-    /// The next offset an FLSO layout carries, read from the data's first
+    /// The next offset and rule an FLSO or FLSW layout carries, read from the data's first
     /// [`felix_storage::raft_log::SNAPSHOT_END_PREFIX`] bytes: the
     /// [`felix_storage::raft_log::SnapshotEnd`] of a stream group's snapshot
     /// store. The crc is not checked here: the store checked the file's,
     /// and the machine refuses damaged data whole.
-    pub(crate) fn next_offset_of(data: &[u8]) -> Option<u64> {
+    pub(crate) fn next_offset_of(data: &[u8]) -> Option<felix_storage::raft_log::CarriedEnd> {
         let magic = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
-        (magic == OFFSET_MAGIC)
-            .then(|| Some(u64::from_be_bytes(data.get(8..16)?.try_into().ok()?)))
-            .flatten()
+        let switched = match magic {
+            OFFSET_MAGIC => false,
+            SWITCHED_MAGIC => true,
+            _ => return None,
+        };
+        Some(felix_storage::raft_log::CarriedEnd {
+            end: u64::from_be_bytes(data.get(8..16)?.try_into().ok()?),
+            switched,
+        })
     }
 
     /// The offset after the snapshot's last entry at `index`.
     pub(crate) fn end_after(&self, index: u64) -> u64 {
+        // FLSW always carries its end: one past the index holds only below
+        // the marker.
+        debug_assert!(self.next_offset.is_some() || !self.switched);
         self.next_offset
-            .unwrap_or_else(|| super::offsets::after(index))
+            .unwrap_or_else(|| super::commit::end_without_marker(Index::new(index)))
     }
 
     /// Refused when the data is not one of the layouts above: a member that
@@ -173,8 +208,8 @@ impl StreamSnapshot {
         if magic == Some(PURGE_MAGIC) {
             return decode_purge(data);
         }
-        if magic == Some(OFFSET_MAGIC) {
-            return decode_with_offset(data);
+        if magic == Some(OFFSET_MAGIC) || magic == Some(SWITCHED_MAGIC) {
+            return decode_with_offset(data, magic == Some(SWITCHED_MAGIC));
         }
         if magic != Some(MAGIC) {
             return Ok(Self {
@@ -182,6 +217,7 @@ impl StreamSnapshot {
                 groups: GroupTable::default(),
                 purge: None,
                 next_offset: None,
+                switched: false,
             });
         }
         let crc = u32::from_be_bytes(data[4..8].try_into().expect("4 bytes"));
@@ -210,6 +246,7 @@ impl StreamSnapshot {
             groups,
             purge: None,
             next_offset: None,
+            switched: false,
         })
     }
 }
@@ -248,10 +285,11 @@ fn decode_purge(data: &[u8]) -> io::Result<StreamSnapshot> {
             headers,
         }),
         next_offset: None,
+        switched: false,
     })
 }
 
-fn decode_with_offset(data: &[u8]) -> io::Result<StreamSnapshot> {
+fn decode_with_offset(data: &[u8], switched: bool) -> io::Result<StreamSnapshot> {
     let crc = u32::from_be_bytes(data[4..8].try_into().expect("4 bytes"));
     let mut body = &data[8..];
     if crc32fast::hash(body) != crc {
@@ -293,6 +331,7 @@ fn decode_with_offset(data: &[u8]) -> io::Result<StreamSnapshot> {
         groups,
         purge,
         next_offset: Some(next_offset),
+        switched,
     })
 }
 

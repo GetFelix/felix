@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use crate::fs::File;
-use crate::log::{Offset, SegmentId};
+use crate::log::{Index, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::{
@@ -25,7 +25,7 @@ use crate::{Corruption, CorruptionKind, Result, StorageError};
 pub struct FrameScan {
     pub header: FrameSegmentHeader,
     /// The Raft index the next frame takes.
-    pub next_index: u64,
+    pub next_index: Index,
     /// One past the last offset of the last whole frame, or the segment's
     /// base offset when it holds none.
     pub next_offset: Offset,
@@ -53,7 +53,7 @@ pub struct FrameScan {
 /// A frame whose base offset is not the derived one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Underived {
-    pub index: u64,
+    pub index: Index,
     pub expected: Offset,
     pub found: Offset,
 }
@@ -153,8 +153,8 @@ pub fn scan_frames(
         }
         if frame.index != scan.next_index {
             let err = Corruption::new(CorruptionKind::IndexOutOfOrder {
-                expected: scan.next_index,
-                found: frame.index,
+                expected: scan.next_index.get(),
+                found: frame.index.get(),
             });
             return damaged(err, Some(total), scan);
         }
@@ -192,12 +192,20 @@ pub fn scan_frames(
             scan.index.push(entry);
         }
         scan.valid_bytes += total;
-        scan.next_index = frame.index + 1;
-        let derived = match &scan.last_header {
-            Some(before) => super::offset_after(before.base_offset, before.count),
-            None => Some(scan.header.base_offset),
+        scan.next_index = frame.index.next();
+        // The offset rule is a function of the log below: a frame after a
+        // switched frame is switched, and so is the marker itself.
+        let (derived, rule) = match &scan.last_header {
+            Some(before) => (
+                super::offset_after(before.base_offset, before.count, before.switched),
+                before.switched,
+            ),
+            None => (Some(scan.header.base_offset), scan.header.switched),
         };
-        if scan.underived.is_none() && derived != Some(frame.base_offset) {
+        let switched = super::stamp(rule, frame.kind);
+        if scan.underived.is_none()
+            && (derived != Some(frame.base_offset) || switched != frame.switched)
+        {
             scan.underived = Some(Underived {
                 index: frame.index,
                 expected: derived.unwrap_or(Offset::MAX),

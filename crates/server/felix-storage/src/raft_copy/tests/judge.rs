@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::disk_log::crash_point;
+use crate::log::Index;
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::append;
 use crate::raft_log::tests::{Codec, Types, normal};
@@ -312,7 +313,7 @@ async fn a_copy_whose_flush_failed_rotates() {
         "the new copy never voted"
     );
     assert_eq!(
-        crate::raft_log::last_point(&reopened.log)
+        crate::raft_log::last_point(&reopened.log, reopened.log.dir())
             .await
             .expect("last"),
         None,
@@ -431,7 +432,7 @@ async fn a_rotation_stopped_at_any_step_rotates_again() {
             let copies = root.open();
             let opened = open_copy(&copies, &dir).await;
             save_vote(&opened, 6).await;
-            crate::raft_log::reserved::store(&dir, 1 << 20).expect("reserve");
+            crate::raft_log::reserved::store(&dir, Index::new(1 << 20)).expect("reserve");
             super::epoch_file::store(&dir, &epoch_one()).expect("epoch");
             let old = close(opened).await;
             // Marks for another copy, so the next open rotates.
@@ -493,7 +494,7 @@ async fn a_rotation_stopped_at_any_step_rotates_again() {
         );
         assert_eq!(
             crate::raft_log::reserved::load(&dir).expect("reservation"),
-            Some(1 << 20),
+            Some(Index::new(1 << 20)),
             "stop {stop}: the new copy lost the old one's reservation"
         );
         assert_eq!(
@@ -530,7 +531,7 @@ async fn an_in_place_rotation_stopped_at_any_step_still_reads_reached() {
         let dir = root.shard_dir();
         std::fs::create_dir_all(&dir).expect("dir");
         crate::raft_log::reserved::mark_carried(&dir).expect("mark");
-        crate::raft_log::reserved::store(&dir, 1 << 20).expect("reserve");
+        crate::raft_log::reserved::store(&dir, Index::new(1 << 20)).expect("reserve");
 
         let copies = root.open();
         let parent = dir.parent().expect("parent").to_path_buf();

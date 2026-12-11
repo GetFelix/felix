@@ -304,7 +304,6 @@ mod store_failure {
     }
 }
 
-#[cfg(feature = "raft")]
 mod raft;
 
 /// A broker whose `orders` cache shard 0 is led by `broker-b`, and a key

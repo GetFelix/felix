@@ -17,6 +17,7 @@ use std::io;
 use std::path::Path;
 
 use super::{invalid, state_file};
+use crate::log::Index;
 
 /// `"FLRS"`.
 const MAGIC: u32 = 0x464C_5253;
@@ -32,17 +33,17 @@ pub(crate) const CARRIED_FILE_NAME: &str = "raft-reserved-carried";
 /// million entries, and a gap of at most this many offsets after a re-form.
 pub(crate) const STEP: u64 = 1 << 20;
 
-fn encode(index: u64) -> [u8; ENCODED_LEN] {
+fn encode(index: Index) -> [u8; ENCODED_LEN] {
     let mut out = [0u8; ENCODED_LEN];
     out[0..4].copy_from_slice(&MAGIC.to_be_bytes());
     out[4..6].copy_from_slice(&VERSION.to_be_bytes());
-    out[8..16].copy_from_slice(&index.to_be_bytes());
+    out[8..16].copy_from_slice(&index.get().to_be_bytes());
     let crc = crate::segment::format::crc32(&[&out[0..16]]);
     out[16..20].copy_from_slice(&crc.to_be_bytes());
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<u64> {
+fn decode(bytes: &[u8]) -> Option<Index> {
     if bytes.len() != ENCODED_LEN {
         return None;
     }
@@ -55,11 +56,13 @@ fn decode(bytes: &[u8]) -> Option<u64> {
     if crate::segment::format::crc32(&[&bytes[0..16]]) != crc {
         return None;
     }
-    Some(u64::from_be_bytes(bytes[8..16].try_into().ok()?))
+    Some(Index::new(u64::from_be_bytes(
+        bytes[8..16].try_into().ok()?,
+    )))
 }
 
 /// The reservation in `dir`, or `None` when the copy never took one.
-pub(crate) fn load(dir: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn load(dir: &Path) -> io::Result<Option<Index>> {
     // Named in every error, since a caller reading several copies' files
     // cannot otherwise say which one failed.
     let file = dir.join(FILE_NAME);
@@ -77,7 +80,7 @@ pub(crate) fn load(dir: &Path) -> io::Result<Option<u64>> {
 }
 
 /// Replace the reservation in `dir` with `index`, synced.
-pub(crate) fn store(dir: &Path, index: u64) -> io::Result<()> {
+pub(crate) fn store(dir: &Path, index: Index) -> io::Result<()> {
     state_file::store(dir, FILE_NAME, &[&encode(index)])
 }
 

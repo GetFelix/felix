@@ -17,6 +17,7 @@ mod stop;
 mod vouch;
 mod wire;
 
+use crate::log::Index;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -172,7 +173,10 @@ pub(crate) fn vote(generation: u64, leader: &str, committed: bool) -> VoteMark {
 }
 
 pub(crate) fn point(term: u64, index: u64) -> LogPoint {
-    LogPoint { term, index }
+    LogPoint {
+        term,
+        index: Index::new(index),
+    }
 }
 
 /// Copy every file under `from` to `to`, replacing what `to` held: a

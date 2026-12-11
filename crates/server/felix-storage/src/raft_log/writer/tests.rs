@@ -1,3 +1,4 @@
+use crate::log::Index;
 use bytes::Bytes;
 use tempfile::tempdir;
 
@@ -17,7 +18,7 @@ fn log() -> (tempfile::TempDir, DiskLog) {
 
 fn batch() -> Batch {
     Batch {
-        first: 0,
+        first: Index::new(0),
         records: vec![AppendRecord {
             payload: Bytes::from_static(b"entry"),
             timestamp_micros: 1_700_000_000,
@@ -43,7 +44,7 @@ async fn a_retried_write_counts_its_backoff_apart() {
     let clock = Arc::new(WriteClock::default());
     let mut backed_off = Duration::ZERO;
     let began = std::time::Instant::now();
-    let written = write_until_taken(&log, &stopping, &mut batch(), &clock, &mut backed_off)
+    let written = write_until_taken(&log, "t", &stopping, &mut batch(), &clock, &mut backed_off)
         .await
         .expect("written after a retry");
     assert!(written.is_some());

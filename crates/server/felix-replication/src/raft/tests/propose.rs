@@ -1,6 +1,7 @@
 //! `RaftEngine::propose`: the publish queue, the task that drains it, and
 //! what a publisher waits on.
 
+use felix_storage::log::Index;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -113,6 +114,7 @@ async fn batches_queued_together_go_to_openraft_in_one_call() {
         assert_eq!(
             written,
             Ok(Written {
+                first: end - 2,
                 end,
                 generation,
                 index
@@ -195,7 +197,7 @@ async fn a_publisher_that_goes_away_keeps_its_place() {
     for broker in BROKERS {
         eventually(|| {
             let flushed = cluster.runtime(broker).status(&shard(0))?.flushed?;
-            (flushed.index >= written.end - 1).then_some(())
+            (flushed.index >= Index::new(written.end - 1)).then_some(())
         })
         .await;
         assert_eq!(
@@ -255,6 +257,7 @@ async fn an_ack_follows_the_policy_and_not_the_commit() {
     assert_eq!(
         written,
         Ok(Written {
+            first: end - 2,
             end,
             generation,
             index
@@ -269,13 +272,17 @@ async fn an_ack_follows_the_policy_and_not_the_commit() {
     assert_eq!(
         flushed,
         Ok(Written {
+            first: end - 1,
             end,
             generation,
             index
         })
     );
     let now = status(&cluster, &leader);
-    assert!(now.flushed.is_some_and(|at| at.index >= end - 1));
+    assert!(
+        now.flushed
+            .is_some_and(|at| at.index >= Index::new(end - 1))
+    );
     assert_eq!(now.committed, Some(committed));
 
     cluster.net.cut.lock().clear();
@@ -304,6 +311,7 @@ async fn a_write_after_a_silence_renews_the_lease_first() {
     assert_eq!(
         written,
         Ok(Written {
+            first: end - 1,
             end,
             generation,
             index
@@ -662,6 +670,7 @@ async fn a_token_does_not_leave_with_an_append() {
     );
     let (token, written) = WrittenToken::channel();
     let command = Command {
+        offset_rule: false,
         expected: None,
         trim: None,
         commit: false,
@@ -790,6 +799,7 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
     );
     // 240 ms on the link, past a 200 ms heartbeat.
     let command = Command {
+        offset_rule: false,
         expected: None,
         trim: None,
         commit: false,
@@ -862,7 +872,7 @@ async fn a_batch_of_one_record_shares_no_tally() {
     let applied = |index| {
         Ok(ClientWriteResponse::<ShardTypes> {
             log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
-            data: super::super::types::Applied::default(),
+            data: super::super::types::Applied::of_index(index),
             membership: None,
         })
     };
@@ -901,7 +911,7 @@ async fn a_batch_written_in_part_is_told_so() {
     let applied = |index| {
         let applied = ClientWriteResponse::<ShardTypes> {
             log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
-            data: super::super::types::Applied::default(),
+            data: super::super::types::Applied::of_index(index),
             membership: None,
         };
         Ok(applied)
@@ -953,6 +963,7 @@ pub(super) async fn cut_after_first(
 ) -> Result<Span, Unacknowledged> {
     use super::super::propose::write;
     let command = |payload: &&'static [u8]| Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,
@@ -1038,6 +1049,7 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
     let member = cluster.runtime(&leader.broker).group(&shard(0));
     let raft = member.expect("group").raft().clone();
     let command = |payload: &'static [u8]| Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,
@@ -1083,7 +1095,9 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
         indexes.push(span.first.point.index);
     }
     assert_eq!(indexes.len() as u64, RECORDS);
-    let gap = indexes.windows(2).find(|pair| pair[1] != pair[0] + 1);
+    let gap = indexes
+        .windows(2)
+        .find(|pair| pair[1] != Index::new(pair[0].get() + 1));
     assert_eq!(gap, None, "another writer's record landed inside the drain");
     cluster.stop().await;
 }
@@ -1193,8 +1207,21 @@ fn a_conditional_batch_with_no_term_is_not_proposed() {
 #[test]
 fn a_conditional_batch_expects_the_entry_before_its_offset() {
     let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
-    assert_eq!(expected_last(4, 12), at(4, 11));
-    assert_eq!(expected_last(4, 0), at(0, 0));
+    assert_eq!(expected_last(4, 12, (Index::new(12), 12)), at(4, 11));
+    assert_eq!(expected_last(4, 0, (Index::new(0), 0)), at(0, 0));
+}
+
+/// **An offset no log reaches expects nothing, and the propose task lives.**
+/// Past the offset-rule marker a log's next index can run ahead of its next
+/// offset, so counting up to `u64::MAX` from the index overflows.
+#[test]
+fn an_offset_past_any_log_expects_no_entry() {
+    let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
+    assert_eq!(expected_last(4, u64::MAX, (Index::new(12), 9)), at(0, 0));
+    assert_eq!(
+        expected_last(4, u64::MAX, (Index::new(12), 12)),
+        at(4, u64::MAX - 1)
+    );
 }
 
 /// **A batch admitted at one term is not written in the next.** The broker
@@ -1278,7 +1305,7 @@ struct Signals {
     last: Option<oneshot::Sender<WrittenPoint>>,
     answer: Option<oneshot::Sender<Result<Span, Unacknowledged>>>,
     positions: watch::Sender<LogPositions>,
-    flushes: Queue<(u64, u64)>,
+    flushes: Queue<(u64, Index)>,
     leading: watch::Sender<(bool, u64)>,
     stop: CancellationToken,
     wait: Pin<Box<dyn Future<Output = Result<Written, Unacknowledged>> + Send>>,
@@ -1289,13 +1316,20 @@ const TERM: u64 = 3;
 /// What a token resolves to: an entry takes one offset until a later change.
 fn sent(term: u64, index: u64) -> WrittenPoint {
     WrittenPoint {
-        point: LogPoint { term, index },
+        point: LogPoint {
+            term,
+            index: Index::new(index),
+        },
+        base_offset: index,
         next_offset: index + 1,
     }
 }
 
 fn at(term: u64, index: u64) -> LogPoint {
-    LogPoint { term, index }
+    LogPoint {
+        term,
+        index: Index::new(index),
+    }
 }
 
 /// A batch of three records, expected at indexes 5 to 7 of term 3.
@@ -1347,7 +1381,8 @@ impl Signals {
         // An entry takes one offset until a later change.
         let point = |point: LogPoint| WrittenPoint {
             point,
-            next_offset: point.index + 1,
+            base_offset: point.index.get(),
+            next_offset: point.index.get() + 1,
         };
         self.first
             .take()
@@ -1363,7 +1398,8 @@ impl Signals {
 
     fn flushed(&self, flushed: LogPoint) {
         self.positions.send_modify(|at| at.flushed = Some(flushed));
-        self.flushes.advance(Some((flushed.term, flushed.index)));
+        self.flushes
+            .advance(Some((flushed.term, Index::new(flushed.index.get()))));
     }
 
     /// What the wait has answered, if it has.
@@ -1379,6 +1415,7 @@ impl Signals {
 }
 
 const LANDED: Written = Written {
+    first: 5,
     end: 8,
     generation: TERM,
     index: Some(7),
@@ -1633,25 +1670,29 @@ fn only_an_unappended_refusal_is_told_as_not_appended() {
     }
 }
 
-/// A batch's end is the offset its last entry's token reported, not a
-/// number worked out from the entry's index.
+/// A batch's end is the offset its last entry's token reported, and its
+/// first the base its first entry's token reported, not numbers worked out
+/// from the entries' indexes.
 #[test]
 fn a_written_batch_ends_at_the_offset_its_last_entry_reported() {
-    let at = |index, next_offset| WrittenPoint {
+    let at = |index, base_offset, next_offset| WrittenPoint {
         point: LogPoint { term: 3, index },
+        base_offset,
         next_offset,
     };
     let span = Span {
-        first: at(10, 40),
-        last: at(11, 90),
+        first: at(Index::new(10), 39, 40),
+        last: at(Index::new(11), 89, 90),
     };
     let written = span.written(2).expect("one run");
+    assert_eq!(written.first, 39);
     assert_eq!(written.end, 90);
     assert_eq!(written.generation, 3);
 }
 
-/// **An applied write's next offset is where the state machine says the
-/// entry ends, not one past its index.** Entry 9 here ends at offset 4.
+/// **An applied write's offsets are where the state machine says the entry
+/// starts and ends, not its index.** Entry 9 here takes no offset at 4, as
+/// a trim past the offset-rule marker does.
 #[tokio::test]
 async fn an_applied_write_ends_where_the_machine_says() {
     use openraft::raft::ClientWriteResponse;
@@ -1663,11 +1704,12 @@ async fn an_applied_write_ends_where_the_machine_says() {
         .expect("a responder");
     responder.on_complete(Ok(ClientWriteResponse::<ShardTypes> {
         log_id: LogIdOf::<ShardTypes>::new(3.into(), 9),
-        data: super::super::types::Applied { end: Some(4) },
+        data: super::super::types::Applied { base: 4, end: 4 },
         membership: None,
     }));
     let ends = WrittenPoint {
         point: at(3, 9),
+        base_offset: 4,
         next_offset: 4,
     };
     assert_eq!(

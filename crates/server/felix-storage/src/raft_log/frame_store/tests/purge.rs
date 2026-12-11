@@ -2,10 +2,15 @@
 //! letting it go (#3263).
 
 use super::*;
+use crate::log::Index;
 use crate::raft_log::frame_log::segment_firsts;
 
 fn on_disk(dir: &Path) -> Vec<u64> {
-    segment_firsts(dir).expect("segments")
+    segment_firsts(dir)
+        .expect("segments")
+        .into_iter()
+        .map(Index::get)
+        .collect()
 }
 
 /// **An append completes while a purge's unlinks are held.** The unlinks
@@ -23,7 +28,7 @@ async fn an_append_completes_while_a_purges_unlinks_are_held() {
     store.hold_unlinks();
     let trim = tokio::spawn({
         let store = store.clone();
-        async move { store.trim_before(30).await }
+        async move { store.trim_before(Index::new(30)).await }
     });
     let reached = until(|| store.unlinks_started() > 0).await;
     // In a task of its own: an append that blocks on the log's lock would
@@ -84,7 +89,10 @@ async fn a_segment_a_crash_left_behind_a_purge_is_never_read() {
     assert_eq!(on_disk(crashed.path()), before, "the leftover is on disk");
     // An open cannot tell the leftover from a re-formed copy's base, so it
     // keeps both and hides them from Raft reads.
-    assert_eq!(raft.frame_store().inner.log.read().first_index(), 30);
+    assert_eq!(
+        raft.frame_store().inner.log.read().first_index(),
+        Index::new(30)
+    );
     let state = raft.get_log_state().await.expect("state");
     assert_eq!(state.last_purged_log_id, Some(log_id(1, 29)));
     assert_eq!(state.last_log_id, Some(log_id(1, 39)));

@@ -764,8 +764,8 @@ StateValue state = await client.GetStateAsync(
 
 `TrimBeforeAsync` hides the records of one shard of a durable stream below an offset, for a single writer
 that owns the shard's history, such as a state machine that has snapshotted. It is conditional like
-`PublishIfAsync`: it writes only if the shard's next offset is the one you expect, and the trim is a
-record of its own that lands there.
+`PublishIfAsync`: it writes only if the shard's next offset is the one you expect. The trim takes no
+offset of its own, so the next write still expects that offset.
 
 ```csharp
 long floor = 40;  // the first offset this writer still needs
@@ -781,8 +781,7 @@ try
     }
 
     Console.WriteLine($"reads now start at {trim.Oldest}");
-    // A trim that landed took an offset, so the next write expects the one after it.
-    next = trim.Offset is { } landed ? landed + 1 : next;
+    // The trim takes no offset, so the next write expects the same one.
     Console.WriteLine($"the next write expects offset {next}");
 }
 catch (FelixException e) when (e.OutcomeUnknown)
@@ -794,7 +793,7 @@ catch (FelixException e) when (e.OutcomeUnknown)
 ```
 
 `before` can be at most `expectedOffset`. A `ConditionalTrim` has `Trimmed`, then `Oldest` (the offset reads
-of the shard start at now) and `Offset` (where the trim record landed, null when the floor already stood at
+of the shard start at now) and `Offset` (the expected offset the trim was written at, null when the floor already stood at
 or past `before` and nothing was written), or `Tail` when refused. A stale tail is a result, not an
 exception, and writes nothing. It is not retried.
 
@@ -806,9 +805,10 @@ Every other refusal is a `FelixException` whose `Status` says what to do next:
 | `Auth` | the token lacks `stream.trim` | never |
 | `OutcomeUnknown` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |
 
-Do not send a timed-out trim again unchanged. If it landed, the same call is refused with a tail one past the
-trim, which looks like a lost race. Read the shard's earliest offset, or read below the floor you asked for,
-to tell the two apart. A read below the floor fails with `Cursor`, and `FelixException.Cursor` carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the `stream.trim`
+A timed-out trim can be sent again unchanged. If it landed, the same call finds its floor in force and
+returns `Trimmed` with no `Offset`; if it did not, it is written now. A stale tail then means another
+writer moved the shard. To tell whether the first one landed, read the shard's earliest offset, or read
+below the floor you asked for. A read below the floor fails with `Cursor`, and `FelixException.Cursor` carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the `stream.trim`
 permission, which `stream.manage` includes.
 
 ## Idempotent producers

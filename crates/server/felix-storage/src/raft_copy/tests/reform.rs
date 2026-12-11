@@ -1,6 +1,7 @@
 //! What a re-form reads: kept copies' commits and the pad above every
 //! reservation.
 
+use crate::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 
 use openraft::storage::RaftLogStorage;
@@ -127,7 +128,7 @@ async fn a_kept_commit_inside_the_log_stands() {
     let entries: Vec<_> = (0..6).map(|index| normal(1, index, "x")).collect();
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(1, 3))).await.expect("save");
-    while raft.frame_store().saved_committed_next_index() < 4 {
+    while raft.frame_store().saved_committed_next_index() < Index::new(4) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     raft.frame_store().close().await.expect("close");
@@ -199,8 +200,10 @@ async fn a_kept_commit_saved_with_no_generation_vouches_for_nothing() {
             headers: None,
         })
         .collect();
-    log.append_for_tests(0, records, 0).await.expect("append");
-    log.save_committed(2, 0).await.expect("save");
+    log.append_for_tests(Index::new(0), records, 0)
+        .await
+        .expect("append");
+    log.save_committed(Index::new(2), 0).await.expect("save");
     log.close().await.expect("close");
 
     let kept = read_kept(dir.path(), SPACING).expect("read");
@@ -229,7 +232,7 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
     let (_copies, old, new) = rotated(&root, 3).await;
     let kept = kept_dir(&root).join(format!("0.{old:016x}"));
     assert_eq!(rotated_by::load(&kept).expect("by"), RotatedBy::Restore);
-    reserved::store(&kept, 9).expect("reserve");
+    reserved::store(&kept, Index::new(9)).expect("reserve");
     new.log.close().await.expect("close");
 
     let probes = BTreeSet::from([1, 3, 8]);
@@ -240,7 +243,13 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
         panic!("one kept copy: {:?}", read.kept);
     };
     assert_eq!(kept_read.copy, Some(old));
-    assert_eq!(kept_read.last, Some(LogPoint { term: 1, index: 3 }));
+    assert_eq!(
+        kept_read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(3)
+        })
+    );
     assert_eq!(kept_read.rotated_by, Some(RotatedBy::Restore));
     assert_eq!(kept_read.reserved, Some(9));
     assert_eq!(kept_read.epoch, None);
@@ -382,8 +391,14 @@ async fn started(extra: &[(u64, u64)]) -> TempDir {
     entries.extend(extra.iter().map(|&(term, index)| normal(term, index, "x")));
     append_flushed(&mut raft, &entries).await;
     raft.frame_store().close().await.expect("close");
-    crate::raft_log::store_purged(dir.path(), 7, crate::raft_log::generation_of(1).unwrap(), 8)
-        .expect("purged");
+    crate::raft_log::store_purged(
+        dir.path(),
+        Index::new(7),
+        crate::raft_log::generation_of(1).unwrap(),
+        8,
+        false,
+    )
+    .expect("purged");
     let file = EpochFile {
         incarnation: 1,
         bases: vec![EpochBase {
@@ -406,7 +421,13 @@ async fn a_started_copy_reads_as_its_base() {
     let dir = started(&[]).await;
     let probes = BTreeSet::from([2, 4, 6, 7]);
     let read = read_copy(dir.path(), SPACING, &probes).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 4 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(4)
+        })
+    );
     assert_eq!(read.purged, None);
     assert_eq!(
         read.terms,
@@ -420,7 +441,13 @@ async fn a_started_copy_reads_as_its_base() {
 async fn a_started_copy_with_a_record_in_its_gap_keeps_its_purged_id() {
     let dir = started(&[(1, 5)]).await;
     let read = read_copy(dir.path(), SPACING, &BTreeSet::new()).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 7 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(7)
+        })
+    );
     assert_eq!(read.purged, Some(7));
 }
 
@@ -509,10 +536,22 @@ async fn a_survey_reads_an_adopted_base_no_install_purged_over_as_blank() {
     assert_eq!((read.last, read.purged, read.committed), (None, None, None));
     assert_eq!(read.terms, BTreeMap::from([(0, None), (5, None)]));
 
-    crate::raft_log::store_purged(dir.path(), 2, crate::raft_log::generation_of(1).unwrap(), 3)
-        .expect("purged");
+    crate::raft_log::store_purged(
+        dir.path(),
+        Index::new(2),
+        crate::raft_log::generation_of(1).unwrap(),
+        3,
+        false,
+    )
+    .expect("purged");
     let read = read_copy(dir.path(), SPACING, &probes).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 5 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(5)
+        })
+    );
 }
 
 /// #3005: a kept adopted base is never the plan's source, though it is the
@@ -614,7 +653,7 @@ async fn a_kept_frame_log_reports_its_entries_and_commit() {
         .into_iter()
         .last()
         .expect("a segment");
-    assert!(newest > 0, "the log spans several segments");
+    assert!(newest > Index::new(0), "the log spans several segments");
     let newest = crate::raft_log::frame_log::segment_path(dir.path(), newest);
     let mut torn = std::fs::read(&newest).expect("read");
     torn.extend([0u8; 64]);
@@ -626,13 +665,13 @@ async fn a_kept_frame_log_reports_its_entries_and_commit() {
     let label = dir.path().display().to_string();
     let generation = |term| crate::raft_log::generation_of(term).expect("generation");
     let at = |index| held::generation_at(dir.path(), &label, SPACING, index).expect("read");
-    assert_eq!(at(3), Some(Some(generation(1))));
-    assert_eq!(at(8), Some(Some(generation(2))));
-    assert_eq!(at(12), None);
-    let memberships: Vec<u64> = held::memberships(dir.path(), &label, SPACING, 0)
+    assert_eq!(at(Index::new(3)), Some(Some(generation(1))));
+    assert_eq!(at(Index::new(8)), Some(Some(generation(2))));
+    assert_eq!(at(Index::new(12)), None);
+    let memberships: Vec<u64> = held::memberships(dir.path(), &label, SPACING, Index::new(0))
         .expect("read")
         .into_iter()
-        .map(|(index, _)| index)
+        .map(|(index, _)| index.get())
         .collect();
     assert_eq!(memberships, [6]);
     assert_eq!(

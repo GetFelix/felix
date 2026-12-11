@@ -268,8 +268,9 @@ next offset is exactly `expected_offset`. The trim is a record of its own at
 }
 ```
 
-Trimmed, the answer is `trim_ok` with `offset` (where the trim record landed,
-so the next offset is `offset + 1`) and `oldest`, where reads start now.
+Trimmed, the answer is `trim_ok` with `offset` (the expected offset the trim
+was written at; the trim takes no offset of its own, so the next record lands
+there too) and `oldest`, where reads start now.
 Refused for a stale tail, it is `publish_refused` with `offset_mismatch` and
 the tail, and nothing was written. A read below the floor is then answered
 with `subscribe_cursor_error` and `too_old`, carrying the trim's `headers` as
@@ -280,7 +281,9 @@ other refusals are in the
 [specification](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#trimbefore).
 
 A trim whose answer was lost may have landed: a retry with the same
-`expected_offset` is refused with `offset_mismatch`, so read the shard to tell.
+`expected_offset` then finds the floor in force and is answered with `trim_ok`
+without an `offset`. If records were published since, it is refused with
+`offset_mismatch`, so read the shard to tell.
 On a `Leader` stream an acknowledged trim can be lost at a failover, like any
 record there.
 

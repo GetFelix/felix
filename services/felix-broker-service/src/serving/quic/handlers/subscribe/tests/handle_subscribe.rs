@@ -1650,7 +1650,6 @@ async fn a_history_only_replay_whose_shard_closes_resets_the_event_stream() -> R
     assert_a_closed_shard_resets_the_replay(Some(4096)).await
 }
 
-#[cfg(feature = "raft")]
 mod on_raft {
     use super::*;
     use crate::serving::quic::handlers::redirect::redirect_for;
