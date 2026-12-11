@@ -201,6 +201,22 @@ async fn a_commit_is_sent_as_a_commit_and_a_heartbeat_as_a_heartbeat() {
     assert_eq!(follower.commits(), vec![false, true, false]);
 }
 
+/// A commit that is the last append of its stream is still a commit. openraft
+/// opens the next stream only once every append of this one is answered, so
+/// in a heartbeat batch it would hold up the next write for the window.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_ends_its_stream_is_still_a_commit() {
+    let mut follower = Follower::default();
+    run(
+        &mut follower,
+        vec![append(2, 5, 6, 5), append(2, 6, 6, 6)],
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(follower.sent(), vec![(2, 5, 6, 5), (2, 6, 6, 6)]);
+    assert_eq!(follower.commits(), vec![false, true]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_held_append_goes_when_openraft_ends_the_stream() {
     let mut follower = Follower::default();

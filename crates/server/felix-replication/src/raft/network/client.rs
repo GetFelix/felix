@@ -16,8 +16,11 @@
 //! docs/per-shard-raft.md, "A commit goes on the next append".
 //!
 //! openraft sends heartbeats through here too, each as a stream of one
-//! append. Those are the appends with no entries whose stream has ended, and
-//! they still go in a batch.
+//! append. Those are the appends with no entries that are the only append of
+//! a stream, and they still go in a batch. A commit can be the last append of
+//! a longer stream: openraft waits for every answer of a stream before it
+//! opens the next one, so a commit sent in a batch would hold up the next
+//! write for the window.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -72,8 +75,8 @@ pub(super) struct Target {
 }
 
 /// Sends one append and waits for its answer. Callers run several at once.
-/// `commit` marks an append with no entries from a stream that goes on: it
-/// carries a commit, where one from a stream that has ended is a heartbeat.
+/// `commit` marks an append with no entries that carries a commit, where the
+/// only append of a stream is a heartbeat.
 trait Appender: Send + Sync + 'static {
     fn append(
         &self,
@@ -165,6 +168,8 @@ struct Appends<S> {
     /// `input` has ended and must not be polled again.
     ended: bool,
     hold: Duration,
+    /// The appends handed out so far.
+    given: usize,
 }
 
 impl<S: Stream<Item = Append> + Unpin> Appends<S> {
@@ -181,6 +186,7 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
             },
         };
         if !held.entries.is_empty() {
+            self.given += 1;
             return Some(held);
         }
         // Dropping `input.next()` at the deadline loses nothing: the stream
@@ -203,7 +209,14 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
                 }
             }
         }
+        self.given += 1;
         Some(held)
+    }
+
+    /// The append just handed out was the only one of its stream, as
+    /// openraft's heartbeat is.
+    fn only(&self) -> bool {
+        self.ended && self.given == 1 && self.next.is_none()
     }
 }
 
@@ -302,8 +315,7 @@ where
                 (appends, append) = pulled => {
                     self.pulling = None;
                     if let Some(append) = append {
-                        // A heartbeat's stream ends after its one append.
-                        let commit = append.entries.is_empty() && !appends.ended;
+                        let commit = append.entries.is_empty() && !appends.only();
                         self.appends = Some(appends);
                         self.take(append, commit);
                     }
@@ -405,6 +417,7 @@ where
             next: None,
             ended: false,
             hold,
+            given: 0,
         }),
         pulling: None,
         sent: FuturesOrdered::new(),

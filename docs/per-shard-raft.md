@@ -3278,8 +3278,8 @@ The runtime wraps its transport (`raft/beats.rs`). A heartbeat, an append
 with no entries, waits up to `beat_window` (1 ms by default) for others to the
 same broker, and then all of them go as one message, answered with one result
 per heartbeat in order. openraft sends a heartbeat through the same client as
-its appends, as a stream of one request; an append with no entries from a
-stream that goes on carries a commit, not a heartbeat, and is not held
+its appends, as a stream of one request; any other append with no entries
+carries a commit, not a heartbeat, even the last of its stream, and is not held
 (`raft/network/client.rs`, and "A commit goes on the next append" below). This is the pattern openraft points to in
 openraft#2390 (`examples/multi-raft-kv`). Since the node ticker checks every
 group on the same tick, the heartbeats of all the groups due on a tick land in
@@ -3389,7 +3389,10 @@ rarely comes within the hold, so this is the usual case: in a one-box run of
 RF 3 `Quorum` on `periodic`, one publisher spread over 6 shards, all but a
 handful of a broker's 5,500 held appends in 5 s went out alone. A held
 append therefore goes at once when its hold ends, never in a heartbeat batch
-(see [Heartbeats sent together](#heartbeats-sent-together)). In a batch its
+(see [Heartbeats sent together](#heartbeats-sent-together)), also when
+openraft ends the stream during the hold: openraft opens a follower's next
+stream only once every append of the last one is answered, so a held append in
+a batch would hold up the next write for the window. In a batch its
 round trip took the batch window as well, a median of 2.2 ms against 0.3 ms
 alone, and about a third of writes went out behind one. Their
 acknowledgements formed a second mode near 2.5 ms, the mode the GCP run in
