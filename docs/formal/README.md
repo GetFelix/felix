@@ -403,7 +403,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftPlacementSameIdGhostUnchecked.cfg` | `SameIdGhost` without incarnations: the old process and its successor both speak for the member | violate `AckedSurvive`: a committed write is lost |
 | `FelixRaftPlacementSameIdGhostClaimCounts.cfg` | `SameIdGhost` where the claimant answers appends before its claim commits | violate `AckedSurvive`: a member that missed the claim still counts the old process |
 | `FelixRaftPlacementSameIdGhostUnrecorded.cfg` | `SameIdGhost` from slots that record no incarnation; a receiver refuses every incarnation but the recorded one. Under `LiveView` | expected to pass. Not registered: unfinished at seven hours on a 4-worker box (144M distinct states, 65.8M queued, no violation). Its two-term scope does not finish under the view, so this one was not run again |
-| `FelixRaftPlacementSameIdGhostUnrecordedTwoTerms.cfg` | `SameIdGhostUnrecorded` with two terms, under `LiveView` | expected to pass. Not registered: unfinished at seven hours on a 4-worker box (58.1M distinct states, 21M queued, no violation), and under the view still unfinished at 4 h 17 min on 4 workers (66.0M distinct states, 11.3M queued and growing, no violation) |
+| `FelixRaftPlacementSameIdGhostUnrecordedTwoTerms.cfg` | `SameIdGhostUnrecorded` with two terms, under `LiveView` | expected to pass. Not registered: unfinished at seven hours on a 4-worker box (58.1M distinct states, 21M queued, no violation), and under the view a box run passes (152.2M distinct states, depth 46, about 14 hours on 4 workers, resumed once from a checkpoint). Too long for a hosted runner's six hours; `TLA_CONFIG=FelixRaftPlacementSameIdGhostUnrecordedTwoTerms scripts/tla-long-gcp.sh start` runs it on a VM |
 | `FelixRaftPlacementSameIdGhostRetiredOnly.cfg` | `SameIdGhostUnrecorded` where a receiver refuses only incarnations its membership retired; the slot retired nothing, so the old process votes. Under `LiveView` | violate `AckedSurvive` (6.7M distinct states under the view, depth 20, 14 minutes on 4 workers). Without the view a CI runner found no violation at 9M distinct states in 27 minutes |
 | `FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms.cfg` | `SameIdGhostRetiredOnly` with two terms, under `LiveView` | violate `AckedSurvive` (1.9M distinct states under the view, depth 20, 5 minutes on 4 workers; 6.7M, depth 19 and 48 minutes without it) |
 | `FelixRaftPlacementSameIdGhostReachVotes.cfg` | witness: `SameIdGhostTwoTerms` under `LiveView`, where the wiped member claims its slot and votes again beside its old process, and a write is acknowledged | violate `NeverVotesBesideGhost` (132K distinct states, depth 18, under a minute) |
@@ -1820,8 +1820,9 @@ incarnation lets every voting process, the old one included, write a
 record entry, and those entries multiply the logs. Most of that space is
 the Raft state itself, not history or dead state: dropping `elected`,
 `delivered` and the committing term as well saves only another third. So
-`SameIdGhostUnrecordedTwoTerms` still does not finish, and
-`SameIdGhostUnrecorded` is larger still.
+`SameIdGhostUnrecordedTwoTerms` passes only on a box (152.2M distinct
+states, about 14 hours on 4 workers), and `SameIdGhostUnrecorded` is
+larger still.
 
 Deleting a removed copy needs two rules (#2385). A leader acts on no target
 older than the membership in its log, and the control plane dooms a copy only

@@ -1004,9 +1004,9 @@ fi
 # least 65.8M and 86M distinct states for the first two; run 47491559427, no
 # violation at 9M distinct in 27 minutes for RetiredOnly). A box run on 4
 # workers got 97.2M, 144M and 58.1M distinct at seven hours with no outcome.
-# Under the view LiveView (issue 3662) SameIdGhostUnrecordedTwoTerms still did
-# not finish: 66.0M distinct, 11.3M queued and growing at 4 h 17 min on 4
-# workers, and SameIdGhostUnrecorded is larger and was not run again.
+# Under the view LiveView (issue 3662) SameIdGhostUnrecordedTwoTerms passes on a
+# box (152.2M distinct, depth 46, about 14 hours on 4 workers), too long for a
+# hosted runner, and SameIdGhostUnrecorded is larger and was not run again.
 # SameIdGhost itself passes under the view (10.7M distinct, depth 39, 39
 # minutes on 4 workers) and SameIdGhostRetiredOnly violates AckedSurvive
 # (6.7M distinct, depth 20, 14 minutes); both are registered.
