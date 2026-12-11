@@ -23,6 +23,13 @@
 (*                      entries are skipped offsets. ZeroTakesOffsetOff:   *)
 (*                      the design, they take none.                        *)
 (*   MaxBatch        -- 1, or MaxBatchTwo: records in one batch.           *)
+(*   OffsetSwitch    -- FALSE, or OffsetSwitchOn: a leader may propose the *)
+(*                      switch's marker, and from a marker on an entry     *)
+(*                      with no record takes no offset, the marker         *)
+(*                      included. The rule is a frame bit each member      *)
+(*                      derives from its own log; a purged id and a        *)
+(*                      snapshot carry it. SnapDropsRule: a snapshot that  *)
+(*                      does not.                                          *)
 (*                                                                         *)
 (* A subscriber is delivered one committed batch at a time, from its next  *)
 (* offset to the batch's end.                                              *)
@@ -213,17 +220,25 @@ MaxBatchTwo == 2
 SnapNextIsLast == FALSE
 StampNotChecked == FALSE
 SplitBatch == FALSE
+OffsetSwitch == FALSE
+OffsetSwitchOn == TRUE
+SnapDropsRule == FALSE
 Yes == TRUE
 
 \* Without batches every offset is its index, so entries, the purged id, the
 \* snapshot and deliveries keep no offset fields and the read helpers below
 \* derive them. That keeps those configs' states as they were before batches.
-Batch == ~ZeroTakesOffset \/ MaxBatch > 1 \/ SplitBatch
+Batch == ~ZeroTakesOffset \/ MaxBatch > 1 \/ SplitBatch \/ OffsetSwitch
 
 \* An entry: `n` records from position `pos` of batch `val`, which holds
 \* `of`, and the base offset `off` its leader stamped.
+\* With OffsetSwitch an entry also carries `z`, the frame bit: it is a marker
+\* or one is below it, so it takes only the offsets its records need. The
+\* appender sets it from its own log (`Stamp`); this builds it clear.
 Entry(t, k, v, p, n, of, o) ==
-    IF Batch THEN [term |-> t, kind |-> k, val |-> v, pos |-> p, n |-> n, of |-> of, off |-> o]
+    IF OffsetSwitch
+    THEN [term |-> t, kind |-> k, val |-> v, pos |-> p, n |-> n, of |-> of, off |-> o, z |-> FALSE]
+    ELSE IF Batch THEN [term |-> t, kind |-> k, val |-> v, pos |-> p, n |-> n, of |-> of, off |-> o]
     ELSE [term |-> t, kind |-> k, val |-> v]
 Blank(t, o) == Entry(t, "blank", 0, 0, 0, 0, o)
 \* An entry's fields; `i` is its index.
@@ -238,6 +253,16 @@ SnapRec(i, t, nx, st) ==
     IF Batch THEN [idx |-> i, term |-> t, next |-> nx, state |-> st]
     ELSE [idx |-> i, term |-> t, state |-> st]
 SnapNext(sn) == IF Batch THEN sn.next ELSE sn.idx + 1
+\* With OffsetSwitch the purged id and the snapshot also carry `sw`: a
+\* marker is at or below them (raft-purged v3, the FLSO flag).
+BaseRecSw(i, t, nx, sw) ==
+    IF OffsetSwitch THEN [idx |-> i, term |-> t, next |-> nx, sw |-> sw] ELSE BaseRec(i, t, nx)
+SnapRecSw(i, t, nx, st, sw) ==
+    IF OffsetSwitch THEN [idx |-> i, term |-> t, next |-> nx, state |-> st, sw |-> sw]
+    ELSE SnapRec(i, t, nx, st)
+SnapSw(sn) == OffsetSwitch /\ sn.sw
+\* Whether the entry after `e` is switched: `e` is. A marker stamps itself.
+SwAfter(e) == OffsetSwitch /\ e.z
 
 \* A delivery: `cnt` records of batch `val` from position `pos` at offset
 \* `off`, `tail` when it ends the batch.
@@ -250,13 +275,17 @@ GTail(g) == ~Batch \/ g.tail
 
 NoVote == [term |-> 0, node |-> Nobody, committed |-> FALSE]
 NoTail == [from |-> 0, tail |-> <<>>]
-NoSnap == SnapRec(0, 0, 1, <<>>)
+NoSnap == SnapRecSw(0, 0, 1, <<>>, FALSE)
 NoInstall == [step |-> "none", snap |-> NoSnap]
 \* What a shard's state machine holds where its log lost an applied entry.
 Lost == Entry(0, "lost", 0, 0, 0, 0, 0)
 
-\* The offsets an entry takes.
-Adv(e) == IF ZeroTakesOffset THEN Max(EN(e), 1) ELSE EN(e)
+\* The offsets an entry takes. From a marker on an entry with no record
+\* takes none, the marker included; below it the rule is the one the cfg
+\* sets.
+Adv(e) ==
+    IF OffsetSwitch /\ e.z THEN EN(e)
+    ELSE IF ZeroTakesOffset THEN Max(EN(e), 1) ELSE EN(e)
 
 \* openraft's order on votes with one leader per term (`leader_id_std`,
 \* which docs/replication-engine.md pins). Two uncommitted votes
@@ -284,6 +313,14 @@ NextAfter(s, i) ==
     IF i = base[s].idx THEN BaseNext(s) ELSE EOff(EntryAt(s, i), i) + Adv(EntryAt(s, i))
 NextOff(s) == NextAfter(s, LastIdx(s))
 
+\* The rule for the entry after index i, read from `s`'s own log as storage
+\* reads it from the last frame: no fleet state, so a cut that drops an
+\* uncommitted marker drops the rule with it.
+BaseSw(s) == OffsetSwitch /\ base[s].sw
+SwOf(s, i) == IF i = base[s].idx THEN BaseSw(s) ELSE SwAfter(EntryAt(s, i))
+\* Entry `e` as `s` stores it after index i.
+Stamp(s, i, e) == IF OffsetSwitch THEN [e EXCEPT !.z = SwOf(s, i) \/ e.kind = "marker"] ELSE e
+
 \* Where two logs agree by (index, term), which is all a follower checks.
 Common(i, j) ==
     {p \in 0..Min(LastIdx(i), LastIdx(j)) :
@@ -304,7 +341,7 @@ Init ==
     /\ granted = [s \in Servers |-> {}]
     /\ elected = {}
     /\ log = [s \in Servers |-> <<>>]
-    /\ base = [s \in Servers |-> BaseRec(0, 0, 1)]
+    /\ base = [s \in Servers |-> BaseRecSw(0, 0, 1, FALSE)]
     /\ flushed = [s \in Servers |-> 0]
     /\ synced = [s \in Servers |-> 0]
     /\ stale = [s \in Servers |-> NoTail]
@@ -355,7 +392,7 @@ BecomeLeader(c) ==
     /\ SaveVote(c, [vote[c] EXCEPT !.committed = TRUE])
     /\ role' = [role EXCEPT ![c] = "leader"]
     /\ elected' = elected \cup {<<vote[c].term, c>>}
-    /\ log' = [log EXCEPT ![c] = Append(@, Blank(vote[c].term, NextOff(c)))]
+    /\ log' = [log EXCEPT ![c] = Append(@, Stamp(c, LastIdx(c), Blank(vote[c].term, NextOff(c))))]
     /\ flushed' = IF AckBeforeFlush THEN [flushed EXCEPT ![c] = LastIdx(c) + 1] ELSE flushed
     /\ match' = [match EXCEPT ![c] = [t \in Servers |-> 0]]
     /\ UNCHANGED <<granted, base, synced, stale, machine, reader, used, inst>>
@@ -377,7 +414,7 @@ AcceptLeader(i, j) ==
 \* it ends.
 LeaderAppend(i, es) ==
     /\ role[i] = "leader"
-    /\ log' = [log EXCEPT ![i] = @ \o es]
+    /\ log' = [log EXCEPT ![i] = @ \o [x \in DOMAIN es |-> Stamp(i, LastIdx(i), es[x])]]
     /\ flushed' = IF AckBeforeFlush THEN [flushed EXCEPT ![i] = LastIdx(i) + Len(es)] ELSE flushed
     /\ UNCHANGED <<election, base, synced, stale, machine, reader, match, inst>>
 
@@ -399,6 +436,20 @@ AppendMember(i) ==
     /\ used.members < MaxMembers
     /\ LeaderAppend(i, <<Entry(vote[i].term, "member", 0, 0, 0, 0, NextOff(i))>>)
     /\ used' = [used EXCEPT !.members = @ + 1]
+
+\* The offset switch's marker (`OffsetRule`). The fleet gate only decides
+\* whether a leader proposes it, so the model lets any leader whose log
+\* shows no committed marker propose one, once per term. No marker takes an
+\* offset, so the switch leaves no gap; a second one changes nothing, and a
+\* cut that drops an uncommitted one reverts the rule with it.
+AppendMarker(i) ==
+    /\ OffsetSwitch
+    /\ ~\E k \in (base[i].idx + 1)..LastIdx(i) :
+        /\ EntryAt(i, k).kind = "marker"
+        /\ k <= Len(applied[i]) \/ EntryAt(i, k).term = vote[i].term
+    /\ ~(BaseSw(i) /\ base[i].idx <= Len(applied[i]))
+    /\ LeaderAppend(i, <<Entry(vote[i].term, "marker", 0, 0, 0, 0, NextOff(i))>>)
+    /\ UNCHANGED used
 
 \* One fsync covers everything appended so far, and the callback fires.
 \* It also makes a cut durable that TruncateNotDurable left in memory.
@@ -423,7 +474,7 @@ Replicate(i, j) ==
           \* An IF, not a disjunction: TLC would take each true disjunct as its
           \* own step and generate the same state twice.
           /\ IF Batch /\ ~StampNotChecked THEN EOff(EntryAt(i, p + 1), p + 1) = NextAfter(j, p) ELSE TRUE
-          /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p - base[j].idx), EntryAt(i, p + 1))]
+          /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p - base[j].idx), Stamp(j, p, EntryAt(i, p + 1)))]
           /\ flushed' = [flushed EXCEPT ![j] = IF AckBeforeFlush THEN p + 1 ELSE Min(@, p)]
           /\ synced' = [synced EXCEPT ![j] = Min(@, p)]
           /\ stale' = [stale EXCEPT ![j] =
@@ -484,9 +535,9 @@ BuildSnapshot(s) ==
                 IF half THEN [@ EXCEPT !.state = applied[s]]
                 ELSE LET k == Len(applied[s])
                          last == applied[s][k]
-                     IN SnapRec(k, last.term,
-                                IF SnapNextIsLast THEN EOff(last, k) ELSE EOff(last, k) + Adv(last),
-                                applied[s])]
+                     IN SnapRecSw(k, last.term,
+                                  IF SnapNextIsLast THEN EOff(last, k) ELSE EOff(last, k) + Adv(last),
+                                  applied[s], SwAfter(last) /\ ~SnapDropsRule)]
     /\ used' = [used EXCEPT !.snaps = @ + 1]
     /\ UNCHANGED <<election, storage, applied, committed, acked, reader, match, inst>>
 
@@ -497,7 +548,7 @@ Purge(s) ==
     /\ LET k == IF PurgeBeforeSnapshot THEN Len(applied[s]) ELSE snap[s].idx
        IN /\ k > base[s].idx
           /\ k <= LastIdx(s)
-          /\ base' = [base EXCEPT ![s] = BaseRec(k, TermAt(s, k), NextAfter(s, k))]
+          /\ base' = [base EXCEPT ![s] = BaseRecSw(k, TermAt(s, k), NextAfter(s, k), SwOf(s, k))]
           /\ log' = [log EXCEPT ![s] = SubSeq(@, k - base[s].idx + 1, Len(@))]
     /\ UNCHANGED <<election, flushed, synced, stale, machine, reader, match, used, inst>>
 
@@ -540,7 +591,7 @@ InstallState(j) ==
 InstallPurge(j) ==
     /\ inst[j].step = "purge"
     /\ base' = [base EXCEPT ![j] =
-            BaseRec(inst[j].snap.idx, inst[j].snap.term, SnapNext(inst[j].snap))]
+            BaseRecSw(inst[j].snap.idx, inst[j].snap.term, SnapNext(inst[j].snap), SnapSw(inst[j].snap))]
     /\ log' = [log EXCEPT ![j] = <<>>]
     /\ flushed' = [flushed EXCEPT ![j] = inst[j].snap.idx]
     /\ synced' = [synced EXCEPT ![j] = inst[j].snap.idx]
@@ -579,11 +630,13 @@ Restart(s) ==
                             disk[snap[s].idx + x - base[s].idx]]
            IN IF last > end
               THEN /\ base' = [base EXCEPT ![s] =
-                          BaseRec(last,
-                                  IF last = snap[s].idx THEN snap[s].term
-                                  ELSE applied[s][last].term,
-                                  IF last = snap[s].idx THEN SnapNext(snap[s])
-                                  ELSE EOff(applied[s][last], last) + Adv(applied[s][last]))]
+                          BaseRecSw(last,
+                                    IF last = snap[s].idx THEN snap[s].term
+                                    ELSE applied[s][last].term,
+                                    IF last = snap[s].idx THEN SnapNext(snap[s])
+                                    ELSE EOff(applied[s][last], last) + Adv(applied[s][last]),
+                                    IF last = snap[s].idx THEN SnapSw(snap[s])
+                                    ELSE SwAfter(applied[s][last]))]
                    /\ log' = [log EXCEPT ![s] = <<>>]
                    /\ flushed' = [flushed EXCEPT ![s] = last]
                    /\ synced' = [synced EXCEPT ![s] = last]
@@ -664,7 +717,7 @@ Deliver(s) ==
 Next ==
     \/ \E s \in Servers :
         \/ Campaign(s) \/ BecomeLeader(s)
-        \/ AppendRecord(s) \/ AppendMember(s)
+        \/ AppendRecord(s) \/ AppendMember(s) \/ AppendMarker(s)
         \/ Flush(s) \/ AdvanceCommit(s)
         \/ BuildSnapshot(s) \/ Purge(s)
         \/ InstallState(s) \/ InstallPurge(s)
@@ -796,6 +849,66 @@ DeliveredInOrder ==
 
 VoteNeverLowers == [][\A s \in Servers : VoteGE(voteDisk'[s], voteDisk[s])]_vars
 
+\* The offset switch (OffsetSwitch). Each holds trivially without it.
+
+\* A marker in the committed sequence at or below index p.
+MarkedBy(p) == \E k \in 1..Min(p, Len(committed)) : committed[k].e.kind = "marker"
+
+\* The rule for an entry is a function of the log below it: a stored frame
+\* bit, a purged id and a snapshot each say what the committed sequence says
+\* there, and a log's bits follow from its own prefix.
+RuleIsPrefixFunction ==
+    OffsetSwitch =>
+        /\ \A i \in 1..Len(committed) : committed[i].e.z = MarkedBy(i)
+        /\ \A s \in Servers :
+            /\ BaseSw(s) = MarkedBy(base[s].idx)
+            /\ SnapSw(snap[s]) = MarkedBy(snap[s].idx)
+            /\ \A i \in (base[s].idx + 1)..LastIdx(s) :
+                EntryAt(s, i).z =
+                    (BaseSw(s) \/ \E k \in (base[s].idx + 1)..i : EntryAt(s, k).kind = "marker")
+
+\* Every entry `s` holds or applied, with its index.
+Copies(s) ==
+    {<<i, EntryAt(s, i)>> : i \in (base[s].idx + 1)..LastIdx(s)}
+        \cup {<<i, applied[s][i]>> : i \in 1..Len(applied[s])}
+
+\* A committed index has one base offset and one rule on every member that
+\* holds or applied it, and a purged id or snapshot at it names the offset
+\* after it, however it got there (install included).
+MembersAgree ==
+    OffsetSwitch =>
+        \A s \in Servers :
+            /\ \A c \in Copies(s) :
+                (c[1] <= Len(committed) /\ c[2].term = committed[c[1]].e.term) =>
+                    /\ EOff(c[2], c[1]) = EOff(committed[c[1]].e, c[1])
+                    /\ c[2].z = committed[c[1]].e.z
+            /\ 0 < base[s].idx /\ base[s].idx <= Len(committed) =>
+                LET e == committed[base[s].idx].e
+                IN BaseNext(s) = EOff(e, base[s].idx) + Adv(e)
+            /\ 0 < snap[s].idx /\ snap[s].idx <= Len(committed) =>
+                LET e == committed[snap[s].idx].e
+                IN SnapNext(snap[s]) = EOff(e, snap[s].idx) + Adv(e)
+
+\* Along a log, offsets never go down, and a record's offsets are below
+\* every later entry's.
+Monotone ==
+    OffsetSwitch =>
+        \A s \in Servers : \A i, k \in (base[s].idx + 1)..LastIdx(s) : i < k =>
+            LET a == EntryAt(s, i)
+            IN /\ EOff(a, i) <= EOff(EntryAt(s, k), k)
+               /\ a.kind = "record" => EOff(a, i) + EN(a) <= EOff(EntryAt(s, k), k)
+
+\* Two different acknowledged records never share an offset, whichever
+\* members and terms the copies come from.
+NoOffsetReuse ==
+    OffsetSwitch =>
+        \A s, t \in Servers : \A c \in Copies(s), d \in Copies(t) :
+            (/\ c[2].kind = "record" /\ d[2].kind = "record"
+             /\ c[2].val \in acked /\ d[2].val \in acked
+             /\ c[2].val # d[2].val) =>
+                \/ EOff(c[2], c[1]) + EN(c[2]) <= EOff(d[2], d[1])
+                \/ EOff(d[2], d[1]) + EN(d[2]) <= EOff(c[2], c[1])
+
 \* Liveness, as a check on states where nothing more can happen: a leader
 \* no broker has outvoted has committed its whole log, acknowledged every
 \* record in it, brought every broker level and fed the subscriber.
@@ -863,5 +976,52 @@ NeverReplacesSnapshot ==
 
 \* Two records in a row reach the subscriber from leaders of different terms.
 NeverDeliversAcrossFailover == \A k \in 2..Len(got) : got[k].by = got[k - 1].by
+
+\* A follower cuts off an uncommitted marker and goes back to the old rule.
+NeverRevertsRule ==
+    [][\A s \in Servers :
+        (base'[s] = base[s] /\ used'.crashes = used.crashes) =>
+            (SwOf(s, LastIdx(s)) => SwOf(s, LastIdx(s))')]_vars
+
+\* Two leaders each commit a marker.
+NeverTwoMarkers ==
+    Cardinality({k \in 1..Len(committed) : committed[k].e.kind = "marker"}) <= 1
+
+\* A membership entry above a marker commits, and two records are
+\* acknowledged, so NoOffsetReuse has a pair to compare.
+NeverSwitchedMemberTwoAcked ==
+    ~(/\ \E k \in 1..Len(committed) : committed[k].e.kind = "member" /\ committed[k].e.z
+      /\ Cardinality(acked) >= 2)
+
+\* A blank entry takes no offset above a committed marker.
+NeverZeroBlank ==
+    ~\E k \in 2..Len(committed) :
+        committed[k - 1].e.kind = "blank" /\ EOff(committed[k].e, k) = EOff(committed[k - 1].e, k - 1)
+
+----------------------------------------------------------------------------
+\* Scope for FelixRaftMarkerSnapNextIsLast.cfg, whose full search runs past
+\* CI's hour. Each bound keeps the shape of the bug it must find: one marker,
+\* written before any record; the first record snapshotted before a second
+\* is written; and the second term stood for only by a broker whose log
+\* starts past that snapshot.
+
+\* The terms of the markers still in some log.
+MarkerTerms ==
+    UNION {{EntryAt(s, k).term : k \in {k \in (base[s].idx + 1)..LastIdx(s) :
+                                          EntryAt(s, k).kind = "marker"}} : s \in Servers}
+
+OneMarkerTerm == Cardinality(MarkerTerms) <= 1
+
+\* A record is written only once a marker is, and no new marker after one.
+MarkerBeforeRecords ==
+    /\ used'.writes = used.writes \/ MarkerTerms # {}
+    /\ used.writes = 0 \/ MarkerTerms' \subseteq MarkerTerms
+
+SecondWriteAfterSnapshot == used.writes <= 1 \/ used.snaps >= 1
+
+\* Only a broker whose log starts past a snapshot, purged or installed,
+\* stands in the second term.
+SecondTermByInstaller ==
+    \A s \in Servers : role[s] = "candidate" /\ vote[s].term = 2 => base[s].idx > 0
 
 =============================================================================
