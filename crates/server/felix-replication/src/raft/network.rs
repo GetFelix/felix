@@ -64,8 +64,9 @@ pub struct RaftRequest {
 pub(crate) struct Beat {
     pub(crate) gap: u64,
     pub(crate) seq: u64,
-    /// A read waits on this heartbeat's answer, so it goes on its own
-    /// rather than in a batch (`raft/beats.rs`). Not on the wire.
+    /// An append with no entries that goes on its own rather than in a
+    /// heartbeat batch (`raft/beats.rs`): a read waits on its answer, or it
+    /// carries a commit from the replication stream. Not on the wire.
     pub(crate) alone: bool,
 }
 
@@ -350,6 +351,8 @@ pub(crate) struct Router {
     to: Option<Arc<str>>,
     /// Reads of this group waiting on a read-index round.
     reading: Arc<Reading>,
+    /// Its appends with no entries carry a commit, not a heartbeat.
+    commits: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -386,6 +389,7 @@ impl Router {
             unsendable,
             to: None,
             reading: Arc::default(),
+            commits: false,
         }
     }
 
@@ -393,6 +397,16 @@ impl Router {
     /// has a read waiting.
     pub(crate) fn reading(self, reading: Arc<Reading>) -> Self {
         Self { reading, ..self }
+    }
+
+    /// This router, for the appends with no entries that carry a commit
+    /// from openraft's replication stream. They go at once, never in a
+    /// heartbeat batch (`raft/network/client.rs`).
+    pub(crate) fn carrying_commits(self) -> Self {
+        Self {
+            commits: true,
+            ..self
+        }
     }
 
     /// This router, for openraft's client to `target` in `group`. A cache
@@ -440,7 +454,7 @@ impl Router {
         };
         let append = sent.sent.is_some();
         let alone = matches!(&body, Request::Append(rpc) if rpc.entries.is_empty())
-            && self.reading.waiting();
+            && (self.commits || self.reading.waiting());
         // The members that take this stop refusing votes, and the target
         // stands at once. The lease for the term ends before it leaves.
         if let Request::TransferLeader(transfer) = &body {
@@ -757,6 +771,7 @@ impl RaftNetworkFactory<ShardTypes> for Network {
         Client {
             adapter: GroupNetworkAdapter::new(router.clone(), target.clone(), self.group.clone()),
             target: Arc::new(client::Target {
+                commits: router.clone().carrying_commits(),
                 router,
                 to: target,
                 group: self.group.clone(),
