@@ -450,7 +450,7 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
         lead_orders(&shards).await;
         let term = shards.leading(&orders).expect("term");
         let engine = engine(&shards);
-        let raft = shards.engine_for(&orders).expect("raft engine");
+        let raft = shards.shard_for(&orders).expect("raft engine");
         // A group and a cut batch, both written below the purge point.
         let cre = CreationToken {
             term,
@@ -462,10 +462,10 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
             op: GroupOp::Advance { cre, to: 3 },
         };
         let written = raft
-            .propose_group(&orders, term, 1_700_000_000, &write)
+            .propose_group(term, 1_700_000_000, &write)
             .await
             .expect("group written");
-        raft.await_commit(&orders, written, std::time::Duration::from_secs(10))
+        raft.await_commit(written, std::time::Duration::from_secs(10))
             .await
             .expect("group committed");
         write_batch(&shards, &orders, 9, 0, 0, 2, &[b"cut"]).await;
@@ -529,8 +529,8 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
     assert_eq!(records[0].payload, bytes::Bytes::from_static(b"r4"));
 
     let groups = shards
-        .engine_for(&orders)
-        .and_then(|raft| raft.groups(&orders))
+        .shard_for(&orders)
+        .and_then(|raft| raft.groups())
         .expect("the shard's groups");
     let billing = groups.read().table().group("billing").map(|g| g.cursor);
     assert_eq!(billing, Some(3), "the group table came back");

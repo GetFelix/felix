@@ -1729,8 +1729,8 @@ mod on_raft {
 
         let proposals = || {
             let shards = &members[leader].shards;
-            let engine = shards.engine_for(&orders).expect("a member here");
-            engine.proposals(&orders)
+            let engine = shards.shard_for(&orders).expect("a member here");
+            engine.proposals()
         };
         let current = handlers(PeerCapabilities::BASELINE);
         let before = proposals();

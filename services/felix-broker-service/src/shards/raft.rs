@@ -436,9 +436,9 @@ impl RaftShards {
         &self.memory
     }
 
-    /// The Raft engine, when this broker holds a member of `shard`.
-    pub(crate) fn engine_for(&self, shard: &ShardKey) -> Option<&RaftEngine> {
-        self.runtime.holds(shard).then_some(&self.engine)
+    /// Whether this broker holds a member of `shard`.
+    pub(crate) fn holds(&self, shard: &ShardKey) -> bool {
+        self.runtime.holds(shard)
     }
 
     /// This broker's member of `shard`, looked up once for a publish.
@@ -975,7 +975,10 @@ impl RaftShards {
                         retention_interval,
                     )
                 });
-                member.follow = self.engine.follow_commits(key, handle);
+                member.follow = self
+                    .engine
+                    .shard(key)
+                    .and_then(|shard| shard.follow_commits(handle));
                 Ok(member)
             }
             Err(err) => {
@@ -1666,8 +1669,9 @@ impl EngineShards for RaftShards {
                 if leaderless
                     && key.kind == ShardKind::Cache
                     && let Some(hub) = self.broker.cache_watches()
+                    && let Some(raft) = self.engine.shard(key)
                 {
-                    self.engine.end_cache_watches(key, hub.as_ref());
+                    raft.end_cache_watches(hub.as_ref());
                 }
             }
             let streams: Vec<ShardKey> = assignments

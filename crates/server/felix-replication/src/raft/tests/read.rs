@@ -21,7 +21,8 @@ async fn reads_that_arrive_together_share_read_index_rounds() {
         .expect("group");
     let before = member.read_rounds_asked();
     let key = shard(0);
-    let reads = (0..64).map(|_| led.engine.confirm_read(&key, led.term));
+    let raft = led.engine.shard(&key).expect("a member here");
+    let reads = (0..64).map(|_| raft.confirm_read(led.term));
     for confirmed in futures::future::join_all(reads).await {
         assert_eq!(confirmed, Ok(()));
     }
@@ -44,7 +45,8 @@ async fn heartbeats_go_alone_only_while_a_read_waits() {
 
     led.cut_followers();
     let key = shard(0);
-    let read = led.engine.confirm_read(&key, led.term);
+    let raft = led.engine.shard(&key).expect("a member here");
+    let read = raft.confirm_read(led.term);
     let waited = async {
         tokio::time::sleep(timers().heartbeat * 3).await;
         alone()
@@ -74,10 +76,11 @@ async fn a_read_stops_waiting_when_refused_or_dropped() {
         .group(&shard(0))
         .expect("group");
     let key = shard(0);
+    let raft = led.engine.shard(&key).expect("a member here");
     led.cut_followers();
 
     // Dropped by its caller while the round is out.
-    let read = led.engine.confirm_read(&key, led.term);
+    let read = raft.confirm_read(led.term);
     let dropped = tokio::time::timeout(timers().heartbeat * 2, read).await;
     assert!(
         dropped.is_err(),
@@ -89,7 +92,7 @@ async fn a_read_stops_waiting_when_refused_or_dropped() {
     );
 
     // Refused: no majority answers within its bound.
-    let refused = led.engine.confirm_read(&key, led.term).await;
+    let refused = raft.confirm_read(led.term).await;
     assert!(refused.is_err(), "{refused:?}");
     assert!(
         !member.reads_waiting(),
@@ -122,9 +125,10 @@ async fn a_read_asks_again_after_a_round_without_a_majority() {
         .group(&shard(0))
         .expect("group");
     let key = shard(0);
+    let raft = led.engine.shard(&key).expect("a member here");
     let before = member.read_rounds_asked();
     isolate_leader(&led);
-    let read = led.engine.confirm_read(&key, led.term);
+    let read = raft.confirm_read(led.term);
     let heal = async {
         // Past the first round, which waits one lease, and short of the
         // read's own bound.
@@ -145,9 +149,10 @@ async fn a_read_asks_again_after_a_round_without_a_majority() {
 async fn a_read_with_no_majority_fails_at_its_bound() {
     let mut led = led().await;
     let key = shard(0);
+    let raft = led.engine.shard(&key).expect("a member here");
     isolate_leader(&led);
     let started = Instant::now();
-    let refused = led.engine.confirm_read(&key, led.term).await;
+    let refused = raft.confirm_read(led.term).await;
     let waited = started.elapsed();
     led.heal();
     led.cluster.net.unheard_candidates.lock().clear();
@@ -185,7 +190,12 @@ async fn leave_one_behind(led: &Led, records: usize) -> (String, u64) {
             producer: None,
             publisher: None,
         };
-        led.engine.propose(&shard(0), batch).await.expect("written");
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch)
+            .await
+            .expect("written");
         left -= n;
     }
     let last = eventually(|| {
@@ -251,7 +261,9 @@ async fn read_loop(led: Arc<Led>, shared: bool, until: Instant) -> Vec<Duration>
         let start = Instant::now();
         if shared {
             led.engine
-                .confirm_read(&shard(0), led.term)
+                .shard(&shard(0))
+                .expect("a member here")
+                .confirm_read(led.term)
                 .await
                 .expect("confirmed");
         } else {

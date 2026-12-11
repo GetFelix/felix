@@ -101,7 +101,11 @@ async fn the_lease_is_no_younger_than_the_heartbeat_wait() {
     );
     // The lease still holds: the wait is well inside it.
     assert!(
-        led.engine.admit_local_ack(&shard(0), led.term).is_ok(),
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .is_ok(),
         "the lease lapsed under a {window:?} wait"
     );
     let mut cluster = led.cluster;

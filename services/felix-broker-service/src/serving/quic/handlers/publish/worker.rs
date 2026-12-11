@@ -811,14 +811,7 @@ impl LaneWork {
             // thing, so it reports the original's offset too.
             Ok(idempotent) => self
                 .engine
-                .await_commit(
-                    handle,
-                    shard.as_ref(),
-                    &idempotent.outcome,
-                    *generation,
-                    self.quorum_timeout,
-                )
-                .await
+                .check_acknowledgeable(handle, shard.as_ref(), &idempotent.outcome)
                 .map(|()| first_offset(&idempotent.outcome)),
             Err(err) => Err(err),
         };

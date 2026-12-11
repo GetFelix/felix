@@ -47,7 +47,9 @@ async fn broker_over(
         .await
         .expect("handle");
     engine
-        .follow_commits(&shard(0), handle.clone())
+        .shard(&shard(0))
+        .expect("a member here")
+        .follow_commits(handle.clone())
         .expect("a member here");
     (broker, handle, root)
 }
@@ -69,18 +71,20 @@ impl Producer<'_> {
     ) -> Result<IdempotentPublish, BrokerError> {
         let turn = self.broker.producer_turn(self.handle, PRODUCER).await;
         let payloads = payloads.iter().map(|p| Bytes::from_static(p)).collect();
-        self.engine.publish_idempotent(
-            self.broker,
-            self.handle,
-            &shard(0),
-            self.term,
-            turn,
-            sequence,
-            payloads,
-            Default::default(),
-            reuse,
-            PATIENCE,
-        )
+        self.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .publish_idempotent(
+                self.broker,
+                self.handle,
+                self.term,
+                turn,
+                sequence,
+                payloads,
+                Default::default(),
+                reuse,
+                PATIENCE,
+            )
     }
 
     async fn publish(
@@ -198,18 +202,21 @@ async fn a_batch_sent_again_is_answered_and_not_written_again() {
     );
     let stranger = broker.producer_turn(&handle, PRODUCER + 1).await;
     let orders = shard(0);
-    let unknown = led.engine.publish_idempotent(
-        &broker,
-        &handle,
-        &orders,
-        led.term,
-        stranger,
-        4,
-        vec![Bytes::from_static(b"z")],
-        Default::default(),
-        SequenceReuse::Refuse,
-        PATIENCE,
-    );
+    let unknown = led
+        .engine
+        .shard(&orders)
+        .expect("a member here")
+        .publish_idempotent(
+            &broker,
+            &handle,
+            led.term,
+            stranger,
+            4,
+            vec![Bytes::from_static(b"z")],
+            Default::default(),
+            SequenceReuse::Refuse,
+            PATIENCE,
+        );
     assert!(matches!(
         refused(unknown),
         BrokerError::UnknownProducer { .. }
@@ -466,7 +473,10 @@ async fn a_batch_cut_by_a_leader_change_is_finished_by_its_resend() {
     let runtime = led.cluster.runtime(&leader.broker);
     let term = runtime.status(&shard(0)).expect("status").term;
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(theirs + 1)).then_some(())).await;
+    eventually(|| {
+        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(theirs + 1)).then_some(())
+    })
+    .await;
 
     let (broker, handle, _root) = broker_over(&led.cluster, &leader, &engine).await;
     let producer = Producer {
@@ -543,10 +553,11 @@ async fn an_empty_numbered_batch_is_answered_and_proposes_nothing() {
     let turn = broker.producer_turn(&handle, PRODUCER).await;
     let sent = led
         .engine
+        .shard(&shard(0))
+        .expect("a member here")
         .publish_records_idempotent(
             &broker,
             &handle,
-            &shard(0),
             led.term,
             turn,
             0,
@@ -584,18 +595,20 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
     ) -> IdempotentOutcome {
         let turn = broker.producer_turn(handle, PRODUCER).await;
         let payloads = payloads.iter().map(|p| Bytes::from_static(p)).collect();
-        let proposed = engine.publish_records_idempotent(
-            broker,
-            handle,
-            &shard(0),
-            term,
-            turn,
-            sequence,
-            payloads,
-            Default::default(),
-            SequenceReuse::AnswerDuplicate,
-            PATIENCE,
-        );
+        let proposed = engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .publish_records_idempotent(
+                broker,
+                handle,
+                term,
+                turn,
+                sequence,
+                payloads,
+                Default::default(),
+                SequenceReuse::AnswerDuplicate,
+                PATIENCE,
+            );
         proposed
             .expect("proposed")
             .complete()
@@ -654,7 +667,10 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
     let term = runtime.status(&shard(0)).expect("status").term;
     let group = runtime.group(&shard(0)).expect("group");
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(theirs + 1)).then_some(())).await;
+    eventually(|| {
+        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(theirs + 1)).then_some(())
+    })
+    .await;
 
     let (broker, handle, _root) = broker_over(&led.cluster, &leader, &engine).await;
     let records: [&'static [u8]; 4] = [b"b", b"c", b"d", b"e"];
@@ -734,10 +750,11 @@ async fn a_cut_batch_finished_with_headers_keeps_each_records_own() {
         .to_vec();
     let proposed = led
         .engine
+        .shard(&shard(0))
+        .expect("a member here")
         .publish_idempotent(
             &broker,
             &handle,
-            &shard(0),
             led.term,
             turn,
             0,
@@ -796,7 +813,10 @@ async fn a_batch_resent_to_the_next_leader_is_not_written_again() {
     let term = runtime.status(&shard(0)).expect("status").term;
     assert!(term > led.term);
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(blank + 1)).then_some(())).await;
+    eventually(|| {
+        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(blank + 1)).then_some(())
+    })
+    .await;
 
     let (broker, handle, _root) = broker_over(&led.cluster, &leader, &engine).await;
     let producer = Producer {
@@ -925,8 +945,8 @@ async fn a_member_installed_past_a_cut_batch_refuses_its_resend() {
     let engine = RaftEngine::new(runtime.clone());
     eventually(|| {
         engine
-            .read_bound(&shard(0))
-            .ok()
+            .shard(&shard(0))
+            .map(|raft| raft.read_bound())
             .filter(|bound| *bound > last + 1)
     })
     .await;

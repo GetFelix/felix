@@ -210,7 +210,7 @@ async fn fire_and_forget_ingest_publishes_exactly_what_the_broker_accepts() -> R
         || async {
             let switched = engine
                 .raft(&shard)
-                .and_then(|raft| raft.status(&shard))
+                .and_then(|raft| raft.status())
                 .is_some_and(|status| status.offset_rule);
             anyhow::ensure!(switched, "not yet");
             Ok(())
