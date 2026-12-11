@@ -294,7 +294,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             .map(|r| Some(r.headers.clone()))
             .collect();
         Some(
-            self.forward(batch, &target, &payloads, &headers, true, deadline)
+            self.forward(batch, &target, &payloads, &headers, true, true, deadline)
                 .await,
         )
     }
@@ -398,7 +398,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     incarnation,
                 };
                 return self
-                    .forward(batch, &target, payloads, headers, false, deadline)
+                    .forward(batch, &target, payloads, headers, false, on_raft, deadline)
                     .await;
             }
             Dispatch::Unavailable(_) if on_raft => return Sent::Leaderless,
@@ -596,7 +596,9 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
     }
 
     /// Hand the batch to the shard's owner under the connection's producer
-    /// id and sequence.
+    /// id and sequence. `on_raft` when a Raft group runs the shard here.
+    // One parameter per part of the forward.
+    #[allow(clippy::too_many_arguments)]
     async fn forward(
         &self,
         batch: &WriteBatch,
@@ -604,6 +606,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         payloads: &[Bytes],
         headers: &[Option<Bytes>],
         per_record: bool,
+        on_raft: bool,
         deadline: Option<Instant>,
     ) -> Sent {
         // The owner checks the client's own token again, so a connection
@@ -656,6 +659,13 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     // failed: it may be in the log.
                     Some(ErrorCode::StorageFailed) => Sent::Unknown("write_failed"),
                     Some(ErrorCode::Unauthorized) => Sent::Refused(Refusal::NotAuthorized),
+                    // The leader a Raft member follows died or has not opened
+                    // its term: nothing was written, and the group elects or
+                    // opens a successor within about a lease, so it is waited
+                    // out as a group here with no leader is.
+                    None | Some(ErrorCode::StaleRoute | ErrorCode::Unavailable) if on_raft => {
+                        Sent::Leaderless
+                    }
                     // An owner from before sequenced forwards, one that has
                     // not opened record headers yet, or one that cannot be
                     // reached or keeps moving: nothing was written.

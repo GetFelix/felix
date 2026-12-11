@@ -368,6 +368,73 @@ async fn a_lasting_refusal_is_answered_at_once_on_a_broker_that_runs_raft() {
     EngineShards::shutdown(&*shards).await;
 }
 
+/// **A message a Raft follower cannot get to its leader waits for the next
+/// one.** A follower still names a leader that has just died: the forward
+/// fails before anything is sent, and the batch is sent again within the
+/// budget instead of being refused `not_owner`, as a group here with no
+/// leader is waited out. Once the budget is spent it is still a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_followers_message_for_an_unreachable_leader_waits_for_the_next() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let (_net, members, leader) = fixture::trio().await;
+    let orders = fixture::key("orders", 0);
+    let follower = &members[(leader + 1) % 3];
+    fixture::until("the follower knows its leader", || {
+        matches!(
+            EngineShards::dispatch(&*follower.shards, &orders, &fixture::addr_of),
+            Some(Dispatch::Forward { .. })
+        )
+    })
+    .await;
+    follower.broker.record_headers_when(|| true);
+    let unreachable = || {
+        Err(PeerError::Handshake {
+            node_id: members[leader].name.to_string(),
+            detail: "connection refused".to_string(),
+        })
+    };
+    let writes_via = |owner: &Arc<ScriptedOwner>, budget| {
+        let engine =
+            crate::shards::routing::StreamEngine::new(Some(fixture::ingress(&follower.shards)));
+        engine.set_raft(Arc::clone(&follower.shards));
+        BrokerWrites::new(
+            Arc::clone(&follower.broker),
+            Arc::new(engine),
+            Duration::from_secs(1),
+        )
+        .with_forwarding(Arc::clone(owner), budget)
+    };
+    let message = |sequence| {
+        let mut message = batch(sequence, 41, &["plant/a"]);
+        message.tenant_id = "t1".into();
+        message.target.stream = "orders".into();
+        message
+    };
+
+    let owner = ScriptedOwner::new([unreachable(), ok()]);
+    let writes = writes_via(&owner, Duration::from_secs(5));
+    assert_eq!(writes.write(message(0)).await, Ok(()));
+    let sent = owner.sent();
+    assert_eq!(sent.len(), 2, "sent again once the leader could be reached");
+    assert_eq!(sent[0].1, sent[1].1, "the re-send is the same batch");
+
+    let owner = ScriptedOwner::new(std::iter::repeat_with(unreachable).take(64));
+    let writes = writes_via(&owner, Duration::from_millis(300));
+    let started = Instant::now();
+    assert_eq!(
+        writes.write(message(1)).await,
+        Err(WriteError::Refused(Refusal::NotOwner))
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        owner.sent().len() > 1,
+        "waited for a leader before refusing"
+    );
+    fixture::stop(&members).await;
+}
+
 /// A shard this broker is named for but has not opened is not written here.
 #[tokio::test]
 async fn a_shard_not_open_here_is_refused_as_not_owner() {

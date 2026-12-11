@@ -4667,7 +4667,10 @@ the cluster finalizes `raft_record_headers` an MQTT message, which always
 carries headers, is refused `record_headers_disabled`. While the shard has
 no leader (an election), a broker that is a member of its group waits for
 one within the forward budget, as dispatch waits for a shard
-that is not ready, rather than refusing the message `not_owner`. A refusal
+that is not ready, rather than refusing the message `not_owner`. So does a
+member that still names a leader that has died, or one elected that has not
+opened its term: the forward fails with nothing written and is sent again
+until the next leader takes it or the budget is spent. A refusal
 that waiting cannot change, such as an anonymous connection's message for
 a shard led elsewhere, is answered at once. If a message partway through a
 batch fails, the messages before it are acknowledged and only it and the
@@ -4681,7 +4684,8 @@ is unknown.
 > `a_batch_for_a_raft_shard_takes_a_sequence_per_record` and
 > `a_message_for_a_raft_shard_between_leaders_waits_for_the_next`;
 > `services/felix-broker-service/src/serving/mqtt/writes/tests/cluster.rs`,
-> `a_lasting_refusal_is_answered_at_once_on_a_broker_that_runs_raft`;
+> `a_lasting_refusal_is_answered_at_once_on_a_broker_that_runs_raft` and
+> `a_raft_followers_message_for_an_unreachable_leader_waits_for_the_next`;
 > `crates/server/felix-mqtt/src/service/tests/publish.rs`,
 > `sequences_count_records_when_the_broker_numbers_each`;
 > `crates/testing/felix-cluster/tests/failures/kafka_produce.rs`,
