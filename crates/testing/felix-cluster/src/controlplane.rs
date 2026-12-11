@@ -177,14 +177,15 @@ impl ControlPlane {
         crate::cluster::capture_control_plane();
         let keys = felix_controlplane_service::auth::keys::generate_signing_keys()
             .context("generate tenant signing keys")?;
-        let front = ports::free_tcp()?;
+        let held = ports::bound_tcp()?;
+        let front = held.local_addr().context("front address")?;
         let runtime = Runtime::new()?;
         let group = runtime
             .handle()
             .spawn(group::Group::start(
                 runtime.handle().clone(),
                 liveness.clone(),
-                front,
+                held,
                 engine
                     .unwrap_or(crate::config::default_engine())
                     .to_string(),

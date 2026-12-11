@@ -36,6 +36,22 @@ pub fn free_tcp() -> Result<SocketAddr> {
     })
 }
 
+/// A TCP listener on a free loopback port, held from the moment it is picked.
+///
+/// For a listener the harness binds itself: holding it closes the window
+/// between picking and binding that [`free_tcp`] leaves open. Its port is
+/// claimed, so no later pick hands it out while it is free between restarts.
+pub(crate) fn bound_tcp() -> Result<TcpListener> {
+    for _ in 0..50 {
+        let listener = TcpListener::bind("127.0.0.1:0").context("bind ephemeral TCP port")?;
+        let port = listener.local_addr().context("read TCP port")?.port();
+        if claim(&HANDED_TCP, port) {
+            return Ok(listener);
+        }
+    }
+    anyhow::bail!("no port this process has not already handed out after 50 attempts")
+}
+
 fn pick_unclaimed(
     set: &Mutex<Option<HashSet<u16>>>,
     pick: impl Fn() -> Result<SocketAddr>,
@@ -121,6 +137,16 @@ mod tests {
             // Dropped at once, so the OS is free to reuse it.
             assert!(tcp.insert(free_tcp().expect("tcp").port()));
             assert!(udp.insert(free_udp().expect("udp").port()));
+        }
+    }
+
+    #[test]
+    fn a_bound_port_is_not_handed_out_again() {
+        let held = bound_tcp().expect("bound");
+        let port = held.local_addr().expect("addr").port();
+        drop(held);
+        for _ in 0..200 {
+            assert_ne!(free_tcp().expect("tcp").port(), port);
         }
     }
 
