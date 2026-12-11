@@ -1,6 +1,7 @@
 //! A copy a re-form stopped: it never opens as itself again, and rejoins
 //! only under a new copy id.
 
+use crate::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
@@ -275,7 +276,7 @@ impl crate::raft_copy::GapFold for Given {
             Ok(crate::raft_log::StoredSnapshot {
                 last: Some(crate::raft_log::SnapshotId {
                     term: gap_end.term,
-                    index: gap_end.index + self.0,
+                    index: gap_end.index.forward(self.0),
                 }),
                 meta: bytes::Bytes::new(),
                 data: bytes::Bytes::from_static(b"folded"),
@@ -382,7 +383,7 @@ async fn a_started_voter_keeps_its_copy_id_and_its_base() {
         .expect("read")
         .expect("a snapshot");
     assert_eq!(stored.data.as_ref(), b"folded");
-    assert_eq!(stored.last.map(|last| last.index), Some(9));
+    assert_eq!(stored.last.map(|last| last.index), Some(Index::new(9)));
 }
 
 /// A fold that answers a snapshot anywhere but the gap's end is refused,

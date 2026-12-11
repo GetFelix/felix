@@ -1,3 +1,4 @@
+use felix_storage::log::Index;
 use reqwest::StatusCode;
 
 use super::*;
@@ -31,7 +32,10 @@ impl From<(ShardKey, u64, LogPoint)> for Led {
 }
 
 fn at(term: u64, index: u64) -> LogPoint {
-    LogPoint { term, index }
+    LogPoint {
+        term,
+        index: Index::new(index),
+    }
 }
 
 /// What each sent request carried, as (stream, incarnation, index).

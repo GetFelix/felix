@@ -13,6 +13,7 @@
 //! Built only with the `sim` feature; CI runs it in the coverage job
 //! (`--all-features`).
 
+use crate::log::Index;
 use openraft::storage::{RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine, StorageHelper};
 use openraft::type_config::alias::SnapshotMetaOf;
 
@@ -111,7 +112,7 @@ async fn reopen(
     let state = raft.log_state().await.expect("state");
     let purged = state.last_purged_log_id.map(|id| id.index);
     assert!(
-        purged <= snapshot,
+        purged <= snapshot.map(Index::get),
         "{at}: purged {purged:?} past {snapshot:?}"
     );
     let found = all(&raft).await.expect("read after the cut");
@@ -134,7 +135,10 @@ async fn reopen(
         .await
         .unwrap_or_else(|err| panic!("{at}: openraft refuses to start: {err}"));
     let applied = machine.state.last_applied.map(|id| id.index);
-    assert!(applied >= snapshot, "{at}: applied {applied:?}");
+    assert!(
+        applied >= snapshot.map(Index::get),
+        "{at}: applied {applied:?}"
+    );
     (raft, machine, found)
 }
 
@@ -200,7 +204,10 @@ async fn a_cut_at_each_step_of_a_purge_opens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_at_each_step_of_a_snapshot_write_leaves_one_whole_snapshot() {
     let snapshot = |index: u64, data: &str| StoredSnapshot {
-        last: Some(SnapshotId { term: 2, index }),
+        last: Some(SnapshotId {
+            term: 2,
+            index: Index::new(index),
+        }),
         meta: Bytes::from(format!("membership as of {index}")),
         data: Bytes::from(data.repeat(700)),
     };
@@ -370,7 +377,7 @@ async fn a_cut_at_each_step_of_an_install_inside_the_log_opens() {
             if installed.is_ok() {
                 assert_eq!(
                     state_machine.snapshots.covers().map(|last| last.index),
-                    Some(70)
+                    Some(Index::new(70))
                 );
                 assert_eq!(found, written[71..], "{at}");
             }

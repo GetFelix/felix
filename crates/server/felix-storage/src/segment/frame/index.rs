@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::Result;
 use crate::fs::{File, OpenOptions};
-use crate::log::Offset;
+use crate::log::{Index, Offset};
 use crate::segment::format::{FORMAT_VERSION, INDEX_HEADER_LEN, INDEX_MAGIC};
 use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAMES_FLAG, FrameSegmentHeader};
 
@@ -23,7 +23,7 @@ pub const FRAME_INDEX_ENTRY_LEN: u64 = 24;
 /// `base_offset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameIndexEntry {
-    pub index: u64,
+    pub index: Index,
     pub base_offset: Offset,
     pub position: u64,
 }
@@ -31,7 +31,7 @@ pub struct FrameIndexEntry {
 impl FrameIndexEntry {
     pub(crate) fn encode(&self) -> [u8; FRAME_INDEX_ENTRY_LEN as usize] {
         let mut buf = [0u8; FRAME_INDEX_ENTRY_LEN as usize];
-        buf[0..8].copy_from_slice(&self.index.to_be_bytes());
+        buf[0..8].copy_from_slice(&self.index.get().to_be_bytes());
         buf[8..16].copy_from_slice(&self.base_offset.to_be_bytes());
         buf[16..24].copy_from_slice(&self.position.to_be_bytes());
         buf
@@ -44,7 +44,7 @@ impl FrameIndexEntry {
             u64::from_be_bytes(word)
         };
         Self {
-            index: at(0),
+            index: Index::new(at(0)),
             base_offset: at(8),
             position: at(16),
         }
@@ -55,7 +55,7 @@ impl FrameIndexEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameIndex {
     base_offset: Offset,
-    first_index: u64,
+    first_index: Index,
     entries: Vec<FrameIndexEntry>,
 }
 
@@ -100,7 +100,7 @@ impl FrameIndex {
         buf[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
         buf[6..8].copy_from_slice(&FRAMES_FLAG.to_be_bytes());
         buf[8..16].copy_from_slice(&segment.base_offset.to_be_bytes());
-        buf[16..24].copy_from_slice(&segment.first_index.to_be_bytes());
+        buf[16..24].copy_from_slice(&segment.first_index.get().to_be_bytes());
         buf
     }
 
@@ -133,7 +133,7 @@ impl FrameIndex {
 
     /// The last entry at or below Raft index `index`: where to start
     /// walking frames to find it. `None` means the segment's first frame.
-    pub fn seek_index(&self, index: u64) -> Option<FrameIndexEntry> {
+    pub fn seek_index(&self, index: Index) -> Option<FrameIndexEntry> {
         let at = self.entries.partition_point(|e| e.index <= index);
         at.checked_sub(1).map(|at| self.entries[at])
     }

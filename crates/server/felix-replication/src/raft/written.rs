@@ -12,6 +12,7 @@
 //! `docs/per-shard-raft.md`, "Two signals from one append", and
 //! `docs/formal/FelixRaftWritten.tla`.
 
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +50,7 @@ pub(crate) struct Reports {
 type Key = (u64, u64);
 
 fn key(point: &LogPoint) -> Key {
-    (point.term, point.index)
+    (point.term, point.index.get())
 }
 
 /// What one look at the reports found.
@@ -128,7 +129,7 @@ impl Reports {
     pub(crate) fn answered(&self, from: &MemberId, last: &LogIdOf<ShardTypes>) {
         let at = LogPoint {
             term: last.leader_id.term,
-            index: last.index,
+            index: Index::new(last.index),
         };
         self.heard(from.clone(), at);
     }
@@ -182,7 +183,9 @@ impl Reports {
                     let metrics = metrics.borrow_watched();
                     let leads =
                         metrics.state == ServerState::Leader && metrics.current_term == at.term;
-                    let holds = metrics.last_log_index.is_some_and(|last| last >= at.index);
+                    let holds = metrics
+                        .last_log_index
+                        .is_some_and(|last| last >= at.index.get());
                     if !(leads && holds) {
                         return Look::Unknown;
                     }

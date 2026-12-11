@@ -21,6 +21,7 @@ mod net;
 mod opens;
 mod terms;
 
+use felix_storage::log::Index;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -829,7 +830,7 @@ fn credited(credit: Option<&Credit>, offset: u64, record: &Held) -> bool {
 /// index it reported while running and its log's durable bound once
 /// stopped. A record rewritten in between is past the second.
 fn flushed_bound(reported: Option<LogPoint>, durable: u64) -> u64 {
-    reported.map_or(0, |point| (point.index + 1).min(durable))
+    reported.map_or(0, |point| (point.index.get() + 1).min(durable))
 }
 
 /// When a copy's flushed index was sampled, and what it was.
@@ -914,7 +915,8 @@ fn holders(record: &Held, offset: u64, members: &[(Option<LogPoint>, Option<Held
     members
         .iter()
         .filter(|(flushed, held)| {
-            flushed.is_some_and(|point| point.index >= offset) && held.as_ref() == Some(record)
+            flushed.is_some_and(|point| point.index >= Index::new(offset))
+                && held.as_ref() == Some(record)
         })
         .count()
 }
@@ -1422,7 +1424,7 @@ impl Sim {
             if credited(self.credit.lock().get(&(member, shard)), offset, record) {
                 let point = LogPoint {
                     term: 0,
-                    index: offset,
+                    index: Index::new(offset),
                 };
                 members.push((Some(point), Some(record.clone())));
                 continue;
@@ -1439,7 +1441,10 @@ impl Sim {
                 .or_else(|| {
                     let durable = at.logs[shard as usize].durable_offset();
                     let index = durable.checked_sub(1)?;
-                    Some(LogPoint { term: 0, index })
+                    Some(LogPoint {
+                        term: 0,
+                        index: Index::new(index),
+                    })
                 });
             members.push((flushed, record_in(&at, shard, offset).await));
         }
@@ -2034,7 +2039,7 @@ impl Sim {
         {
             let mut samples = self.flushed.lock();
             let samples = samples.entry((member, shard)).or_default();
-            samples.push_back((Instant::now(), index));
+            samples.push_back((Instant::now(), index.get()));
             while samples.len() > 30 {
                 samples.pop_front();
             }
@@ -2042,7 +2047,7 @@ impl Sim {
         let mut credit = self.credit.lock();
         let caught_up = credit
             .get(&(member, shard))
-            .is_some_and(|credit| index + 1 >= credit.bound);
+            .is_some_and(|credit| index.get() + 1 >= credit.bound);
         if caught_up && !self.at(member).down.is_cancelled() {
             credit.remove(&(member, shard));
         }

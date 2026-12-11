@@ -3,6 +3,7 @@
 //! "The offset rule".
 
 use super::*;
+use felix_storage::log::Index;
 
 /// Let every broker's members carry snapshot offsets, and so propose the
 /// marker, when `finalized`. Set before the groups open.
@@ -22,14 +23,15 @@ fn switched(cluster: &Cluster, broker: &str, n: u32) -> bool {
 fn marker_index(cluster: &Cluster, broker: &str, n: u32) -> Option<u64> {
     let log = &cluster.logs[&(broker.to_string(), n)];
     let (next, _) = log.next_position();
-    (0..next).find(|&index| log.switched_after(index).expect("read") == Some(true))
+    (0..next.get())
+        .find(|&index| log.switched_after(Index::new(index)).expect("read") == Some(true))
 }
 
 /// The offsets the entry at `index` takes in `broker`'s log of group `n`.
 fn taken(cluster: &Cluster, broker: &str, n: u32, index: u64) -> u64 {
     let log = &cluster.logs[&(broker.to_string(), n)];
     let at = |index| log.start_of(index).expect("read").expect("held").end;
-    at(index + 1) - at(index)
+    at(Index::new(index + 1)) - at(Index::new(index))
 }
 
 /// **A finalized fleet switches once, at one index on every member.** The
@@ -76,7 +78,8 @@ async fn a_finalized_fleet_switches_at_one_index_and_blanks_after_take_no_offset
     let last = cluster.write(0, b"after the second marker").await;
     cluster.committed_everywhere(0, last).await;
     for broker in BROKERS {
-        eventually(|| (cluster.last_applied(broker, 0)?.index >= last).then_some(())).await;
+        eventually(|| (cluster.last_applied(broker, 0)?.index >= Index::new(last)).then_some(()))
+            .await;
         assert_eq!(
             taken(&cluster, broker, 0, record_at - 1),
             0,
@@ -119,7 +122,7 @@ async fn an_unfinalized_fleet_never_proposes_the_marker() {
         assert_eq!(marker_index(&cluster, broker, 0), None, "{broker}");
         let log = &cluster.logs[&(broker.to_string(), 0)];
         let (next, offset) = log.next_position();
-        assert_eq!(offset, next, "{broker}: every entry took one offset");
+        assert_eq!(offset, next.get(), "{broker}: every entry took one offset");
     }
     cluster.stop().await;
 }
@@ -201,7 +204,7 @@ async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
         ],
     )
     .await;
-    assert_eq!(disk.next_position(), (2, 1));
+    assert_eq!(disk.next_position(), (Index::new(2), 1));
 
     // Expected at 0, its first piece lands at 1 and misses; the second
     // would sit at 1 = 0 + 1, the third at 2.
@@ -213,7 +216,11 @@ async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
     )
     .await;
     assert_eq!(kept(&mut raft, 2, 5).await, [false, false, false]);
-    assert_eq!(disk.next_position(), (5, 1), "missed pieces take no offset");
+    assert_eq!(
+        disk.next_position(),
+        (Index::new(5), 1),
+        "missed pieces take no offset"
+    );
 
     // Expected at 1: the first piece lands; a blank cuts the batch, and the
     // second piece then sits at 2 = 1 + 1. One entry per append, so the
@@ -223,13 +230,13 @@ async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
     append(&mut raft, vec![piece(7, 1, 1, 3)]).await;
     append(&mut raft, vec![piece(8, 1, 2, 3)]).await;
     assert_eq!(kept(&mut raft, 5, 9).await, [true, false, false, false]);
-    assert_eq!(disk.next_position(), (9, 2));
+    assert_eq!(disk.next_position(), (Index::new(9), 2));
 
     // A whole batch, one piece per append, is kept.
     append(&mut raft, vec![piece(9, 2, 0, 2)]).await;
     append(&mut raft, vec![piece(10, 2, 1, 2)]).await;
     assert_eq!(kept(&mut raft, 9, 11).await, [true, true]);
-    assert_eq!(disk.next_position(), (11, 4));
+    assert_eq!(disk.next_position(), (Index::new(11), 4));
     disk.close().await.expect("close");
 }
 
@@ -257,13 +264,16 @@ async fn a_backup_point_past_the_marker_ends_where_the_log_does() {
 
     let log = &cluster.logs[&(new.broker.to_string(), 0)];
     let (next, end) = log.next_position();
-    assert_eq!(next, last + 1);
-    assert!(end < next, "blanks took no offset: {end} vs index {next}");
+    assert_eq!(next, Index::new(last + 1));
+    assert!(
+        end < next.get(),
+        "blanks took no offset: {end} vs index {next}"
+    );
     let runtime = cluster.runtime(&new.broker);
     let (term, acked, at) = eventually(|| {
         runtime
             .led_acked_end(&shard(0))
-            .filter(|(_, acked, _)| acked.index == last)
+            .filter(|(_, acked, _)| acked.index == Index::new(last))
     })
     .await;
     assert_eq!(acked.term, term);
@@ -326,12 +336,17 @@ async fn a_purge_an_install_and_a_restart_across_the_marker_keep_the_rule() {
     let last = cluster.write(0, b"after the marker").await;
     let leader_log = &cluster.logs[&(leader.broker.to_string(), 0)];
     let (next, end) = leader_log.next_position();
-    assert_eq!((next, end), (last + 1, last - 1), "neither marker took one");
+    assert_eq!(
+        (next, end),
+        (Index::new(last + 1), last - 1),
+        "neither marker took one"
+    );
     assert_eq!(taken(&cluster, &leader.broker, 0, again), 0);
 
     let holders: Vec<_> = BROKERS.iter().filter(|b| **b != behind).collect();
     for broker in &holders {
-        eventually(|| (cluster.last_applied(broker, 0)?.index >= last).then_some(())).await;
+        eventually(|| (cluster.last_applied(broker, 0)?.index >= Index::new(last)).then_some(()))
+            .await;
         cluster.snapshot(broker, 0, last).await;
         let member = cluster.runtime(broker).group(&shard(0)).expect("group");
         member
@@ -358,7 +373,7 @@ async fn a_purge_an_install_and_a_restart_across_the_marker_keep_the_rule() {
         .await
         .expect("install");
     let table = installing.commits().borrow().clone();
-    assert_eq!(table.applied().map(|at| at.index), Some(last));
+    assert_eq!(table.applied().map(|at| at.index), Some(Index::new(last)));
     assert_eq!(table.applied_end(), end);
     assert!(table.switched(), "the installed snapshot is switched");
 
@@ -371,7 +386,7 @@ async fn a_purge_an_install_and_a_restart_across_the_marker_keep_the_rule() {
     // Its log holds nothing past the snapshot, and its next entry is
     // switched, so a blank there takes no offset.
     let log = &cluster.logs[&(behind.to_string(), 0)];
-    assert_eq!(log.next_position(), (last + 1, end));
+    assert_eq!(log.next_position(), (Index::new(last + 1), end));
     assert_eq!(log.empty_rule(), Some(true));
     cluster.stop().await;
 }
@@ -409,11 +424,17 @@ async fn members_past_the_marker_restart_lead_and_serve_a_follower_from_segments
     let written = cluster.write(0, b"while one is cut off").await;
     let log = &cluster.logs[&(leader.broker.to_string(), 0)];
     let (next, end) = log.next_position();
-    assert!(end < next, "blanks took no offset: {end} vs index {next}");
+    assert!(
+        end < next.get(),
+        "blanks took no offset: {end} vs index {next}"
+    );
 
     let holders: Vec<&str> = BROKERS.iter().copied().filter(|b| *b != behind).collect();
     for broker in &holders {
-        eventually(|| (cluster.last_applied(broker, 0)?.index >= written).then_some(())).await;
+        eventually(|| {
+            (cluster.last_applied(broker, 0)?.index >= Index::new(written)).then_some(())
+        })
+        .await;
     }
     for broker in &holders {
         restart(&mut cluster, broker).await;
@@ -425,7 +446,8 @@ async fn members_past_the_marker_restart_lead_and_serve_a_follower_from_segments
 
     cluster.net.cut.lock().remove(behind);
     cluster.committed_everywhere(0, after).await;
-    eventually(|| (cluster.last_applied(behind, 0)?.index >= after).then_some(())).await;
+    eventually(|| (cluster.last_applied(behind, 0)?.index >= Index::new(after)).then_some(()))
+        .await;
     let log = &cluster.logs[&(behind.to_string(), 0)];
     let member = cluster.runtime(behind).group(&shard(0)).expect("group");
     assert_eq!(

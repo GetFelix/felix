@@ -14,6 +14,7 @@
 //! that stores voters gets them recorded (#2905). A marked group with its
 //! voters shown is sent only when its commit moves.
 
+use felix_storage::log::Index;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -138,7 +139,7 @@ impl Floors {
                 key: key.clone(),
                 incarnation: *incarnation,
                 epoch: entry.epoch,
-                index: entry.at.index,
+                index: entry.at.index.get(),
                 term: entry.at.term,
                 voters: entry.voters.clone(),
             })
@@ -168,7 +169,7 @@ impl Floors {
                     floor.epoch,
                     LogPoint {
                         term: floor.term,
-                        index: floor.index,
+                        index: Index::new(floor.index),
                     },
                 ));
             }

@@ -1,5 +1,6 @@
 //! Starting a copy in a re-formed epoch, and a power cut at every step of it.
 
+use crate::log::Index;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -72,11 +73,17 @@ async fn a_started_voter_keeps_its_base_and_appends_at_the_first_index() {
         .expect("start");
 
     assert!(!building(dir.path()).expect("marker"));
-    assert!(reserved::load(dir.path()).expect("reserved") >= Some(7));
+    assert!(reserved::load(dir.path()).expect("reserved") >= Some(Index::new(7)));
     let (commit, _) = crate::raft_log::frame_store::saved_committed(dir.path()).expect("commit");
-    assert_eq!(commit, 8);
+    assert_eq!(commit, Index::new(8));
     let read = read_copy(dir.path(), SPACING, &BTreeSet::from([4])).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 4 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(4)
+        })
+    );
     assert_eq!(read.committed, Some(7));
 
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
@@ -101,13 +108,19 @@ async fn a_voter_past_its_base_is_cut_back_to_it() {
         .await
         .expect("start");
     let read = read_copy(dir.path(), SPACING, &BTreeSet::from([4])).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 4 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(4)
+        })
+    );
     assert_eq!(
         held::read(dir.path(), "t", SPACING)
             .expect("held")
             .last_record
             .map(|(index, _)| index),
-        Some(4)
+        Some(Index::new(4))
     );
 }
 
@@ -117,7 +130,7 @@ async fn a_voter_past_its_base_is_cut_back_to_it() {
 async fn a_voter_cuts_committed_records_past_its_base_only_on_accepted_loss() {
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 7).await;
-    crate::raft_log::frame_store::store_committed(dir.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), Index::new(7), 2).expect("commit");
     start_copy(dir.path(), &start(Role::Voter), &config())
         .await
         .expect_err("would cut acked records");
@@ -126,7 +139,7 @@ async fn a_voter_cuts_committed_records_past_its_base_only_on_accepted_loss() {
             .expect("held")
             .last_record
             .map(|(index, _)| index),
-        Some(6)
+        Some(Index::new(6))
     );
 
     let mut lossy = start(Role::Voter);
@@ -135,7 +148,13 @@ async fn a_voter_cuts_committed_records_past_its_base_only_on_accepted_loss() {
         .await
         .expect("start");
     let read = read_copy(dir.path(), SPACING, &BTreeSet::from([4])).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 4 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(4)
+        })
+    );
 }
 
 /// A voter starting from a kept directory gets its records in place of its
@@ -154,7 +173,13 @@ async fn a_voter_starts_from_a_kept_copy() {
         .expect("start");
 
     let read = read_copy(dir.path(), SPACING, &BTreeSet::from([0, 4])).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 4 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(4)
+        })
+    );
     assert_eq!(read.terms[&0], Some(1));
     assert_eq!(
         read_copy(kept.path(), SPACING, &BTreeSet::from([6])).expect("read"),
@@ -188,7 +213,7 @@ async fn a_voter_never_starts_from_a_kept_adopted_base() {
     assert!(err.to_string().contains("adopted base"), "{err}");
     assert_eq!(held::read(dir.path(), "t", SPACING).expect("read"), own);
 
-    crate::raft_log::store_purged(kept.path(), 4, 2, 5, false).expect("purged");
+    crate::raft_log::store_purged(kept.path(), Index::new(4), 2, 5, false).expect("purged");
     start_copy(dir.path(), &from_kept, &config())
         .await
         .expect("an installed base is copied");
@@ -395,7 +420,7 @@ async fn a_voter_whose_log_ends_in_another_term_is_refused() {
 async fn a_kept_copy_committed_past_the_base_is_refused_without_accepted_loss() {
     let kept = tempfile::tempdir().expect("kept");
     log_of(kept.path(), 7).await;
-    crate::raft_log::frame_store::store_committed(kept.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(kept.path(), Index::new(7), 2).expect("commit");
     let dir = tempfile::tempdir().expect("dir");
     let mut from_kept = start(Role::Voter);
     from_kept.kept = Some(kept.path().to_path_buf());
@@ -414,10 +439,10 @@ async fn a_kept_copy_committed_past_the_base_is_refused_without_accepted_loss() 
 async fn a_kept_copy_refusal_names_the_kept_commit() {
     let kept = tempfile::tempdir().expect("kept");
     log_of(kept.path(), 7).await;
-    crate::raft_log::frame_store::store_committed(kept.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(kept.path(), Index::new(7), 2).expect("commit");
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 5).await;
-    crate::raft_log::frame_store::store_committed(dir.path(), 8, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), Index::new(8), 2).expect("commit");
     let mut from_kept = start(Role::Voter);
     from_kept.kept = Some(kept.path().to_path_buf());
     let err = start_copy(dir.path(), &from_kept, &config())
@@ -497,7 +522,7 @@ async fn a_learner_past_the_base_empties_its_log() {
     assert!(!first_segment.exists(), "the old segment is gone");
     assert!(no_temporaries(dir.path()));
     assert_eq!(read.epoch, Some(start(Role::Learner).epoch));
-    assert!(reserved::load(dir.path()).expect("reserved") >= Some(7));
+    assert!(reserved::load(dir.path()).expect("reserved") >= Some(Index::new(7)));
     super::frame_open(dir.path(), "t/ns/raft/0")
         .expect("an emptied learner opens")
         .close()
@@ -514,7 +539,13 @@ async fn a_learner_within_the_base_keeps_its_prefix() {
         .await
         .expect("start");
     let read = read_copy(dir.path(), SPACING, &BTreeSet::new()).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 1, index: 2 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(2)
+        })
+    );
 }
 
 /// #2640: the check before the marker goes refuses a copy without a
@@ -525,9 +556,9 @@ async fn the_start_check_refuses_a_missing_reservation_or_a_low_commit() {
     let dir = tempfile::tempdir().expect("dir");
     let voter = start(Role::Voter);
     crate::raft_copy::start::check_started(dir.path(), &voter).expect_err("no reservation");
-    reserved::store(dir.path(), 7).expect("reserve");
+    reserved::store(dir.path(), Index::new(7)).expect("reserve");
     crate::raft_copy::start::check_started(dir.path(), &voter).expect_err("no commit");
-    crate::raft_log::frame_store::store_committed(dir.path(), 5, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), Index::new(5), 2).expect("commit");
     crate::raft_copy::start::check_started(dir.path(), &voter).expect("both kept");
 }
 
@@ -640,7 +671,10 @@ async fn a_start_reserves_through_the_gap() {
     start_copy(dir.path(), &start(Role::Learner), &config())
         .await
         .expect("start");
-    assert_eq!(reserved::load(dir.path()).expect("reserved"), Some(7));
+    assert_eq!(
+        reserved::load(dir.path()).expect("reserved"),
+        Some(Index::new(7))
+    );
 }
 
 /// A base whose term changes from 1 to 2 at index 2, ending at (2, 4).
@@ -666,7 +700,13 @@ async fn a_learner_whose_terms_differ_from_the_base_is_emptied() {
         .await
         .expect("start");
     let read = read_copy(same.path(), SPACING, &BTreeSet::new()).expect("read");
-    assert_eq!(read.last, Some(LogPoint { term: 2, index: 3 }));
+    assert_eq!(
+        read.last,
+        Some(LogPoint {
+            term: 2,
+            index: Index::new(3)
+        })
+    );
 
     for terms in [&[1, 1, 1, 1][..], &[1, 1, 1, 2], &[1, 2], &[2]] {
         let dir = tempfile::tempdir().expect("dir");
@@ -685,7 +725,7 @@ async fn a_learner_whose_terms_differ_from_the_base_is_emptied() {
 async fn an_emptied_learner_claims_no_commit() {
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 7).await;
-    crate::raft_log::frame_store::store_committed(dir.path(), 6, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), Index::new(6), 2).expect("commit");
     start_copy(dir.path(), &start(Role::Learner), &config())
         .await
         .expect("start");
@@ -693,11 +733,11 @@ async fn an_emptied_learner_claims_no_commit() {
         crate::raft_log::frame_store::saved_committed(dir.path())
             .expect("commit")
             .0,
-        0
+        Index::new(0)
     );
 
     let dir = tempfile::tempdir().expect("dir");
-    crate::raft_log::frame_store::store_committed(dir.path(), 6, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), Index::new(6), 2).expect("commit");
     start_copy(dir.path(), &start(Role::Learner), &config())
         .await
         .expect("start");
@@ -705,7 +745,7 @@ async fn an_emptied_learner_claims_no_commit() {
         crate::raft_log::frame_store::saved_committed(dir.path())
             .expect("commit")
             .0,
-        0
+        Index::new(0)
     );
     assert!(!dir.path().join("replica").exists(), "record state written");
 }
@@ -717,7 +757,7 @@ async fn an_emptied_learner_claims_no_commit() {
 async fn a_voter_commit_past_the_first_index_is_lowered_only_on_accepted_loss() {
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 5).await;
-    crate::raft_log::frame_store::store_committed(dir.path(), 9, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), Index::new(9), 2).expect("commit");
     start_copy(dir.path(), &start(Role::Voter), &config())
         .await
         .expect_err("would lower the commit");
@@ -725,7 +765,7 @@ async fn a_voter_commit_past_the_first_index_is_lowered_only_on_accepted_loss() 
         crate::raft_log::frame_store::saved_committed(dir.path())
             .expect("commit")
             .0,
-        9
+        Index::new(9)
     );
     assert!(building(dir.path()).expect("marker"));
 
@@ -738,7 +778,7 @@ async fn a_voter_commit_past_the_first_index_is_lowered_only_on_accepted_loss() 
         crate::raft_log::frame_store::saved_committed(dir.path())
             .expect("commit")
             .0,
-        8
+        Index::new(8)
     );
 }
 
@@ -789,7 +829,7 @@ async fn a_missing_kept_copy_leaves_the_voter_log_alone() {
     let last = held::read(dir.path(), "t", SPACING)
         .expect("held")
         .last_record;
-    assert_eq!(last.map(|(index, _)| index), Some(6));
+    assert_eq!(last.map(|(index, _)| index), Some(Index::new(6)));
 }
 
 /// A voter rebuilt from a kept copy whose own log is committed past the
@@ -800,7 +840,7 @@ async fn a_voters_own_commit_past_the_base_counts_when_rebuilt_from_a_kept_copy(
     log_of(kept.path(), 5).await;
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 7).await;
-    crate::raft_log::frame_store::store_committed(dir.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), Index::new(7), 2).expect("commit");
     let mut from_kept = start(Role::Voter);
     from_kept.kept = Some(kept.path().to_path_buf());
     start_copy(dir.path(), &from_kept, &config())
@@ -943,7 +983,10 @@ async fn a_voter_from_a_kept_copy_folds_from_its_snapshot() {
     let kept = tempfile::tempdir().expect("kept");
     log_of(kept.path(), 7).await;
     let snapshot = crate::raft_log::StoredSnapshot {
-        last: Some(crate::raft_log::SnapshotId { term: 1, index: 2 }),
+        last: Some(crate::raft_log::SnapshotId {
+            term: 1,
+            index: Index::new(2),
+        }),
         meta: bytes::Bytes::from_static(b"meta"),
         data: bytes::Bytes::from_static(b"kept state"),
     };
@@ -981,7 +1024,7 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
         .expect("first start");
     // The first append's gap, and the crash before its record.
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    log.open_gap(8, 8).await.expect("gap");
+    log.open_gap(Index::new(8), 8).await.expect("gap");
     super::spare_built(&log).await;
     // Close, not drop: the lock is let go when close returns, not before.
     log.close().await.expect("close");
@@ -1038,7 +1081,7 @@ async fn a_read_crosses_a_wide_re_form_gap() {
         .await
         .expect("first start");
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    log.open_gap(500, 500).await.expect("gap");
+    log.open_gap(Index::new(500), 500).await.expect("gap");
     super::spare_built(&log).await;
     // Close, not drop: the lock is let go when close returns, not before.
     log.close().await.expect("close");
@@ -1081,7 +1124,7 @@ async fn a_read_crosses_an_earlier_gap_below_a_later_purged_id() {
         .await
         .expect("first start");
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    log.open_gap(8, 8).await.expect("gap");
+    log.open_gap(Index::new(8), 8).await.expect("gap");
     super::spare_built(&log).await;
     // Close, not drop: the lock is let go when close returns, not before.
     log.close().await.expect("close");
@@ -1366,7 +1409,7 @@ async fn copy_kept_copies_a_frame_log_that_then_opens() {
         crate::raft_copy::commit_id::load(dir.path())
             .expect("commit")
             .0,
-        0,
+        Index::new(0),
         "the saved commit belongs to the log that was replaced"
     );
 }
@@ -1457,7 +1500,7 @@ impl crate::raft_copy::GapFold for CarriesEnd {
     > {
         Box::pin(async move {
             let end = log
-                .epoch_first_offset(base.map(|base| base.index), gap_end.index + 1)
+                .epoch_first_offset(base.map(|base| base.index), gap_end.index.next())
                 .map_err(std::io::Error::other)?
                 .expect("the base is held");
             Ok(crate::raft_log::StoredSnapshot {
@@ -1486,10 +1529,10 @@ async fn started_over_a_batch(dir: &Path) {
     };
     let generation = crate::raft_log::generation_of(1).expect("generation");
     let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
-    log.append_for_tests(0, vec![record(); 4], generation)
+    log.append_for_tests(Index::new(0), vec![record(); 4], generation)
         .await
         .expect("entries 0 to 3");
-    log.append_batch_for_tests(4, vec![record(), record()], generation)
+    log.append_batch_for_tests(Index::new(4), vec![record(), record()], generation)
         .await
         .expect("batch");
     log.close().await.expect("close");
@@ -1529,7 +1572,9 @@ async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
     append_flushed(&mut raft, &[normal(2, 8, "next")]).await;
     let on_voter = (
         raft.frame_store().index_at_offset(9).expect("at 9"),
-        raft.frame_store().next_offset_after(8).expect("end"),
+        raft.frame_store()
+            .next_offset_after(Index::new(8))
+            .expect("end"),
     );
     raft.frame_store().close().await.expect("close");
 
@@ -1543,10 +1588,12 @@ async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
     append_flushed(&mut raft, &[normal(2, 8, "next")]).await;
     let on_learner = (
         raft.frame_store().index_at_offset(9).expect("at 9"),
-        raft.frame_store().next_offset_after(8).expect("end"),
+        raft.frame_store()
+            .next_offset_after(Index::new(8))
+            .expect("end"),
     );
     raft.frame_store().close().await.expect("close");
-    assert_eq!(on_voter, (8, Some(10)));
+    assert_eq!(on_voter, (Index::new(8), Some(10)));
     assert_eq!(on_learner, on_voter);
 }
 
@@ -1568,7 +1615,7 @@ async fn a_re_formed_voter_over_the_marker_starts_the_epoch_switched() {
     let generation = crate::raft_log::generation_of(1).expect("generation");
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     log.append_for_tests(
-        0,
+        Index::new(0),
         vec![
             record(RecordMark::None),
             record(RecordMark::None),
@@ -1598,8 +1645,14 @@ async fn a_re_formed_voter_over_the_marker_starts_the_epoch_switched() {
     // The base ends at offset 5; the gap still reserves one offset per
     // index it skips, so entry 8 starts at 8 and, holding no record, takes
     // none.
-    assert_eq!(store.next_offset_after(8).expect("end"), Some(8));
-    assert_eq!(store.next_offset_after(9).expect("end"), Some(9));
+    assert_eq!(
+        store.next_offset_after(Index::new(8)).expect("end"),
+        Some(8)
+    );
+    assert_eq!(
+        store.next_offset_after(Index::new(9)).expect("end"),
+        Some(9)
+    );
     store.close().await.expect("close");
 }
 
@@ -1612,7 +1665,7 @@ async fn a_purged_id_that_disagrees_with_the_bases_end_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     started_over_a_batch(dir.path()).await;
     let generation = crate::raft_log::generation_of(1).expect("generation");
-    crate::raft_log::store_purged(dir.path(), 7, generation, 8, false).expect("purged");
+    crate::raft_log::store_purged(dir.path(), Index::new(7), generation, 8, false).expect("purged");
     let mut raft = raft_on(dir.path());
     let refused = crate::raft_log::tests::writes::append(&mut raft, &[normal(2, 8, "next")])
         .await

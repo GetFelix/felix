@@ -1,4 +1,5 @@
 use super::*;
+use felix_storage::log::Index;
 
 fn entry(term: u64, value: u64) -> Held {
     Held {
@@ -9,7 +10,10 @@ fn entry(term: u64, value: u64) -> Held {
 }
 
 fn flushed(term: u64, index: u64) -> Option<LogPoint> {
-    Some(LogPoint { term, index })
+    Some(LogPoint {
+        term,
+        index: Index::new(index),
+    })
 }
 
 /// b1 led term 1 and, cut off, flushed its own tail to 120. b2 leads term 2
@@ -163,7 +167,7 @@ fn a_follower_stopped_before_it_learns_a_commit_is_credited_with_it() {
                 let at = sim.at(member);
                 let flushed = at.runtime.status(&shard).and_then(|s| s.flushed);
                 member != leader
-                    && flushed.is_some_and(|point| point.index >= last)
+                    && flushed.is_some_and(|point| point.index >= Index::new(last))
                     && at
                         .engine
                         .read_bound(&shard)

@@ -1,47 +1,25 @@
-//! Where this crate turns a Raft index into a record offset and back.
+//! How the offset rule reads a replicated entry.
 //!
-//! An entry has an index and a record offset, and they are equal while every
-//! entry holds one record. An applied entry's offsets come from
-//! `commit::Commits`, which counts them with [`taken`]. Code that has the
-//! log asks it (`RaftStore::next_offset_after`). What else goes through
-//! here has only an index: a memory group, whose offsets are its indexes,
-//! and a conditional batch's refusal, which names the entry the leader's
-//! log ended at.
+//! Every mapping between an entry's index and its offsets lives in
+//! `felix_storage::log::position`; this only says how many records an
+//! applied entry holds, which takes the shard's own entry kinds. An applied
+//! entry's offsets come from `commit::Commits`, which counts them with
+//! [`taken`].
 
-use felix_storage::log::Offset;
+use felix_storage::log::position::offsets_taken;
 
 use super::commit::Holds;
 
 /// How many offsets an applied entry holding `holds` takes, `switched`
-/// when it is the offset-rule marker or comes after it. Below the marker
-/// every entry takes one; from it on an entry takes one per record it
-/// holds. The rule is a function of the log prefix, so every
-/// member counts the same offsets. See `docs/per-shard-raft.md`, "The
-/// offset rule".
+/// when it is the offset-rule marker or comes after it. The rule is a
+/// function of the log prefix, so every member counts the same offsets. See
+/// `docs/per-shard-raft.md`, "The offset rule".
 pub(crate) fn taken(holds: Holds, switched: bool) -> u64 {
-    match holds {
-        _ if !switched => 1,
+    let records = match holds {
         Holds::Record | Holds::Piece { .. } => 1,
         Holds::Nothing | Holds::Marker => 0,
-    }
-}
-
-/// The base offset of the entry at `index`.
-pub(crate) fn at(index: u64) -> Offset {
-    index
-}
-
-/// The offset after the entry at `index`: its next entry's base offset, and
-/// one past a read that must include it.
-pub(crate) fn after(index: u64) -> Offset {
-    index + 1
-}
-
-/// The base offset of the entry at `index` in a log that starts with no
-/// snapshot below it: a group's first entries, where the first offset is the
-/// first index.
-pub(crate) fn genesis_offset(index: u64) -> Offset {
-    index
+    };
+    offsets_taken(records, switched)
 }
 
 #[cfg(test)]
@@ -61,11 +39,5 @@ mod tests {
         assert_eq!(taken(piece, true), 1);
         assert_eq!(taken(Holds::Nothing, true), 0);
         assert_eq!(taken(Holds::Marker, true), 0);
-    }
-
-    #[test]
-    fn an_entry_takes_one_offset() {
-        assert_eq!(after(0), 1);
-        assert_eq!(after(41), 42);
     }
 }

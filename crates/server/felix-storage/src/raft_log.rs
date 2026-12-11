@@ -96,6 +96,7 @@ use self::store::Setup;
 use self::tail_cache::Tail;
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
+use crate::log::Index;
 use crate::log::{FsyncMode, Offset};
 #[cfg(doc)]
 use crate::log::{LogConfig, RecordMark, UNKNOWN_WRITER};
@@ -148,7 +149,7 @@ pub struct RaftLog<C, K, S: RaftStore = DiskLog> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogPoint {
     pub term: u64,
-    pub index: u64,
+    pub index: Index,
 }
 
 /// How far a Raft log has got since it was opened, by the last entry of
@@ -180,8 +181,8 @@ impl LogPositions {
 #[derive(Default)]
 struct Positions {
     sent: tokio::sync::watch::Sender<LogPositions>,
-    written: Queue<(u64, u64)>,
-    flushed: Queue<(u64, u64)>,
+    written: Queue<(u64, Index)>,
+    flushed: Queue<(u64, Index)>,
 }
 
 impl Positions {
@@ -234,7 +235,7 @@ struct Shared<K, S: RaftStore = DiskLog> {
     written_commit: bool,
     /// The copy's reservation (`raft-reserved`): no callback fires for an
     /// entry above it.
-    reserved: tokio::sync::Mutex<Option<u64>>,
+    reserved: tokio::sync::Mutex<Option<Index>>,
     /// The root's head-trim marker is known to be on disk.
     trim_marked: std::sync::atomic::AtomicBool,
     /// The root's record-headers marker is known to be on disk.
@@ -415,8 +416,10 @@ where
         // fsync mode. A copy written by a build that reserved only under
         // written commit can hold entries above it.
         let tail = log.tail_index_now();
-        if tail > 0 && reserved.is_none_or(|reserved| reserved < tail - 1) {
-            let next = (tail - 1).saturating_add(reserved::STEP);
+        if let Some(last) = tail.prev()
+            && reserved.is_none_or(|reserved| reserved < last)
+        {
+            let next = last.forward(reserved::STEP);
             // A blocking synced write, like the loads above: this
             // constructor is not async and runs once per open, before
             // the log takes any traffic.
@@ -531,18 +534,18 @@ where
 
     /// Waiters on [`LogPositions::written`], keyed by `(term, index)`, woken
     /// only once the position reaches their key.
-    pub fn written_waiters(&self) -> Waiters<(u64, u64)> {
+    pub fn written_waiters(&self) -> Waiters<(u64, Index)> {
         self.shared.positions.written.waiters()
     }
 
     /// Waiters on [`LogPositions::flushed`], as [`Self::written_waiters`].
-    pub fn flushed_waiters(&self) -> Waiters<(u64, u64)> {
+    pub fn flushed_waiters(&self) -> Waiters<(u64, Index)> {
         self.shared.positions.flushed.waiters()
     }
 
     /// The first index the log holds or will hold, read live: one past a
     /// purge that is hidden or on disk, else where the oldest segment starts.
-    pub fn first_index_reader(&self) -> Arc<dyn Fn() -> Offset + Send + Sync>
+    pub fn first_index_reader(&self) -> Arc<dyn Fn() -> Index + Send + Sync>
     where
         K: Send + Sync + 'static,
     {
@@ -647,7 +650,7 @@ where
 /// log has open.
 pub(crate) fn store_purged(
     dir: &std::path::Path,
-    index: Offset,
+    index: Index,
     generation: u64,
     end: Offset,
     switched: bool,
@@ -660,13 +663,13 @@ pub(crate) fn store_purged(
 
 /// The index the log in `dir` restarts at after its purged id, if one is
 /// saved.
-pub(crate) fn first_after_purged(dir: &std::path::Path) -> io::Result<Option<Offset>> {
-    Ok(purged::load(dir)?.map(|purged| purged.index + 1))
+pub(crate) fn first_after_purged(dir: &std::path::Path) -> io::Result<Option<Index>> {
+    Ok(purged::load(dir)?.map(|purged| purged.index.next()))
 }
 
 /// The purged index saved in `dir` and the offset after its entry. For a
 /// directory no log has open.
-pub(crate) fn purged_end(dir: &std::path::Path) -> io::Result<Option<(Offset, Offset)>> {
+pub(crate) fn purged_end(dir: &std::path::Path) -> io::Result<Option<(Index, Offset)>> {
     Ok(purged::load(dir)?.map(|purged| (purged.index, purged.end())))
 }
 
@@ -697,7 +700,7 @@ pub(crate) async fn last_point(
         return Ok(None);
     }
     let first = match purged {
-        Some(purged) => log.base_index().max(purged.index + 1),
+        Some(purged) => log.base_index().max(purged.index.next()),
         None => log.base_index(),
     };
     match log.last_writer().await.map_err(io::Error::other)? {
@@ -754,12 +757,12 @@ impl<K, S: RaftStore> Shared<K, S> {
 
     /// Raise the reservation, synced, to [`reserved::STEP`] past `index`
     /// unless it already covers `index`. Never lowered.
-    async fn reserve_through(&self, index: u64) -> io::Result<()> {
+    async fn reserve_through(&self, index: Index) -> io::Result<()> {
         let mut reserved = self.reserved.lock().await;
         if reserved.is_some_and(|reserved| reserved >= index) {
             return Ok(());
         }
-        let next = index.saturating_add(reserved::STEP);
+        let next = index.forward(reserved::STEP);
         let dir = self.dir().to_path_buf();
         felix_common::blocking::spawn(move || reserved::store(&dir, next))
             .await
@@ -772,14 +775,14 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// purged id, or where the oldest segment starts when nothing was
     /// purged, and never below an adopted base's end. Records below it are
     /// never read as entries.
-    fn first_index(&self) -> Offset {
+    fn first_index(&self) -> Index {
         let base = self.log.base_index();
         let bounds = self.bounds.lock();
         let first = match bounds.purged() {
-            Some(purged) => base.max(purged.index + 1),
+            Some(purged) => base.max(purged.index.next()),
             None => base,
         };
-        first.max(bounds.shown_from.unwrap_or(0))
+        first.max(bounds.shown_from.unwrap_or(Index::ZERO))
     }
 
     fn purged_id<C>(&self) -> io::Result<Option<LogIdOf<C>>>
@@ -797,12 +800,12 @@ impl<K, S: RaftStore> Shared<K, S> {
     }
 }
 
-fn log_id<C>(term: u64, index: Offset) -> LogIdOf<C>
+fn log_id<C>(term: u64, index: Index) -> LogIdOf<C>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
 {
-    LogIdOf::<C>::new(CommittedLeaderIdOf::<C>::from(term), index)
+    LogIdOf::<C>::new(CommittedLeaderIdOf::<C>::from(term), index.get())
 }
 
 /// The generation that stands for `term`, in a record header and in the
@@ -821,7 +824,7 @@ pub fn term_of_generation(generation: u64) -> Option<u64> {
 }
 
 /// The term of the entry at `index`, from the generation in its header.
-fn term_of(generation: u64, index: u64) -> io::Result<u64> {
+fn term_of(generation: u64, index: Index) -> io::Result<u64> {
     term_of_generation(generation).ok_or_else(|| {
         invalid(format!(
             "the writer of the entry at index {index} is unknown, so it has no term"
@@ -829,12 +832,10 @@ fn term_of(generation: u64, index: u64) -> io::Result<u64> {
     })
 }
 
-fn term_at(writer: WriterAt, offset: Offset) -> io::Result<u64> {
+fn term_at(writer: WriterAt, index: Index) -> io::Result<u64> {
     match writer {
-        WriterAt::Absent => Err(invalid(format!(
-            "the log holds no record at offset {offset}"
-        ))),
-        WriterAt::Generation(generation) => term_of(generation, offset),
+        WriterAt::Absent => Err(invalid(format!("the log holds no entry at index {index}"))),
+        WriterAt::Generation(generation) => term_of(generation, index),
     }
 }
 

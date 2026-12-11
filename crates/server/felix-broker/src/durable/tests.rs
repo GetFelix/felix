@@ -385,7 +385,7 @@ mod frames {
             record("b", RecordMark::None),
         ];
         frames
-            .append_for_tests(0, records, 1)
+            .append_for_tests(felix_storage::log::Index::ZERO, records, 1)
             .await
             .expect("append");
         StreamLog::from_frames(frames)

@@ -15,6 +15,7 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 
 use super::codec::record_from_entry;
 use super::{EntryCodec, LogTypes, generation_of, invalid, log_id, term_of};
+use crate::log::Index;
 use crate::log::{
     AppendRecord, BatchPiece, CondPiece, LogRecord, Offset, ProducerBatch, RecordMark,
 };
@@ -48,7 +49,7 @@ where
     frame_from_record(
         record,
         generation,
-        entry.log_id.index,
+        Index::new(entry.log_id.index),
         base_offset,
         switched,
     )
@@ -60,7 +61,7 @@ where
 pub(crate) fn frame_from_record(
     record: AppendRecord,
     generation: u64,
-    index: u64,
+    index: Index,
     base_offset: Offset,
     rule: bool,
 ) -> io::Result<Frame> {
@@ -92,7 +93,7 @@ pub(crate) fn frame_from_record(
 pub(crate) fn frame_ref(
     record: &AppendRecord,
     generation: u64,
-    index: u64,
+    index: Index,
     base_offset: Offset,
     rule: bool,
 ) -> io::Result<FrameRef<'_>> {
@@ -120,7 +121,7 @@ pub(crate) fn frame_ref(
 
 /// The kind of frame `record` goes in, and whether the frame holds it as a
 /// record rather than as an opaque body.
-fn kind_of(record: &AppendRecord, index: u64) -> io::Result<(FrameKind, bool)> {
+fn kind_of(record: &AppendRecord, index: Index) -> io::Result<(FrameKind, bool)> {
     let opaque = |kind| -> io::Result<(FrameKind, bool)> {
         if record.publisher.is_some() || record.headers.is_some() {
             return Err(invalid(format!(
@@ -187,7 +188,7 @@ fn kind_of(record: &AppendRecord, index: u64) -> io::Result<(FrameKind, bool)> {
 
 /// The entry `frame` holds. `first_index` is the log's first index: a frame
 /// below it was purged and is never an entry.
-pub fn entry_from_frame<C, K>(codec: &K, frame: Frame, first_index: u64) -> io::Result<C::Entry>
+pub fn entry_from_frame<C, K>(codec: &K, frame: Frame, first_index: Index) -> io::Result<C::Entry>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
@@ -307,7 +308,7 @@ pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
 fn record_of(
     kind: FrameKind,
     body: FrameBody,
-    index: u64,
+    index: Index,
     offset: Offset,
     generation: u64,
 ) -> io::Result<LogRecord> {

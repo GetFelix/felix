@@ -1,6 +1,7 @@
 //! [`MetadataStore::open`]: the order it does things in, what it refuses
 //! and repairs, and the purge and append rules its log runs with.
 
+use crate::log::Index;
 use openraft::StorageError;
 use openraft::storage::RaftLogReader;
 use openraft::testing::log::{StoreBuilder, Suite};
@@ -34,7 +35,10 @@ fn entries(from: u64, to: u64) -> Vec<TestEntry> {
 
 fn snapshot(index: u64) -> StoredSnapshot {
     StoredSnapshot {
-        last: Some(SnapshotId { term: 1, index }),
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(index),
+        }),
         meta: bytes::Bytes::from_static(b"meta"),
         data: bytes::Bytes::from(format!("state through {index}")),
     }

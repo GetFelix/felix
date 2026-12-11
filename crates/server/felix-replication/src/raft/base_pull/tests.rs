@@ -1,3 +1,4 @@
+use felix_storage::log::Index;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -508,7 +509,9 @@ async fn a_chunk_names_where_its_first_entry_starts() {
     };
     let disk = FrameStore::open(dir.path(), "t/ns/orders/0", FrameStoreConfig::from(&config))
         .expect("open");
-    disk.reset_to_at_for_tests(1, 5).await.expect("reset");
+    disk.reset_to_at_for_tests(Index::new(1), 5)
+        .await
+        .expect("reset");
     let mut raft =
         RaftLog::on_frames(disk.clone(), ShardCodec, TailBudget::process()).expect("raft log");
     let entries: Vec<_> = (1..10).map(|index| record(index, b"r")).collect();
@@ -518,7 +521,10 @@ async fn a_chunk_names_where_its_first_entry_starts() {
         .expect("append");
     rx.await.expect("callback").expect("flush");
     let mut reader = raft.reader();
-    let start_of = |index| disk.start_of(index).map_err(|err| err.to_string());
+    let start_of = |index: u64| {
+        disk.start_of(Index::new(index))
+            .map_err(|err| err.to_string())
+    };
     let chunk = serve(&mut reader, |_| 0, start_of, base(), 2, u32::MAX, 2)
         .await
         .expect("served");
@@ -569,7 +575,7 @@ async fn a_learner_stages_a_switched_base_at_the_voters_offsets() {
         .expect("open staged");
     for index in 1..=7 {
         assert_eq!(
-            staged.start_of(index).expect("read"),
+            staged.start_of(Index::new(index)).expect("read"),
             Some(voter_starts(index)),
             "entry {index}"
         );
