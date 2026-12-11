@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797016567959,
+  "lastUpdate": 1797017100084,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84708,6 +84708,58 @@ window.BENCHMARK_DATA = {
             "range": "41788.90",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1127524.92\nmean: 1133640.39\nstdev: 41788.90\ncv: 3.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c6c3ec3acedf1c7e358ad080e0a1a706ce775468",
+          "message": "Every in-memory write goes through a memory group (#3361 step 2) (#3798)\n\n* quic::serve runs in-memory streams as memory groups (#3361 step 2, part 1)\n\nThe single-node serve() entry built a bare stream engine with no Raft, so\nits in-memory publishes took the groupless direct path that no broker\nstarted through node.rs uses. When the broker keeps no logs of its own,\nserve() now starts the memory-only engine a diskless standalone broker\nruns. A broker given durable storage, counters or a cache log keeps the\nbare engine until those fixtures move onto real engines.\n\n* Every in-memory write goes through a memory group (#3361 step 2, part 2)\n\nThe last in-memory write path that bypassed a memory group is gone. A\nwrite that finds no group on the broker is refused with nothing written,\ninstead of being appended directly and checked only against the lease.\n\n- MemoryTurn always holds the group's write; its fence fallback, the\n  quorum wait on the groupless path and finish_claimed are deleted.\n- A memory-only broker sets its lease before the feed is spawned\n  (standalone::begin), so a publish that arrives first is not refused.\n- Test fixtures that relied on the groupless path now run on memory\n  groups; the test for the deleted fence answer and its hook are removed.\n- Docs: line citations updated, and semantics.md no longer describes a\n  broker without memory groups.\n\n* Mark the groupless removal as spec-unaffected\n\nSpec-Unaffected: removes the groupless in-memory write path, which no model describes; a write on a memory group keeps the admission and answer check FelixRaftReplace models.",
+          "timestamp": "2026-12-11T19:17:21Z",
+          "tree_id": "3de58c072f4993f1949e70a19216196d604e1413",
+          "url": "https://github.com/GetFelix/felix/commit/c6c3ec3acedf1c7e358ad080e0a1a706ce775468"
+        },
+        "date": 1797017099150,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 422196.05,
+            "range": "11862.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 422196.05\nmean: 421987.88\nstdev: 11862.15\ncv: 2.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 422196.05,
+            "range": "11862.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 422196.05\nmean: 421987.88\nstdev: 11862.15\ncv: 2.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 96089.35,
+            "range": "681.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 96089.35\nmean: 96260.61\nstdev: 681.52\ncv: 0.71%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 960893.52,
+            "range": "6815.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 960893.52\nmean: 962606.08\nstdev: 6815.20\ncv: 0.71%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
