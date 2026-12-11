@@ -47,38 +47,6 @@ fn a_joiner_lacking_an_enabled_feature_is_refused() {
 }
 
 #[test]
-fn a_joiner_reading_by_lease_is_told_to_unset_it() {
-    let refused = admit(
-        &set(&["lease_free_reads"]),
-        &at("c", NodeLifecycle::Live, &["majority_ack"]),
-    );
-    assert!(
-        matches!(&refused, Err(StoreError::Conflict(message))
-            if message.contains("unset FELIX_QUORUM_READS") && message.contains("restart the broker")),
-        "{refused:?}"
-    );
-    let other = admit(&set(&["x"]), &at("c", NodeLifecycle::Live, &[]));
-    assert!(
-        matches!(&other, Err(StoreError::Conflict(message)) if !message.contains("FELIX_QUORUM_READS")),
-        "{other:?}"
-    );
-}
-
-#[test]
-fn a_joiner_without_the_fence_is_told_to_unset_it() {
-    let refused = admit(
-        &set(&["generation_start", "majority_ack"]),
-        &at("c", NodeLifecycle::Live, &["generation_start"]),
-    );
-    assert!(
-        matches!(&refused, Err(StoreError::Conflict(message))
-            if message.contains("unset FELIX_INTERNAL_FENCE")
-                && !message.contains("FELIX_QUORUM_READS")),
-        "{refused:?}"
-    );
-}
-
-#[test]
 fn nothing_is_refused_before_a_finalize() {
     assert!(admit(&set(&[]), &at("c", NodeLifecycle::Live, &[])).is_ok());
 }
@@ -143,6 +111,18 @@ fn a_new_cluster_leaves_publisher_principal_to_the_operator() {
         NEW_CLUSTER.len() + 1,
         felix_common::fleet::IMPLEMENTED.len()
     );
+}
+
+/// What only a new cluster finalizes is what a broker does not turn on by
+/// itself: a broker on a restored store must not relax before the control
+/// plane, or the operator, says so.
+#[test]
+fn only_a_new_cluster_finalizes_what_brokers_leave_off_until_told() {
+    let not_baseline: Vec<_> = NEW_CLUSTER
+        .iter()
+        .filter(|feature| !felix_common::fleet::BASELINE.contains(feature))
+        .collect();
+    assert_eq!(not_baseline, ONLY_WHEN_NEW.iter().collect::<Vec<_>>());
 }
 
 /// `finalize_in_order` skips the election gate, which only the election
@@ -490,6 +470,15 @@ fn new_cluster_names() -> BTreeSet<String> {
         .collect()
 }
 
+/// What a cluster that is not new finalizes itself: everything but the
+/// written commit, which keeps its Raft logs fsyncing until an operator
+/// finalizes it.
+fn not_new_names() -> BTreeSet<String> {
+    let mut names = new_cluster_names();
+    names.remove(felix_common::fleet::RAFT_WRITTEN_COMMIT.name());
+    names
+}
+
 /// **Streams created before the first broker do not make a cluster old.**
 /// The first registration answers with the whole new-cluster set, including
 /// `raft_written_commit`, even when placement puts the stream's shard on the
@@ -612,9 +601,10 @@ async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
 
 /// **A restored store is not new**, though its backup named no broker and
 /// no placement: brokers that ran after the backup hold data it does not
-/// know of.
+/// know of. It finalizes the baseline, but its Raft logs keep fsyncing on
+/// every commit until an operator finalizes the written commit.
 #[tokio::test]
-async fn a_restored_store_is_not_new() {
+async fn a_restored_store_keeps_fsync_until_the_operator_finalizes() {
     let store = memory();
     seed_job(store.as_ref()).await;
     let backup = store.export_state().await;
@@ -625,20 +615,28 @@ async fn a_restored_store_is_not_new() {
         .expect("an operator's restore");
 
     let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
+    assert_eq!(enabled, not_new_names());
+
+    let enabled = shared
+        .finalize_fleet_feature(felix_common::fleet::RAFT_WRITTEN_COMMIT.name())
+        .await
+        .expect("the operator's finalize");
+    assert_eq!(enabled, new_cluster_names());
 }
 
 /// **A store that ever placed a shard is not new**, even once the shard,
-/// its stream and the broker's record are gone: that broker, here one that
-/// predates every feature, may still hold the shard's data and come back.
+/// its stream and the broker's record are gone: that broker may still hold
+/// the shard's data, written under fsync, and come back.
 #[tokio::test]
 async fn a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new() {
     let store = memory();
     seed_job(store.as_ref()).await;
     let shared = Arc::clone(&store) as Shared;
 
-    let enabled = register(&shared, node("broker-old", 7000), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
+    shared
+        .register_node(current("broker-old", 7000))
+        .await
+        .expect("register");
     shared
         .put_shard_assignment(crate::store::contract::shards::assignment(0, "broker-old"))
         .await
@@ -661,7 +659,7 @@ async fn a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new() {
 
     assert!(!never_placed(shared.as_ref()).await.expect("placed"));
     let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
+    assert_eq!(enabled, not_new_names());
 }
 
 /// **A broker that registered before and expired is not new** when it comes
@@ -681,19 +679,5 @@ async fn a_broker_that_registers_again_is_not_new() {
         .expect("expired");
 
     let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
-}
-
-/// **An older broker registering first keeps what it lacks off**, streams
-/// or not, and a current broker after it does not turn them on over it.
-#[tokio::test]
-async fn an_older_first_broker_keeps_a_seeded_cluster_unfinalized() {
-    let store = memory();
-    seed_job(store.as_ref()).await;
-    let shared = Arc::clone(&store) as Shared;
-
-    let enabled = register(&shared, node("broker-old", 7000), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
-    let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
+    assert_eq!(enabled, not_new_names());
 }

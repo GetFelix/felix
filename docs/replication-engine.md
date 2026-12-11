@@ -1301,8 +1301,7 @@ different points after a failover.
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard
    (`shards/engine/local.rs:115` `committed_bound`, `:135` `confirm_read`,
-   `serving/forward/owner.rs:610`). `FELIX_QUORUM_READS` is described in the
-   environment variable reference.
+   `serving/forward/owner.rs:610`).
 2. **One delivery rule.** Readers receive only committed records, on
    `Leader` streams as well as `Quorum` ones, through every read path. A
    `Leader` publisher is still acknowledged as soon as the leader has the

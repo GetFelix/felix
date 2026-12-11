@@ -44,8 +44,9 @@ async fn pass(member: &Member) {
 }
 
 /// **A member the pass reaches before registration answers opens in the
-/// broker's own mode once it has.** Opened at once it would read the
-/// feature as off and fsync on commit until it next opened.
+/// broker's own mode once it has.** The written commit is not in the 0.8
+/// baseline, so opened at once it would read it as off and fsync on commit
+/// until it next opened.
 #[tokio::test]
 async fn a_member_reached_before_the_fleet_is_known_opens_in_the_configured_mode() {
     let net = Arc::new(Loopback::default());
@@ -84,16 +85,18 @@ async fn a_start_that_votes_unchecked_opens_at_once_and_strict() {
     assert!(EngineShards::shutdown(&*member.shards).await);
 }
 
-/// **A fleet seeded from the saved view with every feature the open reads
-/// decided opens at once**; one that leaves a feature undecided waits.
+/// **A fleet seeded from the saved view with the written commit opens at
+/// once**; one without it waits, since only the written commit is outside
+/// the 0.8 baseline among what the open reads.
 #[test]
 fn a_seeded_fleet_waits_only_for_what_it_cannot_decide() {
     use super::super::fleet_wait::decided;
     let reported = FleetGate::for_this_build().reported();
-    let both = [fleet::RAFT_WRITTEN_COMMIT, fleet::RAFT_ALONE_REFORM].map(|f| f.name());
-    assert!(decided(FleetGate::seeded(reported.clone(), both).view()));
-    let one = [fleet::RAFT_WRITTEN_COMMIT.name()];
-    assert!(!decided(FleetGate::seeded(reported, one).view()));
+    assert!(!decided(FleetGate::for_this_build().view()));
+    let written = [fleet::RAFT_WRITTEN_COMMIT.name()];
+    assert!(decided(FleetGate::seeded(reported.clone(), written).view()));
+    let none: [&str; 0] = [];
+    assert!(!decided(FleetGate::seeded(reported, none).view()));
     // A feature this broker does not report is never enabled here.
     assert!(decided(FleetGate::new(Vec::<String>::new()).view()));
 }

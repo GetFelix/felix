@@ -1,0 +1,1 @@
+- `FELIX_QUORUM_READS` is retired. Every `Quorum` read on a Raft shard confirms leadership with a read-index round whatever it says, so `lease` only kept a broker from reporting `lease_free_reads`, which the 0.8 baseline now requires. A broker that finds it set warns at start that nothing reads it (#3362).

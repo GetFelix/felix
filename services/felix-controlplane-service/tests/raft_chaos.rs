@@ -703,6 +703,16 @@ fn the_group_survives_restart_kill_freeze_and_wipe_without_losing_a_write() {
     // The import committed on the leader; this member may be a follower
     // that has not applied it yet. A real broker retries registration with
     // backoff — do the same, briefly.
+    let registration = serde_json::json!({
+        "node_id": "broker-1",
+        "advertise_addr": "10.0.0.4:7000",
+        "region": "local",
+        "features": felix_common::fleet::BASELINE
+            .iter()
+            .map(|feature| feature.name())
+            .collect::<Vec<_>>(),
+    })
+    .to_string();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let (status, register_body) = http(
@@ -710,9 +720,7 @@ fn the_group_survives_restart_kill_freeze_and_wipe_without_losing_a_write() {
             "POST",
             "/v1/nodes",
             Some(&bearer),
-            Some(
-                br#"{"node_id": "broker-1", "advertise_addr": "10.0.0.4:7000", "region": "local"}"#,
-            ),
+            Some(registration.as_bytes()),
         )
         .expect("register");
         if status == 200 {

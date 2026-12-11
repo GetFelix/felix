@@ -121,7 +121,6 @@ async fn a_connection_flood_does_not_slow_quic_publishes_on_a_raft_shard() -> Re
             ..Default::default()
         },
         felix_cluster::StreamSpec::new("orders", 1),
-        false,
     )
     .await;
     let node = shard.cluster.node(&shard.node).expect("the broker");
