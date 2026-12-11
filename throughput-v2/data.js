@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797007490625,
+  "lastUpdate": 1797008899028,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84604,6 +84604,58 @@ window.BENCHMARK_DATA = {
             "range": "12756.14",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 718164.53\nmean: 715808.82\nstdev: 12756.14\ncv: 1.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "af0895aae72f6f438863cccb0300f0a8544d1d3e",
+          "message": "Fleet baseline (#3362): finalize the 0.8 baseline on every cluster; keep fsync on restored clusters (#3797)\n\n* WIP fleet baseline (#3362), untested\n\n* WIP fleet baseline (#3362): control plane finalizes the baseline on every cluster\n\nUntested as a whole. Pending Gabriel's call on restored clusters'\nfsync behaviour.\n\n* fleet baseline (#3362): a cluster that is not new keeps fsync until the operator finalizes\n\nraft_written_commit relaxes how often Raft logs fsync, so it leaves the\n0.8 baseline. The control plane still finalizes the rest of the baseline\non every cluster, and finalizes the written commit only on a new one: a\nrestored store, one that placed a shard, or one whose brokers registered\nbefore keeps fsyncing on every Raft commit until an operator finalizes it.\n\nA broker's members wait for its registration to say whether the written\ncommit is on, as before.",
+          "timestamp": "2026-12-11T17:01:29Z",
+          "tree_id": "1a0ecab1f6cb58d75fdd9ab1e049a73ac0609bee",
+          "url": "https://github.com/GetFelix/felix/commit/af0895aae72f6f438863cccb0300f0a8544d1d3e"
+        },
+        "date": 1797008897779,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 362749.77,
+            "range": "6651.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 362749.77\nmean: 363844.40\nstdev: 6651.96\ncv: 1.83%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 362749.77,
+            "range": "6651.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 362749.77\nmean: 363844.40\nstdev: 6651.96\ncv: 1.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84447.32,
+            "range": "850.92",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84447.32\nmean: 84653.25\nstdev: 850.92\ncv: 1.01%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 844473.21,
+            "range": "8509.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 844473.21\nmean: 846532.52\nstdev: 8509.24\ncv: 1.01%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
