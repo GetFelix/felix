@@ -12,6 +12,8 @@
 # a named configuration not registered below must pass. The CI workflow's
 # manual dispatch takes such a list, for the runs too long for every PR.
 # `TLC_WORKERS=4` caps TLC's worker threads; the default is one per core.
+# A check whose state count stops moving for `TLC_STALL_SECONDS` (default 600)
+# is failed with a thread dump rather than left to the job's timeout.
 # `TLA_SHARD=1/3` checks the second of three shards, balanced by the time each
 # configuration takes (`weights` below), so CI can split the set across
 # parallel jobs. `TLA_QUICK=1` checks only the shorter ones (see below).
@@ -146,8 +148,18 @@ tlc() {
   # The JVM default heap is a quarter of RAM; big placement configurations slow about 3x once it fills.
   local status=0
   if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
-    (cd "$SPEC_DIR" && ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar "../../$JAR" \
-      -metadir "$scratch" "${flags[@]}") || status=$?
+    (cd "$SPEC_DIR" && exec ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar "../../$JAR" \
+      -metadir "$scratch" "${flags[@]}") &
+    local pid=$! watch=""
+    if [ "$mode" != simulate ]; then
+      watch_progress "$pid" "$LOG_DIR/$cfg.out" >/dev/null 2>&1 &
+      watch=$!
+    fi
+    wait "$pid" || status=$?
+    if [ -n "$watch" ]; then
+      kill "$watch" 2>/dev/null || true
+      wait "$watch" 2>/dev/null || true
+    fi
   elif engine="$(scripts/container_engine.sh)" && [ -n "$engine" ]; then
     "$engine" run --rm \
       -v "$PWD/$SPEC_DIR:/spec" -v "$PWD/$JAR:/tla2tools.jar" -v "$scratch:/scratch" \
@@ -160,6 +172,42 @@ tlc() {
   # The larger configurations leave gigabytes in it, one run after another.
   rm -rf "$scratch"
   return "$status"
+}
+
+# Stop TLC, the JVM at `pid`, once its distinct state count has not moved for
+# TLC_STALL_SECONDS (default 600) with states still queued. A stuck JVM keeps
+# printing the same progress line until the job's timeout, which shows nothing
+# of why, so the thread dump and heap go to `<out>.stall` first. Any other line
+# TLC prints, such as the start of a liveness check, counts as progress.
+watch_progress() {
+  local pid="$1" out="$2" stall="${TLC_STALL_SECONDS:-600}" poll="${TLC_STALL_POLL:-30}"
+  local seen="" since=$SECONDS now last queued
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$poll"
+    last="$(grep '^Progress' "$out" 2>/dev/null | tail -1 || true)"
+    now="$(grep -vc '^Progress' "$out" 2>/dev/null || true)|$(sed -nE 's/.* ([0-9,]+) distinct states found.*/\1/p' <<<"$last")"
+    queued="$(sed -nE 's/.* ([0-9,]+) states left on queue.*/\1/p' <<<"$last" | tr -d ,)"
+    if [ "$now" != "$seen" ]; then
+      seen="$now"
+      since=$SECONDS
+      continue
+    fi
+    if [ "${queued:-0}" -gt 0 ] && [ $((SECONDS - since)) -ge "$stall" ]; then
+      {
+        echo "no new states for $((SECONDS - since))s with $queued queued: $last"
+        if command -v jcmd >/dev/null 2>&1; then
+          jcmd "$pid" Thread.print 2>&1 || true
+          jcmd "$pid" GC.heap_info 2>&1 || true
+        else
+          echo "(no jcmd on PATH, so no thread dump)"
+        fi
+      } >"$out.stall"
+      kill "$pid" 2>/dev/null || true
+      sleep 10
+      kill -9 "$pid" 2>/dev/null || true
+      return
+    fi
+  done
 }
 
 # Each configuration and what it must do. `pass`, or `violates <Invariant>`.
@@ -1601,6 +1649,7 @@ for entry in "${selected[@]}"; do
   # limit still shows how far it got.
   log="$LOG_DIR/$cfg.out"
   mkdir -p "$LOG_DIR"
+  rm -f "$log.stall"
   if tlc "$cfg" ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" \
     | awk '/^Progress|^Finished computing initial states|^Running Random Simulation/ { print "   " $0; fflush() }'; then
     status=0
@@ -1615,6 +1664,13 @@ for entry in "${selected[@]}"; do
   # How often each action fired, from the report TLC prints at the end.
   if [ -n "${TLA_COVERAGE:-}" ]; then
     echo "$output" | grep -E '^<[A-Za-z0-9_]+ line' | tail -n 80 || true
+  fi
+  if [ -f "$log.stall" ]; then
+    echo "   FAIL: TLC stopped making progress"
+    cat "$log.stall"
+    echo "$output" | tail -40
+    failed=1
+    continue
   fi
   # A walk that ran out its budget without a violation is a clean run.
   clean=0

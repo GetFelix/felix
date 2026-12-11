@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for `scripts/check_tla.sh --affected`, the list of configurations a
 # pull request model-checks. Each case commits a change in a scratch repo
-# holding this script, ci.yml and stub specs, and compares the list. No TLC.
+# holding this script, ci.yml and stub specs, and compares the list. The last
+# cases run the stall watchdog against a stand-in JVM. No TLC.
 set -euo pipefail
 
 src="$(cd "$(dirname "$0")/.." && pwd)"
@@ -191,6 +192,45 @@ check "other job in ci.yml" "$(footer 0 0)"
 
 echo 'More prose.' >>"$work/docs/formal/README.md"
 check "README only" "$(footer 0 0)"
+
+# The stall watchdog, against a stand-in JVM that prints TLC's progress lines.
+# FAKE_TLC=stuck repeats one count with states queued, as a hung TLC does;
+# FAKE_TLC=slow finds a new state on every line and then finishes.
+mkdir -p "$work/bin" "$work/target/tla"
+touch "$work/target/tla/tla2tools-v1.7.4.jar"
+cat >"$work/bin/java" <<'JAVA'
+#!/usr/bin/env bash
+if [ "${1:-}" = -version ]; then exit 0; fi
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  n=$i
+  if [ "$FAKE_TLC" = stuck ]; then n=1; fi
+  echo "Progress($i) at now: $((n * 10)) states generated (0 s/min), $n distinct states found (0 ds/min), 3 states left on queue."
+  sleep 0.5
+done
+echo "Model checking completed. No error has been found."
+echo "Finished in 6s at (now)"
+JAVA
+printf '#!/usr/bin/env bash\necho "thread dump of $1: $2"\n' >"$work/bin/jcmd"
+chmod +x "$work/bin/java" "$work/bin/jcmd"
+echo 'EXTENDS Naturals' >"$work/docs/formal/Stub.tla"
+echo 'CONSTANTS N = 1' >"$work/docs/formal/Stub.cfg"
+watchdog() {
+  local name="$1" fake="$2" want="$3" got status=0
+  got="$(cd "$work" && FAKE_TLC="$fake" TLC_STALL_SECONDS=2 TLC_STALL_POLL=1 PATH="$work/bin:$PATH" \
+    scripts/check_tla.sh Stub 2>&1)" || status=$?
+  if [ "$want" = stalls ] && [ "$status" -ne 0 ] && grep -q "TLC stopped making progress" <<<"$got" \
+    && grep -q "thread dump of [0-9]*: Thread.print" <<<"$got"; then
+    echo "ok   $name"
+  elif [ "$want" = passes ] && [ "$status" -eq 0 ]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name (exit $status)"
+    tail -20 <<<"$got"
+    failed=1
+  fi
+}
+watchdog "a stuck TLC is dumped and failed" stuck stalls
+watchdog "a TLC still finding states is left to finish" slow passes
 
 if [ "$failed" -ne 0 ]; then
   echo "check_tla.sh --affected tests failed"
