@@ -1,3 +1,4 @@
+use crate::log::Index;
 use tempfile::tempdir;
 
 use super::*;
@@ -98,7 +99,10 @@ fn a_frame_that_does_not_follow_is_refused_and_nothing_is_written() {
     writer
         .append(&[blank(6, 12), data(7, 12, 1)])
         .expect("follows");
-    assert_eq!((writer.next_index(), writer.next_offset()), (8, 13));
+    assert_eq!(
+        (writer.next_index(), writer.next_offset()),
+        (Index::new(8), 13)
+    );
 }
 
 #[test]
@@ -125,7 +129,7 @@ fn reopening_after_a_torn_batch_cuts_it_and_appends_after_the_last_whole_one() {
 
     let scan = rescan(&path);
     assert_eq!(scan.torn_tail.as_ref().expect("torn").position, whole);
-    assert_eq!((scan.next_index, scan.next_offset), (4, 5));
+    assert_eq!((scan.next_index, scan.next_offset), (Index::new(4), 5));
     let mut writer = FrameWriter::reopen(&path, &index_path, scan).expect("reopen");
     assert_eq!(std::fs::metadata(&path).expect("meta").len(), whole);
 
@@ -136,7 +140,7 @@ fn reopening_after_a_torn_batch_cuts_it_and_appends_after_the_last_whole_one() {
     assert!(scan.torn_tail.is_none());
     assert_eq!(
         (scan.frame_count, scan.next_index, scan.next_offset),
-        (4, 5, 7)
+        (4, Index::new(5), 7)
     );
     assert_eq!(scan.valid_bytes, writer.size_bytes());
     assert_eq!(

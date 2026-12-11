@@ -2,6 +2,7 @@
 //! and resolves.
 
 use super::*;
+use crate::log::Index;
 use crate::log::{AppendOnlyLog, CondPiece, conditional};
 
 async fn write(store: &FrameStore, first: u64, marks: &[RecordMark]) {
@@ -20,7 +21,7 @@ async fn write(store: &FrameStore, first: u64, marks: &[RecordMark]) {
         start_offset: 0,
     }]);
     let appended = store
-        .append_pending_at_timed(first, records, writers, None)
+        .append_pending_at_timed(Index::new(first), records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append");
@@ -40,7 +41,10 @@ async fn a_client_read_skips_trims_and_stops_at_the_floor() {
     put(&store, 0, 4).await;
     write(&store, 4, &[RecordMark::Trim { floor: 2 }]).await;
     put(&store, 5, 2).await;
-    store.save_committed(6, 1).await.expect("commit");
+    store
+        .save_committed(Index::new(6), 1)
+        .await
+        .expect("commit");
     RaftStore::sync(&store).await.expect("sync");
 
     let page = AppendOnlyLog::read_range(
@@ -135,7 +139,7 @@ async fn a_stream_write_or_cut_is_refused() {
     put(&store, 0, 2).await;
     assert!(AppendOnlyLog::append(&store, &[]).await.is_err());
     assert!(AppendOnlyLog::truncate(&store, 1).await.is_err());
-    assert_eq!(store.tail_index_now(), 2);
+    assert_eq!(store.tail_index_now(), Index::new(2));
 }
 
 /// **A batch entry reopens and reads back record by record.** One entry
@@ -157,13 +161,19 @@ async fn a_batch_entry_reopens_and_reads_from_inside_it() {
         })
         .collect();
     store
-        .append_batch_for_tests(2, batch, 1)
+        .append_batch_for_tests(Index::new(2), batch, 1)
         .await
         .expect("batch");
-    store.save_committed(2, 1).await.expect("commit");
+    store
+        .save_committed(Index::new(2), 1)
+        .await
+        .expect("commit");
     RaftStore::sync(&store).await.expect("sync");
     let store = reopen(dir.path(), store).await;
-    assert_eq!(store.next_offset_after(2).expect("offset"), Some(5));
+    assert_eq!(
+        store.next_offset_after(Index::new(2)).expect("offset"),
+        Some(5)
+    );
 
     let page = AppendOnlyLog::read_range(
         &store,

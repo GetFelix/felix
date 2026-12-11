@@ -1,6 +1,7 @@
 //! A re-form epoch's offsets, which the log derives from where its base ends.
 
 use super::*;
+use crate::log::Index;
 
 fn records(count: usize) -> Vec<AppendRecord> {
     (0..count)
@@ -25,27 +26,42 @@ fn records(count: usize) -> Vec<AppendRecord> {
 async fn an_epoch_starts_at_its_bases_end_offset_across_reopens() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    store.reset_to_at_for_tests(4, 3).await.expect("reset");
     store
-        .append_for_tests(4, records(4), 1)
+        .reset_to_at_for_tests(Index::new(4), 3)
+        .await
+        .expect("reset");
+    store
+        .append_for_tests(Index::new(4), records(4), 1)
         .await
         .expect("base");
     store.close().await.expect("close");
-    FrameStore::re_form_for_tests(dir.path(), 7, 7, 20).expect("re-form");
+    FrameStore::re_form_for_tests(dir.path(), Index::new(7), 7, Index::new(20)).expect("re-form");
 
     // Reopened before the epoch opens: it waits at the base's end.
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    store.open_epoch_for_tests(20).await.expect("epoch start");
     store
-        .append_for_tests(20, records(1), 2)
+        .open_epoch_for_tests(Index::new(20))
+        .await
+        .expect("epoch start");
+    store
+        .append_for_tests(Index::new(20), records(1), 2)
         .await
         .expect("epoch");
-    assert_eq!(store.next_offset_after(20).expect("read"), Some(21));
+    assert_eq!(
+        store.next_offset_after(Index::new(20)).expect("read"),
+        Some(21)
+    );
     store.close().await.expect("close");
 
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    assert_eq!(store.next_offset_after(6).expect("base"), Some(6));
-    assert_eq!(store.index_at_offset(20).expect("at 20"), 20);
-    assert_eq!(store.next_offset_after(20).expect("read"), Some(21));
+    assert_eq!(
+        store.next_offset_after(Index::new(6)).expect("base"),
+        Some(6)
+    );
+    assert_eq!(store.index_at_offset(20).expect("at 20"), Index::new(20));
+    assert_eq!(
+        store.next_offset_after(Index::new(20)).expect("read"),
+        Some(21)
+    );
     store.close().await.expect("close");
 }

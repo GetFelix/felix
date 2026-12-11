@@ -1,6 +1,7 @@
 //! Three runtimes in one process, joined by a transport that hands each
 //! message straight to the runtime of the broker it names.
 
+use felix_storage::log::Index;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -804,7 +805,7 @@ impl Cluster {
         let applied = member.raft().metrics().borrow_watched().last_applied;
         applied.map(|id| LogPoint {
             term: **id.committed_leader_id(),
-            index: id.index,
+            index: Index::new(id.index),
         })
     }
 
@@ -2158,12 +2159,15 @@ async fn a_write_is_reported_written_and_flushed() {
     let mut positions = runtime.log_positions(&shard(0)).expect("group");
     let index = cluster.write(0, b"record").await;
     let flushed = positions
-        .wait_for(|at| at.flushed.is_some_and(|flushed| flushed.index >= index))
+        .wait_for(|at| {
+            at.flushed
+                .is_some_and(|flushed| flushed.index >= Index::new(index))
+        })
         .await
         .expect("open")
         .to_owned();
     let written = flushed.written.expect("written before it is flushed");
-    assert!(written.index >= index);
+    assert!(written.index >= Index::new(index));
     cluster.committed_everywhere(0, index).await;
     // openraft counts a follower's entry toward its local commit once the
     // append is accepted, which can be before the log has written it.
@@ -2171,13 +2175,23 @@ async fn a_write_is_reported_written_and_flushed() {
         cluster
             .statuses(0)
             .iter()
-            .all(|status| status.flushed.is_some_and(|at| at.index >= index))
+            .all(|status| {
+                status
+                    .flushed
+                    .is_some_and(|at| at.index >= Index::new(index))
+            })
             .then_some(())
     })
     .await;
     for status in cluster.statuses(0) {
         let term = status.term;
-        assert_eq!(status.written, Some(LogPoint { term, index }));
+        assert_eq!(
+            status.written,
+            Some(LogPoint {
+                term,
+                index: Index::new(index)
+            })
+        );
         assert_eq!(status.flushed, status.written, "{}", status.member);
     }
     cluster.stop().await;
@@ -2285,7 +2299,7 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
         felix_storage::raft_log::WrittenPoint {
             point: LogPoint {
                 term,
-                index: before + 1
+                index: Index::new(before + 1)
             },
             base_offset: before + 1,
             next_offset: before + 2,

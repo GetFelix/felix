@@ -26,6 +26,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use openraft::raft::{AppendEntriesRequest, AppendError, VoteRequest};
 
+use felix_storage::log::Index;
 use felix_storage::raft_log::SnapshotId;
 
 use super::peer::PeerMember;
@@ -338,7 +339,7 @@ async fn install_snapshot(Node(handle): Node, from: Caller, body: axum::body::Bo
     let meta = types::SnapshotMeta::from(head.meta.clone());
     let last = meta.last_log_id.map(|id| SnapshotId {
         term: *id.leader_id,
-        index: id.index,
+        index: Index::new(id.index),
     });
     let meta_bytes = match serde_json::to_vec(&head.meta) {
         Ok(bytes) => bytes,

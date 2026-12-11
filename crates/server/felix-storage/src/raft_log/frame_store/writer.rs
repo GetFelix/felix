@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::{FramePending, FrameStore, Inner};
 use crate::disk_log::{FrameProducers, Refused};
-use crate::log::{AppendRecord, FsyncMode, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy};
+use crate::log::{AppendRecord, FsyncMode, Index, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy};
 use crate::raft_log::entry_frame::{frame_from_record, frame_ref};
 use crate::raft_log::frame_log::{FrameLog, Wrote, offset_after};
 use crate::raft_log::store::Appended;
@@ -360,7 +360,7 @@ impl FrameStore {
     /// waiting at the ceiling for a pending seal as a leader must.
     pub(super) async fn append_at(
         &self,
-        first: Offset,
+        first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
     ) -> Appended<FramePending> {
@@ -466,7 +466,7 @@ impl Inner {
 
     pub(super) fn append(
         &self,
-        first: Offset,
+        first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
     ) -> std::result::Result<AppendStep, Refused> {
@@ -503,7 +503,7 @@ impl Inner {
     #[allow(clippy::type_complexity)]
     pub(super) fn append_inline(
         &self,
-        first: Offset,
+        first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
     ) -> std::result::Result<std::result::Result<AppendStep, Refused>, (Vec<AppendRecord>, WrittenBy)>
@@ -712,7 +712,7 @@ impl Inner {
 /// the records. `start` is the log's next offset and rule.
 pub(super) fn frames<'a>(
     records: &'a [AppendRecord],
-    first: Offset,
+    first: Index,
     (mut offset, mut switched): (Offset, bool),
     writers: &WrittenBy,
 ) -> io::Result<Vec<FrameRef<'a>>> {
@@ -725,8 +725,10 @@ pub(super) fn frames<'a>(
     let mut runs = runs.iter().peekable();
     let mut generation = UNKNOWN_WRITER;
     let mut frames = Vec::with_capacity(records.len());
-    for (index, record) in (first..).zip(records) {
-        while let Some(run) = runs.next_if(|run| run.start_offset <= index) {
+    for (index, record) in (first.get()..).map(Index::new).zip(records) {
+        // A Raft store's writer runs start at indexes, under the record
+        // log's name.
+        while let Some(run) = runs.next_if(|run| run.start_offset <= index.get()) {
             generation = run.generation;
         }
         let frame = frame_ref(record, generation, index, offset, switched)?;

@@ -1,3 +1,4 @@
+use felix_storage::log::Index;
 use std::time::Duration;
 
 use felix_replication::raft::{MemoryRefusal, Record};
@@ -177,7 +178,11 @@ async fn the_same_owner_carries_on_and_a_move_closes_the_group() {
         .await
         .expect("served at the next generation")
         .point();
-    assert_eq!(carried.index, first.index + 1, "the group did not carry on");
+    assert_eq!(
+        carried.index,
+        Index::new(first.index.get() + 1),
+        "the group did not carry on"
+    );
 
     served.feed(&[ticks_on("broker-b", 7)]).await;
     assert_eq!(served.runtime.memory_generation(&ticks()), None);

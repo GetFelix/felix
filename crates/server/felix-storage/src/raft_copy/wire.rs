@@ -18,6 +18,7 @@ use super::vouch::{
     probes,
 };
 use crate::disk_log::CarriedFloor;
+use crate::log::Index;
 use crate::raft_log::LogPoint;
 
 /// The report layout this build writes and reads. A report of any other
@@ -139,7 +140,7 @@ impl From<&CopyRead> for WireCopy {
                     file.bases.iter().copied().map(WireBase::from).collect(),
                 )
             }),
-            last: read.last.map(|last| (last.term, last.index)),
+            last: read.last.map(|last| (last.term, last.index.get())),
             purged: read.purged,
             committed: read.committed,
             vote: read.vote,
@@ -163,7 +164,10 @@ impl From<WireCopy> for CopyRead {
                 incarnation,
                 bases: bases.into_iter().map(EpochBase::from).collect(),
             }),
-            last: wire.last.map(|(term, index)| LogPoint { term, index }),
+            last: wire.last.map(|(term, index)| LogPoint {
+                term,
+                index: Index::new(index),
+            }),
             purged: wire.purged,
             committed: wire.committed,
             vote: wire.vote,
@@ -335,7 +339,7 @@ impl PlanView {
             .filter_map(|(broker, report)| {
                 let last = std::iter::once(&report.copies.current)
                     .chain(&report.copies.kept)
-                    .filter_map(|read| read.last.map(|l| l.index))
+                    .filter_map(|read| read.last.map(|l| l.index.get()))
                     .max()?;
                 (last >= base_end).then(|| (broker.clone(), base_end, last))
             })

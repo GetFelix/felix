@@ -39,7 +39,7 @@ A run that makes no progress ends instead of hanging. A run still going after
 `RaftSimConfig::run_limit` (six minutes of virtual time) ends with a
 `stalled` finding that names the step it was in, and the history recorded so
 far is still checked
-(`crates/testing/felix-sim/src/raft.rs:75` `RaftSimConfig`).
+(`crates/testing/felix-sim/src/raft.rs:76` `RaftSimConfig`).
 
 The virtual bound can only end a run that still returns to the runtime now and
 then. Work that holds the thread outright, such as a blocking wait that never
@@ -197,7 +197,7 @@ member, change its disk, and start it again a few seconds later:
 - `FELIX_SIM_WIPE=1` empties one shard directory, or the whole data root.
 - `FELIX_SIM_RESTORE=1` puts back a copy of one shard directory, or of the
   whole data root, saved while the member ran at least 8 seconds before
-  (`crates/testing/felix-sim/src/raft.rs:187` `RESTORE_AGE`). That is older
+  (`crates/testing/felix-sim/src/raft.rs:188` `RESTORE_AGE`). That is older
   than a log mark can trail its log, so the copy is outside the window
   `docs/per-shard-raft.md` names under "What this does not catch".
 
@@ -327,7 +327,7 @@ the logs answer writes the device does not hold. The seed must fail.
 ### Clock skew
 
 `FELIX_SIM_CLOCKS=bounded` (`Clocks::Bounded`) gives each member timers that
-run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1055` `timers`). The engine reads no clock except its timers, so this is all that
+run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1057` `timers`). The engine reads no clock except its timers, so this is all that
 clock skew can do to it. Without the variable the timers agree. There are no
 wall clock steps and no unbounded mode. A run whose rates are so far apart
 that the lease outlasts a follower's promise does not judge the lease check,
@@ -396,7 +396,7 @@ RUSTFLAGS="--cfg tokio_unstable" FELIX_SIM_RUNTIME_SEED_START=0 FELIX_SIM_RUNTIM
 
 Each run prints a trace hash: one number over the faults, every operation,
 every delivery, the final reads and the findings
-(`crates/testing/felix-sim/src/raft.rs:343` `trace_hash`). Two runs with the
+(`crates/testing/felix-sim/src/raft.rs:344` `trace_hash`). Two runs with the
 same hash were the same run. This test runs each seed twice and shows the
 first event that differs (`crates/testing/felix-sim/src/run.rs:9` `first_difference`):
 

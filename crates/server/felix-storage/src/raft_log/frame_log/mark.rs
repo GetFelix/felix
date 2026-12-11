@@ -18,6 +18,7 @@ use std::path::Path;
 use crate::disk_log::durable_mark::DurableMark;
 use crate::fs::{File, OpenOptions};
 use crate::io::{sync_data, sync_dir, write_at};
+use crate::log::Index;
 use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
 
 /// Its own name, so a record log's `durable.mark` left in the directory is
@@ -40,8 +41,9 @@ pub(super) fn load(dir: &Path) -> Option<DurableMark> {
 /// left by a truncation that removed the segments after it, or by an open
 /// that removed an unfinished one; it was synced whole, so it is judged
 /// strictly.
-pub(super) fn unsynced_from(mark: Option<DurableMark>, first: u64) -> Option<u64> {
+pub(super) fn unsynced_from(mark: Option<DurableMark>, first: Index) -> Option<u64> {
     let mark = mark?;
+    let first = first.get();
     if first == mark.segment {
         Some(mark.synced_bytes.max(FRAME_SEGMENT_HEADER_LEN))
     } else if first > mark.segment {

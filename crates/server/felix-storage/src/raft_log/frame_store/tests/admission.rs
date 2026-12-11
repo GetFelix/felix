@@ -3,6 +3,7 @@
 //! appends waited a whole seal each.
 
 use super::*;
+use crate::log::Index;
 
 /// A periodic store whose timer never comes during a test, so the backlog
 /// only grows.
@@ -136,7 +137,7 @@ async fn syncs_measure_the_rate_admission_paces_at() {
         start_offset: 0,
     }]);
     store
-        .append_pending_at_timed(1, records, writers, None)
+        .append_pending_at_timed(Index::new(1), records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append")

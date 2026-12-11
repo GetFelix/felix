@@ -2,6 +2,7 @@
 //! [`SnapshotStore`], as the control plane's will be. It applies commands
 //! by keeping them.
 
+use crate::log::Index;
 use std::io;
 
 use futures_util::{Stream, StreamExt};
@@ -91,7 +92,7 @@ fn stored(meta: &SnapshotMetaOf<Types>, data: Vec<u8>) -> io::Result<StoredSnaps
     Ok(StoredSnapshot {
         last: meta.last_log_id.map(|id| SnapshotId {
             term: **id.committed_leader_id(),
-            index: id.index,
+            index: Index::new(id.index),
         }),
         meta: json(meta)?.into(),
         data: data.into(),

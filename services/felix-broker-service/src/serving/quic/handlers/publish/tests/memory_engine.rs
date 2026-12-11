@@ -26,7 +26,7 @@ async fn served() -> (EngineServed, PublishContext) {
 
 /// The index the group's next write lands at, taken by writing one.
 async fn next_index(served: &EngineServed) -> u64 {
-    served
+    (served
         .runtime
         .write_memory_in_order(
             &ticks(),
@@ -40,7 +40,8 @@ async fn next_index(served: &EngineServed) -> u64 {
         .await
         .expect("probe")
         .point()
-        .index
+        .index)
+        .get()
 }
 
 async fn send(ctx: &PublishContext, target: PublishTarget) -> anyhow::Result<Option<u64>> {

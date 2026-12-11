@@ -1,6 +1,7 @@
 //! The early acknowledgement of a `Quorum` write on a stream that does not
 //! fsync on commit: a majority of the voters has written the record.
 
+use felix_storage::log::Index;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use felix_storage::raft_log::LogPoint;
@@ -22,7 +23,10 @@ fn member(broker: &str) -> MemberId {
 }
 
 fn at(term: u64, index: u64) -> LogPoint {
-    LogPoint { term, index }
+    LogPoint {
+        term,
+        index: Index::new(index),
+    }
 }
 
 fn set(brokers: &[&str]) -> BTreeSet<MemberId> {
@@ -432,7 +436,7 @@ impl Led {
         let told = || {
             let from = group.reports().from(&member(broker))?;
             let index = written.index.expect("a proposed write names its entry");
-            (from.term == written.generation && from.index >= index).then_some(())
+            (from.term == written.generation && from.index >= Index::new(index)).then_some(())
         };
         eventually(told).await;
     }
@@ -477,7 +481,7 @@ impl Led {
         let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(next, false);
         let last_log_id = LogIdOf::<ShardTypes> {
             leader_id: CommittedLeaderIdOf::<ShardTypes> { term: last.term },
-            index: last.index,
+            index: last.index.get(),
         };
         let mut rpc = VoteRequest::new(vote, Some(last_log_id));
         rpc.leadership_transfer_from = Some(following);
@@ -655,7 +659,7 @@ async fn a_quorum_write_is_acknowledged_once_a_majority_has_written_it() {
     for broker in &others {
         let flushed = led.status(broker).flushed;
         assert!(
-            flushed.is_none_or(|at| at.index < index),
+            flushed.is_none_or(|at| at.index < Index::new(index)),
             "{broker} fsynced"
         );
     }
@@ -701,7 +705,13 @@ async fn a_written_majority_is_counted_at_the_entrys_index_not_its_offset() {
     let term = written.generation;
     assert_eq!(
         led.group().led_acked(),
-        Some((term, LogPoint { term, index })),
+        Some((
+            term,
+            LogPoint {
+                term,
+                index: Index::new(index)
+            }
+        )),
         "the answered mark is the entry, not the index below its offset"
     );
 
@@ -882,7 +892,10 @@ async fn a_follower_that_has_written_a_record_refuses_a_candidate_without_it() {
         "the record follows the primed one"
     );
     let flushed = led.status(voter).flushed;
-    assert!(flushed.is_none_or(|at| at.index < index), "{voter} fsynced");
+    assert!(
+        flushed.is_none_or(|at| at.index < Index::new(index)),
+        "{voter} fsynced"
+    );
 
     let lacking = led.ask_vote(voter, candidate, at(term, index - 1)).await;
     assert!(
@@ -1042,7 +1055,7 @@ async fn a_relaxed_leader_acknowledges_on_strict_followers_reports() {
     for broker in &others {
         let flushed = led.status(broker).flushed;
         assert!(
-            flushed.is_none_or(|at| at.index < index),
+            flushed.is_none_or(|at| at.index < Index::new(index)),
             "{broker} fsynced"
         );
     }

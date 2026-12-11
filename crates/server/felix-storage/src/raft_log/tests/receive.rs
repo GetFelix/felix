@@ -1,11 +1,15 @@
 //! A snapshot received from a peer, and the stored one read for sending.
 
 use super::*;
+use crate::log::Index;
 use crate::raft_log::{SnapshotId, SnapshotStore, StagedSnapshot, StoredSnapshot};
 
 fn snapshot(term: u64, index: u64, data: &str) -> StoredSnapshot {
     StoredSnapshot {
-        last: Some(SnapshotId { term, index }),
+        last: Some(SnapshotId {
+            term,
+            index: Index::new(index),
+        }),
         meta: Bytes::from(format!("meta of {index}")),
         data: Bytes::from(data.to_string()),
     }
@@ -45,7 +49,13 @@ async fn a_received_snapshot_becomes_the_stored_one() {
     assert_eq!(staged.read().await.expect("read"), sent);
     assert!(staged.commit().await.expect("commit"));
     assert!(!receive_file(&dir).exists());
-    assert_eq!(store.covers(), Some(SnapshotId { term: 2, index: 9 }));
+    assert_eq!(
+        store.covers(),
+        Some(SnapshotId {
+            term: 2,
+            index: Index::new(9)
+        })
+    );
     assert_eq!(store.current().await.expect("read"), Some(sent.clone()));
 
     let local = tempdir().expect("dir");
@@ -69,7 +79,14 @@ async fn a_refused_snapshot_leaves_no_staged_file() {
     assert!(store.install(stored.clone()).await.expect("install"));
 
     let mut dropped = store
-        .begin_receive(Some(SnapshotId { term: 4, index: 30 }), Bytes::new(), 10)
+        .begin_receive(
+            Some(SnapshotId {
+                term: 4,
+                index: Index::new(30),
+            }),
+            Bytes::new(),
+            10,
+        )
         .await
         .expect("begin");
     dropped
@@ -366,7 +383,10 @@ async fn a_dropped_commit_holds_the_slot_until_its_rename_ends() {
 async fn a_finished_receive_takes_no_more_data() {
     let dir = tempdir().expect("dir");
     let store = SnapshotStore::open(dir.path()).expect("open");
-    let last = Some(SnapshotId { term: 3, index: 12 });
+    let last = Some(SnapshotId {
+        term: 3,
+        index: Index::new(12),
+    });
     let mut staged = store
         .begin_receive(last, Bytes::from_static(b"meta"), 6)
         .await
@@ -478,11 +498,20 @@ async fn a_snapshot_end_is_read_however_the_snapshot_arrived() {
         })
     }
     let sent = StoredSnapshot {
-        last: Some(SnapshotId { term: 2, index: 9 }),
+        last: Some(SnapshotId {
+            term: 2,
+            index: Index::new(9),
+        }),
         meta: Bytes::new(),
         data: Bytes::copy_from_slice(&[&30u64.to_be_bytes()[..], b"and the rest"].concat()),
     };
-    let end = Some((SnapshotId { term: 2, index: 9 }, 30));
+    let end = Some((
+        SnapshotId {
+            term: 2,
+            index: Index::new(9),
+        },
+        30,
+    ));
 
     let received = tempdir().expect("dir");
     let store = SnapshotStore::open_reading_ends(received.path(), ends).expect("open");
@@ -495,7 +524,13 @@ async fn a_snapshot_end_is_read_however_the_snapshot_arrived() {
     let plain = SnapshotStore::open(received.path()).expect("open");
     assert_eq!(
         plain.covered_end(),
-        Some((SnapshotId { term: 2, index: 9 }, 10))
+        Some((
+            SnapshotId {
+                term: 2,
+                index: Index::new(9)
+            },
+            10
+        ))
     );
 
     let installed = tempdir().expect("dir");

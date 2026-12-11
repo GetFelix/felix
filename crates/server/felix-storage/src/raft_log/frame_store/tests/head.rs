@@ -2,6 +2,7 @@
 //! open, a truncation and a carried floor leave of it.
 
 use super::*;
+use crate::log::Index;
 
 /// A trim at `at` asking that reads below `floor` be refused.
 async fn trim(store: &FrameStore, at: u64, floor: u64) {
@@ -17,7 +18,7 @@ async fn trim(store: &FrameStore, at: u64, floor: u64) {
         start_offset: 0,
     }]);
     let appended = store
-        .append_pending_at_timed(at, vec![record], writers, None)
+        .append_pending_at_timed(Index::new(at), vec![record], writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append");
@@ -39,7 +40,10 @@ async fn a_trim_applies_once_durable_and_committed() {
     assert_eq!(store.readable_base(), 0);
     assert_eq!(store.pending_trim_floor(), Some(5));
 
-    store.save_committed(10, 1).await.expect("commit");
+    store
+        .save_committed(Index::new(10), 1)
+        .await
+        .expect("commit");
     assert_eq!(store.readable_base(), 0, "committed but not durable");
 
     RaftStore::sync(&store).await.expect("sync");
@@ -47,8 +51,8 @@ async fn a_trim_applies_once_durable_and_committed() {
     let applied = store.head_trim().expect("a trim applies");
     assert_eq!((applied.offset, applied.floor), (10, 5));
     assert_eq!(store.pending_trim_floor(), None);
-    assert_eq!(store.floor_as_of(9), 0);
-    assert_eq!(store.floor_as_of(10), 5);
+    assert_eq!(store.floor_as_of(Index::new(9)), 0);
+    assert_eq!(store.floor_as_of(Index::new(10)), 5);
 }
 
 /// **A durable trim above the commit waits for it.**
@@ -59,11 +63,17 @@ async fn a_durable_trim_waits_for_the_commit() {
     put(&store, 0, 10).await;
     trim(&store, 10, 5).await;
     RaftStore::sync(&store).await.expect("sync");
-    store.save_committed(9, 1).await.expect("commit");
+    store
+        .save_committed(Index::new(9), 1)
+        .await
+        .expect("commit");
     assert_eq!(store.readable_base(), 0, "the trim is above the commit");
     assert!(store.head_trim().is_none());
 
-    store.save_committed(10, 1).await.expect("commit");
+    store
+        .save_committed(Index::new(10), 1)
+        .await
+        .expect("commit");
     assert_eq!(store.readable_base(), 5);
 }
 
@@ -81,9 +91,12 @@ async fn trims_survive_a_reopen_and_go_with_a_truncation() {
 
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     assert_eq!(store.pending_trim_floor(), Some(8));
-    store.truncate(13).await.expect("truncate");
+    store.truncate(Index::new(13)).await.expect("truncate");
     assert_eq!(store.pending_trim_floor(), Some(5));
-    store.save_committed(12, 1).await.expect("commit");
+    store
+        .save_committed(Index::new(12), 1)
+        .await
+        .expect("commit");
     assert_eq!(store.readable_base(), 5);
     assert_eq!(store.head_trim().map(|trim| trim.offset), Some(10));
 }
@@ -128,7 +141,7 @@ async fn put_now(store: &FrameStore, first: u64, count: u64) {
         start_offset: 0,
     }]);
     let appended = store
-        .append_pending_at_timed(first, records, writers, None)
+        .append_pending_at_timed(Index::new(first), records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append");
@@ -149,7 +162,7 @@ async fn retention_cuts_at_a_sealed_boundary() {
     put(&store, 0, 30).await;
     put_now(&store, 30, 30).await;
     let (sealed, _) = store.inner.log.read().sealed_sizes();
-    let boundaries: Vec<u64> = sealed.iter().map(|(next, _)| *next).collect();
+    let boundaries: Vec<u64> = sealed.iter().map(|(next, _)| next.get()).collect();
     assert!(boundaries.len() > 2, "{boundaries:?}");
 
     assert_eq!(
@@ -192,7 +205,10 @@ async fn retention_past_the_marker_cuts_at_an_offset() {
     append_marks(&store, 10, std::iter::once(RecordMark::OffsetRule)).await;
     append_marks(&store, 11, (0..20).map(|_| RecordMark::Trim { floor: 0 })).await;
     put(&store, 31, 30).await;
-    let first_new = store.end_offset_of(60).expect("read").expect("held");
+    let first_new = store
+        .end_offset_of(Index::new(60))
+        .expect("read")
+        .expect("held");
     put_now(&store, 61, 30).await;
     assert!(first_new < 61, "offsets run behind indexes: {first_new}");
     let cut = store
@@ -233,7 +249,7 @@ async fn append_marks(store: &FrameStore, first: u64, marks: impl Iterator<Item 
         start_offset: 0,
     }]);
     let appended = store
-        .append_pending_at_timed(first, records, writers, None)
+        .append_pending_at_timed(Index::new(first), records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append");
@@ -251,19 +267,22 @@ async fn retention_passes_what_a_trim_hides() {
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     put_now(&store, 0, 40).await;
     trim(&store, 40, 40).await;
-    store.save_committed(40, 1).await.expect("commit");
+    store
+        .save_committed(Index::new(40), 1)
+        .await
+        .expect("commit");
     RaftStore::sync(&store).await.expect("sync");
     assert_eq!(store.readable_base(), 40);
     let (sealed, _) = store.inner.log.read().sealed_sizes();
     let below = sealed
         .iter()
         .map(|(next, _)| *next)
-        .filter(|next| *next <= 40)
+        .filter(|next| *next <= Index::new(40))
         .max()
         .expect("a sealed segment below the floor");
     let cut = store
         .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
         .await
         .expect("cut");
-    assert_eq!(cut, Some(below));
+    assert_eq!(cut, Some(below.get()));
 }
