@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008899028,
+  "lastUpdate": 1797016567959,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84656,6 +84656,58 @@ window.BENCHMARK_DATA = {
             "range": "8509.24",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 844473.21\nmean: 846532.52\nstdev: 8509.24\ncv: 1.01%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca9f9424de908dd798debe3ebfb8d515d7106c37",
+          "message": "perf(raft): send a commit-only append at once, not in a heartbeat batch (Refs #3687) (#3790)\n\n* perf(raft): send a commit-only append at once, not in a heartbeat batch (Refs #3687)\n\nThe heartbeat batcher treated every append with no entries as a\nheartbeat, so the commit-only append openraft sends after each commit\nwaited up to beat_window (1 to 2 ms) on top of the commit hold. A\nfollower's answers reach openraft in send order, so a write sent while\nthat append was out had its commit, and its Quorum ack, held as well.\nWith writes spread over a broker's shards a shard's next write rarely\nlands inside the commit hold, so this was the usual case: in a one-box\nRF 3 Quorum periodic latency run, about a third of writes went out\nbehind a batched commit and acks gained a second mode near 2.5 ms, the\nmode the GCP run in #3687 shows in rf3-quorum-lat.\n\nopenraft sends heartbeats through the same client, each as a stream of\none append, so the client tells them apart by whether the stream goes\non. Heartbeats are still batched.\n\nOne box, 3 brokers on loopback, rf3-quorum-lat shape (1 publisher,\nbatch 1, 6 shards, periodic), 3 paired rounds against main and v0.7.3:\nmain 1,321-1,360 msg/s, ack p99 2.7-2.9 ms; this change 1,591-1,637\nmsg/s, p99 1.1-1.2 ms; v0.7.3 963-1,081 msg/s, p99 1.5-2.1 ms. The\nthroughput cells do not move here; they are CPU-bound on this box.\n\nSpec-Unaffected: when a commit-only append leaves is message delay, which the models leave unbounded.\n\n* broker: a group op waiting on its read index gives way to a hand-over's fence\n\nA planned transfer's drain waits for every group slot, and skips a group\nwhose slot is still busy at half the bound, leaving its leader-held claims\nto be redelivered. A poll that took its slot before the fence and was still\nwaiting on its read index (or on this leader's applies) held it past the\ndrain, though it had handed nothing out. In the simulator that was the\nfailed flush on seed 3: the slot was held 658 ms against a 250 ms drain.\n\nSuch waits now race the fence: once it is up the operation is refused as a\nfenced one is, and the slot is free at once. Nothing has been claimed at\nthat point, so no claim is lost, and an operation past those waits is still\ndrained as before.\n\nSpec-Unaffected: the refused operation has claimed nothing, which FelixRaftGroups already allows as a poll the fence refuses; no modelled state changes.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T19:08:18Z",
+          "tree_id": "2ad937122aafabf6df8080da02ffa6e46d55c27c",
+          "url": "https://github.com/GetFelix/felix/commit/ca9f9424de908dd798debe3ebfb8d515d7106c37"
+        },
+        "date": 1797016567220,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 469051.75,
+            "range": "37924.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 469051.75\nmean: 470827.46\nstdev: 37924.97\ncv: 8.05%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 469051.75,
+            "range": "37924.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 469051.75\nmean: 470827.46\nstdev: 37924.97\ncv: 8.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 112752.49,
+            "range": "4178.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 112752.49\nmean: 113364.04\nstdev: 4178.89\ncv: 3.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1127524.92,
+            "range": "41788.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1127524.92\nmean: 1133640.39\nstdev: 41788.90\ncv: 3.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
