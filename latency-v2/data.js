@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797016564196,
+  "lastUpdate": 1797017095618,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -107580,6 +107580,72 @@ window.BENCHMARK_DATA = {
             "range": "47.38",
             "unit": "us",
             "extra": "trials: 5\nmedian: 314.00\nmean: 323.80\nstdev: 47.38\ncv: 14.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c6c3ec3acedf1c7e358ad080e0a1a706ce775468",
+          "message": "Every in-memory write goes through a memory group (#3361 step 2) (#3798)\n\n* quic::serve runs in-memory streams as memory groups (#3361 step 2, part 1)\n\nThe single-node serve() entry built a bare stream engine with no Raft, so\nits in-memory publishes took the groupless direct path that no broker\nstarted through node.rs uses. When the broker keeps no logs of its own,\nserve() now starts the memory-only engine a diskless standalone broker\nruns. A broker given durable storage, counters or a cache log keeps the\nbare engine until those fixtures move onto real engines.\n\n* Every in-memory write goes through a memory group (#3361 step 2, part 2)\n\nThe last in-memory write path that bypassed a memory group is gone. A\nwrite that finds no group on the broker is refused with nothing written,\ninstead of being appended directly and checked only against the lease.\n\n- MemoryTurn always holds the group's write; its fence fallback, the\n  quorum wait on the groupless path and finish_claimed are deleted.\n- A memory-only broker sets its lease before the feed is spawned\n  (standalone::begin), so a publish that arrives first is not refused.\n- Test fixtures that relied on the groupless path now run on memory\n  groups; the test for the deleted fence answer and its hook are removed.\n- Docs: line citations updated, and semantics.md no longer describes a\n  broker without memory groups.\n\n* Mark the groupless removal as spec-unaffected\n\nSpec-Unaffected: removes the groupless in-memory write path, which no model describes; a write on a memory group keeps the admission and answer check FelixRaftReplace models.",
+          "timestamp": "2026-12-11T19:17:21Z",
+          "tree_id": "3de58c072f4993f1949e70a19216196d604e1413",
+          "url": "https://github.com/GetFelix/felix/commit/c6c3ec3acedf1c7e358ad080e0a1a706ce775468"
+        },
+        "date": 1797017069540,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 105,
+            "range": "1.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 105.00\nmean: 105.20\nstdev: 1.92\ncv: 1.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 153,
+            "range": "15.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 153.00\nmean: 156.40\nstdev: 15.24\ncv: 9.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 201,
+            "range": "215.47",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 201.00\nmean: 300.80\nstdev: 215.47\ncv: 71.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 136,
+            "range": "11.69",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 136.00\nmean: 141.20\nstdev: 11.69\ncv: 8.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 289,
+            "range": "348.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 289.00\nmean: 452.40\nstdev: 348.55\ncv: 77.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 773,
+            "range": "853.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 773.00\nmean: 1099.60\nstdev: 853.32\ncv: 77.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
