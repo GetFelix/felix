@@ -2074,8 +2074,7 @@ async fn many_groups_told_at_once_all_elect() {
 }
 
 /// Groups formed at once on a broker with a bound of three: no more than
-/// three of its members that do not lead have their election timer on at
-/// any moment, and every group still elects.
+/// three of its members stand at any moment, and every group still elects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_broker_bounds_the_elections_it_starts() {
     const GROUPS: u32 = 30;
@@ -2105,14 +2104,14 @@ async fn a_broker_bounds_the_elections_it_starts() {
     let all = async {
         loop {
             for runtime in &runtimes {
-                let standing = (0..GROUPS)
-                    .filter_map(|n| runtime.group(&shard(n)))
-                    .filter(|group| group.elections_on() && !group.leads())
-                    .count();
-                // The limit stays at the bound until 8 elections have won;
-                // won only grows, so a count still under 8 after the
-                // sample was taken wholly under the bound.
-                if runtime.election_load().won < 8 {
+                // The ticker's count, not members with the timer on: a
+                // leader turns its own timer on outside the bound, and one
+                // just deposed keeps it on until it hears the new leader.
+                let load = runtime.election_load();
+                let standing = load.in_flight;
+                // The limit stays at the bound until 8 elections have won,
+                // and one load is a single reading of both.
+                if load.won < 8 {
                     first = first.max(standing);
                 }
                 most = most.max(standing);

@@ -100,7 +100,7 @@ async fn a_broker_without_a_cluster_answers_with_nothing_to_back_up() {
 }
 
 /// **Only shards led here are listed**: one whose leader is another broker
-/// is neither backed up nor skipped.
+/// is left out.
 #[tokio::test]
 async fn a_shard_led_elsewhere_is_left_out() {
     let ingress = ingress(&[assignment(

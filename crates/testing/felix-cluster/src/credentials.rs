@@ -16,6 +16,8 @@ use felix_controlplane_service::auth::felix_token::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::node::replace_file;
+
 /// How long each minted token lives.
 pub const TOKEN_TTL: Duration = Duration::from_secs(3600);
 
@@ -245,7 +247,7 @@ impl Credentials {
     /// The broker re-reads the file on a timer, so rewriting it is how a
     /// broker that outlives one token gets the next.
     pub(crate) fn write_node_token(&self, node_id: &str, path: &Path) -> Result<()> {
-        std::fs::write(path, self.node_token(node_id))
+        replace_file(path, &self.node_token(node_id))
             .with_context(|| format!("write node token to {}", path.display()))?;
         self.node_token_files
             .lock()
@@ -263,7 +265,7 @@ impl Credentials {
             .clone();
         for (node_id, path) in files {
             // A broker removed for good takes its data directory with it.
-            if let Err(err) = std::fs::write(&path, self.node_token(&node_id)) {
+            if let Err(err) = replace_file(&path, &self.node_token(&node_id)) {
                 tracing::debug!(node_id, error = %err, "could not renew node token");
             }
         }

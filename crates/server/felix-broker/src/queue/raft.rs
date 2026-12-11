@@ -752,13 +752,17 @@ impl<C: GroupConsensus> RaftGroups<C> {
         offsets.sort_unstable();
         offsets.dedup();
         let held = guard.as_ref().expect("current hydrates");
-        let cursor = held
-            .groups
-            .read()
-            .table()
-            .group(&key.group)
-            .map_or(0, |state| state.cursor);
-        let ops = ack_ops(held, cursor, &offsets);
+        let (cursor, in_table) = {
+            let groups = held.groups.read();
+            let state = groups.table().group(&key.group);
+            let in_table: Vec<u64> = offsets
+                .iter()
+                .copied()
+                .filter(|offset| state.is_some_and(|state| state.acked.contains(offset)))
+                .collect();
+            (state.map_or(0, |state| state.cursor), in_table)
+        };
+        let ops = ack_ops(held, cursor, &in_table, &offsets);
         let settle = |guard: &mut OwnedMutexGuard<Option<Tracked>>| {
             let tracker = &mut guard.as_mut().expect("hydrated").tracker;
             for &offset in &offsets {
@@ -1996,8 +2000,10 @@ fn millis_up(duration: Duration) -> u64 {
 }
 
 /// What acking `offsets` (sorted, distinct) writes: the redrives they finish,
-/// each ack the cursor's advance does not cover, and the advance.
-fn ack_ops(held: &Tracked, cursor: u64, offsets: &[u64]) -> Vec<GroupOp> {
+/// each ack neither the cursor's advance nor the table (`in_table`, sorted)
+/// already holds, and the advance. A repeated ack writes nothing, and is
+/// answered once this term's entries have applied.
+fn ack_ops(held: &Tracked, cursor: u64, in_table: &[u64], offsets: &[u64]) -> Vec<GroupOp> {
     let cre = held.cre;
     let advanced = held.tracker.acks_would_advance(offsets);
     let mut ops = Vec::new();
@@ -2007,7 +2013,10 @@ fn ack_ops(held: &Tracked, cursor: u64, offsets: &[u64]) -> Vec<GroupOp> {
         }
     }
     for &offset in offsets {
-        if offset >= cursor && advanced.is_none_or(|to| to <= offset) {
+        if offset >= cursor
+            && advanced.is_none_or(|to| to <= offset)
+            && in_table.binary_search(&offset).is_err()
+        {
             ops.push(GroupOp::Ack { cre, offset });
         }
     }

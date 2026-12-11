@@ -132,6 +132,12 @@ async fn led_switched_when(timers: RuntimeConfig, switched: bool) -> Led {
     let term = runtime.status(&shard(0)).expect("status").term;
     let group = runtime.group(&shard(0)).expect("group");
     let engine = RaftEngine::new(runtime);
+    // The leader opens when it sees its blank entry commit, which can trail
+    // the write that followed it.
+    eventually(|| {
+        (engine.shard(&shard(0)).and_then(|raft| raft.open_term()) == Some(term)).then_some(())
+    })
+    .await;
     // Past the marker an offset is not an index: wait for the one the
     // leader's log puts after the write.
     eventually(|| {
@@ -887,7 +893,14 @@ async fn a_term_blank_on_an_idle_shard_ends_no_records() {
 /// past what a majority holds, on the leader or on a follower.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_read_bound_never_passes_the_commit_index() {
-    let mut led = led().await;
+    // Six rounds with the followers cut must not outlast the lease.
+    let mut led = led_with(RuntimeConfig {
+        election_min: Duration::from_secs(30),
+        election_max: Duration::from_secs(60),
+        lease: Duration::from_secs(45),
+        ..timers()
+    })
+    .await;
     let leader = led.leader.broker.to_string();
     let follower = led.followers().next().expect("a follower");
     let on_follower = RaftEngine::new(led.cluster.runtime(&follower));

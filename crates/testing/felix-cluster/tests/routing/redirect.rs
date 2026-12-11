@@ -150,26 +150,26 @@ async fn a_publish_to_a_non_owner_is_still_forwarded() {
         .await
         .expect("resolve owners");
 
-    cluster
-        .publish_via(&non_owner, STREAM, b"forwarded".to_vec())
-        .await
-        .expect("a publish to a non-owner is forwarded, not refused");
-
+    // Subscribe first: a Leader stream answers a publish before it delivers
+    // it, so a later subscription could still be handed the first record.
     let (_client, mut subscription) = cluster
         .subscribe_on(&owner, STREAM)
         .await
         .expect("subscribe on the owner");
-    cluster
-        .publish_via(&non_owner, STREAM, b"forwarded-again".to_vec())
-        .await
-        .expect("publish");
-
-    let event = tokio::time::timeout(Duration::from_secs(10), subscription.next_event())
-        .await
-        .expect("the forwarded record should reach the owner")
-        .expect("subscription error")
-        .expect("subscription closed");
-    assert_eq!(event.payload.as_ref(), b"forwarded-again");
+    for payload in [&b"forwarded"[..], b"forwarded-again"] {
+        cluster
+            .publish_via(&non_owner, STREAM, payload.to_vec())
+            .await
+            .expect("a publish to a non-owner is forwarded, not refused");
+    }
+    for want in [&b"forwarded"[..], b"forwarded-again"] {
+        let event = tokio::time::timeout(Duration::from_secs(10), subscription.next_event())
+            .await
+            .expect("the forwarded record should reach the owner")
+            .expect("subscription error")
+            .expect("subscription closed");
+        assert_eq!(event.payload.as_ref(), want);
+    }
 
     let _ = AckMode::PerMessage;
     cluster.shutdown().await;

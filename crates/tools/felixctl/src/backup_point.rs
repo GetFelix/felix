@@ -323,8 +323,6 @@ fn host_of(addr: &str) -> &str {
 struct BrokerOffsets {
     #[serde(default)]
     shards: Vec<BrokerShard>,
-    #[serde(default)]
-    skipped: Vec<BrokerSkipped>,
     /// Every Raft member the broker holds, with its term.
     #[serde(default)]
     raft_members: Vec<RaftMember>,
@@ -378,16 +376,6 @@ struct BrokerShard {
     #[serde(default)]
     end_term: Option<u64>,
     logs: PointLogs,
-}
-
-#[derive(Debug, Deserialize)]
-struct BrokerSkipped {
-    tenant_id: String,
-    namespace: String,
-    name: String,
-    shard: u32,
-    kind: String,
-    reason: String,
 }
 
 type Key<'a> = (&'a str, &'a str, &'a str, &'a str, u32);
@@ -605,9 +593,6 @@ async fn fetch_offsets(http: &reqwest::Client, url: &str) -> Result<BrokerOffset
 
 /// The point's entry for each shard `leader` was assigned, from its answer,
 /// or the shards it could not vouch for at the assigned generation.
-///
-/// An in-memory stream has nothing on disk to restore, so it is left out of
-/// the point rather than counted as missing.
 fn match_leader(
     leader: &str,
     assigned: &[&Assignment],
@@ -623,10 +608,6 @@ fn match_leader(
             .shards
             .iter()
             .find(|s| same(&s.tenant_id, &s.namespace, &s.kind, &s.name, s.shard));
-        let skipped = offsets
-            .skipped
-            .iter()
-            .find(|s| same(&s.tenant_id, &s.namespace, &s.kind, &s.name, s.shard));
         let label = format!(
             "{}/{}/{}/{} ({})",
             assignment.tenant_id,
@@ -635,8 +616,8 @@ fn match_leader(
             assignment.shard,
             assignment.kind
         );
-        match (found, skipped) {
-            (Some(found), _) if found.generation == assignment.generation => {
+        match found {
+            Some(found) if found.generation == assignment.generation => {
                 shards.push(PointShard {
                     tenant_id: assignment.tenant_id.clone(),
                     namespace: assignment.namespace.clone(),
@@ -650,13 +631,11 @@ fn match_leader(
                     logs: found.logs,
                 });
             }
-            (Some(found), _) => missing.push(format!(
+            Some(found) => missing.push(format!(
                 "{label} at generation {} rather than {}",
                 found.generation, assignment.generation
             )),
-            (None, Some(skipped)) if skipped.reason == "not_durable" => {}
-            (None, Some(skipped)) => missing.push(format!("{label}: {}", skipped.reason)),
-            (None, None) => missing.push(format!("{label}: not led there")),
+            None => missing.push(format!("{label}: not led there")),
         }
     }
     if missing.is_empty() {

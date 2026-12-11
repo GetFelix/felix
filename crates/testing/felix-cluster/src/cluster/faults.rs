@@ -16,7 +16,9 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::{Cluster, READY_TIMEOUT};
 use crate::fault::{ClockFault, Endpoint, Fault, FsyncFault, WriteFault};
-use crate::node::{clock_fault_file, partition_file, storage_fault_file, withhold_file};
+use crate::node::{
+    clock_fault_file, partition_file, replace_file, storage_fault_file, withhold_file,
+};
 use crate::proxy::Links;
 use crate::wait;
 
@@ -72,7 +74,9 @@ impl Cluster {
             Fault::Clock { process, fault } => {
                 check_clock_fault(process, fault)?;
                 let path = self.clock_file(process)?;
-                let content = {
+                {
+                    // Written under the lock, so two injects on one process
+                    // land in the order they were counted.
                     let mut injected = self.injected();
                     let clock = injected.clocks.entry(process.clone()).or_default();
                     match fault {
@@ -81,10 +85,9 @@ impl Cluster {
                         }
                         ClockFault::Rate(rate) => clock.rate = *rate,
                     }
-                    clock.file_body()
-                };
-                replace_file(&path, &content)
-                    .with_context(|| format!("write the clock fault for {process:?}"))?;
+                    replace_file(&path, &clock.file_body())
+                        .with_context(|| format!("write the clock fault for {process:?}"))?;
+                }
                 if *process == Endpoint::ControlPlane {
                     self.follow_clock(&path)?;
                 }
@@ -174,7 +177,8 @@ impl Cluster {
                 let path = self.clock_file(process)?;
                 match process {
                     Endpoint::ControlPlane => {
-                        self.injected().clocks.remove(process);
+                        let mut injected = self.injected();
+                        injected.clocks.remove(process);
                         remove_if_present(&path)?;
                     }
                     // A broker's lease clock is boottime, which never runs
@@ -182,18 +186,12 @@ impl Cluster {
                     // worse: the rate returns to 1x with its drift kept, and
                     // a forward step stays taken.
                     Endpoint::Node(_) => {
-                        let content = {
-                            let mut injected = self.injected();
-                            match injected.clocks.get_mut(process) {
-                                Some(clock) if matches!(fault, ClockFault::Rate(_)) => {
-                                    clock.rate = 1.0;
-                                    Some(clock.file_body())
-                                }
-                                _ => None,
-                            }
-                        };
-                        if let Some(content) = content {
-                            replace_file(&path, &content).with_context(|| {
+                        let mut injected = self.injected();
+                        if let Some(clock) = injected.clocks.get_mut(process)
+                            && matches!(fault, ClockFault::Rate(_))
+                        {
+                            clock.rate = 1.0;
+                            replace_file(&path, &clock.file_body()).with_context(|| {
                                 format!("write the clock fault for {process:?}")
                             })?;
                         }
@@ -891,18 +889,6 @@ fn require_marker(binary: &Path, marker: &'static [u8], lacking: &str) -> Result
 fn carries_marker(binary: &Path, marker: &[u8]) -> Result<bool> {
     let bytes = std::fs::read(binary).with_context(|| format!("read {}", binary.display()))?;
     Ok(memchr::memmem::find(&bytes, marker).is_some())
-}
-
-/// Put `body` at `path` by rename, so a broker reading the file sees the old
-/// contents or the new and never the empty file between a truncate and a
-/// write. An empty partition file means "severed from nobody": one such
-/// reading and a cut-off leader hears the term it was cut off from (#3123).
-fn replace_file(path: &Path, body: &str) -> Result<()> {
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(".staged");
-    let staged = PathBuf::from(staged);
-    std::fs::write(&staged, body).with_context(|| format!("write {}", staged.display()))?;
-    std::fs::rename(&staged, path).with_context(|| format!("replace {}", path.display()))
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {

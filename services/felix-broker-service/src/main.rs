@@ -76,6 +76,19 @@ async fn run() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("rotate-storage-id") {
         return felix_broker_service::rotate_storage::run(std::env::args().skip(2).collect());
     }
+    // Anything else must not start a broker: on a host that already runs
+    // one, a second can take its ports or storage.
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("-h" | "--help" | "help") => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        Some(other) => {
+            eprintln!("felix-broker: unknown argument {other:?}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
 
     // Default shutdown trigger: SIGTERM or SIGINT. SIGTERM is what Kubernetes,
     // systemd, and `docker stop` actually send; SIGINT only covers an interactive
@@ -86,6 +99,18 @@ async fn run() -> Result<()> {
     // in tests or alternative hosting environments by passing a different future.
     run_with_shutdown(lifecycle::termination_signal()).await
 }
+
+const USAGE: &str = "\
+usage: felix-broker                 start a broker, configured by environment
+                                    variables or FELIX_BROKER_CONFIG
+       felix-broker --print-config  print the configuration it would run with
+       felix-broker inspect ...     read a data directory, offline
+       felix-broker restore-point --point FILE [--node NODE]
+       felix-broker rotate-storage-id [--dir DIR]
+       felix-broker --help
+
+Settings: https://docs.getfelix.dev/reference/environment-variables/
+";
 
 /// Print the configuration this broker would run with, and stop.
 ///

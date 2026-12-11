@@ -6,7 +6,6 @@
 //! single in-process broker, and keeps control-plane and routing types out of
 //! it.
 
-use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,9 +53,8 @@ pub trait Cluster: Send + Sync + 'static {
     fn placement(&self, shard: &ShardRef<'_>) -> Placement;
 
     /// Admit one write to a shard, the way a Felix publish is admitted: this
-    /// broker must lead the shard, hold its lease, and the shard's write fence
-    /// must be open. Hold the permit until the write is durable, so a move
-    /// waits for it.
+    /// broker must lead the shard and hold its lease. The permit names the
+    /// generation the write was admitted at.
     async fn admit_write(&self, shard: &ShardRef<'_>) -> Result<WritePermit, WriteError>;
 
     /// The fleet feature a shard needs before it stores record keys and
@@ -130,34 +128,19 @@ pub trait Cluster: Send + Sync + 'static {
     }
 }
 
-/// A write's place in its shard's fence. Dropping it lets a move proceed.
+/// What [`Cluster::admit_write`] admitted a write at.
 #[derive(Default)]
 pub struct WritePermit {
     generation: u64,
-    _guard: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl WritePermit {
-    /// A permit that holds `guard`, entered at `generation`, until it is
-    /// dropped.
-    pub fn holding(guard: impl Any + Send + Sync, generation: u64) -> Self {
-        Self {
-            generation,
-            _guard: Some(Box::new(guard)),
-        }
-    }
-
-    /// A permit at `generation` that holds no fence, for a shard whose
-    /// writes never enter one.
+    /// A permit at `generation`.
     pub fn at(generation: u64) -> Self {
-        Self {
-            generation,
-            _guard: None,
-        }
+        Self { generation }
     }
 
-    /// The generation the write was admitted at; zero for a permit that
-    /// holds no fence.
+    /// The generation the write was admitted at; zero when it has none.
     pub fn generation(&self) -> u64 {
         self.generation
     }

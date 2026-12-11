@@ -106,6 +106,22 @@ where
     })
 }
 
+fn listen(listener: std::net::TcpListener) -> std::io::Result<tokio::net::TcpListener> {
+    listener.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(listener)
+}
+
+/// The listener held for a first start, or `addr` bound again for a restart.
+async fn bind(
+    addr: SocketAddr,
+    held: Option<std::net::TcpListener>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    match held {
+        Some(listener) => listen(listener),
+        None => tokio::net::TcpListener::bind(addr).await,
+    }
+}
+
 struct Running {
     handle: RaftHandle,
     store: Arc<RaftStore>,
@@ -120,6 +136,10 @@ struct Member {
     dir: tempfile::TempDir,
     peer: SocketAddr,
     api: SocketAddr,
+    /// The peer and API listeners, bound when the member was made and held
+    /// for its first start so no other process can take the ports first. A
+    /// restart binds the same addresses again.
+    held: Option<(std::net::TcpListener, std::net::TcpListener)>,
     running: Option<Running>,
 }
 
@@ -153,20 +173,23 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// Start three members and form the group. `front` is the address brokers use.
+    /// Start three members and form the group. `front` is the listener brokers use.
     pub(super) async fn start(
         runtime: tokio::runtime::Handle,
         liveness: NodeLivenessConfig,
-        front: SocketAddr,
+        front: std::net::TcpListener,
         engine: String,
     ) -> Result<Self> {
         let mut members = Vec::new();
         for i in 0..MEMBERS {
+            let peer = ports::bound_tcp()?;
+            let api = ports::bound_tcp()?;
             members.push(Member {
                 id: (i + 1) as NodeId,
                 dir: tempfile::tempdir().context("member directory")?,
-                peer: ports::free_tcp()?,
-                api: ports::free_tcp()?,
+                peer: peer.local_addr().context("peer address")?,
+                api: api.local_addr().context("api address")?,
+                held: Some((peer, api)),
                 running: None,
             });
         }
@@ -178,10 +201,8 @@ impl Group {
                 if from == to {
                     continue;
                 }
-                let addr = ports::free_tcp()?;
-                let listener = tokio::net::TcpListener::bind(addr)
-                    .await
-                    .context("bind link")?;
+                let listener = listen(ports::bound_tcp()?).context("bind link")?;
+                let addr = listener.local_addr().context("link address")?;
                 let gate = Gate::open();
                 let target = members[to].peer;
                 let link_gate = gate.clone();
@@ -197,9 +218,7 @@ impl Group {
         }
         let live: Live = Arc::new(Mutex::new(vec![None; MEMBERS]));
         let front_live = Arc::clone(&live);
-        let listener = tokio::net::TcpListener::bind(front)
-            .await
-            .context("bind front")?;
+        let listener = listen(front).context("bind front")?;
         let rotation = std::sync::atomic::AtomicUsize::new(0);
         forwarders.push(forward(&runtime, listener, move || {
             let mut live: Vec<_> = front_live
@@ -318,10 +337,17 @@ impl Group {
     /// a restart on a used one.
     async fn run(&self, members: &mut [Member], index: usize) -> Result<()> {
         let setup = Arc::clone(&self.setup);
-        let (id, dir, peer, api) = {
-            let m = &members[index];
-            (m.id, m.dir.path().to_path_buf(), m.peer, m.api)
+        let (id, dir, peer, api, held) = {
+            let m = &mut members[index];
+            (
+                m.id,
+                m.dir.path().to_path_buf(),
+                m.peer,
+                m.api,
+                m.held.take(),
+            )
         };
+        let (held_peer, held_api) = held.unzip();
         let started = self
             .setup
             .runtime
@@ -366,9 +392,7 @@ impl Group {
                 let mut tasks = Vec::new();
                 tasks.push(store.spawn_identity_recorder(setup.engine.clone(), stop.clone()));
 
-                let peers = tokio::net::TcpListener::bind(peer)
-                    .await
-                    .context("bind peer listener")?;
+                let peers = bind(peer, held_peer).await.context("bind peer listener")?;
                 let router = handle.rpc_router();
                 tasks.push(tokio::spawn(async move {
                     let _ = axum::serve(peers, router).await;
@@ -403,9 +427,7 @@ impl Group {
                     new_cluster: Default::default(),
                     audit: felix_controlplane_service::audit::AuditSink::new(id.to_string()),
                 };
-                let api_listener = tokio::net::TcpListener::bind(api)
-                    .await
-                    .context("bind api")?;
+                let api_listener = bind(api, held_api).await.context("bind api")?;
                 tasks.push(tokio::spawn(async move {
                     let _ =
                         axum::serve(api_listener, build_router(state).into_make_service()).await;

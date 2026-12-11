@@ -68,23 +68,12 @@ pub(super) struct FakeCluster {
     /// until the test releases it, as a Raft group's commit lags its
     /// proposal.
     pub(super) gated: Mutex<Option<Gated>>,
-    /// Fence permits `admit_write` handed out and not yet dropped.
-    pub(super) live_permits: Arc<AtomicUsize>,
     /// Set to end every credential `authenticate` handed out, and every
     /// anonymous connection that presented a certificate.
     pub(super) credential_ended: tokio::sync::watch::Sender<bool>,
     /// Set, the client certificate of every anonymous connection has passed
     /// its end, whether or not `credential_ended` has fired yet.
     pub(super) certificate_expired: Arc<AtomicBool>,
-}
-
-/// Counts itself in [`FakeCluster::live_permits`] while alive.
-struct PermitGuard(Arc<AtomicUsize>);
-
-impl Drop for PermitGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 /// Commits held by the test, in claim order.
@@ -195,11 +184,7 @@ impl Cluster for FakeCluster {
             return Err(error);
         }
         match self.placement(shard) {
-            Placement::Local { .. } => {
-                self.live_permits.fetch_add(1, Ordering::SeqCst);
-                let guard = PermitGuard(Arc::clone(&self.live_permits));
-                Ok(WritePermit::holding(guard, 0))
-            }
+            Placement::Local { .. } => Ok(WritePermit::at(0)),
             _ => Err(WriteError::NotLeader),
         }
     }
@@ -439,7 +424,6 @@ impl Fixture {
             produce_charges: Mutex::new(Vec::new()),
             peer_certs_seen: Mutex::new(Vec::new()),
             gated: Mutex::new(None),
-            live_permits: Arc::new(AtomicUsize::new(0)),
             credential_ended: tokio::sync::watch::channel(false).0,
             certificate_expired: Arc::new(AtomicBool::new(false)),
         });

@@ -825,6 +825,35 @@ async fn a_waited_on_group_is_not_evicted() {
     assert_eq!(fx.reader.evict_idle(later), 1);
 }
 
+/// An extended claim keeps its group from being evicted after a shorter claim
+/// beside it lapses: a rebuilt tracker would hand the extended record out
+/// again while its holder is still working on it.
+#[tokio::test]
+async fn an_extended_claim_keeps_its_group_past_a_lapsed_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fx = open(dir.path());
+    publish(&fx.log, &["a", "b"]).await;
+    let now = Instant::now();
+    fx.reader.poll(&key(), &fx.log, 1, now).await.expect("poll");
+    let held = fx.reader.poll(&key(), &fx.log, 1, now).await.expect("poll");
+    let hours = Duration::from_secs(2 * 3600);
+    fx.reader
+        .extend(&key(), held[0].offset, held[0].attempts, hours, now)
+        .await
+        .expect("extend");
+
+    let idle = now + VIS + fx.reader.idle_after() + Duration::from_secs(1);
+    assert_eq!(
+        fx.reader.evict_idle(idle),
+        0,
+        "evicted while an extended claim still stands"
+    );
+    assert_eq!(
+        fx.reader.evict_idle(now + hours + fx.reader.idle_after()),
+        1
+    );
+}
+
 /// Claims made before the tracker was rebuilt (a move back, a failover, an
 /// eviction) are still the consumer's to settle, in any order, and a record
 /// settled that way is not handed out again.
