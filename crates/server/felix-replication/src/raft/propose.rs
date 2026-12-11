@@ -79,7 +79,7 @@ pub(crate) enum Heard {
     Applied,
 }
 
-/// When [`super::RaftEngine::publish`] answers the publisher. Subscribers
+/// When [`super::RaftShard::publish`] answers the publisher. Subscribers
 /// get the batch at its commit either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerAt {
@@ -87,13 +87,13 @@ pub enum AnswerAt {
     Commit,
     /// Once the batch is on this leader's log as far as its [`AckAt`]
     /// asks, if the leader lease holds then
-    /// ([`super::RaftEngine::admit_local_ack`]). If it does not, as
+    /// ([`super::RaftShard::admit_local_ack`]). If it does not, as
     /// [`Self::Majority`] answers under the same [`AckAt`], so never later
     /// than a `Quorum` publish. A `Leader` stream: the batch can still be
     /// lost if this broker stops leading before it commits.
     Lease,
     /// Once a majority of the shard's voters has written the batch
-    /// ([`super::RaftEngine::await_quorum_ack`]), or at the commit if that
+    /// ([`super::RaftShard::await_quorum_ack`]), or at the commit if that
     /// is first. A `Quorum` stream that is not fsynced on commit: the batch
     /// survives a change of leader and process crashes, and is lost only
     /// if a majority of copies each lose their unsynced tail, by a power
@@ -102,7 +102,7 @@ pub enum AnswerAt {
     Majority,
 }
 
-/// A publish batch for [`super::RaftEngine::propose`]. It must hold a record.
+/// A publish batch for [`super::RaftShard::propose`]. It must hold a record.
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub records: Vec<Record>,

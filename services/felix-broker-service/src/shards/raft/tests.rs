@@ -797,7 +797,7 @@ async fn no_member_opens_before_the_restore_gate_passes_the_root() {
     let mut left = fed();
     shards.take(&mut left).await;
     assert!(left.is_empty(), "a held Raft shard was left to the hybrid");
-    assert!(shards.engine_for(&orders).is_none());
+    assert!(shards.shard_for(&orders).is_none());
     assert!(matches!(
         shards.dispatch(&orders, &|_| None),
         Some(Dispatch::Unavailable(Reason::NotReady))
@@ -811,7 +811,7 @@ async fn no_member_opens_before_the_restore_gate_passes_the_root() {
         .await
         .expect("the feed was not woken");
     shards.take(&mut fed()).await;
-    assert!(shards.engine_for(&orders).is_some());
+    assert!(shards.shard_for(&orders).is_some());
     shards.runtime.shutdown().await;
 }
 
@@ -892,7 +892,7 @@ async fn a_directory_from_before_copy_ids_is_not_opened() {
     let mut left = assignments([assigned(orders.clone(), INCARNATION)]);
     shards.take(&mut left).await;
     assert!(left.is_empty(), "the refused shard was left to the hybrid");
-    assert!(shards.engine_for(&orders).is_none());
+    assert!(shards.shard_for(&orders).is_none());
     assert_eq!(listing(), before);
     assert_eq!(
         felix_storage::raft_copy::kept_copies(&dir).expect("kept"),
@@ -904,7 +904,7 @@ async fn a_directory_from_before_copy_ids_is_not_opened() {
     shards
         .take(&mut assignments([assigned(orders.clone(), INCARNATION)]))
         .await;
-    assert!(shards.engine_for(&orders).is_some());
+    assert!(shards.shard_for(&orders).is_some());
     shards.shutdown().await;
 }
 
@@ -982,9 +982,9 @@ async fn a_durable_stream_shard_opens_as_a_raft_member() {
     // registered yet are nobody's this pass: a cache is never in memory.
     let kept: Vec<_> = left.into_keys().collect();
     assert_eq!(kept, vec![key("scratch", 0)]);
-    assert!(shards.engine_for(&key("unknown", 0)).is_none());
-    assert!(shards.engine_for(&cache).is_none());
-    assert!(shards.engine_for(&key("scratch", 0)).is_none());
+    assert!(shards.shard_for(&key("unknown", 0)).is_none());
+    assert!(shards.shard_for(&cache).is_none());
+    assert!(shards.shard_for(&key("scratch", 0)).is_none());
 
     until("the member to lead its group of one", || {
         shards
@@ -997,8 +997,11 @@ async fn a_durable_stream_shard_opens_as_a_raft_member() {
         shards.leading(&orders).is_some()
     })
     .await;
-    assert_eq!(shards.leading(&orders), shards.engine.open_term(&orders));
-    assert!(shards.engine_for(&orders).is_some());
+    assert_eq!(
+        shards.leading(&orders),
+        shards.shard_for(&orders).and_then(|raft| raft.open_term())
+    );
+    assert!(shards.shard_for(&orders).is_some());
 
     let storage = broker.durable_storage().expect("storage");
     assert!(
@@ -1421,7 +1424,9 @@ async fn a_term_is_not_served_while_nothing_says_what_committed() {
     let orders = key("orders", 0);
     take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
     until("the member to lead its group of one", || {
-        shards.engine.open_term(&orders).is_some()
+        shards
+            .shard_for(&orders)
+            .is_some_and(|raft| raft.open_term().is_some())
     })
     .await;
     tokio::time::sleep(LEAD_RETRY * 10).await;
@@ -2936,7 +2941,7 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         all.is_empty(),
         "a Raft shard held elsewhere went to the hybrid"
     );
-    assert!(outside.shards.engine_for(&orders).is_none());
+    assert!(outside.shards.shard_for(&orders).is_none());
     assert_eq!(
         EngineShards::elected_leader(&*outside.shards, &orders),
         None

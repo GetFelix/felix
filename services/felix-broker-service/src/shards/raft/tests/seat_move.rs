@@ -38,7 +38,7 @@ async fn a_destination_with_no_member_forwards_to_a_reported_voter() {
     moved.replicas = vec!["broker-b".to_string(), "broker-c".to_string()];
     moved.raft_voters = Some(voters_on(&["broker-b", "broker-c"]));
     shards.take(&mut assignments([moved.clone()])).await;
-    assert!(shards.engine_for(&orders).is_none());
+    assert!(shards.shard_for(&orders).is_none());
     let addr: SocketAddr = "127.0.0.1:7000".parse().expect("addr");
     match shards.dispatch(&orders, &|_| Some(addr)) {
         Some(Dispatch::Forward { node_id, .. }) => assert_eq!(node_id, "broker-b"),

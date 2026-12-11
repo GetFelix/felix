@@ -147,20 +147,22 @@ impl RaftShards {
         #[cfg(test)]
         self.retention_gate.pause().await;
         let ack = AckAt::for_fsync(&storage.config().fsync_mode);
-        let outcome = match self
-            .engine
-            .trim_below(
-                &self.broker,
-                stream,
-                key,
-                Some(term),
-                cut,
-                Bytes::new(),
-                ack,
-                TRIM_WITHIN,
-            )
-            .await
-        {
+        let Some(shard) = self.engine.shard(key) else {
+            return match self.leading(key) == Some(term) {
+                true => Pass::Refused("this broker holds no member of the shard".to_string()),
+                false => Pass::Nothing,
+            };
+        };
+        let trimmed = shard.trim_below(
+            &self.broker,
+            stream,
+            Some(term),
+            cut,
+            Bytes::new(),
+            ack,
+            TRIM_WITHIN,
+        );
+        let outcome = match trimmed.await {
             Ok(proposed) => proposed.complete().await.map_err(|failed| match failed {
                 TrimFailed::Engine(err) => err.to_string(),
                 TrimFailed::Broker(err) => err.to_string(),

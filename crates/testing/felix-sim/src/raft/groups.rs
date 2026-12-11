@@ -20,7 +20,7 @@ use felix_cluster::history::group::{
 };
 use felix_cluster::history::rng::Rng;
 use felix_replication::engine::{CommitError, HandOver, WriteFence, Written};
-use felix_replication::raft::{GroupWriteError, RaftEngine};
+use felix_replication::raft::{GroupWriteError, RaftEngine, RaftShard};
 use felix_replication::{ShardKey, ShardKind};
 use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
@@ -103,7 +103,8 @@ impl Leads {
     fn serving(&self, shard: &ShardKey) -> Option<u64> {
         let term = self.terms.lock().get(shard)?.term;
         let node = self.node.get()?;
-        (node.engine.open_term(shard) == Some(term)).then_some(term)
+        let open = node.engine.shard(shard)?.open_term();
+        (open == Some(term)).then_some(term)
     }
 }
 
@@ -166,6 +167,13 @@ impl GroupsOnRaft {
             .serving(shard)
             .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))
     }
+
+    /// `shard`'s member here, refused as the service refuses one it lacks.
+    fn member(&self, shard: &ShardKey) -> Result<RaftShard, BrokerError> {
+        self.engine
+            .shard(shard)
+            .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))
+    }
 }
 
 impl GroupConsensus for GroupsOnRaft {
@@ -176,12 +184,12 @@ impl GroupConsensus for GroupsOnRaft {
     ) -> felix_broker::Result<FreshGroups> {
         let shard = shard_of(key);
         let term = self.serving(&shard)?;
+        let member = self.member(&shard)?;
         if !self.stale {
-            within(deadline, self.engine.confirm_read(&shard, term)).await?;
+            within(deadline, member.confirm_read(term)).await?;
         }
-        let groups = self
-            .engine
-            .groups(&shard)
+        let groups = member
+            .groups()
             .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))?;
         Ok(FreshGroups { term, groups })
     }
@@ -189,12 +197,12 @@ impl GroupConsensus for GroupsOnRaft {
     fn leading(&self, key: &GroupKey) -> Option<FreshGroups> {
         let shard = shard_of(key);
         let term = self.serving(&shard).ok()?;
-        let groups = self.engine.groups(&shard)?;
+        let groups = self.engine.shard(&shard)?.groups()?;
         Some(FreshGroups { term, groups })
     }
 
     fn folded(&self, key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
-        self.engine.groups(&shard_of(key))
+        self.engine.shard(&shard_of(key))?.groups()
     }
 
     async fn caught_up(
@@ -210,7 +218,8 @@ impl GroupConsensus for GroupsOnRaft {
         if self.stale {
             return Ok(());
         }
-        within(deadline, self.engine.applied_own_term(&shard, term)).await
+        let member = self.member(&shard)?;
+        within(deadline, member.applied_own_term(term)).await
     }
 
     async fn propose(
@@ -221,8 +230,8 @@ impl GroupConsensus for GroupsOnRaft {
     ) -> felix_broker::Result<Proposed> {
         let stamp = self.stamp.fetch_add(1, Ordering::Relaxed);
         let written = self
-            .engine
-            .propose_groups(&shard_of(key), term, stamp, entries)
+            .member(&shard_of(key))?
+            .propose_groups(term, stamp, entries)
             .await
             .map_err(proposal_error)?;
         Ok(Proposed {
@@ -246,8 +255,8 @@ impl GroupConsensus for GroupsOnRaft {
         };
         // The deadline is on tokio's paused clock, not the system's.
         let timeout = deadline.saturating_duration_since(Instant::now().into_std());
-        self.engine
-            .await_commit(&shard_of(key), written, timeout)
+        self.member(&shard_of(key))?
+            .await_commit(written, timeout)
             .await
             .map_err(broker_error)
     }
@@ -414,7 +423,7 @@ impl Sim {
     fn forget_claims_of(&self, member: usize, shard: u32) {
         let at = self.at(member);
         let key = super::key(shard);
-        if let Some(term) = at.engine.open_term(&key) {
+        if let Some(term) = at.engine.shard(&key).and_then(|raft| raft.open_term()) {
             at.groups.step_down(&group_of(&key), term);
         }
     }
@@ -450,8 +459,9 @@ impl Sim {
         );
         let committed = || {
             at.engine
-                .read_bound(&bound)
-                .map_err(|_| BrokerError::StateNotReadable(NotReadable::Refused))
+                .shard(&bound)
+                .map(|raft| raft.read_bound())
+                .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))
         };
         let invoke = self.now();
         let claims = self.groups?;

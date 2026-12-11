@@ -84,7 +84,10 @@ impl Led {
     }
 
     fn admit(&self) -> Result<(), CommitError> {
-        self.engine.admit_local_ack(&shard(0), self.term)
+        self.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(self.term)
     }
 
     /// The leader with a majority's answer inside its lease.
@@ -158,23 +161,39 @@ async fn stopped_whole(ticking: bool) -> (Cluster, MemberId, u64, [&'static str;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_is_acknowledged_locally_inside_the_lease_and_on_commit_outside_it() {
     let mut led = Led::leased().await;
-    let other_term = led.engine.admit_local_ack(&shard(0), led.term + 1);
+    let other_term = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .admit_local_ack(led.term + 1);
     assert_eq!(lost(&other_term), lease::NOT_LEADING);
     let follower = led.followers().next().expect("a follower");
     let follower = RaftEngine::new(led.cluster.runtime(&follower));
-    let not_leader = follower.admit_local_ack(&shard(0), led.term);
+    let not_leader = follower
+        .shard(&shard(0))
+        .expect("a member here")
+        .admit_local_ack(led.term);
     assert_eq!(lost(&not_leader), lease::NOT_LEADING);
 
     // Nobody hears the leader, so nothing commits. The lease still holds.
     led.cluster.net.cut.lock().extend(BROKERS.map(String::from));
     let written = led.propose(1).await;
-    let acked = led.engine.await_ack(&shard(0), written, PATIENCE).await;
+    let acked = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_ack(written, PATIENCE)
+        .await;
     assert_eq!(acked, Ok(()));
     assert_eq!(led.status().committed, Some(led.committed));
 
     tokio::time::sleep(timers().lease + Duration::from_millis(100)).await;
     assert_eq!(lost(&led.admit()), lease::LAPSED);
-    let waiting = led.engine.await_ack(&shard(0), written, PATIENCE);
+    let waiting = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_ack(written, PATIENCE);
     let waiting = tokio::spawn(waiting);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!waiting.is_finished(), "acknowledged outside the lease");
@@ -370,7 +389,11 @@ async fn a_link_slower_than_the_heartbeat_commits_and_ages_the_lease() {
         "the slow link cost an election"
     );
     assert!(
-        led.engine.admit_local_ack(&shard(0), led.term).is_ok(),
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .is_ok(),
         "the lease lapsed over a link {slow:?} slow"
     );
     led.cluster.stop().await;
@@ -461,7 +484,11 @@ async fn a_later_void_does_not_lift_an_earlier_one() {
 async fn a_transfer_voids_the_leaders_term_before_it_is_asked_for() {
     let mut led = Led::leased().await;
     assert_eq!(
-        led.engine.transfer_starting(&shard(0)).await,
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .transfer_starting()
+            .await,
         Some(led.term)
     );
     assert_eq!(led.status().role, Role::Leader);
@@ -491,17 +518,22 @@ async fn a_transfer_request_voids_the_term_before_it_leaves() {
     led.cluster.stop().await;
 }
 
-/// **`RaftEngine::transfer` gives the term up and hands the group on.**
+/// **`RaftShard::transfer` gives the term up and hands the group on.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transfer_ends_the_term_and_its_lease() {
     let mut led = Led::leased().await;
     let target = MemberId::new(led.followers().next().expect("a follower"), 1);
-    let handed = led.engine.transfer(&shard(0), target.clone()).await;
+    let handed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .transfer(target.clone())
+        .await;
     assert_eq!(handed, Some(led.term));
     assert_eq!(lost(&led.admit()), lease::VOID);
-    assert_eq!(
-        led.engine.transfer(&shard(7), led.leader.clone()).await,
-        None
+    assert!(
+        led.engine.shard(&shard(7)).is_none(),
+        "no member of it here"
     );
     // The target stands at once, on the old leader's word.
     let next = led.term + 1;
@@ -524,7 +556,12 @@ async fn a_transfer_that_expires_leaves_the_old_term_void() {
     // Nothing the followers send is heard, so only the old leader can win.
     led.cluster.net.muted.lock().extend(led.followers());
     let target = MemberId::new(led.followers().next().expect("a follower"), 1);
-    let handed = led.engine.transfer(&shard(0), target).await;
+    let handed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .transfer(target)
+        .await;
     assert_eq!(handed, Some(led.term));
     // It waits for the target and sends nothing: still the old term's
     // leader as openraft has it, with no lease.
@@ -542,7 +579,11 @@ async fn a_transfer_that_expires_leaves_the_old_term_void() {
     assert!(led.member().lease().void() >= led.term);
     let engine = &led.engine;
     soon("no lease in the new term", || {
-        engine.admit_local_ack(&shard(0), term).is_ok()
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(term)
+            .is_ok()
     })
     .await;
     led.heal();
@@ -567,7 +608,14 @@ async fn a_leader_whose_transfer_expires_stands_outside_the_bound() {
     led.cluster.net.lose_transfers.store(true, Relaxed);
     led.cluster.net.muted.lock().extend(led.followers());
     let target = MemberId::new(led.followers().next().expect("a follower"), 1);
-    assert_eq!(led.engine.transfer(&shard(0), target).await, Some(led.term));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .transfer(target)
+            .await,
+        Some(led.term)
+    );
     let member = led.member();
     soon("a leader's election timer stayed off", || {
         member.leads() && member.elections_on()
@@ -1097,7 +1145,11 @@ async fn a_held_member_handed_the_leadership_stands_and_is_ticked() {
     assert_eq!(status.ticks, 0, "{target} was ticked while it followed");
 
     let engine = RaftEngine::new(cluster.runtime(&leader.broker));
-    let handed = engine.transfer(&shard(0), MemberId::new(target, 1)).await;
+    let handed = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .transfer(MemberId::new(target, 1))
+        .await;
     assert_eq!(handed, Some(term));
     eventually(|| {
         let status = runtime.status(&shard(0))?;

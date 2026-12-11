@@ -278,14 +278,7 @@ impl ForwardingHandler {
                 // not for whichever one this path happened to provide.
                 if let Err(err) = self
                     .engine
-                    .await_commit(
-                        &handle,
-                        Some(&key),
-                        &outcome,
-                        publish.shard.generation,
-                        self.quorum_timeout,
-                    )
-                    .await
+                    .check_acknowledgeable(&handle, Some(&key), &outcome)
                 {
                     metrics::record_served(metrics::OUTCOME_ERROR);
                     // A sequenced forward can be sent again to whoever leads
