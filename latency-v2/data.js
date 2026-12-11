@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008894749,
+  "lastUpdate": 1797016564196,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -107514,6 +107514,72 @@ window.BENCHMARK_DATA = {
             "range": "433.31",
             "unit": "us",
             "extra": "trials: 5\nmedian: 895.00\nmean: 904.40\nstdev: 433.31\ncv: 47.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca9f9424de908dd798debe3ebfb8d515d7106c37",
+          "message": "perf(raft): send a commit-only append at once, not in a heartbeat batch (Refs #3687) (#3790)\n\n* perf(raft): send a commit-only append at once, not in a heartbeat batch (Refs #3687)\n\nThe heartbeat batcher treated every append with no entries as a\nheartbeat, so the commit-only append openraft sends after each commit\nwaited up to beat_window (1 to 2 ms) on top of the commit hold. A\nfollower's answers reach openraft in send order, so a write sent while\nthat append was out had its commit, and its Quorum ack, held as well.\nWith writes spread over a broker's shards a shard's next write rarely\nlands inside the commit hold, so this was the usual case: in a one-box\nRF 3 Quorum periodic latency run, about a third of writes went out\nbehind a batched commit and acks gained a second mode near 2.5 ms, the\nmode the GCP run in #3687 shows in rf3-quorum-lat.\n\nopenraft sends heartbeats through the same client, each as a stream of\none append, so the client tells them apart by whether the stream goes\non. Heartbeats are still batched.\n\nOne box, 3 brokers on loopback, rf3-quorum-lat shape (1 publisher,\nbatch 1, 6 shards, periodic), 3 paired rounds against main and v0.7.3:\nmain 1,321-1,360 msg/s, ack p99 2.7-2.9 ms; this change 1,591-1,637\nmsg/s, p99 1.1-1.2 ms; v0.7.3 963-1,081 msg/s, p99 1.5-2.1 ms. The\nthroughput cells do not move here; they are CPU-bound on this box.\n\nSpec-Unaffected: when a commit-only append leaves is message delay, which the models leave unbounded.\n\n* broker: a group op waiting on its read index gives way to a hand-over's fence\n\nA planned transfer's drain waits for every group slot, and skips a group\nwhose slot is still busy at half the bound, leaving its leader-held claims\nto be redelivered. A poll that took its slot before the fence and was still\nwaiting on its read index (or on this leader's applies) held it past the\ndrain, though it had handed nothing out. In the simulator that was the\nfailed flush on seed 3: the slot was held 658 ms against a 250 ms drain.\n\nSuch waits now race the fence: once it is up the operation is refused as a\nfenced one is, and the slot is free at once. Nothing has been claimed at\nthat point, so no claim is lost, and an operation past those waits is still\ndrained as before.\n\nSpec-Unaffected: the refused operation has claimed nothing, which FelixRaftGroups already allows as a poll the fence refuses; no modelled state changes.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T19:08:18Z",
+          "tree_id": "2ad937122aafabf6df8080da02ffa6e46d55c27c",
+          "url": "https://github.com/GetFelix/felix/commit/ca9f9424de908dd798debe3ebfb8d515d7106c37"
+        },
+        "date": 1797016547105,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 83,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 83.00\nmean: 83.60\nstdev: 2.07\ncv: 2.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 115,
+            "range": "4.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 117.20\nstdev: 4.66\ncv: 3.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 138,
+            "range": "11.26",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 138.00\nmean: 144.60\nstdev: 11.26\ncv: 7.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 96,
+            "range": "1.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 96.00\nmean: 96.00\nstdev: 1.87\ncv: 1.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 205,
+            "range": "11.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 205.00\nmean: 211.40\nstdev: 11.52\ncv: 5.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 314,
+            "range": "47.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 314.00\nmean: 323.80\nstdev: 47.38\ncv: 14.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
