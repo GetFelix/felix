@@ -910,7 +910,7 @@ impl GroupReader {
                 && slot.cell.get().is_none_or(|tracker| {
                     Arc::strong_count(tracker) == 1
                         && tracker.try_lock().is_ok_and(|tracker| {
-                            tracker.next_lapse().is_none_or(|lapse| lapse <= now)
+                            tracker.last_lapse().is_none_or(|lapse| lapse <= now)
                         })
                 });
             !(unused && now.saturating_duration_since(slot.last_used) >= idle_after)
