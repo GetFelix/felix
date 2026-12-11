@@ -1316,7 +1316,7 @@ the entry the floor starts at loses a record.
 | `FelixRaftReformMarkerAlone.cfg` | `FelixRaftReformBatchAloneIndexOne.cfg` with the switch: a power cut can take a tail holding the marker, or keep it and lose records above it | pass, with `RuleIsPrefixFunction` |
 | `FelixRaftReformMarkerAloneGapZero.cfg` | the gap takes no offset above the marker | violate `NoOffsetReuse` |
 | `FelixRaftReformMarkerAloneReachLost.cfg` | witness: a re-form whose base lost an acknowledged marker | violate `NeverLosesMarker` |
-| `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above |
+| `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above (39,188,297 distinct states, depth 43, 36 minutes with 4 workers) |
 | `FelixRaftStreamPurgeMarkerSnapDropsRule.cfg` | the stream snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
 | `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |
 | `FelixRaftStreamPurgeMarkerReform.cfg` | the same with one re-form and no restart: the re-form keeps the leader's log and pads to the base with gap entries | pass, with `FreshAboveCommitted`: a record written later is above every committed one |

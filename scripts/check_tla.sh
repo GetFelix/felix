@@ -1168,7 +1168,8 @@ weights=(
   "FelixRaftStreamPurgeInstallRefusesLowerFloor 2"
   "FelixRaftStreamPurgeInstallKeepsFloorSmall 2"
   "FelixRaftStreamPurgeReachRewrittenInstall 15"
-  "FelixRaftStreamPurgeMarkerSmall 11"
+  # 39.2M distinct, 36 min on four local cores, about twice that on a runner.
+  "FelixRaftStreamPurgeMarkerSmall 80"
   "FelixRaftStreamPurgeMarkerReform 172"
   "FelixRaftReformMarkerAlone 33"
   "FelixRaftStreamPurgeNoCapSmallRefuse 12"
