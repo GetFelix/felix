@@ -94,12 +94,15 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
 ];
 
 /// What every 0.8 broker reports and uses from the start: every feature in
-/// [`IMPLEMENTED`] but [`PUBLISHER_PRINCIPAL`], which is an opt-in rather
-/// than a version. There is no upgrade from 0.7, so no member of a 0.8 fleet
-/// can lack one: the control plane refuses a broker that does not report them
-/// all, and a broker's [`FleetGate`] has them on before any registration.
-/// A feature added after 0.8 goes in [`IMPLEMENTED`] only, and waits for the
-/// fleet as before.
+/// [`IMPLEMENTED`] but two. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
+/// a version. [`RAFT_WRITTEN_COMMIT`] relaxes durability, so it is on from
+/// the start only in a new cluster: one restored from a backup, or whose
+/// brokers served before, keeps fsyncing on every Raft commit until an
+/// operator finalizes it. There is no upgrade from 0.7, so no member of a 0.8
+/// fleet can lack one: the control plane refuses a broker that does not
+/// report them all, and a broker's [`FleetGate`] has them on before any
+/// registration. A feature added after 0.8 goes in [`IMPLEMENTED`] only, and
+/// waits for the fleet as before.
 pub const BASELINE: &[FleetFeature] = &[
     GENERATION_START,
     MAJORITY_ACK,
@@ -118,7 +121,6 @@ pub const BASELINE: &[FleetFeature] = &[
     RAFT_STREAM_PURGE,
     RAFT_CONSUMER_GROUPS,
     RAFT_FOLLOWER_READ,
-    RAFT_WRITTEN_COMMIT,
     RAFT_CONDITIONAL_BATCHES,
     RAFT_ALONE_REFORM,
     RAFT_ABANDON,

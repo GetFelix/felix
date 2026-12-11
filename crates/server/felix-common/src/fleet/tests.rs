@@ -225,9 +225,10 @@ fn an_unseeded_gate_decides_only_once_adopted() {
 }
 
 /// There is no upgrade from 0.7, so every version-gated feature a 0.8 build
-/// has is baseline. Only the publisher opt-in waits for an operator.
+/// has is baseline. Only the publisher opt-in, and the written commit a
+/// restored cluster leaves to its operator, wait for the fleet.
 #[test]
-fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in() {
+fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_and_written_commit() {
     let baseline: BTreeSet<&str> = BASELINE.iter().map(|f| f.name()).collect();
     let implemented: BTreeSet<&str> = IMPLEMENTED.iter().map(|f| f.name()).collect();
     assert_eq!(baseline.len(), BASELINE.len(), "listed twice");
@@ -236,7 +237,7 @@ fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in() {
             .difference(&baseline)
             .copied()
             .collect::<Vec<_>>(),
-        vec![PUBLISHER_PRINCIPAL.name()],
+        vec![PUBLISHER_PRINCIPAL.name(), RAFT_WRITTEN_COMMIT.name()],
     );
     assert!(baseline.is_subset(&implemented));
 }
@@ -250,9 +251,12 @@ fn a_gate_has_its_baseline_on_before_any_registration_and_keeps_it() {
         assert!(view.supports(*feature), "{feature}");
         assert_eq!(view.decides(*feature), Some(true), "{feature}");
     }
-    // The opt-in still waits for the fleet.
-    assert!(!view.supports(PUBLISHER_PRINCIPAL));
-    assert_eq!(view.decides(PUBLISHER_PRINCIPAL), None);
+    // The opt-in and the written commit still wait for the fleet: until it
+    // answers, a Raft log fsyncs on every commit.
+    for feature in [PUBLISHER_PRINCIPAL, RAFT_WRITTEN_COMMIT] {
+        assert!(!view.supports(feature), "{feature}");
+        assert_eq!(view.decides(feature), None, "{feature}");
+    }
 
     // An answer that leaves them out does not turn them off.
     assert!(gate.restart(std::iter::empty()).is_empty());
@@ -260,6 +264,7 @@ fn a_gate_has_its_baseline_on_before_any_registration_and_keeps_it() {
     assert!(view.adopted());
     assert!(BASELINE.iter().all(|feature| view.supports(*feature)));
     assert_eq!(view.decides(PUBLISHER_PRINCIPAL), Some(false));
+    assert_eq!(view.decides(RAFT_WRITTEN_COMMIT), Some(false));
 
     let seeded = FleetGate::seeded(
         IMPLEMENTED.iter().map(|f| f.name()),

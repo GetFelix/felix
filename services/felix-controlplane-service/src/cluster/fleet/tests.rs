@@ -113,6 +113,18 @@ fn a_new_cluster_leaves_publisher_principal_to_the_operator() {
     );
 }
 
+/// What only a new cluster finalizes is what a broker does not turn on by
+/// itself: a broker on a restored store must not relax before the control
+/// plane, or the operator, says so.
+#[test]
+fn only_a_new_cluster_finalizes_what_brokers_leave_off_until_told() {
+    let not_baseline: Vec<_> = NEW_CLUSTER
+        .iter()
+        .filter(|feature| !felix_common::fleet::BASELINE.contains(feature))
+        .collect();
+    assert_eq!(not_baseline, ONLY_WHEN_NEW.iter().collect::<Vec<_>>());
+}
+
 /// `finalize_in_order` skips the election gate, which only the election
 /// features meet. Holds for a fleet that reports nothing and a level that
 /// is not ready.
@@ -431,17 +443,24 @@ fn current(id: &str, port: u16) -> Node {
     crate::store::contract::nodes::with_features(node(id, port), &all)
 }
 
-/// What the registration handler does, in its order: register, then
-/// finalize. `between` runs after the registration landed,
+/// What the registration handler does, in its order: check placement,
+/// register, then finalize. `between` runs after the registration landed,
 /// where the placement pass it wakes may place a shard.
 async fn register<F, Fut>(store: &Shared, node: Node, between: F) -> BTreeSet<String>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    let never_placed = never_placed(store.as_ref()).await;
     let (_, enabled) = store.register_node_in_fleet(node).await.expect("register");
     between().await;
-    finalize_new_cluster(store, &Arc::new(NewClusterFinalize::default()), enabled).await
+    finalize_new_cluster(
+        store,
+        &Arc::new(NewClusterFinalize::default()),
+        never_placed,
+        enabled,
+    )
+    .await
 }
 
 fn new_cluster_names() -> BTreeSet<String> {
@@ -449,6 +468,15 @@ fn new_cluster_names() -> BTreeSet<String> {
         .iter()
         .map(|feature| feature.name().to_string())
         .collect()
+}
+
+/// What a cluster that is not new finalizes itself: everything but the
+/// written commit, which keeps its Raft logs fsyncing until an operator
+/// finalizes it.
+fn not_new_names() -> BTreeSet<String> {
+    let mut names = new_cluster_names();
+    names.remove(felix_common::fleet::RAFT_WRITTEN_COMMIT.name());
+    names
 }
 
 /// **Streams created before the first broker do not make a cluster old.**
@@ -571,11 +599,12 @@ async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
     );
 }
 
-/// **A restored store finalizes the baseline at its first registration**,
-/// like a new one: every broker that can register reports it, so there is
-/// no older build to keep a rollback window for.
+/// **A restored store is not new**, though its backup named no broker and
+/// no placement: brokers that ran after the backup hold data it does not
+/// know of. It finalizes the baseline, but its Raft logs keep fsyncing on
+/// every commit until an operator finalizes the written commit.
 #[tokio::test]
-async fn a_restored_store_finalizes_the_baseline_at_its_first_registration() {
+async fn a_restored_store_keeps_fsync_until_the_operator_finalizes() {
     let store = memory();
     seed_job(store.as_ref()).await;
     let backup = store.export_state().await;
@@ -586,5 +615,69 @@ async fn a_restored_store_finalizes_the_baseline_at_its_first_registration() {
         .expect("an operator's restore");
 
     let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
+    assert_eq!(enabled, not_new_names());
+
+    let enabled = shared
+        .finalize_fleet_feature(felix_common::fleet::RAFT_WRITTEN_COMMIT.name())
+        .await
+        .expect("the operator's finalize");
     assert_eq!(enabled, new_cluster_names());
+}
+
+/// **A store that ever placed a shard is not new**, even once the shard,
+/// its stream and the broker's record are gone: that broker may still hold
+/// the shard's data, written under fsync, and come back.
+#[tokio::test]
+async fn a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new() {
+    let store = memory();
+    seed_job(store.as_ref()).await;
+    let shared = Arc::clone(&store) as Shared;
+
+    shared
+        .register_node(current("broker-old", 7000))
+        .await
+        .expect("register");
+    shared
+        .put_shard_assignment(crate::store::contract::shards::assignment(0, "broker-old"))
+        .await
+        .expect("placed");
+    shared
+        .delete_stream(&crate::model::StreamKey {
+            tenant_id: "shard-t".to_string(),
+            namespace: "shard-ns".to_string(),
+            stream: "orders".to_string(),
+        })
+        .await
+        .expect("delete stream");
+    crate::store::contract::shards::stop_deleted_groups(shared.as_ref()).await;
+    shared
+        .set_node_lifecycle("broker-old", NodeLifecycle::Down)
+        .await
+        .expect("expired");
+    shared.delete_node("broker-old").await.expect("forgotten");
+    assert!(shared.list_nodes().await.expect("nodes").is_empty());
+
+    assert!(!never_placed(shared.as_ref()).await.expect("placed"));
+    let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
+    assert_eq!(enabled, not_new_names());
+}
+
+/// **A broker that registered before and expired is not new** when it comes
+/// back: it takes the next node incarnation.
+#[tokio::test]
+async fn a_broker_that_registers_again_is_not_new() {
+    let store = memory();
+    seed_job(store.as_ref()).await;
+    let shared = Arc::clone(&store) as Shared;
+    shared
+        .register_node(current("broker-a", 7001))
+        .await
+        .expect("earlier run");
+    shared
+        .set_node_lifecycle("broker-a", NodeLifecycle::Down)
+        .await
+        .expect("expired");
+
+    let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
+    assert_eq!(enabled, not_new_names());
 }

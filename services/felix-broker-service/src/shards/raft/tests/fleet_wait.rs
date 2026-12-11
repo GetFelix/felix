@@ -43,14 +43,19 @@ async fn pass(member: &Member) {
     member.shards.take(&mut assignments([replicated()])).await;
 }
 
-/// **A member the pass reaches before registration answers opens at once,
-/// in the broker's own mode**: what it reads at its open is in the 0.8
-/// baseline, so nothing is left to wait for.
+/// **A member the pass reaches before registration answers opens in the
+/// broker's own mode once it has.** The written commit is not in the 0.8
+/// baseline, so opened at once it would read it as off and fsync on commit
+/// until it next opened.
 #[tokio::test]
 async fn a_member_reached_before_the_fleet_is_known_opens_in_the_configured_mode() {
     let net = Arc::new(Loopback::default());
     let gate = Arc::new(FleetGate::for_this_build());
     let member = relaxed(&net, Arc::clone(&gate)).await;
+    pass(&member).await;
+    assert_eq!(mode(&member).await, None, "opened on an unknown fleet");
+
+    gate.restart([fleet::RAFT_WRITTEN_COMMIT.name()]);
     pass(&member).await;
     assert_eq!(mode(&member).await, Some(PERIODIC));
     assert!(EngineShards::shutdown(&*member.shards).await);
@@ -67,8 +72,7 @@ async fn a_standalone_broker_opens_at_once() {
 }
 
 /// **A start that votes before its restore check does not wait either**:
-/// its members open while the control plane is down, in the broker's own
-/// mode.
+/// its members open while the control plane is down, on the strict mode.
 #[tokio::test]
 async fn a_start_that_votes_unchecked_opens_at_once_and_strict() {
     let net = Arc::new(Loopback::default());
@@ -77,19 +81,22 @@ async fn a_start_that_votes_unchecked_opens_at_once_and_strict() {
         .shards
         .stand_after(tokio_util::sync::CancellationToken::new());
     pass(&member).await;
-    assert_eq!(mode(&member).await, Some(PERIODIC));
+    assert_eq!(mode(&member).await, Some(FsyncMode::OnCommit));
     assert!(EngineShards::shutdown(&*member.shards).await);
 }
 
-/// **A gate of this build decides what the open reads before any answer**,
-/// seeded or not: both features are in the 0.8 baseline.
+/// **A fleet seeded from the saved view with the written commit opens at
+/// once**; one without it waits, since only the written commit is outside
+/// the 0.8 baseline among what the open reads.
 #[test]
-fn a_gate_of_this_build_decides_what_the_open_reads() {
+fn a_seeded_fleet_waits_only_for_what_it_cannot_decide() {
     use super::super::fleet_wait::decided;
     let reported = FleetGate::for_this_build().reported();
-    assert!(decided(FleetGate::for_this_build().view()));
+    assert!(!decided(FleetGate::for_this_build().view()));
+    let written = [fleet::RAFT_WRITTEN_COMMIT.name()];
+    assert!(decided(FleetGate::seeded(reported.clone(), written).view()));
     let none: [&str; 0] = [];
-    assert!(decided(FleetGate::seeded(reported, none).view()));
+    assert!(!decided(FleetGate::seeded(reported, none).view()));
     // A feature this broker does not report is never enabled here.
     assert!(decided(FleetGate::new(Vec::<String>::new()).view()));
 }

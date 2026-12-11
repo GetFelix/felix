@@ -703,7 +703,8 @@ every serving broker supports it. See [Upgrades & Compatibility](/deployment/upg
 The one-way step that turns a fleet feature on. Afterwards, a broker that does
 not support the feature is refused when it registers. The control plane
 finalizes every feature its brokers report at the first registration, except
-the opt-in `publisher_principal`.
+the opt-in `publisher_principal`, and except `raft_written_commit` on a
+cluster that is not new, such as one restored from a backup.
 
 ### Readiness and liveness
 

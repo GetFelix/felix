@@ -683,6 +683,15 @@ const NEW_CLUSTER: [&str; 23] = [
     "stream_incarnations",
 ];
 
+/// What a cluster that is not new finalizes: [`NEW_CLUSTER`] but the
+/// written commit, which waits for the operator.
+fn not_new() -> Vec<&'static str> {
+    NEW_CLUSTER
+        .into_iter()
+        .filter(|name| *name != "raft_written_commit")
+        .collect()
+}
+
 /// [`NEW_CLUSTER`] and `x`, in the order the API lists them.
 fn with_x() -> Vec<&'static str> {
     let mut names = NEW_CLUSTER.to_vec();
@@ -907,11 +916,11 @@ async fn a_store_seeded_before_its_first_broker_is_finalized_on_registration() {
     assert_eq!(enabled, serde_json::json!(NEW_CLUSTER));
 }
 
-/// **A store that placed a shard on a broker that ran before finalizes the
-/// baseline when that broker registers again**: a broker below the baseline
-/// cannot register, so there is no older build to roll back to.
+/// **A store that placed a shard is not new**: a broker may hold its data,
+/// so the written commit, which relaxes fsync, waits for the operator. The
+/// rest of the baseline is finalized, since no broker below it can register.
 #[tokio::test]
-async fn a_store_whose_broker_held_a_shard_is_finalized_when_it_returns() {
+async fn a_store_that_placed_a_shard_keeps_fsync_on_registration() {
     let store = store();
     let token = fleet_token(&store).await;
     scope(&store).await;
@@ -937,7 +946,23 @@ async fn a_store_whose_broker_held_a_shard_is_finalized_when_it_returns() {
     let app = app_with(Arc::clone(&store)).await;
 
     let enabled = register_current(&app, &token, "broker-a", 7001).await;
-    assert_eq!(enabled, serde_json::json!(NEW_CLUSTER));
+    assert_eq!(enabled, serde_json::json!(not_new()));
+}
+
+/// Nor is one whose brokers registered before: an upgrade restarts them, and
+/// each takes the next node incarnation.
+#[tokio::test]
+async fn a_store_whose_brokers_registered_before_keeps_fsync() {
+    let store = store();
+    let token = fleet_token(&store).await;
+    store
+        .register_node(node("broker-a"))
+        .await
+        .expect("old run");
+    let app = app_with(Arc::clone(&store)).await;
+
+    let enabled = register_current(&app, &token, "broker-a", 7000).await;
+    assert_eq!(enabled, serde_json::json!(not_new()));
 }
 
 /// A heartbeat's root sequence is kept per node at its highest, and the

@@ -197,7 +197,7 @@ pub struct PlacementMemory {
     /// Shards short of their replication factor at the last pass, so the
     /// change is logged once.
     under_replicated: usize,
-    /// The cluster's features are finalized
+    /// A new cluster's features are finalized, or it is not new
     /// ([`crate::cluster::fleet::settle_before_first_placement`]).
     new_cluster_settled: bool,
 }

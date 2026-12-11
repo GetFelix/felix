@@ -159,22 +159,28 @@ records included, before it refuses to start.
 
 **Every 0.8 cluster starts with them finalized.** There is no older build to
 roll back to, so the control plane finalizes every feature its brokers
-report, in order, except `publisher_principal`, which stays an opt-in
-because it grows every record by its publisher's id. It does this at the
-first broker registration, whether the cluster is new, restored from a
-backup, or served brokers before, and under the Raft backend once every
-member runs this release. `joint_fence` and `replica_election` belonged to
+report, in order, except two. `publisher_principal` stays an opt-in because
+it grows every record by its publisher's id. `raft_written_commit` relaxes
+how often Raft logs fsync, so the control plane finalizes it only on a new
+cluster: one whose shards were never placed on a broker, whose control plane
+was never restored from a backup, and whose brokers have not registered
+twice. A cluster that is not new keeps fsyncing on every Raft commit until
+you finalize it ([below](#raft_written_commit)). The control plane
+finalizes at the first broker registration, and under the Raft backend once
+every member runs this release. `joint_fence` and `replica_election` belonged to
 the 0.7 replica election, which is gone with the 0.7 replication protocol:
 no broker reports them, so neither can be finalized. If a control-plane
 member is still starting when the brokers register, the control plane
 retries in the background for up to ten minutes and then logs a warning;
 its placement passes keep trying after that. The runbook below applies to
-`publisher_principal` and to features added after 0.8.
+`publisher_principal`, to `raft_written_commit` on a cluster that is not new,
+and to features added after 0.8.
 
 #### The 0.8 baseline
 
 Every 0.8 broker reports the same baseline of fleet features: everything it
-implements except `publisher_principal`, and uses them from its own start.
+implements except `publisher_principal` and `raft_written_commit`, and uses
+them from its own start.
 No setting removes one. The control plane refuses a broker that does not
 report the whole baseline at registration with 409 (`below_baseline`),
 because such a broker predates 0.8:
@@ -446,7 +452,9 @@ already open keeps fsyncing on commit until its broker restarts. Brokers on
 build that does not report it: that build would move a copy aside without the
 reservation the next epoch needs.
 
-- A new cluster starts with it finalized.
+- A new cluster starts with it finalized. A restored cluster, or one whose
+  brokers served before, keeps fsyncing on commit until you finalize it with
+  the runbook above.
 
 #### `raft_alone_reform`
 
