@@ -996,7 +996,8 @@ fi
 # (run 45097934400; 335M, 242M and 169M distinct states). JointCutDead runs
 # nightly. JointDead and JointDeadOneSet run there as well, reported only
 # (tla-walk.yml, #2729); FelixRaftWrittenCommitsReformJointDeadOneSetDirected
-# reaches JointDeadOneSet's violation in seconds and is registered.
+# reaches JointDeadOneSet's violation in 37 minutes (9.1M distinct, depth 34)
+# and is registered.
 # FelixRaftReformKeptPurgeSmall passes in 1 h 49 min and runs nightly
 # (tla-walk.yml); FelixRaftReformKeptPurge runs past four hours.
 # FelixRaftReformKeptTerms passes in 56 minutes and
@@ -1094,6 +1095,8 @@ weights=(
   "FelixRaftEntriesSnapshot 62"
   "FelixRaftEntriesSnapNextIsLast 5"
   "FelixRaftEntriesSnapNextIsLastChecked 2"
+  "FelixRaftWrittenCommitsReformJointDeadOneSetDirected 37"
+  "FelixRaftCacheFull 31"
   "FelixRaftReformBatchAlone 7"
   "FelixRaftReformBatchAloneTwoCuts 7"
   "FelixRaftReformBatchKept 48"
