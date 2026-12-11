@@ -30,6 +30,12 @@ bound. Otherwise the cell is undecided; the caller adds rounds (6, 12, 24). A
 cell undecided at 24 rounds fails as not measured. A missing or partial round
 fails.
 
+--single-node-allowance applies the 0.8.0 single-node allowance
+(docs/release-gate.md, "Single node in 0.8.0"): in release mode the RF 1 cells
+are judged against SINGLE_NODE_THROUGHPUT and SINGLE_NODE_P99 instead of 0.97
+and 1.10. The workflow passes it only when the baseline is a v0.7.x release, so
+it ends when 0.8.0 becomes the baseline.
+
 Engine mode keeps the engine A/B rule: medians, throughput at least 0.90 and
 p99 at most 1.20 of the other engine. Failover and the move pause use the
 paired rule in both modes.
@@ -60,6 +66,21 @@ P99 = (1.10, False, 0.10)
 TURNED_OVER = {"outage_max_ms", "pause_max_ms", "p50_us"}
 TURNED_OVER_97 = (0.97, True, 0.03)
 TURNED_OVER_95 = (0.95, True, 0.05)
+
+# The 0.8.0 single-node allowance, for RF 1 cells against a v0.7.x release only.
+# A Raft publish on one node takes about 12-18 us longer at p50 and single-node
+# batched throughput is 11-15% lower (GCP, 3x c2d-standard-16, Dec 5 2026,
+# scripts/perf/raft-parity/results/2026-12-05-gcp-c2d16-v0.7.3: ratios 0.85-0.89
+# for throughput, 0.91-0.94 for p50 turned over, 1.13-1.15 for p99). The bounds
+# allow that cost and no more: a cell below them is a regression past it.
+SINGLE_NODE_THROUGHPUT = (0.85, True, 0.03)
+SINGLE_NODE_P50 = (0.85, True, 0.10)
+SINGLE_NODE_P99 = (1.20, False, 0.10)
+
+
+def single_node(cell):
+    """An RF 1 cell of the release table (rf1-1k, rf1-64k-b1, ...)."""
+    return cell.startswith("rf1-")
 
 
 def load(path):
@@ -124,8 +145,13 @@ def decide(lo, hi, bound, higher_is_better):
     return "pass" if hi < bound else "fail" if lo > bound else "undecided"
 
 
-def cell_metrics(cell, mode):
-    """The (metric key, rule) pairs a cell is judged on."""
+def cell_metrics(cell, mode, allowance=False):
+    """The (metric key, rule) pairs a cell is judged on. `allowance` is the 0.8.0
+    single-node allowance; it changes release-mode RF 1 cells and nothing else."""
+    if allowance and mode == "release" and single_node(cell):
+        if cell.endswith("-b1"):
+            return [("p50_us", SINGLE_NODE_P50), ("p99_us", SINGLE_NODE_P99)]
+        return [("msg_s", SINGLE_NODE_THROUGHPUT), ("p99_us", SINGLE_NODE_P99)]
     if cell.startswith("failover"):
         return [("outage_max_ms", TURNED_OVER_95)]
     if cell.startswith("move"):
@@ -150,7 +176,7 @@ def verdict_row(cell, key, bound, higher_is_better, margin):
             "margin": margin, "baseline": None, "head": None, "median": None, "lo": None,
             "hi": None, "rounds": 0, "planned": 0, "aa_half_width": None,
             "status": "fail", "reason": "", "ok": False,
-            "informational": cell in INFORMATIONAL_CELLS}
+            "informational": cell in INFORMATIONAL_CELLS, "allowance": False}
 
 
 def judge_paired(cell, sides, key, rule, planned, require_aa):
@@ -213,9 +239,11 @@ def judge_engine(cell, sides, key, min_rounds):
     return v
 
 
-def judge(cells, mode="release", expected=(), rounds=None, min_rounds=1, require_aa=False):
+def judge(cells, mode="release", expected=(), rounds=None, min_rounds=1, require_aa=False,
+          single_node_allowance=False):
     """One verdict per (cell, metric). `rounds` is the rounds attempted; by default
-    the highest round number seen in the cell, so a round one side lost is partial."""
+    the highest round number seen in the cell, so a round one side lost is partial.
+    `single_node_allowance` judges release-mode RF 1 cells by the 0.8.0 allowance."""
     cells = dict(cells)
     for cell in expected:
         cells.setdefault(cell, {})
@@ -223,12 +251,15 @@ def judge(cells, mode="release", expected=(), rounds=None, min_rounds=1, require
     for cell, sides in sorted(cells.items()):
         seen = {r.get("round") for rows in sides.values() for r in rows}
         planned = rounds if rounds is not None else len(seen)
-        for key, rule in cell_metrics(cell, mode):
+        allowed = single_node_allowance and mode == "release" and single_node(cell)
+        for key, rule in cell_metrics(cell, mode, single_node_allowance):
             paired_rule = mode == "release" or cell.startswith(("failover", "move"))
             if paired_rule:
-                verdicts.append(judge_paired(cell, sides, key, rule, planned, require_aa))
+                v = judge_paired(cell, sides, key, rule, planned, require_aa)
             else:
-                verdicts.append(judge_engine(cell, sides, key, min_rounds))
+                v = judge_engine(cell, sides, key, min_rounds)
+            v["allowance"] = allowed
+            verdicts.append(v)
     return verdicts
 
 
@@ -241,6 +272,8 @@ def render(verdicts):
     ratio = lambda x: "n/a" if x is None else f"{x:.3f}"
     for v in verdicts:
         bound = (">" if v["higher_is_better"] else "<") + f" {v['bound']:.2f}"
+        if v.get("allowance"):
+            bound += " (0.8.0 single-node allowance)"
         interval_text = "n/a" if v["lo"] is None else f"{v['lo']:.3f} to {v['hi']:.3f}"
         result = "pass" if v["ok"] else v["status"].upper()
         if v["informational"]:
@@ -310,6 +343,9 @@ def main(argv):
                          help="comma-separated cells that must have results")
     compare.add_argument("--min-rounds", type=int, default=1,
                          help="engine mode: rounds both sides must complete for each cell")
+    compare.add_argument("--single-node-allowance", action="store_true",
+                         help="judge release-mode RF 1 cells by the 0.8.0 single-node allowance; "
+                              "only against a v0.7.x baseline (docs/release-gate.md)")
     compare.add_argument("--md")
     compare.add_argument("--json")
     merge_cmd = sub.add_parser("merge")
@@ -339,7 +375,8 @@ def main(argv):
         return 0
 
     expected = [c for c in args.expect_cells.split(",") if c]
-    verdicts = judge(load(args.results), args.mode, expected, args.rounds, args.min_rounds, args.aa)
+    verdicts = judge(load(args.results), args.mode, expected, args.rounds, args.min_rounds, args.aa,
+                     args.single_node_allowance)
     if not verdicts:
         sys.exit("no results")
     gating = [v for v in verdicts if not v["informational"]]

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use felix_storage::log::Index;
 use felix_storage::log::{AppendRecord, LogRecord, RecordMark};
 use felix_storage::metadata_store::{MetadataStore, STORE_DIR};
 use felix_storage::raft_log::{
@@ -395,7 +396,7 @@ impl StateMachineStore {
             .install(StoredSnapshot {
                 last: meta.last_log_id.map(|id| SnapshotId {
                     term: *id.leader_id,
-                    index: id.index,
+                    index: Index::new(id.index),
                 }),
                 meta: serde_json::to_vec(&wire::SnapshotMeta::from(meta))
                     .map_err(io::Error::other)?

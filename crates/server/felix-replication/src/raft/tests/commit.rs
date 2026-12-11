@@ -2,6 +2,7 @@
 //! write's wait for its commit, the read-index round, and when a shard
 //! opens and closes.
 
+use felix_storage::log::Index;
 use std::sync::atomic::Ordering::Relaxed;
 
 use felix_storage::waiters::Queue;
@@ -223,7 +224,10 @@ pub(super) fn lost(result: &Result<(), CommitError>) -> &'static str {
 }
 
 fn at(term: u64, index: u64) -> LogPoint {
-    LogPoint { term, index }
+    LogPoint {
+        term,
+        index: Index::new(index),
+    }
 }
 
 /// **A publisher's claim keeps its record's skip count through any number
@@ -902,7 +906,7 @@ async fn the_read_bound_never_passes_the_commit_index() {
         end = led.propose(round % 3 + 1).await.end;
         assert_eq!(within(&led.engine, &leader).await, held);
         let flushed = led.status().flushed.expect("flushed");
-        assert_eq!(flushed.index + 1, end, "the leader holds it on disk");
+        assert_eq!(flushed.index.get() + 1, end, "the leader holds it on disk");
     }
     assert_eq!(
         led.engine
@@ -1585,7 +1589,16 @@ async fn a_lease_answer_is_marked_at_its_entry_and_read_at_its_offset() {
         .admit_local_ack_of(ahead)
         .expect("answered on the lease");
     let term = led.term;
-    assert_eq!(group.led_acked(), Some((term, LogPoint { term, index })));
+    assert_eq!(
+        group.led_acked(),
+        Some((
+            term,
+            LogPoint {
+                term,
+                index: Index::new(index)
+            }
+        ))
+    );
     assert!(
         runtime.read_barrier(&shard(0)).await.is_err(),
         "a read must wait for the offset the write was answered at"
@@ -1729,7 +1742,10 @@ async fn only_the_leader_reports_its_committed_log_id() {
                 panic!("one led group, got {commits:?}");
             };
             assert_eq!(*group.shard, shard(0));
-            assert!(at.index >= committed, "{at:?} below {committed}");
+            assert!(
+                at.index >= Index::new(committed),
+                "{at:?} below {committed}"
+            );
             assert_eq!(at.term, led.term);
         } else {
             assert!(commits.is_empty(), "{broker} leads nothing");
@@ -1768,7 +1784,7 @@ mod skipped_counts {
         let snapshots = felix_storage::raft_log::SnapshotStore::open(dir.path()).expect("store");
         let base = LogPoint {
             term: 1,
-            index: 100,
+            index: Index::new(100),
         };
         let voters = std::collections::BTreeSet::new();
         let stored = super::super::super::machine::base_snapshot(base, &voters).expect("snapshot");
@@ -2030,7 +2046,7 @@ async fn a_member_resuming_inside_a_batch_reads_it_back_from_its_log() {
     };
     let cond = |position| RecordMark::CondPiece(CondPiece { position, len: 3 });
     log.append_for_tests(
-        0,
+        Index::new(0),
         vec![
             mark(RecordMark::GenerationStart),
             mark(RecordMark::None),
@@ -2349,6 +2365,6 @@ fn entries_after_the_marker_take_one_offset_per_record() {
     assert_eq!(skipped, [(2, 1)], "the blank at 1");
     assert_eq!(commits.applied_end(), 4, "two records past the marker");
     assert_eq!(commits.read_bound(), 4);
-    assert_eq!(commits.applied().map(|at| at.index), Some(8));
+    assert_eq!(commits.applied().map(|at| at.index), Some(Index::new(8)));
     assert_eq!(commits.term_at(3), TermAt::Term(1));
 }

@@ -2,6 +2,7 @@
 //! gate is off in these brokers, so only a test's own calls purge.
 
 use felix_broker::{BrokerError, StartPosition};
+use felix_storage::log::Index;
 use felix_storage::log::LogConfig;
 
 use super::trim::{publish, too_old, trim};
@@ -497,7 +498,9 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
         let purged = purged_on(&shards).await;
         assert!(purged < floor, "purged to {purged}");
         until("the purge drops the early segments", || {
-            log.segment_firsts().first().is_some_and(|first| *first > 0)
+            log.segment_firsts()
+                .first()
+                .is_some_and(|first| *first > Index::new(0))
         })
         .await;
         EngineShards::shutdown(&*shards).await;
@@ -630,7 +633,10 @@ async fn retention_frees_every_members_disk_and_a_member_cut_off_catches_up() {
         until("retention frees the member's disk", || {
             log.head_trim().is_some_and(|trim| trim.floor > first)
                 && segment_bytes(&log) <= kept
-                && log.segment_firsts().first().is_some_and(|s| *s > first)
+                && log
+                    .segment_firsts()
+                    .first()
+                    .is_some_and(|s| *s > Index::new(first))
         })
         .await;
     }

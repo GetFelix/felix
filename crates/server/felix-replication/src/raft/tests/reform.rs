@@ -1,5 +1,6 @@
 //! The membership format as a re-form survey reads it.
 
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -47,7 +48,14 @@ fn a_joint_membership_reads_as_both_halves() {
 #[test]
 fn a_snapshots_membership_reads_with_its_index() {
     let voters = members(&[("a", 1), ("b", 2)]);
-    let stored = base_snapshot(LogPoint { term: 3, index: 41 }, &voters).expect("snapshot");
+    let stored = base_snapshot(
+        LogPoint {
+            term: 3,
+            index: Index::new(41),
+        },
+        &voters,
+    )
+    .expect("snapshot");
     let read = Memberships
         .snapshot_voter_sets(&stored.meta)
         .expect("decode");

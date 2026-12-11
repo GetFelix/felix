@@ -1,5 +1,6 @@
 //! Kept copies: where a rotation puts them and when they are deleted.
 
+use crate::log::Index;
 use openraft::storage::RaftLogStorage;
 
 use super::*;
@@ -61,7 +62,7 @@ async fn rotated_purged(root: &Root, last: u64, purge: Option<u64>) -> (CopyRoot
 
 /// `log` as the copy a group runs, whose first index reads `first`.
 fn current(log: &FrameStore, first: u64) -> CurrentCopy {
-    CurrentCopy::new(log.clone(), None, Arc::new(move || first))
+    CurrentCopy::new(log.clone(), None, Arc::new(move || Index::new(first)))
 }
 
 /// The reservations a pass reads for `kept` against `root`'s shard directory.
@@ -84,8 +85,10 @@ async fn pass(root: &Root, current: &CurrentCopy) -> KeptReport {
 
 /// Commit through `index`, written by `generation`, and wait for the save.
 async fn commit(log: &FrameStore, index: u64, generation: u64) {
-    log.save_committed(index, generation).await.expect("commit");
-    while log.saved_committed_next_index() < index + 1 {
+    log.save_committed(Index::new(index), generation)
+        .await
+        .expect("commit");
+    while log.saved_committed_next_index() < Index::new(index + 1) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
@@ -131,12 +134,16 @@ async fn a_kept_copy_is_held_until_the_current_copy_commits_past_it() {
     let copy = current(&new.log, 0);
 
     let report = pass(&root, &copy).await;
-    assert_eq!(report.held, vec![held(Some(2))]);
-    assert_eq!(report.wait_for(), Some(2));
+    assert_eq!(report.held, vec![held(Some(Index::new(2)))]);
+    assert_eq!(report.wait_for(), Some(Index::new(2)));
 
     commit(&new.log, 1, 2).await;
     let report = pass(&root, &copy).await;
-    assert_eq!(report.held, vec![held(Some(2))], "one short of it");
+    assert_eq!(
+        report.held,
+        vec![held(Some(Index::new(2)))],
+        "one short of it"
+    );
     assert!(kept.is_dir());
 
     commit(&new.log, 2, 2).await;
@@ -252,7 +259,7 @@ async fn a_kept_copy_is_held_when_the_current_log_starts_above_it() {
         vec![HeldCopy {
             path: kept.clone(),
             copy: Some(old),
-            last_index: Some(2),
+            last_index: Some(Index::new(2)),
             reason: HeldReason::NotHeld,
             reserved: reservations(&root, &kept),
         }]
@@ -331,17 +338,17 @@ async fn a_kept_copy_is_held_while_the_commit_is_only_in_memory() {
     let (_copies, old, new) = rotated(&root, 2).await;
     let kept = kept_dir(&root).join(format!("0.{old:016x}"));
     fill(&new.log, 1, 0, 2).await;
-    new.log.move_commit_offset_for_tests(3);
+    new.log.move_commit_offset_for_tests(Index::new(3));
     let copy = current(&new.log, 0);
 
     let report = pass(&root, &copy).await;
     assert_eq!(report.held.len(), 1, "{report:?}");
     assert_eq!(report.held[0].reason, HeldReason::Behind);
-    assert_eq!(report.wait_for(), Some(2));
+    assert_eq!(report.wait_for(), Some(Index::new(2)));
     assert!(kept.is_dir());
 
     // Back to what was saved, so the save below is a raise.
-    new.log.move_commit_offset_for_tests(0);
+    new.log.move_commit_offset_for_tests(Index::new(0));
     commit(&new.log, 2, 1).await;
     let report = pass(&root, &copy).await;
     assert_eq!(report.reclaimed, vec![kept]);
@@ -356,7 +363,7 @@ async fn a_kept_copy_is_never_judged_by_its_own_log() {
     let kept = kept_dir(&root).join(format!("0.{old:016x}"));
     fill(&new.log, 1, 0, 2).await;
     commit(&new.log, 2, 1).await;
-    let stale = CurrentCopy::new(new.log.clone(), Some(old), Arc::new(|| 0));
+    let stale = CurrentCopy::new(new.log.clone(), Some(old), Arc::new(|| Index::new(0)));
 
     let report = pass(&root, &stale).await;
     assert_eq!(
@@ -419,17 +426,17 @@ async fn a_rotation_carries_the_highest_reservation_into_the_new_copy() {
         .await
         .expect("open");
     fill(&first.log, 1, 0, 2).await;
-    reserved::store(&dir, 5000).expect("reserve");
+    reserved::store(&dir, Index::new(5000)).expect("reserve");
     drop(copies);
 
     let second = rotate_again(&root, first).await;
-    assert_eq!(reserved::load(&dir).expect("load"), Some(5000));
+    assert_eq!(reserved::load(&dir).expect("load"), Some(Index::new(5000)));
     fill(&second.log, 2, 0, 2).await;
     // Below the kept one's, which only a lost raise could leave.
-    reserved::store(&dir, 3000).expect("reserve");
+    reserved::store(&dir, Index::new(3000)).expect("reserve");
 
     let third = rotate_again(&root, second).await;
-    assert_eq!(reserved::load(&dir).expect("load"), Some(5000));
+    assert_eq!(reserved::load(&dir).expect("load"), Some(Index::new(5000)));
     assert_eq!(highest_reserved(&dir).expect("highest"), Some(5000));
     assert_eq!(kept_copies(&dir).expect("kept").len(), 2);
     third.log.close().await.expect("close");
@@ -472,7 +479,7 @@ async fn a_kept_copy_reserved_past_the_current_copy_is_held() {
     let kept = kept_dir(&root).join(format!("0.{old:016x}"));
     // Past what the current copy carried and reserved for its own entries.
     let past = 4 * reserved::STEP;
-    reserved::store(&kept, past).expect("reserve");
+    reserved::store(&kept, Index::new(past)).expect("reserve");
     fill(&new.log, 1, 0, 2).await;
     commit(&new.log, 2, 2).await;
     let copy = current(&new.log, 0);
@@ -480,7 +487,7 @@ async fn a_kept_copy_reserved_past_the_current_copy_is_held() {
     let mine = reserved::load(&root.shard_dir())
         .expect("load")
         .expect("the current copy reserved");
-    assert!(mine < past);
+    assert!(mine < Index::new(past));
 
     let report = pass(&root, &copy).await;
     let held = HeldCopy {
@@ -489,7 +496,7 @@ async fn a_kept_copy_reserved_past_the_current_copy_is_held() {
         last_index: None,
         reason: HeldReason::Reserved,
         reserved: Some(HeldReservations {
-            kept: ReservationRead::At(past),
+            kept: ReservationRead::At(Index::new(past)),
             current: ReservationRead::At(mine),
         }),
     };
@@ -502,7 +509,7 @@ async fn a_kept_copy_reserved_past_the_current_copy_is_held() {
         "{line}"
     );
 
-    reserved::store(&root.shard_dir(), past).expect("reserve");
+    reserved::store(&root.shard_dir(), Index::new(past)).expect("reserve");
     let report = pass(&root, &copy).await;
     assert_eq!(report.reclaimed, vec![kept]);
 }
@@ -555,7 +562,7 @@ async fn a_reservation_temporary_left_by_a_crash_is_not_kept() {
         .await
         .expect("open");
     fill(&first.log, 1, 0, 2).await;
-    reserved::store(&dir, 5000).expect("reserve");
+    reserved::store(&dir, Index::new(5000)).expect("reserve");
     drop(copies);
     let second = rotate_again(&root, first).await;
     second.log.close().await.expect("close");
@@ -580,7 +587,7 @@ async fn a_reservation_temporary_left_by_a_crash_is_not_kept() {
         Some(None)
     );
     assert_eq!(kept_copies(&dir).expect("kept").len(), 1);
-    assert_eq!(reserved::load(&dir).expect("load"), Some(5000));
+    assert_eq!(reserved::load(&dir).expect("load"), Some(Index::new(5000)));
     third.log.close().await.expect("close");
 }
 
@@ -641,6 +648,6 @@ async fn a_crash_before_the_first_entry_is_synced_leaves_a_copy_not_reached() {
     drop(copies);
     // What writer.rs leaves when the broker dies after the synced raise and
     // before the entry reaches the disk.
-    reserved::store(&dir, reserved::STEP).expect("reserve");
+    reserved::store(&dir, Index::new(reserved::STEP)).expect("reserve");
     assert!(!reached_before(&dir, config().index_spacing_bytes).expect("read"));
 }

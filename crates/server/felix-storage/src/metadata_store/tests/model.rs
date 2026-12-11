@@ -190,7 +190,7 @@ async fn same(store: &Store, model: &Model, at: &str) {
         store
             .snapshots()
             .covers()
-            .map(|last| (last.index, last.term)),
+            .map(|last| (last.index.get(), last.term)),
         model.snapshot,
         "{at}: snapshot"
     );

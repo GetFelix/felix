@@ -1,3 +1,4 @@
+use crate::log::Index;
 use bytes::Bytes;
 
 use super::*;
@@ -138,26 +139,30 @@ fn apply_reports_move_what_a_tail_keeps() {
     let fit = CAPACITY_BYTES / each();
     append(&tail, 0, fit * 2, 100);
     assert!(
-        tail.range(1, 0, 1, u64::MAX).is_none(),
+        tail.range(1, Index::new(0), Index::new(1), u64::MAX)
+            .is_none(),
         "nothing reported, nothing kept"
     );
 
-    tail.applied_below(fit * 2);
+    tail.applied_below(Index::new(fit * 2));
     append(&tail, fit * 2, fit * 2, 100);
     assert_eq!(
-        offsets(tail.range(1, fit * 2, fit * 2 + 1, u64::MAX)),
+        offsets(tail.range(1, Index::new(fit * 2), Index::new(fit * 2 + 1), u64::MAX)),
         Some(vec![fit * 2])
     );
 
-    tail.applied_below(1);
+    tail.applied_below(Index::new(1));
     append(&tail, fit * 4, fit, 100);
     assert_eq!(
-        offsets(tail.range(1, fit * 2, fit * 2 + 1, u64::MAX)),
+        offsets(tail.range(1, Index::new(fit * 2), Index::new(fit * 2 + 1), u64::MAX)),
         Some(vec![fit * 2])
     );
-    tail.applied_below(fit * 5);
+    tail.applied_below(Index::new(fit * 5));
     append(&tail, fit * 5, 1, 100);
-    assert!(tail.range(1, fit * 2, fit * 2 + 1, u64::MAX).is_none());
+    assert!(
+        tail.range(1, Index::new(fit * 2), Index::new(fit * 2 + 1), u64::MAX)
+            .is_none()
+    );
 }
 
 fn tail(budget: &Arc<TailBudget>) -> Arc<Tail> {
@@ -214,13 +219,18 @@ fn the_least_recently_appended_log_gives_up_first() {
 
     assert!(budget.held() <= budget.limit);
     assert_eq!(logs[1].held(), 0, "the least recent log was emptied");
-    assert_eq!(offsets(logs[1].range(1, 0, 1, u64::MAX)), None);
+    assert_eq!(
+        offsets(logs[1].range(1, Index::new(0), Index::new(1), u64::MAX)),
+        None
+    );
     assert!(
         logs[0].held() > 0,
         "a log appended to again keeps its cache"
     );
     assert!(
-        logs[6].range(1, 0, 1, u64::MAX).is_some(),
+        logs[6]
+            .range(1, Index::new(0), Index::new(1), u64::MAX)
+            .is_some(),
         "so does the one appending"
     );
 }
@@ -238,7 +248,8 @@ fn a_busy_log_keeps_its_share_next_to_idle_ones() {
     }
     assert!(budget.held() <= budget.limit);
     assert!(
-        busy.range(1, 28, 30, u64::MAX).is_some(),
+        busy.range(1, Index::new(28), Index::new(30), u64::MAX)
+            .is_some(),
         "the newest records are served from memory"
     );
     assert!(busy.held() > 0);
@@ -269,7 +280,7 @@ fn logs_appending_and_evicting_each_other_finish() {
                         log.clear();
                         log.extend(1, [record(next + 1, 100)]);
                     }
-                    let _ = log.range(1, next, next + 1, u64::MAX);
+                    let _ = log.range(1, Index::new(next), Index::new(next + 1), u64::MAX);
                 }
             })
         })
@@ -299,7 +310,10 @@ fn nothing_is_evicted_under_the_limit() {
         append(&busy, offset, 1, 400);
     }
     assert!(budget.held() < budget.limit);
-    assert_eq!(offsets(busy.range(1, 0, 3, u64::MAX)), Some(vec![0, 1, 2]));
+    assert_eq!(
+        offsets(busy.range(1, Index::new(0), Index::new(3), u64::MAX)),
+        Some(vec![0, 1, 2])
+    );
     assert!(idle.iter().all(|log| log.held() > 0), "nothing was evicted");
 }
 
@@ -326,7 +340,7 @@ fn idle_logs_are_emptied_before_a_busy_one_loses_any() {
     for log in &busy {
         let all: Vec<Offset> = (0..next).collect();
         assert_eq!(
-            offsets(log.range(1, 0, next, u64::MAX)),
+            offsets(log.range(1, Index::new(0), Index::new(next), u64::MAX)),
             Some(all),
             "busy lost none"
         );
@@ -354,7 +368,10 @@ fn only_busy_logs_over_budget_all_keep_their_newest() {
                 // Right after a pass, every log still serves its newest.
                 for (log, newest) in logs.iter().zip(&newest) {
                     if let Some(newest) = newest {
-                        assert!(log.range(1, *newest, newest + 1, u64::MAX).is_some());
+                        assert!(
+                            log.range(1, Index::new(*newest), Index::new(newest + 1), u64::MAX)
+                                .is_some()
+                        );
                     }
                 }
             }
@@ -384,7 +401,10 @@ fn a_busy_log_next_to_many_quiet_ones_keeps_a_full_cache() {
         }
     }
     assert!(budget.held() <= budget.limit);
-    assert!(busy.range(1, 1_999, 2_000, u64::MAX).is_some());
+    assert!(
+        busy.range(1, Index::new(1_999), Index::new(2_000), u64::MAX)
+            .is_some()
+    );
     assert!(quiet[0].held() < quiet_each, "the quiet logs gave up bytes");
 }
 

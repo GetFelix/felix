@@ -358,7 +358,11 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                 let start = plan_starts_alone(&record, &reports)
                     .and_then(|mut starts| starts.remove(&me))
                     .ok_or_else(|| refuse("no plan for this broker".into()))?;
-                let last = reports[&me].copies.current.last.map(|last| last.index);
+                let last = reports[&me]
+                    .copies
+                    .current
+                    .last
+                    .map(|last| last.index.get());
                 let mut base = new_base(&view);
                 if restored {
                     let given = bases

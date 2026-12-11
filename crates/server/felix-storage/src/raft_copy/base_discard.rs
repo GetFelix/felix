@@ -7,6 +7,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::log::Index;
+
 /// Present while a discard waits for the copy's next open.
 pub(crate) const DISCARD: &str = "base-discard";
 /// The epoch's first index and how many discards it has had.
@@ -93,7 +95,7 @@ pub(crate) fn discard_pending(dir: &Path) -> io::Result<bool> {
         })
     });
     if !caught_up {
-        super::commit_id::store(dir, 0, 0)?;
+        super::commit_id::store(dir, Index::ZERO, 0)?;
         super::start::empty_log(dir)?;
     }
     super::staging::discard(dir)?;

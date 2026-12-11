@@ -1,6 +1,7 @@
 //! A Raft log on a relaxed root: the callback fires at the write, once the
 //! reservation covers the entries, and `flushed` still waits for an fsync.
 
+use crate::log::Index;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,14 +77,14 @@ async fn a_written_append_is_counted_before_its_fsync_and_flushed_after() {
     let dir = raft.disk_log().dir().to_path_buf();
     assert_eq!(
         reserved::load(&dir).expect("load"),
-        Some(1 + reserved::STEP),
+        Some(Index::new(1 + reserved::STEP)),
         "the reservation covers the entries before the callback"
     );
     raft.disk_log().sync().await.expect("sync");
     let mut positions = raft.positions();
     tokio::time::timeout(
         BOUND,
-        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == 1)),
+        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == Index::new(1))),
     )
     .await
     .expect("flushed follows the sync")
@@ -96,7 +97,7 @@ async fn an_append_past_the_reservation_raises_it_and_one_below_does_not() {
     begin(root.path(), true);
     let raft = open_under(root.path(), FsyncMode::None).expect("open");
     let dir = raft.disk_log().dir().to_path_buf();
-    reserved::store(&dir, 5).expect("store");
+    reserved::store(&dir, Index::new(5)).expect("store");
     drop(raft);
     let mut raft = open_under(root.path(), FsyncMode::None).expect("reopen");
     append(&mut raft, vec![blank(1, 0), normal(1, 1, "a")])
@@ -104,14 +105,14 @@ async fn an_append_past_the_reservation_raises_it_and_one_below_does_not() {
         .expect("append below");
     assert_eq!(
         reserved::load(&dir).expect("load"),
-        Some(5),
+        Some(Index::new(5)),
         "loaded on open"
     );
     let past: Vec<_> = (2..=7).map(|index| normal(1, index, "b")).collect();
     append(&mut raft, past).await.expect("append past");
     assert_eq!(
         reserved::load(&dir).expect("load"),
-        Some(7 + reserved::STEP)
+        Some(Index::new(7 + reserved::STEP))
     );
 }
 
@@ -139,7 +140,7 @@ async fn a_failed_reservation_write_fails_the_append_and_fires_no_callback() {
     let raft = open_under(root.path(), FsyncMode::None).expect("reopen");
     let tail = raft.disk_log().tail_now();
     assert!(
-        tail == 0 || reserved::load(&dir).expect("load") >= Some(tail - 1),
+        tail == 0 || reserved::load(&dir).expect("load") >= Some(Index::new(tail - 1)),
         "a restart finds every entry it holds reserved"
     );
 }
@@ -158,13 +159,13 @@ async fn an_fsynced_append_fires_no_callback_past_the_reservation() {
         .expect("append");
     assert_eq!(
         reserved::load(&dir).expect("load"),
-        Some(1 + reserved::STEP),
+        Some(Index::new(1 + reserved::STEP)),
         "the reservation covers the entries before the callback"
     );
 
     raft.disk_log().close().await.expect("close");
     drop(raft);
-    reserved::store(&dir, 2).expect("store");
+    reserved::store(&dir, Index::new(2)).expect("store");
     let mut raft = open_under(root.path(), FsyncMode::OnCommit).expect("reopen");
 
     std::fs::create_dir(state_file::temporary(&dir, reserved::FILE_NAME)).expect("block");
@@ -215,7 +216,7 @@ async fn an_open_reserves_the_entries_already_on_disk_in_every_mode() {
         let _raft = open_under(root.path(), mode).expect("reopen");
         assert_eq!(
             reserved::load(&dir).expect("load"),
-            Some(2 + reserved::STEP),
+            Some(Index::new(2 + reserved::STEP)),
             "{mode:?}"
         );
     }
@@ -376,7 +377,7 @@ async fn draining_before_the_close_flushes_every_queued_append() {
             .expect("drain");
         assert_eq!(
             raft.positions().borrow().flushed.map(|at| at.index),
-            Some(1),
+            Some(Index::new(1)),
             "{mode:?}"
         );
         let log = raft.frame_store().clone();
@@ -413,7 +414,10 @@ async fn a_written_commit_append_wakes_no_flush_task() {
         raft.disk_log().sync().await.expect("sync");
         assert_eq!(
             raft.positions().borrow().flushed,
-            Some(LogPoint { term: 1, index: 4 }),
+            Some(LogPoint {
+                term: 1,
+                index: Index::new(4)
+            }),
             "{mode:?}: the sync raised it"
         );
         append(&mut raft, vec![normal(1, 5, "b")])
@@ -421,13 +425,19 @@ async fn a_written_commit_append_wakes_no_flush_task() {
             .expect("append");
         assert_eq!(
             raft.positions().borrow().flushed,
-            Some(LogPoint { term: 1, index: 4 }),
+            Some(LogPoint {
+                term: 1,
+                index: Index::new(4)
+            }),
             "{mode:?}: not before its sync"
         );
         raft.disk_log().sync().await.expect("sync");
         assert_eq!(
             raft.positions().borrow().flushed,
-            Some(LogPoint { term: 1, index: 5 }),
+            Some(LogPoint {
+                term: 1,
+                index: Index::new(5)
+            }),
             "{mode:?}"
         );
     }
@@ -438,7 +448,10 @@ async fn a_written_commit_append_wakes_no_flush_task() {
 /// at the write, with `written` there and `flushed` behind until a sync.
 #[tokio::test]
 async fn the_callback_and_flushed_keep_their_order_in_every_mode() {
-    let last = Some(LogPoint { term: 1, index: 1 });
+    let last = Some(LogPoint {
+        term: 1,
+        index: Index::new(1),
+    });
     for (relaxed, mode) in [
         (false, FsyncMode::OnCommit),
         (true, FsyncMode::OnCommit),
@@ -482,7 +495,7 @@ async fn a_periodic_sync_raises_flushed() {
     let mut positions = raft.positions();
     tokio::time::timeout(
         BOUND,
-        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == 1)),
+        positions.wait_for(|at| at.flushed.is_some_and(|at| at.index == Index::new(1))),
     )
     .await
     .expect("flushed follows the periodic sync")
@@ -614,7 +627,10 @@ async fn no_sync_raises_flushed_past_a_truncation() {
         .await
         .expect("the truncation finishes")
         .expect("truncate");
-    let kept = Some(LogPoint { term: 1, index: 1 });
+    let kept = Some(LogPoint {
+        term: 1,
+        index: Index::new(1),
+    });
     assert_eq!(raft.positions().borrow().flushed, kept);
     assert!(!raft.shared.waits_for_sync());
     // The late sync, and an append after the cut that waits for one.
@@ -630,7 +646,10 @@ async fn no_sync_raises_flushed_past_a_truncation() {
     raft.disk_log().sync().await.expect("sync");
     assert_eq!(
         raft.positions().borrow().flushed,
-        Some(LogPoint { term: 2, index: 2 })
+        Some(LogPoint {
+            term: 2,
+            index: Index::new(2)
+        })
     );
 }
 
@@ -703,7 +722,7 @@ fn appends_racing_syncs_raise_flushed_in_order() {
             raft.positions().borrow().flushed,
             Some(LogPoint {
                 term: 1,
-                index: 199
+                index: Index::new(199)
             })
         );
         assert_eq!(raft.shared.flushes.pushed(), 0);

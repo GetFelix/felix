@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use felix_storage::disk_log::CarriedFloor;
+use felix_storage::log::Index;
 use felix_storage::raft_log::FrameStore;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf};
@@ -260,7 +261,9 @@ fn a_pass_stopped_after_its_snapshot_is_finished_by_the_next() {
 async fn behind_its_indexes(dir: &std::path::Path) -> FrameStore {
     use felix_storage::log::{AppendRecord, RecordMark};
     let log = open_log(dir, "m", 0, log_config());
-    log.reset_to_at_for_tests(10, 4).await.expect("reset");
+    log.reset_to_at_for_tests(Index::new(10), 4)
+        .await
+        .expect("reset");
     let record = |mark| AppendRecord {
         payload: Bytes::from_static(b"r"),
         timestamp_micros: 1,
@@ -269,8 +272,13 @@ async fn behind_its_indexes(dir: &std::path::Path) -> FrameStore {
         headers: None,
     };
     let records = vec![record(RecordMark::None); 4];
-    log.append_for_tests(10, records, 1).await.expect("append");
-    assert_eq!(log.next_offset_after(11).expect("offset"), Some(6));
+    log.append_for_tests(Index::new(10), records, 1)
+        .await
+        .expect("append");
+    assert_eq!(
+        log.next_offset_after(Index::new(11)).expect("offset"),
+        Some(6)
+    );
     log
 }
 
@@ -291,7 +299,14 @@ async fn a_read_bound_is_where_the_committed_entry_ends_in_the_log() {
     // Past the log, or below it with nothing applied there: no bound.
     assert_eq!(end_after(&log, &none, 20), None);
     assert_eq!(end_after(&log, &none, 3), None);
-    let applied = Commits::resumed(Some(LogPoint { term: 1, index: 13 }), 8, false);
+    let applied = Commits::resumed(
+        Some(LogPoint {
+            term: 1,
+            index: Index::new(13),
+        }),
+        8,
+        false,
+    );
     assert_eq!(end_after(&log, &applied, 3), Some(8));
     log.close().await.expect("close");
 }
@@ -337,27 +352,33 @@ async fn re_formed_with_a_batch(root: &std::path::Path) -> FrameStore {
         headers: None,
     };
     let log = open_log(root, "m", 0, log_config());
-    log.reset_to_at_for_tests(4, 3).await.expect("reset");
-    log.append_for_tests(4, vec![record(RecordMark::None)], 1)
+    log.reset_to_at_for_tests(Index::new(4), 3)
+        .await
+        .expect("reset");
+    log.append_for_tests(Index::new(4), vec![record(RecordMark::None)], 1)
         .await
         .expect("entry 4");
     let batch = vec![record(RecordMark::None), record(RecordMark::None)];
-    log.append_batch_for_tests(5, batch, 1)
+    log.append_batch_for_tests(Index::new(5), batch, 1)
         .await
         .expect("batch");
     let rest = vec![
         record(RecordMark::Trim { floor: 5 }),
         record(RecordMark::None),
     ];
-    log.append_for_tests(6, rest, 1)
+    log.append_for_tests(Index::new(6), rest, 1)
         .await
         .expect("entries 6, 7");
     // A batch entry does not read back yet, so the epoch starts on the
     // open log.
-    FrameStore::re_form_for_tests(log.dir(), 7, 8, 20).expect("re-form");
-    log.open_epoch_for_tests(20).await.expect("epoch start");
+    FrameStore::re_form_for_tests(log.dir(), Index::new(7), 8, Index::new(20)).expect("re-form");
+    log.open_epoch_for_tests(Index::new(20))
+        .await
+        .expect("epoch start");
     let epoch = vec![record(RecordMark::None), record(RecordMark::None)];
-    log.append_for_tests(20, epoch, 2).await.expect("epoch");
+    log.append_for_tests(Index::new(20), epoch, 2)
+        .await
+        .expect("epoch");
     log
 }
 
@@ -371,10 +392,10 @@ async fn re_formed_with_a_batch(root: &std::path::Path) -> FrameStore {
 async fn a_re_formed_voters_base_is_found_below_its_purged_id() {
     let dir = tempfile::tempdir().expect("dir");
     let log = re_formed_with_a_batch(dir.path()).await;
-    assert_eq!(log.index_at_offset(3).expect("at 3"), 4);
-    assert_eq!(log.index_at_offset(5).expect("at 5"), 5);
-    assert_eq!(log.index_at_offset(6).expect("at 6"), 6);
-    assert_eq!(log.index_at_offset(8).expect("at 8"), 20);
+    assert_eq!(log.index_at_offset(3).expect("at 3"), Index::new(4));
+    assert_eq!(log.index_at_offset(5).expect("at 5"), Index::new(5));
+    assert_eq!(log.index_at_offset(6).expect("at 6"), Index::new(6));
+    assert_eq!(log.index_at_offset(8).expect("at 8"), Index::new(20));
     assert_eq!(
         held_base_in(&log, 7, 20),
         Some(HeldBase {
@@ -409,18 +430,27 @@ async fn a_restarted_re_formed_voter_finds_its_base_end_and_floor() {
     let log = open_log(dir.path(), "m", 0, log_config());
     let mut base = vec![record(RecordMark::None); 8];
     base[4] = record(RecordMark::Trim { floor: 3 });
-    log.append_for_tests(0, base, 1).await.expect("base");
-    FrameStore::re_form_for_tests(log.dir(), 7, 8, 20).expect("re-form");
-    log.open_epoch_for_tests(20).await.expect("epoch start");
-    log.append_for_tests(20, vec![record(RecordMark::None)], 2)
+    log.append_for_tests(Index::new(0), base, 1)
+        .await
+        .expect("base");
+    FrameStore::re_form_for_tests(log.dir(), Index::new(7), 8, Index::new(20)).expect("re-form");
+    log.open_epoch_for_tests(Index::new(20))
+        .await
+        .expect("epoch start");
+    log.append_for_tests(Index::new(20), vec![record(RecordMark::None)], 2)
         .await
         .expect("epoch");
     // The offsets a reopen keeps in memory start at the commit, past the gap.
-    log.save_committed_for_tests(20, 2).await.expect("commit");
+    log.save_committed_for_tests(Index::new(20), 2)
+        .await
+        .expect("commit");
     log.close().await.expect("close");
 
     let log = open_log(dir.path(), "m", 0, log_config());
-    assert!(log.next_offset_after(7).is_err(), "the gap holds no offset");
+    assert!(
+        log.next_offset_after(Index::new(7)).is_err(),
+        "the gap holds no offset"
+    );
     assert_eq!(
         held_base_in(&log, 7, 20),
         Some(HeldBase {
@@ -465,7 +495,9 @@ fn a_snapshot_is_installable_by_where_it_ends() {
 async fn behind_with_a_batch(dir: &std::path::Path, batch: u64) -> FrameStore {
     use felix_storage::log::{AppendRecord, ProducerBatch, RecordMark};
     let log = open_log(dir, "m", 0, log_config());
-    log.reset_to_at_for_tests(10, 4).await.expect("reset");
+    log.reset_to_at_for_tests(Index::new(10), 4)
+        .await
+        .expect("reset");
     let records = (10..14)
         .map(|index| AppendRecord {
             payload: Bytes::from_static(b"r"),
@@ -483,7 +515,9 @@ async fn behind_with_a_batch(dir: &std::path::Path, batch: u64) -> FrameStore {
             headers: None,
         })
         .collect();
-    log.append_for_tests(10, records, 1).await.expect("append");
+    log.append_for_tests(Index::new(10), records, 1)
+        .await
+        .expect("append");
     log
 }
 
@@ -627,7 +661,7 @@ async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
             publisher: None,
             headers: None,
         };
-        log.append_for_tests(14, vec![record.clone(), record], 1)
+        log.append_for_tests(Index::new(14), vec![record.clone(), record], 1)
             .await
             .expect("append");
         Ok(())
@@ -652,7 +686,7 @@ async fn a_conditional_batch_expects_the_entry_its_offset_follows() {
     let dir = tempfile::tempdir().expect("dir");
     let log = behind_its_indexes(dir.path()).await;
     let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
-    assert_eq!(log.next_position(), (14, 8));
+    assert_eq!(log.next_position(), (Index::new(14), 8));
     assert_eq!(expected_last(3, 8, log.next_position()), at(3, 13));
     assert_eq!(expected_last(3, 10, log.next_position()), at(3, 15));
     assert_eq!(expected_last(3, 6, log.next_position()), at(0, 0));
@@ -672,7 +706,10 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
     let dir = tempfile::tempdir().expect("dir");
     let log = behind_its_indexes(dir.path()).await;
     let stored = StoredSnapshot {
-        last: Some(SnapshotId { term: 1, index: 13 }),
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(13),
+        }),
         meta: Bytes::new(),
         data: StreamSnapshot::default().encode(),
     };
@@ -681,8 +718,14 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
         .install(stored)
         .await
         .expect("store");
-    let base = Some(LogPoint { term: 1, index: 13 });
-    let gap_end = LogPoint { term: 2, index: 19 };
+    let base = Some(LogPoint {
+        term: 1,
+        index: Index::new(13),
+    });
+    let gap_end = LogPoint {
+        term: 2,
+        index: Index::new(19),
+    };
     let voters = std::collections::BTreeSet::new();
     let fold = |carry| {
         crate::raft::machine::gap_snapshot(
@@ -739,13 +782,16 @@ async fn an_install_past_the_marker_at_the_same_end_moves_the_table_on() {
         .install_snapshot(&meta(3), data(switched_snapshot(2)))
         .await
         .expect("install at 3");
-    assert_eq!(commits.borrow().applied().map(|at| at.index), Some(3));
+    assert_eq!(
+        commits.borrow().applied().map(|at| at.index),
+        Some(Index::new(3))
+    );
     machine
         .install_snapshot(&meta(5), data(switched_snapshot(2)))
         .await
         .expect("install at 5");
     let table = commits.borrow().clone();
-    assert_eq!(table.applied().map(|at| at.index), Some(5));
+    assert_eq!(table.applied().map(|at| at.index), Some(Index::new(5)));
     assert_eq!(table.applied_end(), 2);
     assert!(table.switched());
 

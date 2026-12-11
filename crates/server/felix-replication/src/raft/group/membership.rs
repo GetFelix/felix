@@ -3,6 +3,7 @@
 //! that has moved writes nothing. See `docs/per-shard-raft.md`,
 //! "Membership".
 
+use felix_storage::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -248,7 +249,7 @@ impl Group {
             let last = last.await.ok().flatten()?;
             let applied = commits.borrow_and_update().applied();
             let matched = self.replication().matched.get(to).copied();
-            if matched >= Some(last) && applied.is_some_and(|at| at.index >= last) {
+            if matched >= Some(last) && applied.is_some_and(|at| at.index >= Index::new(last)) {
                 return Some(true);
             }
             tokio::select! {

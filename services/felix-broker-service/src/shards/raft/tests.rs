@@ -1,3 +1,4 @@
+use felix_storage::log::Index;
 use std::path::Path;
 
 use felix_broker::{ConsistencyLevel, StreamMetadata};
@@ -945,7 +946,7 @@ fn test_group_threads() -> Option<usize> {
 /// The index of the last entry `shard`'s log on `shards` has written.
 pub(crate) fn written(shards: &RaftShards, shard: &ShardKey) -> u64 {
     let status = shards.runtime.status(shard).expect("a member");
-    status.written.map_or(0, |point| point.index)
+    status.written.map_or(0, |point| point.index.get())
 }
 
 pub(crate) async fn until(what: &str, mut check: impl FnMut() -> bool) {
@@ -2414,11 +2415,14 @@ async fn shutdown_writes_the_last_batched_log_marks() {
             .and_then(|marks| marks.log)
             .map(|at| at.index)
     };
-    assert!(mark() < Some(last), "the batch ran before the stop");
+    assert!(
+        mark() < Some(Index::new(last)),
+        "the batch ran before the stop"
+    );
 
     EngineShards::shutdown(&*shards).await;
 
-    assert_eq!(mark(), Some(last));
+    assert_eq!(mark(), Some(Index::new(last)));
 }
 
 /// **A member's log directory is locked while the member is open**, so a

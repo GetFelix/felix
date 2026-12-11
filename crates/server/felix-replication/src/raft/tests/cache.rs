@@ -5,6 +5,7 @@
 use super::super::cache::{Answer, CacheCommand, Condition, Request};
 use super::*;
 use crate::engine::CommitError;
+use felix_storage::log::Index;
 
 const N: u32 = CACHE;
 
@@ -1727,7 +1728,7 @@ async fn a_snapshot_syncs_a_written_commit_log_first() {
         publisher: None,
         headers: None,
     };
-    log.append_for_tests(0, vec![record], 0)
+    log.append_for_tests(Index::new(0), vec![record], 0)
         .await
         .expect("append");
     assert_eq!(log.durable_offset(), 0, "nothing synced yet");
@@ -2099,7 +2100,7 @@ async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
             .iter()
             .map(|broker| cluster.last_applied(broker, N))
             .collect::<Option<Vec<_>>>()
-            .filter(|applied| applied.iter().all(|at| at.index == last))
+            .filter(|applied| applied.iter().all(|at| at.index == Index::new(last)))
             .map(|applied| applied[0])
     })
     .await;
@@ -2107,7 +2108,7 @@ async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
 
     let gap_end = LogPoint {
         term: base.term,
-        index: base.index + 100,
+        index: Index::new(base.index.get() + 100),
     };
     let voters: BTreeSet<_> = [MemberId::new("a", 9), MemberId::new("d", 4)].into();
     let folded = gap_snapshots(&cluster, base, gap_end, &voters).await;
@@ -2120,7 +2121,7 @@ async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
         let membership = super::super::machine::snapshot_membership(&snapshot.meta)
             .expect("meta")
             .expect("a membership");
-        assert_eq!(membership, (gap_end.index, vec![voters.clone()]));
+        assert_eq!(membership, (gap_end.index.get(), vec![voters.clone()]));
     }
     let state = super::super::cache::CacheState::restore(&folded[1].data, true).expect("restore");
     assert!(matches!(
@@ -2141,7 +2142,7 @@ async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
     // A snapshot past the base holds entries the re-form drops.
     let below = LogPoint {
         term: base.term,
-        index: mid - 1,
+        index: Index::new(mid - 1),
     };
     let refused = super::super::machine::gap_snapshot_in(
         &cluster.dir("b", N),

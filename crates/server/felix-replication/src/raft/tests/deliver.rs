@@ -7,6 +7,7 @@ use felix_broker::{
     StreamHandle, StreamMetadata, SubscriptionGuard, SubscriptionReceiver,
 };
 use felix_storage::EphemeralCache;
+use felix_storage::log::Index;
 use felix_storage::log::{AppendOnlyLog, CondPiece, ReadRange, RecordMark};
 use tokio::sync::oneshot;
 
@@ -145,7 +146,7 @@ async fn a_record_is_delivered_only_once_a_majority_holds_it() {
     let published = publish(&led, &broker, &handle, payload.clone());
     eventually(|| {
         let status = led.status();
-        (status.flushed?.index > led.committed).then_some(())
+        (status.flushed?.index > Index::new(led.committed)).then_some(())
     })
     .await;
     nothing(&mut receiver).await;
@@ -176,7 +177,7 @@ async fn a_record_a_later_leader_replaced_reaches_no_subscriber() {
     let published = publish(&led, &broker, &handle, Bytes::from_static(b"mine"));
     eventually(|| {
         let status = led.status();
-        (status.flushed?.index > led.committed).then_some(())
+        (status.flushed?.index > Index::new(led.committed)).then_some(())
     })
     .await;
 
@@ -696,7 +697,7 @@ async fn a_leader_publish_outside_the_lease_waits_for_its_commit() {
     assert!(
         led.status()
             .flushed
-            .is_some_and(|at| at.index > led.committed)
+            .is_some_and(|at| at.index > Index::new(led.committed))
     );
     tokio::time::sleep(timers().lease + Duration::from_millis(100)).await;
     held.go.send(()).expect("held");
@@ -1003,7 +1004,7 @@ async fn an_entry_cut_from_a_deposed_leaders_log_reaches_no_subscriber() {
     let mine = led.propose(1).await;
     eventually(|| {
         let status = led.status();
-        (status.flushed?.index > led.committed).then_some(())
+        (status.flushed?.index > Index::new(led.committed)).then_some(())
     })
     .await;
     nothing(&mut receiver).await;
@@ -1216,7 +1217,8 @@ async fn a_stale_conditional_publish_past_the_marker_is_refused_and_the_group_go
     let group = group.expect("group");
     let again = group.raft().client_write(Command::offset_rule_marker());
     let again = again.await.expect("a second marker").log_id.index;
-    eventually(|| (group.commits().borrow().applied()?.index >= again).then_some(())).await;
+    eventually(|| (group.commits().borrow().applied()?.index >= Index::new(again)).then_some(()))
+        .await;
     let publish_at = |at: u64, payload: &'static [u8]| {
         let proposed = led
             .engine
@@ -1280,7 +1282,7 @@ async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
     let told = write_each(&raft, vec![off], Some(led.term)).await;
     for answer in told {
         let span = answer.await.expect("answered").expect("written");
-        assert_eq!(span.first.point.index, at);
+        assert_eq!(span.first.point.index, Index::new(at));
     }
     for marks in marks_on_every_member(&led, at, 1).await {
         assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
@@ -1326,7 +1328,7 @@ async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
         .await
         .expect("running");
     let span = told.await.expect("answered").expect("written");
-    assert_eq!(span.first.point.index, at);
+    assert_eq!(span.first.point.index, Index::new(at));
     for marks in marks_on_every_member(&led, at, 1).await {
         assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
     }

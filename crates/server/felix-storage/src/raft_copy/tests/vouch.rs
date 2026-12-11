@@ -1,6 +1,7 @@
 //! The re-form rule against hand traces from `FelixRaftReform.tla` and
 //! `FelixRaftWritten.tla`.
 
+use crate::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -18,7 +19,7 @@ fn copy(name: &str, terms: &[u64], committed: Option<u64>, vote: Option<u64>) ->
         epoch: None,
         last: terms.last().map(|term| LogPoint {
             term: *term,
-            index: terms.len() as u64 - 1,
+            index: Index::new(terms.len() as u64 - 1),
         }),
         purged: None,
         committed,
@@ -43,7 +44,7 @@ fn copy_from(name: &str, terms: &[(u64, u64)], vote: Option<u64>) -> CopyRead {
     }
     read.last = terms.last().map(|(index, term)| LogPoint {
         term: *term,
-        index: *index,
+        index: Index::new(*index),
     });
     read
 }
@@ -267,7 +268,10 @@ fn an_older_epochs_copy_is_capped_and_never_marks() {
     for index in 9..=11 {
         a_log.terms.insert(index, Some(3));
     }
-    a_log.last = Some(LogPoint { term: 3, index: 11 });
+    a_log.last = Some(LogPoint {
+        term: 3,
+        index: Index::new(11),
+    });
     let a_kept = kept(at_epoch(a_log, &bases), RotatedBy::PowerCut { to: 1 });
     let b_old = kept(
         copy(

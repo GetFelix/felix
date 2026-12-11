@@ -3,10 +3,12 @@
 
 pub mod conditional;
 mod config;
+pub mod position;
 #[cfg(test)]
 mod tests;
 
 pub use config::{FsyncMode, LogConfig, OffloadTarget, Retention, RetentionHold, SealedFileCache};
+pub use position::Index;
 
 use std::future::Future;
 use std::pin::Pin;

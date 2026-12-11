@@ -3,6 +3,7 @@
 //! from a snapshot it installs.
 
 use felix_broker::{ClaimsSetting, CreatedBy, CreationToken, GroupEntry, GroupOp, GroupTable};
+use felix_storage::log::Index;
 use openraft::entry::RaftEntry;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{EntryOf, LogIdOf};
@@ -557,7 +558,7 @@ async fn a_re_forms_gap_snapshot_folds_the_group_table_through_the_base() {
 
     let gap_end = LogPoint {
         term: base.term,
-        index: base.index + 100,
+        index: Index::new(base.index.get() + 100),
     };
     let voters: BTreeSet<_> = [MemberId::new("a", 9), MemberId::new("d", 4)].into();
     let mut stored = Vec::new();
@@ -581,7 +582,7 @@ async fn a_re_forms_gap_snapshot_folds_the_group_table_through_the_base() {
             .expect("a membership");
         assert_eq!(
             membership,
-            (gap_end.index, vec![voters.clone()]),
+            (gap_end.index.get(), vec![voters.clone()]),
             "{broker}"
         );
         stored.push(snapshot);

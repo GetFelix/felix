@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::log::{LogRecord, Offset};
+use crate::log::{Index, LogRecord, Offset};
 use crate::metrics_names::RAFT_TAIL_CACHE_BYTES;
 
 /// Record bytes kept per log. A read below them goes to the segments.
@@ -207,7 +207,8 @@ impl Tail {
 
     /// The state machine has applied every entry below `next`. Only moves
     /// up, as apply does. What this frees goes at the next append.
-    pub(super) fn applied_below(&self, next: Offset) {
+    pub(super) fn applied_below(&self, next: Index) {
+        let next = next.get();
         let _ = self
             .unapplied
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
@@ -241,11 +242,13 @@ impl Tail {
     pub(super) fn range(
         &self,
         cuts: u64,
-        start: Offset,
-        end: Offset,
+        start: Index,
+        end: Index,
         max_bytes: u64,
     ) -> Option<Vec<LogRecord>> {
-        self.cache.lock().range(cuts, start, end, max_bytes)
+        self.cache
+            .lock()
+            .range(cuts, start.get(), end.get(), max_bytes)
     }
 }
 

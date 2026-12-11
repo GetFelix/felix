@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::disk_log::{ForgottenCuts, ProducerSequence, UnfinishedBatch, crash_point};
+use crate::log::Index;
 use crate::log::{BatchPiece, PayloadDigest, ProducerBatch, RecordMark};
 
 /// One idempotent batch, marked as the broker marks it.
@@ -1092,7 +1093,7 @@ async fn a_reset_cut_short_is_finished_at_open(rounds: usize, interrupted: Inter
     }
     crate::raft_log::store_purged(
         sender_dir.path(),
-        tail,
+        Index::new(tail),
         sender.accepted_generation(),
         tail + 1,
         false,

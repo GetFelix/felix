@@ -10,7 +10,7 @@ use std::path::Path;
 
 use super::purged;
 use crate::disk_log::carried_floor::CarriedFloor;
-use crate::log::Offset;
+use crate::log::Index;
 
 mod frames;
 
@@ -22,15 +22,15 @@ pub(crate) struct Held {
     /// Where the lowest segment that holds a record starts, which is the
     /// lowest record the directory physically has. None when no segment holds
     /// a record.
-    pub(crate) lowest: Option<Offset>,
+    pub(crate) lowest: Option<Index>,
     /// The last record it holds, or the purged id if that is higher. None for
     /// a directory with neither.
-    pub(crate) last: Option<Offset>,
+    pub(crate) last: Option<Index>,
     /// The purged id's index, which only committed entries reach.
-    pub(crate) purged: Option<Offset>,
+    pub(crate) purged: Option<Index>,
     /// The last record and the generation stamped on it, None when it is
     /// unstamped. None for a directory with no record.
-    pub(crate) last_record: Option<(Offset, Option<u64>)>,
+    pub(crate) last_record: Option<(Index, Option<u64>)>,
 }
 
 /// What the directory `dir` holds, read off its segments and its purged id.
@@ -57,7 +57,7 @@ pub(crate) fn generation_at(
     dir: &Path,
     label: &str,
     index_spacing_bytes: u64,
-    index: Offset,
+    index: Index,
 ) -> io::Result<Option<Option<u64>>> {
     let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
     Ok(frames::generation_at(&segments, index)?.map(Some))
@@ -70,7 +70,7 @@ pub(crate) fn trim_floor(
     dir: &Path,
     label: &str,
     index_spacing_bytes: u64,
-    through: Offset,
+    through: Index,
 ) -> io::Result<Option<CarriedFloor>> {
     let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
     frames::trim_floor(&segments, through)
@@ -83,8 +83,8 @@ pub(crate) fn memberships(
     dir: &Path,
     label: &str,
     index_spacing_bytes: u64,
-    from: Offset,
-) -> io::Result<Vec<(Offset, bytes::Bytes)>> {
+    from: Index,
+) -> io::Result<Vec<(Index, bytes::Bytes)>> {
     let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
     frames::memberships(&segments, from)
 }

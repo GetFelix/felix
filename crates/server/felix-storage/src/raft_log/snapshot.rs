@@ -24,7 +24,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::{generation_of, invalid, state_file, term_of_generation};
+use crate::log::Index;
 use crate::log::Offset;
+use crate::log::position::one_per_entry;
 
 /// `"FLSS"`.
 const MAGIC: u32 = 0x464C_5353;
@@ -44,7 +46,7 @@ const RECEIVE_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotId {
     pub term: u64,
-    pub index: Offset,
+    pub index: Index,
 }
 
 /// Reads the offset after a snapshot's last entry from the first
@@ -323,7 +325,7 @@ impl SnapshotStore {
             (
                 last,
                 carried.unwrap_or(CarriedEnd {
-                    end: last.index.saturating_add(1),
+                    end: one_per_entry::offset_after(last.index),
                     switched: false,
                 }),
             )
@@ -390,7 +392,9 @@ pub(crate) fn end_in(
         let carried = ends.and_then(|ends| ends(prefix(&stored.data)));
         Some((
             last,
-            carried.map_or(last.index.saturating_add(1), |carried| carried.end),
+            carried.map_or(one_per_entry::offset_after(last.index), |carried| {
+                carried.end
+            }),
         ))
     }))
 }
@@ -425,7 +429,7 @@ fn header_without_crc(
 ) -> io::Result<[u8; HEADER_LEN]> {
     let (index, generation) = match last {
         None => (0, 0),
-        Some(last) => (last.index, generation_of(last.term)?),
+        Some(last) => (last.index.get(), generation_of(last.term)?),
     };
     let meta_len = u32::try_from(meta_len)
         .map_err(|_| invalid("snapshot metadata is over 4 GiB".to_string()))?;
@@ -461,7 +465,10 @@ fn decode_header(header: &[u8]) -> Option<Header> {
     let index = u64::from_be_bytes(header[8..16].try_into().ok()?);
     let generation = u64::from_be_bytes(header[16..24].try_into().ok()?);
     let last = match term_of_generation(generation) {
-        Some(term) => Some(SnapshotId { term, index }),
+        Some(term) => Some(SnapshotId {
+            term,
+            index: Index::new(index),
+        }),
         None if index == 0 => None,
         None => return None,
     };

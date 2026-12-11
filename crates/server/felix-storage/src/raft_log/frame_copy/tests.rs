@@ -1,3 +1,4 @@
+use crate::log::Index;
 use std::path::Path;
 
 use openraft::storage::{RaftLogReader, RaftLogStorage};
@@ -67,7 +68,7 @@ async fn write_source(dir: &Path) {
         dir,
         &Purged {
             switched: false,
-            index: 19,
+            index: Index::new(19),
             generation: 2,
             end: None,
         },

@@ -4,6 +4,7 @@
 //! bounds), checks each entry with [`felix_storage::raft_copy::BaseCheck`]
 //! and stages it ([`pull`]). Issue #3005.
 
+use felix_storage::log::Index;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,7 +94,7 @@ pub(crate) async fn serve(
     'pages: while next <= end {
         // One page a read, so a chunk never holds much past its budget.
         let page = reader
-            .base_page(next, end + 1)
+            .base_page(Index::new(next), Index::new(end + 1))
             .await
             .map_err(|err: io::Error| err.to_string())?;
         if page.is_empty() {
