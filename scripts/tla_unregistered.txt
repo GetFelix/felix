@@ -4,6 +4,7 @@
 # here, so a new configuration cannot sit unchecked without saying so.
 # docs/formal/README.md has how far each of these got.
 FelixHeadTrim  runs past a CI runner's six hours
+FelixRaftCond  runs past a CI runner's six hours (350M distinct at depth 31, PR #3768 run 48457207252); FelixRaftCondTwoTerms is its bounded twin
 FelixRaftLeaseAckWide  measuring in dispatch 44384289786
 FelixRaftLeaseRestoreTransferThreeTermsWrite  about ten hours on a CI runner; a box run checks it
 FelixRaftPlacementMoveWipeFailover  measuring in dispatch 44384289786
