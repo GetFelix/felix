@@ -1,4 +1,5 @@
 use felix_broker::{CreatedBy, CreationToken, GroupEntry, GroupOp};
+use felix_storage::log::Index;
 
 use super::*;
 
@@ -282,7 +283,10 @@ async fn a_stream_groups_snapshot_store_reads_the_carried_end() {
         switched: false,
     }
     .encode();
-    let last = SnapshotId { term: 3, index: 40 };
+    let last = SnapshotId {
+        term: 3,
+        index: Index::new(40),
+    };
     for (kind, end) in [
         (crate::ShardKind::Stream, 57),
         (crate::ShardKind::Cache, 41),

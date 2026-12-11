@@ -14,6 +14,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use super::epoch_file::EpochLogId;
+use crate::log::Index;
 use crate::log::{Epoch, WrittenBy};
 use crate::raft_log::{
     CarriedEnd, CommittedLeaderIdOf, EntryCodec, FrameStore, FrameStoreConfig, LogEntry, LogTypes,
@@ -90,7 +91,7 @@ impl<S: StagingStore> Staging<S> {
     /// marker, or with batches in it, would be renumbered.
     pub async fn restart(&mut self, floor: u64, at: CarriedEnd) -> io::Result<()> {
         self.log
-            .reset_to(floor, at.end, at.switched)
+            .reset_to(Index::new(floor), at.end, at.switched)
             .await
             .map_err(io::Error::other)?;
         self.next = floor;
@@ -163,7 +164,7 @@ impl<S: StagingStore> Staging<S> {
             )?;
             offset = self
                 .log
-                .offset_after_record(index, offset, &record, switched)?;
+                .offset_after_record(Index::new(index), offset, &record, switched)?;
             switched = switched || record.mark.is_offset_rule();
             if writers
                 .last()
@@ -178,7 +179,12 @@ impl<S: StagingStore> Staging<S> {
         }
         let written = self
             .log
-            .append_pending_at_timed(start, records, WrittenBy::Writers(writers), None)
+            .append_pending_at_timed(
+                Index::new(start),
+                records,
+                WrittenBy::Writers(writers),
+                None,
+            )
             .await
             .map_err(|refused| io::Error::other(refused.error))?;
         if written.is_none() {

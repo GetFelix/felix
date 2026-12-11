@@ -1,3 +1,4 @@
+use crate::log::Index;
 use tempfile::tempdir;
 
 use super::*;
@@ -96,13 +97,15 @@ fn a_frame_is_found_by_its_raft_index() {
     }
     assert!(
         reader
-            .frame_at_index(&index, 31, end)
+            .frame_at_index(&index, Index::new(31), end)
             .expect("read")
             .is_none()
     );
     // Frames from `end` on are not read.
     let last_start = end - frames.last().expect("frames").encoded_len();
-    let cut = reader.frame_at_index(&index, 30, last_start).expect("read");
+    let cut = reader
+        .frame_at_index(&index, Index::new(30), last_start)
+        .expect("read");
     assert!(cut.is_none());
 }
 
@@ -134,7 +137,7 @@ fn a_rotted_index_entry_costs_a_longer_walk_not_a_wrong_answer() {
         ..mid
     });
     let past = FrameIndexEntry {
-        index: 1_000,
+        index: Index::new(1_000),
         base_offset: 1 << 40,
         position: end + 100,
     };

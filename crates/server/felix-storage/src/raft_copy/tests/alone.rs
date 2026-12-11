@@ -1,5 +1,6 @@
 //! A group of one re-forming itself after a relaxed crash rotated its copy.
 
+use crate::log::Index;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -101,7 +102,7 @@ async fn written_copy_saved(copies: &CopyRoot, dir: &Path, count: u64, saved: u6
     opened
         .log
         .save_committed(
-            saved - 1,
+            Index::new(saved - 1),
             crate::raft_log::generation_of(1).expect("generation"),
         )
         .await

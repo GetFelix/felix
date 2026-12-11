@@ -2,6 +2,7 @@
 //! and a reset leave of it.
 
 use super::*;
+use crate::log::Index;
 use crate::log::{BatchPiece, ProducerBatch};
 
 /// The record at `position` of producer 9's batch `sequence` of `len`,
@@ -35,7 +36,7 @@ async fn write(store: &FrameStore, first: u64, records: Vec<AppendRecord>) {
         start_offset: 0,
     }]);
     let appended = store
-        .append_pending_at_timed(first, records, writers, None)
+        .append_pending_at_timed(Index::new(first), records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append");
@@ -102,7 +103,7 @@ async fn a_truncation_reopens_the_batch_it_uncut() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     held_and_cut(&store).await;
-    store.truncate(4).await.expect("truncate");
+    store.truncate(Index::new(4)).await.expect("truncate");
     assert!(
         matches!(
             store.producer_sequence(9, 1),
@@ -127,7 +128,7 @@ async fn a_purge_keeps_refusing_the_cut_batches_it_removes() {
     held_and_cut(&store).await;
     put(&store, 5, 40).await;
     assert!(store.producer_unfinished(9, 1).is_some());
-    store.trim_before(40).await.expect("purge");
+    store.trim_before(Index::new(40)).await.expect("purge");
     assert!(store.base_offset() > 4, "the batch's segment is gone");
     assert_eq!(store.producer_sequence(9, 1), ProducerSequence::Expired);
     store.close().await.expect("close");
@@ -142,13 +143,16 @@ async fn a_reset_keeps_refusing_the_cut_batches_below_it() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     held_and_cut(&store).await;
-    store.reset_to(100, 100, false).await.expect("reset");
+    store
+        .reset_to(Index::new(100), 100, false)
+        .await
+        .expect("reset");
     assert_eq!(store.producer_sequence(9, 1), ProducerSequence::Expired);
     store.close().await.expect("close");
 
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     assert_eq!(store.producer_sequence(9, 1), ProducerSequence::Expired);
-    assert_eq!(store.tail_index_now(), 100);
+    assert_eq!(store.tail_index_now(), Index::new(100));
 }
 
 /// **A snapshot's carried cuts are refused by a copy that installs it.**
@@ -164,7 +168,7 @@ async fn an_installed_snapshot_carries_its_cuts() {
     copy.remember_forgotten_cuts(5, cuts.clone())
         .await
         .expect("remember");
-    copy.reset_to(5, 5, false).await.expect("reset");
+    copy.reset_to(Index::new(5), 5, false).await.expect("reset");
     assert_eq!(copy.producer_sequence(9, 1), ProducerSequence::Expired);
     assert_eq!(copy.forgotten_cuts_from(5).await.expect("cuts"), cuts);
 }
@@ -189,23 +193,29 @@ async fn the_producer_table_is_pruned_at_the_oldest_offset() {
     };
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    store.reset_to_at_for_tests(10, 0).await.expect("reset");
     store
-        .append_for_tests(10, blank(40), 1)
+        .reset_to_at_for_tests(Index::new(10), 0)
+        .await
+        .expect("reset");
+    store
+        .append_for_tests(Index::new(10), blank(40), 1)
         .await
         .expect("below");
     let batch = vec![piece(1, 0, 3, "c"), piece(1, 1, 3, "d")];
-    store.append_for_tests(50, batch, 1).await.expect("batch");
     store
-        .append_for_tests(52, blank(20), 1)
+        .append_for_tests(Index::new(50), batch, 1)
+        .await
+        .expect("batch");
+    store
+        .append_for_tests(Index::new(52), blank(20), 1)
         .await
         .expect("above");
     let before = answers(&store);
     assert!(before[1].1.is_some());
-    store.trim_before(50).await.expect("purge");
+    store.trim_before(Index::new(50)).await.expect("purge");
     let (index, offset) = (RaftStore::base_index(&store), store.base_offset());
     assert!(
-        offset <= 40 && index > 40,
+        offset <= 40 && index > Index::new(40),
         "the kept segment starts at index {index}, offset {offset}"
     );
     assert_eq!(answers(&store), before, "after the purge");

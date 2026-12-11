@@ -1,5 +1,6 @@
 //! Purge and the purged id.
 
+use crate::log::Index;
 use openraft::storage::RaftLogStorage;
 
 use super::machine::Machine;
@@ -257,7 +258,7 @@ async fn a_purge_stays_within_the_stored_snapshot() {
     assert!(
         machine
             .snapshots
-            .install(snapshot(8))
+            .install(snapshot(Index::new(8)))
             .await
             .expect("install")
     );
@@ -273,7 +274,7 @@ async fn a_purge_stays_within_the_stored_snapshot() {
     assert!(
         machine
             .snapshots
-            .install(snapshot(3))
+            .install(snapshot(Index::new(3)))
             .await
             .expect("install")
     );
@@ -403,7 +404,7 @@ async fn a_purge_that_only_wrote_its_id_reads_as_done() {
         drop(raft);
         let id = Purged {
             switched: false,
-            index: purged.index,
+            index: Index::new(purged.index),
             generation: **purged.committed_leader_id() + 1,
             end: None,
         };
@@ -436,9 +437,9 @@ async fn the_first_index_reader_follows_a_purge() {
     let mut raft = open(&dir);
     let first = raft.first_index_reader();
     append_flushed(&mut raft, &thirty()[..12]).await;
-    assert_eq!(first(), 0);
+    assert_eq!(first(), Index::new(0));
     raft.purge(log_id(3, 40)).await.expect("purge");
-    assert_eq!(first(), 41);
+    assert_eq!(first(), Index::new(41));
 }
 
 /// A re-formed voter keeps its base, gets a purged id at the gap's end, and
@@ -485,7 +486,7 @@ async fn a_re_formed_voters_base_stays_below_the_gap() {
             dir.path(),
             &Purged {
                 switched: false,
-                index: first - 1,
+                index: Index::new(first - 1),
                 generation: 2,
                 end: None,
             },
@@ -674,7 +675,10 @@ async fn an_adopted_base_is_hidden_until_the_gap_purge() {
 
 /// The base's last entry, as the gap snapshot's install looks for it.
 async fn base_page(raft: &RaftLog<Types, Codec, FrameStore>) -> Vec<TestEntry> {
-    raft.reader().base_page(11, 13).await.expect("base")
+    raft.reader()
+        .base_page(Index::new(11), Index::new(13))
+        .await
+        .expect("base")
 }
 
 /// A call that outlasts the threshold is warned about; one under it, and
@@ -717,7 +721,10 @@ fn test_end(data: &[u8]) -> Option<crate::raft_log::CarriedEnd> {
 /// A snapshot of `index` in term 3 whose last entry ends at `end`.
 fn ending_snapshot(index: u64, end: u64) -> StoredSnapshot {
     StoredSnapshot {
-        last: Some(SnapshotId { term: 3, index }),
+        last: Some(SnapshotId {
+            term: 3,
+            index: Index::new(index),
+        }),
         meta: Bytes::new(),
         data: Bytes::copy_from_slice(&end.to_be_bytes()),
     }
@@ -747,7 +754,9 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
     assert_eq!(raft.frame_store().tail_offset_now(), 57);
     append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(41).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(41))
+            .expect("read"),
         Some(58)
     );
     raft.frame_store().close().await.expect("close");
@@ -755,7 +764,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
 
     // The purged id was written and the restart never ran: the next
     // append restarts the log.
-    let id = Purged::ending_at(40, 4, 57, false);
+    let id = Purged::ending_at(Index::new(40), 4, 57, false);
     assert_eq!(id.end, Some(57));
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
@@ -766,7 +775,9 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
     let mut raft = open_frames(&dir);
     append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(40).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(40))
+            .expect("read"),
         Some(57)
     );
     raft.frame_store().close().await.expect("close");
@@ -783,7 +794,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
     .expect("open");
     assert_eq!(
         (RaftStore::tail_index_now(&store), store.tail_offset_now()),
-        (41, 57)
+        (Index::new(41), 57)
     );
     store.close().await.expect("close");
 }
@@ -815,7 +826,9 @@ async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
     );
     append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(40).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(40))
+            .expect("read"),
         Some(57)
     );
     assert_eq!(raft.frame_store().tail_offset_now(), 58);
@@ -852,11 +865,15 @@ async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
     assert_eq!(raft.frame_store().tail_offset_now(), 5);
     append_flushed(&mut raft, &[blank(3, 7), normal(3, 8, "e")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(7).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(7))
+            .expect("read"),
         Some(5)
     );
     assert_eq!(
-        raft.frame_store().next_offset_after(8).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(8))
+            .expect("read"),
         Some(6)
     );
     raft.frame_store().close().await.expect("close");
@@ -880,7 +897,9 @@ async fn a_snapshot_past_the_marker_restarts_a_log_below_it_switched() {
     raft.purge(log_id(3, 40)).await.expect("purge");
     append_flushed(&mut raft, &[blank(4, 41), normal(4, 42, "next")]).await;
     assert_eq!(
-        raft.frame_store().next_offset_after(41).expect("read"),
+        raft.frame_store()
+            .next_offset_after(Index::new(41))
+            .expect("read"),
         Some(30)
     );
     assert_eq!(raft.frame_store().tail_offset_now(), 31);

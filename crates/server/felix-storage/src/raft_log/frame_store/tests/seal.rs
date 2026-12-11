@@ -3,6 +3,7 @@
 //! do. The power cuts and process crashes at the same steps are in
 //! `crash_points.rs`.
 
+use crate::log::Index;
 use std::time::Instant;
 
 use super::*;
@@ -135,12 +136,14 @@ async fn reads_during_a_pending_seal_find_the_new_segment() {
 
     for step in ["before the rename", "after the rename"] {
         assert_eq!(all(&raft).await.expect(step), written[..appended], "{step}");
-        let held = store.read_held(first, appended as u64).expect(step);
-        assert_eq!(held.len(), appended - first as usize, "{step}");
-        let by_offset = store.read_from_offset(first, u64::MAX).expect(step);
+        let held = store
+            .read_held(first, Index::new(appended as u64))
+            .expect(step);
+        assert_eq!(held.len(), appended - first.get() as usize, "{step}");
+        let by_offset = store.read_from_offset(first.get(), u64::MAX).expect(step);
         assert_eq!(
             by_offset.first().map(|frame| frame.index),
-            Some(first),
+            Some(Index::new(first.get())),
             "{step}"
         );
         store.release_seal(SealStep::BeforeRename);
@@ -188,7 +191,7 @@ fn a_truncation_and_a_rename_take_their_locks_in_one_order() {
         let appended = roll_to(&mut raft, &history(0..40), Stop::InRename).await;
         let cut = {
             let store = store.clone();
-            tokio::spawn(async move { store.truncate(appended as u64 - 1).await })
+            tokio::spawn(async move { store.truncate(Index::new(appended as u64 - 1)).await })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         release(&store);
@@ -222,11 +225,11 @@ fn a_purge_and_a_truncation_do_not_wait_on_the_directory_sync() {
         let first = store.active_first();
 
         let asked = Instant::now();
-        tokio::time::timeout(Duration::from_secs(1), store.trim_before(1))
+        tokio::time::timeout(Duration::from_secs(1), store.trim_before(Index::new(1)))
             .await
             .expect("the purge waited on the directory sync")
             .expect("purge");
-        tokio::time::timeout(Duration::from_secs(1), store.truncate(first + 1))
+        tokio::time::timeout(Duration::from_secs(1), store.truncate(first.next()))
             .await
             .expect("the truncation waited on the directory sync")
             .expect("truncate");
@@ -283,11 +286,11 @@ fn a_rename_waits_for_a_failed_seal_sync_to_poison_the_log() {
             "renamed before the failed sync poisoned the log"
         );
         // The waiting rename holds no seal lock.
-        tokio::time::timeout(Duration::from_secs(1), store.truncate(u64::MAX))
+        tokio::time::timeout(Duration::from_secs(1), store.truncate(Index::new(u64::MAX)))
             .await
             .expect("a truncation waited on the failed flush")
             .expect("truncate");
-        tokio::time::timeout(Duration::from_secs(1), store.trim_before(1))
+        tokio::time::timeout(Duration::from_secs(1), store.trim_before(Index::new(1)))
             .await
             .expect("a purge waited on the failed flush")
             .expect("purge");
@@ -342,7 +345,7 @@ fn an_inline_seal_waits_for_a_failed_seal_sync_to_poison_the_log() {
         .await;
         let cut = {
             let store = store.clone();
-            tokio::spawn(async move { store.truncate(first + 1).await })
+            tokio::spawn(async move { store.truncate(first.next()).await })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(

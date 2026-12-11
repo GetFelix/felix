@@ -263,6 +263,65 @@ class PairedRule(unittest.TestCase):
         self.assertIn("skipped itself", str(exit.exception.code))
 
 
+class SingleNodeAllowance(unittest.TestCase):
+    """The 0.8.0 single-node allowance: RF 1 cells against a v0.7.x baseline."""
+
+    def test_rf1_throughput_inside_the_measured_cost_passes_only_with_the_allowance(self):
+        data = ratios(6, 0.88, cell="rf1-1k")
+        self.assertEqual(one(data)["status"], "fail")
+        v = one(data, single_node_allowance=True)
+        self.assertEqual(v["status"], "pass")
+        self.assertTrue(v["allowance"])
+        self.assertIn("0.8.0 single-node allowance", gate_perf.render([v]))
+
+    def test_rf1_past_the_measured_cost_still_fails(self):
+        self.assertEqual(one(ratios(6, 0.80, cell="rf1-64k"), single_node_allowance=True)["status"], "fail")
+        self.assertEqual(p99(ratios(6, 1.25, "p99_us", cell="rf1-1k"), single_node_allowance=True)["status"], "fail")
+        # Batch 1: p50 turned over, 25% more latency is under 0.85.
+        self.assertEqual(one(ratios(6, 1.25, "p50_us", cell="rf1-1k-b1"), single_node_allowance=True)["status"], "fail")
+
+    def test_rf1_batch_one_latency_inside_the_cost_passes(self):
+        data = ratios(6, 1.10, "p50_us", cell="rf1-1k-b1")
+        for rows in data["rf1-1k-b1"].values():
+            for r in rows:
+                r["p99_us"] = r["p50_us"] * 1.12
+        verdicts = gate_perf.judge(data, single_node_allowance=True)
+        self.assertEqual([(v["metric"], v["status"]) for v in verdicts], [("p50_us", "pass"), ("p99_us", "pass")])
+        self.assertNotIn("pass", [v["status"] for v in gate_perf.judge(data)])
+
+    def test_the_allowance_touches_no_other_cell_or_mode(self):
+        v = one(ratios(6, 1.10, "p50_us", cell="rf3-1k-b1"), single_node_allowance=True)
+        self.assertEqual(v["status"], "fail")
+        self.assertFalse(v["allowance"])
+        for cell in ("rf3-1k", "queue-p100", "fanout-1k", "mem-1k"):
+            v = one(ratios(6, 0.88, cell=cell), single_node_allowance=True)
+            self.assertEqual(v["status"], "fail", cell)
+            self.assertFalse(v["allowance"], cell)
+        # Engine mode keeps its own 0.90 floor for RF 1.
+        v = one(ratios(6, 0.88, cell="rf1-1k"), mode="engine", single_node_allowance=True)
+        self.assertEqual(v["status"], "fail")
+        self.assertFalse(v["allowance"])
+
+    def test_the_cli_flag_reaches_the_rule(self):
+        data = ratios(6, 0.88, cell="rf1-1k")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.jsonl")
+            with open(path, "w") as f:
+                for side, rows in data["rf1-1k"].items():
+                    for r in rows:
+                        f.write(json.dumps({"side": side, "cell": "rf1-1k", "p99_us": 100.0, **r}) + "\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gate_perf.main(["compare", path]), 1)
+                self.assertEqual(gate_perf.main(["compare", path, "--single-node-allowance"]), 0)
+
+    def test_the_workflow_applies_it_only_against_a_v07_baseline(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        case = 'allow=; case "$BASELINE" in v0.7.*) allow=--single-node-allowance ;; esac'
+        self.assertEqual(text.count(case), 3)
+        self.assertEqual(len(re.findall(r"gate_perf\.py compare [^\n]*--aa \$allow", text)), 3)
+        self.assertNotIn("--single-node-allowance \\", text)
+
+
 class Workflow(unittest.TestCase):
     def test_head_runs_in_the_middle_slot_every_round(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()

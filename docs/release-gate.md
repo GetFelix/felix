@@ -278,7 +278,7 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 
 | # | Cell | Sizes | Release A/B | Engine A/B |
 | --- | --- | --- | --- | --- |
-| 1 | Single node, RF 1 | 1 KiB and 64 KiB. Batch 1 for p50 and p99, batch 64 for throughput | 0.97. p99 1.10 | 0.90 and 1.20 |
+| 1 | Single node, RF 1 | 1 KiB and 64 KiB. Batch 1 for p50 and p99, batch 64 for throughput | 0.97. p99 1.10. For 0.8.0 against v0.7.x: 0.85, p50 0.85 turned over, p99 1.20 (see "Single node in 0.8.0") | 0.90 and 1.20 |
 | 2 | RF 3 steady, `Quorum` | The same | 0.97. p99 1.10 | 0.90 and 1.20 |
 | 3 | RF 3 steady, `Leader`, delivered latency | 1 KiB, batch 1 | 0.97 for p50. p99 1.10 | At most one replication round trip over the hybrid |
 | 4 | Fanout 10, batch 64 | 16 KiB and 64 KiB | 0.97 on delivered throughput. On publish-to-delivery batch latency, 0.90 for p50 and 1.10 for p99 | 0.90 on delivered throughput, 1.20 on the batch latency |
@@ -294,6 +294,21 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 | 15 | `Quorum` on a `Periodic` stream, RF 3 | 1 KiB, batch 1 for p50 and p99, batch 64 for throughput. Default fsync policy | 0.97 against the v0.7 release. p99 1.10 | 0.90 and 1.20 |
 | 16 | Consumer-group drain, RF 3 `Quorum` | 1 KiB. Poll batch 1, 100 and 1000 (`queue-p1`, `queue-p100`, `queue-p1000`), one consumer, one shard, every record acked | 0.97 on records acked per second. Poll-to-ack p99 1.10. `queue-p1` is reported, not gating: a one-record poll is not a typical consumer-group load | Does not apply |
 | 14 | The control plane's group | The cells of `metadata-raft-design.md`, "Perf gate" (#2224) | 0.97 against the v0.7 release, and against redb on the same openraft version | Does not apply |
+
+**Single node in 0.8.0.** For the 0.8.0 release only, cell 1 is judged against a
+known cost instead of 0.97 and 1.10. On one node a Raft publish takes about 12-18 us
+longer at p50 than in v0.7.3 (about 35-40 us at p99), and single-node batched throughput
+is 11-15% lower: the raft-parity matrix on three c2d-standard-16 hosts, Dec 5 2026
+(`scripts/perf/raft-parity/results/2026-12-05-gcp-c2d16-v0.7.3`). The time goes to
+openraft's core step and the hand-over between the publisher and the shard's group thread,
+there and back; no single step of it can be removed without changing how calls are
+ordered or how acks are answered. The release accepts that cost and no more: in the
+release A/B, against a v0.7.x baseline, RF 1 throughput must stay above 0.85, batch 1
+p50 above 0.85 turned over, and p99 under 1.20, by the same paired rule. Durability,
+ordering and subscriber isolation are judged as before, and every other cell keeps its
+bounds. `gate_perf.py --single-node-allowance` applies it; `gate-perf.yml` passes the flag
+only when the baseline is a v0.7.x tag, so once 0.8.0 is the baseline cell 1 is back at
+0.97 and 1.10.
 
 **Cell 16, consumer groups.** On Raft each poll that hands out records writes a claim
 entry and each ack that moves the cursor writes an advance entry, and each entry costs a

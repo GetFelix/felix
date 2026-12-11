@@ -43,6 +43,7 @@
 //! sends. A member that predates purges refuses a purge snapshot: its magic
 //! is not a cut batch's.
 
+use felix_storage::log::Index;
 use std::io;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -193,7 +194,7 @@ impl StreamSnapshot {
         // the marker.
         debug_assert!(self.next_offset.is_some() || !self.switched);
         self.next_offset
-            .unwrap_or_else(|| super::commit::end_without_marker(index))
+            .unwrap_or_else(|| super::commit::end_without_marker(Index::new(index)))
     }
 
     /// Refused when the data is not one of the layouts above: a member that

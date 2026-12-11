@@ -147,13 +147,17 @@ fn frames_follow_each_other_under_their_writers() {
             start_offset: 11,
         },
     ]);
-    let built = frames(&records, 10, (40, false), &writers).expect("frames");
+    let built = frames(&records, Index::new(10), (40, false), &writers).expect("frames");
     assert_eq!(
         built
             .iter()
             .map(|frame| (frame.index, frame.generation))
             .collect::<Vec<_>>(),
-        [(10, 2), (11, 3), (12, 3)]
+        [
+            (Index::new(10), 2),
+            (Index::new(11), 3),
+            (Index::new(12), 3)
+        ]
     );
     assert_eq!(built[0].base_offset, 40);
     for pair in built.windows(2) {
@@ -165,6 +169,7 @@ fn frames_follow_each_other_under_their_writers() {
 /// **A frame log takes only records with their writers.**
 #[test]
 fn frames_refuse_records_without_their_writers() {
-    let err = frames(&[record("a")], 0, (0, false), &WrittenBy::Leader).expect_err("no writers");
+    let err = frames(&[record("a")], Index::ZERO, (0, false), &WrittenBy::Leader)
+        .expect_err("no writers");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }

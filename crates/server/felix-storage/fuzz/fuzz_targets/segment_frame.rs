@@ -41,8 +41,9 @@ fuzz_target!(|data: &[u8]| {
             assert!(scan.valid_bytes >= FRAME_SEGMENT_HEADER_LEN);
             assert!(scan.valid_bytes <= data.len() as u64);
             assert!(scan.next_offset >= scan.header.base_offset);
+            assert!(scan.next_index >= scan.header.first_index);
             assert_eq!(
-                scan.next_index - scan.header.first_index,
+                scan.next_index.entries_since(scan.header.first_index),
                 scan.frame_count
             );
             if let Some(tail) = &scan.torn_tail {

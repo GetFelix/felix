@@ -1,6 +1,7 @@
 //! The tail cache: the newest entries are read from memory, and a read
 //! never returns an entry the log no longer holds.
 
+use crate::log::Index;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -62,7 +63,7 @@ async fn entries_still_to_apply_are_read_from_memory() {
     let dir = tempdir().expect("dir");
     let mut raft = open(&dir);
     let mut reader = raft.reader();
-    reader.applied_below(0);
+    reader.applied_below(Index::new(0));
     let entries = commands(1, 0..60, "command");
     append_flushed(&mut raft, &entries).await;
 
@@ -72,7 +73,7 @@ async fn entries_still_to_apply_are_read_from_memory() {
     );
     assert_eq!(segment_reads(&raft), 0, "apply read the segments");
 
-    reader.applied_below(60);
+    reader.applied_below(Index::new(60));
     let more = commands(1, 60..61, "command");
     append_flushed(&mut raft, &more).await;
     assert_eq!(
@@ -90,7 +91,7 @@ async fn a_limited_read_from_memory_is_one_page() {
     let dir = tempdir().expect("dir");
     let mut raft = open(&dir);
     let mut reader = raft.reader();
-    reader.applied_below(0);
+    reader.applied_below(Index::new(0));
     let payload = "x".repeat(900);
     let entries = commands(1, 0..14, &payload);
     append_flushed(&mut raft, &entries).await;

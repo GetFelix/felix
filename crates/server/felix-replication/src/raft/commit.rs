@@ -6,6 +6,8 @@
 //! change on every heartbeat answer and would wake every waiter. See
 //! `docs/per-shard-raft.md`, "Reads" and "Acknowledging a write".
 
+use felix_storage::log::Index;
+use felix_storage::log::position::one_per_entry;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -284,7 +286,7 @@ impl Commits {
                 end: self.end,
             };
         }
-        let base = self.base_of(at.index);
+        let base = self.base_of(at.index.get());
         self.count(at, holds, base, quiet, skipped);
         Applied {
             base,
@@ -371,7 +373,7 @@ impl Commits {
         {
             return;
         }
-        self.end = self.base_of(at.index);
+        self.end = self.base_of(at.index.get());
         if self
             .starts
             .back()
@@ -420,20 +422,23 @@ impl Commits {
         // with its first offset at its first index. A member that resumes
         // anywhere else does so from a snapshot, with `applied` set.
         match self.applied {
-            None => self.end.max(offsets::genesis_offset(index)),
+            None => self.end.max(one_per_entry::offset_at(Index::new(index))),
             Some(_) => self.end,
         }
     }
 
     /// The term of the entry at `index`, once it is applied.
     pub(crate) fn term_of_entry(&self, index: u64) -> TermAt {
-        if self.applied.is_none_or(|applied| applied.index < index) {
+        if self
+            .applied
+            .is_none_or(|applied| applied.index < Index::new(index))
+        {
             return TermAt::Pending;
         }
         self.starts
             .iter()
             .rev()
-            .find(|(start, _)| start.index <= index)
+            .find(|(start, _)| start.index <= Index::new(index))
             .map_or(TermAt::Forgotten, |(start, _)| TermAt::Term(start.term))
     }
 
@@ -455,8 +460,8 @@ impl Commits {
 /// group's first entry: every entry there took one offset. A cache shard's
 /// log never holds the marker, and a stream snapshot that carries no end
 /// was taken below it.
-pub(crate) fn end_without_marker(index: u64) -> u64 {
-    offsets::genesis_offset(index) + offsets::taken(Holds::Nothing, false)
+pub(crate) fn end_without_marker(index: Index) -> u64 {
+    one_per_entry::offset_at(index) + offsets::taken(Holds::Nothing, false)
 }
 
 /// Wait until the record just below `written.end` is committed as the entry

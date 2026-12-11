@@ -1,5 +1,6 @@
 //! One member of one group: its openraft instance over the shard's log.
 
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -112,8 +113,8 @@ pub(crate) struct Group {
     positions: tokio::sync::watch::Receiver<LogPositions>,
     /// Waits on `positions.written` and `positions.flushed`, woken only
     /// once the position reaches theirs.
-    written_waiters: Waiters<(u64, u64)>,
-    flushed_waiters: Waiters<(u64, u64)>,
+    written_waiters: Waiters<(u64, Index)>,
+    flushed_waiters: Waiters<(u64, Index)>,
     /// What this member has applied, as its state machine reports it.
     commits: tokio::sync::watch::Receiver<Commits>,
     /// Waits on the applied index, woken only once it reaches theirs.
@@ -1666,7 +1667,7 @@ impl Group {
                 let last = last.log_id();
                 let at = LogPoint {
                     term: last.leader_id.term,
-                    index: last.index,
+                    index: Index::new(last.index),
                 };
                 (rpc.vote.leader_id().node_id().clone(), at)
             }),
@@ -2013,7 +2014,10 @@ impl Group {
         let entries = self
             .log
             .reader()
-            .base_page(last.index, last.index.saturating_add(2))
+            .base_page(
+                Index::new(last.index),
+                Index::new(last.index.saturating_add(2)),
+            )
             .await
             .ok()?;
         let [entry] = entries.as_slice() else {
@@ -2105,7 +2109,10 @@ impl Group {
         let disk = self.log.frame_store().clone();
         let floor = move |last: u64| base_floor(&disk, last);
         let disk = self.log.frame_store().clone();
-        let start_of = move |index: u64| disk.start_of(index).map_err(|err| err.to_string());
+        let start_of = move |index: u64| {
+            disk.start_of(Index::new(index))
+                .map_err(|err| err.to_string())
+        };
         let mut reader = self.log.reader();
         let chunk = super::base_pull::serve(
             &mut reader,
@@ -3009,7 +3016,11 @@ impl Group {
         self.cache.as_ref()?;
         // Answered from the covered index alone, so a resnapshot neither
         // reads the file nor waits behind a replay.
-        if self.snapshots.covers().is_some_and(|id| id.index >= from) {
+        if self
+            .snapshots
+            .covers()
+            .is_some_and(|id| id.index >= Index::new(from))
+        {
             return None;
         }
         // Waiting, not failing: a waiter that falls behind meanwhile ends
@@ -3056,8 +3067,12 @@ impl Group {
         loop {
             self.raft.trigger().snapshot().await.ok()?;
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Some(covered) = self.snapshots.covers().filter(|id| id.index >= applied) {
-                return Some(covered.index);
+            if let Some(covered) = self
+                .snapshots
+                .covers()
+                .filter(|id| id.index >= Index::new(applied))
+            {
+                return Some(covered.index.get());
             }
             if tokio::time::Instant::now() >= deadline {
                 return None;
@@ -3438,7 +3453,7 @@ impl Group {
         let committed = metrics.local_committed.as_ref()?;
         let at = LogPoint {
             term: **committed.committed_leader_id(),
-            index: committed.index,
+            index: Index::new(committed.index),
         };
         let stored = &metrics.membership_config;
         let voters = (stored.membership().get_joint_config().len() == 1
@@ -3468,7 +3483,7 @@ impl Group {
             let committed = metrics.local_committed.as_ref()?;
             let at = LogPoint {
                 term: **committed.committed_leader_id(),
-                index: committed.index,
+                index: Index::new(committed.index),
             };
             (metrics.vote.leader_id().term(), at)
         };
@@ -3523,7 +3538,7 @@ impl Group {
         let stored = &metrics.membership_config;
         let at = stored.log_id().as_ref().map(|id| LogPoint {
             term: **id.committed_leader_id(),
-            index: id.index,
+            index: Index::new(id.index),
         });
         (stored.membership().get_joint_config().clone(), at)
     }
@@ -3750,11 +3765,11 @@ async fn read_round(raft: Raft<ShardTypes, Machine>, stop: CancellationToken) ->
 /// log cannot say. An entry already purged below what `commits` applied
 /// ends at or below the applied end, a bound already reached.
 pub(super) fn end_after(store: &FrameStore, commits: &Commits, index: u64) -> Option<u64> {
-    match store.next_offset_after(index) {
+    match store.next_offset_after(Index::new(index)) {
         Ok(Some(end)) => Some(end),
         Ok(None) => commits
             .applied()
-            .filter(|at| at.index >= index)
+            .filter(|at| at.index >= Index::new(index))
             .map(|_| commits.applied_end()),
         Err(_) => None,
     }
@@ -3764,7 +3779,7 @@ pub(super) fn end_after(store: &FrameStore, commits: &Commits, index: u64) -> Op
 /// purge may reach. Found in the log, as an entry need not take one offset.
 /// `None` when nothing is below the floor or the log cannot say.
 pub(super) fn below_floor(store: &FrameStore, floor: Offset) -> Option<u64> {
-    store.index_at_offset(floor).ok()?.checked_sub(1)
+    store.index_at_offset(floor).ok()?.prev().map(Index::get)
 }
 
 /// What `store` holds of a re-form base whose last entry is at `last`, its
@@ -3773,7 +3788,7 @@ pub(super) fn below_floor(store: &FrameStore, floor: Offset) -> Option<u64> {
 pub(super) fn held_base_in(store: &FrameStore, last: u64, first_index: u64) -> Option<HeldBase> {
     Some(HeldBase {
         first: store.base_offset(),
-        end: store.end_offset_of(last).ok()??,
+        end: store.end_offset_of(Index::new(last)).ok()??,
         first_index,
     })
 }
@@ -3786,8 +3801,8 @@ pub(super) fn held_base_in(store: &FrameStore, last: u64, first_index: u64) -> O
 pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
     // From the entry's own frame: on a re-formed copy the index after the
     // base's last entry is a gap.
-    let as_of = match store.end_offset_of(last) {
-        Ok(Some(_)) => store.floor_as_of(last),
+    let as_of = match store.end_offset_of(Index::new(last)) {
+        Ok(Some(_)) => store.floor_as_of(Index::new(last)),
         // No floor is better known than the log's base, which a learner
         // must not pull below either.
         Ok(None) | Err(_) => 0,
@@ -3796,7 +3811,8 @@ pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
     // no entry and is refused, and the learner asks again.
     store
         .index_at_offset(store.base_offset().max(as_of))
-        .unwrap_or(0)
+        .unwrap_or(Index::ZERO)
+        .get()
 }
 
 /// What a purge pass to `at` still has to do.
@@ -3920,7 +3936,7 @@ impl Acked {
         Some(Self {
             at: LogPoint {
                 term: written.generation,
-                index,
+                index: Index::new(index),
             },
             end: written.end,
         })

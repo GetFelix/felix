@@ -1,3 +1,4 @@
+use crate::log::Index;
 use tempfile::tempdir;
 
 use super::*;
@@ -22,7 +23,7 @@ fn a_segment_of_whole_batches_scans_clean() {
 
     let scan = scan(&path, false).expect("scan");
     assert_eq!(scan.frame_count, 3);
-    assert_eq!(scan.next_index, 10);
+    assert_eq!(scan.next_index, Index::new(10));
     assert_eq!(scan.next_offset, 108);
     assert_eq!(scan.valid_bytes, bytes.len() as u64);
     assert_eq!(scan.last_generation, Some(2));
@@ -36,7 +37,7 @@ fn an_empty_segment_starts_at_its_header() {
     write_segment(&path, segment_header(7, 100), &[]);
 
     let scan = scan(&path, false).expect("scan");
-    assert_eq!((scan.next_index, scan.next_offset), (7, 100));
+    assert_eq!((scan.next_index, scan.next_offset), (Index::new(7), 100));
     assert_eq!(scan.valid_bytes, FRAME_SEGMENT_HEADER_LEN);
 }
 
@@ -58,7 +59,7 @@ fn a_cut_anywhere_in_the_last_batch_drops_all_of_it() {
             assert_eq!(tail.discarded_bytes, cut - start);
             assert_eq!(scan.valid_bytes, start);
             assert_eq!(scan.frame_count, 2);
-            assert_eq!((scan.next_index, scan.next_offset), (9, 103));
+            assert_eq!((scan.next_index, scan.next_offset), (Index::new(9), 103));
         }
     }
 }
@@ -140,7 +141,7 @@ fn a_power_loss_tail_of_zeros_is_repaired() {
     std::fs::write(&path, &bytes).expect("write");
     let scan = scan(&path, false).expect("zeros");
     assert_eq!(scan.valid_bytes, start);
-    assert_eq!(scan.next_index, 9);
+    assert_eq!(scan.next_index, Index::new(9));
 }
 
 #[test]
@@ -209,7 +210,7 @@ fn the_index_is_rebuilt_from_the_frames() {
     assert!(entries.len() > 3, "{entries:?}");
     assert_eq!(entries[0].position, FRAME_SEGMENT_HEADER_LEN);
     for entry in entries {
-        let at = (entry.index - 10) as usize;
+        let at = (entry.index.get() - 10) as usize;
         assert_eq!(entry.position, spans[at].0);
         assert_eq!(entry.base_offset, frames[at].base_offset);
     }
@@ -269,7 +270,10 @@ fn a_rotted_kind_in_the_last_whole_frame_is_not_taken_for_a_torn_header() {
     assert!(matches!(err.kind, CorruptionKind::FrameHeaderCut { .. }));
     assert_eq!(err.site.position, Some(start));
     let repaired = scan(&path, true).expect("operator chose repair");
-    assert_eq!((repaired.valid_bytes, repaired.next_index), (start, 8));
+    assert_eq!(
+        (repaired.valid_bytes, repaired.next_index),
+        (start, Index::new(8))
+    );
 }
 
 #[test]

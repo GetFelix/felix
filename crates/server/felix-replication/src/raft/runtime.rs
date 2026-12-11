@@ -1,5 +1,6 @@
 //! The groups one broker holds, and their lifecycle.
 
+use felix_storage::log::Index;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1035,20 +1036,21 @@ impl GroupRuntime {
         let (mut commits, mut positions) = (group.commits(), group.positions());
         let covers = |group: &Group, wait: u64| {
             let at = group.current_copy();
-            at.committed().is_some_and(|at| at >= wait)
-                && at.flushed_last().is_some_and(|at| at >= wait)
+            at.committed().is_some_and(|at| at >= Index::new(wait))
+                && at.flushed_last().is_some_and(|at| at >= Index::new(wait))
         };
         // The saved commit follows the one in memory with nothing to wake
         // on, so a wait that lacks only the save polls for it.
         let saving = |group: &Group, wait: u64| {
             let at = group.current_copy();
-            at.committed_in_memory().is_some_and(|at| at >= wait)
-                && !at.committed().is_some_and(|at| at >= wait)
+            at.committed_in_memory()
+                .is_some_and(|at| at >= Index::new(wait))
+                && !at.committed().is_some_and(|at| at >= Index::new(wait))
         };
         tokio::spawn(async move {
             loop {
-                while !covers(&group, wait) {
-                    let poll = saving(&group, wait);
+                while !covers(&group, wait.get()) {
+                    let poll = saving(&group, wait.get());
                     tokio::select! {
                         () = stop.cancelled() => return,
                         () = stopped.cancelled() => return,
@@ -1074,7 +1076,7 @@ impl GroupRuntime {
                 };
                 // Covered, yet still held: the pass saw an older state. Wait
                 // for the next change instead of spinning.
-                if covers(&group, next) {
+                if covers(&group, next.get()) {
                     tokio::select! {
                         () = stop.cancelled() => return,
                         () = stopped.cancelled() => return,
@@ -1791,7 +1793,7 @@ impl GroupRuntime {
     pub fn led_acked_end(&self, shard: &ShardKey) -> Option<(u64, LogPoint, u64)> {
         let group = self.group(shard)?;
         let (term, last) = group.led_acked()?;
-        Some((term, last, group.offset_after_entry(last.index)?))
+        Some((term, last, group.offset_after_entry(last.index.get())?))
     }
 
     /// What `shard`'s log holds, as it changes: written as soon as an

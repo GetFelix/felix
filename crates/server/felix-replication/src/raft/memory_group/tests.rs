@@ -1,3 +1,4 @@
+use felix_storage::log::Index;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -214,7 +215,7 @@ async fn a_memory_group_stops_admitting_when_the_broker_lease_lapses() {
         .expect("written once the lease is back");
     assert_eq!(
         next.index,
-        first.index + 1,
+        Index::new(first.index.get() + 1),
         "a write refused for the lease was appended"
     );
 
@@ -339,7 +340,10 @@ async fn concurrent_batches_each_land_contiguous() {
     let (low, high) = (a.index.min(b.index), a.index.max(b.index));
     assert_eq!(
         (low, high),
-        (first.index + RECORDS, first.index + 2 * RECORDS),
+        (
+            first.index.forward(RECORDS),
+            first.index.forward(2 * RECORDS),
+        ),
         "the two batches interleaved"
     );
     runtime.shutdown().await;
@@ -365,7 +369,7 @@ async fn concurrent_direct_writes_never_share_an_index() {
                         .write_memory(&shard(), 0, records(count as usize))
                         .await
                         .expect("written");
-                    runs.push((last.index + 1 - count, last.index));
+                    runs.push((last.index.get() + 1 - count, last.index));
                 }
                 runs
             })
@@ -382,7 +386,7 @@ async fn concurrent_direct_writes_never_share_an_index() {
             first, next,
             "a write took an index another took, or left a gap"
         );
-        next = last + 1;
+        next = last.get() + 1;
     }
     assert_eq!(held(group.log()).await, (0..next).collect::<Vec<_>>());
     runtime.shutdown().await;
@@ -410,12 +414,12 @@ async fn openraft_started_over_direct_writes_carries_on_at_the_next_index() {
     let raft = group.reopen_openraft().await;
     let started = raft
         .wait(Some(Duration::from_secs(5)))
-        .log_index(Some(last.index), "openraft read the log")
+        .log_index(Some(last.index.get()), "openraft read the log")
         .await
         .expect("started");
     let point = |id: Option<LogIdOf<ShardTypes>>| id.map(|id| (id.leader_id.term, id.index));
-    let at = Some((last.term, last.index));
-    assert_eq!(started.last_log_index, Some(last.index));
+    let at = Some((last.term, last.index.get()));
+    assert_eq!(started.last_log_index, Some(last.index.get()));
     assert_eq!(point(started.local_committed), at, "committed diverged");
     assert_eq!(point(started.last_applied), at, "applied diverged");
 
@@ -430,7 +434,7 @@ async fn openraft_started_over_direct_writes_carries_on_at_the_next_index() {
         .await
         .expect("openraft wrote");
     // Its blank entry for the new term, then the write.
-    assert_eq!(wrote.log_id.index, last.index + 2);
+    assert_eq!(wrote.log_id.index, last.index.get() + 2);
     raft.wait(Some(Duration::from_secs(5)))
         .applied_index(Some(wrote.log_id.index), "applied")
         .await
@@ -607,7 +611,7 @@ async fn an_ordered_write_holds_the_next_until_its_fanout_is_done() {
     let first_index = first.point().index;
     drop(first);
     let second = second.await.expect("joined").expect("second");
-    assert_eq!(second.point().index, first_index + 1);
+    assert_eq!(second.point().index, Index::new(first_index.get() + 1));
     runtime.shutdown().await;
 }
 

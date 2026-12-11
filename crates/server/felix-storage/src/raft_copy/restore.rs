@@ -15,6 +15,7 @@ use std::path::Path;
 use super::{epoch_file, start};
 use crate::disk_log::dir_lock::DirLock;
 use crate::error::{Result, StorageError};
+use crate::log::Index;
 use crate::log::{LogConfig, Offset};
 use crate::raft_log::{FrameStore, FrameStoreConfig, SnapshotEnd, generation_of, snapshot};
 
@@ -83,7 +84,7 @@ async fn cut_to(
     // A point below the log is past nothing it holds, but a snapshot or a
     // purge may say why: checked from index 0, either refuses.
     let checked = match &at {
-        Err(StorageError::OutsideLog { offset, base, .. }) if offset < base => 0,
+        Err(StorageError::OutsideLog { offset, base, .. }) if offset < base => Index::ZERO,
         Err(_) => return at.map(drop),
         Ok(at) => *at,
     };
@@ -104,7 +105,7 @@ async fn cut_to(
 /// The generation of the newest purged or snapshot id below `point`, an
 /// index, if `dir` stores one. It stands in for the entries the log no
 /// longer holds when the term check walks past the log's start.
-fn id_below(dir: &Path, point: u64) -> io::Result<Option<u64>> {
+fn id_below(dir: &Path, point: Index) -> io::Result<Option<u64>> {
     let purged = crate::raft_log::purged_point(dir)?.map(|id| (id.index, id.term));
     let snapshot = snapshot::read(dir)?
         .and_then(|stored| stored.last)
@@ -139,11 +140,11 @@ fn ends_past_the_point(
     floor_past(dir, point)
 }
 
-fn covered(index: u64) -> String {
+fn covered(index: Index) -> String {
     format!("its snapshot covers index {index}; copy it again before it snapshots past the point")
 }
 
-fn purged_through(index: u64) -> String {
+fn purged_through(index: Index) -> String {
     format!("it purged its log through index {index}")
 }
 
@@ -156,7 +157,7 @@ fn floor_past(dir: &Path, point: Offset) -> io::Result<Option<String>> {
 
 /// Why `dir` cannot be cut back to the entry at index `point`, which
 /// starts at offset `offset`, if it cannot.
-fn past_the_point(dir: &Path, point: u64, offset: Offset) -> io::Result<Option<String>> {
+fn past_the_point(dir: &Path, point: Index, offset: Offset) -> io::Result<Option<String>> {
     // A snapshot holds the state as of its index, and the entries it
     // covers may be purged, so the state at the point is gone.
     if let Some(id) = snapshot::read(dir)?.and_then(|stored| stored.last)
@@ -173,7 +174,7 @@ fn past_the_point(dir: &Path, point: u64, offset: Offset) -> io::Result<Option<S
         return Ok(Some(why));
     }
     if let Some(top) = epoch_file::load(dir)?.and_then(|file| file.bases.last().cloned())
-        && top.first_index >= point
+        && top.first_index >= point.get()
     {
         return Ok(Some(format!(
             "it re-formed at index {} after the point was taken",

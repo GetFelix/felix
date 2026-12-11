@@ -1,12 +1,16 @@
 //! The snapshot file.
 
 use super::*;
+use crate::log::Index;
 use crate::raft_log::snapshot::decode;
 use crate::raft_log::{SnapshotId, SnapshotStore, StoredSnapshot};
 
 fn snapshot(term: u64, index: u64, data: &str) -> StoredSnapshot {
     StoredSnapshot {
-        last: Some(SnapshotId { term, index }),
+        last: Some(SnapshotId {
+            term,
+            index: Index::new(index),
+        }),
         meta: Bytes::from(format!("meta of {index}")),
         data: Bytes::from(data.to_string()),
     }
@@ -26,10 +30,22 @@ async fn a_snapshot_reads_back_whole() {
     assert_eq!(store.current().await.expect("read"), Some(first));
     let second = snapshot(2, 9, "nine, and longer than the first");
     assert!(store.install(second.clone()).await.expect("install"));
-    assert_eq!(store.covers(), Some(SnapshotId { term: 2, index: 9 }));
+    assert_eq!(
+        store.covers(),
+        Some(SnapshotId {
+            term: 2,
+            index: Index::new(9)
+        })
+    );
 
     let reopened = SnapshotStore::open(dir.path()).expect("open");
-    assert_eq!(reopened.covers(), Some(SnapshotId { term: 2, index: 9 }));
+    assert_eq!(
+        reopened.covers(),
+        Some(SnapshotId {
+            term: 2,
+            index: Index::new(9)
+        })
+    );
     assert_eq!(reopened.current().await.expect("read"), Some(second));
 }
 
@@ -126,7 +142,13 @@ async fn covers_does_not_wait_for_snapshot_io() {
     let seen = rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("covers() waited for the I/O lock");
-    assert_eq!(seen, Some(SnapshotId { term: 1, index: 5 }));
+    assert_eq!(
+        seen,
+        Some(SnapshotId {
+            term: 1,
+            index: Index::new(5)
+        })
+    );
     drop(held);
 }
 
@@ -147,7 +169,7 @@ async fn the_format_is_pinned_by_bytes() {
     let stored = StoredSnapshot {
         last: Some(SnapshotId {
             term: 3,
-            index: 0x1234,
+            index: Index::new(0x1234),
         }),
         meta: Bytes::from_static(b"members"),
         data: Bytes::from_static(b"state"),

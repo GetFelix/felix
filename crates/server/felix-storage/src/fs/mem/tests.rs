@@ -1,6 +1,7 @@
 //! What the in-memory filesystem models: reads and writes like a file, and a
 //! crash that keeps only what a flush made durable.
 
+use crate::log::Index;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -864,7 +865,7 @@ fn a_cut_reports_where_the_whole_frames_end() {
 
     let header = FrameSegmentHeader {
         base_offset: 0,
-        first_index: 0,
+        first_index: Index::new(0),
         created_at_micros: 7,
         switched: false,
     }
@@ -875,7 +876,7 @@ fn a_cut_reports_where_the_whole_frames_end() {
     for index in 0..8 {
         let frame = Frame {
             kind: FrameKind::Data { producer: None },
-            index,
+            index: Index::new(index),
             generation: 2,
             base_offset: index,
             switched: false,

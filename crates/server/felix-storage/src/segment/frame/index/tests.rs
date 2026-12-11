@@ -1,3 +1,4 @@
+use crate::log::Index;
 use tempfile::tempdir;
 
 use super::*;
@@ -5,7 +6,7 @@ use crate::segment::frame::tests::segment_header;
 
 fn entry(index: u64, base_offset: Offset, position: u64) -> FrameIndexEntry {
     FrameIndexEntry {
-        index,
+        index: Index::new(index),
         base_offset,
         position,
     }
@@ -42,19 +43,19 @@ fn seeks_land_on_the_last_entry_at_or_below_the_target() {
     index.push(entry(20, 130, 900));
     assert_eq!(
         index
-            .seek_index(9)
+            .seek_index(Index::new(9))
             .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
         FRAME_SEGMENT_HEADER_LEN
     );
     assert_eq!(
         index
-            .seek_index(13)
+            .seek_index(Index::new(13))
             .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
         36
     );
     assert_eq!(
         index
-            .seek_index(15)
+            .seek_index(Index::new(15))
             .map_or(FRAME_SEGMENT_HEADER_LEN, |e| e.position),
         450
     );
