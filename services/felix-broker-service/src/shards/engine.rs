@@ -61,9 +61,10 @@ impl StreamEngine {
         let _ = self.raft.set(raft);
     }
 
-    /// The Raft engine, when a Raft group runs `shard` on this broker.
-    pub fn raft(&self, shard: &ShardKey) -> Option<&felix_replication::raft::RaftEngine> {
-        self.raft.get()?.engine_for(shard)
+    /// `shard`'s Raft group on this broker, looked up once: what its writes
+    /// and reads go through. `None` when no Raft member runs it here.
+    pub fn raft(&self, shard: &ShardKey) -> Option<felix_replication::raft::RaftShard> {
+        self.raft.get()?.shard_for(shard)
     }
 
     /// The term this broker leads `shard`'s Raft group in and may take its
@@ -85,10 +86,10 @@ impl StreamEngine {
                     error: stopped.error,
                 });
             // A stopped copy is closed until it reopens, and still reported.
-            let Some((engine, status)) = self
-                .raft(shard)
-                .and_then(|engine| Some((engine, engine.status(shard)?)))
-            else {
+            let Some((raft, status)) = self.raft(shard).and_then(|raft| {
+                let status = raft.status()?;
+                Some((raft, status))
+            }) else {
                 let stopped = stopped?;
                 return Some(felix_wire::InspectedRaft {
                     role: "stopped".to_string(),
@@ -100,7 +101,7 @@ impl StreamEngine {
                     stopped: Some(stopped),
                 });
             };
-            let voters = engine.voters(shard).unwrap_or_default();
+            let voters = raft.voters().unwrap_or_default();
             Some(felix_wire::InspectedRaft {
                 role: match status.role {
                     Role::Leader => "leader",
@@ -130,7 +131,7 @@ impl StreamEngine {
         shard: &ShardKey,
     ) -> Option<Vec<felix_wire::InspectedReplica>> {
         {
-            let followers = self.raft(shard)?.followers(shard)?;
+            let followers = self.raft(shard)?.followers()?;
             Some(
                 followers
                     .into_iter()
@@ -165,8 +166,7 @@ impl StreamEngine {
     /// The consumer groups of `shard`, when a Raft group runs it here.
     pub(crate) fn raft_groups(&self, shard: &ShardKey) -> Option<&Arc<super::raft::RaftGroups>> {
         let raft = self.raft.get()?;
-        raft.engine_for(shard)?;
-        Some(raft.groups())
+        raft.holds(shard).then(|| raft.groups())
     }
 }
 
@@ -181,7 +181,7 @@ impl StreamEngine {
     ) -> Option<Result<(), CommitError>> {
         {
             let raft = self.raft(shard)?;
-            Some(raft.confirm_read(shard, term).await)
+            Some(raft.confirm_read(term).await)
         }
     }
 }
@@ -340,7 +340,7 @@ impl RaftIdempotentPublish {
 impl StreamEngine {
     /// Whether a Raft group runs `shard` on this broker.
     pub fn on_raft(&self, shard: &ShardKey) -> bool {
-        self.raft(shard).is_some()
+        self.raft.get().is_some_and(|raft| raft.holds(shard))
     }
 
     /// Where a request for `key` goes on a broker with no ingress router,
@@ -462,7 +462,7 @@ impl StreamEngine {
     /// [`Self::publish_to_raft`] given it looks the shard up no more. `None`
     /// when no Raft member runs it here.
     pub(crate) fn raft_shard(&self, shard: &ShardKey) -> Option<RaftShard> {
-        self.raft.get()?.shard_for(shard).map(RaftShard)
+        self.raft(shard).map(RaftShard)
     }
 
     /// Propose a plain publish to `shard`'s Raft group, at the `term`
@@ -580,7 +580,7 @@ impl StreamEngine {
     ) -> Option<Result<RaftPublish, RaftRefusal>> {
         {
             use felix_replication::raft::AckAt;
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             // As for a plain publish: only the term the write was routed at.
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
@@ -591,7 +591,6 @@ impl StreamEngine {
             let proposed = raft.publish_at(
                 broker,
                 handle,
-                shard,
                 Some(term),
                 payloads,
                 attribution,
@@ -630,7 +629,7 @@ impl StreamEngine {
     ) -> Option<Result<RaftPublish, RaftRefusal>> {
         {
             use felix_replication::raft::AckAt;
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
@@ -640,7 +639,6 @@ impl StreamEngine {
             let proposed = raft.commit_at(
                 broker,
                 handle,
-                shard,
                 Some(term),
                 event,
                 ops,
@@ -681,7 +679,7 @@ impl StreamEngine {
     ) -> Option<Result<RaftTrim, RaftRefusal>> {
         {
             use felix_replication::raft::AckAt;
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
@@ -692,7 +690,6 @@ impl StreamEngine {
                 .trim_at(
                     broker,
                     handle,
-                    shard,
                     Some(term),
                     before,
                     expected,
@@ -729,7 +726,7 @@ impl StreamEngine {
         timeout: Duration,
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
         {
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             // As for a plain publish: only the term the write was routed at.
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
@@ -737,7 +734,6 @@ impl StreamEngine {
             let proposed = raft.publish_idempotent(
                 broker,
                 handle,
-                shard,
                 term,
                 turn,
                 sequence,
@@ -776,14 +772,13 @@ impl StreamEngine {
         timeout: Duration,
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
         {
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
             let proposed = raft.publish_records_idempotent(
                 broker,
                 handle,
-                shard,
                 term,
                 turn,
                 first_sequence,
@@ -825,27 +820,26 @@ impl StreamEngine {
 }
 
 impl StreamEngine {
-    /// Wait until the batch in `outcome`, written at `generation`, is
-    /// committed. Returns at once for a stream that does not acknowledge by
+    /// Whether the batch in `outcome`, written to a shard no Raft member
+    /// runs here, may be acknowledged. It never waits: such a shard has no
+    /// follower to wait on. Ok for a stream that does not acknowledge by
     /// its replicas, or when `shard` is `None`. An error means this broker
-    /// cannot say the batch is committed, not that it is lost.
-    pub async fn await_commit(
+    /// cannot say the batch is committed, not that it is lost. A Raft
+    /// shard's publish waits through its `RaftShard` instead.
+    pub fn check_acknowledgeable(
         &self,
         handle: &felix_broker::StreamHandle,
         shard: Option<&ShardKey>,
         outcome: &felix_broker::PublishOutcome,
-        generation: u64,
-        timeout: Duration,
     ) -> anyhow::Result<()> {
         // An in-memory publish takes no offset, so there is nothing to
         // commit: it was acknowledged when it was enqueued.
         if outcome.offsets.is_none() {
             return Ok(());
         }
-        let _ = (generation, timeout);
         Ok(self
             .local
-            .await_commit(handle.consistency(), shard, outcome.offsets)?)
+            .check_acknowledgeable(handle.consistency(), shard, outcome.offsets)?)
     }
 
     /// The end of what a reader of `shard` may see, or `None` when its reads
@@ -866,7 +860,7 @@ impl StreamEngine {
     /// no record. See `felix_broker::ReadBounds::records_end`.
     pub fn records_end(&self, shard: &ShardKey, end: u64) -> u64 {
         if let Some(raft) = self.raft(shard) {
-            return raft.records_end(shard, end);
+            return raft.records_end(end);
         }
         end
     }

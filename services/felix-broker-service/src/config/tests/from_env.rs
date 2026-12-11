@@ -536,29 +536,6 @@ fn an_unreadable_token_file_is_refused() {
     assert!(message.contains("absent.token"), "{message}");
 }
 
-/// **`FELIX_QUORUM_READS` defaults to the majority round, takes `lease` in any
-/// case, and refuses anything else** rather than guess which safety level was
-/// meant.
-#[serial]
-#[test]
-fn quorum_reads_take_majority_or_lease_only() {
-    use crate::config::env::quorum_reads_by_lease;
-
-    clear_felix_env();
-    assert!(!quorum_reads_by_lease().expect("unset"));
-    for (value, lease) in [("", false), ("majority", false), (" LEASE ", true)] {
-        unsafe {
-            env::set_var("FELIX_QUORUM_READS", value);
-        }
-        assert_eq!(quorum_reads_by_lease().expect(value), lease, "{value:?}");
-    }
-    unsafe {
-        env::set_var("FELIX_QUORUM_READS", "fast");
-    }
-    let err = quorum_reads_by_lease().expect_err("unknown mode");
-    assert!(err.to_string().contains("fast"), "{err}");
-}
-
 /// **An explicit listener count of zero, or one whose ports run past 65535, is
 /// refused**; a non-number names the value.
 #[serial]

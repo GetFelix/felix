@@ -1,6 +1,6 @@
 //! Cache watches on a cache shard a Raft group runs on this broker.
 
-use felix_replication::raft::{CacheOp, RaftEngine};
+use felix_replication::raft::{CacheOp, RaftShard};
 
 use super::*;
 use crate::shards::ShardKey;
@@ -83,7 +83,7 @@ impl RaftCache {
         }
     }
 
-    fn raft(&self) -> &RaftEngine {
+    fn raft(&self) -> RaftShard {
         self.engine.raft(&cache_key()).expect("a member here")
     }
 
@@ -96,11 +96,7 @@ impl RaftCache {
             _ => None,
         };
         let before = removed.as_ref().map(|_| self.edge());
-        match self
-            .raft()
-            .write_cache(&cache_key(), op, None, TIMEOUT)
-            .await
-        {
+        match self.raft().write_cache(op, None, TIMEOUT).await {
             Ok(CacheReply::Written { version, .. }) => version,
             Ok(CacheReply::Removed { .. }) => {
                 // Other entries (a watch's mark) can land around the delete,
@@ -108,7 +104,7 @@ impl RaftCache {
                 let key = removed.expect("a removal answers a delete");
                 let replay = self
                     .raft()
-                    .cache_replay(&cache_key(), before.expect("read for a delete"), &|_| true)
+                    .cache_replay(before.expect("read for a delete"), &|_| true)
                     .await
                     .expect("a cache group");
                 let changes = replay.changes.expect("changes since the delete");
@@ -135,7 +131,7 @@ impl RaftCache {
     /// The group's live edge here.
     fn edge(&self) -> u64 {
         self.raft()
-            .cache_watch_point(&cache_key(), &|_| false)
+            .cache_watch_point(&|_| false)
             .expect("a cache group")
             .tail
     }
@@ -583,7 +579,7 @@ async fn a_leaderless_raft_cache_member_ends_its_watches() {
     let engine = fixture::engine(&shards);
     let raft = engine.raft(&key).expect("a member here");
     let edge = raft
-        .cache_watch_point(&key, &|_| false)
+        .cache_watch_point(&|_| false)
         .expect("a cache group")
         .tail;
     let hub = Arc::clone(broker.cache_watches().expect("a hub"));
@@ -620,7 +616,7 @@ async fn an_ended_raft_cache_watch_is_followed_by_a_client_that_follows_moves() 
 
     let hub = Arc::clone(cache.broker.cache_watches().expect("a hub"));
     let edge = cache.edge();
-    cache.raft().end_cache_watches(&cache_key(), hub.as_ref());
+    cache.raft().end_cache_watches(hub.as_ref());
     let ended = events.next().await?;
     assert!(
         matches!(
@@ -831,7 +827,7 @@ async fn a_replay_that_outlasts_the_live_queue_is_resnapshotted() -> Result<()> 
     let one = cache.write(RaftCache::put("k", b"one")).await;
     let held = cache
         .raft()
-        .hold_cache_log_replays(&cache_key())
+        .hold_cache_log_replays()
         .await
         .expect("a cache group");
     let hub = Arc::clone(cache.broker.cache_watches().expect("a hub"));
@@ -899,7 +895,7 @@ async fn a_cut_off_leader_does_not_call_a_resume_in_the_future() -> Result<()> {
         .engine
         .raft(&sessions)
         .expect("a member here")
-        .cache_watch_point(&sessions, &|_| false)
+        .cache_watch_point(&|_| false)
         .expect("a cache group")
         .tail;
 
@@ -973,10 +969,9 @@ async fn a_resnapshotted_raft_resume_needs_the_read_barrier() -> Result<()> {
     };
     let write = |value: &'static [u8]| {
         let raft = raft(&members[leader]);
-        let sessions = sessions.clone();
         async move {
             match raft
-                .write_cache(&sessions, RaftCache::put("k", value), None, TIMEOUT)
+                .write_cache(RaftCache::put("k", value), None, TIMEOUT)
                 .await
             {
                 Ok(felix_replication::raft::CacheReply::Written { version, .. }) => version,
@@ -989,15 +984,12 @@ async fn a_resnapshotted_raft_resume_needs_the_read_barrier() -> Result<()> {
     let follower = &members[(leader + 1) % members.len()];
     let edge = || {
         raft(follower)
-            .cache_watch_point(&sessions, &|_| false)
+            .cache_watch_point(&|_| false)
             .expect("a cache group")
             .tail
     };
     fixture::until("the follower applied the writes", || edge() > two).await;
-    let covered = raft(follower)
-        .snapshot_applied(&sessions)
-        .await
-        .expect("a snapshot");
+    let covered = raft(follower).snapshot_applied().await.expect("a snapshot");
     assert!(covered >= two);
 
     let (started, events) = open_watch(

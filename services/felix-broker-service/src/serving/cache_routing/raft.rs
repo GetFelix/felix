@@ -90,12 +90,12 @@ pub(crate) async fn apply(
         if engine.raft_term(shard) != Some(term) {
             return Some(Err(NotServed::Refused(RaftRefusal::NotLeading { term })));
         }
-        Some(on_group(raft, shard, key, request, timeout).await)
+        Some(on_group(&raft, shard, key, request, timeout).await)
     }
 }
 
 async fn on_group(
-    raft: &felix_replication::raft::RaftEngine,
+    raft: &felix_replication::raft::RaftShard,
     shard: &ShardKey,
     key: &str,
     request: &CacheRequest,
@@ -123,7 +123,7 @@ async fn on_group(
     Ok(match request {
         CacheRequest::Put { value, ttl_ms } => {
             let op = put(value, *ttl_ms, CacheCondition::None);
-            match raft.write_cache(shard, op, None, timeout).await? {
+            match raft.write_cache(op, None, timeout).await? {
                 CacheReply::Written { .. } => Answered::default(),
                 other => return Err(unexpected(other)),
             }
@@ -140,14 +140,14 @@ async fn on_group(
                 }
             };
             let op = put(value, *ttl_ms, condition);
-            match raft.write_cache(shard, op, None, timeout).await? {
+            match raft.write_cache(op, None, timeout).await? {
                 CacheReply::Written { version } => outcome(true, Some(version)),
                 CacheReply::Refused { version } => outcome(false, version),
                 other => return Err(unexpected(other)),
             }
         }
         CacheRequest::Delete => Answered {
-            value: delete(raft, shard, key, timeout).await?,
+            value: delete(raft, key, timeout).await?,
             ..Answered::default()
         },
         CacheRequest::DeleteIf { version } => {
@@ -155,7 +155,7 @@ async fn on_group(
                 key: key.to_owned(),
                 version: Some(*version),
             };
-            match raft.write_cache(shard, op, None, timeout).await? {
+            match raft.write_cache(op, None, timeout).await? {
                 // As the hybrid answers: the key has no live entry after.
                 CacheReply::Removed { .. } => outcome(true, None),
                 CacheReply::Refused { version } => outcome(false, version),
@@ -164,14 +164,11 @@ async fn on_group(
             }
         }
         CacheRequest::Get => Answered {
-            value: raft
-                .cache_read(shard, key, timeout)
-                .await?
-                .map(|(value, _)| value),
+            value: raft.cache_read(key, timeout).await?.map(|(value, _)| value),
             ..Answered::default()
         },
         CacheRequest::GetVersioned => {
-            let found = raft.cache_read(shard, key, timeout).await?;
+            let found = raft.cache_read(key, timeout).await?;
             let version = found.as_ref().map(|(_, version)| *version);
             Answered {
                 value: found.map(|(value, _)| value),
@@ -183,7 +180,7 @@ async fn on_group(
                 key: key.to_owned(),
                 delta: *delta,
             };
-            match raft.write_cache(shard, op, None, timeout).await? {
+            match raft.write_cache(op, None, timeout).await? {
                 CacheReply::Sum(sum) => Answered {
                     sum: Some(sum),
                     ..Answered::default()
@@ -192,7 +189,7 @@ async fn on_group(
             }
         }
         CacheRequest::CounterGet => Answered {
-            sum: raft.counter_read(shard, key, timeout).await?,
+            sum: raft.counter_read(key, timeout).await?,
             ..Answered::default()
         },
     })
@@ -204,12 +201,11 @@ const DELETE_ROUNDS: usize = 3;
 
 /// A plain delete, answered with the value it removed as the hybrid's is.
 async fn delete(
-    raft: &felix_replication::raft::RaftEngine,
-    shard: &ShardKey,
+    raft: &felix_replication::raft::RaftShard,
     key: &str,
     timeout: Duration,
 ) -> Result<Option<Bytes>, NotServed> {
-    delete_within(raft, shard, key, DELETE_ROUNDS, timeout).await
+    delete_within(raft, key, DELETE_ROUNDS, timeout).await
 }
 
 /// The group's delete answers only a version, so the value is read first and
@@ -218,8 +214,7 @@ async fn delete(
 /// the delete, so after `rounds` it removes the key whatever it holds, and
 /// answers the value it last read, which a later write may have replaced.
 pub(crate) async fn delete_within(
-    raft: &felix_replication::raft::RaftEngine,
-    shard: &ShardKey,
+    raft: &felix_replication::raft::RaftShard,
     key: &str,
     rounds: usize,
     timeout: Duration,
@@ -231,7 +226,7 @@ pub(crate) async fn delete_within(
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         // No live entry: a delete would change nothing, so none is written.
-        let Some((value, version)) = raft.cache_read(shard, key, left).await? else {
+        let Some((value, version)) = raft.cache_read(key, left).await? else {
             return Ok(None);
         };
         let version = (round < rounds).then_some(version);
@@ -241,7 +236,7 @@ pub(crate) async fn delete_within(
             version,
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match raft.write_cache(shard, op, None, left).await? {
+        match raft.write_cache(op, None, left).await? {
             CacheReply::Removed { .. } => return Ok(Some(value)),
             // Expired or deleted since the read: nothing is left to remove.
             CacheReply::Absent if version.is_none() => return Ok(None),

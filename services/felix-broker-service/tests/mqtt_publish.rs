@@ -35,9 +35,15 @@ on_both!(
     rumqttc_3_1_1_publishes_at_qos_0_and_1,
     rumqttc_5_carries_properties_as_headers,
     a_publish_outside_every_mount_is_not_written,
-    a_broker_without_record_headers_writes_nothing,
     mosquitto_pub_publishes_at_qos_1,
 );
+
+/// Only a local broker can be without keys and headers: a cluster's control
+/// plane finalizes them with the rest of the 0.8 baseline.
+#[tokio::test]
+async fn a_local_broker_without_record_headers_writes_nothing() -> Result<()> {
+    a_broker_without_record_headers_writes_nothing(Fixture::Local).await
+}
 
 struct Stored {
     payload: Bytes,

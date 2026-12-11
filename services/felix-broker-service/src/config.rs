@@ -19,7 +19,6 @@ pub mod tls;
 mod validate;
 
 pub use durable::DurableStorageConfig;
-pub(crate) use env::quorum_reads_by_lease;
 pub(crate) use env::{
     RaftPrerequisites, RaftSettings, ShardEngine, refuse_retired_shard_engine, shard_raft_settings,
 };

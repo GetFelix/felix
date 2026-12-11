@@ -72,9 +72,13 @@
 (*                         and what a reader sees below it never changes.  *)
 (*   RefusedNeverAppended -- a batch the precondition refused is in no     *)
 (*                         member's log, ever.                             *)
-(*   RefusedOnlyOnMismatch -- the precondition refuses only a batch whose  *)
+(*   RefusedOnlyOnMismatch -- a mismatch refusal is only of a batch whose  *)
 (*                         leader's log did not end right before its       *)
 (*                         expected offset.                                *)
+(*   RetryableAtExpected -- a retryable refusal (RetryRefusal below) is    *)
+(*                         only of a batch whose leader's log ended right  *)
+(*                         before its expected offset, so the tail the     *)
+(*                         client hears is its own offset.                 *)
 (*   MismatchCommitted  -- a refusal is answered "mismatch" only once the  *)
 (*                         refusing member's commit index has reached the  *)
 (*                         end of the log it checked, while it still led   *)
@@ -137,6 +141,42 @@
 (* proposer lost its term, and a retry is a new publish). Every member     *)
 (* runs the read rule: an older member that would deliver a cut prefix is  *)
 (* kept out by a fleet gate, not modelled here.                            *)
+(*                                                                         *)
+(* The offset switch (Switch, an override, FALSE by default; with it       *)
+(* LeaderDecides is off): the log is switched from its first entry, as     *)
+(* after the marker in FelixRaft.tla. An entry with no record takes no     *)
+(* offset: the leader's blank, a membership entry and a blanked            *)
+(* conditional piece. An offset is then no longer an index. A member       *)
+(* decides a piece from the offset its entry starts at, and readers go by  *)
+(* offset, so they never see an entry that takes none. The invariants      *)
+(* name offsets where they named indexes.                                  *)
+(*                                                                         *)
+(*   PieceRule = "run"    -- a piece is kept at `expected + position`, and *)
+(*                           a piece past the first only right after the   *)
+(*                           kept piece before it. The code's rule:        *)
+(*                           `Command::blank_at` checks the offset and     *)
+(*                           `Command::misses_its_run` the run.            *)
+(*   PieceRule = "offset" -- each piece by its offset alone, as            *)
+(*                           `Command::blank_at` without `misses_its_run`  *)
+(*                           would decide (broken: a blanked first piece   *)
+(*                           takes no offset, so a later one can land at   *)
+(*                           its own and a batch is kept in part).         *)
+(*                                                                         *)
+(* RetryRefusal (an override, FALSE by default; needs the switch and a     *)
+(* precondition): the code's check is not exact past the marker. It reads  *)
+(* the log id to expect from the log, then openraft compares it, so it can *)
+(* refuse a batch whose log does end right before its offset:              *)
+(*   - the propose task waits up to one lease for the log to hold what     *)
+(*     openraft does (`ProposeLog::caught_up`); given up on, it guesses    *)
+(*     one offset per entry in flight, and a blank or trim in flight       *)
+(*     takes none;                                                         *)
+(*   - a membership entry or a leader's blank bypasses the propose task,   *)
+(*     and one landing between the read and the write changes the last     *)
+(*     log id but not the offset.                                          *)
+(* Both are modelled as one choice: a batch that matches may be refused    *)
+(* all the same, with nothing appended. That refusal is "retry": the code  *)
+(* answers it as a mismatch whose tail is the batch's own expected offset, *)
+(* which tells the client a retry at the same offset may land.             *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -154,6 +194,14 @@ CONSTANTS
     Pre,           \* "off", "on", or one of the broken "merged", "early", "never", "stale"
     Backstop
 
+\* Overridden by the switch configurations.
+Switch == FALSE
+SwitchOn == TRUE
+PieceRule == "run"
+PieceRuleOffset == "offset"
+RetryRefusal == FALSE
+RetryRefusalOn == TRUE
+
 ASSUME
     /\ MaxTerm \in Nat /\ MaxLog \in Nat /\ MaxPlain \in Nat /\ MaxMembers \in Nat
     /\ \A c \in DOMAIN Expected : Expected[c] \in Nat \ {0}
@@ -166,6 +214,8 @@ ASSUME
     /\ ~Backstop => Pre # "off"
     /\ Pre # "off" => ~LeaderDecides
     /\ Nobody \notin Servers
+    /\ Switch => ~LeaderDecides /\ Hide \in {"whole", "none"}
+    /\ RetryRefusal => Switch /\ Pre # "off"
 
 VARIABLES
     term,       \* per member: its current term
@@ -193,7 +243,9 @@ Quorum(Q) == 2 * Cardinality(Q) > Cardinality(Servers)
 \* An answer records the answering member's commit index and term.
 NoAnswer == [r |-> "none", at |-> 0, commit |-> 0, term |-> 0]
 
-NotRefused == [r |-> FALSE, at |-> 0, term |-> 0, by |-> Nobody]
+\* `why` is "mismatch" when the check failed, "retry" when it would have
+\* passed (RetryRefusal).
+NotRefused == [r |-> FALSE, at |-> 0, off |-> 0, term |-> 0, by |-> Nobody, why |-> "none"]
 
 Entry(t, k, c) == [term |-> t, kind |-> k, id |-> c, pos |-> 0, len |-> 1, kept |-> FALSE]
 
@@ -202,12 +254,43 @@ Piece(t, c, p) == [Entry(t, "cond", c) EXCEPT !.pos = p, !.len = CondLen[c]]
 
 LastTerm(s) == IF log[s] = <<>> THEN 0 ELSE log[s][Len(log[s])].term
 
-\* The entry a member stores at index i. With the rule on, a conditional
-\* entry is decided here, from the entry and i alone.
-Store(e, i) ==
+\* Whether a stored entry takes an offset. Without the switch every entry
+\* does, so an offset is an index.
+TakesOff(e) == ~Switch \/ e.kind = "plain" \/ (e.kind = "cond" /\ e.kept)
+
+\* The offset the next entry after the entries l starts at.
+NextOff(l) ==
+    IF Switch THEN 1 + Cardinality({j \in 1..Len(l) : TakesOff(l[j])}) ELSE Len(l) + 1
+
+\* The offset the entry at index k on s starts at.
+Off(s, k) == IF Switch THEN NextOff(SubSeq(log[s], 1, k - 1)) ELSE k
+
+\* With the switch and PieceRule = "run", a piece past the first follows
+\* the kept piece before it.
+RunsOn(e, pre) ==
+    /\ pre # <<>>
+    /\ pre[Len(pre)].kind = "cond"
+    /\ pre[Len(pre)].kept
+    /\ pre[Len(pre)].len = e.len
+    /\ pre[Len(pre)].pos = e.pos - 1
+
+\* Whether the conditional entry e, stored after the entries pre, lands at
+\* its offset.
+Lands(e, pre) ==
+    /\ NextOff(pre) = Expected[e.id] + e.pos
+    /\ Switch /\ PieceRule = "run" /\ e.pos > 0 => RunsOn(e, pre)
+
+\* The entry a member stores after the entries pre. With the rule on, a
+\* conditional entry is decided here, from the entry and pre alone.
+Store(e, pre) ==
     IF e.kind = "cond" /\ ~LeaderDecides
-    THEN [e EXCEPT !.kept = (Backstop => i = Expected[e.id] + e.pos)]
+    THEN [e EXCEPT !.kept = (Backstop => Lands(e, pre))]
     ELSE e
+
+\* The entries es stored one after another after pre.
+RECURSIVE StoreAll(_, _)
+StoreAll(pre, es) ==
+    IF es = <<>> THEN pre ELSE StoreAll(Append(pre, Store(Head(es), pre)), Tail(es))
 
 \* How far two logs agree. Equal terms at an index mean equal prefixes up to
 \* it (Raft's log matching), so the highest such index is the common prefix.
@@ -293,8 +376,7 @@ Take(i, es) ==
     THEN /\ queue' = [queue EXCEPT ![i] = @ \o es]
          /\ UNCHANGED log
     ELSE /\ Len(log[i]) + Len(es) <= MaxLog
-         /\ log' = [log EXCEPT ![i] =
-                @ \o [p \in 1..Len(es) |-> Store(es[p], Len(log[i]) + p)]]
+         /\ log' = [log EXCEPT ![i] = StoreAll(@, es)]
          /\ UNCHANGED queue
 
 TakeCond(i, c) ==
@@ -320,7 +402,7 @@ AppendQueued(i) ==
     /\ Pre = "off" \/ Head(queue[i]).kind # "cond"
     /\ Pre = "off" \/ Head(queue[i]).term = term[i]
     /\ Len(log[i]) < MaxLog
-    /\ log' = [log EXCEPT ![i] = Append(@, Store(Head(queue[i]), Len(@) + 1))]
+    /\ log' = [log EXCEPT ![i] = Append(@, Store(Head(queue[i]), @))]
     /\ queue' = [queue EXCEPT ![i] = Tail(@)]
     /\ UNCHANGED <<refused, term, role, votedFor, granted, commit, sent, answer, used>>
 
@@ -330,7 +412,7 @@ AppendQueued(i) ==
 \* code builds it as (t, Expected - 1).
 Matches(i, c, t) ==
     /\ Pre # "never"
-    /\ Len(log[i]) = Expected[c] - 1
+    /\ IF Switch THEN NextOff(log[i]) = Expected[c] ELSE Len(log[i]) = Expected[c] - 1
     /\ LastTerm(i) = t
 
 \* How many entries the write at the head of i's queue holds: a whole
@@ -353,10 +435,11 @@ DropStale(i) ==
 
 \* Drop the write of n entries at the head of i's queue, client c's
 \* conditional batch among them, with nothing appended.
-Refuse(i, c, n) ==
+Refuse(i, c, n, why) ==
     /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
     /\ refused' = [refused EXCEPT ![c] =
-          [r |-> TRUE, at |-> Len(log[i]), term |-> term[i], by |-> i]]
+          [r |-> TRUE, at |-> Len(log[i]), off |-> NextOff(log[i]), term |-> term[i],
+           by |-> i, why |-> why]]
     /\ answer' = IF Pre = "early"
                  THEN [answer EXCEPT ![c] = [r |-> "mismatch", at |-> Len(log[i]),
                                              commit |-> commit[i], term |-> term[i]]]
@@ -364,15 +447,17 @@ Refuse(i, c, n) ==
     /\ UNCHANGED log
 
 \* The n entries at the head of i's queue, checked against client c's
-\* precondition: appended at once, or refused.
+\* precondition: appended at once, or refused. With RetryRefusal a match may
+\* be refused too.
 AppendChecked(i, c, n) ==
     IF Matches(i, c, Head(queue[i]).term)
-    THEN /\ Len(log[i]) + n <= MaxLog
-         /\ log' = [log EXCEPT ![i] =
-                @ \o [p \in 1..n |-> Store(queue[i][p], Len(log[i]) + p)]]
-         /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
-         /\ UNCHANGED <<refused, answer>>
-    ELSE Refuse(i, c, n)
+    THEN \/ /\ Len(log[i]) + n <= MaxLog
+            /\ log' = [log EXCEPT ![i] = StoreAll(@, SubSeq(queue[i], 1, n))]
+            /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
+            /\ UNCHANGED <<refused, answer>>
+         \/ /\ RetryRefusal
+            /\ Refuse(i, c, n, "retry")
+    ELSE Refuse(i, c, n, "mismatch")
 
 \* A conditional batch at the head of the queue is its own write.
 AppendIf(i) ==
@@ -430,7 +515,7 @@ Replicate(i, j) ==
     /\ term[j] = term[i]
     /\ LET p == Common(i, j) IN
        /\ p < Len(log[i])
-       /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p), Store(log[i][p + 1], p + 1))]
+       /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p), Store(log[i][p + 1], SubSeq(@, 1, p)))]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ UNCHANGED <<refused, term, votedFor, granted, commit, queue, sent, answer, used>>
 
@@ -473,7 +558,8 @@ Answer(i, c) ==
                     /\ log[i][j].id = c
                     /\ log[i][j].kept
           /\ answer' = [answer EXCEPT ![c] =
-                [r |-> IF log[i][k].kept THEN "ok" ELSE "mismatch", at |-> k,
+                [r |-> IF log[i][k].kept THEN "ok" ELSE "mismatch",
+                 at |-> IF Switch THEN Off(i, k) ELSE k,
                  commit |-> commit[i], term |-> term[i]]]
     /\ UNCHANGED <<refused, term, role, votedFor, granted, log, commit, queue, sent, used>>
 
@@ -516,8 +602,9 @@ TypeOK ==
     /\ sent \subseteq Clients
     /\ answer \in [Clients -> [r : {"none", "ok", "mismatch"}, at : 0..MaxLog,
                                commit : 0..MaxLog, term : 0..MaxTerm]]
-    /\ refused \in [Clients -> [r : BOOLEAN, at : 0..MaxLog, term : 0..MaxTerm,
-                                by : Servers \cup {Nobody}]]
+    /\ refused \in [Clients -> [r : BOOLEAN, at : 0..MaxLog, off : 0..(MaxLog + 1),
+                                term : 0..MaxTerm, by : Servers \cup {Nobody},
+                                why : {"none", "mismatch", "retry"}]]
 
 \* Index k is committed on member s.
 Committed(s, k) == k \in 1..commit[s]
@@ -527,9 +614,16 @@ KeptCond(s, k) == log[s][k].kind = "cond" /\ log[s][k].kept
 \* The offset a conditional entry names: its batch's, plus its position.
 Target(s, k) == Expected[log[s][k].id] + log[s][k].pos
 
+\* The last committed offset on s.
+Top(s) == IF Switch THEN NextOff(SubSeq(log[s], 1, commit[s])) - 1 ELSE commit[s]
+
+\* With the switch: the committed entry on s holding the record at offset o,
+\* for o in 1..Top(s).
+RecAt(s, o) == CHOOSE j \in 1..commit[s] : TakesOff(log[s][j]) /\ Off(s, j) = o
+
 CondKeptAtExpected ==
     \A s \in Servers : \A k \in 1..commit[s] :
-        KeptCond(s, k) => k = Target(s, k)
+        KeptCond(s, k) => Off(s, k) = Target(s, k)
 
 OneKeptPerOffset ==
     \A s1, s2 \in Servers : \A k1 \in 1..commit[s1], k2 \in 1..commit[s2] :
@@ -543,7 +637,15 @@ MembersAgree ==
 
 AnswersHold ==
     \A c \in Clients :
-        /\ answer[c].r = "ok" =>
+        /\ answer[c].r = "ok" /\ Switch =>
+              /\ answer[c].at = Expected[c]
+              /\ \A s \in Servers, p \in 0..(CondLen[c] - 1) : \A j \in 1..commit[s] :
+                    TakesOff(log[s][j]) /\ Off(s, j) = answer[c].at + p =>
+                        /\ log[s][j].kind = "cond"
+                        /\ log[s][j].id = c
+                        /\ log[s][j].pos = p
+                        /\ log[s][j].kept
+        /\ answer[c].r = "ok" /\ ~Switch =>
               /\ answer[c].at = Expected[c]
               /\ \A s \in Servers, p \in 0..(CondLen[c] - 1) :
                     Committed(s, answer[c].at + p) =>
@@ -560,11 +662,20 @@ RefusedNeverAppended ==
         \A s \in Servers : \A k \in 1..Len(log[s]) :
             ~(log[s][k].kind = "cond" /\ log[s][k].id = c)
 
-\* The check refuses only a batch that would have missed: the leader's log
-\* did not end right before its expected offset. With expect_leader passed,
-\* the leader's last entry is in its own term, so the index alone decides.
+\* A failed check refuses only a batch that would have missed: the leader's
+\* log did not end right before its expected offset. With expect_leader
+\* passed, the leader's last entry is in its own term, so the index alone
+\* decides.
 RefusedOnlyOnMismatch ==
-    \A c \in Clients : refused[c].r => refused[c].at # Expected[c] - 1
+    \A c \in Clients : refused[c].r /\ refused[c].why = "mismatch" =>
+        IF Switch THEN refused[c].off # Expected[c] ELSE refused[c].at # Expected[c] - 1
+
+\* A retryable refusal is of a batch that would have landed, and the tail it
+\* reports is the batch's own offset, which is how a client tells it apart.
+RetryableAtExpected ==
+    \A c \in Clients : refused[c].r /\ refused[c].why = "retry" =>
+        /\ RetryRefusal
+        /\ refused[c].off = Expected[c]
 
 MismatchCommitted ==
     \A c \in Clients : (answer[c].r = "mismatch" /\ refused[c].r) =>
@@ -583,11 +694,24 @@ Continues(s, k, j) ==
     /\ log[s][j].len = log[s][k].len
     /\ log[s][j].pos = log[s][k].pos + (j - k)
 
+\* With the switch, LastAt and Continues by offset: a reader sees only the
+\* entries that take one.
+LastEnd(s, k) ==
+    IF Switch THEN Off(s, k) + log[s][k].len - 1 - log[s][k].pos ELSE LastAt(s, k)
+
+ContinuesOff(s, k, j) ==
+    /\ log[s][j].kind = "cond"
+    /\ log[s][j].kept
+    /\ log[s][j].len = log[s][k].len
+    /\ log[s][j].pos = log[s][k].pos + (Off(s, j) - Off(s, k))
+
 \* Every entry up to LastAt is committed and continues the batch. One that
 \* does not, committed before LastAt is, decides the batch cut.
 Whole(s, k) ==
-    /\ LastAt(s, k) <= commit[s]
-    /\ \A j \in (k + 1)..LastAt(s, k) : Continues(s, k, j)
+    /\ LastEnd(s, k) <= Top(s)
+    /\ IF Switch
+       THEN \A o \in (Off(s, k) + 1)..LastEnd(s, k) : ContinuesOff(s, k, RecAt(s, o))
+       ELSE \A j \in (k + 1)..LastAt(s, k) : Continues(s, k, j)
 
 \* The weaker check of Hide = "kept".
 LastKept(s, k) == LastAt(s, k) <= commit[s] /\ KeptCond(s, LastAt(s, k))
@@ -595,16 +719,20 @@ LastKept(s, k) == LastAt(s, k) <= commit[s] /\ KeptCond(s, LastAt(s, k))
 \* Stops before the batch the committed log ends inside, found from the
 \* entry at the commit alone.
 ReadBound(s) ==
-    IF Hide = "none" \/ commit[s] = 0 THEN commit[s]
-    ELSE LET e == log[s][commit[s]] IN
+    IF Hide = "none" \/ Top(s) = 0 THEN Top(s)
+    ELSE LET e == log[s][IF Switch THEN RecAt(s, Top(s)) ELSE commit[s]] IN
          IF e.kind = "cond" /\ e.kept /\ e.pos + 1 < e.len
-         THEN commit[s] - e.pos - 1
-         ELSE commit[s]
+         THEN Top(s) - e.pos - 1
+         ELSE Top(s)
+
+\* The committed entries on s at or below the read bound.
+Below(s) ==
+    IF Switch THEN {k \in 1..commit[s] : Off(s, k) <= ReadBound(s)} ELSE 1..ReadBound(s)
 
 \* A reader on s sees the entry at k (a record, when it is plain or a kept
 \* piece; anything else it skips).
 Visible(s, k) ==
-    /\ k \in 1..ReadBound(s)
+    /\ k \in Below(s)
     /\ KeptCond(s, k) =>
           CASE Hide = "whole" -> Whole(s, k)
             [] Hide = "kept" -> LastKept(s, k)
@@ -615,16 +743,17 @@ WholeBatchesOnly ==
         (KeptCond(s, k) /\ Visible(s, k)) =>
             LET c == log[s][k].id IN
                 \A p \in 0..(CondLen[c] - 1) :
-                    /\ Expected[c] + p \in 1..commit[s]
-                    /\ log[s][Expected[c] + p].kind = "cond"
-                    /\ log[s][Expected[c] + p].id = c
-                    /\ log[s][Expected[c] + p].kept
-                    /\ Visible(s, Expected[c] + p)
+                    /\ Expected[c] + p \in 1..Top(s)
+                    /\ LET j == IF Switch THEN RecAt(s, Expected[c] + p) ELSE Expected[c] + p IN
+                          /\ log[s][j].kind = "cond"
+                          /\ log[s][j].id = c
+                          /\ log[s][j].kept
+                          /\ Visible(s, j)
 
 ReadsStable ==
     [][\A s \in Servers :
           /\ ReadBound(s)' >= ReadBound(s)
-          /\ \A k \in 1..ReadBound(s) : Visible(s, k)' = Visible(s, k)]_vars
+          /\ \A k \in Below(s) : Visible(s, k)' = Visible(s, k)]_vars
 
 ----------------------------------------------------------------------------
 \* Witness: says something never happens, and TLC must find it does.
@@ -637,13 +766,13 @@ NeverOkAndMismatch ==
 \* holds something else.
 NeverCutCommitted ==
     ~\E s \in Servers : \E k \in 1..commit[s] :
-        KeptCond(s, k) /\ LastAt(s, k) <= commit[s] /\ ~Whole(s, k)
+        KeptCond(s, k) /\ LastEnd(s, k) <= Top(s) /\ ~Whole(s, k)
 
 \* A batch is cut before its last index commits: the bound passes a kept
 \* piece whose last index is past the commit.
 NeverEarlyCut ==
     ~\E s \in Servers : \E k \in 1..commit[s] :
-        KeptCond(s, k) /\ LastAt(s, k) > commit[s] /\ k <= ReadBound(s)
+        KeptCond(s, k) /\ LastEnd(s, k) > Top(s) /\ Off(s, k) <= ReadBound(s)
 
 \* A conditional publish is answered "ok".
 NeverOk == ~\E c \in Clients : answer[c].r = "ok"
@@ -651,6 +780,13 @@ NeverOk == ~\E c \in Clients : answer[c].r = "ok"
 \* A refusal by the precondition is answered.
 NeverRefusalAnswered ==
     ~\E c \in Clients : answer[c].r = "mismatch" /\ refused[c].r
+
+\* A retryable refusal, of a batch whose log ended right before its offset, is
+\* answered.
+NeverRetryableRefusalAnswered ==
+    ~\E c \in Clients :
+        answer[c].r = "mismatch" /\ refused[c].r /\ refused[c].why = "retry"
+            /\ refused[c].off = Expected[c]
 
 \* A reader sees a record of a batch of more than one.
 NeverReadsBatch ==
@@ -669,5 +805,15 @@ BatchLens == <<3, 1, 2>>
 \* leaves a kept record at the batch's last index.
 CutThenRecord == <<2, 4>>
 CutThenRecordLens == <<3, 1>>
+\* With the switch the leader's blank takes no offset, so the first record is
+\* at offset 1: TwoAtTwo moved down by one.
+TwoAtOne == <<1, 1, 2>>
+\* A record naming 1 and a batch of two naming 1..2: once the record lands,
+\* the batch's first piece misses and the second is at offset 2.
+OneThenPair == <<1, 1>>
+OneThenPairLens == <<1, 2>>
+\* Two one-record publishes naming offset 1.
+PairAtOne == <<1, 1>>
+PairLens == <<1, 1>>
 
 =============================================================================

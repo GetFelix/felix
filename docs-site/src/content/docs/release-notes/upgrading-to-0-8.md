@@ -113,6 +113,9 @@ no effect.
 None of them stops the process, except `FELIX_SHARD_ENGINE` as below.
 
 - `FELIX_INTERNAL_ELECTION`, `FELIX_INTERNAL_FENCE`, `FELIX_UNIFIED_FENCE`
+- `FELIX_QUORUM_READS`: every `Quorum` read on Raft confirms leadership with a
+  read-index round, so `lease` only kept a broker from reporting
+  `lease_free_reads`, which the 0.8 baseline now requires
 - `FELIX_ELECTION_DEFER_FOR_MS`, `FELIX_LEADER_SUSPECT_AFTER_MS`,
   `FELIX_SHARD_SUSPECT_AFTER_MS`
 - `FELIX_SHARD_ELECTION_HOLD_MS`, `FELIX_SHARD_FENCE_TIMEOUT_MS`,

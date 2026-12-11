@@ -13,6 +13,7 @@ use felix_controlplane_service::store::memory::InMemoryStore;
 use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
 use tower::ServiceExt;
 
+use crate::common::baseline_with;
 use crate::common::json_request;
 use crate::common::read_json;
 
@@ -288,10 +289,10 @@ async fn an_expired_broker_is_told_it_is_down() {
     assert_eq!(body["lifecycle"], "down");
 }
 
-/// Fleet features over the API: support alone enables nothing, an old
-/// broker joins freely until an operator finalizes, finalizing is refused
-/// while a serving broker lacks the feature, and after it registration and
-/// heartbeats carry it and an old broker is refused.
+/// Fleet features over the API: support alone enables nothing, a broker
+/// without the feature joins freely until an operator finalizes, finalizing
+/// is refused while a serving broker lacks the feature, and after it
+/// registration and heartbeats carry it and that broker is refused.
 #[tokio::test]
 async fn a_fleet_feature_is_enabled_only_by_finalizing() {
     let store = store();
@@ -333,7 +334,7 @@ async fn a_fleet_feature_is_enabled_only_by_finalizing() {
         *get.body_mut() = Body::empty();
         get
     };
-    // An older broker sends no `features` at all.
+    // A broker of a build without `x`.
     let old = || {
         authed(
             &token,
@@ -343,6 +344,7 @@ async fn a_fleet_feature_is_enabled_only_by_finalizing() {
                 "node_id": "broker-old",
                 "advertise_addr": "10.0.0.4:7003",
                 "region": "local",
+                "features": baseline_with(&["y"]),
             }),
         )
     };
@@ -350,14 +352,14 @@ async fn a_fleet_feature_is_enabled_only_by_finalizing() {
     for (id, port) in [("broker-a", 7001), ("broker-b", 7002)] {
         let response = app
             .clone()
-            .oneshot(register(id, port, serde_json::json!(["x", "y"])))
+            .oneshot(register(id, port, baseline_with(&["x", "y"])))
             .await
             .expect("request");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             read_json(response).await["fleet_features"],
-            serde_json::json!([]),
-            "supported by every broker, and not enabled"
+            serde_json::json!(NEW_CLUSTER),
+            "x is supported by every broker, and not enabled"
         );
     }
     let response = app.clone().oneshot(old()).await.expect("request");
@@ -411,7 +413,7 @@ async fn a_fleet_feature_is_enabled_only_by_finalizing() {
         .expect("request");
     assert_eq!(
         read_json(response).await["fleet_features"],
-        serde_json::json!(["x"])
+        serde_json::json!(with_x())
     );
 
     let response = app.clone().oneshot(old()).await.expect("request");
@@ -423,98 +425,11 @@ async fn a_fleet_feature_is_enabled_only_by_finalizing() {
         .expect("request");
     assert_eq!(response.status(), StatusCode::OK);
     let body = read_json(response).await;
-    assert_eq!(body["supported"], serde_json::json!(["x", "y"]));
-    assert_eq!(body["enabled"], serde_json::json!(["x"]));
+    let supported = body["supported"].as_array().expect("supported");
+    assert!(supported.contains(&serde_json::json!("x")), "{supported:?}");
+    assert!(supported.contains(&serde_json::json!("y")), "{supported:?}");
+    assert_eq!(body["enabled"], serde_json::json!(with_x()));
     assert_eq!(body["serving_nodes"], 2);
-}
-
-/// `majority_ack` and `lease_free_reads` are refused before
-/// `generation_start`: brokers use them only alongside it, while placement
-/// would act on them as soon as they were enabled.
-#[tokio::test]
-async fn follower_features_are_finalized_after_generation_start() {
-    let store = store();
-    // Registered before, so not a new cluster, which would finalize all three.
-    store
-        .register_node(node("broker-a"))
-        .await
-        .expect("old run");
-    let keys = felix_controlplane_service::auth::keys::generate_signing_keys().expect("keys");
-    store
-        .set_tenant_signing_keys("t1", keys.clone())
-        .await
-        .expect("keys");
-    let token = felix_controlplane_service::auth::felix_token::mint_token_for(
-        &keys,
-        "t1",
-        "p:operator",
-        vec!["node.manage:cluster:*".to_string()],
-        Duration::from_secs(900),
-        felix_controlplane_service::auth::felix_token::CONTROLPLANE_AUDIENCE,
-    )
-    .expect("token");
-    let app = app_with(Arc::clone(&store)).await;
-    let response = app
-        .clone()
-        .oneshot(authed(
-            &token,
-            "POST",
-            "/v1/nodes",
-            serde_json::json!({
-                "node_id": "broker-a",
-                "advertise_addr": "10.0.0.4:7001",
-                "region": "local",
-                "features": ["generation_start", "majority_ack", "lease_free_reads"],
-            }),
-        ))
-        .await
-        .expect("request");
-    assert_eq!(response.status(), StatusCode::OK);
-    let finalize = |feature: &str, dry_run: bool| {
-        let query = if dry_run { "?dry_run=true" } else { "" };
-        authed(
-            &token,
-            "POST",
-            &format!("/v1/fleet/features/{feature}/finalize{query}"),
-            serde_json::json!({}),
-        )
-    };
-
-    let response = app
-        .clone()
-        .oneshot(finalize("lease_free_reads", true))
-        .await
-        .expect("request");
-    let preview = read_json(response).await;
-    assert_eq!(preview["would_enable"], false);
-    assert_eq!(
-        preview["requires"],
-        serde_json::json!(["generation_start", "majority_ack"])
-    );
-    for feature in ["majority_ack", "lease_free_reads"] {
-        let response = app
-            .clone()
-            .oneshot(finalize(feature, false))
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{feature}");
-    }
-    assert!(
-        store
-            .enabled_fleet_features()
-            .await
-            .expect("enabled")
-            .is_empty()
-    );
-
-    for feature in ["generation_start", "majority_ack", "lease_free_reads"] {
-        let response = app
-            .clone()
-            .oneshot(finalize(feature, false))
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::OK, "{feature}");
-    }
 }
 
 /// The election features are refused over the API while a serving broker does
@@ -552,7 +467,7 @@ async fn election_features_are_refused_with_their_reason() {
                 "node_id": "broker-a",
                 "advertise_addr": "10.0.0.4:7001",
                 "region": "local",
-                "features": features,
+                "features": baseline_with(features),
             }),
         )
     };
@@ -575,35 +490,11 @@ async fn election_features_are_refused_with_their_reason() {
             assert!(body.contains(reason), "{feature}: {body}");
         }
     };
-    let all = [
-        "generation_start",
-        "majority_ack",
-        "lease_free_reads",
-        "stream_incarnations",
-        "cache_incarnations",
-        "joint_fence",
-        "replica_election",
-    ];
+    let all = ["joint_fence", "replica_election"];
 
     // Reports the features but not ELECTION.
     let response = app.clone().oneshot(register(&all)).await.expect("request");
     assert_eq!(response.status(), StatusCode::OK);
-    // A new stream opens under joint_fence only with an incarnation (#1862).
-    let response = app
-        .clone()
-        .oneshot(finalize("generation_start", false))
-        .await
-        .expect("request");
-    assert_eq!(response.status(), StatusCode::OK);
-    refused("stream_incarnations, cache_incarnations", "joint_fence").await;
-    for feature in &all[1..5] {
-        let response = app
-            .clone()
-            .oneshot(finalize(feature, false))
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::OK, "{feature}");
-    }
     refused("ELECTION", "joint_fence").await;
     let response = app
         .clone()
@@ -712,6 +603,7 @@ async fn a_malformed_storage_id_is_a_bad_request() {
             "node_id": "broker-a",
             "advertise_addr": "10.0.0.4:7001",
             "region": "local",
+            "features": baseline_with(&[]),
         });
         if let Some(id) = storage_id {
             body["storage_id"] = serde_json::json!(id);
@@ -791,6 +683,23 @@ const NEW_CLUSTER: [&str; 23] = [
     "stream_incarnations",
 ];
 
+/// What a cluster that is not new finalizes: [`NEW_CLUSTER`] but the
+/// written commit, which waits for the operator.
+fn not_new() -> Vec<&'static str> {
+    NEW_CLUSTER
+        .into_iter()
+        .filter(|name| *name != "raft_written_commit")
+        .collect()
+}
+
+/// [`NEW_CLUSTER`] and `x`, in the order the API lists them.
+fn with_x() -> Vec<&'static str> {
+    let mut names = NEW_CLUSTER.to_vec();
+    names.push("x");
+    names.sort_unstable();
+    names
+}
+
 fn orders() -> felix_controlplane_service::model::Stream {
     use felix_controlplane_service::model::{
         ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, Stream, StreamKind,
@@ -843,22 +752,9 @@ async fn register_current(
     id: &str,
     port: u16,
 ) -> serde_json::Value {
-    register_without(app, token, id, port, &[]).await
-}
-
-/// [`register_current`] for a broker that does not report `without`, as one
-/// configured out of a feature does.
-async fn register_without(
-    app: &axum::routing::RouterIntoService<Body, ()>,
-    token: &str,
-    id: &str,
-    port: u16,
-    without: &[&str],
-) -> serde_json::Value {
     let features: Vec<&str> = felix_common::fleet::IMPLEMENTED
         .iter()
         .map(|feature| feature.name())
-        .filter(|name| !without.contains(name))
         .collect();
     let response = app
         .clone()
@@ -957,61 +853,52 @@ async fn a_new_cluster_does_not_finalize_the_election_features_before_they_are_r
     assert_eq!(enabled, serde_json::json!(NEW_CLUSTER));
 }
 
-/// A broker configured out of a feature keeps it, and the features that
-/// need it, off on a new cluster; the rest are still finalized.
+/// **A broker without the whole 0.8 baseline is refused at registration**,
+/// before anything is finalized and on a new cluster too: it predates 0.8.
+/// Nothing is stored, and the cluster stays new for the next broker.
 #[tokio::test]
-async fn a_new_cluster_finalizes_only_what_its_brokers_report() {
+async fn a_broker_below_the_baseline_is_refused_at_registration() {
     let store = store();
     let token = fleet_token(&store).await;
     let app = app_with(Arc::clone(&store)).await;
-
-    // `FELIX_QUORUM_READS=lease` drops `lease_free_reads` alone.
-    let enabled = register_without(&app, &token, "broker-a", 7001, &["lease_free_reads"]).await;
-    let expected: Vec<&str> = NEW_CLUSTER
-        .into_iter()
+    let lacking: Vec<&str> = felix_common::fleet::BASELINE
+        .iter()
+        .map(|feature| feature.name())
         .filter(|name| *name != "lease_free_reads")
         .collect();
-    assert_eq!(enabled, serde_json::json!(expected));
-
-    // `FELIX_INTERNAL_FENCE=false` drops the follower features, and
-    // `generation_start` goes on without them.
-    let store = self::store();
-    let token = fleet_token(&store).await;
-    let app = app_with(Arc::clone(&store)).await;
-    let fenceless = ["majority_ack", "lease_free_reads", "fenced_caches"];
-    let enabled = register_without(&app, &token, "broker-a", 7001, &fenceless).await;
-    let expected: Vec<&str> = NEW_CLUSTER
-        .into_iter()
-        .filter(|name| !fenceless.contains(name))
-        .collect();
-    assert_eq!(enabled, serde_json::json!(expected));
-}
-
-/// A broker that predates incarnations registering first keeps them off,
-/// and a later current broker does not turn them on over it.
-#[tokio::test]
-async fn a_new_cluster_with_an_older_broker_stays_unfinalized() {
-    let store = store();
-    let token = fleet_token(&store).await;
-    let app = app_with(Arc::clone(&store)).await;
-    let response = app
-        .clone()
-        .oneshot(authed(
-            &token,
-            "POST",
-            "/v1/nodes",
-            serde_json::json!({
-                "node_id": "broker-old",
-                "advertise_addr": "10.0.0.4:7000",
-                "region": "local",
-            }),
-        ))
-        .await
-        .expect("request");
-    assert_eq!(response.status(), StatusCode::OK);
+    for (id, features) in [
+        ("broker-none", None),
+        ("broker-lease", Some(serde_json::json!(lacking))),
+    ] {
+        let mut body = serde_json::json!({
+            "node_id": id,
+            "advertise_addr": "10.0.0.4:7000",
+            "region": "local",
+        });
+        if let Some(features) = features {
+            body["features"] = features;
+        }
+        let response = app
+            .clone()
+            .oneshot(authed(&token, "POST", "/v1/nodes", body))
+            .await
+            .expect("request");
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{id}");
+        let body = read_json(response).await.to_string();
+        assert!(body.contains("below_baseline"), "{id}: {body}");
+        assert!(body.contains("lease_free_reads"), "{id}: {body}");
+        assert!(store.get_node(id).await.is_err(), "{id} stored");
+    }
+    assert!(
+        store
+            .enabled_fleet_features()
+            .await
+            .expect("enabled")
+            .is_empty()
+    );
 
     let enabled = register_current(&app, &token, "broker-a", 7001).await;
-    assert_eq!(enabled, serde_json::json!([]));
+    assert_eq!(enabled, serde_json::json!(NEW_CLUSTER));
 }
 
 /// **Streams created before the first broker do not make a cluster old**,
@@ -1029,10 +916,11 @@ async fn a_store_seeded_before_its_first_broker_is_finalized_on_registration() {
     assert_eq!(enabled, serde_json::json!(NEW_CLUSTER));
 }
 
-/// **A cluster that placed a shard is not new**: a broker may hold its data,
-/// so finalizing stays the operator's.
+/// **A store that placed a shard is not new**: a broker may hold its data,
+/// so the written commit, which relaxes fsync, waits for the operator. The
+/// rest of the baseline is finalized, since no broker below it can register.
 #[tokio::test]
-async fn a_store_that_placed_a_shard_is_not_finalized_on_registration() {
+async fn a_store_that_placed_a_shard_keeps_fsync_on_registration() {
     let store = store();
     let token = fleet_token(&store).await;
     scope(&store).await;
@@ -1040,7 +928,7 @@ async fn a_store_that_placed_a_shard_is_not_finalized_on_registration() {
     store
         .register_node(node("broker-a"))
         .await
-        .expect("earlier broker");
+        .expect("earlier run");
     let assignment = serde_json::from_value(serde_json::json!({
         "tenant_id": "t1",
         "namespace": "ns",
@@ -1057,14 +945,14 @@ async fn a_store_that_placed_a_shard_is_not_finalized_on_registration() {
         .expect("placed");
     let app = app_with(Arc::clone(&store)).await;
 
-    let enabled = register_current(&app, &token, "broker-b", 7002).await;
-    assert_eq!(enabled, serde_json::json!([]));
+    let enabled = register_current(&app, &token, "broker-a", 7001).await;
+    assert_eq!(enabled, serde_json::json!(not_new()));
 }
 
 /// Nor is one whose brokers registered before: an upgrade restarts them, and
 /// each takes the next node incarnation.
 #[tokio::test]
-async fn a_store_whose_brokers_registered_before_is_not_finalized() {
+async fn a_store_whose_brokers_registered_before_keeps_fsync() {
     let store = store();
     let token = fleet_token(&store).await;
     store
@@ -1074,7 +962,7 @@ async fn a_store_whose_brokers_registered_before_is_not_finalized() {
     let app = app_with(Arc::clone(&store)).await;
 
     let enabled = register_current(&app, &token, "broker-a", 7000).await;
-    assert_eq!(enabled, serde_json::json!([]));
+    assert_eq!(enabled, serde_json::json!(not_new()));
 }
 
 /// A heartbeat's root sequence is kept per node at its highest, and the

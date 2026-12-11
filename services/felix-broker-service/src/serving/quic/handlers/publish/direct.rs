@@ -189,16 +189,9 @@ pub async fn publish_direct(
             })
             .await;
     } else {
-        finish_claimed(
-            broker,
-            &handle,
-            shard.as_ref(),
-            claimed,
-            generation,
-            engine,
-            quorum_timeout,
-            |result| answer = Some(result),
-        )
+        finish_claimed(broker, &handle, shard.as_ref(), claimed, engine, |result| {
+            answer = Some(result)
+        })
         .await;
     }
     let answer = answer.map(|result| turn.answer(ingress, shard.as_ref(), result));
@@ -216,16 +209,13 @@ pub async fn publish_direct(
 ///
 /// Anything but `Quorum` answers before the fanout, so the ack does not queue
 /// behind waking every subscriber. A `Quorum` stream waits for a majority
-/// before it answers; `generation` is the one the write was admitted at.
-#[allow(clippy::too_many_arguments)]
+/// before it answers.
 pub(crate) async fn finish_claimed(
     broker: &Broker,
     handle: &StreamHandle,
     shard: Option<&ShardKey>,
     claimed: ClaimedPublish,
-    generation: u64,
     engine: &StreamEngine,
-    quorum_timeout: Duration,
     answer: impl FnOnce(PublishResult),
 ) {
     if handle.consistency() != ConsistencyLevel::Quorum {
@@ -245,8 +235,7 @@ pub(crate) async fn finish_claimed(
         // One wait for the last offset: the mark is monotonic, so it covers
         // every record in the claim.
         Ok(outcome) => engine
-            .await_commit(handle, shard, &outcome, generation, quorum_timeout)
-            .await
+            .check_acknowledgeable(handle, shard, &outcome)
             .map(|()| first_offset(&outcome)),
         Err(err) => Err(err.into()),
     };

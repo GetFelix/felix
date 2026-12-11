@@ -172,7 +172,7 @@ with no log are refused with `error` (`invalid_request`).
 
 On a stream shard that runs on Raft (`docs/per-shard-raft.md`, "Conditional
 publishes") two things differ. A batch of several records is taken once
-the cluster finalizes `raft_conditional_batches`, as a new cluster does, and
+the cluster finalizes `raft_conditional_batches`, as every 0.8 cluster does, and
 refused with `error` (`invalid_request`) until then; it is written whole or
 not at all, and readers never see part of it. And every answer waits for a
 commit, whatever the stream's consistency level: `publish_ok` for the

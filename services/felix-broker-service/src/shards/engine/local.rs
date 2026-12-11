@@ -66,7 +66,7 @@ impl<S: Serves + ?Sized> Local<S> {
     /// A `Quorum` publish with offsets is refused once this broker stopped
     /// serving its shard. A replicated one is never acknowledged: no engine
     /// here could tell when a majority holds it.
-    pub(crate) fn await_commit(
+    pub(crate) fn check_acknowledgeable(
         &self,
         consistency: ConsistencyLevel,
         shard: Option<&ShardKey>,

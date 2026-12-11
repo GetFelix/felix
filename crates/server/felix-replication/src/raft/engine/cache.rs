@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
-use super::RaftEngine;
+use super::RaftShard;
 use crate::ShardKey;
 use crate::engine::CommitError;
 use crate::raft::cache::{Answer, CacheCommand, Condition, Request};
@@ -14,7 +14,7 @@ use crate::raft::cache::{Answer, CacheCommand, Condition, Request};
 const ANONYMOUS: u64 = 1 << 63;
 
 /// Where a cache watch joins a Raft cache shard's member. See
-/// [`RaftEngine::cache_watch_point`].
+/// [`RaftShard::cache_watch_point`].
 #[derive(Debug, Clone)]
 pub struct CacheWatchPoint {
     /// Changes from this offset on reach the watch live.
@@ -25,7 +25,7 @@ pub struct CacheWatchPoint {
 }
 
 /// What a watch resuming on a Raft cache shard's member is replayed. See
-/// [`RaftEngine::cache_replay`].
+/// [`RaftShard::cache_replay`].
 #[derive(Debug, Clone)]
 pub struct CacheReplay {
     /// Changes from this offset on reach the watch live.
@@ -192,15 +192,15 @@ impl Anonymous {
 }
 
 #[cfg(test)]
-impl RaftEngine {
+impl super::RaftEngine {
     /// The producer id this engine writes as when a write names none.
     pub(crate) fn anonymous_producer(&self) -> u64 {
-        self.anonymous.id
+        self.inner.anonymous.id
     }
 }
 
-impl RaftEngine {
-    /// Commit `op` on `shard`'s leader here and return what it answered.
+impl RaftShard {
+    /// Commit `op` on the shard's leader here and return what it answered.
     ///
     /// With `producer`, a retry of the same request, on this leader or a
     /// later one, gets the first answer and is not applied again. Without
@@ -212,7 +212,6 @@ impl RaftEngine {
     /// both are refused before the log took anything.
     pub async fn write_cache(
         &self,
-        shard: &ShardKey,
         op: CacheOp,
         producer: Option<ProducerRequest>,
         timeout: Duration,
@@ -220,12 +219,12 @@ impl RaftEngine {
         let (request, waiting) = match producer {
             Some(ProducerRequest(request)) => (request, None),
             None => {
-                let (request, waiting) = self.anonymous.take(shard);
+                let (request, waiting) = self.engine.inner.anonymous.take(self.key());
                 (request, Some(waiting))
             }
         };
         let (command, ttl) = command(op, request);
-        let answer = self.cache_write(shard, command, ttl, timeout).await;
+        let answer = self.cache_write(command, ttl, timeout).await;
         drop(waiting);
         match answer? {
             // Only a producer's floor drops an answer, and this one's floor

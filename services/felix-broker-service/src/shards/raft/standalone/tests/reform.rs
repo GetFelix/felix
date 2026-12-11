@@ -218,7 +218,7 @@ async fn an_operator_rotation_does_not_re_form() {
     let broker = broker_in(root.path(), PERIODIC).await;
     let (shards, _engine, stop) = standalone(&broker);
     let orders = key("orders", 0);
-    until("the member opens", || shards.engine_for(&orders).is_some()).await;
+    until("the member opens", || shards.shard_for(&orders).is_some()).await;
     assert_eq!(group_epoch(&w.dir).expect("epoch"), None);
     assert!(!w.dir.join("raft-reform-alone").exists());
     stop.cancel();
@@ -245,7 +245,7 @@ async fn a_crash_after_an_operator_rotation_does_not_re_form() {
     let broker = broker_in(root.path(), PERIODIC).await;
     let (shards, _engine, stop) = standalone(&broker);
     let orders = key("orders", 0);
-    until("the member opens", || shards.engine_for(&orders).is_some()).await;
+    until("the member opens", || shards.shard_for(&orders).is_some()).await;
     assert_eq!(group_epoch(&w.dir).expect("epoch"), None);
     stop.cancel();
     EngineShards::shutdown(&*shards).await;

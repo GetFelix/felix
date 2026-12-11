@@ -93,6 +93,51 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_SNAPSHOT_OFFSETS,
 ];
 
+/// What every 0.8 broker reports and uses from the start: every feature in
+/// [`IMPLEMENTED`] but two. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
+/// a version. [`RAFT_WRITTEN_COMMIT`] relaxes durability, so it is on from
+/// the start only in a new cluster: one restored from a backup, or whose
+/// brokers served before, keeps fsyncing on every Raft commit until an
+/// operator finalizes it. There is no upgrade from 0.7, so no member of a 0.8
+/// fleet can lack one: the control plane refuses a broker that does not
+/// report them all, and a broker's [`FleetGate`] has them on before any
+/// registration. A feature added after 0.8 goes in [`IMPLEMENTED`] only, and
+/// waits for the fleet as before.
+pub const BASELINE: &[FleetFeature] = &[
+    GENERATION_START,
+    MAJORITY_ACK,
+    LEASE_FREE_READS,
+    JUMP_HASH_ROUTING,
+    ATOMIC_COMMIT,
+    FENCED_CACHES,
+    STREAM_INCARNATIONS,
+    GROUP_CURSOR_DEPENDENCIES,
+    CACHE_INCARNATIONS,
+    HEAD_TRIM,
+    RAFT_HEAD_TRIM,
+    RECORD_HEADERS,
+    RAFT_RECORD_HEADERS,
+    RAFT_ATOMIC_COMMIT,
+    RAFT_STREAM_PURGE,
+    RAFT_CONSUMER_GROUPS,
+    RAFT_FOLLOWER_READ,
+    RAFT_CONDITIONAL_BATCHES,
+    RAFT_ALONE_REFORM,
+    RAFT_ABANDON,
+    RAFT_MEMORY_SHARDS,
+    RAFT_SNAPSHOT_OFFSETS,
+];
+
+/// The [`BASELINE`] features `offered` lacks, in order. Empty for any 0.8
+/// broker.
+pub fn below_baseline(offered: &BTreeSet<String>) -> Vec<&'static str> {
+    BASELINE
+        .iter()
+        .map(|feature| feature.name())
+        .filter(|name| !offered.contains(*name))
+        .collect()
+}
+
 /// A leader writes a generation-start record whenever it starts leading a
 /// stream shard at a new generation, and its quorum mark counts only records
 /// of its own generation. The record needs storage format v4, which an older
@@ -418,6 +463,9 @@ pub fn prerequisites(feature: &str) -> &'static [FleetFeature] {
 #[derive(Debug)]
 pub struct FleetGate {
     reported: Box<[String]>,
+    /// The bits of the [`BASELINE`] features this broker reported: on from
+    /// the start and never turned off.
+    baseline: u64,
     enabled: AtomicU64,
     /// A registration's answer has been taken. Until then `enabled` is
     /// empty because nothing was asked, not because nothing is enabled.
@@ -472,16 +520,24 @@ impl FleetView<'_> {
 }
 
 impl FleetGate {
-    /// A gate for a broker reporting `reported`, with nothing enabled yet.
+    /// A gate for a broker reporting `reported`, with only its [`BASELINE`]
+    /// features enabled.
     pub fn new<I, S>(reported: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         let reported: BTreeSet<String> = reported.into_iter().map(Into::into).collect();
+        let reported: Box<[String]> = reported.into_iter().take(MAX_FEATURES).collect();
+        let baseline = reported
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| BASELINE.iter().any(|feature| feature.name() == *name))
+            .fold(0, |bits, (bit, _)| bits | (1 << bit));
         Self {
-            reported: reported.into_iter().take(MAX_FEATURES).collect(),
-            enabled: AtomicU64::new(0),
+            reported,
+            baseline,
+            enabled: AtomicU64::new(baseline),
             adopted: AtomicBool::new(false),
         }
     }
@@ -504,7 +560,7 @@ impl FleetGate {
             .into_iter()
             .filter_map(|name| gate.bit(name.as_ref()))
             .fold(0, |bits, bit| bits | (1 << bit));
-        gate.enabled.store(bits, Ordering::Release);
+        gate.enabled.store(bits | gate.baseline, Ordering::Release);
         gate
     }
 
@@ -568,7 +624,7 @@ impl FleetGate {
     where
         I: IntoIterator<Item = &'a str>,
     {
-        let bits = self.bits(fleet);
+        let bits = self.bits(fleet) | self.baseline;
         let before = self.enabled.swap(bits, Ordering::AcqRel);
         self.adopted.store(true, Ordering::Release);
         self.names(before & !bits)

@@ -496,15 +496,6 @@ async fn seed_metadata(
     .await
     .context("create namespace")?;
 
-    // Before any broker registers: the first registration is where a new
-    // cluster finalizes its features.
-    if config.upgraded_fleet {
-        control_plane
-            .record_a_served_shard(&config.tenant_id)
-            .await
-            .context("start as an upgraded fleet")?;
-    }
-
     for spec in &config.streams {
         create_stream(http, base, config, token, spec).await?;
     }

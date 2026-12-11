@@ -200,9 +200,10 @@ async fn burst(runtime: &GroupRuntime, groups: u32, depth: usize, length: Durati
                 let write = || {
                     tokio::time::timeout(
                         WRITE_TIMEOUT,
-                        engine.propose(
-                            &shard(n),
-                            Batch {
+                        engine
+                            .shard(&shard(n))
+                            .expect("a member here")
+                            .propose(Batch {
                                 expected: None,
                                 trim: None,
                                 commit: false,
@@ -215,8 +216,7 @@ async fn burst(runtime: &GroupRuntime, groups: u32, depth: usize, length: Durati
                                 term: None,
                                 producer: None,
                                 publisher: None,
-                            },
-                        ),
+                            }),
                     )
                 };
                 let mut flying: FuturesUnordered<_> = (0..depth).map(|_| write()).collect();
@@ -284,7 +284,10 @@ async fn with_a_dead_peer(
             producer: None,
             publisher: None,
         };
-        let write = RaftEngine::new(runtime.clone()).propose(&shard(n), batch);
+        let write = RaftEngine::new(runtime.clone())
+            .shard(&shard(n))
+            .expect("a member here")
+            .propose(batch);
         if let Ok(Ok(_)) = tokio::time::timeout(WRITE_TIMEOUT, write).await {
             written += 1;
         }

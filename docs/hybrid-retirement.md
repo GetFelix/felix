@@ -150,7 +150,7 @@ A removed variable that is still set is reported once at start as retired,
 by name, and has no effect. It does not stop the broker.
 
 `FELIX_PUBLISH_QUORUM_TIMEOUT_MS`, `FELIX_ACK_ON_COMMIT`,
-`FELIX_ACK_WAIT_TIMEOUT_MS`, `FELIX_QUORUM_READS`, the rebuild limits and the
+`FELIX_ACK_WAIT_TIMEOUT_MS`, the rebuild limits and the
 move limits stay. They describe what a client waits for, not how the engine
 gets there.
 
@@ -287,7 +287,7 @@ deleted, and so is the fleet switch between the two:
 | Owner lease | `cluster/lease.rs`, read by the shard's memory group before it admits a write and again before it answers one. A write to it asks the memory group through `fence::enter`. A lapse ends the shard's readers (`ShardReaders::watch_leadership`), naming no owner and the generation served | The watch's optional round check, for the hybrid's lease-free shards. An in-memory shard never serves without its lease |
 | Ingress | `IngressRouter::dispatch_in`: the engine answers for a shard it runs, and a shard the routes name this broker for that no engine has taken is not ready | The move hold's `awaiting_promotion` and Fencing checks, which an in-memory shard never meets |
 | Generation | From the assignment. The memory group opens at it and refuses a write routed at another one. The next generation on the same owner keeps the group and serves at the new generation. Any other change of generation, owner or assignment closes the group and the shard (`close_stream_shard`), and readers end with the new owner, or none, and the generation. A new owner starts empty | None |
-| Publish and fanout | Every write path (`publish_in_memory`, idempotent, direct, forwarded and MQTT publishes) writes through the memory group, then `publish_in_memory` and the broker's fanout. A shard with no memory group here takes no write. Acknowledged on enqueue. `StreamEngine::await_commit` returns at once for a publish with no offsets, so neither branch reaches the hybrid | None |
+| Publish and fanout | Every write path (`publish_in_memory`, idempotent, direct, forwarded and MQTT publishes) writes through the memory group, then `publish_in_memory` and the broker's fanout. A shard with no memory group here takes no write. Acknowledged on enqueue. `StreamEngine::check_acknowledgeable` passes at once for a publish with no offsets, so neither branch reaches the hybrid | None |
 | Idempotent sequences | The stream's `ProducerTable`, in memory, empty on a new owner | None |
 | Reports | One: the heartbeat's `released_shards`, the shards the control plane released from this broker that it has closed. A release (`Draining`, this broker leader, a successor named) is never served, and a closing shard refuses at their answer the writes still unanswered once its two-second wait is over, before it is listed | None |
 | Standalone brokers | A broker with no node id runs each in-memory stream shard as a memory group too, fed off its own registrations by `shards/raft/standalone.rs` at a generation set by the stream's incarnation, under a lease that always holds: nothing can place its shards elsewhere. Without durable storage it starts the memory-only runtime (`start_memory_only_shards`), which opens no group on a disk and refuses a durable shard. A write that finds no group yet opens it (`standalone_dispatch_write`) rather than being refused, and deleting the stream closes its group at once | `publish_in_memory`'s branch without a group, for a build without the `raft` feature |

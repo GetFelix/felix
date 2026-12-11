@@ -134,3 +134,15 @@ pub(crate) async fn read_json(response: axum::response::Response) -> serde_json:
         .expect("body");
     serde_json::from_slice(&bytes).expect("json")
 }
+
+/// The fleet features a broker of this build reports, with `extra`: the
+/// 0.8 baseline, without which registration refuses it, and the features
+/// outside it.
+pub(crate) fn baseline_with(extra: &[&str]) -> serde_json::Value {
+    let mut names: Vec<&str> = felix_common::fleet::IMPLEMENTED
+        .iter()
+        .map(|feature| feature.name())
+        .collect();
+    names.extend_from_slice(extra);
+    serde_json::json!(names)
+}

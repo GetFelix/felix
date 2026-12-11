@@ -226,7 +226,9 @@ async fn a_watch_joins_at_the_applied_edge_and_loses_no_write() {
     eventually(|| (group.status().committed > Some(landed)).then_some(())).await;
 
     let point = engine
-        .cache_watch_point(&shard(N), &|_| true)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_watch_point(&|_| true)
         .expect("a cache group");
     drop(held);
     let pending = writing.await.expect("task").log_id.index;
@@ -325,7 +327,9 @@ async fn a_retained_point_on_a_lagging_follower_holds_every_acknowledged_put() {
     let landed = write(&cluster, 10, put("a", b"one", 1)).await;
     let joining = tokio::spawn(async move {
         engine
-            .cache_retained_point(&shard(N), &|_| true)
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_retained_point(&|_| true)
             .await
             .map(|point| point.map(|point| point.entries))
     });
@@ -535,7 +539,9 @@ async fn a_resume_replays_from_its_offset_and_joins_live_with_no_gap_or_duplicat
     let replay = async {
         eventually(|| (recorder.changes().len() >= 5).then_some(())).await;
         engine
-            .cache_replay(&shard(N), first, &|_| true)
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_replay(first, &|_| true)
             .await
             .expect("a cache group")
     };
@@ -713,7 +719,9 @@ async fn a_resume_on_a_new_leader_after_a_failover_is_replayed() {
     let (engine, second) = leading(&cluster).await;
     assert_ne!(second.member, old);
     let resumed = engine
-        .cache_replay(&shard(N), written[0], &|_| true)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_replay(written[0], &|_| true)
         .await
         .expect("a cache group");
     assert_eq!(
@@ -722,7 +730,9 @@ async fn a_resume_on_a_new_leader_after_a_failover_is_replayed() {
         "the new leader kept no changes for the resume"
     );
     let early = engine
-        .cache_replay(&shard(N), before, &|_| true)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_replay(before, &|_| true)
         .await
         .expect("a cache group");
     let mut all = vec![before, one];
@@ -754,7 +764,9 @@ async fn a_watch_on_a_follower_makes_every_member_record() {
 
     let engine = RaftEngine::new(cluster.runtime(other));
     let resumed = engine
-        .cache_replay(&shard(N), written[0], &|_| true)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_replay(written[0], &|_| true)
         .await
         .expect("a cache group");
     assert_eq!(replayed_offsets(&resumed), Some(written));
@@ -891,7 +903,9 @@ async fn a_resume_at_the_edge_is_replayed_though_entries_land_after_it() {
     cluster.committed_everywhere(N, first).await;
     let (engine, _) = leading(&cluster).await;
     let edge = engine
-        .cache_replay(&shard(N), first + 1, &|_| true)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_replay(first + 1, &|_| true)
         .await
         .expect("a cache group");
     assert_eq!(edge.tail, first + 1);
@@ -903,12 +917,16 @@ async fn a_resume_at_the_edge_is_replayed_though_entries_land_after_it() {
     let next = write(&cluster, now + 1, put("k", b"two", 2)).await;
     cluster.committed_everywhere(N, next).await;
     let again = engine
-        .cache_replay(&shard(N), first + 1, &|_| true)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_replay(first + 1, &|_| true)
         .await
         .expect("a cache group");
     assert_eq!(replayed_offsets(&again), Some(vec![next]));
     let below = engine
-        .cache_replay(&shard(N), first, &|_| true)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_replay(first, &|_| true)
         .await
         .expect("a cache group");
     assert_eq!(
@@ -959,7 +977,9 @@ async fn a_resume_on_a_shard_nobody_watched_is_replayed_from_the_log() {
     for broker in BROKERS {
         let engine = RaftEngine::new(cluster.runtime(broker));
         let from_start = engine
-            .cache_replay(&shard(N), 0, &|_| true)
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_replay(0, &|_| true)
             .await
             .expect("a cache group");
         assert!(
@@ -968,7 +988,9 @@ async fn a_resume_on_a_shard_nobody_watched_is_replayed_from_the_log() {
         );
         assert_eq!(replayed_changes(&from_start), Some(all.clone()), "{broker}");
         let from_jay = engine
-            .cache_replay(&shard(N), jay, &|_| true)
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_replay(jay, &|_| true)
             .await
             .expect("a cache group");
         assert_eq!(
@@ -977,7 +999,9 @@ async fn a_resume_on_a_shard_nobody_watched_is_replayed_from_the_log() {
             "{broker}"
         );
         let only_j = engine
-            .cache_replay(&shard(N), 0, &|key| key == "j")
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_replay(0, &|key| key == "j")
             .await
             .expect("a cache group");
         assert_eq!(
@@ -1007,7 +1031,9 @@ async fn a_resume_from_below_the_snapshot_is_resnapshotted() {
     for broker in BROKERS {
         let engine = RaftEngine::new(cluster.runtime(broker));
         let below = engine
-            .cache_replay(&shard(N), first, &|_| true)
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_replay(first, &|_| true)
             .await
             .expect("a cache group");
         assert!(
@@ -1015,7 +1041,9 @@ async fn a_resume_from_below_the_snapshot_is_resnapshotted() {
             "{broker}: compacted into the snapshot"
         );
         let above = engine
-            .cache_replay(&shard(N), last, &|_| true)
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_replay(last, &|_| true)
             .await
             .expect("a cache group");
         assert_eq!(replayed_offsets(&above), Some(vec![last]), "{broker}");
@@ -1048,7 +1076,9 @@ async fn a_resume_from_the_log_joins_live_with_no_gap_or_duplicate() {
     let replay = async {
         eventually(|| (recorder.changes().len() >= 5).then_some(())).await;
         engine
-            .cache_replay(&shard(N), first, &|_| true)
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_replay(first, &|_| true)
             .await
             .expect("a cache group")
     };

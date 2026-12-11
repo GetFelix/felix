@@ -86,7 +86,9 @@ struct Fixture {
 /// Sources with every part ready but the ones a test leaves out.
 async fn fixture() -> Fixture {
     let (registered, registered_rx) = watch::channel(None);
-    let fleet = Arc::new(FleetGate::new(["generation_start", "majority_ack"]));
+    // `generation_start` is baseline, so on whatever was finalized;
+    // `publisher_principal` is on only once finalized.
+    let fleet = Arc::new(FleetGate::new(["generation_start", "publisher_principal"]));
     let router = Arc::new(ShardRouter::new(
         ME,
         "us-west-2",
@@ -172,7 +174,7 @@ async fn fixture() -> Fixture {
     let catalog_seeded = CancellationToken::new();
     catalog_seeded.cancel();
     let ownership_changes = ownership.changes();
-    fleet.restart(["generation_start"]);
+    fleet.restart(["publisher_principal"]);
     registered.send_replace(Some(9));
     Fixture {
         sources: Sources {
@@ -197,7 +199,7 @@ async fn the_view_holds_this_nodes_shards_and_what_they_need() {
     assert_eq!(view.node_id, ME);
     assert_eq!(view.storage_id, "ab".repeat(16));
     assert_eq!(view.incarnation, 9);
-    assert_eq!(view.fleet, ["generation_start"]);
+    assert_eq!(view.fleet, ["generation_start", "publisher_principal"]);
     let keys: Vec<_> = view.routes.iter().map(|route| route.key.clone()).collect();
     assert_eq!(
         keys,

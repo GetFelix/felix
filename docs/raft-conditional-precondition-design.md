@@ -128,7 +128,7 @@ By the previous section this is not an approximation: the precondition holds
 if and only if the write would land at `X`. It cannot refuse a write that
 would have landed at its offset, and it cannot admit one that would not.
 The term is always known: every served route admits a conditional write at a
-term (`services/felix-broker-service/src/shards/engine.rs:71` `raft_term`).
+term (`services/felix-broker-service/src/shards/engine.rs:72` `raft_term`).
 A write expecting `X = 0` has no `X - 1` to name, and a writable leader's
 log is never empty (it holds at least its blank), so it is refused without
 proposing, with the leader's tail.
@@ -176,7 +176,7 @@ offset, and the existing paths would treat it wrongly in two places, so both
 change:
 
 - `settled` sends only `NotAppended` to `ProposalFailed::refused`
-  (`crates/server/felix-replication/src/raft/deliver.rs:935` `NotAppended`).
+  (`crates/server/felix-replication/src/raft/deliver.rs:835` `NotAppended`).
   An `OffsetMismatch` with no written end would fall to `unwritten` and be
   answered after its turn, behind earlier batches. It gets its own arm next
   to `NotAppended`, so it is answered before its turn
@@ -239,7 +239,7 @@ today, but for no entry of its own.
 The wait can also end in neither outcome: a leader cut off from its
 majority keeps term `T` and never commits `actual`. The publish's deadline
 (`answer_within`,
-`crates/server/felix-replication/src/raft/deliver.rs:325` `answer_within`)
+`crates/server/felix-replication/src/raft/deliver.rs:236` `answer_within`)
 would then answer `TimedOut`, which the client reads as "maybe appended",
 and that is false for a write RaftCore refused. So the engine marks the
 batch refused the moment RaftCore refuses it, and a deadline that fires

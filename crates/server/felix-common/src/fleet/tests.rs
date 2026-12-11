@@ -139,17 +139,17 @@ fn prerequisites_come_first_and_carry_their_own() {
 
 #[test]
 fn a_view_is_adopted_only_after_a_registration_answer() {
-    let gate = FleetGate::new([MAJORITY_ACK.name()]);
-    gate.observe([MAJORITY_ACK.name()]);
+    let gate = FleetGate::new([ROUTING.name()]);
+    gate.observe([ROUTING.name()]);
     let view = gate.view();
-    assert!(view.supports(MAJORITY_ACK));
+    assert!(view.supports(ROUTING));
     assert!(!view.adopted(), "a heartbeat is not a registration");
 
-    gate.restart([MAJORITY_ACK.name()]);
+    gate.restart([ROUTING.name()]);
     let view = gate.view();
     assert!(view.adopted());
-    assert!(view.supports(MAJORITY_ACK));
-    assert!(!view.supports(GENERATION_START));
+    assert!(view.supports(ROUTING));
+    assert!(!view.supports(FENCE));
 }
 
 /// Declared so the control plane knows their prerequisites, but no build
@@ -190,40 +190,107 @@ fn election_features_are_declared_and_not_implemented() {
 
 #[test]
 fn a_seeded_gate_knows_what_it_was_seeded_with_and_nothing_else() {
-    let reported = [
-        GENERATION_START.name(),
-        MAJORITY_ACK.name(),
-        HEAD_TRIM.name(),
-    ];
-    // `fenced_caches` is persisted but not reported: a gate only enables what
-    // this broker reports.
-    let gate = FleetGate::seeded(reported, [GENERATION_START.name(), FENCED_CACHES.name()]);
+    const TRIM: FleetFeature = FleetFeature::new("trim");
+    const CACHES: FleetFeature = FleetFeature::new("caches");
+    let reported = [ROUTING.name(), FENCE.name(), TRIM.name()];
+    // `caches` is persisted but not reported: a gate only enables what this
+    // broker reports.
+    let gate = FleetGate::seeded(reported, [ROUTING.name(), CACHES.name()]);
     let view = gate.view();
     assert!(!view.adopted(), "a seed is not a registration");
-    assert_eq!(view.decides(GENERATION_START), Some(true));
+    assert_eq!(view.decides(ROUTING), Some(true));
     // Not persisted: it may have been finalized since, so it is undecided,
     // though a plain `supports` reads it as off.
-    assert_eq!(view.decides(MAJORITY_ACK), None);
-    assert!(!view.supports(MAJORITY_ACK));
+    assert_eq!(view.decides(FENCE), None);
+    assert!(!view.supports(FENCE));
     // Not reported: the fleet never enables it here.
-    assert_eq!(view.decides(FENCED_CACHES), Some(false));
-    assert_eq!(gate.enabled(), vec![GENERATION_START.name()]);
+    assert_eq!(view.decides(CACHES), Some(false));
+    assert_eq!(gate.enabled(), vec![ROUTING.name()]);
 
     // A registration's answer is exact and decides everything.
-    gate.restart([MAJORITY_ACK.name()]);
+    gate.restart([FENCE.name()]);
     let view = gate.view();
     assert!(view.adopted());
-    assert_eq!(view.decides(MAJORITY_ACK), Some(true));
-    assert_eq!(view.decides(GENERATION_START), Some(false));
-    assert_eq!(view.decides(HEAD_TRIM), Some(false));
+    assert_eq!(view.decides(FENCE), Some(true));
+    assert_eq!(view.decides(ROUTING), Some(false));
+    assert_eq!(view.decides(TRIM), Some(false));
 }
 
 #[test]
 fn an_unseeded_gate_decides_only_once_adopted() {
-    let gate = FleetGate::new([MAJORITY_ACK.name()]);
-    assert_eq!(gate.view().decides(MAJORITY_ACK), None);
+    let gate = FleetGate::new([ROUTING.name()]);
+    assert_eq!(gate.view().decides(ROUTING), None);
     gate.restart(std::iter::empty());
-    assert_eq!(gate.view().decides(MAJORITY_ACK), Some(false));
+    assert_eq!(gate.view().decides(ROUTING), Some(false));
+}
+
+/// There is no upgrade from 0.7, so every version-gated feature a 0.8 build
+/// has is baseline. Only the publisher opt-in, and the written commit a
+/// restored cluster leaves to its operator, wait for the fleet.
+#[test]
+fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_and_written_commit() {
+    let baseline: BTreeSet<&str> = BASELINE.iter().map(|f| f.name()).collect();
+    let implemented: BTreeSet<&str> = IMPLEMENTED.iter().map(|f| f.name()).collect();
+    assert_eq!(baseline.len(), BASELINE.len(), "listed twice");
+    assert_eq!(
+        implemented
+            .difference(&baseline)
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![PUBLISHER_PRINCIPAL.name(), RAFT_WRITTEN_COMMIT.name()],
+    );
+    assert!(baseline.is_subset(&implemented));
+}
+
+#[test]
+fn a_gate_has_its_baseline_on_before_any_registration_and_keeps_it() {
+    let gate = FleetGate::for_this_build();
+    let view = gate.view();
+    assert!(!view.adopted());
+    for feature in BASELINE {
+        assert!(view.supports(*feature), "{feature}");
+        assert_eq!(view.decides(*feature), Some(true), "{feature}");
+    }
+    // The opt-in and the written commit still wait for the fleet: until it
+    // answers, a Raft log fsyncs on every commit.
+    for feature in [PUBLISHER_PRINCIPAL, RAFT_WRITTEN_COMMIT] {
+        assert!(!view.supports(feature), "{feature}");
+        assert_eq!(view.decides(feature), None, "{feature}");
+    }
+
+    // An answer that leaves them out does not turn them off.
+    assert!(gate.restart(std::iter::empty()).is_empty());
+    let view = gate.view();
+    assert!(view.adopted());
+    assert!(BASELINE.iter().all(|feature| view.supports(*feature)));
+    assert_eq!(view.decides(PUBLISHER_PRINCIPAL), Some(false));
+    assert_eq!(view.decides(RAFT_WRITTEN_COMMIT), Some(false));
+
+    let seeded = FleetGate::seeded(
+        IMPLEMENTED.iter().map(|f| f.name()),
+        std::iter::empty::<&str>(),
+    );
+    assert!(BASELINE.iter().all(|feature| seeded.supports(*feature)));
+}
+
+#[test]
+fn a_gate_enables_only_the_baseline_it_reported() {
+    // A debug harness can report less to play another build.
+    let gate = FleetGate::new([HEAD_TRIM.name(), ROUTING.name()]);
+    assert!(gate.supports(HEAD_TRIM));
+    assert!(!gate.supports(RECORD_HEADERS));
+    assert!(!gate.supports(ROUTING));
+}
+
+#[test]
+fn below_baseline_names_what_a_broker_from_before_0_8_lacks() {
+    let all: BTreeSet<String> = IMPLEMENTED.iter().map(|f| f.name().to_string()).collect();
+    assert!(below_baseline(&all).is_empty());
+    let mut older = all.clone();
+    older.remove(RAFT_SNAPSHOT_OFFSETS.name());
+    older.remove(PUBLISHER_PRINCIPAL.name());
+    assert_eq!(below_baseline(&older), vec![RAFT_SNAPSHOT_OFFSETS.name()]);
+    assert_eq!(below_baseline(&BTreeSet::new()).len(), BASELINE.len());
 }
 
 /// How a broker that seeded its gate but has not registered may read each

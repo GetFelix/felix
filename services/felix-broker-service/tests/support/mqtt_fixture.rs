@@ -66,7 +66,7 @@ pub(crate) use on_both;
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
     /// Store MQTT topics and properties as keys and headers, without which
-    /// a publish is refused.
+    /// a publish is refused. Local only: a cluster always stores them.
     pub(crate) headers: bool,
     /// Serve SUBSCRIBE.
     pub(crate) reads: bool,
@@ -102,7 +102,7 @@ impl Felix {
     pub(crate) async fn start(fixture: Fixture, options: Options) -> Result<Self> {
         match fixture {
             Fixture::Local => start_local(options).await,
-            Fixture::RaftShard => Ok(start_raft(options).await),
+            Fixture::RaftShard => Ok(start_raft().await),
         }
     }
 
@@ -133,7 +133,7 @@ impl Felix {
     }
 }
 
-async fn start_raft(options: Options) -> Felix {
+async fn start_raft() -> Felix {
     // A cluster broker always serves SUBSCRIBE; `reads` only matters to the
     // local listener, which a test builds with exactly what it uses.
     let shard = RaftShard::start(
@@ -145,7 +145,6 @@ async fn start_raft(options: Options) -> Felix {
             ..Default::default()
         },
         StreamSpec::new(STREAM, 1).mounted_at(MOUNT),
-        options.headers,
     )
     .await;
     let port = shard
