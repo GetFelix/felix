@@ -125,7 +125,9 @@ fn the_commit_file_is_written_only_when_it_differs() {
 #[test]
 fn the_saved_commit_is_capped_at_the_one_in_memory() {
     let mark = CommitMark::new((at(8), 1));
-    mark.move_next(at(5));
+    // No path lowers the commit in memory below the file but a reset, which
+    // writes the file too, so set the state by hand.
+    mark.state.lock().next = at(5);
     assert_eq!(mark.saved_next_index(), at(5));
 }
 

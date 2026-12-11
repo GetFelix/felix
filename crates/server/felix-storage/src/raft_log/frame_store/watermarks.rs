@@ -247,12 +247,6 @@ impl CommitMark {
         let committed = self.state.lock();
         committed.on_disk == (committed.next, committed.generation)
     }
-
-    /// Move the commit in memory and leave the file.
-    #[cfg(test)]
-    pub(super) fn move_next(&self, next: Index) {
-        self.state.lock().next = next;
-    }
 }
 
 impl FrameStore {
@@ -282,13 +276,6 @@ impl FrameStore {
             );
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-    }
-
-    /// Move the commit (one past the committed index) in memory and leave
-    /// what is saved, which nothing outside a test can do.
-    #[cfg(test)]
-    pub(crate) fn move_commit_offset_for_tests(&self, next: Index) {
-        self.inner.committed.move_next(next);
     }
 
     /// One past the committed index the commit file holds: what a restart

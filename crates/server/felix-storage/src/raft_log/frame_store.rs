@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
-    EpochGap, FrameLog, FrameLogConfig, LogStart, OffsetRuns, offset_after, remove_segments,
+    EpochGap, FrameLog, FrameLogConfig, LogStart, offset_after, remove_segments,
 };
 use super::purged;
 use super::store::{Appended, RaftStore};
@@ -54,11 +54,13 @@ use crate::{Result, StorageError, metrics_names};
 
 #[cfg(test)]
 mod gates;
+mod positions;
 mod watermarks;
 mod writer;
 
 #[cfg(test)]
 pub(crate) use gates::SealStep;
+use positions::Positions;
 pub(crate) use watermarks::{COMMITTED_FILE, saved_committed, store_committed};
 use watermarks::{CommitMark, DurableMark, load_committed};
 use writer::{Ceiling, Pacing};
@@ -124,26 +126,13 @@ type CutLocks<'a> = (
 /// A hold on [`Inner::fence`], with the poison checked under it.
 type Fence<'a> = parking_lot::RwLockReadGuard<'a, ()>;
 
-/// What [`Inner::tail_at`] keeps.
-struct TailAt {
-    /// The oldest index. `offsets.next()` pairs the next index with the
-    /// next offset.
-    base: Index,
-    offsets: OffsetRuns,
-}
-
 struct Inner {
     label: String,
     dir: PathBuf,
     config: FrameStoreConfig,
     log: parking_lot::RwLock<FrameLog>,
-    /// The log's next index and oldest index, readable without the lock.
-    tail: AtomicU64,
-    base: AtomicU64,
-    /// The oldest index with the base offsets up to the tail together, so
-    /// a reader never pairs one move's base with another's tail.
-    tail_at: parking_lot::Mutex<TailAt>,
-    base_offset: AtomicU64,
+    /// Where the log starts and ends, readable without the lock.
+    positions: Positions,
     cuts: AtomicU64,
     durable: DurableMark,
     /// Taken by each sync, so waiters that arrive during one are covered by
@@ -233,12 +222,6 @@ struct Inner {
     /// The next sync of a sealed segment fails, for a test.
     #[cfg(test)]
     fail_seal_sync: AtomicBool,
-    /// Reads of an entry's base offset from disk fail, for a test.
-    #[cfg(test)]
-    fail_offset_reads: AtomicBool,
-    /// Added to what `offset_after_record` says, for a test.
-    #[cfg(test)]
-    skew_offset_after_record: AtomicU64,
 }
 
 impl FrameStore {
@@ -322,13 +305,7 @@ impl FrameStore {
             label: label.to_owned(),
             dir: dir.to_path_buf(),
             config,
-            tail: AtomicU64::new(tail.get()),
-            base: AtomicU64::new(log.oldest_index().get()),
-            tail_at: parking_lot::Mutex::new(TailAt {
-                base: log.oldest_index(),
-                offsets: log.offset_runs().clone(),
-            }),
-            base_offset: AtomicU64::new(log.oldest_offset()),
+            positions: Positions::new(log.oldest_index(), log.offset_runs(), log.oldest_offset()),
             log: parking_lot::RwLock::new(log),
             cuts: AtomicU64::new(0),
             // The open synced what it found.
@@ -371,10 +348,6 @@ impl FrameStore {
             gates: Default::default(),
             #[cfg(test)]
             fail_seal_sync: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_offset_reads: AtomicBool::new(false),
-            #[cfg(test)]
-            skew_offset_after_record: AtomicU64::new(0),
         });
         build_spare(&inner);
         if let FsyncMode::Periodic { interval } = config.fsync_mode
@@ -536,10 +509,7 @@ impl FrameStore {
         generation: Option<u64>,
         purged: Option<u64>,
     ) -> Result<()> {
-        let (base, tail) = {
-            let at = self.inner.tail_at.lock();
-            (at.base, at.offsets.next().0)
-        };
+        let (base, tail) = self.inner.positions.bounds();
         if point > tail || point < base {
             return Err(StorageError::OutsideLog {
                 offset: point.get(),
@@ -777,13 +747,12 @@ impl FrameStore {
 impl FrameStore {
     /// Where the oldest segment starts.
     pub fn base_offset(&self) -> Offset {
-        self.inner.base_offset.load(Ordering::Acquire)
+        self.inner.positions.base_offset()
     }
 
     /// The offset the next record gets.
     pub(crate) fn tail_offset_now(&self) -> Offset {
-        // From `tail_at`, which a move sets whole with the log held.
-        self.inner.tail_at.lock().offsets.next().1
+        self.inner.positions.next().1
     }
 
     /// The offset after the entry at `index`, or `None` when the log
@@ -864,7 +833,7 @@ impl FrameStore {
 
     /// The index and the offset the log's next entry takes, read together.
     pub fn next_position(&self) -> (Index, Offset) {
-        self.inner.tail_at.lock().offsets.next()
+        self.inner.positions.next()
     }
 
     /// The offset rule the log's next entry is under while it holds no
@@ -1299,27 +1268,10 @@ impl Inner {
     }
 
     /// The offset that follows the entries below `next_index`, for a
-    /// reader's bound: [`Self::exact_offset_at`], with the index below the
-    /// log, where no frame says (a bound never held here, such as a durable
-    /// bound that starts at zero, or one a purge just passed).
+    /// reader's bound: see [`Positions::bound_at`].
     fn next_offset_at(&self, next_index: Index) -> Offset {
-        match self.exact_offset_at(next_index) {
-            Ok(Some(offset)) => offset,
-            Ok(None) => one_per_entry::offset_at(next_index),
-            // The oldest offset is below any the entry could have, so a
-            // bound built on it holds readers back rather than passing them
-            // over an uncommitted record. Only for a reader: anything that
-            // derives an offset it keeps uses `exact_offset_at`.
-            Err(error) => {
-                tracing::warn!(
-                    log = %self.label,
-                    index = %next_index,
-                    %error,
-                    "no base offset for an entry the log should hold"
-                );
-                self.base_offset.load(Ordering::Acquire)
-            }
-        }
+        self.positions
+            .bound_at(&self.label, next_index, |index| self.read_offset(index))
     }
 
     /// The base offset of the entry at `next_index`, or the next offset at
@@ -1328,31 +1280,21 @@ impl Inner {
     /// an offset under one short lock. Below that it reads the entry's
     /// header, and fails rather than guess when it cannot.
     fn exact_offset_at(&self, next_index: Index) -> Result<Option<Offset>> {
-        let (base, tail) = {
-            let at = self.tail_at.lock();
-            if let Some(offset) = at.offsets.offset_at(next_index) {
-                return Ok(Some(offset));
-            }
-            (at.base, at.offsets.next())
-        };
-        if next_index < base {
-            return Ok(None);
-        }
-        if next_index > tail.0 {
-            return Ok(Some(tail.1));
-        }
+        self.positions
+            .exact_offset_at(next_index, |index| self.read_offset(index))
+    }
+
+    /// The base offset of the entry at `index`, read from its frame. `None`
+    /// once a purge has taken it.
+    fn read_offset(&self, index: Index) -> Result<Option<Offset>> {
         let log = self.log.read();
-        #[cfg(test)]
-        if self.fail_offset_reads.load(Ordering::Acquire) {
-            return Err(StorageError::Io(io::Error::other("an offset read failed")));
-        }
-        match log.offset_at(next_index)? {
+        match log.offset_at(index)? {
             Some(offset) => Ok(Some(offset)),
-            // A purge between `tail_at` and the read took the entry: it is
-            // below the log now, as if `base` had said so.
-            None if next_index < log.oldest_index() => Ok(None),
+            // A purge since the caller looked took the entry: it is below
+            // the log now.
+            None if index < log.oldest_index() => Ok(None),
             None => Err(StorageError::Io(io::Error::other(format!(
-                "{}: no frame at index {next_index}, which the log holds",
+                "{}: no frame at index {index}, which the log holds",
                 self.label
             )))),
         }
@@ -1360,15 +1302,8 @@ impl Inner {
 
     fn moved(&self, log: &FrameLog) {
         self.pacing.set_overshoot(log.overshoot_bytes());
-        self.tail.store(log.next_index().get(), Ordering::Release);
-        self.base.store(log.oldest_index().get(), Ordering::Release);
-        {
-            let mut at = self.tail_at.lock();
-            at.base = log.oldest_index();
-            at.offsets.copy_from(log.offset_runs());
-        }
-        self.base_offset
-            .store(log.oldest_offset(), Ordering::Release);
+        self.positions
+            .moved(log.oldest_index(), log.offset_runs(), log.oldest_offset());
         let settled = log.settled();
         self.sealed.send_if_modified(|at| {
             let raised = settled > *at;
@@ -1810,18 +1745,6 @@ impl FrameStore {
         self.inner.fail_seal_sync.store(true, Ordering::Release);
     }
 
-    /// Fail every read of an entry's base offset from disk while `fail`.
-    pub(crate) fn fail_offset_reads(&self, fail: bool) {
-        self.inner.fail_offset_reads.store(fail, Ordering::Release);
-    }
-
-    /// Make `offset_after_record` say `by` more offsets than the log takes.
-    pub(crate) fn skew_offset_after_record(&self, by: u64) {
-        self.inner
-            .skew_offset_after_record
-            .store(by, Ordering::Release);
-    }
-
     pub(crate) fn sealing(&self) -> Option<u64> {
         self.inner.log.read().sealing()
     }
@@ -1860,11 +1783,11 @@ impl RaftStore for FrameStore {
     type Pending = FramePending;
 
     fn base_index(&self) -> Index {
-        Index::new(self.inner.base.load(Ordering::Acquire))
+        self.inner.positions.base_index()
     }
 
     fn tail_index_now(&self) -> Index {
-        Index::new(self.inner.tail.load(Ordering::Acquire))
+        self.inner.positions.tail_index()
     }
 
     async fn tail_index(&self) -> Result<Index> {
@@ -1904,8 +1827,6 @@ impl RaftStore for FrameStore {
         switched: bool,
     ) -> io::Result<Offset> {
         let frame = frame_ref(record, UNKNOWN_WRITER, index, base, switched)?;
-        #[cfg(test)]
-        let base = base + self.inner.skew_offset_after_record.load(Ordering::Acquire);
         offset_after(base, frame.count(), frame.switched)
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))
     }
