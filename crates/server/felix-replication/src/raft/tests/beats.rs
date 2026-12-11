@@ -101,7 +101,11 @@ async fn the_lease_is_no_younger_than_the_heartbeat_wait() {
     );
     // The lease still holds: the wait is well inside it.
     assert!(
-        led.engine.admit_local_ack(&shard(0), led.term).is_ok(),
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .is_ok(),
         "the lease lapsed under a {window:?} wait"
     );
     let mut cluster = led.cluster;
@@ -122,17 +126,18 @@ async fn a_write_after_a_commit_does_not_wait_out_the_heartbeat_window() {
         ..timers()
     };
     let led = led_with(timers).await;
+    let raft = led.engine.shard(&shard(0)).expect("a member here");
     let mut slowest = Duration::ZERO;
     for _ in 0..5 {
         let first = led.propose(1).await;
-        let committed = led.engine.await_commit(&shard(0), first, PATIENCE);
+        let committed = raft.await_commit(first, PATIENCE);
         assert_eq!(committed.await, Ok(()));
         // Past the commit hold, so the commit-only append goes on its own,
         // and well inside the window.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let began = std::time::Instant::now();
         let second = led.propose(1).await;
-        let committed = led.engine.await_commit(&shard(0), second, PATIENCE);
+        let committed = raft.await_commit(second, PATIENCE);
         assert_eq!(committed.await, Ok(()));
         slowest = slowest.max(began.elapsed());
     }

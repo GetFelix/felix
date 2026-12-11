@@ -1,4 +1,4 @@
-//! `RaftEngine::propose`: the publish queue, the task that drains it, and
+//! `RaftShard::propose`: the publish queue, the task that drains it, and
 //! what a publisher waits on.
 
 use felix_storage::log::Index;
@@ -101,7 +101,12 @@ async fn batches_queued_together_go_to_openraft_in_one_call() {
     let held = hold_group_thread(&member.expect("group")).await;
 
     let queued: Vec<_> = (0..16)
-        .map(|_| engine.propose(&shard(0), batch(&[b"one", b"two"], AckAt::Flushed)))
+        .map(|_| {
+            engine
+                .shard(&shard(0))
+                .expect("a member here")
+                .propose(batch(&[b"one", b"two"], AckAt::Flushed))
+        })
         .collect();
     drop(held);
     let written = futures::future::join_all(queued).await;
@@ -147,7 +152,12 @@ async fn a_drain_wakes_the_publish_task_once() {
     let held = hold_group_thread(&member).await;
 
     let queued: Vec<_> = (0..16)
-        .map(|_| engine.propose(&shard(0), batch(&[b"one", b"two"], AckAt::Flushed)))
+        .map(|_| {
+            engine
+                .shard(&shard(0))
+                .expect("a member here")
+                .propose(batch(&[b"one", b"two"], AckAt::Flushed))
+        })
         .collect();
     drop(held);
     let written = futures::future::join_all(queued).await;
@@ -183,9 +193,20 @@ async fn a_drain_wakes_the_publish_task_once() {
 async fn a_publisher_that_goes_away_keeps_its_place() {
     let (mut cluster, leader, engine, committed) = led().await;
 
-    let never_polled = engine.propose(&shard(0), batch(&[b"a0", b"a1"], AckAt::Flushed));
-    let mut polled = Box::pin(engine.propose(&shard(0), batch(&[b"b0"], AckAt::Flushed)));
-    let behind = engine.propose(&shard(0), batch(&[b"c0", b"c1", b"c2"], AckAt::Flushed));
+    let never_polled = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"a0", b"a1"], AckAt::Flushed));
+    let mut polled = Box::pin(
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch(&[b"b0"], AckAt::Flushed)),
+    );
+    let behind = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"c0", b"c1", b"c2"], AckAt::Flushed));
     drop(never_polled);
     assert!(futures::poll!(&mut polled).is_pending());
     drop(polled);
@@ -221,7 +242,9 @@ async fn a_member_that_does_not_lead_refuses_and_appends_nothing() {
 
     let before = status(&cluster, &old).last_index;
     let refused = engine
-        .propose(&shard(0), batch(&[b"late"], AckAt::Written))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"late"], AckAt::Written))
         .await;
     assert_eq!(lost(&refused), "this broker does not lead the shard");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -230,10 +253,7 @@ async fn a_member_that_does_not_lead_refuses_and_appends_nothing() {
     }
     assert_eq!(status(&cluster, &old).client_writes, 1);
 
-    let nowhere = engine
-        .propose(&shard(9), batch(&[b"x"], AckAt::Written))
-        .await;
-    assert_eq!(lost(&nowhere), "this broker holds no group for the shard");
+    assert!(engine.shard(&shard(9)).is_none(), "no member of it here");
     cluster.stop().await;
 }
 
@@ -249,7 +269,9 @@ async fn an_ack_follows_the_policy_and_not_the_commit() {
     let term = status(&cluster, &leader).term;
 
     let written = engine
-        .propose(&shard(0), batch(&[b"p0", b"p1"], AckAt::Written))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"p0", b"p1"], AckAt::Written))
         .await;
     let end = committed + 3;
     let generation = term;
@@ -265,7 +287,9 @@ async fn an_ack_follows_the_policy_and_not_the_commit() {
     );
 
     let flushed = engine
-        .propose(&shard(0), batch(&[b"q0"], AckAt::Flushed))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"q0"], AckAt::Flushed))
         .await;
     let end = committed + 4;
     let index = Some(end - 1);
@@ -305,7 +329,9 @@ async fn a_write_after_a_silence_renews_the_lease_first() {
     cluster.net.cut.lock().clear();
 
     let written = engine
-        .propose(&shard(0), batch(&[b"heard"], AckAt::Flushed))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"heard"], AckAt::Flushed))
         .await;
     let (end, generation, index) = (committed + 2, term, Some(committed + 1));
     assert_eq!(
@@ -336,7 +362,11 @@ async fn a_leader_no_majority_answers_refuses_and_appends_nothing() {
         ack: AckAt::Written,
         ..admitted(term, &[b"unheard 0", b"unheard 1"])
     };
-    let refused = engine.propose(&shard(0), unheard).await;
+    let refused = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(unheard)
+        .await;
     assert_eq!(
         lost(&refused),
         "no majority has answered this leader lately, so nothing was written"
@@ -370,7 +400,9 @@ async fn a_deposed_leaders_propose_returns_leadership_lost_and_appends_nothing()
 
     let before = status(&cluster, &new).last_index;
     let refused = engine
-        .propose(&shard(0), batch(&[b"late"], AckAt::Written))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"late"], AckAt::Written))
         .await;
     assert_eq!(lost(&refused), "this broker does not lead the shard");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -391,10 +423,18 @@ async fn an_answer_is_not_held_behind_the_next_calls_lease() {
     tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
 
     let asked = tokio::time::Instant::now();
-    let first = tokio::spawn(engine.propose(&shard(0), batch(&[b"first"], AckAt::Written)));
+    let first = tokio::spawn(
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch(&[b"first"], AckAt::Written)),
+    );
     // The task is renewing the lease for the first batch's call.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let second = engine.propose(&shard(0), batch(&[b"second"], AckAt::Written));
+    let second = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"second"], AckAt::Written));
     let refused = first.await.expect("joined");
     let lapsed = "no majority has answered this leader lately, so nothing was written";
     assert_eq!(lost(&refused), lapsed);
@@ -466,7 +506,9 @@ async fn the_publish_task_outlives_the_first_publishers_runtime() {
             .expect("runtime");
         let written = runtime.block_on(async {
             elsewhere
-                .propose(&shard(0), batch(&[b"first"], AckAt::Flushed))
+                .shard(&shard(0))
+                .expect("a member here")
+                .propose(batch(&[b"first"], AckAt::Flushed))
                 .await
         });
         drop(runtime);
@@ -476,7 +518,9 @@ async fn the_publish_task_outlives_the_first_publishers_runtime() {
     assert_eq!(first.end, committed + 2);
 
     let second = engine
-        .propose(&shard(0), batch(&[b"second"], AckAt::Flushed))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"second"], AckAt::Flushed))
         .await;
     assert_eq!(second.map(|written| written.end), Ok(committed + 3));
     cluster.stop().await;
@@ -503,7 +547,9 @@ async fn a_candidates_publisher_is_told_the_batch_may_still_be_written() {
         );
         eventually(|| (status(&cluster, &standing).role == Role::Candidate).then_some(())).await;
         let told = engine
-            .propose(&shard(0), batch(&[b"standing"], AckAt::Written))
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch(&[b"standing"], AckAt::Written))
             .await;
         // openraft's refusal can come first, or the member may have
         // stopped standing between the two looks.
@@ -529,7 +575,9 @@ async fn a_publisher_is_told_when_the_groups_core_stops() {
     member.raft().shutdown().await.expect("shut down");
 
     let told = engine
-        .propose(&shard(0), batch(&[b"x"], AckAt::Flushed))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"x"], AckAt::Flushed))
         .await;
     assert_eq!(lost(&told), "the shard's group stopped");
     drop(member);
@@ -564,16 +612,19 @@ async fn a_publisher_is_told_when_its_group_stops() {
         .await
         .expect("park");
 
-    let mut waiting = Box::pin(engine.propose(&shard(0), batch(&[b"x"], AckAt::Flushed)));
+    let held = engine.shard(&shard(0)).expect("a member here");
+    let mut waiting = Box::pin(held.propose(batch(&[b"x"], AckAt::Flushed)));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(futures::poll!(&mut waiting).is_pending());
 
     let closing = tokio::spawn(async move { runtime.close(&shard(0)).await });
     let told = tokio::time::timeout(Duration::from_secs(10), waiting).await;
     assert_eq!(lost(&told.expect("told")), "the shard's group stopped");
-    let after = engine
-        .propose(&shard(0), batch(&[b"y"], AckAt::Flushed))
-        .await;
+    assert!(
+        engine.shard(&shard(0)).is_none(),
+        "a closing group was found"
+    );
+    let after = held.propose(batch(&[b"y"], AckAt::Flushed)).await;
     assert!(after.is_err(), "a closing group took a publish");
 
     release.send(()).expect("release");
@@ -610,7 +661,9 @@ async fn a_publish_puts_an_idle_group_back_on_fast_heartbeats() {
 
     let before = member.status().ticks;
     RaftEngine::new(runtime.clone())
-        .propose(&shard(0), batch(&[b"record"], AckAt::Flushed))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"record"], AckAt::Flushed))
         .await
         .expect("written");
     assert_eq!(member.leader_gap(), millis(fast));
@@ -1231,7 +1284,7 @@ fn an_offset_past_any_log_expects_no_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_admitted_at_an_earlier_term_is_not_written() {
     let (mut cluster, leader, engine, committed) = led().await;
-    let open = || engine.open_term(&shard(0));
+    let open = || engine.shard(&shard(0)).expect("a member here").open_term();
     let earlier = eventually(open).await;
 
     // Another member leads for a while and commits a record.
@@ -1241,7 +1294,7 @@ async fn a_batch_admitted_at_an_earlier_term_is_not_written() {
     let between = cluster.write(0, b"between").await;
     cluster.net.muted.lock().clear();
     cluster.net.cut.lock().clear();
-    eventually(|| (engine.read_bound(&shard(0)).ok()? > between).then_some(())).await;
+    eventually(|| (engine.shard(&shard(0))?.read_bound() > between).then_some(())).await;
 
     // Stand until this broker has the shard open again, in a later term.
     let member = cluster.runtime(&leader.broker).group(&shard(0));
@@ -1253,7 +1306,10 @@ async fn a_batch_admitted_at_an_earlier_term_is_not_written() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
-    let stale = engine.propose(&shard(0), admitted(earlier, &[b"stale 0", b"stale 1"]));
+    let stale = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(admitted(earlier, &[b"stale 0", b"stale 1"]));
     assert_eq!(
         lost(&stale.await),
         "this broker does not lead the term the batch was admitted at, so nothing was written"
@@ -1267,7 +1323,12 @@ async fn a_batch_admitted_at_an_earlier_term_is_not_written() {
             continue;
         };
         let current = admitted(term, &[b"current 0", b"current 1", b"current 2"]);
-        match engine.propose(&shard(0), current).await {
+        match engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(current)
+            .await
+        {
             Ok(written) => {
                 assert_eq!(written.generation, term);
                 break written;

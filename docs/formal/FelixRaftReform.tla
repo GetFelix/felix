@@ -239,6 +239,11 @@
 (*                      skipped by re-form, none of it as lost.            *)
 (*   EarlierNotBound -- removes a rule: an epoch's first index and first   *)
 (*                      offset are not held above every earlier epoch's.   *)
+(*   Switch          -- FALSE, or SwitchOn, with Batch and MaxBatch 1: the *)
+(*                      offset switch. A leader may propose the marker;    *)
+(*                      above it an entry with no record takes no offset.  *)
+(*                      A gap keeps one offset per index. GapZero removes  *)
+(*                      that rule: the gap follows the marker's rule.      *)
 (*                                                                         *)
 (* Three constants are not knobs:                                          *)
 (*                                                                         *)
@@ -387,6 +392,10 @@ OffsetBoundsIndex == "index"
 OffsetBoundsBase == "base"
 LostNotReported == FALSE
 EarlierNotBound == FALSE
+\* The offset switch, set by override (see the header). It needs Batch.
+Switch == FALSE
+SwitchOn == TRUE
+GapZero == FALSE
 
 \* Snapshot purges and a lost list of ordered targets, set by override in a
 \* cfg (see the header).
@@ -399,6 +408,17 @@ Yes == TRUE
 
 \* What an entry that holds no record takes.
 ZeroN == IF Batch THEN 0 ELSE 1
+
+\* With Switch, what an entry with no record takes when appended after `l`:
+\* one offset below the marker, none after it. The rule comes from
+\* the log, so a cut that drops the marker drops the rule.
+HasMarker(l) == \E j \in 1..Len(l) : l[j].k = "marker"
+NoRecN(l) == IF Switch THEN (IF HasMarker(l) THEN 0 ELSE 1) ELSE ZeroN
+\* A gap pads indexes a lost tail may have used, and before or after the
+\* marker each took at most one offset. So with Switch every gap index
+\* keeps one offset, the code's `+ (first - after.index)`. GapZero lets the
+\* gap follow the rule instead, the +0 the design rejected.
+GapN(base) == IF Switch /\ ~(GapZero /\ HasMarker(base)) THEN 1 ELSE ZeroN
 
 RECURSIVE SumN(_)
 SumN(l) == IF l = <<>> THEN 0 ELSE Head(l).n + SumN(Tail(l))
@@ -543,7 +563,8 @@ Elect(b, Q) ==
     /\ elected' = elected \cup {[e |-> ep[b], t |-> term[b] + 1, b |-> b]}
     \* With Batch the new leader's blank entry, which takes no offset.
     /\ log' = IF Batch
-              THEN [log EXCEPT ![b] = Append(@, [e |-> ep[b], t |-> term[b] + 1, k |-> "blank", v |-> 0, n |-> 0])]
+              THEN [log EXCEPT ![b] = Append(@, [e |-> ep[b], t |-> term[b] + 1, k |-> "blank", v |-> 0,
+                                                    n |-> IF Switch THEN NoRecN(@) ELSE 0])]
               ELSE log
     /\ UNCHANGED <<ep, cid, commit, retired, boot, msgs, acked>>
     /\ UNCHANGED <<cpVars, counters>>
@@ -580,6 +601,17 @@ ClientWrite(l) ==
     /\ UNCHANGED <<cpVars, steps, places, rotations, rejoins, restarts>>
     /\ UNCHANGED diskVars
 
+\* The offset switch's marker. A leader whose log holds none proposes it;
+\* it takes no offset, as no entry with no record does from it on.
+ProposeMarker(l) ==
+    /\ Switch
+    /\ Leads(l)
+    /\ ~HasMarker(log[l])
+    /\ log' = [log EXCEPT ![l] = Append(@, [e |-> ep[l], t |-> term[l], k |-> "marker", v |-> 0, n |-> 0])]
+    /\ UNCHANGED <<ep, cid, term, role, commit, match, retired, boot, msgs, acked, elected>>
+    /\ UNCHANGED <<cpVars, counters>>
+    /\ UNCHANGED diskVars
+
 \* A move is one joint change: old set, then old and new, then new. The
 \* first move takes ChangeOut out for ChangeIn, the second moves back. The
 \* next step waits for the previous membership entry to commit. The control
@@ -605,7 +637,7 @@ ProposeChange(l) ==
           /\ ordered' = IF OrderedLost(ep[l]) THEN ordered
                          ELSE ordered \cup {[e |-> ep[l], v |-> next]}
           /\ log' = [log EXCEPT ![l] =
-                        Append(@, [e |-> ep[l], t |-> term[l], k |-> "cfg", v |-> next, n |-> ZeroN])]
+                        Append(@, [e |-> ep[l], t |-> term[l], k |-> "cfg", v |-> next, n |-> NoRecN(@)])]
     /\ steps' = steps + 1
     /\ UNCHANGED <<ep, cid, term, role, commit, match, retired, boot, msgs, acked, elected>>
     /\ UNCHANGED <<cpEpoch, cpMem, placed, everPlaced, dead, cpFloor, plans, forms, lost, writes, places, rotations, rejoins, restarts>>
@@ -1009,7 +1041,8 @@ Stop(b) ==
 Gap(e) == [e |-> e, t |-> 0, k |-> "gap", v |-> 0, n |-> ZeroN]
 
 PadTo(base, n, e) ==
-    IF n <= Len(base) THEN base ELSE base \o [j \in 1..(n - Len(base)) |-> Gap(e)]
+    IF n <= Len(base) THEN base
+    ELSE base \o [j \in 1..(n - Len(base)) |-> [Gap(e) EXCEPT !.n = GapN(base)]]
 
 FloorOff == IF Floor = "none" THEN 1 ELSE cpFloor.o
 
@@ -1022,7 +1055,7 @@ StartPad(base, n, offs, e) ==
         first == CASE OffsetBounds = "index" -> Max(Len(p) + 1, NextOffOf(p))
                    [] OffsetBounds = "base" -> NextOffOf(p)
                    [] OTHER -> MaxIn({NextOffOf(p)} \cup offs)
-    IN IF Batch /\ first > NextOffOf(p)
+    IN IF Batch /\ ~Switch /\ first > NextOffOf(p)
        THEN Append(p, [Gap(e) EXCEPT !.n = first - NextOffOf(p)])
        ELSE p
 
@@ -1408,7 +1441,7 @@ StartEpoch(b, f) ==
 
 Next ==
     \/ \E b \in Brokers : \E Q \in SUBSET Brokers : Elect(b, Q)
-    \/ \E b \in Brokers : ClientWrite(b) \/ ProposeChange(b) \/ Send(b)
+    \/ \E b \in Brokers : ClientWrite(b) \/ ProposeChange(b) \/ Send(b) \/ ProposeMarker(b)
     \/ \E l, f \in Brokers : Replicate(l, f)
     \/ \E f \in Brokers : \E m \in msgs : Receive(f, m)
     \/ \E l \in Brokers : \E i \in 1..Len(log[l]) : Commit(l, i)
@@ -1476,6 +1509,23 @@ Overlap(x, y) == x.o < y.o + y.ent.n /\ y.o < x.o + x.ent.n
 OffsetNeverReused ==
     \A x, y \in acked : (HoldsOffsets(x) /\ HoldsOffsets(y) /\ Overlap(x, y))
         => x.ent = y.ent /\ x.o = y.o
+
+\* The name the offset switch's configs check it under.
+NoOffsetReuse == OffsetNeverReused
+
+\* With Switch, an entry with no record takes one offset unless a marker is
+\* below it in the same log, and the marker takes none; a gap keeps one per
+\* index. Every copy and
+\* every epoch's base agree, since each is a function of its own prefix.
+RuleIsPrefixFunction ==
+    Switch =>
+        \A l \in {log[b] : b \in Brokers} \cup {f.base : f \in forms} :
+            \A j \in 1..Len(l) :
+                CASE l[j].k = "rec" -> l[j].n \in 1..MaxBatch
+                  [] l[j].k = "gap" -> l[j].n = GapN(SubSeq(l, 1, j - 1))
+                  \* The marker counts under the rule it starts.
+                  [] l[j].k = "marker" -> l[j].n = 0
+                  [] OTHER -> l[j].n = NoRecN(SubSeq(l, 1, j - 1))
 
 \* The jump in offsets at an epoch's start, from its base's next offset to
 \* its first offset, is split at lostEnd: lost in re-form below it, skipped
@@ -1587,6 +1637,11 @@ NeverCuts == \A f \in forms : ~f.cut
 
 \* A base ends below the floor and is padded.
 NeverPads == \A f \in forms : \A j \in 1..Len(f.base) : f.base[j].k # "gap"
+
+\* A re-form whose base lost an acknowledged marker: the new epoch starts
+\* under the old rule.
+NeverLosesMarker ==
+    ~\E f \in forms : ~HasMarker(f.base) /\ \E x \in acked : x.ent.k = "marker" /\ x.e < f.e
 
 \* The second re-form pads past its base and the floor by a reservation
 \* alone: a copy that counted a record and lost it to a power cut still

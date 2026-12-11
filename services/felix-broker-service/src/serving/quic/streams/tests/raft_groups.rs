@@ -63,8 +63,8 @@ fn ok(message: &Message) {
     );
 }
 
-/// A one-node Raft broker serving `t1/ns/orders` shard 0, before the fleet
-/// finalizes `raft_consumer_groups`.
+/// A one-node Raft broker serving `t1/ns/orders` shard 0, before any
+/// registration answer.
 struct RaftShard {
     _root: tempfile::TempDir,
     broker: Arc<Broker>,
@@ -183,25 +183,20 @@ fn group_perms(manage: bool) -> Vec<String> {
     perms
 }
 
-/// **Every group operation on a Raft shard is answered as on the hybrid,
-/// once the fleet serves groups on Raft.** Before `raft_consumer_groups`
-/// is finalized each is refused by name: an older member would refuse the
-/// entry. Seek, poll, ack, dead letter, list, redrive, nack, discard,
-/// describe and delete each go through the shard's log.
+/// **Every group operation on a Raft shard is answered as on the hybrid.**
+/// `raft_consumer_groups` is in the 0.8 baseline, so a broker that reports
+/// it serves groups before the control plane answers. Seek, poll, ack, dead
+/// letter, list, redrive, nack, discard, describe and delete each go through
+/// the shard's log.
 #[tokio::test]
 async fn group_operations_on_a_raft_shard_are_answered_as_on_the_hybrid() -> Result<()> {
     let shard = RaftShard::start().await?;
-    let gate = Arc::clone(&shard.gate);
     let auth = auth_fixture("t1", group_perms(true));
     // One request per run, so its answer is the last message.
     let run = |request: Result<Option<Frame>>| shard.answer(&auth, request);
 
-    let refused = run(poll(10)).await;
-    assert!(
-        format!("{refused:?}").contains("raft_consumer_groups"),
-        "not refused by name: {refused:?}"
-    );
-    gate.observe([RAFT_CONSUMER_GROUPS.name()]);
+    // No registration answer yet: the baseline is on from the start.
+    ok(&run(poll(10)).await);
 
     // Learn the tail, then write three records from it.
     let tail = match run(publish_if(1, b"far", 1_000_000)).await {

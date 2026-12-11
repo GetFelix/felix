@@ -209,7 +209,9 @@ async fn a_new_leader_stamps_above_an_inherited_tail() {
     let inherited = write(&cluster, 1_000, put("k", b"one", 1)).await;
     cluster.committed_everywhere(N, inherited).await;
     let answer = engine
-        .cache_write(&shard(N), put("k", b"two", 2), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(put("k", b"two", 2), 0, PATIENCE)
         .await
         .expect("write");
     assert!(matches!(answer, Answer::Written { .. }));
@@ -255,16 +257,30 @@ async fn an_expired_key_is_deleted_for_every_member_before_it_reads_absent() {
     cluster.form(N).await;
     let (engine, _) = leading(&cluster).await;
     engine
-        .cache_write(&shard(N), put("k", b"one", 1), 50, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(put("k", b"one", 1), 50, PATIENCE)
         .await
         .expect("write");
-    let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_read("k", PATIENCE)
+        .await;
     assert!(read.expect("read").is_some());
     clock.store(200, std::sync::atomic::Ordering::Relaxed);
-    let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_read("k", PATIENCE)
+        .await;
     assert_eq!(read.expect("read"), None);
     clock.store(100, std::sync::atomic::Ordering::Relaxed);
-    let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_read("k", PATIENCE)
+        .await;
     assert_eq!(read.expect("read"), None);
     let empty = agreed(&cluster).await;
     assert_eq!(state(&cluster, BROKERS[0]), empty);
@@ -279,16 +295,24 @@ async fn an_expired_key_is_deleted_with_no_reader() {
     cluster.form(N).await;
     let (engine, group) = leading(&cluster).await;
     engine
-        .cache_write(&shard(N), put("k", b"one", 1), 50, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(put("k", b"one", 1), 50, PATIENCE)
         .await
         .expect("write");
     clock.store(200, std::sync::atomic::Ordering::Relaxed);
     // An applied entry wakes the expiry task, as any write would.
     engine
-        .cache_write(&shard(N), add("n", 1, 2), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(add("n", 1, 2), 0, PATIENCE)
         .await
         .expect("write");
-    let sum = engine.counter_read(&shard(N), "n", PATIENCE).await;
+    let sum = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .counter_read("n", PATIENCE)
+        .await;
     assert_eq!(sum.expect("read"), Some(1));
     eventually(|| group.cache().read().next_expiry().is_none().then_some(())).await;
     cluster.stop().await;
@@ -329,7 +353,9 @@ async fn an_elected_leader_with_a_slow_clock_stamps_above_the_last_leaders_entri
     let (engine, first) = leading(&cluster).await;
     clocks[&*first.member.broker].store(10_000, Relaxed);
     engine
-        .cache_write(&shard(N), put("k", b"one", 1), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(put("k", b"one", 1), 0, PATIENCE)
         .await
         .expect("write");
     assert_eq!(first.cache().read().time(), 10_000);
@@ -338,7 +364,9 @@ async fn an_elected_leader_with_a_slow_clock_stamps_above_the_last_leaders_entri
     let (engine, second) = leading(&cluster).await;
     assert_ne!(second.member, first.member);
     let answer = engine
-        .cache_write(&shard(N), put("k", b"two", 2), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(put("k", b"two", 2), 0, PATIENCE)
         .await
         .expect("write");
     assert!(matches!(answer, Answer::Written { .. }));
@@ -364,7 +392,9 @@ async fn a_write_stamped_before_a_deposal_is_not_written_after_a_re_election() {
     let stamped = gate.stamped.load(Relaxed);
     let held = RaftEngine::new(cluster.runtime(&first.member.broker));
     let held = tokio::spawn(async move {
-        held.cache_write(&shard(N), put("k", b"held", 1), 0, PATIENCE)
+        held.shard(&shard(N))
+            .expect("a member here")
+            .cache_write(put("k", b"held", 1), 0, PATIENCE)
             .await
     });
     eventually(|| (gate.stamped.load(Relaxed) > stamped).then_some(())).await;
@@ -374,7 +404,9 @@ async fn a_write_stamped_before_a_deposal_is_not_written_after_a_re_election() {
     assert_ne!(second.member, first.member);
     clocks[&*second.member.broker].store(10_000, Relaxed);
     between
-        .cache_write(&shard(N), put("k", b"between", 2), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(put("k", b"between", 2), 0, PATIENCE)
         .await
         .expect("write");
     joined(&cluster, &first.member.broker);
@@ -387,7 +419,9 @@ async fn a_write_stamped_before_a_deposal_is_not_written_after_a_re_election() {
     drop(shut);
     // Queued behind the held write, so it is answered after it.
     engine
-        .cache_write(&shard(N), add("n", 1, 3), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(add("n", 1, 3), 0, PATIENCE)
         .await
         .expect("write");
     assert!(held.await.expect("task").is_err());
@@ -416,7 +450,9 @@ async fn a_cache_write_refused_on_a_lapsed_lease_is_not_appended() {
     tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
 
     let refused = engine
-        .cache_write(&shard(N), add("n", 1, 1), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(add("n", 1, 1), 0, PATIENCE)
         .await;
     assert!(
         matches!(refused, Err(CommitError::NotAppended { .. })),
@@ -445,7 +481,9 @@ async fn a_cache_write_appended_then_lost_is_not_told_as_not_appended() {
     cut_off(&cluster, &first.member.broker);
     let held = RaftEngine::new(cluster.runtime(&first.member.broker));
     let held = tokio::spawn(async move {
-        held.cache_write(&shard(N), add("n", 1, 1), 0, PATIENCE)
+        held.shard(&shard(N))
+            .expect("a member here")
+            .cache_write(add("n", 1, 1), 0, PATIENCE)
             .await
     });
     eventually(|| (last_index(&cluster) > last).then_some(())).await;
@@ -490,14 +528,18 @@ async fn a_read_waits_until_the_leader_has_applied_what_is_committed() {
     let writing = tokio::spawn(async move { raft.client_write(second).await.is_ok() });
     // Committed by the followers; the leader cannot apply it yet.
     eventually(|| (group.status().committed > Some(first)).then_some(())).await;
-    let key = shard(N);
-    let read = engine.cache_read(&key, "k", PATIENCE);
+    let raft = engine.shard(&shard(N)).expect("a member here");
+    let read = raft.cache_read("k", PATIENCE);
     let read = tokio::time::timeout(Duration::from_millis(500), read).await;
     assert!(read.is_err(), "the read did not wait: {read:?}");
 
     drop(held);
     assert!(writing.await.expect("task"));
-    let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_read("k", PATIENCE)
+        .await;
     let (value, _) = read.expect("read").expect("a value");
     assert_eq!(&value[..], b"two");
     cluster.stop().await;
@@ -533,7 +575,13 @@ async fn a_read_whose_apply_lags_past_the_election_timeout_waits_out_its_own_dea
     eventually(|| (group.status().committed > Some(first)).then_some(())).await;
     let reading = tokio::spawn({
         let engine = engine.clone();
-        async move { engine.cache_read(&shard(N), "k", PATIENCE).await }
+        async move {
+            engine
+                .shard(&shard(N))
+                .expect("a member here")
+                .cache_read("k", PATIENCE)
+                .await
+        }
     });
     tokio::time::sleep(timers().election_max + Duration::from_millis(500)).await;
     assert!(
@@ -1375,7 +1423,12 @@ async fn a_piece_of_a_higher_terms_snapshot_voids_the_lease() {
     let (engine, member) = leading(&cluster).await;
     let leader = cluster.elected(N).await;
     let term = member.status().term;
-    let admit = || engine.admit_local_ack(&shard(N), term);
+    let admit = || {
+        engine
+            .shard(&shard(N))
+            .expect("a member here")
+            .admit_local_ack(term)
+    };
     soon("the lease never held", || admit().is_ok()).await;
     let from = BROKERS
         .into_iter()
@@ -1435,11 +1488,18 @@ async fn a_cache_shard_takes_no_stream_batch_and_a_stream_shard_no_cache_write()
         publisher: None,
     };
     // Refused at the call: nothing is queued.
-    let refused = futures::FutureExt::now_or_never(engine.propose(&shard(N), batch()));
+    let refused = futures::FutureExt::now_or_never(
+        engine
+            .shard(&shard(N))
+            .expect("a member here")
+            .propose(batch()),
+    );
     assert!(matches!(refused, Some(Err(_))));
     assert!(group.propose_unchecked(batch()).await.is_err());
     let answer = engine
-        .cache_write(&shard(N), put("k", b"one", 1), 0, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_write(put("k", b"one", 1), 0, PATIENCE)
         .await
         .expect("write");
     let Answer::Written { version } = answer else {
@@ -1455,7 +1515,9 @@ async fn a_cache_shard_takes_no_stream_batch_and_a_stream_shard_no_cache_write()
     let leader = cluster.elected(1).await;
     let stream = RaftEngine::new(cluster.runtime(&leader.broker));
     let refused = stream
-        .cache_write(&shard(1), put("k", b"one", 2), 0, PATIENCE)
+        .shard(&shard(1))
+        .expect("a member here")
+        .cache_write(put("k", b"one", 2), 0, PATIENCE)
         .await;
     assert!(refused.is_err());
     cluster.stop().await;
@@ -1744,11 +1806,19 @@ async fn members_with_skewed_clocks_agree_after_every_write() {
         skew(&leader.member.broker, leads, &live);
         sequence += 1;
         let put = put(&format!("k{step}"), b"v", sequence);
-        let answer = engine.cache_write(&shard(N), put, TTL, PATIENCE).await;
+        let answer = engine
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_write(put, TTL, PATIENCE)
+            .await;
         assert!(matches!(answer.expect("put"), Answer::Written { .. }));
         sequence += 1;
         let add = add("n", 1, sequence);
-        let answer = engine.cache_write(&shard(N), add, 0, PATIENCE).await;
+        let answer = engine
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_write(add, 0, PATIENCE)
+            .await;
         assert!(matches!(answer.expect("add"), Answer::Sum(_)));
         agreed_among(&cluster, &live).await;
         at += 100;
@@ -1777,7 +1847,9 @@ async fn a_producers_retry_after_a_leader_change_applies_once() {
     let (engine, first) = leading(&cluster).await;
     let request = ProducerRequest::new(9, 1, 1).expect("a client id");
     let answer = engine
-        .write_cache(&shard(N), adding(5), Some(request), PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .write_cache(adding(5), Some(request), PATIENCE)
         .await
         .expect("write");
     assert_eq!(answer, CacheReply::Sum(5));
@@ -1786,16 +1858,24 @@ async fn a_producers_retry_after_a_leader_change_applies_once() {
     let (engine, second) = leading(&cluster).await;
     assert_ne!(second.member, first.member);
     let retried = engine
-        .write_cache(&shard(N), adding(5), Some(request), PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .write_cache(adding(5), Some(request), PATIENCE)
         .await
         .expect("retry");
     assert_eq!(retried, CacheReply::Sum(5));
-    let read = engine.counter_read(&shard(N), "n", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .counter_read("n", PATIENCE)
+        .await;
     assert_eq!(read.expect("read"), Some(5));
 
     let next = ProducerRequest::new(9, 2, 1).expect("a client id");
     let answer = engine
-        .write_cache(&shard(N), adding(5), Some(next), PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .write_cache(adding(5), Some(next), PATIENCE)
         .await
         .expect("write");
     assert_eq!(answer, CacheReply::Sum(10));
@@ -1823,7 +1903,9 @@ async fn writes_with_no_producer_each_apply_and_leave_no_answers_behind() {
             let engine = engine.clone();
             tokio::spawn(async move {
                 engine
-                    .write_cache(&shard(N), adding(1), None, PATIENCE)
+                    .shard(&shard(N))
+                    .expect("a member here")
+                    .write_cache(adding(1), None, PATIENCE)
                     .await
             })
         })
@@ -1837,7 +1919,9 @@ async fn writes_with_no_producer_each_apply_and_leave_no_answers_behind() {
     }
     assert_eq!(sums, (1..=16).collect());
     engine
-        .write_cache(&shard(N), adding(1), None, PATIENCE)
+        .shard(&shard(N))
+        .expect("a member here")
+        .write_cache(adding(1), None, PATIENCE)
         .await
         .expect("write");
     let producer = engine.anonymous_producer();
@@ -1873,8 +1957,8 @@ async fn each_cache_write_answers_by_its_condition_and_a_ttl_runs_on_the_stamps(
         ttl,
         condition,
     };
-    let key = shard(N);
-    let write = |op| engine.write_cache(&key, op, None, PATIENCE);
+    let raft = engine.shard(&shard(N)).expect("a member here");
+    let write = |op| raft.write_cache(op, None, PATIENCE);
     let CacheReply::Written { version: one } = write(put(b"one", None, CacheCondition::None))
         .await
         .expect("put")
@@ -1902,7 +1986,11 @@ async fn each_cache_write_answers_by_its_condition_and_a_ttl_runs_on_the_stamps(
         stale.await.expect("delete if"),
         CacheReply::Refused { version: Some(two) }
     );
-    let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_read("k", PATIENCE)
+        .await;
     assert_eq!(read.expect("read"), Some((Bytes::from_static(b"two"), two)));
     let removed = write(CacheOp::Delete {
         key: "k".into(),
@@ -1921,10 +2009,18 @@ async fn each_cache_write_answers_by_its_condition_and_a_ttl_runs_on_the_stamps(
     let ttl = Some(Duration::from_millis(5));
     let written = write(put(b"brief", ttl, CacheCondition::Absent)).await;
     assert!(matches!(written.expect("put"), CacheReply::Written { .. }));
-    let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_read("k", PATIENCE)
+        .await;
     assert!(read.expect("read").is_some());
     clock.store(1_000 + 5_000, Relaxed);
-    let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
+    let read = engine
+        .shard(&shard(N))
+        .expect("a member here")
+        .cache_read("k", PATIENCE)
+        .await;
     assert_eq!(read.expect("read"), None);
     cluster.stop().await;
 }
@@ -2096,14 +2192,25 @@ async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
     let hung = Duration::from_secs(20);
     let wrote = tokio::time::timeout(
         hung,
-        engine.cache_write(&shard(N), put("k", b"one", 1), 0, PATIENCE),
+        engine.shard(&shard(N)).expect("a member here").cache_write(
+            put("k", b"one", 1),
+            0,
+            PATIENCE,
+        ),
     )
     .await;
     assert!(
         matches!(wrote, Ok(Ok(_))),
         "the write waited on the stream groups' thread: {wrote:?}"
     );
-    let read = tokio::time::timeout(hung, engine.cache_read(&shard(N), "k", PATIENCE)).await;
+    let read = tokio::time::timeout(
+        hung,
+        engine
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_read("k", PATIENCE),
+    )
+    .await;
     assert!(
         matches!(read, Ok(Ok(Some(_)))),
         "the read waited on the stream groups' thread: {read:?}"
@@ -2112,7 +2219,14 @@ async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
     // stream threads are still held.
     let beats = cluster.net.empty_appends.load(Relaxed);
     tokio::time::sleep(lease + Duration::from_millis(500)).await;
-    let read = tokio::time::timeout(hung, engine.cache_read(&shard(N), "k", PATIENCE)).await;
+    let read = tokio::time::timeout(
+        hung,
+        engine
+            .shard(&shard(N))
+            .expect("a member here")
+            .cache_read("k", PATIENCE),
+    )
+    .await;
     assert!(
         matches!(read, Ok(Ok(Some(_)))),
         "the lease read waited on the stream groups' thread: {read:?}"

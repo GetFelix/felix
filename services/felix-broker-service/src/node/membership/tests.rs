@@ -59,7 +59,7 @@ fn member(base_url: &str, start_without_controlplane: bool) -> BrokerConfig {
 
 /// What a release broker reports and a release fleet finalizes.
 fn release_fleet() -> Vec<String> {
-    crate::config::cluster_features(true, false, false)
+    crate::config::cluster_features(true, false)
         .into_iter()
         .collect()
 }

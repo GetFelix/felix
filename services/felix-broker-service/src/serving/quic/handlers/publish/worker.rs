@@ -748,19 +748,10 @@ impl LaneWork {
                 let handle = handle.clone();
                 let shard = shard.clone();
                 let engine = Arc::clone(&self.engine);
-                let quorum_timeout = self.quorum_timeout;
-                let generation = *generation;
                 let ingress = self.ingress.clone();
                 self.work.spawn(async move {
                     let result = engine
-                        .await_commit(
-                            &handle,
-                            shard.as_ref(),
-                            &outcome,
-                            generation,
-                            quorum_timeout,
-                        )
-                        .await
+                        .check_acknowledgeable(&handle, shard.as_ref(), &outcome)
                         .map(|()| first_offset(&outcome));
                     let result = fence::answer(ingress.as_deref(), shard.as_ref(), result);
                     settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
@@ -854,14 +845,7 @@ impl LaneWork {
             // thing, so it reports the original's offset too.
             Ok(idempotent) => self
                 .engine
-                .await_commit(
-                    handle,
-                    shard.as_ref(),
-                    &idempotent.outcome,
-                    *generation,
-                    self.quorum_timeout,
-                )
-                .await
+                .check_acknowledgeable(handle, shard.as_ref(), &idempotent.outcome)
                 .map(|()| first_offset(&idempotent.outcome)),
             Err(err) => Err(err),
         };

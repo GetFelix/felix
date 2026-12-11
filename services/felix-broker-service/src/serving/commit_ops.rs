@@ -412,7 +412,7 @@ where
         .refuse_on_raft(key, what)
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
     let dispatched = dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
-    let generation = owned(dispatched, key)?;
+    owned(dispatched, key)?;
     let handle = broker
         .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
         .await
@@ -426,14 +426,7 @@ where
     };
     publish_ctx
         .engine
-        .await_commit(
-            &handle,
-            publish_ctx.ingress.as_ref().map(|_| key),
-            &outcome,
-            generation,
-            publish_ctx.quorum_timeout,
-        )
-        .await
+        .check_acknowledgeable(&handle, publish_ctx.ingress.as_ref().map(|_| key), &outcome)
         .map_err(|err| ClientError::from_anyhow(&err))?;
     fence::answer::<_, anyhow::Error>(publish_ctx.ingress.as_deref(), Some(key), Ok(offset))
         .map_err(|err| ClientError::from_anyhow(&err).into())

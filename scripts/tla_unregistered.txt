@@ -4,6 +4,7 @@
 # here, so a new configuration cannot sit unchecked without saying so.
 # docs/formal/README.md has how far each of these got.
 FelixHeadTrim  runs past a CI runner's six hours
+FelixRaftCond  runs past a CI runner's six hours (350M distinct at depth 31, PR #3768 run 48457207252); FelixRaftCondTwoTerms is its bounded twin
 FelixRaftLeaseAckWide  measuring in dispatch 44384289786
 FelixRaftLeaseRestoreTransferThreeTermsWrite  about ten hours on a CI runner; a box run checks it
 FelixRaftPlacementMoveWipeFailover  measuring in dispatch 44384289786
@@ -59,3 +60,5 @@ FelixRaftPlacementSameIdGhostUnrecordedTwoTerms  unfinished at seven hours on a 
 FelixRaftPlacementSameIdGhostRetiredOnly  three-term scope of RetiredOnlyTwoTerms; no violation at 9M distinct after 27 minutes on a CI runner (run 47491559427), which overran the shard; the two-term scope shows the violation
 FelixRaftPlacementSameIdGhost  unfinished at seven hours on a 4-worker box (97.2M distinct, 12.8M queued, no violation; CI run 47456588769 reached 65.8M); needs a longer run
 FelixRaftPlacementSameIdGhostUnrecorded  unfinished at seven hours on a 4-worker box (144M distinct, 65.8M queued, no violation; CI run 47456588769 reached 86M); needs a longer run
+FelixRaftMarkerCrash  waits for the compute on 12/21 (#3697): two terms, a crash and a snapshot with the offset switch
+FelixRaftCondMarkerBatchPrecondition  runs past a CI runner's six hours (run 48152631771); waits for the compute on 12/21 (#3697)

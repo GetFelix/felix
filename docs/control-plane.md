@@ -291,18 +291,18 @@ that alone. `GET /v1/fleet/features` (`node.view` on `cluster:*`) shows both:
 
 The names are opaque to the control plane, so it can gate a feature it has never heard of. The exception is a feature that declares prerequisites: it is refused with 409 until they are enabled, and the dry run lists what is still needed as `requires`. The check runs when the operator
 asks rather than when a store applies the finalize: the enabled set only grows, so a prerequisite once seen enabled stays enabled, and a Raft member applying the command never decides differently from one on an older release. An older control plane sends no `fleet_features`, which leaves every
-broker with nothing enabled.
+broker with only the 0.8 baseline enabled.
 
 `raft_written_commit` lets a Raft shard on a `periodic` or `none` broker
 commit on a written majority (`per-shard-raft.md`, "Proposal: commit on a
 written majority on relaxed brokers"), so its log fsyncs on the broker's
 periodic schedule, or once a second under `none`, rather than on every
-commit. Every build reports it and a new
-cluster finalizes it, at its first registration whether its streams were
-created before the brokers or after. Brokers act on it only when they open a
-member, so a member opened before the finalize, on an upgraded cluster or
-one whose new-cluster finalize was held back, fsyncs on commit until it opens
-again.
+commit. Every build reports it, but it is not in the 0.8 baseline, because
+it relaxes durability: only a new cluster finalizes it at its first
+registration (below), whether its streams were created before the brokers
+or after. Brokers act on it only when they open a member, so a member
+opened before the finalize, on a restored cluster or one whose new-cluster
+finalize was held back, fsyncs on commit until it opens again.
 Once it is finalized, no broker may be downgraded to a build without the
 reservation file, since that build would rotate or reclaim a copy without
 carrying it.
@@ -324,54 +324,54 @@ explicit operator step rather than automatic once every broker reports the
 feature: an automatic switch would make the last broker's upgrade the point
 of no return, and a rollback after it would fail.
 
-**A new cluster starts with its features finalized.** A cluster that never
-ran an older release has nothing to roll back to, so at its first broker
-registration it finalizes every feature its brokers report except
-`publisher_principal` (`cluster::fleet::NEW_CLUSTER`). 
+**Every 0.8 cluster runs the baseline.** The 0.8 baseline
+(`felix_common::fleet::BASELINE`) is every implemented feature but
+`publisher_principal`, which stays the operator's, and
+`raft_written_commit`, which relaxes durability. A broker that does not
+report all of it is refused at registration with 409 `below_baseline`, so
+no serving broker can lack it and there is no older build to roll back to.
+A broker of this build uses the baseline from its own start, without
+waiting for its registration's answer.
 
-The registration handler checks that the cluster is new: no broker has
-served it yet, and every node record is at node incarnation 0, which a
-broker leaves when it registers again, as every broker of an upgraded
-cluster does. No broker has served it when no stream or cache shard was
-ever placed (the assignment feed has never written anything), the store was
+The control plane finalizes the baseline after each registration until all
+of it is enabled, and placement does the same before a pass
+(`settle_before_first_placement`), whether the store is new, restored from
+a backup, or held shards before. A new cluster also finalizes
+`raft_written_commit` (`cluster::fleet::NEW_CLUSTER` is the baseline and
+it). A cluster is new when no broker has served it yet and every node
+record is at node incarnation 0, which a broker leaves when it registers
+again. No broker has served it when no stream or cache shard was ever
+placed (the assignment feed has never written anything), the store was
 never restored (its placement incarnation is 0), and under Raft its group
 did not adopt brokers' existing data when it formed. Streams and caches
-created before any broker registers, as a seed job does, do not count: no
-broker holds anything of theirs until a shard is placed. The handler reads
-placement before it registers the broker, since the registration wakes a
-placement pass that can put a shard on that broker before the finalize
-runs (`cluster::fleet::never_placed`). Under Raft it also waits
-for every member to report this build's metadata level, since the upgrade runbook finalizes features only once every
-control-plane member is upgraded. It then finalizes each feature in the
-order above, prerequisites first, through the same store call as
-`POST /v1/fleet/features/{feature}/finalize`, so the same checks hold: every
-serving broker reported it, a Raft member below the level it needs refuses
-it, and a broker without it is refused from then on. A refusal leaves the
-feature, and any that need it, to the operator. The decision is the
-proposer's, as for an operator's finalize, so every Raft member applies the
-same commands.
+created before any broker registers, as a seed job does, do not count. The
+handler reads placement before it registers the broker, since the
+registration wakes a placement pass that can put a shard on that broker
+before the finalize runs (`cluster::fleet::never_placed`). A cluster that is
+not new keeps fsyncing on every Raft commit until an operator finalizes
+`raft_written_commit`, since its brokers may hold data written under the
+strict mode.
+
+Under Raft the control plane first waits for every member to report this
+build's metadata level. It finalizes each feature in order, prerequisites
+first, through the same store call as
+`POST /v1/fleet/features/{feature}/finalize`, so the same checks hold:
+every serving broker reported it, and a Raft member below the level it needs
+refuses it.
 
 When the member check or a store error holds the finalize back, the
 instance that took the registration retries it in the background, from one
 second apart up to thirty, until nothing that passes holds it
-(`cluster::fleet::NewClusterFinalize`). The retry does not check again that
-the cluster is new. Brokers re-registering or shards placed meanwhile do
-not make it one that could roll back to an older build, and an operator's
-finalize at that point passes the same checks. Members starting together
+(`cluster::fleet::NewClusterFinalize`). The retry keeps the answer the
+registration gave on whether the cluster is new: brokers re-registering or
+shards placed meanwhile are its own brokers starting. Members starting together
 with their brokers, as a Kubernetes rollout does, would otherwise leave
-every registration held and the cluster unfinalized
+every registration held
 (`a_held_new_cluster_finalize_is_retried_once_every_member_can`). It gives
 up ten minutes after the first held attempt, with a warning naming the
-manual finalize (`a_held_new_cluster_finalize_gives_up`): by then the cluster
-may hold data, and its operator may want the rollback window an upgraded
-cluster keeps. The retry lives in that instance's memory and stops with it:
-if it shuts down first, the features are the operator's.
-
-A broker configured out of a feature does not report it, so the feature
-stays off. The first broker's configuration wins: a later broker
-that lacks a feature it finalized is refused, and the refusal names the
-setting to unset. `docs-site/src/content/docs/deployment/upgrades.md` has
-what the operator sees and how to recover.
+manual finalize (`a_held_new_cluster_finalize_gives_up`); placement passes
+keep trying. `docs-site/src/content/docs/deployment/upgrades.md` has
+what the operator sees.
 
 `publisher_principal` stays the operator's. It stores each record's
 publisher, which grows every record by the principal id's length plus a
@@ -381,18 +381,17 @@ byte and keeps principal ids in the log, and a lone broker leaves it off too unl
 The registration answers with the enabled set after the finalize, so the
 broker uses it from its first stream
 (`a_new_cluster_finalizes_every_feature_at_its_first_registration`,
-`a_new_cluster_finalizes_only_what_its_brokers_report`,
 `a_store_seeded_before_its_first_broker_is_finalized_on_registration`,
-`a_store_that_placed_a_shard_is_not_finalized_on_registration`,
-`a_store_whose_brokers_registered_before_is_not_finalized`,
+`a_store_that_placed_a_shard_keeps_fsync_on_registration`,
+`a_store_whose_brokers_registered_before_keeps_fsync`,
 `a_new_cluster_waits_for_every_member_to_finalize`). A broker opens its
 storage and Raft members only after that answer, so in a cluster seeded
 before its brokers, as in one seeded after, they open with
 `raft_written_commit` already on
 (`streams_created_before_the_first_broker_are_finalized_before_it_opens_a_member`).
 A cluster that was restored, or that placed a shard on a broker since gone,
-is finalized by the operator as an upgraded one is
-(`a_restored_store_is_not_new`,
+keeps fsyncing until the operator finalizes `raft_written_commit`
+(`a_restored_store_keeps_fsync_until_the_operator_finalizes`,
 `a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new`). The
 memory store and the Raft store both raise the placement incarnation on an
 operator's import, so a restore is never new

@@ -12,7 +12,6 @@ use tokio_util::sync::CancellationToken;
 use super::super::commit::{Commits, Holds, TermAt};
 use super::super::propose::{Leading, Lost};
 use super::*;
-use crate::engine::Unreadable;
 use crate::engine::{CommitError, EngineHost, Written};
 
 /// What a runtime told its host, in order.
@@ -137,7 +136,7 @@ async fn led_switched_when(timers: RuntimeConfig, switched: bool) -> Led {
     // leader's log puts after the write.
     eventually(|| {
         let end = group.offset_after_entry(committed)?;
-        (engine.read_bound(&shard(0)) == Ok(end)).then_some(())
+        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(end)).then_some(())
     })
     .await;
     Led {
@@ -207,7 +206,12 @@ impl Led {
             producer: None,
             publisher: None,
         };
-        let written = self.engine.propose(&shard(0), batch).await;
+        let written = self
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch)
+            .await;
         written.expect("written")
     }
 }
@@ -549,21 +553,33 @@ async fn a_commit_wait_ends_when_the_state_machine_is_dropped() {
 async fn a_write_waits_for_its_commit() {
     let mut led = led().await;
     let written = led.propose(2).await;
-    let committed = led.engine.await_commit(&shard(0), written, PATIENCE);
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE);
     assert_eq!(committed.await, Ok(()));
 
     led.cut_followers();
     let unheard = led.propose(1).await;
     let brief = Duration::from_millis(200);
     assert_eq!(
-        led.engine.await_commit(&shard(0), unheard, brief).await,
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(unheard, brief)
+            .await,
         Err(CommitError::TimedOut {
             what: "batch",
             timeout: brief
         })
     );
     led.heal();
-    let committed = led.engine.await_commit(&shard(0), unheard, PATIENCE);
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(unheard, PATIENCE);
     assert_eq!(committed.await, Ok(()));
     led.cluster.stop().await;
 }
@@ -585,7 +601,11 @@ async fn a_write_whose_index_commits_under_another_term_is_refused() {
             index: Some(led.committed + 1),
         }
     );
-    let waiting = led.engine.await_commit(&shard(0), written, PATIENCE);
+    let waiting = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE);
     let waiting = tokio::spawn(waiting);
 
     // Nothing the old leader sends is heard, and it hears nothing.
@@ -599,8 +619,13 @@ async fn a_write_whose_index_commits_under_another_term_is_refused() {
 
     led.heal();
     let bound = theirs + 1;
-    eventually(|| (led.engine.read_bound(&shard(0)).ok()? >= bound).then_some(())).await;
-    let after = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    eventually(|| (led.engine.shard(&shard(0))?.read_bound() >= bound).then_some(())).await;
+    let after = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     assert_eq!(
         lost(&after),
         "another leader's entry committed at the offset"
@@ -824,7 +849,13 @@ fn a_member_resumed_inside_a_batch_keeps_its_bound_there() {
 async fn a_term_blank_on_an_idle_shard_ends_no_records() {
     let mut led = led().await;
     let records = led.committed + 1;
-    assert_eq!(led.engine.records_end(&shard(0), records), records);
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .records_end(records),
+        records
+    );
 
     let follower = led.followers().next().expect("a follower");
     let member = led
@@ -834,7 +865,7 @@ async fn a_term_blank_on_an_idle_shard_ends_no_records() {
         .expect("group");
     let deadline = tokio::time::Instant::now() + PATIENCE;
     let bound = loop {
-        let bound = led.engine.read_bound(&shard(0)).expect("bound");
+        let bound = led.engine.shard(&shard(0)).expect("bound").read_bound();
         if bound > records {
             break bound;
         }
@@ -842,7 +873,13 @@ async fn a_term_blank_on_an_idle_shard_ends_no_records() {
         member.raft().trigger().elect(false).await.expect("elect");
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
-    assert_eq!(led.engine.records_end(&shard(0), bound), records);
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .records_end(bound),
+        records
+    );
     led.cluster.stop().await;
 }
 
@@ -857,7 +894,7 @@ async fn the_read_bound_never_passes_the_commit_index() {
     let held = led.committed + 1;
     // Read the bound first: the commit index only grows.
     let within = async |engine: &RaftEngine, broker: &str| {
-        let bound = engine.read_bound(&shard(0)).expect("bound");
+        let bound = engine.shard(&shard(0)).expect("bound").read_bound();
         let committed = led.committed_on(broker).await;
         assert!(bound <= committed, "bound {bound}, committed {committed}");
         bound
@@ -871,7 +908,13 @@ async fn the_read_bound_never_passes_the_commit_index() {
         let flushed = led.status().flushed.expect("flushed");
         assert_eq!(flushed.index.get() + 1, end, "the leader holds it on disk");
     }
-    assert_eq!(led.engine.read_bound(&shard(0)), Ok(held));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .read_bound(),
+        held
+    );
 
     led.heal();
     let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -879,10 +922,15 @@ async fn the_read_bound_never_passes_the_commit_index() {
         assert!(tokio::time::Instant::now() < deadline, "never committed");
         tokio::task::yield_now().await;
     }
-    assert_eq!(led.engine.read_bound(&shard(0)), Ok(end));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .read_bound(),
+        end
+    );
 
-    let elsewhere = led.engine.read_bound(&shard(7));
-    assert_eq!(elsewhere, Err(Unreadable::NotServed));
+    assert!(led.engine.shard(&shard(7)).is_none(), "not served here");
     led.cluster.stop().await;
 }
 
@@ -1007,17 +1055,34 @@ async fn a_transfer_about_to_start_closes_the_shard() {
     let mut led = led().await;
     led.cut_followers();
     let written = led.propose(1).await;
-    let waiting = led.engine.await_commit(&shard(0), written, PATIENCE);
+    let waiting = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE);
     let waiting = tokio::spawn(waiting);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     assert_eq!(
-        led.engine.transfer_starting(&shard(0)).await,
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .transfer_starting()
+            .await,
         Some(led.term)
     );
     assert_eq!(led.told(), [("opened", led.term), ("deposed", led.term)]);
-    assert_eq!(led.engine.transfer_starting(&shard(7)).await, None);
-    assert_eq!(led.engine.open_term(&shard(0)), None);
+    assert!(
+        led.engine.shard(&shard(7)).is_none(),
+        "no member of it here"
+    );
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .open_term(),
+        None
+    );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!waiting.is_finished(), "the close answered the write");
 
@@ -1095,7 +1160,12 @@ async fn a_placed_transfer_waits_for_its_terms_writes_to_be_answered() {
     let (group, to) = member_of(&led, &target);
     let held = Arc::clone(&group.apply_hold).lock_owned().await;
     let written = led.propose(1).await;
-    let waiting = tokio::spawn(led.engine.await_commit(&shard(0), written, PATIENCE));
+    let waiting = tokio::spawn(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(written, PATIENCE),
+    );
     let index = written.end - 1;
     eventually(|| (group.replication().matched.get(&to)? >= &index).then_some(())).await;
 
@@ -1157,9 +1227,18 @@ async fn closed_and_replaced(
 ) {
     led.cut_followers();
     let written = led.propose(1).await;
-    let waiting = tokio::spawn(led.engine.await_commit(&shard(0), written, PATIENCE));
+    let waiting = tokio::spawn(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(written, PATIENCE),
+    );
     assert_eq!(
-        led.engine.transfer_starting(&shard(0)).await,
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .transfer_starting()
+            .await,
         Some(led.term)
     );
     let old = led.leader.broker.to_string();
@@ -1190,8 +1269,13 @@ async fn a_closed_terms_write_the_new_leader_truncates_is_not_acked() {
         .contains(&detail),
         "{detail}"
     );
-    eventually(|| (led.engine.read_bound(&shard(0)).ok()? > theirs).then_some(())).await;
-    let after = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    eventually(|| (led.engine.shard(&shard(0))?.read_bound() > theirs).then_some(())).await;
+    let after = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     assert_eq!(
         lost(&after),
         "another leader's entry committed at the offset"
@@ -1237,7 +1321,12 @@ async fn a_group_that_stops_on_a_storage_error_closes_the_shard() {
         producer: None,
         publisher: None,
     };
-    let refused = led.engine.propose(&shard(0), batch).await;
+    let refused = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch)
+        .await;
     assert!(refused.is_err(), "written to a closed log: {refused:?}");
     eventually(|| (led.status().role == Role::Stopped).then_some(())).await;
     let closed = [("opened", led.term), ("deposed", led.term)];
@@ -1250,12 +1339,31 @@ async fn a_group_that_stops_on_a_storage_error_closes_the_shard() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lapsed_lease_and_an_unconfirmed_read_do_not_close_the_shard() {
     let mut led = led().await;
-    assert_eq!(led.engine.open_term(&shard(0)), Some(led.term));
-    assert_eq!(led.engine.confirm_read(&shard(0), led.term).await, Ok(()));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .open_term(),
+        Some(led.term)
+    );
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .confirm_read(led.term)
+            .await,
+        Ok(())
+    );
     let follower = led.followers().next().expect("a follower");
     let follower = RaftEngine::new(led.cluster.runtime(&follower));
     assert_eq!(
-        lost(&follower.confirm_read(&shard(0), led.term).await),
+        lost(
+            &follower
+                .shard(&shard(0))
+                .expect("a member here")
+                .confirm_read(led.term)
+                .await
+        ),
         "this broker does not have the shard open"
     );
 
@@ -1275,13 +1383,29 @@ async fn a_lapsed_lease_and_an_unconfirmed_read_do_not_close_the_shard() {
         producer: None,
         publisher: None,
     };
-    let refused = led.engine.propose(&shard(0), batch).await;
+    let refused = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch)
+        .await;
     assert_eq!(
         lost(&refused.map(|_| ())),
         "no majority has answered this leader lately, so nothing was written"
     );
-    assert!(led.engine.admit_local_ack(&shard(0), led.term).is_err());
-    let unconfirmed = led.engine.confirm_read(&shard(0), led.term).await;
+    assert!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .is_err()
+    );
+    let unconfirmed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .confirm_read(led.term)
+        .await;
     assert!(
         matches!(unconfirmed, Err(CommitError::TimedOut { what: "read", .. })),
         "{unconfirmed:?}"
@@ -1309,7 +1433,12 @@ async fn an_unanswered_read_on_a_lapsed_lease_is_refused_promptly() {
     // Past openraft's lease, so a read round answers that it lapsed.
     tokio::time::sleep(election_max + Duration::from_millis(100)).await;
     let started = tokio::time::Instant::now();
-    let unconfirmed = led.engine.confirm_read(&shard(0), led.term).await;
+    let unconfirmed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .confirm_read(led.term)
+        .await;
     let took = started.elapsed();
     assert!(
         matches!(unconfirmed, Err(CommitError::TimedOut { what: "read", .. })),
@@ -1339,7 +1468,13 @@ async fn a_leader_inside_its_lease_passes_the_read_barrier_with_no_round() {
     let group = runtime.group(&shard(0)).expect("group");
     let mut leased = false;
     for _ in 0..50 {
-        if led.engine.admit_local_ack(&shard(0), led.term).is_ok() {
+        if led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .is_ok()
+        {
             assert_eq!(runtime.read_barrier(&shard(0)).await, Ok(()));
             leased = group.lease_reads.load(Relaxed) > 0;
             if leased {
@@ -1370,7 +1505,13 @@ async fn a_read_after_a_lease_answer_waits_for_that_entry() {
     let group = runtime.group(&shard(0)).expect("group");
     let mut leased = false;
     for _ in 0..50 {
-        if led.engine.admit_local_ack(&shard(0), led.term).is_ok() {
+        if led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .is_ok()
+        {
             leased = true;
             break;
         }
@@ -1389,7 +1530,12 @@ async fn a_read_after_a_lease_answer_waits_for_that_entry() {
         .expect("answered on the lease");
     assert!(runtime.read_barrier(&shard(0)).await.is_err());
     assert!(
-        led.engine.confirm_read(&shard(0), led.term).await.is_err(),
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .confirm_read(led.term)
+            .await
+            .is_err(),
         "a confirmed read must wait for the answered entry too"
     );
     led.cluster.stop().await;
@@ -1405,12 +1551,23 @@ async fn a_lease_answer_is_marked_at_its_entry_and_read_at_its_offset() {
     let runtime = led.cluster.runtime(&led.leader.broker);
     let group = runtime.group(&shard(0)).expect("group");
     let written = led.propose(1).await;
-    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     committed.expect("committed");
     let index = written.index.expect("a proposed write names its entry");
     let mut leased = false;
     for _ in 0..50 {
-        if led.engine.admit_local_ack(&shard(0), led.term).is_ok() {
+        if led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .is_ok()
+        {
             leased = true;
             break;
         }
@@ -1455,20 +1612,30 @@ async fn a_lease_answer_is_marked_at_its_entry_and_read_at_its_offset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_from_before_the_shard_was_opened_again_is_not_confirmed() {
     let mut led = led().await;
-    let read_in = led.engine.open_term(&shard(0)).expect("open");
+    let read_in = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .open_term()
+        .expect("open");
 
     let old = led.leader.broker.to_string();
     led.cluster.net.muted.lock().insert(old.clone());
     *led.cluster.net.cut.lock() = HashSet::from([old.clone()]);
     let missed = led.cluster.write(0, b"missed by the read").await;
     led.heal();
-    eventually(|| (led.engine.read_bound(&shard(0)).ok()? > missed).then_some(())).await;
+    eventually(|| (led.engine.shard(&shard(0))?.read_bound() > missed).then_some(())).await;
 
     // Stand until this broker has the shard open again, in a later term.
     let member = led.cluster.runtime(&old).group(&shard(0)).expect("group");
     let deadline = tokio::time::Instant::now() + PATIENCE;
     let again = loop {
-        match led.engine.open_term(&shard(0)) {
+        match led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .open_term()
+        {
             Some(term) if term > read_in => break term,
             _ => assert!(tokio::time::Instant::now() < deadline, "never led again"),
         }
@@ -1477,14 +1644,37 @@ async fn a_read_from_before_the_shard_was_opened_again_is_not_confirmed() {
     };
 
     assert_eq!(
-        lost(&led.engine.confirm_read(&shard(0), read_in).await),
+        lost(
+            &led.engine
+                .shard(&shard(0))
+                .expect("a member here")
+                .confirm_read(read_in)
+                .await
+        ),
         "the shard was opened again after the read began"
     );
     // A read that begins now is confirmed, unless the term moved again.
-    if led.engine.open_term(&shard(0)) == Some(again) {
-        let confirmed = led.engine.confirm_read(&shard(0), again).await;
+    if led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .open_term()
+        == Some(again)
+    {
+        let confirmed = led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .confirm_read(again)
+            .await;
         assert!(
-            confirmed.is_ok() || led.engine.open_term(&shard(0)) != Some(again),
+            confirmed.is_ok()
+                || led
+                    .engine
+                    .shard(&shard(0))
+                    .expect("a member here")
+                    .open_term()
+                    != Some(again),
             "{confirmed:?}"
         );
     }
@@ -1511,13 +1701,17 @@ async fn a_term_closed_before_it_opened_is_not_waited_on() {
     let elected = eventually(|| leads(&cluster)).await;
     let runtime = cluster.runtime(&elected.member.broker);
     let engine = RaftEngine::new(runtime.clone());
-    let closed = engine.transfer_starting(&shard(0)).await;
+    let closed = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .transfer_starting()
+        .await;
     assert_eq!(closed, Some(elected.term));
 
     cluster.net.lose_appends.store(false, Relaxed);
     let applied = |term: u64| {
         let status = runtime.status(&shard(0))?;
-        let bound = engine.read_bound(&shard(0)).ok()?;
+        let bound = engine.shard(&shard(0))?.read_bound();
         (bound > 1 && status.term == term).then_some(status)
     };
     eventually(|| applied(elected.term)).await;
@@ -1529,7 +1723,10 @@ async fn a_term_closed_before_it_opened_is_not_waited_on() {
     let status = runtime.status(&shard(0)).expect("status");
     assert_eq!((status.role, status.term), (Role::Leader, elected.term));
     assert_eq!(hosts[&*elected.member.broker].all(), []);
-    assert_eq!(engine.open_term(&shard(0)), None);
+    assert_eq!(
+        engine.shard(&shard(0)).expect("a member here").open_term(),
+        None
+    );
     cluster.stop().await;
 }
 
@@ -1916,11 +2113,16 @@ async fn propose_at(engine: &RaftEngine, at: u64, records: usize) -> Written {
         commit: false,
         records: vec![record; records],
         ack: AckAt::Flushed,
-        term: engine.open_term(&shard(0)),
+        term: engine.shard(&shard(0)).expect("a member here").open_term(),
         producer: None,
         publisher: None,
     };
-    engine.propose(&shard(0), batch).await.expect("written")
+    engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch)
+        .await
+        .expect("written")
 }
 
 /// Wait until `broker` has applied everything below `end`.
@@ -1963,7 +2165,7 @@ async fn a_leader_change_that_cuts_a_batch_leaves_no_bound_inside_it() {
     let next = led.cluster.elected(0).await;
     assert_ne!(next, led.leader);
     let engine = RaftEngine::new(led.cluster.runtime(&next.broker));
-    eventually(|| (engine.read_bound(&shard(0)).ok()? > at + 2).then_some(())).await;
+    eventually(|| (engine.shard(&shard(0))?.read_bound() > at + 2).then_some(())).await;
     let group = led.cluster.runtime(&next.broker).group(&shard(0));
     let claim = group.expect("group").claim_skips();
     let first = led.cluster.write(0, b"after").await;
@@ -2016,13 +2218,30 @@ async fn a_lapsed_lease_mid_batch_keeps_readers_out_of_it() {
         status.leader.is_none().then_some(())
     })
     .await;
-    assert_eq!(led.engine.read_bound(&shard(0)), Ok(at));
-    let unconfirmed = led.engine.confirm_read(&shard(0), led.term).await;
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .read_bound(),
+        at
+    );
+    let unconfirmed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .confirm_read(led.term)
+        .await;
     assert!(
         matches!(unconfirmed, Err(CommitError::TimedOut { what: "read", .. })),
         "{unconfirmed:?}"
     );
-    assert_eq!(led.engine.read_bound(&shard(0)), Ok(at));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .read_bound(),
+        at
+    );
 
     // Healed, the followers have heard no leader for longer than an
     // election timeout and neither holds the last piece, so either may win
@@ -2052,7 +2271,11 @@ async fn a_lapsed_lease_mid_batch_keeps_readers_out_of_it() {
     .await;
     led.cluster.net.lose_appends.store(false, Relaxed);
     assert_eq!(
-        led.engine.await_commit(&shard(0), written, PATIENCE).await,
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(written, PATIENCE)
+            .await,
         Ok(())
     );
     led.cluster.net.unheard_candidates.lock().clear();

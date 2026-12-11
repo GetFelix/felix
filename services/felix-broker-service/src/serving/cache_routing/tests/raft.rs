@@ -257,14 +257,12 @@ async fn a_plain_delete_is_not_starved_by_writes_to_its_key() {
         ttl: None,
         condition: felix_replication::raft::CacheCondition::None,
     };
-    raft.write_cache(&key, put(), None, TIMEOUT)
-        .await
-        .expect("put");
+    raft.write_cache(put(), None, TIMEOUT).await.expect("put");
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writers: Vec<_> = (0..4)
         .map(|_| {
-            let (raft, key, stop) = (raft.clone(), key.clone(), std::sync::Arc::clone(&stop));
+            let (raft, stop) = (raft.clone(), std::sync::Arc::clone(&stop));
             tokio::spawn(async move {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let op = felix_replication::raft::CacheOp::Put {
@@ -273,22 +271,15 @@ async fn a_plain_delete_is_not_starved_by_writes_to_its_key() {
                         ttl: None,
                         condition: felix_replication::raft::CacheCondition::None,
                     };
-                    raft.write_cache(&key, op, None, TIMEOUT)
-                        .await
-                        .expect("put");
+                    raft.write_cache(op, None, TIMEOUT).await.expect("put");
                     tokio::task::yield_now().await;
                 }
             })
         })
         .collect();
-    let removed = crate::serving::cache_routing::raft::delete_within(
-        &raft,
-        &key,
-        "k",
-        0,
-        Duration::from_secs(2),
-    )
-    .await;
+    let removed =
+        crate::serving::cache_routing::raft::delete_within(&raft, "k", 0, Duration::from_secs(2))
+            .await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for writer in writers {
         writer.await.expect("writer");

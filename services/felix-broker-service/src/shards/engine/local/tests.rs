@@ -66,7 +66,7 @@ fn a_standalone_broker_has_nothing_to_wait_for() {
     let local = standalone();
     let key = key();
     assert_eq!(
-        local.await_commit(ConsistencyLevel::Quorum, Some(&key), Some((0, 0))),
+        local.check_acknowledgeable(ConsistencyLevel::Quorum, Some(&key), Some((0, 0))),
         Ok(())
     );
     assert_eq!(local.read_bound(QUORUM, &key), Ok(None));
@@ -81,7 +81,7 @@ fn an_owner_without_followers_is_unbounded() {
     let local = Local::new(Some(Serving::owner()));
     let key = key();
     assert_eq!(
-        local.await_commit(ConsistencyLevel::Quorum, Some(&key), Some((0, 4))),
+        local.check_acknowledgeable(ConsistencyLevel::Quorum, Some(&key), Some((0, 4))),
         Ok(())
     );
     assert_eq!(local.read_bound(QUORUM, &key), Ok(None));
@@ -97,7 +97,7 @@ fn a_shard_not_served_here_is_refused() {
     let local = Local::new(Some(serving));
     let key = key();
     assert_eq!(
-        local.await_commit(ConsistencyLevel::Quorum, Some(&key), Some((0, 0))),
+        local.check_acknowledgeable(ConsistencyLevel::Quorum, Some(&key), Some((0, 0))),
         Err(CommitError::LeadershipLost {
             what: "batch",
             detail: "shard ownership changed",
@@ -116,11 +116,11 @@ fn leader_streams_and_publishes_without_offsets_wait_for_nothing() {
     let local = Local::new(Some(serving));
     let key = key();
     assert_eq!(
-        local.await_commit(ConsistencyLevel::Leader, Some(&key), Some((0, 0))),
+        local.check_acknowledgeable(ConsistencyLevel::Leader, Some(&key), Some((0, 0))),
         Ok(())
     );
     assert_eq!(
-        local.await_commit(ConsistencyLevel::Quorum, Some(&key), None),
+        local.check_acknowledgeable(ConsistencyLevel::Quorum, Some(&key), None),
         Ok(())
     );
     assert_eq!(
@@ -159,7 +159,7 @@ fn a_replicated_shard_is_never_acknowledged() {
     let local = Local::new(Some(Arc::clone(&serving)));
     let key = key();
     assert!(matches!(
-        local.await_commit(ConsistencyLevel::Quorum, Some(&key), Some((0, 0))),
+        local.check_acknowledgeable(ConsistencyLevel::Quorum, Some(&key), Some((0, 0))),
         Err(CommitError::LeadershipLost { what: "batch", .. })
     ));
     assert_eq!(local.read_bound(QUORUM, &key), Err(Unreadable::Settling));

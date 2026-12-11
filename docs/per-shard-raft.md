@@ -232,15 +232,16 @@ answered, so a held root does not keep the broker from serving its other
 shards. Until the root passes, no Raft member opens, a request for a Raft
 shard placed here is answered "not ready", and the log says once why the
 root is held. When it passes, the routing feed is woken and the members
-open. They also wait for the broker's registration to say which fleet
-features are enabled, because a member reads `raft_written_commit` (its
-fsync mode) and `raft_alone_reform` once, at its open. Opened before the
+open. They also wait for the broker's registration to say whether
+`raft_written_commit` is enabled, because a member reads it (its fsync
+mode) once, at its open; `raft_alone_reform`, read there too, is in the 0.8
+baseline, which a broker uses from its own start. Opened before the
 answer, a member on a relaxed broker would fsync on commit until it next
-opened. A start from the saved view whose features already decide both
-does not wait, nor does a standalone broker, which is its own fleet, nor a
-start whose members vote before the restore check (below). If no answer
-comes within 10 s, the members open on what is known, the strict side of
-both, and the log says so. A broker that started from its saved
+opened. A start from the saved view that already has the written commit
+enabled does not wait, nor does a standalone broker, which is its own
+fleet, nor a start whose members vote before the restore check (below). If
+no answer comes within 10 s, the members open on what is known, the strict
+mode, and the log says so. A broker that started from its saved
 control-plane view, with the control plane down, has not had its restore
 check answered yet. The unified fence is always on, so its Raft
 members wait for the control plane too, even with a witness: a restarted broker counts for nothing until the
@@ -2023,7 +2024,7 @@ append would cut the record from the follower: an acknowledged record lost
 with no crash at all.
 
 A follower's answer to an append comes after its fsync, so its written
-position travels in a message of its own (`raft::RaftEngine::await_quorum_ack`,
+position travels in a message of its own (`raft::RaftShard::await_quorum_ack`,
 `crates/server/felix-replication/src/raft/written.rs`):
 
 1. A leader's append that carries entries asks the follower for a report.
@@ -2164,13 +2165,15 @@ future. A publisher that goes away cannot leave a batch half proposed, and
 the batch behind it keeps its place. The outcome is unknown to that
 publisher, as today.
 
-**`propose` as built** (`raft::RaftEngine::propose`, in
-`crates/server/felix-replication/src/raft/propose.rs`). It is on the Raft
-engine only, like `await_commit`, `read_bound` and `confirm_read`. There is
-no `impl Engine for RaftEngine`. The broker's `StreamEngine` dispatches by
-shard: a shard this broker holds a Raft member of goes to the Raft engine,
-and every other `Engine` call is answered from how this broker serves the
-shard (an in-memory shard, or a standalone broker without durable storage).
+**`propose` as built** (`raft::RaftShard::propose`, in
+`crates/server/felix-replication/src/raft/propose.rs`). It is on the
+shard's `RaftShard`, like `await_commit`, `read_bound` and `confirm_read`:
+`RaftEngine::shard` looks the shard's group up once, and every write and
+read of it goes through that handle. The broker's `StreamEngine` dispatches
+by shard: a shard this broker holds a Raft member of goes through its
+`RaftShard`, and every other call is answered from how this broker serves
+the shard (an in-memory shard, or a standalone broker without durable
+storage).
 
 A batch is a list of records, where its acknowledgement waits (`Written`
 or `Flushed`), and the term its caller was admitted at, if it names one.
@@ -2252,8 +2255,8 @@ prefix of the call. openraft answers each discarded record with
 `LogEntryDiscarded`. The publisher is told only some of the batch was
 written, which is an unknown outcome like any other: the written records
 may commit. Only the broker core learns where the last of
-them ends: `RaftEngine::publish` hands it to the broker to move the stream's
-offsets, and the publisher gets the bare error, as a `RaftEngine::propose`
+them ends: `RaftShard::publish` hands it to the broker to move the stream's
+offsets, and the publisher gets the bare error, as a `RaftShard::propose`
 caller does. The batch is not delivered live on the leader, whose
 subscribers see its offsets as a drop. The stream's offsets move past the
 written records that are already committed, so a reader resuming at one
@@ -2335,7 +2338,7 @@ openraft's answer.
 
 After `propose` returns, a `Leader` write is acknowledged at once if
 `admit_local_ack` passes and waits for commit if it does not. See
-"Acknowledging a write". `RaftEngine::publish` asks that check for a
+"Acknowledging a write". `RaftShard::publish` asks that check for a
 `Leader` stream and answers the publisher when it passes.
 
 An answer given on the lease is given before the commit outcome is known.
@@ -2924,7 +2927,7 @@ open:
   moves both back. The publish path that waits on them is #2233.
 - A command may carry a `WrittenToken`. The leader's `append` resolves it
   with the record's index and term once the record is written.
-  `RaftEngine::propose` sets them ("Writing through openraft").
+  `RaftShard::propose` sets them ("Writing through openraft").
 - `report_to(serving, fence)` names who is told when a shard opens and
   closes here ("When a leader opens"). It is called once, before the first
   `open`.
@@ -3438,7 +3441,7 @@ then it is committed. It calls `deposed(shard, term)`, once, for a term it
 opened, when openraft no longer names this member the leader of that term,
 or when the group has stopped. A storage error stops the group.
 
-`RaftEngine::transfer(shard, to)` is the one way a transfer is asked for.
+`RaftShard::transfer(to)` is the one way a transfer is asked for.
 It calls `transfer_starting(shard)` and then asks openraft. That call asks
 the group's core which term this member leads, not the metrics, which can
 trail an election. When it returns, the lease for that term is given up
@@ -3550,7 +3553,7 @@ A `Quorum` write is acknowledged when `await_commit` returns: the commit
 index has passed it and the entry there has the term it was written at. On
 a `Periodic` stream it is acknowledged earlier if a majority has written
 it: `await_quorum_ack` is `await_commit` raced with the written count
-("Two signals from one append"). `RaftEngine::publish` does this for a
+("Two signals from one append"). `RaftShard::publish` does this for a
 `Quorum` stream that is not fsynced on commit (`AnswerAt::Majority`): the
 publisher is answered at the first of the two, and subscribers still get the
 batch at its commit. The early answer is paced like a `Leader` one ("A
@@ -3586,7 +3589,7 @@ term on each report.
 > `a_periodic_quorum_stream_is_answered_on_a_written_majority` and
 > `a_quorum_stream_fsynced_on_commit_is_not_answered_on_a_written_majority`.
 
-**`await_commit` as built** (`RaftEngine::await_commit`, in
+**`await_commit` as built** (`RaftShard::await_commit`, in
 `crates/server/felix-replication/src/raft/commit.rs`). It takes the
 `Written` that `propose` returned and waits on the commit table ("Reads")
 until the record's offset is applied. Then it checks the term of the entry
@@ -3686,11 +3689,11 @@ membership is argued here and tested, not modelled.
 > `a_sole_voter_loses_its_lease_when_it_appends_a_second_voter` and
 > `a_sole_voter_loses_its_lease_on_a_direct_change_to_two_voters`.
 
-`RaftEngine::await_ack(shard, written, timeout)` is the acknowledgement of
+`RaftShard::await_ack(written, timeout)` is the acknowledgement of
 a `Leader` write: it returns at once when the check passes, and otherwise
 when the write is committed.
 
-`RaftEngine::publish` makes the same decision for a `Leader` stream
+`RaftShard::publish` makes the same decision for a `Leader` stream
 (`AnswerAt::Lease`). Once `propose` has returned, so the batch is on this
 leader's log as far as the stream's fsync policy asks, and written under
 the term the publish was routed at, it asks `admit_local_ack` once. If the
@@ -4050,7 +4053,7 @@ table the commit hold already waits on.
 last entry, and where each recent term starts) once per run of applied
 entries, into a watch channel: the commit table. openraft's metrics change on
 every heartbeat answer and would wake every waiter. An entry is applied only
-after it commits, so `RaftEngine::read_bound`, the last applied index plus
+after it commits, so `RaftShard::read_bound`, the last applied index plus
 one, can trail the commit index and never passes it, on a follower too.
 Inside a conditional batch the bound stays at the batch's first piece
 ("Conditional publishes"); waits on an applied index use the index itself.
@@ -4066,8 +4069,8 @@ just after a bound can show a lower commit index: a late report, not a bound
 past the commit index.
 
 `confirm_read` is a read-index round (`Raft::get_read_log_id` with
-`ReadPolicy::ReadIndex`). A reader takes `RaftEngine::open_term`, calls
-`RaftEngine::confirm_read` with that term, then takes its value. The read is
+`ReadPolicy::ReadIndex`). A reader takes `RaftShard::open_term`, calls
+`RaftShard::confirm_read` with that term, then takes its value. The read is
 confirmed only if the shard is still open in that term, the round's answer
 is for it, this broker has applied the read index before the same deadline,
 and the shard is still open in that term after the apply: a broker deposed
@@ -4166,7 +4169,7 @@ sequenceDiagram
     B->>S: one shared envelope of the publisher's bytes
 ```
 
-**As built.** `RaftEngine::publish` hands a batch to
+**As built.** `RaftShard::publish` hands a batch to
 `Broker::propose_publish`. The broker takes the batch's place in the
 stream's hand-over order and calls `propose` while it holds that place, so
 the order of hand-overs is the order openraft gives out indexes. The batch
@@ -4245,7 +4248,7 @@ been had it waited for the write.
   `RaftReads`). On a follower that bound is what the follower has applied,
   so its readers stop there. A failed flush that poisons the local log
   bounds them too, and until `RaftReads` is installed they see nothing.
-- `RaftEngine::follow_commits` kicks the stream each time the commit index
+- `RaftShard::follow_commits` kicks the stream each time the commit index
   moves here. Held batches the bound now covers are released, and readers
   waiting at the bound for the log look again.
 - On a broker that does not lead, the same kick makes the stream deliver
@@ -4621,7 +4624,7 @@ never ends a subscriber of the new term.
 
 Consumer-group operations on a Raft shard go to the shard's own groups
 ("Consumer groups", below), and are refused by name until the fleet
-finalizes `raft_consumer_groups`, as a new cluster does. A head trim and an atomic commit
+finalizes `raft_consumer_groups`, as every 0.8 cluster does. A head trim and an atomic commit
 go to the shard's engine ("Head trims" and "Atomic commits", above).
 
 > `services/felix-broker-service/src/serving/quic/streams/tests/raft_groups.rs`,
@@ -5010,7 +5013,7 @@ of a record off its offset, logging an error and counting it in
 zero. Followers copy what the leader stored.
 
 A conditional publish may carry several records. A cluster takes such a
-batch once its fleet finalizes `raft_conditional_batches`, as a new cluster
+batch once its fleet finalizes `raft_conditional_batches`, as every 0.8 cluster
 does; until then it is refused by name. A lone broker takes it from the
 start. Each record of such a batch is its own entry, a
 conditional piece that names its place in the batch, and the leader keeps a
@@ -7170,7 +7173,7 @@ A cache shard's group has one log holding puts, deletes and counter deltas
 `FelixRaftCache.tla` checks these rules (`docs/formal/README.md`, "Raft
 cache state machine").
 
-The broker hands a cache shard's writes to `RaftEngine::write_cache` and
+The broker hands a cache shard's writes to `RaftShard::write_cache` and
 its reads to `cache_read` and `counter_read`. A write either carries the
 client's producer id and sequence, and is applied once across retries and
 leader changes, or carries none. A write with none gets a producer id the
@@ -7865,8 +7868,9 @@ broker append at an old term lands after the vote for a newer one.
 > **Built, on in a new cluster.** Every build reports the fleet
 > feature `raft_written_commit` and a new cluster finalizes it, so a relaxed
 > broker's Raft logs count an entry once it is written and fsync on the
-> broker's own schedule. A cluster that has not finalized it keeps
-> fsyncing on commit. Reservations are taken in every fsync
+> broker's own schedule. A cluster that has not finalized it, such as one
+> restored from a backup, keeps fsyncing on commit until an operator
+> finalizes it. Reservations are taken in every fsync
 > mode with no gate. "What is built" lists the parts, and "Why it can be on before
 > the re-form" says why it did not wait for the re-form command.
 

@@ -282,7 +282,13 @@ async fn a_paced_leader_spreads_the_wait_and_keeps_answering() {
                         publisher: None,
                     };
                     let asked = Instant::now();
-                    let written = tokio::time::timeout(PATIENCE, engine.propose(&shard(0), batch));
+                    let written = tokio::time::timeout(
+                        PATIENCE,
+                        engine
+                            .shard(&shard(0))
+                            .expect("a member here")
+                            .propose(batch),
+                    );
                     written.await.expect("in time").expect("written");
                     longest = longest.max(asked.elapsed());
                 }

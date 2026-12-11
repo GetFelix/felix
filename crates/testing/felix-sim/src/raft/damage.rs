@@ -146,26 +146,25 @@ async fn purge_every_member(sim: &Arc<Sim>) -> u64 {
         );
     }
     let at = sim.at(leader);
-    let tail = at.engine.read_bound(&shard).expect("a read bound");
+    let raft = at.engine.shard(&shard).expect("a member here");
+    let tail = raft.read_bound();
     let floor = tail - 5;
-    at.engine
-        .trim_at(
-            &at.broker,
-            &at.streams[0],
-            &shard,
-            at.engine.open_term(&shard),
-            floor,
-            tail,
-            Bytes::from_static(b"damage"),
-            AckAt::Flushed,
-            ANSWER * 5,
-        )
-        .await
-        .expect("the trim is proposed")
-        .complete()
-        .await
-        .map_err(|_| "the trim failed")
-        .unwrap();
+    raft.trim_at(
+        &at.broker,
+        &at.streams[0],
+        raft.open_term(),
+        floor,
+        tail,
+        Bytes::from_static(b"damage"),
+        AckAt::Flushed,
+        ANSWER * 5,
+    )
+    .await
+    .expect("the trim is proposed")
+    .complete()
+    .await
+    .map_err(|_| "the trim failed")
+    .unwrap();
     for member in 0..sim.members.len() {
         let log = sim.at(member).logs[0].clone();
         wait_for("the trim to apply", || {
