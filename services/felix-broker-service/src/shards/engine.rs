@@ -6,7 +6,6 @@ use std::time::Duration;
 use felix_replication::engine::{CommitError, Unreadable};
 
 use super::ShardKey;
-use super::lifecycle::fence::{self, Fenced};
 use super::routing::IngressRouter;
 
 mod local;
@@ -390,10 +389,8 @@ impl StreamEngine {
     /// write's fanout is done, so subscribers see writes in log order, and
     /// pass the answer through [`MemoryTurn::answer`].
     ///
-    /// A broker with no Raft engine has no memory groups, and neither has a
-    /// standalone one for a write that names no shard (its stream has no
-    /// group here): there is nothing to pass and this is `Ok`. Anywhere else
-    /// a shard with no group here is refused.
+    /// A write with no memory group here is refused, so nothing is acked
+    /// outside a group's order and lease check.
     pub(crate) async fn write_in_memory(
         &self,
         shard: Option<&ShardKey>,
@@ -401,42 +398,43 @@ impl StreamEngine {
         payloads: &[bytes::Bytes],
         headers: Option<&[Option<bytes::Bytes>]>,
     ) -> Result<MemoryTurn, CommitError> {
-        if let Some(raft) = self.raft.get()
-            && (self.serving().is_some() || shard.is_some())
-        {
-            let Some(shard) = shard else {
-                return Err(CommitError::NotAppended {
-                    what: "write",
-                    detail: "the write names no shard",
-                });
-            };
-            // Nothing reads these records back, so they carry no time.
-            let timestamp_micros = 0;
-            let mut headers = headers.into_iter().flatten();
-            let records = payloads
-                .iter()
-                .map(|payload| felix_replication::raft::Record {
-                    timestamp_micros,
-                    payload: payload.clone(),
-                    headers: headers.next().cloned().flatten(),
-                })
-                .collect();
-            if raft.memory().serves(shard) {
-                let write = raft
-                    .runtime()
-                    .write_memory_in_order(shard, generation, records)
-                    .await?;
-                return Ok(MemoryTurn { write: Some(write) });
-            }
-            // Not served here: never opened, or its group is closing, and a
-            // write that slipped in would bypass the order and the close's
-            // wait. Nothing is appended.
+        let Some(raft) = self.raft.get() else {
             return Err(CommitError::NotAppended {
                 what: "write",
-                detail: "no memory group serves the shard here",
+                detail: "this broker runs no memory groups",
             });
+        };
+        let Some(shard) = shard else {
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "the write names no shard",
+            });
+        };
+        // Nothing reads these records back, so they carry no time.
+        let timestamp_micros = 0;
+        let mut headers = headers.into_iter().flatten();
+        let records = payloads
+            .iter()
+            .map(|payload| felix_replication::raft::Record {
+                timestamp_micros,
+                payload: payload.clone(),
+                headers: headers.next().cloned().flatten(),
+            })
+            .collect();
+        if raft.memory().serves(shard) {
+            let write = raft
+                .runtime()
+                .write_memory_in_order(shard, generation, records)
+                .await?;
+            return Ok(MemoryTurn { write });
         }
-        Ok(MemoryTurn::fenced())
+        // Not served here: never opened, or its group is closing, and a
+        // write that slipped in would bypass the order and the close's
+        // wait. Nothing is appended.
+        Err(CommitError::NotAppended {
+            what: "write",
+            detail: "no memory group serves the shard here",
+        })
     }
 
     /// Whether this broker runs stream shards on Raft groups. Another
@@ -936,45 +934,20 @@ fn stream_key(tenant_id: &str, namespace: &str, stream: &str, shard: u32) -> Sha
 /// [`StreamEngine::write_in_memory`].
 #[must_use = "held until the write's fanout is done"]
 pub(crate) struct MemoryTurn {
-    /// Set when the Raft engine serves the shard: the group's write order,
-    /// and the check its answer must pass.
-    write: Option<felix_replication::raft::MemoryWrite>,
+    /// The group's write order, and the check its answer must pass.
+    write: felix_replication::raft::MemoryWrite,
 }
 
 impl MemoryTurn {
-    /// A write with no memory group to pass: on a broker without the Raft
-    /// engine, or a standalone one whose stream has no group.
-    fn fenced() -> Self {
-        Self { write: None }
+    /// `result`, refused if the memory group can no longer stand behind the
+    /// answer (the broker's lease lapsed or the group moved on).
+    pub(crate) fn answer<T, E: From<CommitError>>(&self, result: Result<T, E>) -> Result<T, E> {
+        result.and_then(|value| self.write.answer().map(|()| value).map_err(E::from))
     }
 
-    /// Whether the Raft engine serves the shard, so the group, not the
-    /// fence, gates the write.
-    pub(crate) fn on_engine(&self) -> bool {
-        self.write.is_some()
-    }
-
-    /// `result`, checked right before the answer goes out: by the memory
-    /// group when the engine serves the shard, by the fence otherwise (see
-    /// [`fence::answer`]).
-    pub(crate) fn answer<T, E: From<Fenced> + From<CommitError>>(
-        &self,
-        ingress: Option<&IngressRouter>,
-        key: Option<&ShardKey>,
-        result: Result<T, E>,
-    ) -> Result<T, E> {
-        if let Some(write) = &self.write {
-            return result.and_then(|value| write.answer().map(|()| value).map_err(E::from));
-        }
-        fence::answer(ingress, key, result)
-    }
-
-    /// The lease check a path makes before it answers: the memory group's
-    /// answer check when the engine serves the shard.
-    pub(crate) fn answer_lease(&self, ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
-        if let Some(write) = &self.write {
-            return write.answer();
-        }
-        fence::answer_lease(ingress)
+    /// The memory group's answer check alone, for a path that answers
+    /// without a result to pass through [`Self::answer`].
+    pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
+        self.write.answer()
     }
 }

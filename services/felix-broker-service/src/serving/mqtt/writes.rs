@@ -404,8 +404,8 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             Dispatch::Unavailable(_) if on_raft => return Sent::Leaderless,
             Dispatch::Unavailable(_) => return Sent::Refused(Refusal::NotOwner),
         };
-        // Held through the fanout and asked before the answer, when the Raft
-        // engine serves the shard in memory.
+        // Held through the fanout and asked before the answer, for an
+        // in-memory stream.
         let mut turn = None;
         if !handle.is_durable() {
             match self
@@ -413,7 +413,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 .write_in_memory(Some(key), generation, payloads, Some(headers))
                 .await
             {
-                Ok(written) => turn = Some(written).filter(|turn| turn.on_engine()),
+                Ok(written) => turn = Some(written),
                 Err(CommitError::NotAppended { .. }) => return Sent::Refused(Refusal::NotOwner),
                 // In the memory group but not acknowledged: the same sequence
                 // sent again is settled by whoever owns the shard then.
@@ -466,10 +466,10 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 };
             }
         }
-        // On the engine the group's answer check covers both reads below:
-        // its lease, and a close that began since the write came in.
+        // The memory group's answer check covers both reads below: its
+        // lease, and a close that began since the write came in.
         if let Some(turn) = turn {
-            return match turn.answer_lease(ingress) {
+            return match turn.answer_lease() {
                 Ok(()) => Sent::Written,
                 Err(_) => Sent::Unanswered("memory_group_unanswered"),
             };

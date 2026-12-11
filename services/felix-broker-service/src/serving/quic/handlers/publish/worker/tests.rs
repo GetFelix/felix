@@ -207,18 +207,10 @@ async fn subscribers_drain_between_an_executors_queued_publishes() -> Result<()>
 /// is what the shutdown drain relies on for publishes acknowledged on enqueue.
 #[tokio::test]
 async fn the_tracker_waits_for_queued_publishes_and_their_completions() -> Result<()> {
-    use felix_broker::{DurableStorage, StreamMetadata};
-    use felix_storage::log::{FsyncMode, LogConfig};
+    use felix_broker::StreamMetadata;
 
     const JOBS: usize = 32;
-    let dir = tempfile::tempdir()?;
-    let log_config = LogConfig {
-        fsync_mode: FsyncMode::OnCommit,
-        preallocate_segments: false,
-        ..LogConfig::default()
-    };
-    let broker = Broker::new(EphemeralCache::new().into())
-        .with_durable_storage(DurableStorage::open(dir.path(), log_config)?);
+    let broker = Broker::new(EphemeralCache::new().into());
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -238,12 +230,17 @@ async fn the_tracker_waits_for_queued_publishes_and_their_completions() -> Resul
         .resolve_stream_handle("t1", "default", "orders", 0)
         .await?;
     let mut subscription = broker.subscribe("t1", "default", "orders", 0).await?;
+    let memory = crate::test_support::memory_groups::MemoryOnly::start(&broker);
+    let (shard, generation) = memory.shard("t1", "default", "orders", 0).await;
 
     let work = TaskTracker::new();
     let publish_ctx = build_tracked_publish_context(
         Arc::clone(&broker),
         &BrokerConfig::default(),
-        ClusterContext::default(),
+        ClusterContext {
+            engine: Arc::clone(&memory.engine),
+            ..ClusterContext::default()
+        },
         &work,
     );
     let scheduler = Arc::clone(&publish_ctx.scheduler);
@@ -253,8 +250,8 @@ async fn the_tracker_waits_for_queued_publishes_and_their_completions() -> Resul
                 headers: None,
                 target: PublishTarget::Resolved {
                     handle: handle.clone(),
-                    shard: None,
-                    generation: 0,
+                    shard: Some(shard.clone()),
+                    generation,
                 },
                 payloads: vec![Bytes::from_static(b"acked on enqueue")],
                 response: None,

@@ -685,99 +685,56 @@ impl LaneWork {
                 .map_err(anyhow::Error::from),
             Err(refused) => Err(refused.into()),
         };
-        let published = match entered {
-            Err(refused) => Err(refused),
-            // On the engine a write is answered once it is in the group's
-            // log, at either consistency level.
-            Ok(turn)
-                if handle.consistency() != felix_broker::ConsistencyLevel::Quorum
-                    || turn.on_engine() =>
-            {
-                // Answered before the fanout, as a durable publish is. The
-                // lane and the group's turn are held until the fanout is
-                // done: they keep an in-memory stream's deliveries in
-                // publish order.
-                let response = job.response;
-                let acked_on_enqueue = job.acked_on_enqueue;
-                let ingress = self.ingress.as_deref();
-                let turn_ref = &turn;
-                let answer = |published: felix_broker::Result<felix_broker::PublishOutcome>| {
-                    let result = published
-                        .map(|outcome| first_offset(&outcome))
-                        .map_err(Into::into);
-                    let result = turn_ref.answer(ingress, shard.as_ref(), result);
-                    settle(response, acked_on_enqueue, shard.as_ref(), result);
-                };
-                match self
-                    .broker
-                    .claim_publish(
-                        handle,
-                        &job.payloads,
-                        job.publisher.as_ref(),
-                        job.headers.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(claimed) => {
-                        self.broker
-                            .complete_publish_answering(claimed, answer)
-                            .await;
-                    }
-                    Err(err) => answer(Err(err)),
-                }
-                drop(turn);
+        let turn = match entered {
+            Ok(turn) => turn,
+            Err(refused) => {
                 drop(lane);
+                settle(
+                    job.response,
+                    job.acked_on_enqueue,
+                    shard.as_ref(),
+                    Err(refused),
+                );
                 return;
             }
-            Ok(_turn) => {
-                let published = self
-                    .broker
-                    .publish_batch_with_outcome(
-                        handle,
-                        &job.payloads,
-                        job.publisher.as_ref(),
-                        job.headers.as_deref(),
-                    )
-                    .await;
-                published.map_err(anyhow::Error::from)
-            }
         };
-        drop(lane);
-        match published {
-            Ok(outcome) if handle.consistency() == felix_broker::ConsistencyLevel::Quorum => {
-                let handle = handle.clone();
-                let shard = shard.clone();
-                let engine = Arc::clone(&self.engine);
-                let quorum_timeout = self.quorum_timeout;
-                let generation = *generation;
-                let ingress = self.ingress.clone();
-                self.work.spawn(async move {
-                    let result = engine
-                        .await_commit(
-                            &handle,
-                            shard.as_ref(),
-                            &outcome,
-                            generation,
-                            quorum_timeout,
-                        )
-                        .await
-                        .map(|()| first_offset(&outcome));
-                    let result = fence::answer(ingress.as_deref(), shard.as_ref(), result);
-                    settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
-                });
-            }
-            Ok(outcome) => settle(
-                job.response,
-                job.acked_on_enqueue,
+        // Answered once it is in the group's log, at either consistency
+        // level, and before the fanout, as a durable publish is. The lane and
+        // the group's turn are held until the fanout is done: they keep an
+        // in-memory stream's deliveries in publish order.
+        let response = job.response;
+        let acked_on_enqueue = job.acked_on_enqueue;
+        let turn_ref = &turn;
+        let answer = |published: felix_broker::Result<felix_broker::PublishOutcome>| {
+            let result = published
+                .map(|outcome| first_offset(&outcome))
+                .map_err(Into::into);
+            settle(
+                response,
+                acked_on_enqueue,
                 shard.as_ref(),
-                fence::answer(
-                    self.ingress.as_deref(),
-                    shard.as_ref(),
-                    Ok(first_offset(&outcome)),
-                ),
-            ),
-            Err(err) => settle(job.response, job.acked_on_enqueue, shard.as_ref(), Err(err)),
+                turn_ref.answer(result),
+            );
+        };
+        match self
+            .broker
+            .claim_publish(
+                handle,
+                &job.payloads,
+                job.publisher.as_ref(),
+                job.headers.as_deref(),
+            )
+            .await
+        {
+            Ok(claimed) => {
+                self.broker
+                    .complete_publish_answering(claimed, answer)
+                    .await;
+            }
+            Err(err) => answer(Err(err)),
         }
+        drop(turn);
+        drop(lane);
     }
 
     async fn publish_idempotent(&self, job: PublishJob, lane: LaneGuard) {
@@ -866,7 +823,7 @@ impl LaneWork {
             Err(err) => Err(err),
         };
         let result = match &turn {
-            Some(turn) => turn.answer(self.ingress.as_deref(), shard.as_ref(), result),
+            Some(turn) => turn.answer(result),
             None => result,
         };
         drop(turn);

@@ -387,10 +387,9 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
 
   An in-memory stream's shard is a memory group, and a write holds the
   group's order from its append until its fanout is done, so every subscriber
-  sees the group's log order, on a standalone broker as in a cluster. A durable
+  sees the group's log order, on a standalone broker as in a cluster. A write
+  that finds no group for its shard is refused with nothing written. A durable
   stream's fanout happens after the commit, on the order the commit settled.
-  A broker built without the `raft` feature has no memory groups: there two
-  publishers racing on an in-memory stream can fan out in either order.
 
   There is no ordering across streams.
 

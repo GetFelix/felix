@@ -168,9 +168,6 @@ pub struct IngressRouter {
     /// the hook runs, so a hook must not call `publish` itself.
     #[cfg(test)]
     before_publish: std::sync::Mutex<Option<PublishHook>>,
-    /// Tests only: see [`Self::lapse_lease_at_answer`].
-    #[cfg(test)]
-    lapse_at_answer: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -195,8 +192,6 @@ impl IngressRouter {
             engine_shards: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_publish: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            lapse_at_answer: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -233,14 +228,6 @@ impl IngressRouter {
     /// the clock. The write may already be in the log, so the refusal
     /// reports its outcome as unknown.
     pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
-        #[cfg(test)]
-        if self
-            .lapse_at_answer
-            .load(std::sync::atomic::Ordering::SeqCst)
-            && let Some(lease) = self.lease.get()
-        {
-            lease.surrender();
-        }
         if self.lease_valid() {
             return Ok(());
         }
@@ -249,14 +236,6 @@ impl IngressRouter {
             what: "write",
             detail: "this broker's control-plane lease lapsed",
         })
-    }
-
-    /// Surrender the bound lease when the next answer reads it, so a test
-    /// can lapse it after a write is done and before it is answered.
-    #[cfg(test)]
-    pub(crate) fn lapse_lease_at_answer(&self) {
-        self.lapse_at_answer
-            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Route the shards `engine_shards` runs by what it says. Only the first

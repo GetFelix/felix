@@ -113,8 +113,7 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 (`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
 `StreamEngine::await_commit`:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:756` `await_commit` and `:857` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:248` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:814` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:458` `await_commit`
 - Kafka: `serving/kafka.rs:324` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:429` `await_commit`
@@ -1292,7 +1291,7 @@ different points after a failover.
    lease does. It is still there as a second gate. It is the time since the
    broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
    write is refused with `LeaseLapsed` when it has lapsed
-   (`shards/routing.rs:225` `lease_valid`). A read on a Raft shard
+   (`shards/routing.rs:212` `lease_valid`). A read on a Raft shard
    does not use it: the read bound is the commit index, and a state read
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard

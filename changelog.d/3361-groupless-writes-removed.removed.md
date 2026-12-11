@@ -1,0 +1,1 @@
+- The broker's last in-memory write path that bypassed a memory group is deleted (#3361). Every in-memory publish, MQTT write and forwarded publish now goes through the shard's memory group, and one that finds no group on the broker is refused with nothing written. Before, a broker with no Raft engine wrote it directly and checked only its lease before answering.

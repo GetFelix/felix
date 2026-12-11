@@ -216,8 +216,7 @@ async fn write_scratch(broker: &Broker, engine: &StreamEngine, payloads: &[&'sta
     engine
         .write_in_memory(shard.as_ref(), generation, &payloads, None)
         .await
-        .expect("written")
-        .on_engine()
+        .is_ok()
 }
 
 /// **A standalone broker runs an in-memory stream shard as a memory

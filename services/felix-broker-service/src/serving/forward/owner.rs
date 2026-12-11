@@ -223,8 +223,8 @@ impl ForwardingHandler {
                 .await
                 .into_publish_answer(correlation_id);
         }
-        // Held through the fanout and asked before the answer, when the Raft
-        // engine serves the shard in memory.
+        // Held through the fanout and asked before the answer, for an
+        // in-memory stream.
         let mut turn = None;
         if !handle.is_durable() {
             match self
@@ -237,7 +237,7 @@ impl ForwardingHandler {
                 )
                 .await
             {
-                Ok(written) => turn = Some(written).filter(|turn| turn.on_engine()),
+                Ok(written) => turn = Some(written),
                 Err(err) => {
                     metrics::record_served(metrics::OUTCOME_REFUSED);
                     return match err {
@@ -308,7 +308,7 @@ impl ForwardingHandler {
                 // The lease lapsed after the claim: a successor may own the
                 // shard without this write, so its outcome is unknown.
                 let answerable = match &turn {
-                    Some(turn) => turn.answer_lease(Some(&self.ingress)),
+                    Some(turn) => turn.answer_lease(),
                     None => self.ingress.answer_lease(),
                 };
                 drop(turn);

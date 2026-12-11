@@ -1,18 +1,18 @@
 //! Publishing without a transport: resolve a target, then admit, append and
 //! wait for the quorum.
 //!
-//! The publish worker runs the same tail ([`finish_claimed`]) the in-process
+//! The publish worker writes through the same shard group the in-process
 //! callers here do, so a simulated client and a QUIC one meet the same fence,
 //! the same append ordering and the same quorum rules.
 
 use std::time::Duration;
 
 use bytes::Bytes;
-use felix_broker::{Broker, ClaimedPublish, ConsistencyLevel, PublishOutcome, StreamHandle};
+use felix_broker::{Broker, PublishOutcome, StreamHandle};
 use felix_replication::engine::CommitError;
 
+use super::StreamHandleCache;
 use super::route::{Authority, PublishRoute, publish_shard_at, resolve_route, shard_key_at};
-use super::{PublishResult, StreamHandleCache};
 use crate::cluster::lease::LeaseState;
 use crate::serving::forward::ForwardTarget;
 use crate::shards::ShardKey;
@@ -110,9 +110,9 @@ pub async fn resolve_publish(
     }
 }
 
-/// Write the batch to the shard's Raft group, or, for an in-memory stream, check
-/// the shard is still served here, claim the batch's offsets and wait for the
-/// quorum on a `Quorum` stream. Returns the first record's offset.
+/// Write the batch to the shard's Raft group, or, for an in-memory stream, to
+/// the shard's memory group, then claim the batch's offsets. Returns the first
+/// record's offset.
 ///
 /// A durable stream whose shard has no Raft group here is refused with
 /// nothing written, whether or not the broker is in a cluster.
@@ -174,34 +174,19 @@ pub async fn publish_direct(
         .claim_publish(&handle, payloads, publisher, None)
         .await
         .map_err(|err| DirectPublishError::NotWritten(err.into()))?;
+    // The batch is answered once it is in the group's log, at either
+    // consistency level, and the group's turn is held through the fanout.
     let mut answer = None;
-    // On the engine the batch is answered once it is in the group's log, at
-    // either consistency level, and the group's turn is held through the
-    // fanout.
-    if turn.on_engine() {
-        broker
-            .complete_publish_answering(claimed, |completed| {
-                answer = Some(
-                    completed
-                        .map(|outcome| first_offset(&outcome))
-                        .map_err(Into::into),
-                );
-            })
-            .await;
-    } else {
-        finish_claimed(
-            broker,
-            &handle,
-            shard.as_ref(),
-            claimed,
-            generation,
-            engine,
-            quorum_timeout,
-            |result| answer = Some(result),
-        )
+    broker
+        .complete_publish_answering(claimed, |completed| {
+            answer = Some(
+                completed
+                    .map(|outcome| first_offset(&outcome))
+                    .map_err(Into::into),
+            );
+        })
         .await;
-    }
-    let answer = answer.map(|result| turn.answer(ingress, shard.as_ref(), result));
+    let answer = answer.map(|result| turn.answer(result));
     drop(turn);
     match answer {
         Some(Ok(first)) => Ok(first),
@@ -210,47 +195,6 @@ pub async fn publish_direct(
             "the publish finished without an answer"
         ))),
     }
-}
-
-/// Complete a claimed publish and hand its result to `answer`.
-///
-/// Anything but `Quorum` answers before the fanout, so the ack does not queue
-/// behind waking every subscriber. A `Quorum` stream waits for a majority
-/// before it answers; `generation` is the one the write was admitted at.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn finish_claimed(
-    broker: &Broker,
-    handle: &StreamHandle,
-    shard: Option<&ShardKey>,
-    claimed: ClaimedPublish,
-    generation: u64,
-    engine: &StreamEngine,
-    quorum_timeout: Duration,
-    answer: impl FnOnce(PublishResult),
-) {
-    if handle.consistency() != ConsistencyLevel::Quorum {
-        broker
-            .complete_publish_answering(claimed, |completed| {
-                answer(
-                    completed
-                        .map(|outcome| first_offset(&outcome))
-                        .map_err(Into::into),
-                );
-            })
-            .await;
-        return;
-    }
-    let completed = broker.complete_publish(claimed).await;
-    let result = match completed {
-        // One wait for the last offset: the mark is monotonic, so it covers
-        // every record in the claim.
-        Ok(outcome) => engine
-            .await_commit(handle, shard, &outcome, generation, quorum_timeout)
-            .await
-            .map(|()| first_offset(&outcome)),
-        Err(err) => Err(err.into()),
-    };
-    answer(result);
 }
 
 /// The offset a successful publish reports: its first record's, when the

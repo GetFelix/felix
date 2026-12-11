@@ -3,7 +3,6 @@
 
 mod ack;
 mod admission;
-mod answer_lease;
 mod control_batch;
 mod control_binary;
 mod declared_width;

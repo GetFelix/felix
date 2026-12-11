@@ -191,7 +191,7 @@ pub(crate) struct RaftShards {
     /// The copy id of each member open at the last pass's view, for the
     /// copy id report.
     held_copies: parking_lot::Mutex<Vec<copy_id::Held>>,
-    /// Set by [`standalone::run`]: every group here has this broker as its
+    /// Set by [`standalone::begin`]: every group here has this broker as its
     /// only voter, so a relaxed crash is re-formed locally.
     alone: std::sync::atomic::AtomicBool,
     /// Where a cluster's RF 1 shard asks the control plane to start its
