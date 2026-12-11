@@ -294,7 +294,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             .map(|r| Some(r.headers.clone()))
             .collect();
         Some(
-            self.forward(batch, &target, &payloads, &headers, true, deadline)
+            self.forward(batch, &target, &payloads, &headers, true, true, deadline)
                 .await,
         )
     }
@@ -398,14 +398,14 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     incarnation,
                 };
                 return self
-                    .forward(batch, &target, payloads, headers, false, deadline)
+                    .forward(batch, &target, payloads, headers, false, on_raft, deadline)
                     .await;
             }
             Dispatch::Unavailable(_) if on_raft => return Sent::Leaderless,
             Dispatch::Unavailable(_) => return Sent::Refused(Refusal::NotOwner),
         };
-        // Held through the fanout and asked before the answer, when the Raft
-        // engine serves the shard in memory.
+        // Held through the fanout and asked before the answer, for an
+        // in-memory stream.
         let mut turn = None;
         if !handle.is_durable() {
             match self
@@ -413,7 +413,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 .write_in_memory(Some(key), generation, payloads, Some(headers))
                 .await
             {
-                Ok(written) => turn = Some(written).filter(|turn| turn.on_engine()),
+                Ok(written) => turn = Some(written),
                 Err(CommitError::NotAppended { .. }) => return Sent::Refused(Refusal::NotOwner),
                 // In the memory group but not acknowledged: the same sequence
                 // sent again is settled by whoever owns the shard then.
@@ -462,10 +462,10 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 };
             }
         }
-        // On the engine the group's answer check covers both reads below:
-        // its lease, and a close that began since the write came in.
+        // The memory group's answer check covers both reads below: its
+        // lease, and a close that began since the write came in.
         if let Some(turn) = turn {
-            return match turn.answer_lease(ingress) {
+            return match turn.answer_lease() {
                 Ok(()) => Sent::Written,
                 Err(_) => Sent::Unanswered("memory_group_unanswered"),
             };
@@ -592,7 +592,9 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
     }
 
     /// Hand the batch to the shard's owner under the connection's producer
-    /// id and sequence.
+    /// id and sequence. `on_raft` when a Raft group runs the shard here.
+    // One parameter per part of the forward.
+    #[allow(clippy::too_many_arguments)]
     async fn forward(
         &self,
         batch: &WriteBatch,
@@ -600,6 +602,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         payloads: &[Bytes],
         headers: &[Option<Bytes>],
         per_record: bool,
+        on_raft: bool,
         deadline: Option<Instant>,
     ) -> Sent {
         // The owner checks the client's own token again, so a connection
@@ -652,6 +655,13 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     // failed: it may be in the log.
                     Some(ErrorCode::StorageFailed) => Sent::Unknown("write_failed"),
                     Some(ErrorCode::Unauthorized) => Sent::Refused(Refusal::NotAuthorized),
+                    // The leader a Raft member follows died or has not opened
+                    // its term: nothing was written, and the group elects or
+                    // opens a successor within about a lease, so it is waited
+                    // out as a group here with no leader is.
+                    None | Some(ErrorCode::StaleRoute | ErrorCode::Unavailable) if on_raft => {
+                        Sent::Leaderless
+                    }
                     // An owner from before sequenced forwards, one that has
                     // not opened record headers yet, or one that cannot be
                     // reached or keeps moving: nothing was written.

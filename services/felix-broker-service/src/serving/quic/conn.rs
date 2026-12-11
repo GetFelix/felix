@@ -24,6 +24,9 @@ use crate::serving::limits::{ListenerLimits, admit_quic_connection};
 
 /// Serve incoming QUIC connections: accept loop, one task per connection.
 ///
+/// Serves as a standalone broker: when the broker keeps no logs, each in-memory
+/// stream shard is written through a memory group of one.
+///
 /// # Errors
 /// Propagates QUIC accept errors from the server.
 pub async fn serve(
@@ -36,6 +39,27 @@ pub async fn serve(
     // killing in-flight connections should use `serve_with_shutdown`.
     let limit = ConnectionLimit::new(config.max_client_connections);
     let limits = ListenerLimits::from_config(&config);
+    // A broker without a disk runs each in-memory stream shard as a memory
+    // group of one, as `node` starts it, so this entry takes the same publish
+    // path a running broker does. The groups stop when this returns or is
+    // aborted. A broker given logs of its own (durable storage, counters or a
+    // cache log) keeps the bare engine for now: its stores would need Raft
+    // groups this entry does not start.
+    let stop = CancellationToken::new();
+    let _stop_on_exit = stop.clone().drop_guard();
+    let mut cluster = ClusterContext::default();
+    if broker.durable_storage().is_none()
+        && broker.counters().is_none()
+        && broker.cache().as_log_cache().is_none()
+    {
+        let started = crate::node::start_memory_only_engine(&broker, &stop, &TaskTracker::new())?;
+        cluster.engine = Arc::clone(&started.engine);
+        let stopped = stop.clone();
+        tokio::spawn(async move {
+            stopped.cancelled().await;
+            started.shutdown().await;
+        });
+    }
     serve_with_shutdown(
         server,
         broker,
@@ -45,7 +69,7 @@ pub async fn serve(
         TaskTracker::new(),
         // The simple entry point is single-node; a cluster member goes through
         // `serve_with_shutdown` so it can pass its ownership view and its peers.
-        ClusterContext::default(),
+        cluster,
         limit,
         limits,
     )

@@ -49,7 +49,6 @@ async fn a_released_memory_group_stops_admitting_before_it_reports() {
         )
         .await
         .expect("written");
-    assert!(in_flight.on_engine());
 
     let mut release = ticks_on(LOCAL, 6);
     release.state = "draining".to_string();
@@ -61,7 +60,7 @@ async fn a_released_memory_group_stops_admitting_before_it_reports() {
         async move { shards.serve_memory(&fed).await }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let answered = in_flight.answer_lease(Some(&served.ingress));
+    let answered = in_flight.answer_lease();
     assert!(
         answered.is_err(),
         "a write was answerable once its shard's release began",
@@ -216,7 +215,7 @@ async fn a_write_between_unserving_and_the_close_is_refused() {
             Err(felix_replication::engine::CommitError::NotAppended { .. })
         ),
         "a write went into a closing group outside its order: {:?}",
-        written.map(|turn| turn.on_engine()),
+        written.map(|_| ()),
     );
 }
 

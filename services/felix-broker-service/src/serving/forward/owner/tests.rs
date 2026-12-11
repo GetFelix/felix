@@ -791,41 +791,6 @@ async fn a_forwarded_publish_is_answered_with_its_offsets() {
     }
 }
 
-/// A stream with no log has no offsets, and says so with an empty range
-/// rather than `0..=0`, which a requester would take for a real one.
-#[tokio::test]
-async fn a_forwarded_publish_to_a_stream_without_a_log_has_no_offsets() {
-    let broker = Broker::new(EphemeralCache::new().into());
-    broker.register_tenant(TENANT).await.expect("tenant");
-    broker
-        .register_namespace(TENANT, NAMESPACE)
-        .await
-        .expect("namespace");
-    broker
-        .register_stream(
-            TENANT,
-            NAMESPACE,
-            STREAM,
-            StreamMetadata {
-                durable: false,
-                shards: 1,
-                consistency: ConsistencyLevel::Leader,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("stream");
-    let handler = handler(Arc::new(broker), Duration::from_millis(300));
-
-    match handler.apply(forwarded()).await {
-        InternalMessage::ForwardPublishOk(ok) => {
-            assert_eq!((ok.first_offset, ok.last_offset), (1, 0));
-            assert_eq!(ok.offsets(), None);
-        }
-        other => panic!("expected an acknowledgement, got {:?}", other.kind()),
-    }
-}
-
 /// A forwarded conditional put is checked on the owner and answered with
 /// whether it applied and the version, as a local one is.
 #[tokio::test]

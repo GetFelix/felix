@@ -129,7 +129,7 @@ async fn admits(served: &EngineServed) -> bool {
             None,
         )
         .await;
-    written.is_ok_and(|turn| turn.on_engine() && turn.answer_lease(Some(&served.ingress)).is_ok())
+    written.is_ok_and(|turn| turn.answer_lease().is_ok())
 }
 
 fn report(served: &EngineServed) -> Vec<ReleasedShard> {
@@ -253,7 +253,7 @@ async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
             .expect("admitted")
     };
     let in_flight = write(5).await;
-    assert!(in_flight.answer_lease(Some(&served.ingress)).is_ok());
+    assert!(in_flight.answer_lease().is_ok());
 
     let mut release = ticks_on(LOCAL, 6);
     release.state = "draining".to_string();
@@ -276,7 +276,7 @@ async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
     }
     assert!(began, "the close never began");
     assert!(
-        in_flight.answer_lease(Some(&served.ingress)).is_err(),
+        in_flight.answer_lease().is_err(),
         "a write was answered after its shard's close began",
     );
     drop(in_flight);
@@ -285,6 +285,6 @@ async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
 
     served.feed(&[ticks_on(LOCAL, 7)]).await;
     let next = write(7).await;
-    assert!(next.answer_lease(Some(&served.ingress)).is_ok());
+    assert!(next.answer_lease().is_ok());
     assert!(served.shards.released_memory().is_empty());
 }

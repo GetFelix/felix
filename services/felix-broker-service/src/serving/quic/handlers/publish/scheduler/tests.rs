@@ -19,6 +19,7 @@ use crate::serving::quic::client_error::{ClientError, QUEUE_FULL_REASON};
 use crate::serving::quic::handlers::publish::ack::EnqueuePolicy;
 use crate::serving::quic::handlers::publish::build_publish_context;
 use crate::serving::quic::handlers::publish::ingress::enqueue_publish;
+use crate::test_support::memory_groups::MemoryOnly;
 
 async fn broker_with(streams: &[&str]) -> Arc<Broker> {
     let broker = Broker::new(EphemeralCache::new().into());
@@ -38,6 +39,7 @@ async fn broker_with(streams: &[&str]) -> Arc<Broker> {
 
 fn local_job(
     handle: &felix_broker::StreamHandle,
+    (shard, generation): &(crate::shards::ShardKey, u64),
     payload: Bytes,
     response: Option<oneshot::Sender<anyhow::Result<Option<u64>>>>,
 ) -> PublishJob {
@@ -45,8 +47,8 @@ fn local_job(
         headers: None,
         target: PublishTarget::Resolved {
             handle: handle.clone(),
-            shard: None,
-            generation: 0,
+            shard: Some(shard.clone()),
+            generation: *generation,
         },
         payloads: vec![payload],
         response: response.map(Into::into),
@@ -101,7 +103,16 @@ async fn one_shards_publishes_are_answered_in_order_across_a_full_queue() {
         pub_queue_depth: 3,
         ..BrokerConfig::default()
     };
-    let ctx = build_publish_context(Arc::clone(&broker), &config, ClusterContext::default());
+    let memory = MemoryOnly::start(&broker);
+    let shard = memory.shard("t1", "ns", "orders", 0).await;
+    let ctx = build_publish_context(
+        Arc::clone(&broker),
+        &config,
+        ClusterContext {
+            engine: Arc::clone(&memory.engine),
+            ..ClusterContext::default()
+        },
+    );
 
     let answered = Arc::new(StdMutex::new(Vec::new()));
     let mut waiters = Vec::new();
@@ -111,6 +122,7 @@ async fn one_shards_publishes_are_answered_in_order_across_a_full_queue() {
         let (response, answer) = oneshot::channel();
         let job = local_job(
             &handle,
+            &shard,
             Bytes::from(n.to_be_bytes().to_vec()),
             Some(response),
         );

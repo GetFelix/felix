@@ -159,3 +159,49 @@ impl EngineServed {
         self.shards.serve_memory(&fed).await;
     }
 }
+
+/// A standalone broker's memory-only engine over a broker, as
+/// [`crate::node::start_memory_only_engine`] starts it: each in-memory stream
+/// shard is a memory group of one. Its groups stop when this is dropped.
+pub(crate) struct MemoryOnly {
+    pub(crate) engine: Arc<StreamEngine>,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+impl MemoryOnly {
+    pub(crate) fn start(broker: &Arc<Broker>) -> Self {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let started = crate::node::start_memory_only_engine(
+            broker,
+            &stop,
+            &tokio_util::task::TaskTracker::new(),
+        )
+        .expect("memory-only engine");
+        Self {
+            engine: Arc::clone(&started.engine),
+            _stop: stop.drop_guard(),
+        }
+    }
+
+    /// Shard `shard` of an in-memory stream, with its memory group open: the
+    /// shard and generation a local publish to it names.
+    pub(crate) async fn shard(
+        &self,
+        tenant: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+    ) -> (crate::shards::ShardKey, u64) {
+        let key = crate::shards::ShardKey {
+            tenant_id: tenant.to_string(),
+            namespace: namespace.to_string(),
+            stream: stream.to_string(),
+            shard,
+            kind: crate::shards::ShardKind::Stream,
+        };
+        match self.engine.standalone_dispatch_write(&key).await {
+            Some(crate::shards::routing::Dispatch::Local { generation }) => (key, generation),
+            other => panic!("no memory group serves {key:?}: {other:?}"),
+        }
+    }
+}

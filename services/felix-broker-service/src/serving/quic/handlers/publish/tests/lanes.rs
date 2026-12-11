@@ -9,6 +9,7 @@ use crate::serving::forward::ForwardKey;
 use crate::serving::quic::ClusterContext;
 use crate::serving::quic::handlers::publish::ack::EnqueuePolicy;
 use crate::serving::quic::handlers::publish::ingress::enqueue_tenant_publish;
+use crate::test_support::memory_groups::MemoryOnly;
 
 /// A forward to a peer that never answers is still in flight when a publish
 /// to a different shard, on the same broker and with a single executor, has
@@ -31,6 +32,8 @@ async fn a_stalled_forward_does_not_hold_up_another_shard() {
         CancellationToken::new(),
     )
     .expect("bind a peer pool");
+    let memory = MemoryOnly::start(&broker);
+    let (shard, generation) = memory.shard("t1", "ns", "stream", 0).await;
     let config = BrokerConfig {
         pub_workers_per_conn: 1,
         // Long enough that the forward is still trying when the test looks.
@@ -41,6 +44,7 @@ async fn a_stalled_forward_does_not_hold_up_another_shard() {
         Arc::clone(&broker),
         &config,
         ClusterContext {
+            engine: Arc::clone(&memory.engine),
             peers: Some(peers),
             ..ClusterContext::default()
         },
@@ -84,8 +88,8 @@ async fn a_stalled_forward_does_not_hold_up_another_shard() {
         headers: None,
         target: PublishTarget::Resolved {
             handle,
-            shard: None,
-            generation: 0,
+            shard: Some(shard),
+            generation,
         },
         payloads: vec![Bytes::from_static(b"local")],
         response: Some(local_tx.into()),

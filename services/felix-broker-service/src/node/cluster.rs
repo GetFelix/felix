@@ -284,6 +284,7 @@ pub(super) fn start_memory_only_shards(
         Arc::clone(fleet),
     );
     engine.set_raft(Arc::clone(&shards));
+    standalone::begin(&shards);
     writers.spawn(standalone::run(
         Arc::clone(&shards),
         Arc::clone(broker),
