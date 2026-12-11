@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797017447260,
+  "lastUpdate": 1797022067324,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -107712,6 +107712,72 @@ window.BENCHMARK_DATA = {
             "range": "490.69",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1795.00\nmean: 1910.20\nstdev: 490.69\ncv: 25.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b59de672b87bd833bc4f40c31edf183e72d3c9dc",
+          "message": "Sixteen small fixes outside v0.8.0: group and ack bugs, broker --help, flaky tests, TLA+ CI (#3796)\n\n* test(replication): turn on felix-common's sim for the tests so a release build compiles them (#2182)\n\n* fix(groups): keep a group's tracker while its last claim stands, not its first (#2753)\n\nAn extended claim beside a shorter one let the idle sweep drop the tracker\nonce the short claim lapsed, so a rebuilt tracker would hand the extended\nrecord out again. The Raft path already sweeps on the last lapse.\n\n* lint: find openraft:: by a bracket class so the check works on macOS (#3320)\n\nmacOS git grep does not read \\b as a word boundary in -E, so the\ncontainment check found nothing there. The search now also has to find\nthe Raft log adapter, which names openraft, or the check fails.\n\n* docs: every client presents client certificates now (#2807)\n\nFour pages still said the Python, TypeScript, C and C# clients could not.\nAuth and TLS already documents each client's options.\n\n* fix(broker): --help prints usage and an unknown argument is refused (#3383)\n\nAny argument the binary did not know started a broker, so felix-broker\n--help on a host that already ran one could take its ports or storage.\n\n* test(cluster): subscribe before the forwarded publishes in the redirect test (#3239)\n\nA Leader stream answers a publish before delivering it, so the\nsubscription opened after the first answer could be handed that record.\n\n* test(raft): keep the read-bound and lapsed-lease tests off the clock\n\nThe read-bound test cuts the followers and proposes six rounds, which a\nloaded runner can stretch past the default lease. Give it long timers.\n\nled() returned once the read bound moved past its write, but the leader\nopens when it sees its blank entry commit, which can lag. Wait for the\nshard to open too.\n\n* test(raft): count the ticker's elections in the bound test\n\nA leader turns its own election timer on outside the bound, and one\njust deposed keeps it on until it hears the new leader. Counting every\nmember with the timer on that does not lead therefore counted those as\nstanding, which a loaded runner made visible. Count what the ticker let\nin instead.\n\n* test(queue): check claim timing from below in the extend test\n\nThe test polled with a 300 ms visibility and then extended the first\nclaim, so a runner that stalled past 300 ms saw the claim lapse and the\nextend refused, correctly. Poll with a long visibility, check the nack\ndelay against measured time, and show the extension moving the lapse by\nbringing it in.\n\n* test(publish): read the log only after the write it waits for\n\nThe durable-orders helper turned commit acks off, so a test that\npublished through it and then read the log could run ahead of the\nwrite. Give the helper the default policy, which acks a durable publish\nonce written. The long-replay subscribe test, whose broker still acks on\nenqueue, now waits for the tail before it reads from the start.\n\n* fix(groups): a repeated ack of a record acked ahead writes nothing\n\nAn ack above a gap proposed its own Ack entry whenever the cursor had\nnot passed it, even when the table already listed it. A client retrying\nafter a timeout appended another entry and waited for another fsync each\ntime. Skip the entry when the table holds the ack; the retry is then\nanswered once this term's entries have applied, like any ack with\nnothing new to write.\n\n* ci(tla): a module change marks each of its own configurations\n\nA change to a standalone module other than FelixRaft.tla and the\ntrack 4 modules marked only the configurations whose own file changed,\nso a pull request that edited only the module ran its light\nconfigurations and none of its heavy ones. Mark every configuration\nwhose module is the changed one; the heavy ones then go to their own\njobs through --plan-heavy.\n\n* Remove the write fence leftovers in the Kafka gateway and felixctl\n\nThe broker no longer holds a fence for a write, so a write permit only\nnames the generation it was admitted at, and the backup point no longer\nreads a skipped list the broker stopped sending.\n\n* Write cluster test token and clock files by a unique staged rename\n\nBrokers re-read their node token on a timer, so an in-place rewrite\ncould hand one a truncated token. Every harness file a broker reads is\nnow staged under its own name and renamed into place, and clock fault\nfiles are written under the fault lock so two injects land in order.\n\n* Hold the metadata group's ports from the moment they are picked\n\nThe group picked its member, link and front ports, closed them, and\nbound them later, so another test process could take one in between and\nfail the group's start. The harness now binds each port when it picks it\nand starts on the held listener; a restart binds the same address again.\n\n* Fail a TLC check that stops making progress, with a thread dump\n\nA stuck JVM keeps printing the same progress line until the job's\ntimeout, and the job is cancelled before the script prints anything that\nshows why. A watchdog now fails a check whose distinct state count has\nnot moved for ten minutes with states queued, after writing a thread\ndump and heap summary that the failure prints.\n\n* changelog: fragments for #2753, #3383 and #3616\n\n* docs: move group-claims-design's raft.rs line references past the ack change\n\n* ci(tla): weigh the two half-hour configs so a pull request's shards fit their hour\n\nFelixRaftWrittenCommitsReformJointDeadOneSetDirected (36-40 min) and\nFelixRaftCacheFull (30-32 min) had no weight, so the planner counted each as\none minute. A pull request that changes check_tla.sh or ci.yml runs the whole\nten-minute tier, and shard 29 put the 40-minute config on top of a full\nshard and hit the hour. Both still run on main.",
+          "timestamp": "2026-12-11T13:37:55-07:00",
+          "tree_id": "8c7a3b43f6d5ec51f5e073d04aded4eee193823b",
+          "url": "https://github.com/GetFelix/felix/commit/b59de672b87bd833bc4f40c31edf183e72d3c9dc"
+        },
+        "date": 1797022045102,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 116,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 116.00\nmean: 115.40\nstdev: 0.89\ncv: 0.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 167,
+            "range": "6.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 167.00\nmean: 170.40\nstdev: 6.80\ncv: 3.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 1010.9999999999999,
+            "range": "428.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1011.00\nmean: 865.80\nstdev: 428.88\ncv: 49.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 158,
+            "range": "12.19",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 158.00\nmean: 163.20\nstdev: 12.19\ncv: 7.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 322,
+            "range": "182.04",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 322.00\nmean: 401.40\nstdev: 182.04\ncv: 45.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 481,
+            "range": "610.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 481.00\nmean: 731.80\nstdev: 610.66\ncv: 83.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
