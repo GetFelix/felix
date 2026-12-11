@@ -1383,12 +1383,14 @@ async fn a_consumer_extends_delays_and_dead_letters_its_claims() -> Result<()> {
             )
             .await?;
     }
-    let short = felix_client::GroupPollOptions {
-        visibility: Some(Duration::from_millis(300)),
+    // A long visibility, so no claim can lapse before the calls below reach
+    // it however slow the runner is. The delays are checked from below only.
+    let long = felix_client::GroupPollOptions {
+        visibility: Some(Duration::from_secs(60)),
         ..Default::default()
     };
     let claimed = client
-        .group_poll_with("t1", "default", QUEUE, 0, "workers", 10, &short)
+        .group_poll_with("t1", "default", QUEUE, 0, "workers", 10, &long)
         .await?;
     assert_eq!(claimed.len(), 3);
     let (slow, retry, poison) = (&claimed[0], &claimed[1], &claimed[2]);
@@ -1405,34 +1407,18 @@ async fn a_consumer_extends_delays_and_dead_letters_its_claims() -> Result<()> {
         )
         .await?;
     assert_eq!(stands, Duration::from_secs(60));
+    let delay = Duration::from_millis(600);
+    let nacked = tokio::time::Instant::now();
     client
-        .group_nack_after(
-            "t1",
-            "default",
-            QUEUE,
-            0,
-            "workers",
-            retry,
-            Duration::from_millis(600),
-        )
+        .group_nack_after("t1", "default", QUEUE, 0, "workers", retry, delay)
         .await?;
     client
         .group_dead_letter("t1", "default", QUEUE, 0, "workers", poison.offset)
         .await?;
 
-    // Past the poll's own visibility: the extended claim stands and the
-    // nacked record is still waiting out its delay.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(
-        client
-            .group_poll("t1", "default", QUEUE, 0, "workers", 10)
-            .await?
-            .is_empty()
-    );
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let again = client
-        .group_poll("t1", "default", QUEUE, 0, "workers", 10)
-        .await?;
+    // The nacked record comes back once its delay is out, and alone.
+    let again = polled_again(&client, nacked).await?;
+    assert!(nacked.elapsed() >= delay, "handed back before its delay");
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].offset, retry.offset);
     assert_eq!(again[0].attempts, 2);
@@ -1490,6 +1476,43 @@ async fn a_consumer_extends_delays_and_dead_letters_its_claims() -> Result<()> {
         )
         .await?;
 
+    // An extension moves the lapse either way: brought in, the slow claim
+    // lapses long before its 60 s and the record is handed out again.
+    let brought_in = Duration::from_millis(200);
+    let extended = tokio::time::Instant::now();
+    client
+        .group_extend("t1", "default", QUEUE, 0, "workers", slow, brought_in)
+        .await?;
+    let lapsed = polled_again(&client, extended).await?;
+    assert!(
+        extended.elapsed() >= brought_in,
+        "lapsed before its extension"
+    );
+    assert_eq!(lapsed.len(), 1);
+    assert_eq!(lapsed[0].offset, slow.offset);
+    assert_eq!(lapsed[0].attempts, 2);
+
     running.stop().await;
     Ok(())
+}
+
+/// Poll `workers` until it hands something out, for up to ten seconds
+/// from `since`.
+async fn polled_again(
+    client: &Connection,
+    since: tokio::time::Instant,
+) -> Result<Vec<felix_wire::GroupRecord>> {
+    loop {
+        let polled = client
+            .group_poll("t1", "default", QUEUE, 0, "workers", 10)
+            .await?;
+        if !polled.is_empty() {
+            return Ok(polled);
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "nothing came back"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
