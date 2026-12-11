@@ -20,9 +20,8 @@ struct Session {
 impl Session {
     /// Authenticate with `perms`, offering the baseline and commit acks.
     ///
-    /// The helper broker acks durable publishes on enqueue, so without commit
-    /// acks a trim sent right after a publish can read the tail before the
-    /// batch reaches the log.
+    /// Commit acks, so a trim sent right after a publish finds the batch in
+    /// the log whatever the broker's own ack policy.
     async fn open(
         addr: std::net::SocketAddr,
         cert: CertificateDer<'static>,

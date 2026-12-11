@@ -967,8 +967,10 @@ async fn serve_durable_orders_with(
     felix_broker_service::config::BrokerConfig,
     tokio::task::JoinHandle<Result<()>>,
 )> {
+    // The default policy, so a durable publish is acked once it is written
+    // and a test can read the log right after. Other tests here turn it off.
     unsafe {
-        std::env::set_var("FELIX_ACK_ON_COMMIT", "false");
+        std::env::remove_var("FELIX_ACK_ON_COMMIT");
     }
     let storage = felix_broker::DurableStorage::open(
         dir,

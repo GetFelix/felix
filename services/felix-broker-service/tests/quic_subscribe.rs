@@ -956,6 +956,7 @@ async fn quic_subscribe_replays_a_long_history_without_loss() -> Result<()> {
             )
             .await?;
     }
+    wait_for_tail(&client, "orders", base + TOTAL as u64).await?;
 
     let reader = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
     let mut sub = reader
