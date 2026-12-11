@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::Cluster;
 use super::kept_logs::set_aside_log;
-use crate::node::{new_boot, power_loss_image, storage_fault_file};
+use crate::node::{new_boot, power_loss_image, replace_file, storage_fault_file};
 
 /// How long a broker told to lose power has to build its image and die. The
 /// image is a copy of its storage, which in a harness run is small.
@@ -73,9 +73,7 @@ impl Cluster {
             ));
             // Renamed into place: the broker polls this file, and a half
             // written image path would send its image somewhere else.
-            let staged = fault_file.with_extension("next");
-            std::fs::write(&staged, body)
-                .and_then(|()| std::fs::rename(&staged, &fault_file))
+            replace_file(&fault_file, &body)
                 .with_context(|| format!("tell {} to lose power", node.node_id))?;
         }
 

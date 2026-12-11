@@ -154,3 +154,28 @@ pub(crate) fn new_boot(data_dir: impl AsRef<Path>) -> anyhow::Result<()> {
 pub(crate) fn partition_file(data_dir: impl AsRef<Path>) -> PathBuf {
     data_dir.as_ref().join("peer-partition")
 }
+
+/// Put `body` at `path` by rename, so a broker reading the file sees the old
+/// contents or the new and never the empty file between a truncate and a
+/// write. An empty partition file means "severed from nobody".
+///
+/// Each call stages under its own name, so two writers of one file cannot
+/// rename each other's half-written copy.
+pub(crate) fn replace_file(path: &Path, body: &str) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(format!(
+        ".staged-{}-{}",
+        std::process::id(),
+        STAGED.fetch_add(1, Ordering::Relaxed)
+    ));
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, body)
+        .map_err(|err| anyhow::anyhow!("write {}: {err}", staged.display()))?;
+    std::fs::rename(&staged, path)
+        .map_err(|err| anyhow::anyhow!("replace {}: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests;
