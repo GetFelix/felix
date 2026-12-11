@@ -1,6 +1,7 @@
 //! The uni-stream publish loop.
 
 use super::*;
+use crate::test_support::memory_groups::MemoryOnly;
 
 #[tokio::test]
 async fn uni_loop_publish_and_errors() -> Result<()> {
@@ -324,12 +325,16 @@ async fn in_memory_broker() -> Result<Arc<Broker>> {
 }
 
 /// The production worker, which carries headers; the harness executor in
-/// `tests.rs` publishes payloads only.
-fn real_publish_context(broker: &Arc<Broker>) -> PublishContext {
+/// `tests.rs` publishes payloads only. It writes through `memory`'s groups,
+/// as a standalone broker without a disk does.
+fn real_publish_context(broker: &Arc<Broker>, memory: &MemoryOnly) -> PublishContext {
     crate::serving::quic::handlers::publish::build_publish_context(
         Arc::clone(broker),
         &BrokerConfig::default(),
-        crate::serving::quic::ClusterContext::default(),
+        crate::serving::quic::ClusterContext {
+            engine: Arc::clone(&memory.engine),
+            ..crate::serving::quic::ClusterContext::default()
+        },
     )
 }
 
@@ -357,6 +362,7 @@ async fn uni_loop_refuses_an_extended_frame_it_did_not_negotiate() -> Result<()>
             .await?;
         let (mut receiver, _guard) = resumed.subscription.into_parts();
         let auth = auth_for(&broker);
+        let memory = MemoryOnly::start(&broker);
         let mut source = TestFrameSource::new(vec![
             Ok(Some(uni_auth(&auth, offers))),
             Ok(Some(extended_publish_frame(
@@ -372,7 +378,7 @@ async fn uni_loop_refuses_an_extended_frame_it_did_not_negotiate() -> Result<()>
             UniLoopArgs {
                 config: BrokerConfig::default(),
                 auth: Arc::clone(&auth.auth),
-                publish_ctx: real_publish_context(&broker),
+                publish_ctx: real_publish_context(&broker, &memory),
                 stream_cache: HashMap::default(),
                 stream_cache_key: String::new(),
                 peer_certs: None,
@@ -409,6 +415,7 @@ async fn uni_loop_publishes_negotiated_headers_and_drops_reserved_names() -> Res
         .await?;
     let (mut receiver, _guard) = resumed.subscription.into_parts();
     let auth = auth_for(&broker);
+    let memory = MemoryOnly::start(&broker);
     let reserved = felix_wire::RecordHeaders {
         key: None,
         headers: vec![("felix.mqtt.topic".to_string(), Bytes::new())],
@@ -433,7 +440,7 @@ async fn uni_loop_publishes_negotiated_headers_and_drops_reserved_names() -> Res
         UniLoopArgs {
             config: BrokerConfig::default(),
             auth: Arc::clone(&auth.auth),
-            publish_ctx: real_publish_context(&broker),
+            publish_ctx: real_publish_context(&broker, &memory),
             stream_cache: HashMap::default(),
             stream_cache_key: String::new(),
             peer_certs: None,

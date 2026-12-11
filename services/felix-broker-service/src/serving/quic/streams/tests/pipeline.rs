@@ -378,16 +378,8 @@ async fn a_lost_plain_answer_closes_the_stream() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_commit_acks_each_reach_the_client() -> Result<()> {
     const PUBLISHES: u64 = 64;
-    let dir = tempfile::tempdir()?;
-    let storage = felix_broker::DurableStorage::open(
-        dir.path(),
-        felix_storage::log::LogConfig {
-            fsync_mode: felix_storage::log::FsyncMode::OnCommit,
-            preallocate_segments: false,
-            ..Default::default()
-        },
-    )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    // No disk, so `serve` writes each stream through a memory group of one.
+    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     for stream in 0..4 {

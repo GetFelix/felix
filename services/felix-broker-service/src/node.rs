@@ -173,6 +173,25 @@ pub fn start_standalone_engine(
     Ok(StandaloneEngine { engine, shards })
 }
 
+/// For tests and demos: run `broker`'s in-memory streams as a standalone
+/// broker without durable storage does, each shard a memory group of one.
+#[doc(hidden)]
+pub fn start_memory_only_engine(
+    broker: &Arc<felix_broker::Broker>,
+    stop: &CancellationToken,
+    writers: &TaskTracker,
+) -> Result<StandaloneEngine> {
+    let fleet = Arc::new(crate::shards::raft::standalone::fleet_of_one());
+    let engine = Arc::new(shard_routing::StreamEngine::new(None).with_fleet(Arc::clone(&fleet)));
+    let settings = crate::config::shard_raft_settings()?;
+    let started =
+        cluster::start_memory_only_shards(settings, broker, &engine, &fleet, stop, writers)?;
+    let shards = started
+        .engine_shards
+        .context("a memory-only start has engine shards")?;
+    Ok(StandaloneEngine { engine, shards })
+}
+
 /// The rest of [`run_with_shutdown`], under the lock `run` holds. Whatever
 /// it starts that writes under the root is handed to `run`, so an early
 /// return here stops it before the lock goes.

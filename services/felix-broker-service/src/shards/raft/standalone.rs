@@ -289,6 +289,15 @@ fn alone(key: ShardKey, incarnation: u64, target: Option<RaftTarget>) -> ShardAs
     }
 }
 
+/// Mark `shards` as a standalone broker's and give its memory groups the
+/// lease that always holds. [`run`] does this first; a caller that spawns
+/// `run` does it too, so a write that comes before `run` first polls still
+/// finds its memory group.
+pub(crate) fn begin(shards: &RaftShards) {
+    shards.alone.store(true, Ordering::Release);
+    shards.memory.follow_lease(Arc::new(AlwaysHeld));
+}
+
 /// Keep `shards` in step with what `broker` has registered until `stop`:
 /// open, form and lead a group for each durable shard, serve each
 /// in-memory stream shard as a memory group, and close a group whose stream
@@ -299,8 +308,7 @@ pub(crate) async fn run(
     disk: Disk,
     stop: CancellationToken,
 ) {
-    shards.alone.store(true, Ordering::Release);
-    shards.memory.follow_lease(Arc::new(AlwaysHeld));
+    begin(&shards);
     let mut seen = None;
     let mut last = tokio::time::Instant::now();
     let mut settled = false;

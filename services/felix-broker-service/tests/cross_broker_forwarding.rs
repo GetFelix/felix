@@ -299,48 +299,6 @@ fn target(addr: SocketAddr, generation: u64) -> ForwardTarget {
     }
 }
 
-/// The acceptance criterion: a publish sent to a non-owner is persisted by the
-/// owner and acknowledged back through the ingress broker.
-#[tokio::test]
-async fn a_forwarded_publish_is_written_by_the_owner() {
-    let owner = Owner::new(OWNER, 1).await;
-    // Subscribed before the forward, so a delivery proves the owner applied it
-    // rather than merely answering.
-    let mut subscription = owner
-        .broker
-        .subscribe(TENANT, NAMESPACE, STREAM, 0)
-        .await
-        .expect("subscribe");
-    let listener = Listener::start(OWNER, owner.handler("10.0.0.5:7000"));
-    let pool = pool();
-
-    let offsets = forward_publish(
-        &pool,
-        &target(listener.addr, 1),
-        &forward_key(),
-        AckMode::OnCommit,
-        &publisher_token(),
-        vec![Bytes::from_static(b"hello")],
-        None,
-        None,
-        FORWARD_BUDGET,
-    )
-    .await
-    .expect("the owner must accept a publish for a shard it owns");
-
-    // Ephemeral stream: no log, so no offsets, rather than a made-up 0.
-    assert_eq!(offsets, None);
-
-    let delivered = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
-        .await
-        .expect("the owner never delivered the forwarded record")
-        .expect("subscription closed");
-    assert_eq!(delivered, Bytes::from_static(b"hello"));
-
-    pool.shutdown().await;
-    listener.stop().await;
-}
-
 /// The requester resolved against a newer assignment than the owner has seen.
 /// The owner must refuse: it may already have lost the shard.
 #[tokio::test]

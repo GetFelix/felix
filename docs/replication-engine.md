@@ -117,8 +117,7 @@ up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:754` `check_acknowledgeable` and `:848` `check_acknowledgeable`,
-  `serving/quic/handlers/publish/direct.rs:238` `check_acknowledgeable`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:814` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
 - Atomic commits: `serving/commit_ops.rs:429` `check_acknowledgeable`
@@ -1296,7 +1295,7 @@ different points after a failover.
    lease does. It is still there as a second gate. It is the time since the
    broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
    write is refused with `LeaseLapsed` when it has lapsed
-   (`shards/routing.rs:225` `lease_valid`). A read on a Raft shard
+   (`shards/routing.rs:212` `lease_valid`). A read on a Raft shard
    does not use it: the read bound is the commit index, and a state read
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard
