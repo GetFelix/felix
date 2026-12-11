@@ -1285,10 +1285,11 @@ if [ -n "${TLA_CHANGED_BASE:-}" ]; then
     f="${f##*/}"
     changed_cfgs="$changed_cfgs${f%.cfg} "
   done <<<"$changed_files"
-  # FelixRaft.tla is behind few configurations, so a change to it counts as a
-  # change to each: FelixRaftFourTerms is the only passing check of the
-  # commit rule for earlier terms and is over ten minutes.
-  # The track 4 modules beside it are each behind their own few, the same way.
+  # A module is behind few configurations, so a change to it counts as a
+  # change to each of its own: a heavy one may be its only passing check
+  # (FelixRaftFourTerms, of the commit rule for earlier terms, is over ten
+  # minutes). FelixRaft.tla's own are every FelixRaft configuration but
+  # those of the track 4 modules beside it.
   raft_parts="Membership Identity Placement Reform Lease Sleep Switch Cache Cond"
   if ! git diff --quiet "$TLA_CHANGED_BASE" HEAD -- "$SPEC_DIR/FelixRaft.tla"; then
     for f in "$SPEC_DIR"/FelixRaft*.cfg; do
@@ -1299,14 +1300,20 @@ if [ -n "${TLA_CHANGED_BASE:-}" ]; then
       changed_cfgs="$changed_cfgs${f%.cfg} "
     done
   fi
-  for part in $raft_parts; do
-    if ! git diff --quiet "$TLA_CHANGED_BASE" HEAD -- "$SPEC_DIR/FelixRaft$part.tla"; then
-      for f in "$SPEC_DIR"/FelixRaft"$part"*.cfg; do
-        [ -e "$f" ] || continue
-        f="${f##*/}"
-        changed_cfgs="$changed_cfgs${f%.cfg} "
-      done
+  for f in "$SPEC_DIR"/*.tla; do
+    module="${f##*/}"
+    module="${module%.tla}"
+    if [ "$module" = FelixRaft ] || git diff --quiet "$TLA_CHANGED_BASE" HEAD -- "$f"; then
+      continue
     fi
+    for cfg in "$SPEC_DIR/$module"*.cfg; do
+      [ -e "$cfg" ] || continue
+      cfg="${cfg##*/}"
+      cfg="${cfg%.cfg}"
+      if [ "$(module_of "$cfg")" = "$module" ]; then
+        changed_cfgs="$changed_cfgs$cfg "
+      fi
+    done
   done
 fi
 
@@ -1508,9 +1515,8 @@ fi
 # `TLA_QUICK=1` leaves out the registered configurations weighing more than
 # ten minutes, except changed ones of 30 minutes or less. A changed one over
 # 30 minutes is left to a job of its own (`--plan-heavy`). A changed .tla
-# does not pull in its heavy configurations, except FelixRaft.tla and the track 4 modules beside it are the exceptions:
-# a change to one counts as a change to each of its configurations (see
-# `changed_cfgs`). Pull requests check that tier; the rest run when the spec
+# counts as a change to each configuration of that module, but not of the
+# modules built on it (see `changed_cfgs`). Pull requests check that tier; the rest run when the spec
 # changes on main. Configurations named on the command line always run.
 if [ -n "${TLA_QUICK:-}" ] && [ "$#" -eq 0 ] && [ -z "${affected_walks:-}" ]; then
   quick=()

@@ -19,6 +19,11 @@ echo 'EXTENDS FelixRaft' >"$work/docs/formal/FelixRaftReads.tla"
 printf 'EXTENDS Naturals,\n  FelixRaftReads\n' >"$work/docs/formal/FelixRaftSessions.tla"
 echo 'EXTENDS Naturals' >"$work/docs/formal/FelixRaftSwitch.tla"
 echo 'CONSTANTS N = 3' >"$work/docs/formal/FelixRaftSwitchLag.cfg"
+# A standalone module with a configuration a pull request checks at once
+# (20 minutes) and one it leaves to a job of its own (40).
+echo 'EXTENDS Naturals' >"$work/docs/formal/FelixRaftWritten.tla"
+echo 'CONSTANTS N = 3' >"$work/docs/formal/FelixRaftWritten.cfg"
+echo 'CONSTANTS N = 3' >"$work/docs/formal/FelixRaftWrittenReformGate.cfg"
 echo '# A formal model' >"$work/docs/formal/README.md"
 git_ init -q -b main
 git_ add -A
@@ -53,10 +58,12 @@ check() {
   git_ reset -q --hard base
 }
 
-# The registered configurations matching a pattern, as a pull request lists them.
+# The registered configurations matching a pattern, as a pull request lists
+# them, plus the heavier ones named in $2 (changed, so kept).
 registered() {
   sed -n '/^expectations=(/,/^)/p' "$src/scripts/check_tla.sh" | grep -oE "^  \"($1) " | tr -d ' "' \
-    | awk 'NR == FNR { w[$1] = $2; next } w[$0] == "" || w[$0] <= 10' \
+    | awk -v keep=" ${2:-} " 'NR == FNR { w[$1] = $2; next }
+        w[$0] == "" || w[$0] <= 10 || index(keep, " " $0 " ")' \
       <(sed -n '/^weights=(/,/^)/p' "$src/scripts/check_tla.sh" | tr -d '"') -
 }
 # A change that affects every configuration plans about 30 shards, capped at 30.
@@ -91,6 +98,23 @@ for want in FelixRaftReadsNoRound FelixRaftSessionsGroup; do
 done
 if grep -q '^FelixRaftSwitch' <<<"$got"; then echo "FAIL base module: lists FelixRaftSwitch"; bad=1; fi
 if [ -n "$bad" ]; then failed=1; else echo "ok   base module"; fi
+git_ reset -q --hard base
+
+# A module change is a change to each of its own configurations, heavy ones
+# included: up to 30 minutes in the list, over that in --plan-heavy.
+echo '\* edited' >>"$work/docs/formal/FelixRaftWritten.tla"
+check "standalone module" "$(registered 'FelixRaftWritten[A-Za-z]*' FelixRaftWrittenReformGate)
+$(footer ? ?)"
+echo '\* edited' >>"$work/docs/formal/FelixRaftWritten.tla"
+git_ add -A
+git_ commit -qm heavy
+got="$(TLA_CHANGED_BASE=base "$work/scripts/check_tla.sh" --plan-heavy 2>/dev/null)"
+if [ "$got" != '[{"cfg":"FelixRaftWritten","timeout":95}]' ]; then
+  echo "FAIL standalone module heavy: $got"
+  failed=1
+else
+  echo "ok   standalone module heavy"
+fi
 git_ reset -q --hard base
 
 sed -i.bak 's/^  "FelixRaftReadsNoRound violates NoStaleRead"$/  "FelixRaftReadsNoRound violates NoStaleGroupCommit"/' "$work/scripts/check_tla.sh"
