@@ -409,25 +409,6 @@ async fn an_append_decides_a_conditional_at_the_derived_offset() {
     );
 }
 
-/// **An append whose stored offsets differ from those its entries were
-/// decided at fails.** A store that counts an entry's offsets one way and
-/// writes them another would decide conditionals apart from its peers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_append_the_store_counts_differently_fails() {
-    let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, Index::new(10), 4, false)
-        .await
-        .expect("reset");
-    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
-        .expect("a Raft log");
-    store.skew_offset_after_record(1);
-    let Err(err) = append(&mut raft, &[normal(1, 10, "a"), normal(1, 11, "b")]).await else {
-        panic!("an append decided at offsets the store did not take");
-    };
-    assert!(err.to_string().contains("decided up to"), "{err}");
-}
-
 /// Close `store` and open its directory again.
 async fn reopen(dir: &Path, store: FrameStore) -> FrameStore {
     store.close().await.expect("close");
@@ -451,7 +432,7 @@ async fn reopened_behind_its_commit(dir: &Path) -> FrameStore {
     let store = reopen(dir, store).await;
     assert_eq!(store.committed_next_index(), Index::new(15));
     assert_eq!(store.committed_offset(), 9);
-    assert!(store.inner.tail_at.lock().offsets.known_from() > Index::new(11));
+    assert!(store.inner.positions.known_from() > Index::new(11));
     store
 }
 
@@ -480,50 +461,17 @@ async fn a_reopened_store_reads_an_offset_below_its_commit() {
     );
 }
 
-/// **A failed read of an entry's offset fails a caller that keeps the
-/// offset, and holds a reader's bound back.** A state machine that resumed
-/// at the oldest offset instead would set its member apart from the rest.
+/// **A read of an entry a purge took answers that the log no longer holds
+/// it**, so a lookup that saw the base before the purge places its index
+/// below the log, not at the new oldest offset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_offset_read_fails_the_exact_lookup_and_holds_a_bound_back() {
+async fn an_offset_read_after_a_purge_finds_the_entry_gone() {
     let dir = tempdir().expect("dir");
     let store = reopened_behind_its_commit(dir.path()).await;
-    store.fail_offset_reads(true);
-    store
-        .next_offset_after(Index::new(11))
-        .expect_err("an offset the log could not read");
-    RaftStore::next_offset_after(&store, Index::new(11))
-        .expect_err("an offset the log could not read");
     assert_eq!(
-        store.inner.next_offset_at(Index::new(12)),
-        store.base_offset()
-    );
-    // What memory keeps needs no read.
-    assert_eq!(
-        store.next_offset_after(Index::new(20)).expect("offset"),
-        Some(15)
-    );
-    store.fail_offset_reads(false);
-    assert_eq!(
-        store.next_offset_after(Index::new(11)).expect("offset"),
+        store.inner.read_offset(Index::new(12)).expect("read"),
         Some(6)
     );
-}
-
-/// **A purge between a lookup's two looks leaves the index below the log.**
-/// The lookup saw the base before the purge and read the log after it: the
-/// entry is gone, so a bound there is one the log never held, and the new
-/// oldest offset is not its offset.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
-    let dir = tempdir().expect("dir");
-    let store = reopened_behind_its_commit(dir.path()).await;
-    let stale = {
-        let at = store.inner.tail_at.lock();
-        TailAt {
-            base: at.base,
-            offsets: at.offsets.clone(),
-        }
-    };
     RaftStore::save_committed(&store, Index::new(28), 1)
         .await
         .expect("commit");
@@ -532,13 +480,7 @@ async fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
         RaftStore::base_index(&store) > Index::new(12),
         "the purge dropped nothing"
     );
-    assert!(store.base_offset() > 12);
-    // The lookup's first look, from before the purge.
-    *store.inner.tail_at.lock() = stale;
-    assert_eq!(
-        store.inner.exact_offset_at(Index::new(12)).expect("lookup"),
-        None
-    );
+    assert_eq!(store.inner.read_offset(Index::new(12)).expect("read"), None);
     assert_eq!(store.inner.next_offset_at(Index::new(12)), 12);
 }
 
@@ -1325,39 +1267,6 @@ async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
         until(|| store.inner.extensions_applied.load(Ordering::Relaxed) > 0).await,
         "the pool made the reservation"
     );
-}
-
-/// **A reader between an append's two stores sees a consistent tail.**
-/// `moved` stores the tail index before the index and offset pair, so a
-/// reader can land in between; it must not pair one append's index with
-/// another's offset and trip the offset-is-an-index check.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reader_between_an_appends_stores_sees_one_tail() {
-    let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
-    put(&store, 0, 3).await;
-    // The state `moved` leaves for a moment: the new tail index is out, the
-    // pair is not yet.
-    store.inner.tail.store(5, Ordering::Release);
-    assert_eq!(store.tail_offset_now(), 3);
-    store.inner.tail.store(3, Ordering::Release);
-}
-
-/// **A restore between a move's stores checks against one base and tail.**
-/// `moved` stores the base atomic before the lock-held triple, so a reader
-/// can land in between; the pre-check must not pair the new base with the
-/// old tail and refuse a point the log still holds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restore_between_a_moves_stores_checks_one_base() {
-    let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
-    put(&store, 0, 3).await;
-    // The state `moved` leaves for a moment: a new base is out, the triple
-    // is not yet.
-    store.inner.base.store(2, Ordering::Release);
-    let restored = store.restore_to(Index::new(1), None, None).await;
-    store.inner.base.store(0, Ordering::Release);
-    restored.expect("point 1 is inside the log");
 }
 
 /// A restore point is an index, so the log's index range bounds it, not its

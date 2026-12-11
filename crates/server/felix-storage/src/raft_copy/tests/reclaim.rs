@@ -338,7 +338,15 @@ async fn a_kept_copy_is_held_while_the_commit_is_only_in_memory() {
     let (_copies, old, new) = rotated(&root, 2).await;
     let kept = kept_dir(&root).join(format!("0.{old:016x}"));
     fill(&new.log, 1, 0, 2).await;
-    new.log.move_commit_offset_for_tests(Index::new(3));
+    commit(&new.log, 0, 1).await;
+    // Within the interval of the write above, so the raise stays in memory
+    // and the file is written later.
+    new.log
+        .save_committed(Index::new(2), 1)
+        .await
+        .expect("commit");
+    assert_eq!(new.log.committed_next_index(), Index::new(3));
+    assert_eq!(new.log.saved_committed_next_index(), Index::new(1));
     let copy = current(&new.log, 0);
 
     let report = pass(&root, &copy).await;
@@ -347,8 +355,7 @@ async fn a_kept_copy_is_held_while_the_commit_is_only_in_memory() {
     assert_eq!(report.wait_for(), Some(Index::new(2)));
     assert!(kept.is_dir());
 
-    // Back to what was saved, so the save below is a raise.
-    new.log.move_commit_offset_for_tests(Index::new(0));
+    // The trailing write saves it.
     commit(&new.log, 2, 1).await;
     let report = pass(&root, &copy).await;
     assert_eq!(report.reclaimed, vec![kept]);

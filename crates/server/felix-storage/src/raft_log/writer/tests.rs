@@ -59,3 +59,15 @@ async fn a_retried_write_counts_its_backoff_apart() {
         "the backoff read as an unpolled answer: {times:?}"
     );
 }
+
+/// **An append whose stored offsets differ from those its entries were
+/// decided at fails.** A store that counts an entry's offsets one way and
+/// writes them another would decide conditionals apart from its peers.
+#[test]
+fn an_append_the_store_counts_differently_fails() {
+    check_decided("t", Index::new(11), 7, 7).expect("the offsets agree");
+    let err = check_decided("t", Index::new(11), 8, 7)
+        .expect_err("an append decided at offsets the store did not take");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("decided up to 7"), "{err}");
+}

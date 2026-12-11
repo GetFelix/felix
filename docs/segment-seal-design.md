@@ -355,10 +355,10 @@ All of these take the seal lock before `log.write()`
 ### Why no acknowledged entry is lost
 
 - **OnCommit.** The callback fires once `durable` covers the entry
-  (`sync_through`, `frame_store.rs:370`). For an entry in N+1 that means
+  (`sync_through` in `frame_store.rs`). For an entry in N+1 that means
   step 4 is done. For an entry in N, step 1 synced N.
 - **Periodic and Quorum, process crash.** These acknowledge at the write
-  (`written_commit`, `frame_store.rs:350`). The recovery rule keeps N+1,
+  (`written_commit` in `frame_store.rs`). The recovery rule keeps N+1,
   so every written entry survives.
 - **Periodic and Quorum, power cut.** `flushed` and the `raft-marks` log
   mark rise only from `durable`, through the progress hook (`:325-328`). A

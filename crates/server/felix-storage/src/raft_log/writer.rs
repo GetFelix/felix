@@ -473,21 +473,9 @@ where
             shared.tail.extend(cuts, batch.into_log_records());
             pending = Some(appended);
         }
-        // What the store took for the append must be what each entry's
-        // conditional was decided at. Every member derives these from its own
-        // log, so a store and a writer that count an entry's offsets
-        // differently would decide conditionals apart: fail the append
-        // instead, in release builds too.
         if let (Some(last), Some(derived)) = (last, base) {
             let stored = log.next_offset_after(last.index).map_err(io_error)?;
-            if stored != derived {
-                return Err(invalid(format!(
-                    "{}: the append through index {} ends at offset {stored}, \
-                     but its entries were decided up to {derived}",
-                    shared.label(),
-                    last.index
-                )));
-            }
+            check_decided(shared.label(), last.index, stored, derived)?;
         }
         timed.write(WriteTimes::of(write_began.elapsed(), &clock, backed_off));
         // Written, not yet on disk: the signal an acknowledgement that does
@@ -900,6 +888,21 @@ async fn write_until_taken<S: RaftStore>(
         *backed_off += slept.elapsed();
         backoff = (backoff * 2).min(Duration::from_secs(1));
     }
+}
+
+/// The append through `last` ended at `stored`, and its entries'
+/// conditionals were decided up to `derived`. Every member derives these
+/// from its own log, so a store and a writer that count an entry's offsets
+/// differently would decide conditionals apart: the append fails instead,
+/// in release builds too.
+fn check_decided(label: &str, last: Index, stored: Offset, derived: Offset) -> io::Result<()> {
+    if stored == derived {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{label}: the append through index {last} ends at offset {stored}, \
+         but its entries were decided up to {derived}"
+    )))
 }
 
 /// A storage error as openraft takes it, keeping an I/O error's kind.
