@@ -131,8 +131,9 @@ issued by it, or the handshake is refused.
 - Read once at startup: trust roots change at a restart.
 - Bearer tokens are still required. This adds a transport factor, it does not
   replace authentication.
-- The Rust client presents a certificate through its `quinn::ClientConfig`.
-  The Python, TypeScript, C and C# clients do not offer client certificates yet.
+- Every client can present one: the Rust client through its
+  `quinn::ClientConfig`, the others from a certificate and key file. See
+  [Auth and TLS](/clients/auth-and-tls/).
 
 ### `FELIX_TLS_REQUIRE_ALPN`
 

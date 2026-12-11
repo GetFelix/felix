@@ -129,10 +129,10 @@ let client = Client::connect(&seeds, "broker.example.com", ClientConfig::optimiz
 ```
 
 The Python, TypeScript, C and C# clients take the same two choices: the platform
-trust store, or a CA file, plus the server name to verify. None presents a
-client certificate yet, so they cannot connect to a broker with
-`FELIX_TLS_CLIENT_CA` set. See [Auth and TLS](/clients/auth-and-tls/) for each
-client.
+trust store, or a CA file, plus the server name to verify. Each also presents
+a client certificate from a PEM certificate and key file, which a broker with
+`FELIX_TLS_CLIENT_CA` set requires. See [Auth and TLS](/clients/auth-and-tls/)
+for each client.
 
 ## Multi-tenancy and isolation
 
@@ -172,7 +172,6 @@ plane.
   and required by default; with `FELIX_INTERNAL_ALLOW_UNAUTHENTICATED=true`
   peers encrypt but do not authenticate each other and the internal network
   is trusted.
-- **Client certificates from the Python, TypeScript, C and C# clients.**
 - **Quotas beyond the publish rate.** Subscriptions, cache use and storage
   are not limited per tenant.
 - **Audit records of data access and broker actions.** The

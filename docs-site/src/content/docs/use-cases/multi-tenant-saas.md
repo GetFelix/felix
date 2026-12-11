@@ -230,8 +230,7 @@ per-tenant encryption or audit log.
 
 **Publisher identity is opt-in.** It is recorded only when enabled. The Python and TypeScript
 bindings cannot turn on `publishers`; they only read `publisher` on paged stream
-records. Client certificates are not available from the Python, TypeScript, C or
-C# clients.
+records.
 
 ## Related
 

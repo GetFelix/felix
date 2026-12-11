@@ -125,8 +125,7 @@ MQTT as the `CONNECT` password.
   token to whoever answered. Set `FELIX_TLS_CERT` and
   `FELIX_TLS_REQUIRE_CERT=true`.
 - Without client certificate binding, a token is a bearer credential: anyone
-  who copies it can use it until it expires (900 s by default). The Python,
-  TypeScript, C and C# clients cannot present client certificates yet.
+  who copies it can use it until it expires (900 s by default).
 - The Kafka and MQTT anonymous-tenant switches (`FELIX_KAFKA_ANONYMOUS_TENANT`,
   `FELIX_MQTT_ANONYMOUS_TENANT`) give a whole tenant to anyone who reaches the
   port. They are for development, and a Kafka connection under that switch is
