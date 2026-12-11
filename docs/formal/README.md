@@ -1319,7 +1319,7 @@ the entry the floor starts at loses a record.
 | `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above (39,188,297 distinct states, depth 43, 36 minutes with 4 workers) |
 | `FelixRaftStreamPurgeMarkerSnapDropsRule.cfg` | the stream snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
 | `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |
-| `FelixRaftStreamPurgeMarkerReform.cfg` | the same with one re-form and no restart: the re-form keeps the leader's log and pads to the base with gap entries | pass, with `FreshAboveCommitted`: a record written later is above every committed one |
+| `FelixRaftStreamPurgeMarkerReform.cfg` | the same with one re-form and no restart: the re-form keeps the leader's log and pads to the base with gap entries; logs of three entries, since four ran past a CI runner's six hours | pass, with `FreshAboveCommitted`: a record written later is above every committed one (19,706,749 distinct states, depth 36, 13 minutes with 4 workers) |
 | `FelixRaftStreamPurgeMarkerReachReform.cfg` | witness: a record written above the marker after a re-form | violate `NeverWritesSwitchedAfterReform` |
 | `FelixRaftStreamPurgeMarkerReachTrim.cfg` | witness: a member purges by the floor of a committed trim above the marker, where the floor offset is below the index the purge reaches | violate `NeverPurgesBySwitchedTrim` |
 | `FelixRaftStreamPurgeMarkerFloorEntry.cfg` | the purge also takes the entry its floor offset starts at | violate `NoAckedLoss` |
