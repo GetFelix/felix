@@ -300,14 +300,13 @@ async fn write<'a>(
     }))
 }
 
-/// A partition's claimed batches and the fence permit they were claimed
-/// under. They run to durability on their own task, holding the permit, so
-/// they neither wait on the connection's writer (a client that stops reading
-/// would otherwise hold the log's commit turn and the shard's fence) nor are
-/// cut short when the connection goes away. That holds even when the claim
-/// loop is dropped part way: a claimed batch is already on the log or handed
-/// to the shard's group, so it still owes its fan-out, and a move must not
-/// overtake it.
+/// A partition's claimed batches and the permit they were claimed under.
+/// They run to durability on their own task, so they neither wait on the
+/// connection's writer (a client that stops reading would otherwise hold
+/// the log's commit turn) nor are cut short when the connection goes away.
+/// That holds even when the claim loop is dropped part way: a claimed batch
+/// is already on the log or handed to the shard's group, so it still owes
+/// its fan-out.
 struct Claims {
     pending: Vec<Pending<'static, PublishOutcome>>,
     permit: Option<WritePermit>,
@@ -322,12 +321,8 @@ impl Claims {
 
     fn complete(&mut self) -> impl Future<Output = Outcomes> + Send + 'static {
         let pending = std::mem::take(&mut self.pending);
-        let permit = self.permit.take();
-        async move {
-            let outcomes = join_all(pending).await;
-            drop(permit);
-            outcomes
-        }
+        self.permit = None;
+        join_all(pending)
     }
 
     fn permit(&self) -> &WritePermit {

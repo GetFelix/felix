@@ -59,8 +59,7 @@ fn every_assigned_shard_at_its_generation_makes_a_point() {
               "generation": 3, "logs": { "records": 41, "group_cursors": 2, "group_dead_letters": 0 } },
             { "tenant_id": "t", "namespace": "ns", "name": "orders", "shard": 1, "kind": "stream",
               "generation": 2, "logs": { "records": 7 } }
-        ],
-        "skipped": []
+        ]
     }));
 
     let shards = match_leader("a", &refs, &offsets).expect("complete");
@@ -77,19 +76,12 @@ fn a_shard_at_another_generation_or_without_an_answer_is_missing() {
         assignment("orders", 0, "a", 4),
         assignment("orders", 1, "a", 2),
         assignment("orders", 2, "a", 2),
-        assignment("scratch", 0, "a", 1),
     ];
     let refs: Vec<&Assignment> = assigned.iter().collect();
     let offsets = answer(serde_json::json!({
         "shards": [
             { "tenant_id": "t", "namespace": "ns", "name": "orders", "shard": 0, "kind": "stream",
               "generation": 3, "logs": { "records": 41 } }
-        ],
-        "skipped": [
-            { "tenant_id": "t", "namespace": "ns", "name": "orders", "shard": 1, "kind": "stream",
-              "reason": "settling" },
-            { "tenant_id": "t", "namespace": "ns", "name": "scratch", "shard": 0, "kind": "stream",
-              "reason": "not_durable" }
         ]
     }));
 
@@ -99,25 +91,8 @@ fn a_shard_at_another_generation_or_without_an_answer_is_missing() {
         missing[0].contains("generation 3 rather than 4"),
         "{missing:?}"
     );
-    assert!(missing[1].contains("settling"), "{missing:?}");
+    assert!(missing[1].contains("orders/1"), "{missing:?}");
     assert!(missing[2].contains("not led there"), "{missing:?}");
-}
-
-#[test]
-fn an_in_memory_stream_is_left_out_rather_than_missing() {
-    let assigned = [assignment("scratch", 0, "a", 1)];
-    let refs: Vec<&Assignment> = assigned.iter().collect();
-    let offsets = answer(serde_json::json!({
-        "shards": [],
-        "skipped": [
-            { "tenant_id": "t", "namespace": "ns", "name": "scratch", "shard": 0, "kind": "stream",
-              "reason": "not_durable" }
-        ]
-    }));
-    assert_eq!(
-        match_leader("a", &refs, &offsets).expect("nothing to back up"),
-        vec![]
-    );
 }
 
 #[test]
