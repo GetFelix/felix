@@ -24,6 +24,9 @@ struct Fake {
     /// While closed, every wait for an entry blocks.
     closed: std::sync::atomic::AtomicBool,
     opened: tokio::sync::Notify,
+    /// While set, a read index blocks until it is cleared and `opened`
+    /// is notified, as one that cannot reach a majority.
+    reads_held: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -128,8 +131,15 @@ impl Fake {
 
 impl GroupConsensus for Fake {
     async fn fresh(&self, _key: &GroupKey, _deadline: Instant) -> Result<FreshGroups> {
+        self.state.lock().read_rounds += 1;
+        loop {
+            let opened = self.opened.notified();
+            if !self.reads_held.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            opened.await;
+        }
         let mut state = self.state.lock();
-        state.read_rounds += 1;
         if state.refuse_reads {
             return Err(BrokerError::StateNotReadable(NotReadable::Refused));
         }
@@ -3050,6 +3060,52 @@ async fn a_failed_hand_over_unfences() {
     );
     drop(fenced);
     assert_eq!(fx.poll(G, 1).await.expect("the fence stayed up"), vec![1]);
+}
+
+/// A poll still waiting on its read index when a hand-over fences the shard
+/// has handed nothing out, so it is refused and gives its slot to the drain.
+/// The flush then skips no group, though the read index never answers.
+#[tokio::test]
+async fn a_poll_waiting_on_its_read_index_gives_way_to_the_fence() {
+    use std::sync::atomic::Ordering;
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.fake().reads_held.store(true, Ordering::SeqCst);
+    let rounds = fx.fake().state.lock().read_rounds;
+    let reading = || fx.fake().state.lock().read_rounds > rounds;
+    let hand_over = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !reading() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the poll never took a read index");
+        let bound = Instant::now() + Duration::from_millis(200);
+        let handed = fx.groups.hand_over(&key(G), TERM, bound).await;
+        fx.fake().reads_held.store(false, Ordering::SeqCst);
+        fx.fake().opened.notify_waiters();
+        handed
+    };
+    let (polled, (fenced, flushed)) = tokio::join!(fx.poll(G, 1), hand_over);
+    assert!(
+        matches!(
+            polled,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a poll waiting on its read index answered {polled:?}"
+    );
+    flushed.expect("the flush skipped the group the poll held");
+    assert!(
+        fx.fake()
+            .written()
+            .iter()
+            .any(|op| matches!(op, GroupOp::Claim { .. })),
+        "the first poll's claim was not handed over: {:?}",
+        fx.fake().written()
+    );
+    drop(fenced);
 }
 
 /// A group whose slot stays busy past the drain's share of the bound is

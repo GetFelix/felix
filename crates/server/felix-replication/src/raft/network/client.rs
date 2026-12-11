@@ -10,8 +10,17 @@
 //! runtime's `commit_hold` for the append after it, which carries the same
 //! or a later commit and so replaces it. Under load that saves one message
 //! per follower per commit; with nothing more to send, the commit goes out
-//! once the hold ends. Heartbeats do not come through here. See
+//! once the hold ends, on its own and not in a heartbeat batch: the
+//! follower's answers reach openraft in send order, so an append sent behind
+//! a batched commit would wait out the batch window as well (#3687). See
 //! docs/per-shard-raft.md, "A commit goes on the next append".
+//!
+//! openraft sends heartbeats through here too, each as a stream of one
+//! append. Those are the appends with no entries that are the only append of
+//! a stream, and they still go in a batch. A commit can be the last append of
+//! a longer stream: openraft waits for every answer of a stream before it
+//! opens the next one, so a commit sent in a batch would hold up the next
+//! write for the window.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -59,24 +68,33 @@ pub(crate) struct Client {
 /// One member of one group, which appends go to.
 pub(super) struct Target {
     pub(super) router: Router,
+    /// The same router, for appends that carry only a commit.
+    pub(super) commits: Router,
     pub(super) to: MemberId,
     pub(super) group: GroupId,
 }
 
 /// Sends one append and waits for its answer. Callers run several at once.
+/// `commit` marks an append with no entries that carries a commit, where the
+/// only append of a stream is a heartbeat.
 trait Appender: Send + Sync + 'static {
-    fn append(&self, rpc: Append, option: RPCOption) -> impl Future<Output = Answer> + Send;
+    fn append(
+        &self,
+        rpc: Append,
+        option: RPCOption,
+        commit: bool,
+    ) -> impl Future<Output = Answer> + Send;
 }
 
 impl Appender for Target {
-    fn append(&self, rpc: Append, option: RPCOption) -> impl Future<Output = Answer> + Send {
-        GroupRouter::append_entries(
-            &self.router,
-            self.to.clone(),
-            self.group.clone(),
-            rpc,
-            option,
-        )
+    fn append(
+        &self,
+        rpc: Append,
+        option: RPCOption,
+        commit: bool,
+    ) -> impl Future<Output = Answer> + Send {
+        let router = if commit { &self.commits } else { &self.router };
+        GroupRouter::append_entries(router, self.to.clone(), self.group.clone(), rpc, option)
     }
 }
 
@@ -150,6 +168,8 @@ struct Appends<S> {
     /// `input` has ended and must not be polled again.
     ended: bool,
     hold: Duration,
+    /// The appends handed out so far.
+    given: usize,
 }
 
 impl<S: Stream<Item = Append> + Unpin> Appends<S> {
@@ -166,6 +186,7 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
             },
         };
         if !held.entries.is_empty() {
+            self.given += 1;
             return Some(held);
         }
         // Dropping `input.next()` at the deadline loses nothing: the stream
@@ -188,7 +209,14 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
                 }
             }
         }
+        self.given += 1;
         Some(held)
+    }
+
+    /// The append just handed out was the only one of its stream, as
+    /// openraft's heartbeat is.
+    fn only(&self) -> bool {
+        self.ended && self.given == 1 && self.next.is_none()
     }
 }
 
@@ -220,8 +248,9 @@ struct Lane<A, S> {
     sent: FuturesOrdered<Sending>,
     /// An append with no entries, kept back while others are in flight. It
     /// would go on another stream than theirs and could arrive first, to be
-    /// refused; held, the next append usually replaces it.
-    held: Option<Append>,
+    /// refused; held, the next append usually replaces it. With whether it
+    /// carries a commit (see [`Appender`]).
+    held: Option<(Append, bool)>,
     /// An answer of this stream acknowledged its append whole.
     acked: bool,
     /// When each append in `sent` went out, in the same order.
@@ -245,9 +274,9 @@ where
     async fn next(&mut self) -> Option<(Answer, bool)> {
         loop {
             if self.sent.is_empty()
-                && let Some(held) = self.held.take()
+                && let Some((held, commit)) = self.held.take()
             {
-                self.send(held);
+                self.send(held, commit);
             }
             let late = self.sent_at.front().map(|sent| *sent + 2 * self.round_trip);
             let open = late.is_none_or(|late| tokio::time::Instant::now() >= late);
@@ -286,8 +315,9 @@ where
                 (appends, append) = pulled => {
                     self.pulling = None;
                     if let Some(append) = append {
+                        let commit = append.entries.is_empty() && !appends.only();
                         self.appends = Some(appends);
-                        self.take(append);
+                        self.take(append, commit);
                     }
                 }
             }
@@ -296,27 +326,27 @@ where
 
     /// Sends `append`, or holds it back if it has no entries and others are
     /// in flight.
-    fn take(&mut self, append: Append) {
+    fn take(&mut self, append: Append, commit: bool) {
         match self.held.take() {
-            Some(held) if replaces(&append, &held) => {}
-            Some(held) => self.send(held),
+            Some((held, _)) if replaces(&append, &held) => {}
+            Some((held, commit)) => self.send(held, commit),
             None => {}
         }
         if append.entries.is_empty() && !self.sent.is_empty() {
-            self.held = Some(append);
+            self.held = Some((append, commit));
         } else {
-            self.send(append);
+            self.send(append, commit);
         }
     }
 
-    fn send(&mut self, append: Append) {
+    fn send(&mut self, append: Append, commit: bool) {
         let prev = append.prev_log_id;
         let last = append.entries.last().map(|entry| entry.log_id()).or(prev);
         let target = Arc::clone(&self.target);
         let option = self.option.clone();
         self.sent_at.push_back(tokio::time::Instant::now());
         self.sent.push_back(Box::pin(async move {
-            (prev, last, target.append(append, option).await)
+            (prev, last, target.append(append, option, commit).await)
         }));
     }
 
@@ -387,6 +417,7 @@ where
             next: None,
             ended: false,
             hold,
+            given: 0,
         }),
         pulling: None,
         sent: FuturesOrdered::new(),
