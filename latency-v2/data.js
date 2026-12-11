@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797017095618,
+  "lastUpdate": 1797017447260,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -107646,6 +107646,72 @@ window.BENCHMARK_DATA = {
             "range": "853.32",
             "unit": "us",
             "extra": "trials: 5\nmedian: 773.00\nmean: 1099.60\nstdev: 853.32\ncv: 77.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f486b4276684a29f2ccec44c473f806c63dce813",
+          "message": "mqtt: a Raft follower waits for the next leader instead of refusing (#3799)\n\n* mqtt: a Raft follower waits for the next leader instead of refusing\n\nA follower that still names a leader that has died forwards a QoS 1\npublish to it. The peer link is down, so forward_publish spends its three\nattempts in about 35 ms and refuses with no code, which writes.rs answered\nat once as not_owner. On a Raft shard that refusal now counts as no leader,\nand the write is sent again until the next leader takes it or the forward\nbudget is spent, as a write to a group with no leader already was.\n\nFixes main's failing qos1_on_a_raft_shard_survives_its_leader_without_duplicates.\n\n* Mark the MQTT failover fix as spec-unaffected\n\nSpec-Unaffected: changes only how an MQTT follower answers when the leader it names cannot be reached; the lease, quorum mark, reports, promotion and handoff are unchanged.",
+          "timestamp": "2026-12-11T19:17:46Z",
+          "tree_id": "1e05d95a917120b45d00e97c35f1a14033fb1399",
+          "url": "https://github.com/GetFelix/felix/commit/f486b4276684a29f2ccec44c473f806c63dce813"
+        },
+        "date": 1797017418774,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 64.80\nstdev: 0.84\ncv: 1.29%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 93,
+            "range": "37.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 93.00\nmean: 110.40\nstdev: 37.82\ncv: 34.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 121,
+            "range": "42.04",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 136.40\nstdev: 42.04\ncv: 30.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "17.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 89.00\nstdev: 17.92\ncv: 20.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 260,
+            "range": "380.04",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 260.00\nmean: 440.20\nstdev: 380.04\ncv: 86.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1795,
+            "range": "490.69",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1795.00\nmean: 1910.20\nstdev: 490.69\ncv: 25.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
