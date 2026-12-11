@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796955313157,
+  "lastUpdate": 1797000120588,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84500,6 +84500,58 @@ window.BENCHMARK_DATA = {
             "range": "36608.03",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1637770.54\nmean: 1639930.39\nstdev: 36608.03\ncv: 2.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b87267891f043ff72744f29d816cf1f285689a84",
+          "message": "tla: model the log-anchored offset switch (Refs #3359) (#3768)\n\n* tla: model the log-anchored offset switch (Refs #3359)\n\nA leader proposes a marker once the fleet gate is finalized; entries above\na marker that hold no record take no offset. The rule is read from the log\nbelow each entry, so a cut that drops an uncommitted marker reverts it and\na second marker is a no-op. Purged ids and snapshots carry it.\n\nFelixRaft: OffsetSwitch override, AppendMarker, a per-entry frame bit each\nmember derives from its own log, and the carry through purge, snapshot,\ninstall and restart. FelixRaftReform: Switch with a gap of one offset per\npadded index; GapZero (+0 above the marker) reuses an acknowledged offset.\nFelixRaftStreamPurge: Switch with a new leader's blank, markers, and the\nrule carried in the stream snapshot.\n\nNew checks: RuleIsPrefixFunction, MembersAgree, Monotone, NoOffsetReuse.\n\nSpec-Affected: FelixRaft, FelixRaftReform and FelixRaftStreamPurge gain the offset switch behind overrides; existing configs keep their state spaces\n\n* tla: offsets past the switch in FelixRaftCond, FelixRaftRestore and a StreamPurge re-form (Refs #3359)\n\nFelixRaftCond with the switch: blanks, membership entries and blanked\npieces take no offset and readers go by offset. Deciding each piece by\nits offset alone (Command::blank_at today) keeps part of a batch, so a\npiece past the first is kept only right after the kept piece before it.\nFelixRaftRestore: the point is an offset and index_at_point takes the\nlast entry ending at or below it. FelixRaftStreamPurge re-forms under the\nswitch, with FreshAboveCommitted. Evidence lines on the marker witnesses.\n\nSpec-Affected: FelixRaftCond, FelixRaftRestore, FelixRaftStreamPurge\n\n* tla: SaveCommit leaves the copy unchanged; a re-form's committed history counts only what it kept (Refs #3359)\n\n* tla: the marker configs that ran past a PR job get a job of their own (Refs #3359)\n\n* tla: FelixRaftCondMarkerBatchPrecondition waits for the 12/21 compute; it ran past the 6 h job (Refs #3359, #3697)\n\n* tla: list FelixRaftCondMarkerBatchPrecondition as unregistered (Refs #3359, #3697)\n\n* tla: two acked records past the marker, and floors as offsets in StreamPurge (Refs #3359)\n\nFelixRaftMarkerTwoWrites gives NoOffsetReuse a pair to compare, and\nFelixRaftMarkerSnapNextIsLast shows it can fail. StreamPurge's floor,\nreads and purge bound are offsets past the marker; a purge reaches the\nlast entry wholly below the floor, as below_floor does.\n\n* tla: cite #3767 as the switch's evidence and name the run rule (Refs #3359)\n\n* tla: a conditional refused at its own offset past the marker, and TwoWrites weighs 10 (Refs #3359)\n\nThe code's precondition past the marker is not exact: caught_up can give\nup and leave the per-entry guess, and a membership entry or blank that\nbypasses the propose task can change the last log id between the read and\nopenraft's check. FelixRaftCond models both as RetryRefusal, a refusal of a\nbatch that matches. RefusedOnlyOnMismatch now covers mismatch refusals, and\nRetryableAtExpected says a retryable one reports the batch's own offset.\nFelixRaftCondMarkerPreconditionRetry checks every safety invariant with it,\nand FelixRaftCondMarkerReachRetry shows such a refusal is answered.\n\n* tla: the offset-rule marker takes no offset\n\nMatches the code: the marker stamps itself switched, so it takes no\noffset and the switch leaves no gap in a stream's offsets. FelixRaft's\nStamp sets the bit on the marker and SwAfter reads the entry's own bit,\nStreamPurge's Take gives a marker none, and Reform's marker takes n = 0.\nRuleIsPrefixFunction now counts a marker at the entry itself.\n\n* tla(reform): the marker itself takes no offset\n\nRuleIsPrefixFunction still asked the first marker to take one offset,\nas an entry with no record below any marker does. Under option 1 the\nmarker counts under the rule it starts, so it takes none.\n\n* tla: bound FelixRaftMarkerSnapNextIsLast to the bug's shape\n\nIts full search ran past CI's hour (depth 29, about 52M distinct states)\nbefore reaching the violation. Constraints keep it to one marker written\nbefore any record, the snapshot before the second write and a second term\nstood for only by a broker past the snapshot. It now finds NoOffsetReuse at\ndepth 31 with 2.7M distinct states, 2.5 minutes on four cores.\n\nRefs #3359\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tla: take FelixRaftCond out of CI, keeping FelixRaftCondTwoTerms\n\nFelixRaftCond has outgrown a CI runner's six hours: this PR's run was cut\noff at 350M distinct states, depth 31, against the 169M recorded for an\nearlier version of the model. The PR's changes leave its states as they are\n(refused.off and .why are fixed by the other fields with the switch off) and\ncost about 3% per state locally, so the size is main's. Its two-term twin\npassed in 22 minutes on the same run and stays the check CI runs.\n\nRefs #3359\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tla: weigh FelixRaftStreamPurgeMarkerSmall by a full run\n\nIt passes with 39.2M distinct states at depth 43, 36 minutes on four local\ncores. The guess of 11 minutes put it in an hour shard, where it was cut\noff at 22M states; at 80 it gets a job of its own.\n\nRefs #3359\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tla: shrink FelixRaftStreamPurgeMarkerReform to three-entry logs\n\nWith four entries it ran past a CI runner's six hours (225M distinct states\nat depth 26 when cut off). With three it passes in 19.7M distinct states,\ndepth 36, 13 minutes on four cores, and keeps the leader change, the trim\nand the marker. A record above the marker after a re-form is still reachable\nat three entries: the ReachReform witness violates there too.\n\nRefs #3359\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T07:34:21-07:00",
+          "tree_id": "94bdd4fa87dac0a3a9a95c64cb60343eb12b0da5",
+          "url": "https://github.com/GetFelix/felix/commit/b87267891f043ff72744f29d816cf1f285689a84"
+        },
+        "date": 1797000120028,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 506905.25,
+            "range": "24315.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 506905.25\nmean: 511449.47\nstdev: 24315.06\ncv: 4.75%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 506905.25,
+            "range": "24315.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 506905.25\nmean: 511449.47\nstdev: 24315.06\ncv: 4.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 131086.7,
+            "range": "3590.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 131086.70\nmean: 129794.12\nstdev: 3590.58\ncv: 2.77%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1310866.97,
+            "range": "35905.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1310866.97\nmean: 1297941.22\nstdev: 35905.74\ncv: 2.77%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
