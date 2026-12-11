@@ -1188,6 +1188,33 @@ async fn an_ack_above_a_gap_survives_a_change_of_leader() {
     );
 }
 
+/// **A repeated ack of a record acked above a gap writes nothing**: the
+/// table already holds it, so the retry is answered from there.
+#[tokio::test]
+async fn a_repeated_ack_above_a_gap_writes_one_entry() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    let k = key(G);
+    fx.groups.ack(&k, 1, later()).await.expect("ack");
+    let before = fx.fake().state.lock().next_index;
+    fx.groups.ack(&k, 1, later()).await.expect("repeated ack");
+    assert_eq!(entries_since(&fx, before), 0, "the repeat wrote an entry");
+    let acked: Vec<u64> = fx
+        .fake()
+        .groups
+        .read()
+        .table()
+        .group(G)
+        .map(|s| s.acked.iter().copied().collect())
+        .unwrap_or_default();
+    assert_eq!(acked, vec![1]);
+    // The gap still closes over it.
+    fx.groups.ack(&k, 0, later()).await.expect("ack 0");
+    let cursor = fx.fake().groups.read().table().group(G).map(|s| s.cursor);
+    assert_eq!(cursor, Some(2));
+}
+
 /// **A redriven dead letter's ack survives a change of leader** when the
 /// advance over the dead letter was lost: the rebuilt tracker settles the
 /// dead letter above the table's cursor, so the record's ack is below the
