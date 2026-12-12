@@ -96,14 +96,18 @@ impl EpochStart {
     }
 }
 
-/// A re-form epoch as the copy's `raft-epoch` file names it, by index: its
-/// base ends at index `after` and its first entry is at index `first`. The
-/// offsets come from the log, which alone knows where the base ends, so
-/// every member that holds the base derives the same [`EpochStart`].
+/// A re-form epoch as the copy's `raft-epoch` file names it: its base ends
+/// at index `after` and its first entry is at index `first`. When the file
+/// records the epoch's first offset, the epoch starts there; otherwise the
+/// offsets come from the log, which alone knows where the base ends. Either
+/// way every member that holds the base derives the same [`EpochStart`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpochGap {
     pub after: Index,
     pub first: Index,
+    /// The first offset the re-form planned, from the base's
+    /// `first_offset`. `None` pads by index ([`gap_end_offset`]).
+    pub first_offset: Option<Offset>,
 }
 
 impl EpochGap {
@@ -117,10 +121,18 @@ impl EpochGap {
             after,
             first: LogStart {
                 index: self.first,
-                offset: gap_end_offset(after, self.first),
+                offset: epoch_offset(after, self.first, self.first_offset),
             },
         }
     }
+}
+
+/// Where an epoch at index `first` over a base that ends at `after` starts
+/// its offsets: at `planned`, the first offset the re-form recorded, or by
+/// index padding without one. A planned offset below the base's end is
+/// kept as it is, so [`EpochStart`]'s check refuses it.
+pub fn epoch_offset(after: LogStart, first: Index, planned: Option<Offset>) -> Offset {
+    planned.unwrap_or_else(|| gap_end_offset(after, first))
 }
 
 /// The base offset of a re-form epoch's first entry, at index `first`,

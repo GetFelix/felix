@@ -89,6 +89,7 @@ pub(crate) fn copy(
         committed,
         vote,
         reserved: None,
+        reserved_offset: None,
         floor: None,
         rotated_by: None,
         terms: probes

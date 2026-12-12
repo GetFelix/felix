@@ -91,6 +91,7 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_ABANDON,
     RAFT_MEMORY_SHARDS,
     RAFT_SNAPSHOT_OFFSETS,
+    RAFT_REFORM_OFFSETS,
 ];
 
 /// What every 0.8 broker reports and uses from the start: every feature in
@@ -372,6 +373,15 @@ pub const RAFT_WRITTEN_COMMIT: FleetFeature = FleetFeature::new("raft_written_co
 /// abandon only once this is finalized (`docs/per-shard-raft.md`,
 /// "Abandoning a lost group").
 pub const RAFT_ABANDON: FleetFeature = FleetFeature::new("raft_abandon");
+
+/// Every broker starts a re-formed Raft epoch at the first offset its
+/// `raft-epoch` base records, not at one derived from the first index, and
+/// its re-form survey reports each copy's reserved next offset. Until it is
+/// finalized a re-form plan starts the epoch's offsets at its first index,
+/// which an older broker derives by itself. Finalizing needs metadata level
+/// 61, where the control plane keeps a base's first offset
+/// (`docs/raft-batch-entries-design.md`, "The fleet gate for offset bounds").
+pub const RAFT_REFORM_OFFSETS: FleetFeature = FleetFeature::new("raft_reform_offsets");
 
 /// The most features one gate tracks. A report longer than this is cut, which
 /// only ever leaves features off.

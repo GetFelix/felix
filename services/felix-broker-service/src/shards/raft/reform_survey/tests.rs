@@ -34,6 +34,7 @@ fn report() -> WireReport {
             committed: None,
             vote: None,
             reserved: None,
+            reserved_offset: None,
             floor: None,
             rotated_by: None,
             terms: Default::default(),

@@ -25,6 +25,7 @@ fn copy(name: &str, terms: &[u64], committed: Option<u64>, vote: Option<u64>) ->
         committed,
         vote,
         reserved: None,
+        reserved_offset: None,
         floor: None,
         rotated_by: None,
         terms: terms
@@ -99,6 +100,7 @@ fn record(
         ordered: Some(Vec::new()),
         restore: None,
         next_offset: None,
+        offsets: false,
     }
 }
 
@@ -1492,4 +1494,91 @@ fn a_copy_without_the_bases_offsets_matches_a_record_with_them() {
         !matches!(planned, Err(Refused::BasesDiffer(_))),
         "{planned:?}"
     );
+}
+
+/// The relaxed crash in step 4 of `docs/raft-batch-entries-design.md`: the
+/// base ends at index 100, where blanks leave its next offset at 95. The
+/// lost tail at indexes 100 and 101 held batches that acknowledged offsets
+/// 95 to 104, which `b` and `c` counted under a reservation through index
+/// 101 and offset 105 before a power cut took them. No disk holds any of
+/// it, so only the reservations say how far offsets went.
+fn relaxed_crash(offsets: bool, reserved_offset: Option<u64>) -> ReformPlan<&'static str> {
+    let mut rec = record(&["a", "b", "c"], &[], &[], floor(99, 0, 1));
+    rec.offset_floor = Some(99);
+    // The leader reported its commit at index 99 before the crash.
+    rec.next_offset = Some(95);
+    rec.offsets = offsets;
+    let terms = [1; 100];
+    let cut = |name| {
+        let mut read = reserved(copy(name, &terms, Some(99), Some(1)), 101);
+        read.reserved_offset = reserved_offset;
+        kept(read, RotatedBy::PowerCut { to: 1 })
+    };
+    plan(
+        &rec,
+        vec![
+            ("a", report(copy("a", &terms, Some(99), Some(1)), vec![])),
+            ("b", report(blank(), vec![cut("b")])),
+            ("c", report(blank(), vec![cut("c")])),
+        ],
+    )
+}
+
+/// Every acknowledged offset of the lost tail is below the new epoch's
+/// first offset, though its first index (102) is not above them.
+#[test]
+fn a_relaxed_crash_never_gives_an_acknowledged_offset_out_again() {
+    let plan = relaxed_crash(true, Some(105));
+    assert_eq!(plan.base_end(), 100);
+    assert_eq!(plan.first_index, 102, "past the reserved index");
+    assert!(
+        plan.first_offset > 104,
+        "offsets 95..=104 were acknowledged; the epoch starts at {}",
+        plan.first_offset
+    );
+    assert_eq!(plan.first_offset, 105);
+    // The record knew offsets up to 95; past it the jump is skipped.
+    assert_eq!(plan.lost_end, Some(95));
+}
+
+/// A broker that predates the reservation's offset reports none, and the
+/// reserved index plus one stands in, as `raft-reserved` v1 reads.
+#[test]
+fn a_reservation_without_an_offset_reads_as_its_index() {
+    let plan = relaxed_crash(true, None);
+    assert_eq!(plan.first_offset, 102);
+}
+
+/// Until the fleet finalizes `raft_reform_offsets` the plan starts the
+/// offsets at the first index, which every broker derives by itself.
+#[test]
+fn without_the_fleet_gate_the_first_offset_is_the_first_index() {
+    let plan = relaxed_crash(false, Some(105));
+    assert_eq!(plan.first_offset, plan.first_index);
+    assert_eq!(plan.first_offset, 102);
+}
+
+/// Each offset bound counts on its own: the floor's next offset, and an
+/// earlier epoch's first offset, each above every index bound.
+#[test]
+fn the_first_offset_is_the_highest_offset_bound() {
+    let base = EpochBase {
+        base_last: None,
+        first_index: 10,
+        first_offset: Some(500),
+        lost_end: None,
+    };
+    let mut rec = record(&["a"], &[], &[base], None);
+    rec.offsets = true;
+    let a = at_epoch(copy_from("a", &[(10, 1), (11, 1)], Some(1)), &[base]);
+    let mut a = a;
+    a.committed = Some(11);
+    let planned = plan(&rec, vec![("a", report(a.clone(), vec![]))]);
+    assert_eq!(planned.first_index, 12);
+    assert_eq!(planned.first_offset, 500, "an earlier epoch's first offset");
+
+    rec.next_offset = Some(900);
+    let planned = plan(&rec, vec![("a", report(a, vec![]))]);
+    assert_eq!(planned.first_offset, 900, "the floor's next offset");
+    assert_eq!(planned.lost_end, Some(900));
 }

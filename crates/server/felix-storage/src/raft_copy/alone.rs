@@ -113,6 +113,12 @@ pub struct Alone<'a> {
     /// The highest index the control plane holds as committed in any epoch
     /// of the shard, when it holds one. A restore's line must clear it.
     pub floor: Option<u64>,
+    /// One past the highest offset the control plane holds as committed,
+    /// when it holds one. A restore's line must clear it too.
+    pub next_offset: Option<u64>,
+    /// Plan the first offset from the offset bounds: the fleet finalized
+    /// `raft_reform_offsets`, or there is no fleet ([`GroupRecord::offsets`]).
+    pub offsets: bool,
 }
 
 /// What [`CopyRoot::reform_alone`] did.
@@ -345,6 +351,7 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
         ordered: Some(vec![me_voter]),
         restore: None,
         next_offset: None,
+        offsets: a.offsets,
     };
     let refuse = |why: String| io::Error::other(format!("{}: {why}", a.dir.display()));
     let mut asked = first_probes(&record);
@@ -366,16 +373,28 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                     .map(|last| last.index.get());
                 let mut base = new_base(&view);
                 if restored {
-                    let given = bases
+                    let mut given = bases
                         .iter()
                         .map(|base| base.first_index)
                         .chain(a.floor)
                         .chain(last)
                         .max();
+                    if a.offsets {
+                        given = given
+                            .max(bases.iter().map(EpochBase::first_offset).max())
+                            .max(a.next_offset.map(|end| end.saturating_sub(1)));
+                    }
+                    let now = now_millis();
                     base.first_index =
-                        restored_first(base.first_index, given, now_millis()).map_err(refuse)?;
-                    // Offsets start at the first index, as in every plan.
-                    base.first_offset = base.first_offset.map(|_| base.first_index);
+                        restored_first(base.first_index, given, now).map_err(refuse)?;
+                    // Without the offset bounds offsets start at the first
+                    // index, as in every such plan.
+                    base.first_offset = match (a.offsets, base.first_offset) {
+                        (true, Some(first)) => {
+                            Some(restored_first(first, given, now).map_err(refuse)?)
+                        }
+                        (_, planned) => planned.map(|_| base.first_index),
+                    };
                     tracing::warn!(
                         shard = a.label,
                         first_index = base.first_index,

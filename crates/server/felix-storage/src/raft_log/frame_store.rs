@@ -783,14 +783,18 @@ impl FrameStore {
     }
 
     /// The offset of a re-form epoch's first entry, at index `first`, over
-    /// a base whose last entry is `base_last` (`None`: an empty base). The
-    /// re-form's purged id and its gap snapshot both carry this end, so a
-    /// voter and a learner that installs the snapshot start the epoch at
-    /// one offset. `None` when the log no longer holds the base's last entry.
+    /// a base whose last entry is `base_last` (`None`: an empty base):
+    /// `planned`, the first offset the epoch's base records, or by index
+    /// padding without one. The re-form's purged id and its gap snapshot
+    /// both carry this end, so a voter and a learner that installs the
+    /// snapshot start the epoch at one offset. `None` when the log no
+    /// longer holds the base's last entry; an error when `planned` is below
+    /// the base's end, where the epoch would give an offset out again.
     pub fn epoch_first_offset(
         &self,
         base_last: Option<Index>,
         first: Index,
+        planned: Option<Offset>,
     ) -> Result<Option<Offset>> {
         let after = match base_last {
             Some(last) => match self.end_offset_of(last)? {
@@ -805,7 +809,18 @@ impl FrameStore {
                 offset: 0,
             },
         };
-        Ok(Some(super::frame_log::gap_end_offset(after, first)))
+        let offset = super::frame_log::epoch_offset(after, first, planned);
+        if offset < after.offset {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}: the epoch at index {first} starts at offset {offset}, below its base's \
+                     end {}",
+                    self.inner.label, after.offset
+                ),
+            )));
+        }
+        Ok(Some(offset))
     }
 
     /// Whether a re-form epoch after `base_last` comes after the offset-rule
@@ -1028,6 +1043,20 @@ impl FrameStore {
         base_end: Offset,
         first_index: Index,
     ) -> Result<()> {
+        Self::re_form_at_for_tests(dir, base_last, base_end, first_index, None)
+    }
+
+    /// [`Self::re_form_for_tests`] with the epoch's first offset recorded as
+    /// `first_offset`, as a re-form planned in offsets records it. Not an
+    /// API.
+    #[doc(hidden)]
+    pub fn re_form_at_for_tests(
+        dir: &Path,
+        base_last: Index,
+        base_end: Offset,
+        first_index: Index,
+        first_offset: Option<Offset>,
+    ) -> Result<()> {
         use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
         epoch_file::store(
             dir,
@@ -1040,7 +1069,7 @@ impl FrameStore {
                         term: 1,
                     }),
                     first_index: first_index.get(),
-                    first_offset: None,
+                    first_offset,
                     lost_end: None,
                 }],
             },
@@ -1049,7 +1078,7 @@ impl FrameStore {
             index: base_last.next(),
             offset: base_end,
         };
-        let end = super::frame_log::gap_end_offset(after, first_index);
+        let end = super::frame_log::epoch_offset(after, first_index, first_offset);
         purged::store(
             dir,
             &purged::Purged::ending_at(
@@ -1114,13 +1143,17 @@ impl FrameStore {
     /// an API.
     #[doc(hidden)]
     pub async fn open_epoch_for_tests(&self, first: Index) -> Result<()> {
+        let planned = epochs(&self.inner.dir)?
+            .into_iter()
+            .find(|gap| gap.first == first)
+            .and_then(|gap| gap.first_offset);
         let first_offset = {
             let log = self.inner.log.read();
             let after = LogStart {
                 index: log.next_index(),
                 offset: log.next_offset(),
             };
-            super::frame_log::gap_end_offset(after, first)
+            super::frame_log::epoch_offset(after, first, planned)
         };
         RaftStore::open_gap(self, first, first_offset).await
     }
@@ -2279,6 +2312,7 @@ fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
         .map(|base| EpochGap {
             after: Index::new(base.base_end()),
             first: Index::new(base.first_index),
+            first_offset: base.first_offset,
         })
         .collect())
 }

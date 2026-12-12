@@ -500,6 +500,7 @@ async fn replan(extra: &[(u64, u64)]) -> Result<ReformPlan<&'static str>, Refuse
         ordered: Some(Vec::new()),
         restore: None,
         next_offset: None,
+        offsets: false,
     };
     plan_reform(&record, &reports)
 }
@@ -602,6 +603,7 @@ async fn a_plan_never_takes_a_kept_adopted_base() {
         ordered: Some(Vec::new()),
         restore: None,
         next_offset: None,
+        offsets: false,
     };
     let plan = plan_reform(&record, &reports).expect("a plan");
     assert_ne!(plan.source.1, Source::Kept(adopted.path().to_path_buf()));

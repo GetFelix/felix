@@ -965,6 +965,7 @@ impl crate::raft_copy::GapFold for Seen {
         _log: &'a crate::raft_log::FrameStore,
         _base: Option<LogPoint>,
         gap_end: LogPoint,
+        _first_offset: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = std::io::Result<crate::raft_log::StoredSnapshot>>
@@ -1509,6 +1510,7 @@ impl crate::raft_copy::GapFold for CarriesEnd {
         log: &'a crate::raft_log::FrameStore,
         base: Option<LogPoint>,
         gap_end: LogPoint,
+        first_offset: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = std::io::Result<crate::raft_log::StoredSnapshot>>
@@ -1518,7 +1520,7 @@ impl crate::raft_copy::GapFold for CarriesEnd {
     > {
         Box::pin(async move {
             let end = log
-                .epoch_first_offset(base.map(|base| base.index), gap_end.index.next())
+                .epoch_first_offset(base.map(|base| base.index), gap_end.index.next(), first_offset)
                 .map_err(std::io::Error::other)?
                 .expect("the base is held");
             Ok(crate::raft_log::StoredSnapshot {

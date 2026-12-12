@@ -156,6 +156,7 @@ async fn a_point_above_the_saved_commit_plans_at_the_point() {
             planned_at_millis: 0,
         }),
         next_offset: None,
+        offsets: false,
     };
     let empty = |name: &str| CopyRead {
         path: PathBuf::from(name),

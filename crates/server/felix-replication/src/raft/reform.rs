@@ -94,6 +94,7 @@ impl GapFold for GapSnapshot {
         log: &'a FrameStore,
         base: Option<LogPoint>,
         gap_end: LogPoint,
+        first_offset: Option<u64>,
     ) -> Pin<Box<dyn Future<Output = io::Result<StoredSnapshot>> + Send + 'a>> {
         Box::pin(super::machine::gap_snapshot(
             dir,
@@ -102,6 +103,7 @@ impl GapFold for GapSnapshot {
             &self.voters,
             base,
             gap_end,
+            first_offset,
             self.carry_offsets,
         ))
     }

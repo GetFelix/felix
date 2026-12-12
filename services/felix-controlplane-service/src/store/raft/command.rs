@@ -809,6 +809,14 @@ impl MetaCommand {
             {
                 55
             }
+            // Finalizing re-form offsets lets a plan start an epoch's offsets
+            // below its first index, which members before level 61 would
+            // drop from the base and so start at the first index.
+            Self::FinalizeFleetFeature { feature, .. }
+                if feature == felix_common::fleet::RAFT_REFORM_OFFSETS.name() =>
+            {
+                61
+            }
             Self::RegisterNodeInFleet { .. } | Self::FinalizeFleetFeature { .. } => 2,
             Self::CreateResources { .. } => 5,
             Self::RevokePrincipals { .. } => 7,

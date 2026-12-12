@@ -735,6 +735,7 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
             &voters,
             base,
             gap_end,
+            None,
             carry,
         )
     };

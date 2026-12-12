@@ -42,6 +42,7 @@ fn copy(path: &str, rotated_by: Option<RotatedBy>, floor: Option<CarriedFloor>) 
         committed: Some(1_150),
         vote: Some(4),
         reserved: Some(5_000),
+        reserved_offset: None,
         floor,
         rotated_by,
         terms: BTreeMap::from([(40, Some(2)), (1_200, Some(4)), (2_000, None)]),

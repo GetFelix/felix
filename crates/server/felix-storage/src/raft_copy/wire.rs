@@ -52,6 +52,11 @@ pub struct WireCopy {
     pub committed: Option<u64>,
     pub vote: Option<u64>,
     pub reserved: Option<u64>,
+    /// The next offset `raft-reserved` reserves below. Left out when
+    /// `None`, so a report without it is the same bytes as before it
+    /// existed; a planner reads its absence as `reserved + 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_offset: Option<u64>,
     pub floor: Option<WireFloor>,
     /// `"restore"`, or the copy id a power cut rotated into.
     pub rotated_by: Option<WireRotated>,
@@ -152,6 +157,7 @@ impl From<&CopyRead> for WireCopy {
             committed: read.committed,
             vote: read.vote,
             reserved: read.reserved,
+            reserved_offset: read.reserved_offset,
             floor: read.floor.as_ref().map(WireFloor::from),
             rotated_by: read.rotated_by.map(|by| match by {
                 RotatedBy::PowerCut { to } => WireRotated::PowerCut { to },
@@ -179,6 +185,7 @@ impl From<WireCopy> for CopyRead {
             committed: wire.committed,
             vote: wire.vote,
             reserved: wire.reserved,
+            reserved_offset: wire.reserved_offset,
             floor: wire.floor.as_ref().map(CarriedFloor::from),
             rotated_by: wire.rotated_by.map(|by| match by {
                 WireRotated::PowerCut { to } => RotatedBy::PowerCut { to },
