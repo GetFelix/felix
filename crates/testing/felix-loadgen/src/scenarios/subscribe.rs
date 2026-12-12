@@ -81,9 +81,7 @@ fn single(next: Result<Option<Event>>) -> Result<Item> {
     match next {
         Ok(Some(event)) => Ok(Item::Record(0, event)),
         Ok(None) => Ok(Item::Ended),
-        Err(err) if err.chain().any(|cause| cause.is::<SubscriptionDropped>()) => {
-            Ok(Item::Dropped)
-        }
+        Err(err) if err.chain().any(|cause| cause.is::<SubscriptionDropped>()) => Ok(Item::Dropped),
         Err(err) => Err(err),
     }
 }
