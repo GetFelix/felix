@@ -625,8 +625,9 @@ Lapse(o) ==
                    polls, seen, xfer, spent>>
 
 \* What an acknowledgement of `o` decides: the tracker after the settle and
-\* the entries it proposes. An ack that closes no run and that the table's
-\* cursor has not passed proposes `ack(o)` of its own. The tracker's
+\* the entries it proposes. An ack that closes no run, that the table's
+\* cursor has not passed and that the table does not already list proposes
+\* `ack(o)` of its own. The tracker's
 \* position is not enough: a rebuilt tracker settles a dead letter above
 \* the cursor with no advance, and its redrive is then below the tracker
 \* only. The cursor is read with the leader's own entries applied, as the
@@ -639,7 +640,8 @@ AckPlan(o) ==
         fin == IF o \in t.owed
                THEN {[kind |-> "finish", o |-> o, hyd |-> t.hyd, cre |-> t.cre]}
                ELSE {}
-        ahead == IF DurableAckAhead /\ s.adv = {} /\ o >= Fold(Full).cursor
+        ahead == IF /\ DurableAckAhead /\ s.adv = {}
+                    /\ o >= Fold(Full).cursor /\ o \notin Fold(Full).acked
                  THEN {[kind |-> "ack", o |-> o, hyd |-> t.hyd, cre |-> t.cre]}
                  ELSE {}
     IN [t |-> s.t, es |-> s.adv \cup fin \cup ahead, fin |-> fin]
@@ -674,8 +676,8 @@ SpendRetry(o) ==
 \* code also takes an ack of an unsettled record no consumer was given;
 \* that only settles it early, and is left out. Retries are bounded by
 \* MaxAckRetries per run: one already reaches a retry answered before the
-\* first ack is durable, and more only repeat that interleaving with
-\* further idempotent `ack` entries.
+\* first ack is durable, and more only repeat that interleaving. Once the
+\* table lists the ack, a retry proposes nothing.
 \* Whether the tracker counts `o` as delivered since its redrive. With
 \* CountOwnDeliveries only a hand-out of its own that was not taken back
 \* does; without it, any claim or count, restored ones included.
