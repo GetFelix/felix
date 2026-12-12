@@ -45,7 +45,7 @@ use super::CacheRequest;
 use crate::serving::auth::{AuthContext, BrokerAuth};
 use crate::serving::lease::LeaseMint;
 use crate::shards::lifecycle::fence::{self, Fenced};
-use crate::shards::routing::{Dispatch, IngressRouter, RaftRefusal, Reason, StreamEngine};
+use crate::shards::routing::{Dispatch, IngressRouter, RaftRefusal, StreamEngine};
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::peer::metrics;
 use felix_replication::peer::server::PeerRequestHandler;
@@ -980,14 +980,8 @@ impl ForwardingHandler {
             }
             Dispatch::Unavailable(reason) => {
                 metrics::record_served(metrics::OUTCOME_REFUSED);
-                // Checked before any write, so a move is told apart: the
-                // requester waits for the successor instead of retrying here.
-                let code = match reason {
-                    Reason::Moving => ErrorCode::Moving,
-                    _ => ErrorCode::Unavailable,
-                };
                 return Some(Denial::Refused {
-                    code,
+                    code: ErrorCode::Unavailable,
                     detail: reason.to_string(),
                 });
             }
@@ -1083,10 +1077,8 @@ impl ForwardingHandler {
             return denial;
         }
         metrics::record_served(metrics::OUTCOME_REFUSED);
-        // The release that stopped serving is a move, and the routes may not
-        // name the successor yet.
         Denial::Refused {
-            code: ErrorCode::Moving,
+            code: ErrorCode::Unavailable,
             detail: refused.to_string(),
         }
     }

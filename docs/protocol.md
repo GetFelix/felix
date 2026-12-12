@@ -2531,12 +2531,9 @@ stream and the reason, such as `publish to t1/ns/orders refused: shard is
 moving to another broker`, and the client retries; once the routes name the
 successor the retry goes there. `Connection::publisher` and the streaming
 publishers do not retry for you, because a resend would reorder the stream, so
-they return the refusal. `Client` retries it. An MQTT connection has no
-redirect to follow, so the broker sends the write again itself, to wherever
-the routes then say. It stops after two seconds or when the publish's forward
-budget ends, whichever comes first, and refuses with `not_owner`. A forward
-that reaches the old owner is sent again the same way, because that owner
-answers it as moving. A write that reaches the new owner while it is still
+they return the refusal. `Client` retries it. MQTT and Kafka reach only durable
+streams, so a move of an in-memory shard is seen only by QUIC clients, which
+retry `moving`. A write that reaches the new owner while it is still
 opening the shard is refused as `not_ready` the same way. A
 consumer-group operation, once the move cuts over, is answered with
 `NotLeader` naming the new owner (an error with code

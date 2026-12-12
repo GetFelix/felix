@@ -66,12 +66,6 @@ pub enum ErrorCode {
     /// in answer to a forwarded cache op on a Raft shard. Not retryable: it
     /// cannot fit later.
     TooLarge = 15,
-    /// The shard was released for a move, or stopped serving here, and the
-    /// routes do not yet name its successor. Nothing was written. Not retried
-    /// against this peer, which no longer holds the shard: the requester
-    /// dispatches again once its routes catch up. A peer from before this
-    /// code answers the same refusal as `Unavailable`.
-    Moving = 16,
 }
 
 impl ErrorCode {
@@ -93,7 +87,6 @@ impl ErrorCode {
             13 => Ok(ErrorCode::LeadershipLost),
             14 => Ok(ErrorCode::CacheFull),
             15 => Ok(ErrorCode::TooLarge),
-            16 => Ok(ErrorCode::Moving),
             other => Err(Error::UnknownInternalErrorCode(other)),
         }
     }

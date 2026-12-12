@@ -270,7 +270,6 @@ impl PeerTransportConfig {
             .union(PeerCapabilities::NODE_INCARNATION)
             .union(PeerCapabilities::LANE_RENEWAL)
             .union(PeerCapabilities::REFUSAL_REASONS)
-            .union(PeerCapabilities::MOVING_REFUSAL)
             .union(PeerCapabilities::RAFT_LAYOUTS)
     }
 

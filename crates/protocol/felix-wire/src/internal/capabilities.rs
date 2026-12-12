@@ -102,10 +102,6 @@ impl PeerCapabilities {
     /// bounded chunks. Offered with `RAFT`; a learner pulls only from a
     /// voter that offers it, and with none stays a learner.
     pub const RAFT_BASE_PULL: Self = Self(1 << 30);
-    /// Offered by a caller that decodes [`ErrorCode::Moving`](super::ErrorCode::Moving).
-    /// To any other caller the owner answers the same refusal as
-    /// `Unavailable`, a code every build decodes.
-    pub const MOVING_REFUSAL: Self = Self(1 << 31);
 
     /// What every 0.8 broker offers as a listener, whatever its
     /// configuration. A caller refuses a peer whose `HelloOk` lacks any of
