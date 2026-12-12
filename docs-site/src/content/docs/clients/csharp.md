@@ -248,7 +248,8 @@ copy of the payload, so it stays valid after the next read. `StartOffset` is whe
 the subscription began. `SkippedBefore` counts the offsets just below an event that
 hold none, and `SkipReason` says why: `Removed` for records the broker never delivers
 or retention removed, `LostInReform` and `SkippedByReform` after a re-form that lost
-acknowledged records or may have.
+acknowledged records or may have. `Unknown` is a reason a newer broker sent that this
+library does not name.
 
 ### Every shard
 

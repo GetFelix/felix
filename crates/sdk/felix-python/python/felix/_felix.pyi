@@ -353,7 +353,7 @@ class Event:
     offset: int | None
     skipped_before: int
     skip_reason: str
-    """Why the ``skipped_before`` offsets hold no event: ``"removed"``, ``"lost_in_reform"`` or ``"skipped_by_reform"``."""
+    """Why the ``skipped_before`` offsets hold no event: ``"removed"``, ``"lost_in_reform"``, ``"skipped_by_reform"`` or ``"unknown"``."""
     publisher: str | None
     """Who published the record; needs ``publishers=True``."""
     timestamp_micros: int | None

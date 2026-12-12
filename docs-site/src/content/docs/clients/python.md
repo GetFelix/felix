@@ -864,7 +864,7 @@ signal that the queue overflowed.
 `event.skip_reason` says why the skipped offsets hold nothing. `"removed"`
 covers records the broker never delivers and records retention removed.
 `"lost_in_reform"` and `"skipped_by_reform"` follow a re-form, and mean
-acknowledged records were lost or may have been. Group records carry the same
+acknowledged records were lost or may have been. `"unknown"` is a reason a newer broker sent that this client does not name. Group records carry the same
 value as `skipped_reason`.
 
 ### A consumer that survives a restart

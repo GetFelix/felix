@@ -91,10 +91,11 @@ pub use error::{
     felix_last_error_message,
 };
 pub use event::{
-    FELIX_SKIP_LOST_IN_REFORM, FELIX_SKIP_REMOVED, FELIX_SKIP_SKIPPED_BY_REFORM, FelixEvent,
-    FelixSkipReason, felix_event_free, felix_event_header, felix_event_header_count,
-    felix_event_key, felix_event_offset, felix_event_payload, felix_event_publisher,
-    felix_event_skip_reason, felix_event_skipped_before, felix_event_timestamp,
+    FELIX_SKIP_LOST_IN_REFORM, FELIX_SKIP_REMOVED, FELIX_SKIP_SKIPPED_BY_REFORM,
+    FELIX_SKIP_UNKNOWN, FelixEvent, FelixSkipReason, felix_event_free, felix_event_header,
+    felix_event_header_count, felix_event_key, felix_event_offset, felix_event_payload,
+    felix_event_publisher, felix_event_skip_reason, felix_event_skipped_before,
+    felix_event_timestamp,
 };
 pub use groups::{
     FelixDeletedCallback, FelixDoneCallback, FelixExtendCallback, FelixGroupInfo,

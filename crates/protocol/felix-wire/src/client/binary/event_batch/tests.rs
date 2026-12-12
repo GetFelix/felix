@@ -243,10 +243,11 @@ fn the_skip_reason_follows_the_count() {
     );
 }
 
-/// A reason this build does not know is refused: reading it as a removal
-/// would hide a loss.
+/// A reason this build does not know decodes as `Unknown` with the count
+/// intact: reading it as a removal would hide a loss, and refusing the frame
+/// would kill the subscription when a later release adds a reason.
 #[test]
-fn an_unknown_skip_reason_is_refused() {
+fn an_unknown_skip_reason_decodes_as_unknown() {
     let payloads = vec![Bytes::from_static(b"x")];
     let bytes =
         binary::encode_shared_event_batch_bytes_with_skip(&payloads, 5, 3, SkipReason::Removed)
@@ -255,10 +256,14 @@ fn an_unknown_skip_reason_is_refused() {
     let mut payload = frame.payload.to_vec();
     payload[16] = 3;
     let frame = Frame::new(frame.header.flags, Bytes::from(payload)).expect("frame");
-    assert!(matches!(
-        binary::decode_shared_event_batch(&frame),
-        Err(Error::UnknownSkipReason(3))
-    ));
+    let batch = binary::decode_shared_event_batch(&frame).expect("decode");
+    assert_eq!(batch.skipped_before, 3);
+    assert_eq!(batch.skip_reason, SkipReason::Unknown);
+    assert_eq!(batch.payloads.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<SkipReason>("\"a_future_reason\"").expect("json"),
+        SkipReason::Unknown
+    );
 
     // A frame that ends inside the reason is short, not a removal.
     let bytes = binary::encode_event_batch_bytes_with_skip(1, &[], 5, 3, SkipReason::Removed)
@@ -277,8 +282,9 @@ fn skip_reason_codes_round_trip() {
         SkipReason::Removed,
         SkipReason::LostInReform,
         SkipReason::SkippedByReform,
+        SkipReason::Unknown,
     ] {
-        assert_eq!(SkipReason::from_code(reason.code()), Some(reason));
+        assert_eq!(SkipReason::from_code(reason.code()), reason);
         let json = serde_json::to_string(&reason).expect("encode");
         assert_eq!(json, format!("\"{}\"", reason.as_str()));
     }

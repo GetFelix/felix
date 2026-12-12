@@ -29,6 +29,8 @@ public enum SkipReason : byte
     LostInReform = 1,
     /// <summary>A re-form started past them. The broker cannot tell whether any held a record.</summary>
     SkippedByReform = 2,
+    /// <summary>A reason a newer broker sent that this library does not know. The gap is real; only its cause is unnamed.</summary>
+    Unknown = 255,
 }
 
 /// <summary>Why a subscription ended, or that it has not.</summary>

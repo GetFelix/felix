@@ -1032,6 +1032,10 @@ typedef void (*FelixTrimCallback)(void *user_data,
 // record, so they are not known to be empty.
 #define FELIX_SKIP_SKIPPED_BY_REFORM 2
 
+// A reason a newer broker sent that this library does not know. The gap is
+// real; only its cause is unnamed.
+#define FELIX_SKIP_UNKNOWN 255
+
 // Fire and forget: complete once the record is sent.
 #define FELIX_ACK_NONE 0
 

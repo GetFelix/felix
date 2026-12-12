@@ -221,6 +221,9 @@ while let Some(event) = subscription.next_event().await? {
         SkipReason::SkippedByReform => {
             tracing::warn!(skipped = event.skipped_before, "a re-form skipped offsets");
         }
+        SkipReason::Unknown => {
+            tracing::warn!(skipped = event.skipped_before, "offsets skipped for an unknown reason");
+        }
         SkipReason::Removed => {}
     }
     expected = event.offset.map(|offset| offset + 1);
@@ -233,7 +236,8 @@ records the broker never delivers and records retention removed.
 `LostInReform` means a re-form started the shard's group from a copy that did
 not hold acknowledged records, so they are gone. `SkippedByReform` means a
 re-form started past offsets it could not vouch for, and some may have held a
-record. See [skip reasons](/architecture/wire-protocol/#skip-reasons) for the wire side.
+record. `Unknown` is a reason a newer broker sent that this client does not
+name; the offsets are still skipped, so treat it as a possible loss. See [skip reasons](/architecture/wire-protocol/#skip-reasons) for the wire side.
 
 Write this even if you never resume from offsets, because it is the only signal
 that the queue overflowed. A broker older than the skip count reports none, so

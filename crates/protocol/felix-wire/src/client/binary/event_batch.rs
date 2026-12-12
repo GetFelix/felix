@@ -535,8 +535,7 @@ fn take_skip(buf: &mut Bytes, present: bool) -> Result<(u64, SkipReason)> {
     }
     let skipped_before = buf.get_u64();
     let code = buf.get_u8();
-    let reason = SkipReason::from_code(code).ok_or(Error::UnknownSkipReason(code))?;
-    Ok((skipped_before, reason))
+    Ok((skipped_before, SkipReason::from_code(code)))
 }
 
 /// Read the publisher a batch carries when `present`, after its fixed fields.

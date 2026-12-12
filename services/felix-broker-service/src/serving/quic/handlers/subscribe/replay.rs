@@ -353,6 +353,8 @@ impl<S: EventSink> Replay<'_, S> {
         if until <= self.next {
             return Ok(());
         }
+        // A failed lookup must not fail the replay over a label: the gap is
+        // real, so say its cause is unknown rather than guess a removal.
         let reason = self
             .broker
             .skip_reason(
@@ -362,7 +364,8 @@ impl<S: EventSink> Replay<'_, S> {
                 self.shard,
                 self.next..until,
             )
-            .await?;
+            .await
+            .unwrap_or(SkipReason::Unknown);
         self.skip_reason = self.skip_reason.max(reason);
         self.skipped += until - self.next;
         self.next = until;

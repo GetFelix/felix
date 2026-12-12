@@ -954,9 +954,12 @@ records carry the same reason as `skipped_reason`, a string, whenever
 | 0 | `removed` | Records retention or a trim removed, or records the broker never delivers (a generation start, a shard's first entries) |
 | 1 | `lost_in_reform` | Acknowledged records a re-form lost: the control plane saw them committed and the copy the group re-formed from did not hold them |
 | 2 | `skipped_by_reform` | Offsets a re-form started past to stay clear of anything an earlier epoch handed out. The broker cannot tell whether any held a record |
+| 255 | `unknown` | Not sent by a broker today. A reader reports any code it does not know under this name |
 
-A reader refuses a code it does not know, since reading it as `removed` would
-hide a loss. When one count covers runs of two reasons, the batch carries the
+A reader accepts a code it does not know and reports it as `unknown`, never as
+`removed`, which would hide a loss. Refusing the frame would end every
+subscription when a later release adds a reason. A new code needs no flag bit,
+because the byte is always there and the layout does not change. When one count covers runs of two reasons, the batch carries the
 more serious one. Today a broker reports a whole re-form jump as
 `skipped_by_reform`: it does not yet know where in the jump the lost range
 ends, so it never sends `lost_in_reform`.

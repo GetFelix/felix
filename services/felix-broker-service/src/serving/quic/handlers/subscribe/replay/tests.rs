@@ -839,6 +839,35 @@ async fn a_history_range_past_the_end_of_the_log_stops() {
     assert_eq!(sink.batches(), 0);
 }
 
+/// A gap whose reason cannot be looked up is still reported, as `Unknown`:
+/// the replay must not fail over a label, nor call the gap a removal.
+#[tokio::test]
+async fn a_gap_with_no_reason_to_look_up_is_unknown() {
+    let (broker, _dir) = durable_broker().await;
+    let mut sink = Recorder::default();
+    let mut replay = Replay {
+        sink: &mut sink,
+        broker: &broker,
+        revocable: None,
+        tenant_id: TENANT,
+        namespace: NAMESPACE,
+        stream: "no-such-stream",
+        shard: 0,
+        subscription_id: SUBSCRIPTION,
+        max_events: 16,
+        max_bytes: 1024,
+        format: SKIPS,
+        next: 2,
+        skipped: 0,
+        skip_reason: SkipReason::Removed,
+    };
+    replay
+        .pass_over(5)
+        .await
+        .expect("a failed lookup is not an error");
+    assert_eq!(replay.deliver(5), (3, SkipReason::Unknown));
+}
+
 /// The batch builder, on its own: a run is kept together, and a break in the
 /// offsets closes the batch — a batch carries one base offset, so a gap inside
 /// one would misplace everything after it.

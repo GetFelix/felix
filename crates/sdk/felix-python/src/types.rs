@@ -27,8 +27,8 @@ pub struct Event {
     /// the first event after records the broker never delivers, or after a
     /// re-form's jump.
     pub skipped_before: u64,
-    /// Why those offsets hold no event: `"removed"`, `"lost_in_reform"` or
-    /// `"skipped_by_reform"`. `"removed"` when nothing was skipped.
+    /// Why those offsets hold no event: `"removed"`, `"lost_in_reform"`,
+    /// `"skipped_by_reform"` or `"unknown"`. `"removed"` when nothing was skipped.
     pub skip_reason: &'static str,
     /// The principal that published the record. `None` unless the client was
     /// created with `publishers=True`, and for a record the broker did not

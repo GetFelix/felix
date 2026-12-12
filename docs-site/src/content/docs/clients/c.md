@@ -860,7 +860,8 @@ event counts as `offset - start_offset - skipped_before`. The start can be 0.
 `FELIX_SKIP_REMOVED` for records the broker never delivers or retention
 removed, `FELIX_SKIP_LOST_IN_REFORM` and `FELIX_SKIP_SKIPPED_BY_REFORM` after
 a re-form that lost acknowledged records or may have. A `FelixGroupRecord`
-carries the same code as `skipped_reason`.
+carries the same code as `skipped_reason`. `FELIX_SKIP_UNKNOWN` is a reason a
+newer broker sent that this library does not name; treat it as a possible loss.
 
 After a read reports `FELIX_STATUS_CLOSED`, `felix_subscription_close_reason`
 says whether the broker ended the stream (`FELIX_CLOSE_ENDED`) or it was deleted

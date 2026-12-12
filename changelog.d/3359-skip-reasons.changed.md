@@ -8,3 +8,6 @@
   `Event::skip_reason` and `GroupRecord::skipped_reason`, the C API adds
   `felix_event_skip_reason` and `FelixGroupRecord.skipped_reason`, and the
   Python, Node and .NET bindings expose the same fields.
+  A reader accepts a reason code it does not know and reports it as
+  `unknown` (`FELIX_SKIP_UNKNOWN` in C), so a later release can add a reason
+  without ending subscriptions.

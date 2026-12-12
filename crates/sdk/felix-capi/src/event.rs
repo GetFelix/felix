@@ -33,6 +33,9 @@ pub const FELIX_SKIP_LOST_IN_REFORM: FelixSkipReason = 1;
 /// A re-form started past them. The broker cannot tell whether any held a
 /// record, so they are not known to be empty.
 pub const FELIX_SKIP_SKIPPED_BY_REFORM: FelixSkipReason = 2;
+/// A reason a newer broker sent that this library does not know. The gap is
+/// real; only its cause is unnamed.
+pub const FELIX_SKIP_UNKNOWN: FelixSkipReason = 255;
 
 impl From<Event> for FelixEvent {
     fn from(event: Event) -> Self {

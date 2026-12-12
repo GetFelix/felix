@@ -182,9 +182,10 @@ export type AckMode = "none" | "per_message" | "per_batch";
  * trim removed them, or they held records the broker never delivers
  * (`"removed"`); a re-form lost acknowledged records there (`"lost_in_reform"`);
  * or a re-form started past them without knowing whether any held a record
- * (`"skipped_by_reform"`).
+ * (`"skipped_by_reform"`); or a reason a newer broker sent that this
+ * client does not name (`"unknown"`).
  */
-export type SkipReason = "removed" | "lost_in_reform" | "skipped_by_reform";
+export type SkipReason = "removed" | "lost_in_reform" | "skipped_by_reform" | "unknown";
 
 /** Where a new subscription begins. */
 export type StartPosition = "latest" | "earliest" | bigint;

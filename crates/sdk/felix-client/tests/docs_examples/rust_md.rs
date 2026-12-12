@@ -1699,6 +1699,9 @@ mod offsets_are_how_you_notice_a_drop_1 {
                 SkipReason::SkippedByReform => {
                     tracing::warn!(skipped = event.skipped_before, "a re-form skipped offsets");
                 }
+                SkipReason::Unknown => {
+                    tracing::warn!(skipped = event.skipped_before, "offsets skipped for an unknown reason");
+                }
                 SkipReason::Removed => {}
             }
             expected = event.offset.map(|offset| offset + 1);
@@ -1708,7 +1711,7 @@ mod offsets_are_how_you_notice_a_drop_1 {
     }
 }
 
-/// rust/subscribing.md line 247: "A consumer that survives a restart", block 1.
+/// rust/subscribing.md line 251: "A consumer that survives a restart", block 1.
 mod a_consumer_that_survives_a_restart_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1770,7 +1773,7 @@ mod a_consumer_that_survives_a_restart_1 {
     }
 }
 
-/// rust/subscribing.md line 304: "Where a subscription joined", block 1.
+/// rust/subscribing.md line 308: "Where a subscription joined", block 1.
 mod where_a_subscription_joined_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1785,7 +1788,7 @@ mod where_a_subscription_joined_1 {
     }
 }
 
-/// rust/subscribing.md line 337: "When a shard moves", block 1.
+/// rust/subscribing.md line 341: "When a shard moves", block 1.
 mod when_a_shard_moves_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1806,7 +1809,7 @@ mod when_a_shard_moves_1 {
     }
 }
 
-/// rust/subscribing.md line 365: "When a subscription falls behind", block 1.
+/// rust/subscribing.md line 369: "When a subscription falls behind", block 1.
 mod when_a_subscription_falls_behind_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1838,7 +1841,7 @@ mod when_a_subscription_falls_behind_1 {
     }
 }
 
-/// rust/subscribing.md line 397: "Multiple Subscriptions", block 1.
+/// rust/subscribing.md line 401: "Multiple Subscriptions", block 1.
 mod multiple_subscriptions_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1874,7 +1877,7 @@ mod multiple_subscriptions_1 {
     }
 }
 
-/// rust/subscribing.md line 430: "Async Event Processing", block 1.
+/// rust/subscribing.md line 434: "Async Event Processing", block 1.
 mod async_event_processing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1904,7 +1907,7 @@ mod async_event_processing_1 {
     }
 }
 
-/// rust/subscribing.md line 456: "Subscription Lifecycle", block 1.
+/// rust/subscribing.md line 460: "Subscription Lifecycle", block 1.
 mod subscription_lifecycle_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

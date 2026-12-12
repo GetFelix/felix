@@ -605,9 +605,10 @@ other client gets the frame it always did. A broker that advertises the bit
 reports it, so for that client an absent field means `0`.
 
 `skipped_reason` says why those offsets hold nothing: `"removed"`,
-`"lost_in_reform"` or `"skipped_by_reform"`, as in
+`"lost_in_reform"`, `"skipped_by_reform"` or `"unknown"`, as in
 [Skip reasons](#skip-reasons). It is sent whenever `skipped_before` is, and is
-absent with it.
+absent with it. A client echoing a record in a settle request may omit it; the
+broker ignores both fields there.
 
 `publisher` is the principal that published the record, when the broker
 stored one (see [Event batch publisher](#event-batch-publisher)). It is sent
@@ -2870,9 +2871,13 @@ every 0.8 peer reads the byte, and a peer before 0.8 never gets this far: a
 | `0` | `removed` | Records retention or a trim removed before the reader got there, or records the broker never delivers: a generation start, and a shard's own entries below the offset-rule marker |
 | `1` | `lost_in_reform` | Offsets in `[base next offset, offset_floor)` of a re-form: the control plane saw them committed and the copy the group re-formed from did not hold them, so acknowledged records there were lost (`docs/per-shard-raft.md`, "Re-forming a group") |
 | `2` | `skipped_by_reform` | The rest of a re-form's jump, which it started past to stay clear of every offset an earlier epoch may have handed out. Nobody saw them committed, but a record a copy counted before a power cut may have been there, so a reader must not take them as empty |
+| `255` | `unknown` | Not sent by a broker today. A reader reports any code it does not know under this name |
 
-A reader refuses a code it does not know, since reading it as `removed`
-would hide a loss. Group records carry the same reason by name, as
+A reader MUST accept a code it does not know and report it as `unknown`,
+never as `removed`, which would hide a loss. Refusing the frame would end
+every subscription when a later release adds a reason. A new code needs no
+new flag bit, because the byte is always there and the layout does not
+change. Group records carry the same reason by name, as
 `skipped_reason` (see [GroupRecords](#grouprecords-server---client)).
 
 When one count covers runs with two reasons, such as records retention

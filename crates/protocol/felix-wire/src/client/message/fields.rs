@@ -180,6 +180,10 @@ pub enum SkipReason {
     /// epoch may have handed out. The broker cannot tell whether any held a
     /// record, so a reader must not take them as empty.
     SkippedByReform,
+    /// A reason a newer broker sent that this build does not know. The gap is
+    /// real; only its cause is unnamed, so a reader must not take it as empty.
+    #[serde(other)]
+    Unknown,
 }
 
 impl SkipReason {
@@ -189,17 +193,20 @@ impl SkipReason {
             Self::Removed => 0,
             Self::LostInReform => 1,
             Self::SkippedByReform => 2,
+            Self::Unknown => 255,
         }
     }
 
-    /// The reason an event batch's `u8` names. `None` for a code this build
-    /// does not know: guessing would tell a reader a loss was a removal.
-    pub fn from_code(code: u8) -> Option<Self> {
+    /// The reason an event batch's `u8` names. A code this build does not
+    /// know is [`Self::Unknown`], never a removal: a reader must not take a
+    /// loss for a trim. The code does not change the payload layout, so the
+    /// batch still decodes.
+    pub fn from_code(code: u8) -> Self {
         match code {
-            0 => Some(Self::Removed),
-            1 => Some(Self::LostInReform),
-            2 => Some(Self::SkippedByReform),
-            _ => None,
+            0 => Self::Removed,
+            1 => Self::LostInReform,
+            2 => Self::SkippedByReform,
+            _ => Self::Unknown,
         }
     }
 
@@ -209,11 +216,13 @@ impl SkipReason {
             Self::Removed => "removed",
             Self::LostInReform => "lost_in_reform",
             Self::SkippedByReform => "skipped_by_reform",
+            Self::Unknown => "unknown",
         }
     }
 
     /// The more serious of two reasons, for one count that covers runs of
-    /// both: a loss outranks a re-form's padding, which outranks a removal.
+    /// both: a loss outranks an unknown cause, which outranks a re-form's padding,
+    /// which outranks a removal.
     pub fn max(self, other: Self) -> Self {
         if other.severity() > self.severity() {
             other
@@ -226,7 +235,8 @@ impl SkipReason {
         match self {
             Self::Removed => 0,
             Self::SkippedByReform => 1,
-            Self::LostInReform => 2,
+            Self::Unknown => 2,
+            Self::LostInReform => 3,
         }
     }
 }
@@ -255,7 +265,8 @@ pub struct GroupRecord {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_before: u64,
     /// Why the `skipped_before` offsets hold nothing. Sent whenever
-    /// `skipped_before` is, and absent with it.
+    /// `skipped_before` is, and absent with it. A client echoing a record back
+    /// in a settle request may leave it out: the broker ignores it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_reason: Option<SkipReason>,
     /// The principal that published the record, when the broker recorded

@@ -18,8 +18,6 @@ pub enum Error {
     UnknownExtension(u32),
     #[error("invalid record headers: {0}")]
     InvalidRecordHeaders(&'static str),
-    #[error("unknown skip reason {0}")]
-    UnknownSkipReason(u8),
     #[error("incomplete frame")]
     Incomplete,
     #[error("failed to serialize message")]
