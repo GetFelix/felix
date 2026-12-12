@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797032645497,
+  "lastUpdate": 1797069459628,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84916,6 +84916,58 @@ window.BENCHMARK_DATA = {
             "range": "11684.11",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1254416.10\nmean: 1257187.82\nstdev: 11684.11\ncv: 0.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3f741ee4ff1069c0ee14d83e29cd2eef8f57a5f3",
+          "message": "tla: retried acks the table lists propose nothing (#3616); refresh CI time weights (#3804)",
+          "timestamp": "2026-12-12T02:49:37-07:00",
+          "tree_id": "0837be73ecaed397438803e7216700e1b0a50ec5",
+          "url": "https://github.com/GetFelix/felix/commit/3f741ee4ff1069c0ee14d83e29cd2eef8f57a5f3"
+        },
+        "date": 1797069458764,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 501792.19,
+            "range": "50790.14",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 501792.19\nmean: 515480.48\nstdev: 50790.14\ncv: 9.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 501792.19,
+            "range": "50790.14",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 501792.19\nmean: 515480.48\nstdev: 50790.14\ncv: 9.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127581.95,
+            "range": "11902.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127581.95\nmean: 122415.61\nstdev: 11902.54\ncv: 9.72%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1275819.54,
+            "range": "119025.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1275819.54\nmean: 1224156.13\nstdev: 119025.40\ncv: 9.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
