@@ -457,3 +457,18 @@ async fn members_past_the_marker_restart_lead_and_serve_a_follower_from_segments
     );
     cluster.stop().await;
 }
+
+/// **A stream member with no end for its applied entry fails its open.**
+/// Neither the log nor a snapshot says where the entry ends, and one past
+/// its index holds only below the marker. A cache shard's offsets are its
+/// indexes, so it still opens there.
+#[test]
+fn a_stream_applied_entry_with_no_end_fails_the_open() {
+    let at = Some(felix_storage::raft_log::LogPoint {
+        term: 1,
+        index: Index::new(9),
+    });
+    let end = |kind| super::super::machine::applied_end(None, at, None, kind);
+    assert!(end(crate::ShardKind::Stream).is_err());
+    assert_eq!(end(crate::ShardKind::Cache).expect("end"), 10);
+}
