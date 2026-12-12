@@ -52,11 +52,11 @@ again, even after a change of leader. An ack that closes a run writes the
 `Advance`; one that closes no run and is at or above the table's cursor (an
 ack above a gap, or of a redriven dead letter there) writes a `GroupOp::Ack`
 (op 8) of its own, which the table keeps until the cursor passes it and a new
-leader takes as settled (`queue/raft.rs:1402` `GroupOp::Ack`, `queue/table.rs:246` `GroupOp::Ack`,
+leader takes as settled (`queue/raft.rs:1405` `GroupOp::Ack`, `queue/table.rs:246` `GroupOp::Ack`,
 `queue/raft.rs:661` `acked`). The ack is answered only after that entry has applied.
 
 An ack queues on the group's slot before it asks for it. The ack that takes the slot
-writes every ack queued behind it as one proposal (`queue/raft.rs:586` `ack`,
+writes every ack queued behind it as one proposal (`queue/raft.rs:593` `ack`,
 `write_acks`): each is checked on its own (handed out, not a dead letter, not a stale
 redriven ack), one `Advance` covers the run they close, and an ack above a gap still
 writes its `GroupOp::Ack`. The tracker settles them only once the proposal is accepted,
