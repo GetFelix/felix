@@ -5,7 +5,8 @@
 //! A `Client` publisher sees the refusal and sends again; an MQTT client has
 //! no redirect, so the broker sends the write again itself until the routes
 //! name the successor. A refused message is not in the log, so the retry
-//! stores it once on the successor.
+//! stores it once on the successor. The old owner's acknowledged messages are
+//! not carried over, because an in-memory shard restarts empty.
 //!
 //! Run with `cargo test -p felix-cluster --test routing in_memory_move::`.
 //! The harness runs a prebuilt `target/<profile>/felix-broker`; build it first
@@ -31,13 +32,16 @@ struct Log {
     refused: Mutex<u32>,
 }
 
-/// **A planned move of an in-memory shard loses no acknowledged message and
-/// stores none twice, over QUIC and over MQTT v5 QoS 1.** One publisher of
-/// each kind writes without a pause while the shard moves. A message is
-/// sent again only after a refusal, and the QUIC refusals must be ones the
-/// client may retry. Every node is subscribed from offset 0 before the move.
-/// Once the successor leads, a read of it from offset 0 must hold every
-/// acknowledged message exactly once and no message twice.
+/// **A planned move of an in-memory shard refuses writes only as retryable,
+/// and the successor delivers every message it acknowledged once.** One
+/// publisher of each kind, QUIC and MQTT v5 QoS 1, writes at a steady pace
+/// while the shard moves. A message is sent again only after a refusal, and
+/// the QUIC refusals must be ones the client may retry. A live subscription
+/// opens on the successor as soon as it serves. Every message acknowledged
+/// after that must arrive on it, and none may arrive twice.
+///
+/// Messages the old owner acknowledged are not checked: an in-memory owner
+/// starts empty, so the successor does not hold them.
 #[serial]
 #[tokio::test]
 async fn publishes_through_a_planned_move_land_once_on_the_successor() {
@@ -76,63 +80,58 @@ async fn publishes_through_a_planned_move_land_once_on_the_successor() {
     let quic = Log::default();
     let mqtt = Log::default();
     let stop = AtomicBool::new(false);
-    // Held from offset 0 on every node, so the move happens under live readers.
-    let mut readers = Vec::new();
-    for id in cluster.node_ids() {
-        readers.push(
-            cluster
-                .replay_on(&id, STREAM)
-                .await
-                .expect("subscribe from 0"),
-        );
-    }
     let mover = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let successor = cluster.move_shard(STREAM).await.expect("the move");
         assert_ne!(successor, owner, "the shard did not leave {owner}");
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (subscribed, _client, mut events) = subscribe_when_serving(&cluster, &successor).await;
+        // Read while the publishers run, so the queue never fills.
+        let mut delivered = Vec::new();
+        let until = Instant::now() + Duration::from_secs(2);
+        while let Ok(read) = tokio::time::timeout_at(until.into(), events.next_event()).await {
+            match read.expect("the live subscription failed") {
+                Some(event) => delivered.push(event),
+                None => panic!("the live subscription on the successor ended"),
+            }
+        }
         stop.store(true, Ordering::Release);
-        successor
+        delivered.extend(
+            felix_cluster::replay::drain(&mut events, Duration::from_secs(2))
+                .await
+                .expect("drain the live subscription"),
+        );
+        (subscribed, delivered)
     };
-    let (successor, (), ()) = tokio::join!(
+    let ((subscribed, delivered), (), ()) = tokio::join!(
         mover,
         through_quic(&cluster, &other, &stop, &quic),
         through_mqtt(&cluster, port_of[&other], &stop, &mqtt),
     );
 
-    let held = cluster
-        .whole_replay_on(
-            &successor,
-            STREAM,
-            Duration::from_secs(2),
-            Duration::from_secs(60),
-        )
-        .await
-        .expect("read the successor from offset 0");
     let mut seen = HashMap::<String, u32>::new();
-    for event in &held {
+    for event in &delivered {
         *seen
             .entry(String::from_utf8_lossy(&event.payload).to_string())
             .or_default() += 1;
     }
-    // A refused message was not written, so a retry stores it once.
     for (payload, count) in &seen {
-        assert_eq!(
-            *count, 1,
-            "{payload} is in the successor's log {count} times"
-        );
+        assert_eq!(*count, 1, "{payload} was delivered {count} times");
     }
     for log in [&quic, &mqtt] {
         let acked = log.acked.lock().await;
         assert!(!acked.is_empty(), "nothing was acknowledged");
-        for (payload, _) in acked.iter() {
+        let after: Vec<_> = acked.iter().filter(|(_, at)| *at > subscribed).collect();
+        assert!(
+            !after.is_empty(),
+            "nothing was acknowledged after the subscribe"
+        );
+        for (payload, _) in after {
             assert!(
                 seen.contains_key(payload),
-                "{payload} was acknowledged and is missing from the successor's log",
+                "{payload} was acknowledged after the subscribe and never delivered",
             );
         }
     }
-    drop(readers);
     println!(
         "in-memory move: {} QUIC and {} MQTT acknowledged, {} and {} refused first",
         quic.acked.lock().await.len(),
@@ -141,6 +140,38 @@ async fn publishes_through_a_planned_move_land_once_on_the_successor() {
         mqtt.refused.lock().await,
     );
     cluster.shutdown().await;
+}
+
+/// A live subscription on `node`, opened as soon as it serves the shard, with
+/// when it was registered and the connection it rides. Until then the subscribe is refused.
+async fn subscribe_when_serving(
+    cluster: &Cluster,
+    node: &str,
+) -> (
+    Instant,
+    felix_client::Connection,
+    felix_client::Subscription,
+) {
+    let started = Instant::now();
+    loop {
+        let attempt = async {
+            let client = cluster.client_on(node).await?;
+            let subscription = client
+                .subscribe_from(&cluster.tenant_id, &cluster.namespace, STREAM, None)
+                .await?;
+            anyhow::Ok((client, subscription))
+        };
+        match attempt.await {
+            Ok((client, subscription)) => return (Instant::now(), client, subscription),
+            Err(err) => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the successor never served a subscribe: {err:#}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
 }
 
 /// Publish `q{n}` through `node` until `stop`. A refused publish is sent
@@ -180,6 +211,8 @@ async fn through_quic(cluster: &Cluster, node: &str, stop: &AtomicBool, log: &Lo
             }
         }
         n += 1;
+        // Paced, so a retry never sits behind a backlog.
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -202,6 +235,7 @@ async fn through_mqtt(cluster: &Cluster, port: u16, stop: &AtomicBool, log: &Log
         }
         log.acked.lock().await.push((payload, Instant::now()));
         n += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

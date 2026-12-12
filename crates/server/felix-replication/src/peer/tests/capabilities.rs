@@ -649,3 +649,42 @@ async fn a_retired_kind_is_refused_as_before_and_the_stream_reads_on() {
     connection.close(0u32.into(), b"done");
     listener.stop().await;
 }
+
+/// **A `Moving` refusal reaches only a caller that offered `MOVING_REFUSAL`**;
+/// any other gets `Unavailable` with the same detail, which every build decodes.
+#[test]
+fn moving_reaches_only_a_caller_that_offered_it() {
+    use crate::peer::server::for_caller;
+    use felix_wire::internal::{ErrorCode, ForwardCacheError, ForwardPublishError};
+    let publish = || {
+        InternalMessage::ForwardPublishError(ForwardPublishError {
+            correlation_id: 1,
+            code: ErrorCode::Moving,
+            detail: "moving".to_string(),
+        })
+    };
+    let cache = || {
+        InternalMessage::ForwardCacheError(ForwardCacheError {
+            correlation_id: 2,
+            code: ErrorCode::Moving,
+            detail: "moving".to_string(),
+        })
+    };
+    let code = |message: InternalMessage| match message {
+        InternalMessage::ForwardPublishError(err) => (err.code, err.detail),
+        InternalMessage::ForwardCacheError(err) => (err.code, err.detail),
+        other => panic!("not a refusal: {other:?}"),
+    };
+    let old = PeerCapabilities::BASELINE;
+    let new = old.union(PeerCapabilities::MOVING_REFUSAL);
+    for make in [publish, cache] {
+        assert_eq!(
+            code(for_caller(make(), old)),
+            (ErrorCode::Unavailable, "moving".to_string())
+        );
+        assert_eq!(
+            code(for_caller(make(), new)),
+            (ErrorCode::Moving, "moving".to_string())
+        );
+    }
+}

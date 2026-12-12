@@ -1029,9 +1029,24 @@ pub(crate) fn unknown_kind_refusal(kind: u16, correlation_id: u64) -> InternalMe
 
 /// `response` as a caller that offered `caller` reads it: a refusal to one
 /// that did not offer [`PeerCapabilities::REFUSAL_REASONS`] goes without its
-/// reason, a body such a caller would not decode.
+/// reason, a body such a caller would not decode. A `Moving` refusal goes as
+/// `Unavailable` to one that did not offer [`PeerCapabilities::MOVING_REFUSAL`]:
+/// it cannot decode the code, and its reader would end the lane.
 pub fn for_caller(response: InternalMessage, caller: PeerCapabilities) -> InternalMessage {
+    let unaware = !caller.contains(PeerCapabilities::MOVING_REFUSAL);
     match response {
+        InternalMessage::ForwardPublishError(err) if unaware && err.code == ErrorCode::Moving => {
+            InternalMessage::ForwardPublishError(ForwardPublishError {
+                code: ErrorCode::Unavailable,
+                ..err
+            })
+        }
+        InternalMessage::ForwardCacheError(err) if unaware && err.code == ErrorCode::Moving => {
+            InternalMessage::ForwardCacheError(ForwardCacheError {
+                code: ErrorCode::Unavailable,
+                ..err
+            })
+        }
         InternalMessage::ReplicateError(err)
             if err.reason.is_some() && !caller.contains(PeerCapabilities::REFUSAL_REASONS) =>
         {
