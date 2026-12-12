@@ -1,1 +1,0 @@
-- A frame over the broker's limit is now refused with a typed error instead of a closed stream: `limit_exceeded`, `detail.reason` = `frame_too_large` and the limit in the new `detail.limit_bytes`. The Rust client returns it as a `BrokerError` (with `limit_bytes()`) for a publish, a commit and every other request, and Python and Node.js show the limit in `err.detail` (#1624).

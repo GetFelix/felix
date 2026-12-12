@@ -1,1 +1,0 @@
-- An idempotent publish to a durable stream whose shard has no Raft group on the broker is refused as not served, like a plain one; the branch that appended it to a local log is gone (#3739).

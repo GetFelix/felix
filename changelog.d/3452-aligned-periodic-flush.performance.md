@@ -1,1 +1,0 @@
-- Under `periodic` fsync, every log on a broker now flushes on the same ticks instead of on a timer started when it opened, so the fdatasyncs of many shards land together and can share one filesystem journal commit. The loss window is unchanged: a write is flushed within one interval plus the flush itself (#3452).

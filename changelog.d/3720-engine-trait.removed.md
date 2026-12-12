@@ -1,1 +1,0 @@
-- The `Engine` trait in `felix-replication` is gone. Its one implementation, `StreamEngine`, keeps `await_commit`, `read_bound`, `records_end` and `confirm_read` as plain methods, and `admit_local_ack` and `placement_changed`, which did nothing there, are removed (#3720).

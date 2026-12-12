@@ -1,1 +1,0 @@
-- The instructions-per-message gate gives aarch64 b1 its own 5% bound (#3649), set from the measured runner-to-runner spread recorded in `ipm-baseline.toml`. Every other cell keeps 3%.

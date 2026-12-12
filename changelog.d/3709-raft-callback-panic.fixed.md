@@ -1,1 +1,0 @@
-- A panic in the Raft state machine's apply or in a log append, truncate or purge now stops the member with a storage failure that the broker reports, instead of leaving the shard waiting forever on a task openraft never joins. The member is not restarted.

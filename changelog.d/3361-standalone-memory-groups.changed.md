@@ -1,1 +1,0 @@
-A standalone broker runs each in-memory stream shard as a memory group, so subscribers of an in-memory stream see one order on a standalone broker too. A standalone broker without durable storage now starts a memory-only runtime that runs these groups and opens nothing on a disk.

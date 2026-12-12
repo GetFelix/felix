@@ -1,1 +1,0 @@
-- The simulator can run a group on durable streams and has tests that restart a member onto a damaged `raft-purged` or `raft-snapshot` file: the member must refuse to start, and an emptied directory refills from its peers (#3704).

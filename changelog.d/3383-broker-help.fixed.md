@@ -1,1 +1,0 @@
-- `felix-broker --help` prints usage and exits, and an unknown argument is refused, instead of either one starting a broker (#3383).
