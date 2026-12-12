@@ -3906,7 +3906,9 @@ pub(super) fn stream_installable(
     {
         return Ok(());
     }
-    let end = snapshot.end_after(last.index);
+    let end = snapshot
+        .end_after(last.index)
+        .map_err(|err| err.to_string())?;
     let Some(purge) = snapshot.purge else {
         return Err("taking it would purge records this member was not sent".into());
     };

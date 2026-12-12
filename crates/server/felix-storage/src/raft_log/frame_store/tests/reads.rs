@@ -198,3 +198,43 @@ async fn a_batch_entry_reopens_and_reads_from_inside_it() {
     .expect("read");
     assert_eq!(offsets(&all), [0, 1, 2, 3, 4]);
 }
+
+/// **A client read from the oldest record past the offset-rule marker is
+/// served, not refused as trimmed.** Entries that take no offset leave the
+/// indexes ahead of the offsets, so after a purge the oldest index read as
+/// an offset is past records the log still holds, and a reader resuming
+/// from the refusal would skip them.
+#[tokio::test]
+async fn a_read_from_the_base_past_the_marker_is_served() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    write(&store, 10, &[RecordMark::OffsetRule]).await;
+    write(&store, 11, &[RecordMark::Trim { floor: 0 }; 20]).await;
+    put(&store, 31, 60).await;
+    store
+        .save_committed(Index::new(90), 1)
+        .await
+        .expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+    store.trim_before(Index::new(60)).await.expect("purge");
+    let base_index = RaftStore::base_index(&store);
+    let base = store.base_offset();
+    assert!(base_index > Index::new(31), "the purge dropped too little");
+    assert!(
+        base < base_index.get(),
+        "offsets run behind indexes: {base}"
+    );
+
+    let page = AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: base,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    .expect("the oldest record held is readable");
+    assert_eq!(page.records.first().map(|record| record.offset), Some(base));
+    assert_eq!(page.next, store.tail_offset_now());
+}

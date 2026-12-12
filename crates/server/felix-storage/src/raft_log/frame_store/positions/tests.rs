@@ -84,8 +84,8 @@ fn a_failed_read_fails_the_lookup_and_holds_a_bound_back() {
 
 /// **A purge between a lookup's two looks leaves the index below the log.**
 /// The lookup saw the base before the purge and read the log after it: the
-/// entry is gone, so a bound there is one the log never held, and the new
-/// oldest offset is not its offset.
+/// entry is gone, so the oldest offset is not its offset, and a reader's
+/// bound stops at the oldest offset.
 #[test]
 fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
     let positions = positions();
@@ -94,7 +94,19 @@ fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
         positions.exact_offset_at(at(12), purged).expect("lookup"),
         None
     );
-    assert_eq!(positions.bound_at("t", at(12), purged), 12);
+    assert_eq!(positions.bound_at("t", at(12), purged), 4);
+}
+
+/// **A bound below the log stops at the oldest offset, not at its index
+/// read as an offset.** Past the offset-rule marker offsets can run behind
+/// indexes: with the log from entry 60 at offset 40, a bound at entry 50
+/// read as offset 50 would serve offsets 40 to 49, which entries 60 and up
+/// hold and which may not be committed.
+#[test]
+fn a_bound_below_the_log_stops_at_the_oldest_offset() {
+    let offsets = OffsetRuns::starting_at(at(60), 40);
+    let positions = Positions::new(at(60), &offsets, 40);
+    assert_eq!(positions.bound_at("t", at(50), no_read), 40);
 }
 
 /// **A reader between a move's stores sees one tail and one base.** `moved`

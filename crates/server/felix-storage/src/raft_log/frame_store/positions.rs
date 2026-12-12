@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Result;
-use crate::log::position::{OffsetRuns, one_per_entry};
+use crate::log::position::OffsetRuns;
 use crate::log::{Index, Offset};
 
 /// The oldest index and the base offsets kept in memory, set together so a
@@ -125,7 +125,10 @@ impl Positions {
     ) -> Offset {
         match self.exact_offset_at(next_index, read) {
             Ok(Some(offset)) => offset,
-            Ok(None) => one_per_entry::offset_at(next_index),
+            // Below the log, every offset under the oldest is gone with the
+            // entries that held it, and the oldest may sit below the index:
+            // past the offset-rule marker an index is no offset.
+            Ok(None) => self.base_offset(),
             // The oldest offset is below any the entry could have, so a
             // bound built on it holds readers back rather than passing them
             // over an uncommitted record. Only for a reader: anything that
