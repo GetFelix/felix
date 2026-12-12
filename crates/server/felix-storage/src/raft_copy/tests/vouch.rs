@@ -98,6 +98,7 @@ fn record(
         seed: Some(set(placed)),
         ordered: Some(Vec::new()),
         restore: None,
+        next_offset: None,
     }
 }
 
@@ -262,6 +263,8 @@ fn an_older_epochs_copy_is_capped_and_never_marks() {
             term: 1,
         }),
         first_index: 9,
+        first_offset: None,
+        lost_end: None,
     }];
     let rec = record(&["a", "b"], &[], &bases, floor(8, 0, 2));
     let mut a_log = copy("a-kept", &[1; 5], Some(4), Some(3));
@@ -367,6 +370,8 @@ fn entry_epochs_are_derived_from_the_bases() {
                 term: 1,
             }),
             first_index: 5,
+            first_offset: None,
+            lost_end: None,
         },
         EpochBase {
             base_last: Some(EpochLogId {
@@ -375,6 +380,8 @@ fn entry_epochs_are_derived_from_the_bases() {
                 term: 2,
             }),
             first_index: 9,
+            first_offset: None,
+            lost_end: None,
         },
     ];
     let at = |epoch, index| EpochFile::epoch_at(&bases, epoch, index);
@@ -432,6 +439,8 @@ fn a_plan_refuses_before_vouching() {
     let other = [EpochBase {
         base_last: None,
         first_index: 3,
+        first_offset: None,
+        lost_end: None,
     }];
     let mut ahead = one(false);
     ahead.get_mut("a").expect("a").copies.current.epoch = Some(EpochFile {
@@ -449,6 +458,8 @@ fn a_plan_refuses_before_vouching() {
     rec1.bases = vec![EpochBase {
         base_last: None,
         first_index: 4,
+        first_offset: None,
+        lost_end: None,
     }];
     assert_eq!(plan_reform(&rec1, &ahead), Err(Refused::BasesDiffer("a")));
 
@@ -513,6 +524,8 @@ fn a_copy_that_never_voted_keys_its_epoch_at_term_zero() {
             term: 2,
         }),
         first_index: 2,
+        first_offset: None,
+        lost_end: None,
     }];
     let rec = record(&["a"], &[], &bases, None);
     let a = at_epoch(copy("a", &[1, 2], Some(1), None), &bases);
@@ -573,6 +586,8 @@ fn a_base_ending_in_a_purged_prefix_refuses_as_purged() {
             term: 1,
         }),
         first_index: 5,
+        first_offset: None,
+        lost_end: None,
     }];
     let rec = record(&["a"], &[], &bases, None);
     let mut a = copy("a", &[1; 9], Some(8), Some(1));
@@ -599,6 +614,8 @@ fn a_base_never_ends_inside_a_gap() {
             term: 1,
         }),
         first_index: 5,
+        first_offset: None,
+        lost_end: None,
     }];
     let rec = record(&["a", "d", "e"], &["d", "e"], &bases, floor(3, 0, 1));
     let a = at_epoch(copy_from("a", &[(0, 1), (1, 1), (5, 2)], Some(2)), &bases);
@@ -664,6 +681,8 @@ fn the_first_index_never_goes_below_an_earlier_epochs() {
             term: 1,
         }),
         first_index: 5,
+        first_offset: None,
+        lost_end: None,
     }];
     let rec = record(&["a"], &[], &bases, None);
     let a = at_epoch(copy("a", &[1, 1], Some(1), Some(2)), &bases);
@@ -696,6 +715,8 @@ fn an_older_power_cut_never_vouches_for_a_later_copy() {
             term: 1,
         }),
         first_index: 1,
+        first_offset: None,
+        lost_end: None,
     }];
     for epoch in [0, 1] {
         let bases = &bases[..epoch];
@@ -766,6 +787,8 @@ fn a_current_copys_vote_counts_only_at_the_epoch_it_reads() {
             term: 1,
         }),
         first_index: 1,
+        first_offset: None,
+        lost_end: None,
     }];
     let mut rec = record(&["a", "b", "c"], &["c"], &bases, None);
     rec.ordered = Some(vec![BTreeSet::from([("a", 1), ("b", 2), ("c", 1)])]);
@@ -1253,6 +1276,8 @@ fn the_gap_outlives_a_crash_mid_restore() {
             term: 1,
         }),
         first_index: first,
+        first_offset: None,
+        lost_end: None,
     }];
     let rec = record(&["a", "b", "c"], &[], &bases, None);
     let a = at_epoch(copy("a", &[1; 6], Some(5), Some(1)), &bases);
@@ -1278,6 +1303,8 @@ fn restore_after_line_epoch(
     let bases = [EpochBase {
         base_last: floor(5, 0, 1),
         first_index: earlier_first,
+        first_offset: None,
+        lost_end: None,
     }];
     let mut rec = record(&["a", "b", "c"], &[], &bases, None);
     rec.restore = Some(restore);
@@ -1425,4 +1452,50 @@ fn a_line_behind_says_how_long_to_wait() {
     let why = line_behind_reason(behind, DEFAULT_OFFSET_GAP, given);
     assert!(why.contains("clears in about 64.4 min"), "{why}");
     assert!(why.contains("check that this clock is not behind"), "{why}");
+}
+
+/// A plan records its first offset, which is its first index until the
+/// bounds move to offsets, and where its lost offsets end: the record's
+/// committed next offset, capped at the first offset.
+#[test]
+fn a_plan_records_its_first_offset_and_lost_end() {
+    let mut rec = record(&["a"], &[], &[], None);
+    let reports = || vec![("a", report(copy("a", &[1, 1, 1], Some(1), Some(1)), vec![]))];
+    let planned = plan(&rec, reports());
+    let first = planned.first_index;
+    assert_eq!((planned.first_offset, planned.lost_end), (first, None));
+
+    rec.next_offset = Some(first - 1);
+    let planned = plan(&rec, reports());
+    assert_eq!(planned.first_offset, first);
+    let end = planned.base_last.map_or(0, |last| last.index + 1);
+    assert_eq!(planned.lost_end, Some((first - 1).max(end)));
+
+    rec.next_offset = Some(first + 50);
+    assert_eq!(plan(&rec, reports()).lost_end, Some(first));
+
+    // A committed next offset below the base's end loses nothing: the range
+    // is empty at the base's end, never below it.
+    rec.next_offset = Some(0);
+    assert_eq!(plan(&rec, reports()).lost_end, Some(end));
+}
+
+/// A copy's bases match the record's by log id: a copy started before the
+/// record kept the bases' offsets holds none, and is not refused for it.
+#[test]
+fn a_copy_without_the_bases_offsets_matches_a_record_with_them() {
+    let bare = EpochBase::without_offsets(None, 3);
+    let recorded = EpochBase {
+        first_offset: Some(3),
+        lost_end: Some(2),
+        ..bare
+    };
+    let rec = record(&["a"], &[], &[recorded], None);
+    let a = at_epoch(copy_from("a", &[(3, 1)], Some(1)), &[bare]);
+    let reports: BTreeMap<_, _> = [("a", report(a, vec![]))].into_iter().collect();
+    let planned = plan_reform(&rec, &reports);
+    assert!(
+        !matches!(planned, Err(Refused::BasesDiffer(_))),
+        "{planned:?}"
+    );
 }

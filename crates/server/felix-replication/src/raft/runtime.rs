@@ -500,9 +500,6 @@ pub struct LedReport {
     pub group: GroupId,
     /// The committed log id.
     pub at: LogPoint,
-    /// The offset after the entry at `at`, which the control plane keeps as
-    /// the group's offset floor. `None` when the log cannot say.
-    pub next_offset: Option<u64>,
     /// The voters, when the membership is committed at `at` and not joint.
     pub voters: Option<BTreeSet<MemberId>>,
 }
@@ -1780,11 +1777,22 @@ impl GroupRuntime {
                 Some(LedReport {
                     group: group.id.clone(),
                     at,
-                    next_offset: group.offset_after_entry(at.index.get()),
                     voters,
                 })
             })
             .collect()
+    }
+
+    /// The offset after the entry at `index` in this broker's member of
+    /// `group`, read from its log. `None` when no member of that
+    /// incarnation is open here or the log cannot say. It can read the log,
+    /// so a caller asks only for the groups it is about to report.
+    pub fn offset_after(&self, group: &GroupId, index: u64) -> Option<u64> {
+        let member = self.group(&group.shard)?;
+        if member.id != *group {
+            return None;
+        }
+        member.offset_after_entry(index)
     }
 
     /// The committed log id of every group this broker leads.

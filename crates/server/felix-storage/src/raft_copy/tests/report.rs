@@ -152,6 +152,8 @@ async fn only_the_epochs_own_memberships_are_reported() {
                 term: 1,
             }),
             first_index: 6,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(dir.path(), &file).expect("epoch");

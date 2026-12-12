@@ -181,6 +181,8 @@ fn reformed(epoch: u64) -> ShardAssignment {
                 .map(|e| RaftEpochBase {
                     base_last: None,
                     first_index: e << 20,
+                    first_offset: None,
+                    lost_end: None,
                 })
                 .collect(),
         }),

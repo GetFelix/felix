@@ -459,12 +459,7 @@ impl RaftShards {
             .led_reports()
             .into_iter()
             .filter_map(|report| {
-                let felix_replication::raft::LedReport {
-                    group,
-                    at,
-                    next_offset,
-                    voters,
-                } = report;
+                let felix_replication::raft::LedReport { group, at, voters } = report;
                 let epoch = proven_epoch(
                     *epochs.get(&*group.shard)?,
                     recorded.get(&*group.shard).copied(),
@@ -488,12 +483,24 @@ impl RaftShards {
                     incarnation: group.epoch,
                     epoch,
                     at,
-                    next_offset,
                     voters,
                     formed,
                 })
             })
             .collect()
+    }
+
+    /// The offset after the entry at `index` in this broker's member of
+    /// `key` at `incarnation`, when the log can say. Reads the log, so only
+    /// for a floor about to be sent.
+    pub(crate) fn led_next_offset(
+        &self,
+        key: &ShardKey,
+        incarnation: u64,
+        index: u64,
+    ) -> Option<u64> {
+        let group = felix_replication::raft::GroupId::new(key.clone(), incarnation);
+        self.runtime.offset_after(&group, index)
     }
 
     /// The copy id of every member open here at the last pass, with what

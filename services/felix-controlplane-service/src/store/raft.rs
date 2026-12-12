@@ -160,6 +160,10 @@ pub(crate) const ABANDON_EPOCH_LEVEL: u16 = 56;
 /// offset a leader's floor report carries.
 pub(crate) const RAFT_OFFSET_FLOOR_LEVEL: u16 = 60;
 
+/// The metadata level whose members keep each re-form base's first offset
+/// and lost range end (`RaftEpochBase::first_offset`, `lost_end`).
+pub(crate) const RAFT_EPOCH_OFFSETS_LEVEL: u16 = 61;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;

@@ -723,6 +723,8 @@ fn epoch_one() -> super::EpochFile {
         bases: vec![super::EpochBase {
             base_last: None,
             first_index: 4,
+            first_offset: None,
+            lost_end: None,
         }],
     }
 }

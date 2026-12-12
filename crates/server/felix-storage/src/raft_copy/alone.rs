@@ -344,6 +344,7 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
         seed: Some(me_voter.clone()),
         ordered: Some(vec![me_voter]),
         restore: None,
+        next_offset: None,
     };
     let refuse = |why: String| io::Error::other(format!("{}: {why}", a.dir.display()));
     let mut asked = first_probes(&record);
@@ -373,6 +374,8 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                         .max();
                     base.first_index =
                         restored_first(base.first_index, given, now_millis()).map_err(refuse)?;
+                    // Offsets start at the first index, as in every plan.
+                    base.first_offset = base.first_offset.map(|_| base.first_index);
                     tracing::warn!(
                         shard = a.label,
                         first_index = base.first_index,
@@ -457,6 +460,8 @@ fn new_base(view: &PlanView) -> WireBase {
     WireBase {
         base_last: view.base_last,
         first_index: view.first_index,
+        first_offset: view.first_offset,
+        lost_end: view.lost_end,
     }
 }
 

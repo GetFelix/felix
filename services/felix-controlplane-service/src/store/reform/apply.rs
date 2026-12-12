@@ -211,7 +211,7 @@ impl ReformPlans {
                 }
             };
             shard.apply = Some(ShardApply {
-                planned: planned.clone(),
+                planned: (**planned).clone(),
                 accepted,
                 starts: BTreeMap::new(),
                 phase,
@@ -420,7 +420,7 @@ fn compare(
         return ended("failed", "the shard has no record to re-form from");
     };
     match survey_step(record, reports, &shard.probes) {
-        SurveyStep::Planned(now) if &now == planned => {
+        SurveyStep::Planned(now) if *now == *planned => {
             let planned_floor = [record.floor.map(|f| f.index), record.offset_floor]
                 .into_iter()
                 .flatten()
@@ -436,6 +436,8 @@ fn compare(
                         term,
                     }),
                     first_index: now.first_index,
+                    first_offset: now.first_offset,
+                    lost_end: now.lost_end,
                 },
                 voters: now.voters.iter().cloned().collect(),
                 dead: record.dead.clone(),

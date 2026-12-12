@@ -656,6 +656,8 @@ fn a_self_reform_epoch_start_is_refused_below_level_55() {
             base: crate::model::RaftEpochBase {
                 base_last: None,
                 first_index: 1,
+                first_offset: None,
+                lost_end: None,
             },
             voters: [("a".to_string(), 7)].into(),
             dead: Default::default(),
@@ -743,6 +745,8 @@ fn a_reform_epoch_start_is_refused_below_level_51() {
             base: crate::model::RaftEpochBase {
                 base_last: None,
                 first_index: 1,
+                first_offset: None,
+                lost_end: None,
             },
             voters: [("a".to_string(), 7)].into(),
             dead: Default::default(),
