@@ -1665,7 +1665,10 @@ index, then a crc32 over bytes 0..16. It still reads, as a next offset of
 index + 1. That covers every offset of those entries while no entry holds
 more than one record, since an offset is then never above its index. A file
 whose length does not match its version, or whose crc does not match, does
-not decode. Every write is version 2 and lowers neither number. For now a
+not decode. Every write is version 2 and lowers neither number. There is
+no downgrade: the version is written on every raise, open, start and
+rotation, with no level gate, so an older 0.8 preview refuses a Raft copy
+that holds one (`InvalidData` on open). For now a
 raise takes its next offset from the index too (the raised index + 1), and
 a start reserves every offset below the epoch's first offset.
 

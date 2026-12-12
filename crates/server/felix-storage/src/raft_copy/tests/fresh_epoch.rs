@@ -188,6 +188,34 @@ async fn only_an_earlier_fresh_epoch_is_replaced() {
     assert_eq!(group_epoch(&dir).expect("read"), Some(2));
 }
 
+/// The record carries offsets; a copy written by a build that predates them
+/// holds a version 1 file. Both name the same epochs, so the copy is still
+/// brought up to the record, and an abandoned blank voter still starts.
+#[tokio::test]
+async fn offsets_in_the_record_do_not_make_a_copy_a_different_epoch() {
+    let root = Root::new();
+    let dir = opened_once(&root).await;
+    assert_eq!(write(&dir, 1), FreshEpoch::Written);
+
+    let with_offsets = |epochs: u64| {
+        let mut all = bases(epochs);
+        for base in &mut all {
+            base.first_offset = Some(base.first_index);
+            base.lost_end = Some(base.first_index);
+        }
+        all
+    };
+    let replaced = write_fresh_epoch(
+        &dir,
+        INCARNATION,
+        &with_offsets(2),
+        config().index_spacing_bytes,
+    )
+    .expect("write");
+    assert_eq!(replaced, FreshEpoch::Written);
+    assert_eq!(group_epoch(&dir).expect("read"), Some(2));
+}
+
 const ABANDONED_AT: u64 = 1000;
 
 /// An abandoned epoch's bases: one empty base past epoch 0.
@@ -380,6 +408,27 @@ async fn an_abandon_start_cut_at_any_step_finishes_when_run_again() {
         cut_at += 1;
     }
     assert!(cut_at > 3, "the start has steps to cut");
+}
+
+/// The record's bases carry offsets the blank voter's version 1 file lacks;
+/// it is still the same epoch, so the start is due.
+#[tokio::test]
+async fn an_abandoned_copy_starts_under_a_record_with_offsets() {
+    let root = Root::new();
+    let (dir, copy) = blank_abandoned(&root).await;
+    let mut recorded = abandoned();
+    recorded[0].first_offset = Some(ABANDONED_AT);
+    recorded[0].lost_end = Some(ABANDONED_AT);
+    assert!(
+        abandon_start_due(
+            &dir,
+            INCARNATION,
+            &recorded,
+            copy,
+            config().index_spacing_bytes
+        )
+        .expect("due")
+    );
 }
 
 /// **An empty spare segment is not log state.** An open copy builds one

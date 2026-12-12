@@ -74,6 +74,24 @@ fn a_short_file_of_either_version_does_not_decode() {
     assert_eq!(decode(&v2), None);
 }
 
+/// An earlier build reads only version 1, by its version and its length. It
+/// refuses a version 2 file (no downgrade) rather than misreading it.
+#[test]
+fn an_older_reader_refuses_a_version_2_file() {
+    fn older(bytes: &[u8]) -> io::Result<Index> {
+        let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if version != VERSION_INDEX || bytes.len() != INDEX_LEN {
+            return Err(invalid("does not decode".to_string()));
+        }
+        Ok(Index::new(u64::from_be_bytes(
+            bytes[8..16].try_into().unwrap(),
+        )))
+    }
+    assert_eq!(older(&version_1(40)).expect("v1"), Index::new(40));
+    let err = older(&encode(at(40, 12))).expect_err("v2");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
 /// A crash between writing the new file and its rename leaves the old one,
 /// version 1 or 2, and the temporary is never read.
 #[test]

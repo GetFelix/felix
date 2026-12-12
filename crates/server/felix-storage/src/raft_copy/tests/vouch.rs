@@ -1468,10 +1468,16 @@ fn a_plan_records_its_first_offset_and_lost_end() {
     rec.next_offset = Some(first - 1);
     let planned = plan(&rec, reports());
     assert_eq!(planned.first_offset, first);
-    assert_eq!(planned.lost_end, Some(first - 1));
+    let end = planned.base_last.map_or(0, |last| last.index + 1);
+    assert_eq!(planned.lost_end, Some((first - 1).max(end)));
 
     rec.next_offset = Some(first + 50);
     assert_eq!(plan(&rec, reports()).lost_end, Some(first));
+
+    // A committed next offset below the base's end loses nothing: the range
+    // is empty at the base's end, never below it.
+    rec.next_offset = Some(0);
+    assert_eq!(plan(&rec, reports()).lost_end, Some(end));
 }
 
 /// A copy's bases match the record's by log id: a copy started before the

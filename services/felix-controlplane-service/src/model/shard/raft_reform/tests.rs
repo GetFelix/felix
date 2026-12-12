@@ -501,3 +501,20 @@ fn a_plan_for_another_incarnation_is_refused() {
     .expect("this incarnation");
     assert_eq!(a.group_epoch(), 1);
 }
+
+/// A lost range ends at or above the base's end: below it, the range would
+/// start before the base's next offset, and a copy refuses the file.
+#[test]
+fn a_lost_range_ending_below_the_bases_end_is_refused() {
+    let mut a = assignment();
+    let mut low = base(Some((40, 0, 5)), 45);
+    low.lost_end = Some(40);
+    assert!(matches!(
+        a.start_reformed_epoch(0, &BTreeSet::new(), Some(40), low, copies(&[("a", 11)])),
+        Err(ReformWriteError::BaseBehind(_))
+    ));
+    let mut ok = base(Some((40, 0, 5)), 45);
+    ok.lost_end = Some(41);
+    a.start_reformed_epoch(0, &BTreeSet::new(), Some(40), ok, copies(&[("a", 11)]))
+        .expect("at the base's end");
+}

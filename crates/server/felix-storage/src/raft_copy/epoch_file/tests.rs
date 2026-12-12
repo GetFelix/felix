@@ -121,6 +121,16 @@ fn a_version_2_base_that_breaks_its_rules_does_not_decode() {
         .encode()
         .expect("encode");
     assert_eq!(EpochFile::decode(&past), None);
+
+    // The base ends at index 4, so offsets below 4 are not its lost range.
+    let below = file(vec![base(9, Some(8), Some(3))])
+        .encode()
+        .expect("encode");
+    assert_eq!(EpochFile::decode(&below), None);
+    let at_end = file(vec![base(9, Some(8), Some(4))])
+        .encode()
+        .expect("encode");
+    assert!(EpochFile::decode(&at_end).is_some());
 }
 
 /// A crash between writing the new file and its rename leaves the old one,
