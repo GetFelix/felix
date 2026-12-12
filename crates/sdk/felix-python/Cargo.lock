@@ -349,7 +349,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "felix-client"
-version = "0.8.0-preview.3"
+version = "0.8.0-preview.4"
 dependencies = [
  "ahash",
  "anyhow",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "felix-python"
-version = "0.8.0-preview.3"
+version = "0.8.0-preview.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "felix-transport"
-version = "0.8.0-preview.3"
+version = "0.8.0-preview.4"
 dependencies = [
  "anyhow",
  "libc",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "felix-wire"
-version = "0.8.0-preview.3"
+version = "0.8.0-preview.4"
 dependencies = [
  "base64",
  "bytes",
