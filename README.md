@@ -15,8 +15,8 @@ docker compose run --rm felixctl sub orders --from earliest --count 3
 docker compose down -v                                 # when you are done
 ```
 
-The `sub` prints `hello` three times and exits. The stack runs the 0.7.3 release images, and its
-credentials are for local use only, see
+The `sub` prints `hello` three times and exits. The stack runs the latest stable release images
+that `compose.yaml` pins, and its credentials are for local use only. See
 [Docker Compose](https://docs.getfelix.dev/deployment/docker-compose/#try-it-in-one-command).
 
 **Next:** the [Quickstart](https://docs.getfelix.dev/getting-started/quickstart/) has the Rust client and a
@@ -71,248 +71,136 @@ starts three brokers, kills the leader mid-write, and checks from outside that n
 
 ---
 
-Felix is pre-1.0: APIs can still change between releases. The [status table](https://docs.getfelix.dev/getting-started/what-felix-is-for/)
-marks what is built and what is planned.
+Felix is pre-1.0, and APIs can still change between releases. The
+[status table](https://docs.getfelix.dev/getting-started/what-felix-is-for/) marks what is
+built and what is planned, per capability. Trust it when another page disagrees.
 
-## System Overview
+## How it works
 
-Felix is a low-latency, QUIC-based replicated log designed for high fanout, high
-throughput, and predictable tail latency when properly tuned.
+A cluster runs two processes. Brokers hold the data and serve clients over QUIC. The control
+plane holds the metadata in its own Raft group, with no external database, and places each
+shard on brokers.
 
-Streams, caches and queues are all built on that one log. A stream is the log read
-forward, a cache is a key → latest-value projection of it, and a queue is a durable
-cursor over it. A framed protocol
-(felix-wire) over QUIC streams carries all three, with explicit control over
-multiplexing, batching, and flow control.
-
-Shards are placed across brokers by the control plane, replicated, and survive
-losing a leader. On `main` each durable shard is one Raft group; the 0.7 releases
-replicate by leader leases and log shipping. Either way a publish can be made to wait for a
-quorum of the replica set before it is acknowledged.
-
-Two processes run a cluster: brokers, which hold the data and serve clients over
-QUIC, and a control plane, which holds the metadata and decides which broker
-leads each shard. [ARCHITECTURE.md](ARCHITECTURE.md) maps the code: what each
-crate is, where things live, and the invariants that hold across them.
-[An interactive 3D map](https://www.celesketch.com/p/dzthbpxkq4ggimzkad83e89a7e1b4c23)
-follows a publish from the client front ends through the broker, Raft replication and
-storage to fanout.
-
-Pub/sub data flow (happy path):
-- Client opens a bidirectional control stream to publish/subscribe and receive acks.
-- Broker validates scope, enqueues publish jobs, and fans out to subscribers.
-- Each subscription has a dedicated unidirectional event stream for delivery.
-- Events are sent as single frames or binary batches with count/time-bounded batching.
-
-Cache data flow (current architecture):
-- Client maintains a cache connection pool with long-lived stream workers.
-- Cache requests carry a `request_id` and are multiplexed over these streams.
-- Broker processes request frames in a read loop and replies on the same stream.
-- This avoids setting up a stream per request and improves tail latency under concurrency.
-
-### Performance
-
-Felix is tuned end to end: QUIC transport (path MTU discovery, congestion
-window, socket buffers), a shared-frame fanout path that encodes a publish
-batch once regardless of subscriber count, dense stream handles on the
-publish hot path, byte-budgeted admission control at both client and broker
-ingest, and an opt-in thread-per-core mode (`core_shards`) for stream
-ownership. Measured without loss and with TLS 1.3 always on, it reaches sub-millisecond
-p999 latency at low fanout, millions of deliveries/sec for small payloads,
-and multi-hundred-MB/s sustained for KB-sized payloads at fanout 10. See
-[v0.6.0 Performance](https://docs.getfelix.dev/features/v060-performance/) for
-current numbers measured on Azure, [Benchmarks](https://docs.getfelix.dev/features/benchmarks/)
-for the loopback harness, and
-[Environment Variables](https://docs.getfelix.dev/reference/environment-variables/) /
-[Configuration](https://docs.getfelix.dev/reference/configuration/) for
-the full set of tuning knobs (transport, queue depths/policies, batching,
-admission control, core sharding).
-
-Build with `--features telemetry` to enable per-stage timings and frame
-counters. Default builds compile telemetry out (`cfg(feature = "telemetry")`,
-no runtime branches when disabled) to keep instrumentation off the hot paths.
-Measure the overhead on your own workload before enabling it in production.
-
-### Use cases
-
-- Real-time streaming with high fanout and tunable latency/throughput trade-offs.
-- Event pipelines with batch publishing and batch delivery for efficient fanout.
-- Low-latency caching over QUIC with predictable tail latency under load.
+Every shard is one append-only log, and a stream, a cache and a queue are three ways of reading
+it: forward by offset, through a key index, or through a cursor a consumer group shares. All
+three share one durability, recovery, placement and replication path, and one framed protocol
+(felix-wire) carries them.
 
 ![One append-only log per shard, read three ways: as a stream by offset, as a cache through a key index, and as a queue through a cursor shared by a consumer group.](docs/assets/one-log.svg)
 
-Streams, caches and queues read the same bytes. They share one durability path,
-one recovery path, one placement rule and one replication path.
+From 0.8 each durable shard is a Raft group. A publish can wait for a quorum of the replica set
+before it is acknowledged, and a shard whose leader dies elects a new one, also while the
+control plane is down. The 0.7 releases replicate with leader leases and log shipping instead,
+and 0.8 cannot read their data: see
+[Upgrading to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/).
 
-For how a cluster fits together, see
-[`docs/architecture.md`](docs/architecture.md); for what each reading stores and
-the test behind every claim, [`docs/projections.md`](docs/projections.md).
+[`docs/overview.md`](docs/overview.md) is the whole system in ten minutes, and
+[ARCHITECTURE.md](ARCHITECTURE.md) maps the code.
+[An interactive 3D map](https://www.celesketch.com/p/dzthbpxkq4ggimzkad83e89a7e1b4c23) follows a
+publish from the client through the broker, Raft replication and storage to fanout.
 
-## Current Focus
+## Performance
 
-- Finishing 0.7.0: replica-set changes and leader election that keeps working
-  with the control plane down, and an MQTT listener for devices
-- Bounded memory: subscriber queues, QUIC receive windows and the cache key
-  index held to a byte budget instead of growing with load
-- Many users over shared connections: gateways that act for their users, with
-  delegation, revocation and shard moves that respect each identity
-- A long-running public workload on Felix as stability evidence toward 1.0
+The hot path is built for fanout and tail latency: a publish batch is encoded once whatever the
+subscriber count, admission control is byte-budgeted at the client and the broker, and an
+opt-in thread-per-core mode (`core_shards`) pins stream ownership to cores. On 0.6, measured on
+Azure with TLS 1.3 on and no loss, Felix reached sub-millisecond p999 latency at low fanout,
+millions of deliveries per second for small payloads, and several hundred MB/s for KB-sized
+payloads at fanout 10 ([v0.6.0 Performance](https://docs.getfelix.dev/features/v060-performance/)).
+The 0.8 numbers come from the release gate
+([#2646](https://github.com/GetFelix/felix/issues/2646)), which has not passed yet.
 
-## Docs
-
-The documentation site at https://docs.getfelix.dev covers the architecture,
-wire protocol, configuration and environment-variable reference, and benchmarks.
-For contributors it also walks through the internals of the publish path, the
-subscribe/fanout path and the backpressure/concurrency model function by function.
-
-In the repository:
-- `ARCHITECTURE.md`: a map of the code, for anyone about to change it
-- `CONTRIBUTING.md`: how to contribute, and how the code is organized
-- `docs/overview.md`: the whole system in ten minutes; start here
-- `docs/architecture.md`: system architecture
-- `docs/protocol.md`: wire protocol specification
-- `docs/control-plane.md`: control plane. It opens with the original Raft sketch, marked as such, then points at the design that was built
-- `docs/semantics.md`: delivery semantics and guarantees
-- `docs/design.md`: product and protocol design notes
-- `docs/auth.md`: authentication and authorization
-- `docs/kafka-compatibility.md`: what the Kafka listener speaks and where it stops
-- `docs/broker-config.md`, `docs/client-config.md`: config field reference with example profiles
-- `docs/demos.md`: demo binaries and what each one shows
-- `docs/todos.md`: the original MVP checklist, kept as a historical record
-
-The project is building depth before breadth. That means a stable wire
-envelope and internal data model, and measuring latency and backpressure
-early to keep p99/p999 predictable.
-
----
+[Performance tuning](https://docs.getfelix.dev/features/performance/) explains the knobs, and
+[Benchmarks](https://docs.getfelix.dev/features/benchmarks/) the loopback harness. Building with
+`--features telemetry` adds per-stage timings; default builds compile it out.
 
 ## What works today
 
-- Multi-broker clusters, with every shard of every stream and cache placed on
-  one owner by rendezvous hashing
-- Durable log-structured storage with segments, sparse indexes that are always
-  rebuilt from the data, torn-tail repair, and a refusal to start on interior
-  corruption
-- Replication with `Leader` or `Quorum` acknowledgement and failover to a
-  replica that holds the log: a Raft group per durable shard on `main`, leader
-  leases and log shipping in the 0.7 releases
-- A log-backed cache, routed to one owner per key and replicated
-- Consumer groups: poll, acknowledge, redeliver, bound the redelivery,
-  dead-letter and redrive
-- A control plane over REST, tenant-scoped tokens with RBAC, and capability
-  negotiation on the wire. Its metadata lives in an embedded Raft
-  group (`FELIX_CONTROLPLANE_STORAGE_BACKEND=raft`), so availability does not
-  rest on an external database
-- Online rebalancing: a shard with a live leader is moved by staging the
-  destination as a replica, fencing the leader and cutting over once the copy
-  is level. Draining a broker and adding one both work this way, and an
-  operator can start, cancel and pause moves. The switch-over takes tens of
-  milliseconds. Publishes arriving during it are held and forwarded, and
-  subscriptions follow the shard to its new owner
-- Kafka wire compatibility: with `FELIX_KAFKA_LISTEN` set, Kafka producers
-  (idempotent ones included, with the guarantee holding across a failover) and
-  consumers that assign their own partitions work against durable streams.
-  Consumer groups and transactions are refused with an error that says why, so
-  Connect, Streams and ksqlDB do not work. See
-  [Kafka compatibility](https://docs.getfelix.dev/features/kafka/)
-- Mutually authenticated broker-to-broker QUIC, with each certificate's name
-  checked against the node id in both directions
-  (`FELIX_INTERNAL_TLS_CERT` / `_KEY` / `_CA`). A cluster member refuses to
-  start without them unless `FELIX_INTERNAL_ALLOW_UNAUTHENTICATED=true`
-- Operator-supplied client-facing certificates (`FELIX_TLS_CERT` / `_KEY`,
-  optional client certificates with `FELIX_TLS_CLIENT_CA`), re-read on
-  rotation, and optional TLS on the control-plane API
-  (`FELIX_CONTROLPLANE_TLS_CERT` / `_KEY`)
+- Multi-broker clusters with zone-aware placement, forwarding of publishes that reach the wrong
+  broker, online rebalancing and broker drains, and automatic restore of a shard's replication
+  factor when a broker is gone
+- Durable log-structured storage with segments, indexes rebuilt from the data, torn-tail repair,
+  and a refusal to start on interior corruption
+- `Leader` or `Quorum` acknowledgement, failover to a replica that holds the log, idempotent
+  producers that hold across a failover, and linearizable `Quorum` cache reads
+- A log-backed cache with TTL, compare-and-set, counters and keyed watches
+- Consumer groups: poll, acknowledge, redeliver, dead-letter and redrive
+- Tenant-scoped tokens with RBAC and OIDC token exchange, mutually authenticated broker-to-broker
+  QUIC (`FELIX_INTERNAL_TLS_CERT` / `_KEY` / `_CA`), and operator-supplied client certificates
+  that are re-read on rotation
+- A Kafka listener (`FELIX_KAFKA_LISTEN`) for producers and consumers that assign their own
+  partitions. Consumer groups and transactions are refused, so Connect, Streams and ksqlDB do
+  not work. See [Kafka compatibility](https://docs.getfelix.dev/features/kafka/)
+- An MQTT 3.1.1 and 5.0 listener (`FELIX_MQTT_LISTEN`) for QoS 0 and 1 in clean sessions. See
+  [MQTT](https://docs.getfelix.dev/features/mqtt/)
+- Rust, Python, TypeScript, C and C# clients. The others wrap the Rust client and are checked
+  against the same conformance catalogue
+- A Helm chart and `felixctl` for operating a cluster
 
-## What does not exist yet
+## Not built yet
 
-- Tiered storage, cross-region bridges, encryption at rest, and audit logging
-- Go and mobile clients. Python, TypeScript and the C ABI wrap the Rust
-  client, and the C# SDK binds the C ABI, so none reimplements it. The next
-  language has to pass the conformance catalogue first
+- Reading offloaded segments back, and an object-store tier. Today sealed segments can only be
+  copied to a local directory (`FELIX_DURABLE_OFFLOAD_DIR`)
+- Cross-region bridges beyond keeping a stream's replicas in its region
+- Encryption at rest and audit logging
+- MQTT QoS 2, retained messages and persistent sessions
+- Go and mobile clients
 
-The [status table](https://docs.getfelix.dev/getting-started/what-felix-is-for/)
-is kept current per capability. Trust it when another page disagrees.
+Not planned: end-to-end payload encryption (TLS covers each hop, and a client can encrypt its
+own payloads) and compliance certification.
 
----
+## Status
 
-## Getting Started
+0.8 makes Raft the only replication engine. The 0.7 engine is already gone from `main`, and
+the 0.8.0 previews are in the [changelog](CHANGELOG.md). The 0.8.0 release waits on the
+performance and stability gate ([#2646](https://github.com/GetFelix/felix/issues/2646)) and the
+last [0.8.0 issues](https://github.com/GetFelix/felix/milestone/20). 0.9 is the work toward 1.0:
+stable wire, storage, client and config formats, a tested upgrade path, and a long-running
+deployment as evidence.
 
-You need Rust 1.100.0 and [Task](https://taskfile.dev). Docker or Podman is
-optional: the compose stack and the TLA+ checker use one (see
+Felix puts fanout, backpressure and isolation ahead of feature count, and a performance claim is
+not made until it is measured.
+
+## Docs
+
+[docs.getfelix.dev](https://docs.getfelix.dev) covers the architecture, wire protocol,
+configuration, environment variables and benchmarks, and walks contributors through the publish,
+fanout and backpressure code. In the repository:
+
+- [`docs/overview.md`](docs/overview.md): the system in ten minutes; start here
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md): the code map and
+  how to contribute
+- [`docs/protocol.md`](docs/protocol.md) and [`docs/semantics.md`](docs/semantics.md): the wire
+  protocol and delivery guarantees
+- [`docs/projections.md`](docs/projections.md): what each reading of the log stores, and the
+  test behind each claim
+- [`docs/auth.md`](docs/auth.md), [`docs/broker-config.md`](docs/broker-config.md) and
+  [`docs/client-config.md`](docs/client-config.md): auth and configuration
+- [`docs/kafka-compatibility.md`](docs/kafka-compatibility.md) and
+  [`docs/mqtt-compatibility.md`](docs/mqtt-compatibility.md): the Kafka and MQTT listeners
+
+## Build from source
+
+You need Rust 1.100.0 and [Task](https://taskfile.dev). Docker or Podman is optional; the
+compose stack and the TLA+ checker use one (see
 [Docker or Podman](https://docs.getfelix.dev/getting-started/containers/)).
-
-Build the workspace:
 
 ```bash
 cargo build --workspace
+cargo run -p felix-broker-service     # a single broker, for development
+cargo run -p felix-conformance        # the wire-protocol conformance runner
 ```
 
-Run the broker service:
-
-```bash
-cargo run -p felix-broker-service
-```
-
-Run the wire protocol conformance runner:
-
-```bash
-cargo run -p felix-conformance
-```
-
-With no arguments the conformance runner drives a real broker over QUIC and
-checks publish, subscribe and cache behaviour against the protocol. With
-`verify <results.json>` it checks a client's results against the scenario
-catalogue every Felix client is held to, which is how the Python, TypeScript, C and C#
-clients prove they behave like the Rust one.
-
-Felix runs as a cluster of brokers over a control plane, and as a single broker for development.
-
----
-
-## Design Discipline
-
-Felix puts fanout, backpressure and isolation ahead of bundling more features,
-and clear invariants ahead of feature count. Boundaries are explicit, and
-performance claims are measured. A feature that cannot be enforced in code is
-incomplete.
-
----
-
-## Roadmap (Condensed)
-
-Done: QUIC transport with backpressure, the durable log, the control plane and
-placement, intra-region clustering with replication and failover, the log-backed
-cache, consumer groups, tenant-scoped RBAC, control-plane high availability
-over an embedded Raft group, broker-to-broker mTLS, moving a
-shard without pausing its publishes or ending its subscriptions, a Helm chart,
-per-stream retention, offload of sealed segments to a directory, and Python
-and TypeScript clients over the Rust one.
-
-Next, roughly in order:
-
-- Tiered storage beyond offload: reading the copies back, and a cloud object
-  store as the target
-- Explicit cross-region bridges
-- Encryption at rest and audit logging
-
-Not planned: end-to-end payload encryption (TLS covers each hop, and a client
-can encrypt payloads itself) and compliance certification.
-
-Detailed plans live in `docs/`, and the per-capability status table on the docs
-site is the authority.
-
----
+With no arguments the conformance runner drives a real broker over QUIC and checks publish,
+subscribe and cache behaviour against the protocol. `verify <results.json>` checks another
+client's results against the same catalogue.
 
 ## License
 
-Felix uses a split license: the wire protocol (`felix-wire`), transport layer
-(`felix-transport`), client SDK (`felix-client` and its Python, TypeScript, C ABI and C#
-bindings), and the shapes the services share (`felix-common`) are Apache-2.0. The broker,
-the control-plane server components and the test tooling (including the
-conformance kit, which links the broker) are AGPL-3.0:
-open source, but running a modified Felix as a network service means
-publishing your changes. See [LICENSING.md](LICENSING.md) for the full
-breakdown and rationale.
+Felix uses a split license. The wire protocol (`felix-wire`), transport (`felix-transport`),
+client SDK (`felix-client` and its Python, TypeScript, C ABI and C# bindings) and the shared
+types (`felix-common`) are Apache-2.0. The broker, the control-plane server and the test tooling
+(including the conformance kit, which links the broker) are AGPL-3.0: running a modified Felix
+as a network service means publishing your changes. See [LICENSING.md](LICENSING.md).
 
 Copyright (c) 2026 Felix Authors
