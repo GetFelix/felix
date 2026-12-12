@@ -473,6 +473,8 @@ async fn a_re_formed_voters_base_stays_below_the_gap() {
                 term: 1,
             }),
             first_index,
+            first_offset: None,
+            lost_end: None,
         };
         epoch_file::store(
             dir.path(),
@@ -561,6 +563,8 @@ async fn a_purge_at_the_gap_end_keeps_the_base_below_it() {
                 term: 1,
             }),
             first_index,
+            first_offset: None,
+            lost_end: None,
         };
         epoch_file::store(
             dir.path(),
@@ -635,6 +639,8 @@ async fn an_adopted_base_is_hidden_until_the_gap_purge() {
                     term: 1,
                 }),
                 first_index: first,
+                first_offset: None,
+                lost_end: None,
             }],
         },
     )

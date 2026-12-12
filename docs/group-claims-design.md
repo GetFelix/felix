@@ -52,11 +52,11 @@ again, even after a change of leader. An ack that closes a run writes the
 `Advance`; one that closes no run and is at or above the table's cursor (an
 ack above a gap, or of a redriven dead letter there) writes a `GroupOp::Ack`
 (op 8) of its own, which the table keeps until the cursor passes it and a new
-leader takes as settled (`queue/raft.rs:1405` `GroupOp::Ack`, `queue/table.rs:246` `GroupOp::Ack`,
+leader takes as settled (`queue/raft.rs:1402` `GroupOp::Ack`, `queue/table.rs:246` `GroupOp::Ack`,
 `queue/raft.rs:661` `acked`). The ack is answered only after that entry has applied.
 
 An ack queues on the group's slot before it asks for it. The ack that takes the slot
-writes every ack queued behind it as one proposal (`queue/raft.rs:588` `ack`,
+writes every ack queued behind it as one proposal (`queue/raft.rs:586` `ack`,
 `write_acks`): each is checked on its own (handed out, not a dead letter, not a stale
 redriven ack), one `Advance` covers the run they close, and an ack above a gap still
 writes its `GroupOp::Ack`. The tracker settles them only once the proposal is accepted,
@@ -484,12 +484,12 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `write_held`, `queue/raft.rs:1504` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
 | `seek`, `queue/raft.rs:1550` `write_all` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
 | `seek`, `queue/raft.rs:1038` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
-| `delete`, `queue/raft.rs:1137` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
+| `delete`, `queue/raft.rs:1136` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
 | `locked`, `queue/raft.rs:1598` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:769` `tracker`), and an applied seek or delete leaves the registry as it was. |
 | `ShardGroups::apply`, `queue/table.rs:590` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
 | `ShardGroups::reset`, `raft/machine.rs:173` `reset`, `:1543` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
 | `ShardGroups::end_term`, `queue/table.rs:627` `end_term` | `deposed`, through `RaftGroups::step_down` | Safe: it forgets the trackers of the deposed term and earlier ones only, so a later term's, from leading again since, stay. An entry the deposed leader proposed can still commit under its successor. Once it applies, the table's token decides the answer (`queue/raft.rs:1523` `kept`), so a write that took effect is answered OK. A lapsed answer would tell the consumer the record comes back, and a settled record never does. A retried ack with nothing to write falls back to the table only after waiting for its term's last entry: if the term moved on before that wait, the first ack's entry may have been cut, and the retry is answered lapsed. |
-| `step_down` from `deposed`, `shards/raft.rs:2746` `step_down` | term over | Safe. |
+| `step_down` from `deposed`, `shards/raft.rs:2753` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1839` `saw_term` | trackers of an older term | Safe. |
 | `evict_idle`, `queue/raft.rs:1817` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
@@ -522,7 +522,7 @@ gone. The snapshot-build fold at `raft/machine.rs:973` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
 
-The comment at `shards/raft.rs:2746-2749` `step_down` says which claims a
+The comment at `shards/raft.rs:2753-2756` `step_down` says which claims a
 successor holds in each setting.
 
 Across terms there is no such promise in `leader` mode. In `durable` mode a
@@ -584,7 +584,7 @@ client. The Python, TypeScript, C# and C clients follow in their own PRs.
 
 New group ops are refused by a member that does not know them, which stops
 that member: its apply fails the entry as invalid
-(`felix-replication/src/raft/machine.rs:713` `GroupEntry::decode`). Raft groups shipped only in 0.8 previews, so the new ops join the 0.8
+(`felix-replication/src/raft/machine.rs:710` `GroupEntry::decode`). Raft groups shipped only in 0.8 previews, so the new ops join the 0.8
 baseline feature set (#3362) and get no fleet bit of their own. A cluster
 mixing a 0.8 build with a `main` build from before these ops is not
 supported, as for the rest of the baseline.

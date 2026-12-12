@@ -509,6 +509,8 @@ fn reformed_once() -> crate::shards::watch::RaftBases {
                 term: 1,
             }),
             first_index: 20,
+            first_offset: None,
+            lost_end: None,
         }],
     }
 }
@@ -572,6 +574,8 @@ async fn blank_copy_past_epoch_zero(epoch: u64) {
         bases: vec![RaftEpochBase {
             base_last: None,
             first_index: 1 << 30,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     shards.take(&mut assignments([placed.clone()])).await;
@@ -616,6 +620,8 @@ async fn a_blank_copy_of_an_abandoned_epoch_starts_at_its_first_index() {
         bases: vec![RaftEpochBase {
             base_last: None,
             first_index: FIRST,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     shards.take(&mut assignments([placed.clone()])).await;
@@ -695,6 +701,8 @@ async fn abandoned_copy_returns(epoch: u64) {
         bases: vec![RaftEpochBase {
             base_last: None,
             first_index: 1 << 30,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     abandoned.raft_seed = Some(RaftVoters {

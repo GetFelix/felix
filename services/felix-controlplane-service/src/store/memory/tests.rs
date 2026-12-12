@@ -942,6 +942,8 @@ async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store(
         base: crate::model::RaftEpochBase {
             base_last: None,
             first_index: 10,
+            first_offset: None,
+            lost_end: None,
         },
         voters: [("broker-x".to_string(), 41)].into(),
         dead: Default::default(),

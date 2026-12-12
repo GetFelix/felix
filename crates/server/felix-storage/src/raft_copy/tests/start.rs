@@ -50,6 +50,8 @@ fn start(role: Role) -> Start {
                     term: 1,
                 }),
                 first_index: 8,
+                first_offset: None,
+                lost_end: None,
             }],
         },
         role,
@@ -462,6 +464,8 @@ fn accept_loss_needs_the_operator_for_a_lossy_plan() {
         voters: Vec::new(),
         learners: Vec::new(),
         first_index: 0,
+        first_offset: 0,
+        lost_end: None,
         offset_gap: None,
         top: (0, 0),
         marked: marked.then_some(crate::raft_copy::Marked::Unknown(
@@ -798,6 +802,8 @@ async fn a_learner_with_records_in_an_earlier_gap_is_emptied() {
                 term: 1,
             }),
             first_index: 8,
+            first_offset: None,
+            lost_end: None,
         },
         EpochBase {
             base_last: Some(EpochLogId {
@@ -806,6 +812,8 @@ async fn a_learner_with_records_in_an_earlier_gap_is_emptied() {
                 term: 1,
             }),
             first_index: 9,
+            first_offset: None,
+            lost_end: None,
         },
     ];
     start_copy(dir.path(), &later, &config())
@@ -924,6 +932,8 @@ fn a_start_from_a_plan_carries_its_floor() {
         voters: Vec::new(),
         learners: Vec::new(),
         first_index: 7,
+        first_offset: 7,
+        lost_end: None,
         offset_gap: None,
         top: (0, 0),
         marked: None,
@@ -1038,6 +1048,8 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
             term: 1,
         }),
         first_index: 16,
+        first_offset: None,
+        lost_end: None,
     });
     start_copy(dir.path(), &second, &config())
         .await
@@ -1148,6 +1160,8 @@ async fn a_read_crosses_an_earlier_gap_below_a_later_purged_id() {
             term: 2,
         }),
         first_index: 16,
+        first_offset: None,
+        lost_end: None,
     });
     start_copy(dir.path(), &second, &config())
         .await
@@ -1199,6 +1213,8 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
                 bases: vec![EpochBase {
                     base_last: Some(last),
                     first_index: 8,
+                    first_offset: None,
+                    lost_end: None,
                 }],
             },
         )
@@ -1294,6 +1310,8 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
             bases: vec![EpochBase {
                 base_last: Some(last),
                 first_index: 8,
+                first_offset: None,
+                lost_end: None,
             }],
         },
     )

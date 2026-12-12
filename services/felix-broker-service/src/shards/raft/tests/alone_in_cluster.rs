@@ -488,6 +488,7 @@ async fn a_conflict_leaves_the_shard_down_for_an_operator() {
         seed: Some(me.clone()),
         ordered: Some(vec![me]),
         restore: None,
+        next_offset: None,
     };
     let mut asked = first_probes(&record);
     let read = c.shards.reform_reader();
@@ -523,6 +524,8 @@ async fn a_conflict_leaves_the_shard_down_for_an_operator() {
                 .base_last
                 .map(|(index, epoch, term)| crate::shards::watch::RaftLogId { index, epoch, term }),
             first_index: view.first_index,
+            first_offset: None,
+            lost_end: None,
         }];
         held.seed = Some(RaftVoters {
             incarnation: INCARNATION,

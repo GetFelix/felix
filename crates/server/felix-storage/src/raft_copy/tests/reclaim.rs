@@ -449,6 +449,38 @@ async fn a_rotation_carries_the_highest_reservation_into_the_new_copy() {
     third.log.close().await.expect("close");
 }
 
+/// A rotation carries the highest of each number, which can come from
+/// different copies: what the new copy holds covers every reservation it
+/// replaced, in offsets as in indexes.
+#[tokio::test]
+async fn a_rotation_carries_the_highest_offset_bound_too() {
+    let at = |index, next_offset| reserved::Reservation {
+        index: Index::new(index),
+        next_offset,
+    };
+    let root = Root::new();
+    let dir = root.shard_dir();
+    let copies = root.open();
+    let first = copies
+        .open_copy(SHARD, &dir, "t/ns/orders/0", config())
+        .await
+        .expect("open");
+    fill(&first.log, 1, 0, 2).await;
+    reserved::store(&dir, at(5000, 5001)).expect("reserve");
+    drop(copies);
+
+    let second = rotate_again(&root, first).await;
+    fill(&second.log, 2, 0, 2).await;
+    reserved::store(&dir, at(3000, 9000)).expect("reserve");
+
+    let third = rotate_again(&root, second).await;
+    assert_eq!(
+        reserved::load_reservation(&dir).expect("load"),
+        Some(at(5000, 9000))
+    );
+    third.log.close().await.expect("close");
+}
+
 /// A copy with no reservation, as a build that reserved only on relaxed
 /// brokers left it, carries none into the new copy.
 #[tokio::test]
@@ -516,7 +548,18 @@ async fn a_kept_copy_reserved_past_the_current_copy_is_held() {
         "{line}"
     );
 
+    // Covered in index but not in offsets: still held.
+    let wide = reserved::Reservation {
+        index: Index::new(past),
+        next_offset: past + 5,
+    };
+    reserved::store(&kept, wide).expect("reserve");
     reserved::store(&root.shard_dir(), Index::new(past)).expect("reserve");
+    let report = pass(&root, &copy).await;
+    assert_eq!(report.held.len(), 1, "{report:?}");
+    assert_eq!(report.held[0].reason, HeldReason::Reserved);
+
+    reserved::store(&root.shard_dir(), wide).expect("reserve");
     let report = pass(&root, &copy).await;
     assert_eq!(report.reclaimed, vec![kept]);
 }

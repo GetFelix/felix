@@ -99,6 +99,8 @@ fn base(first_index: u64) -> RaftEpochBase {
             term: 5,
         }),
         first_index,
+        first_offset: None,
+        lost_end: None,
     }
 }
 
