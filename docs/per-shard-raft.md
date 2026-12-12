@@ -6763,12 +6763,22 @@ starts a list, and a target written by such an entry marks a started list
 #### Offset floor
 
 The control plane keeps `raft_floor` on each Raft shard's record, per stream
-`incarnation`. It holds two separate things:
+`incarnation`. It holds three separate things:
 
 - `offset_floor`: the highest committed index any leader reported, in any
   reform epoch of the incarnation. The re-form start reads it ("Offsets are
   not reused") so a new epoch gives out no offset at or below one that was
   acknowledged.
+- `next_offset`: the highest committed next offset any leader reported in
+  any reform epoch of the incarnation, that is, the offset after the
+  reported entry. An entry that holds no record does not move it, and it
+  only rises. A
+  report that cannot say counts as one past its index, and a floor kept
+  before any report carried one reads as one past `offset_floor`. Both are
+  at or above the true next offset while every entry holds at most one
+  record. Re-forms still start from `offset_floor`; the offset bound is for
+  when an entry holds a batch (`docs/raft-batch-entries-design.md`,
+  "Re-form and restore start in both numbers").
 - `epoch`, `index` and `term`: the exact last committed log id a leader of
   the current epoch reported. A rule that matches a copy's log against a log
   id reads this one. Its index and term always come from the same report.
@@ -6804,7 +6814,9 @@ The control plane keeps `raft_floor` on each Raft shard's record, per stream
   the rest of the batch still applies. The answer is `raised`, the number of
   floors that moved.
 
-The floor is metadata level 38. Below it every report is refused with 409,
+The floor is metadata level 38, and `next_offset` level 60. Below 60 the
+store leaves the reported next offset out, so the floor keeps none. Below
+38 every report is refused with 409,
 by the store and again by the leader that would append it. Nothing reads
 the floor yet: the re-form's refusal to run a first form for an incarnation
 that has a floor is not built.

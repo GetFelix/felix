@@ -40,6 +40,7 @@ fn stranded() -> ShardAssignment {
         epoch: 0,
         index: 40,
         term: 2,
+        next_offset: None,
     });
     shard.start_raft_ordered();
     shard

@@ -7,7 +7,10 @@ re-form epoch's start past its base. `RaftLog` runs over a storage trait
 (`raft_log::store`) with two stores, the record log and a frame store
 (`raft_log::frame_store`) that has its own group commit, vote and commit
 id. Every stream and cache group opens on the frame store; only the control
-plane's metadata log stays on the record log (#3567).
+plane's metadata log stays on the record log (#3567). Of step 5, a
+leader's floor report carries its next offset and the control plane keeps
+the highest one (`raft_floor.next_offset`, metadata level 60); nothing
+reads it yet.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk

@@ -783,6 +783,7 @@ async fn a_placement_write_keeps_the_floor_at_its_incarnation() {
         epoch: 0,
         index: 12,
         term: 2,
+        next_offset: None,
     };
     store
         .shards
