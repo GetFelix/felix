@@ -55,7 +55,8 @@ pub struct EpochBase {
     pub first_offset: Option<u64>,
     /// The end of the offsets the re-form lost: from the base's next offset
     /// up to here the control plane saw records committed that the base
-    /// does not hold. At or below the first offset. `None` when the re-form
+    /// does not hold. At or below the first offset, and not below the
+    /// base's end. `None` when the re-form
     /// did not record it, and then the whole jump is unaccounted for.
     pub lost_end: Option<u64>,
 }
@@ -255,7 +256,9 @@ impl EpochFile {
             };
             if base_last.is_some_and(|last| last.epoch > n as u64)
                 || base.first_index < base.base_end()
-                || base.lost_end.is_some_and(|end| end > base.first_offset())
+                || base
+                    .lost_end
+                    .is_some_and(|end| end > base.first_offset() || end < base.base_end())
             {
                 return None;
             }

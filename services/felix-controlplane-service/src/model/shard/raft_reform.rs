@@ -395,6 +395,15 @@ impl ShardAssignment {
                 "its lost range ends past its first offset",
             ));
         }
+        if base.lost_end.is_some_and(|end| {
+            end < base
+                .base_last
+                .map_or(0, |last| last.index.saturating_add(1))
+        }) {
+            return Err(ReformWriteError::BaseBehind(
+                "its lost range ends below the base's end",
+            ));
+        }
         bases.push(base);
         self.placed = Some(placed);
         self.raft_bases = Some(RaftBases {

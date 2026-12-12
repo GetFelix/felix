@@ -653,7 +653,9 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
     } else {
         first_index
     };
-    let lost_end = record.next_offset.map(|end| end.min(first_offset));
+    let lost_end = record
+        .next_offset
+        .map(|end| end.min(first_offset).max(base_end));
 
     Ok(ReformPlan {
         epoch: epoch + 1,
