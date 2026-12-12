@@ -60,6 +60,8 @@ async fn write_source(dir: &Path) {
                     term: 1,
                 }),
                 first_index: 20,
+                first_offset: None,
+                lost_end: None,
             }],
         },
     )

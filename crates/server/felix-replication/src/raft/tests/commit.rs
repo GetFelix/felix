@@ -1766,6 +1766,37 @@ async fn only_the_leader_reports_its_committed_log_id() {
     }
 }
 
+/// Past the offset-rule marker the marker and the blanks take no offset, so
+/// the offset after a led entry is below its index plus one. What a floor
+/// report carries is the log's offset, not the index's.
+#[tokio::test]
+async fn a_led_floor_reads_its_next_offset_from_the_log_past_the_marker() {
+    let led = led_switched().await;
+    let runtime = led.cluster.runtime(&led.leader.broker);
+    let reports = runtime.led_reports();
+    let [report] = reports.as_slice() else {
+        panic!("one led group, got {reports:?}");
+    };
+    let index = report.at.index.get();
+    let next = runtime
+        .offset_after(&report.group, index)
+        .expect("the log says");
+    let bound = led.engine.shard(&shard(0)).expect("member").read_bound();
+    if index == led.committed {
+        assert_eq!(next, bound, "the offset after the committed write");
+    }
+    assert!(
+        next < index + 1,
+        "the marker and blanks took offsets: {next}"
+    );
+    // Another incarnation's member is not this one.
+    let other = GroupId {
+        shard: report.group.shard.clone(),
+        epoch: report.group.epoch + 1,
+    };
+    assert_eq!(runtime.offset_after(&other, index), None);
+}
+
 mod skipped_counts {
     use openraft::entry::RaftEntry;
     use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};

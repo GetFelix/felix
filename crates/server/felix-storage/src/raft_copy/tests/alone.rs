@@ -384,6 +384,8 @@ fn a_plan_is_kept_across_a_restart() {
         bases: vec![WireBase {
             base_last: Some((2, 0, 1)),
             first_index: 9,
+            first_offset: None,
+            lost_end: None,
         }],
         start: WireStart {
             voter: Some(7),

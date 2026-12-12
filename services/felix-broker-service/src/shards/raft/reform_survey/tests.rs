@@ -309,6 +309,8 @@ async fn stopped_group() -> Stopped {
                 term,
             }),
             first_index: index + 1 + GAP,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     next.raft_seed = Some(RaftVoters {

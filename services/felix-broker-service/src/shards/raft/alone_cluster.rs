@@ -228,12 +228,37 @@ fn owed(key: &ShardKey, local: &str, a: &ShardAssignment, plan: &AlonePlan) -> O
         .filter(|seed| seed.incarnation == a.incarnation && seed.epoch == epoch)
         .map(|seed| &seed.members);
     let mine = BTreeMap::from([(local.to_string(), plan.copy)]);
-    if recorded == epoch && a.epoch_bases().as_deref() == Some(&bases[..]) && voters == Some(&mine)
+    // By log id only: a control plane below the level that keeps the
+    // bases' offsets records them without.
+    if recorded == epoch
+        && a.epoch_bases()
+            .is_some_and(|recorded| EpochBase::same_epochs(&recorded, &bases))
+        && voters == Some(&mine)
     {
         return Owed::Recorded;
     }
     tracing::warn!(shard = ?key, recorded, planned = epoch, "the control plane's record does not match this copy's plan; not re-forming it");
     Owed::Refused
+}
+
+/// A base as the control plane's `RaftEpochBase` reads it. The offsets go
+/// only when set, so a plan without them sends the same bytes as before.
+fn base_json(base: &felix_storage::raft_copy::WireBase) -> serde_json::Value {
+    let mut json = serde_json::json!({
+        "base_last": base.base_last.map(|(index, epoch, term)| {
+            serde_json::json!({ "index": index, "epoch": epoch, "term": term })
+        }),
+        "first_index": base.first_index,
+    });
+    for (name, value) in [
+        ("first_offset", base.first_offset),
+        ("lost_end", base.lost_end),
+    ] {
+        if let Some(value) = value {
+            json[name] = value.into();
+        }
+    }
+    json
 }
 
 /// The first condition that keeps the assignment from naming `local` the
@@ -298,6 +323,8 @@ fn request(
         .unwrap_or(felix_storage::raft_copy::WireBase {
             base_last: None,
             first_index: 0,
+            first_offset: None,
+            lost_end: None,
         });
     let expected = plan.bases.len() as u64 - 1;
     // Mirrors the control plane's bound: the epoch's reported index and the
@@ -315,12 +342,7 @@ fn request(
             "incarnation": assignment.incarnation,
             "expected_epoch": expected,
             "planned_floor": planned_floor,
-            "base": {
-                "base_last": base.base_last.map(|(index, epoch, term)| {
-                    serde_json::json!({ "index": index, "epoch": epoch, "term": term })
-                }),
-                "first_index": base.first_index,
-            },
+            "base": base_json(&base),
             "voters": { local: plan.copy },
             "starts": { local: &plan.start },
         },

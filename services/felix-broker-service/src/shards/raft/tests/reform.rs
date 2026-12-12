@@ -63,6 +63,7 @@ fn record(members: &[Member], key: &ShardKey) -> GroupRecord<String> {
         seed: Some(seed.clone()),
         ordered: Some(vec![seed]),
         restore: None,
+        next_offset: None,
     }
 }
 
@@ -103,7 +104,7 @@ async fn stop_and_plan(
         match survey_step(&record, &parsed, &asked) {
             SurveyStep::Planned(view) => {
                 let starts = plan_starts(&record, &parsed, false).expect("starts");
-                return (view, starts);
+                return (*view, starts);
             }
             SurveyStep::Ask(next) => {
                 asked = next;
@@ -132,6 +133,8 @@ pub(super) fn next_epoch(mut placed: ShardAssignment, view: &PlanView) -> ShardA
                 .base_last
                 .map(|(index, epoch, term)| RaftLogId { index, epoch, term }),
             first_index: view.first_index,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     placed.raft_seed = Some(RaftVoters {

@@ -14,9 +14,10 @@ use super::{ShardAssignment, ShardKey};
 /// the group reported, `next_offset`, the highest committed next offset any
 /// reported, and `(epoch, index, term)`, the exact last committed log id a
 /// leader of the current epoch reported. A re-form start reads
-/// `offset_floor` as the bound for its first index and `next_offset` as the
-/// bound below which no offset is given out again; a rule that matches a
-/// copy's log against a log id reads the exact id.
+/// `offset_floor` as the bound below which no index is given out again,
+/// which also covers offsets while an offset is never above its index. No
+/// re-form reads `next_offset` yet. A rule that matches a copy's log
+/// against a log id reads the exact id.
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
 pub struct RaftFloor {
     /// The stream incarnation the group runs.

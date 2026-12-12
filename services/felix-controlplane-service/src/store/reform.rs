@@ -529,7 +529,7 @@ impl ShardSurvey {
     fn view(&self) -> ReformShardView {
         let (state, reason, plan) = match &self.outcome {
             None => ("surveying", None, None),
-            Some(SurveyStep::Planned(plan)) => ("reform", None, Some(plan.clone())),
+            Some(SurveyStep::Planned(plan)) => ("reform", None, Some((**plan).clone())),
             Some(SurveyStep::Blocked(why)) => ("blocked", Some(why.clone()), None),
             Some(SurveyStep::Leads(broker)) => (
                 "left_alone",

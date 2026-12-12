@@ -9,8 +9,10 @@ re-form epoch's start past its base. `RaftLog` runs over a storage trait
 id. Every stream and cache group opens on the frame store; only the control
 plane's metadata log stays on the record log (#3567). Of step 5, a
 leader's floor report carries its next offset and the control plane keeps
-the highest one (`raft_floor.next_offset`, metadata level 60); nothing
-reads it yet.
+the highest one (`raft_floor.next_offset`, metadata level 60).
+`raft-reserved` and `raft-epoch` are at version 2 with their offsets, and a
+re-form records its base's first offset (still its first index) and lost
+range end (metadata level 61). No bound reads an offset yet.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk

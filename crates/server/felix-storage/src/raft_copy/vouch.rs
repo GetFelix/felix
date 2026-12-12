@@ -36,6 +36,11 @@ pub struct GroupRecord<B> {
     /// incarnation reported (`offset_floor` on the shard's record). The
     /// next epoch gives out no offset at or below it.
     pub offset_floor: Option<u64>,
+    /// The highest committed next offset a leader of any epoch of this
+    /// incarnation reported (`next_offset` on the shard's floor), when one
+    /// did. Offsets from the base's next offset up to it were committed and
+    /// are lost if the base does not hold them ([`EpochBase::lost_end`]).
+    pub next_offset: Option<u64>,
     /// Every broker placed in the current epoch, removed ones included.
     /// `None` when the shard has no such record.
     pub placed: Option<BTreeSet<B>>,
@@ -178,6 +183,14 @@ pub(crate) struct ReformPlan<B> {
     /// holds, and every floor a copy carries. For a restore, also at least
     /// the point plus the gap.
     pub(crate) first_index: u64,
+    /// The epoch's first offset. Its first index for now: while an offset
+    /// is never above its index, every bound on the first index also bounds
+    /// the offsets.
+    pub(crate) first_offset: u64,
+    /// Where the offsets the plan loses end: the record's committed next
+    /// offset, capped at the first offset. `None` when no leader reported
+    /// one.
+    pub(crate) lost_end: Option<u64>,
     /// The restore's gap, when the plan is one.
     pub(crate) offset_gap: Option<u64>,
     /// The highest key of any entry read, of the floor, and of any vote read
@@ -615,6 +628,10 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
         }
         None => first_index,
     };
+    let first_offset = first_index;
+    let lost_end = record
+        .next_offset
+        .map(|end| end.min(first_offset).max(base_end));
 
     Ok(ReformPlan {
         epoch: epoch + 1,
@@ -623,6 +640,8 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
         voters,
         learners,
         first_index,
+        first_offset,
+        lost_end,
         offset_gap: record.restore.map(|restore| restore.gap),
         top,
         marked,
@@ -808,7 +827,9 @@ impl<B: Clone> Rule<'_, B> {
                     epoch: e,
                 });
             }
-            if file.bases[..] != self.record.bases[..file.bases.len()] {
+            // By log id only: a copy started from a record that predates the
+            // bases' offsets holds none of them.
+            if !EpochBase::same_epochs(&file.bases, &self.record.bases[..file.bases.len()]) {
                 return Err(Refused::BasesDiffer(broker.clone()));
             }
         }

@@ -165,6 +165,8 @@ impl ShardAssignment {
         bases.push(RaftEpochBase {
             base_last: None,
             first_index,
+            first_offset: None,
+            lost_end: None,
         });
 
         let mut next = self.clone();

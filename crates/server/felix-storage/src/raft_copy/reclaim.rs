@@ -108,10 +108,10 @@ pub enum HeldReason {
 }
 
 impl ReservationRead {
-    fn of(read: &io::Result<Option<Index>>) -> Self {
+    fn of(read: &io::Result<Option<reserved::Reservation>>) -> Self {
         match read {
             Ok(None) => Self::Absent,
-            Ok(Some(index)) => Self::At(*index),
+            Ok(Some(reservation)) => Self::At(reservation.index),
             Err(_) => Self::Unreadable,
         }
     }
@@ -262,7 +262,13 @@ async fn judge(
         // this holds only a directory some other path left uncovered.
         let reads = {
             let (dir, path) = (dir.to_path_buf(), path.clone());
-            off_runtime(move || Ok((reserved::load(&path), reserved::load(&dir)))).await
+            off_runtime(move || {
+                Ok((
+                    reserved::load_reservation(&path),
+                    reserved::load_reservation(&dir),
+                ))
+            })
+            .await
         };
         let (kept_read, current_read) = reads.unwrap_or_else(|err| {
             let again = io::Error::new(err.kind(), err.to_string());
@@ -273,7 +279,11 @@ async fn judge(
             current: ReservationRead::of(&current_read),
         };
         let uncovered = match (kept_read, current_read) {
-            (Ok(kept), Ok(current)) => Ok(kept > current),
+            // Covered only in both numbers: the offset bound is carried
+            // the same way as the index.
+            (Ok(kept), Ok(current)) => {
+                Ok(kept.is_some_and(|kept| current.is_none_or(|current| !current.covers(kept))))
+            }
             (Err(err), _) | (_, Err(err)) => Err(err),
         };
         if !matches!(uncovered, Ok(false)) {
