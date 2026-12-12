@@ -1,1 +1,0 @@
-- The "OS granted far less UDP socket buffer than requested" warning is logged once per process instead of once per endpoint, so a process that opens many endpoints no longer repeats it (#2503).

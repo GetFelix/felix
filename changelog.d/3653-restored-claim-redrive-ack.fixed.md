@@ -1,1 +1,0 @@
-- A stale ack of a redriven record is now refused in two more cases (#3653). After a change of leader, a claim restored from a poll that gave up no longer counts as a delivery, so that ack can no longer finish the redrive with no delivery. Memory groups now refuse the ack as well.

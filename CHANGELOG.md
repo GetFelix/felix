@@ -11,6 +11,476 @@ for what the current release guarantees.
 
 ## [Unreleased]
 
+## [0.8.0-preview.3] - 2026-12-12
+
+0.8.0-preview.3 keeps every Raft log in batch-frame segments, so it cannot read Raft
+shard data written by 0.8.0-preview.2 or older: start it on empty data directories.
+Consumer groups gain a per-shard claims setting held by the shard's leader
+(`group_configure`, `group_configure_stream`, `felixctl group configure --claims`).
+The JSON publish messages are gone and a v0.8.0-preview.2 client's `publish_on_shard`
+is refused, so upgrade clients with the brokers. This is a preview: the 0.8.0 release
+gate (#2646) has not passed, and nothing here claims the 0.8.0 performance or
+stability bounds.
+
+### Security
+- A single-use upstream token (an issuer with `single_use_jti`) is now accepted
+  at most once across the whole control plane, not once per replica (#2844).
+  The exchange records the token's `jti` in the replicated metadata log and
+  answers only after that write commits; the first claim to apply wins, so a
+  replay sent to another replica, after a restart, or after a leader change is
+  refused with `401`. The record survives snapshots. It needs every member at
+  metadata level 58; until then such a token is refused with `409`. Records now
+  stay until they expire even when the issuer is deleted or stops asking for
+  single use. `UpstreamOidcValidator::forget_issuer_jtis` and
+  `OidcError::{TokenReplayed, ReplayStoreFull}` are removed, and
+  `AuthStore` gains `claim_jti`.
+- The control-plane Raft membership now records which incarnation of a data
+  directory speaks for each member (#2911). Each data directory gets a random
+  incarnation in `<data dir>/raft-incarnation` on its first start. Every Raft
+  RPC names the incarnation it is meant for and its sender's, and a member
+  refuses one meant for another incarnation, or sent by an incarnation other
+  than the one its membership records (unless the sender names a later claim
+  the member has not applied yet). A member that lost its volume claims its
+  slot from the leader before it catches up, and answers no leader until that claim commits. So a
+  wiped member's old process, if it is still running, can no longer vote or
+  acknowledge appends for it, and the operator no longer has to revoke its
+  certificate. Existing data directories get an incarnation on their next
+  start and record it while voting, once every voter runs this release.
+  Upgrade every member before relying on it, and do not downgrade one after:
+  once an incarnation is recorded, members refuse Raft requests that name no
+  sender. `FELIX_RAFT_TLS_REVOKED` still works and is the control for a stolen key. The membership's node type is now
+  `MemberNode` instead of openraft's `BasicNode`.
+- Under control-plane Raft peer mTLS, a member now checks which member answered
+  when it dials a peer (#2912). A connection to member `N` completes only if the
+  server's certificate names member `N` of this cluster, so a host that takes
+  over a member's address with another valid member certificate can no longer
+  answer votes, appends or snapshots for it. Each peer gets its own client and
+  connection pool. `PeerSecurity::client` is now `PeerSecurity::client_to`, which
+  takes the member id.
+- The internal threat model now records what a peer outside the cluster can do
+  on the internal port (#2920). Every hybrid replication, fence, seal and
+  pre-vote request is refused from any sender without touching a log, and a
+  test holds each kind to that. Forwards are not checked against the
+  registered brokers, because the owner's list lags registration and a forward
+  writes only what the client's own credential allows. The threat model and
+  `docs/internal-protocol.md` say what that leaves open.
+- A token from `/token/exchange` no longer outlives the IdP token it came from
+  (#3600). The access token expires `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` after
+  the exchange or at the IdP token's `exp`, whichever is sooner, so a
+  five-minute agent token no longer becomes up to 30 days of Felix access. An
+  issuer's new `refresh_ttl_seconds` and a token's `felix_refresh_ttl` claim
+  can shorten the refresh chain, never lengthen it past
+  `FELIX_REFRESH_TOKEN_TTL_SECONDS`; at `0` the exchange issues no refresh
+  token and leaves `refresh_token` and `refresh_expires_in` out of the answer.
+  A malformed `felix_refresh_ttl` refuses the exchange with `401`. Refreshing
+  no longer restarts the TTL of a chain an IdP token started: every
+  replacement, and every access token a refresh mints, expires by the time the
+  chain's first token did. Chains with no IdP token behind them, such as a
+  broker's node credential, still slide, since a broker has nothing to
+  re-exchange. Changing an issuer's `refresh_ttl_seconds` needs
+  `tenant.manage:cluster:*`, like its other lifetime settings. Setting `refresh_ttl_seconds`
+  needs every control plane member at metadata level 59, and below it an
+  exchanged chain slides as before. Issuers and tokens
+  without the new setting and claim behave as before, apart from the access
+  token's cap. `TokenExchangeResponse::refresh_token` and
+  `refresh_expires_in` are now `Option`s.
+
+### Added
+- The Python, Node.js, C and C# clients can subscribe to a bounded range (#1911).
+  `subscribe` takes an `end` in Python and Node.js, C adds
+  `felix_client_subscribe_range` and C# adds `SubscribeRangeAsync`. The
+  subscription delivers every record below `end` and then ends by itself, and
+  says it reached its end: `reached_end`, `reachedEnd`,
+  `FELIX_CLOSE_REACHED_END` and `CloseReason.ReachedEnd`. The conformance
+  catalogue gains `pubsub.range_ends_at_its_end`, which every client must pass.
+- The perf gate has consumer-group cells (#2756). `queue-p100` runs by default (`queue-p1` is reported, not gating) and
+  `queue-p1` and `queue-p1000` when named. Each drains an RF 3 stream through one group,
+  acks every record, and is judged against v0.7.3 on records acked per second (0.97)
+  and poll-to-ack p99 (1.10). `felix-loadgen --scenario queue` takes `--poll-batch`,
+  `--consumers` and `--shards`, and acks every record it is handed instead of only
+  the last one of each batch.
+- Two Raft cluster tests measure the hand-over window: the longest stretch
+  with no publish acknowledged across an operator move and a SIGTERM
+  hand-over, held under 2 s. They also check the hand-over contract: no
+  acknowledged write lost, none stored twice, nothing stored that was neither
+  acknowledged nor answered outcome-unknown, no final refusal, and each
+  outcome-unknown record stored at most once. A group call on the new leader
+  must land without a `ProposalsStalled` refusal (#3330).
+- `a_stopping_broker_hands_its_shard_over_under_load` retries retryable
+  refusals and counts outcome-unknown answers apart from refusals (#3330).
+- The cluster harness can hold a Raft voter change uncommitted:
+  `Fault::WithholdVoter` makes the leader keep a membership entry from chosen
+  members until the fault is healed. Debug and `fault-injection` builds only.
+  Two tests kill the old leader and the destination inside a seat move's
+  voter change and check that no member missing acknowledged records leads,
+  no acknowledged record is lost, and both brokers rejoin (#3330).
+- Format v9 gains the batch frame segment: one frame per Raft entry, holding the entry's index,
+  its first offset and its record count, with its own scan, reader, writer and index. Recovery
+  keeps or drops a whole batch, never part of one. No log writes it yet (#3359).
+- The Raft frame log takes a re-form epoch's first entry past its base, at an epoch start named
+  from the copy's `raft-epoch` file, with no gap segment. A reopen accepts the same jump and no
+  other, and refuses a frame inside a segment that is not at its derived offset (#3359).
+- A log of batch-frame segments for Raft, one frame per entry, with append, sync, truncation,
+  purge, a restart after a snapshot and recovery. Each entry's base offset is derived from the
+  one before it and an append stamped with another is refused. The Raft log does not use it
+  yet (#3359).
+- Format v9 frames gain a temporary piece kind for a record of a batch the Raft path still
+  stores as an entry per record, keeping its place in the batch (#3359).
+- The Raft log runs over a storage trait with two stores: the record log every group still opens
+  on, and a frame store that keeps one batch frame per entry, with its own group commit, vote and
+  commit id. Its fsync runs without the log's lock, and a write the disk refuses is cut back and
+  retried. The frame store passes openraft's storage suite and the adapter's own tests (#3359).
+- A Raft stream snapshot can carry the offset after its last entry, so a member that installs it resumes there (#3359). Snapshots carry it once the fleet finalizes `raft_snapshot_offsets`, as a new cluster does; until then they keep the older layout.
+- A consumer group has a claims setting per shard, `durable` or `leader`, set with the new `group_configure` request, `felixctl group configure --claims` and `Client::group_configure` (or `group_configure_stream` for every shard). It needs `group.manage`, is kept through a seek or a delete, and `group_describe` reports it as `claims`. A group created by a client that offers `FEATURE_LEADER_CLAIMS` is `leader` until configured; one created by any other client is `durable`. Switching a group to `durable` writes the claims its leader holds before the answer, so none is handed out twice after a failover (#3360).
+- A consumer group poll answered by a Raft shard names the term it was served in (an optional `term` on each group record, which clients ignore). The history checker uses it for two more group rules, 25 (a record is not held by two clients in one term) and 26 (a `durable` group's claims never overlap), and the history campaign runs a group on each list in both claim settings (#3640).
+- `felix-sim` runs a consumer group on each shard (`FELIX_SIM_GROUPS=leader` or `durable`) while the nemesis moves leaders, and the history checker has two group rules: a drained group loses no acknowledged append (rule 23) and does not hand a record out again after its ack and every lower ack were answered (rule 24) (#3640).
+- The simulator can run a group on durable streams and has tests that restart a member onto a damaged `raft-purged` or `raft-snapshot` file: the member must refuse to start, and an emptied directory refills from its peers (#3704).
+
+### Changed
+- The Raft parity matrix drives a release baseline with that release's own `felix-loadgen`
+  (#2646). A current client refuses a broker that does not advertise the 0.8 baseline, so the
+  v0.7.3 side could not run with the current one. Cells its loadgen cannot drive go in
+  `BASELINE_NA`. The first run against v0.7.3 is in `scripts/perf/raft-parity/results/`.
+- The release gate judges single-node (RF 1) cells for 0.8.0 against the measured cost of
+  the Raft path instead of 0.97 and 1.10 (#2646): throughput above 0.85, batch 1 p50 above
+  0.85 turned over, p99 under 1.20, against a v0.7.x baseline only. On one node a Raft
+  publish takes about 12-18 us longer at p50 and batched throughput is 11-15% lower than in
+  v0.7.3 (GCP, Dec 5 2026). Every other cell keeps its bounds. See docs/release-gate.md,
+  "Single node in 0.8.0".
+- Every Raft group, stream and cache, now keeps its log in batch-frame segments. Copies, starts,
+  restores, re-form surveys, retention, the broker's reads and the simulator all run on the frame
+  store. A copy's saved commit is always `raft-committed`, so a directory emptied before a copy
+  or an adoption no longer gets a record log's replica state. The control plane's metadata log
+  stays a record log (#3359).
+- Breaking: Raft shard data written by 0.8.0-preview.2 or older cannot be read. Those releases kept a
+  Raft shard's log in record segments. A broker now refuses to open a Raft copy directory that
+  holds record segments or a `replica` file, and names the directory, instead of reading it as
+  an empty log. There is no in-place upgrade: start on empty data directories (#3359).
+- On a Raft shard past the offset-rule marker a head trim takes no offset (#3359). `trim_ok`
+  still names the expected offset, and the next record lands there too. A retry of a trim
+  that landed finds its floor in force and writes nothing, where it used to be refused with
+  `offset_mismatch`. The client guides' trim examples no longer add one to the offset.
+- A consumer group's claims on a Raft shard are held by the shard's leader, so a poll no longer waits for a commit (#3360). Only a record handed out again writes an entry, its attempt count, so the attempt bound holds across a change of leader. A change of leader now hands every claimed, unacknowledged record out again at once, possibly while its old holder still works on it, and a first delivery can report attempt 1 again. Acks, dead letters, redrives and seeks stay durable. A group set to `durable` with `group_configure` keeps its claims across a failover.
+- A new consumer group's claims setting comes from the client that creates it (#3360). A client that offers the new extended feature bit `FEATURE_LEADER_CLAIMS` (`0x200`, not in the 0.8 baseline) creates `leader` groups; the Rust client and the bindings built on it offer it. A group created by any other client, by its first poll or a `group_seek`, is `durable`, so a client built before the setting keeps durable claims. The setting is written in the proposal that creates the group. A group that exists keeps its setting whichever client polls it.
+- On a Raft cluster, each in-memory stream shard a broker serves now runs as a memory
+  group, a single-voter Raft group over a log kept in memory, and every write to it goes
+  through that group (#3361). The group reads the control-plane lease before it takes a
+  write and again before it answers one, and the broker closes it as soon as the control
+  plane moves or releases the shard. A shard with no group on the broker takes no writes.
+  Nothing changes on the wire.
+- In a cluster the Raft engine serves in-memory stream shards itself
+  (#3361), whether or not the fleet finalized `raft_memory_shards`, and the
+  old in-memory serving path is gone. A broker still reports the feature, so
+  a fleet that finalized it admits the broker. A broker upgraded from a 0.8
+  preview starts its in-memory shards empty, as any restart does. Each shard's memory group is then the only gate a write passes, and
+  subscribers get its records in the group's log order: two publishers racing
+  on one in-memory stream no longer reach different subscribers in different
+  orders. A write that a move or release interrupts is now answered as outcome
+  unknown rather than refused. Conditional publishes, trims, consumer groups,
+  Kafka produce and replay stay refused or empty on in-memory streams, and
+  nothing is appended for them.
+- `serving::quic::serve`, the single-node entry that the latency demo and tests use, now runs a broker without logs of its own as a standalone broker does: each in-memory stream shard is written through a memory group of one. Before, it wrote in-memory streams directly, a path no 0.8 broker started through `felix-broker` takes (#3361).
+A standalone broker runs each in-memory stream shard as a memory group, so subscribers of an in-memory stream see one order on a standalone broker too. A standalone broker without durable storage now starts a memory-only runtime that runs these groups and opens nothing on a disk.
+- The control plane refuses, at registration and with 409 `below_baseline`, a broker that does not report every 0.8 fleet feature except `publisher_principal` and `raft_written_commit`, since such a broker predates 0.8. It finalizes that baseline at the first registration on every cluster, including one restored from a backup or one whose brokers ran before, which kept their features off until an operator finalized them. `raft_written_commit`, which relaxes how often Raft logs fsync, is still finalized only on a new cluster: a restored cluster, or one whose brokers ran before, keeps fsyncing on every Raft commit until an operator finalizes it. A broker uses the baseline from its own start (#3362).
+- `EXT_PUBLISH_SHARD` is in the 0.8 broker baseline (#3362). A client refuses an `auth_ok`
+  that does not answer it, as it refuses one missing any other baseline bit, and no longer
+  checks per stream before a named-shard publish. `felix_wire::broker_missing_baseline`
+  takes the `server_flags_ext` word and returns the missing extension bits as a fourth
+  element, `felix_wire::BROKER_BASELINE_FLAGS_EXT` names them, and
+  `felix_wire::baseline_auth_ok` answers them. A broker or stand-in that builds its own
+  `auth_ok` must answer `EXT_PUBLISH_SHARD` to a client that offers it.
+- The `explicit_shard.negotiated` conformance scenario is now required (#3362). A client must
+  refuse a broker without the named-shard extension, and the protocol suite checks that the
+  reference broker answers the whole 0.8 broker baseline, extension word included.
+- `publish_on_shard` and `publish_batch_on_shard` now send a binary batch frame that names
+  its shard, under the new `EXT_PUBLISH_SHARD` extension bit (#3362), instead of a JSON
+  `publish_batch`. The calls keep their signatures in Rust, Python, TypeScript, C and .NET.
+  Clients offer the bit on every connection and refuse a broker that does not answer it,
+  since every 0.8 broker does. `felix_wire::binary::PublishBatch`
+  gained a `shard` field, and `encode_publish_batch_bytes_with_headers` a `shard` argument.
+- A v0.8.0-preview.2 client calling `publish_on_shard` against this broker gets `unsupported`,
+  since it sends the retired JSON `publish_batch` (#3362). A JSON publish on a uni stream now
+  ends the stream, as any other unknown message there does. Upgrade clients and brokers
+  together during the preview.
+- Every subscription now ends at its first dropped batch with `subscription_lagged`, which
+  names the offset to resume from, and always carries offsets and skip counts (#3397). A
+  hand-written client that kept reading past an offset gap, or that expected a subscription
+  without offsets, must change. The official clients already work this way.
+- In `felix_replication`, `QuorumError` is now `CommitError` and `Credential` is now
+  `NodeCredential` (#3415). Only code that depends on the crate directly is affected.
+- A frame store's segment roll no longer syncs the retired segment under the log's lock, so
+  openraft's core no longer stalls for the length of an `fdatasync` at every roll (#3452). The new
+  segment keeps a provisional name until the next flush has synced the old one, and the open keeps
+  or removes a provisional segment by checking that the old one ends exactly where it begins. Once
+  a poison returns, the store no longer changes its directory: a change that passed its poison
+  check finishes first.
+- On a Raft shard, a refused `publish_if`, conditional `commit` or head trim appends nothing and
+  consumes no offset (#3498). The leader sends each one to openraft as a write of its own,
+  appended only if the log ends right before its expected offset in the term it was admitted at.
+  Before, the refusal was stored as a blank entry that took an offset per record and a
+  replication round. The refusal is still `offset_mismatch` with the shard's tail, answered once
+  the entry the log ended at commits; if the leader loses its term or the deadline passes first,
+  it is `shard_unavailable` and nothing was written. The append's blank rule stays behind the
+  precondition, and `felix_broker_raft_conditional_backstop_blanks_total` counts any time it
+  fires, which should be never.
+- `ConditionalWrite::Refused` in `felix-client` now says what is true on every engine: nothing
+  was appended, no offset was consumed, and the retry goes at `tail` after reading again (#3535).
+- A planned Raft leadership transfer, such as placement moving a leader or a drain, keeps a leader-held consumer group's claims and attempt counts (#3360, #3542). Before it hands the shard on, the leader writes the standing claims and the counts of records it delivered and no longer holds, so the next leader hands a claimed record to nobody else and counts on from each count. Group requests on the shard are answered "not leader" while it does.
+- The instructions-per-message gate gives aarch64 b1 its own 5% bound (#3649), set from the measured runner-to-runner spread recorded in `ipm-baseline.toml`. Every other cell keeps 3%.
+- The ingest loadgen retries a publish the broker refused because the shard is still opening, for up to 10 s, instead of counting it as a failed send (#3666). Its JSON gains `failed_send_reasons` and `first_failed_send_ms`, and the perf gate's results.jsonl carries both.
+- Acks of one consumer group that wait for the group's slot together are written as one
+  Raft proposal, so a poll batch's acks no longer queue behind each other and write an
+  entry each (#3681). An ack still answers OK only after its entry has applied. The queue
+  scenario of `felix-loadgen` also reports the poll and the acks after it separately.
+- felix-loadgen's pubsub scenario takes `--rate`, and the gate-perf workflow gains named-only `fanout-1k` and `fanout-1k-paced` cells (#3688). An unpaced fanout run reports how far the publisher got ahead of the subscribers, so the faster engine looked slower on delivery p99. The Raft parity matrix's `rf3-fanout` is paced the same way (`FANOUT_RATE`, 10,000 records a second), and `rf3-fanout-tput` keeps the unpaced run, gating delivered throughput only.
+- A Raft shard is written and read through the `RaftShard` that `RaftEngine::shard` looks up once (#3720). `RaftEngine`'s per-shard methods (`propose`, `await_commit`, `read_bound`, `confirm_read`, the publish, trim, cache and consumer-group writes, and the rest) moved there without their shard key, so a write looks the shard up once instead of at each step. A shard with no member here is `None` from `RaftEngine::shard` rather than an error from each call. `StreamEngine::raft` returns the handle, and `StreamEngine::await_commit`, which never waited and ignored the generation and timeout it took, is now `StreamEngine::check_acknowledgeable`, a plain check.
+- A broker now refuses to forward to or replicate with a peer from before 0.8. The peer handshake checks that the other broker offers the 0.8 baseline (forward offsets, pings, forward incarnations, record headers and the three sequenced forward kinds) and closes the connection otherwise, instead of greeting it the old way and falling back per feature. Upgrade every broker in a cluster to 0.8 before relying on forwarding between them (#3775).
+- `felix-broker-service` always builds the Raft engine now, and `--no-default-features` compiles again (it only drops mimalloc). The `raft` feature is still accepted but does nothing (#3781).
+- An idle shard costs less per member. The `Periodic` fsync and the retention pass run from
+  one deadline heap per runtime instead of a task per log, and an idle log's tick starts no
+  task. Each log keeps its own interval, and a slow fsync delays only its own log. The Raft
+  membership driver and proposer futures every group keeps shrank from 12.5 KB and 4.6 KB
+  to 2.4 KB and 0.6 KB.
+
+### Removed
+- The hybrid engine's internal peer kinds (38 of them: replication, fence, election and seal messages, and the `FromCopy` envelope) and 15 peer capability bits are retired. Their numbers are reserved and never reused, and a test holds every live kind and bit off them. A broker that receives a retired kind answers it as it did before (`Unavailable`, `UnsupportedKind` or `Malformed`, with the same detail), and the stream reads on. `INTERNAL_VERSION` is unchanged. The hybrid's `replica-set`, `switch-seal`, `copy-trust` and `copy-trust-kept` files are no longer written, and a broker removes them unread when it opens a directory that has them, so one that does not decode no longer stops the open. `felix_storage::run_state::copy_trust` is gone; `rotate_storage_id` is now `felix_storage::run_state::rotate_storage_id` (#2263).
+- The hybrid shard engine's TLA+ specs are deleted (#2264): `FelixShard.tla`, which stayed
+  only as the base of `FelixShardReads` and `FelixShardSessions`, those two, and
+  `FelixShardMoveGiveUp`, with their 24 configurations and registrations in
+  `scripts/check_tla.sh`. `FelixRaftReads` and `FelixRaftSessions` hold the same read,
+  group commit and delivery properties on Raft. `TLA_COVERAGE` no longer takes operator
+  names, which counted expressions in `FelixShard.tla`. `docs/formal/README.md` describes
+  only the models that remain.
+- The hybrid engine's cluster tests and harness setup are gone (#2265). The tests that
+  only skipped on Raft or checked a hybrid mechanism are deleted, among them
+  `routing/generation_start.rs` and `failures/fenced_caches.rs`, and the rest lose their
+  hybrid branches. `ClusterConfig::joint_fence`, `control_plane_engine`,
+  `joint_fence_broker_env`, `suite_runs_on_raft` and the skip-on-Raft helpers are
+  removed, and `ClusterConfig::upgraded_fleet` is a plain `bool`.
+  `FELIX_TEST_SHARD_ENGINE=hybrid` still stops a cluster start. The gate workflows no
+  longer take an `engine` input.
+- Gap segments are gone. A record log no longer writes or accepts a segment that starts past the
+  end of the one before it, and the segment header's `FOLLOWS_GAP` flag and `gap_from` field are
+  retired: `flags` must be 0 and the last four header bytes are reserved. A re-formed Raft copy
+  keeps its jump in its frame log and `raft-epoch` file instead. `felix-log-tool verify` checks
+  for contiguous offsets with no exception (#3359).
+The write fence's gates, the servable set and the shard guard are deleted: nothing opened them on a cluster member, so a write that reached them was always refused. `GET /backup/offsets` no longer carries an always-empty `skipped` list.
+- The broker's last in-memory write path that bypassed a memory group is deleted (#3361). Every in-memory publish, MQTT write and forwarded publish now goes through the shard's memory group, and one that finds no group on the broker is refused with nothing written. Before, a broker with no Raft engine wrote it directly and checked only its lease before answering.
+- The broker's shard lifecycle and the stores that opened shards for it are deleted (#3361). The
+  Raft engine opens every stream and cache shard, in-memory ones as memory groups, so nothing
+  reached the lifecycle on a cluster member. The `felix_broker_shard_phase`,
+  `felix_broker_shard_transitions_total`, `felix_broker_shard_stale_events_total`
+  and `felix_broker_shard_move_seconds` metrics went with it.
+  A shard `inspect` answer reports the phases `active` and `unassigned` only, and the not-serving
+  reasons `not_assigned_here` and `opening` only.
+- `TrimError` is gone, which breaks user code that names it. In Python, `except felix.TrimError` now raises `AttributeError` when an error reaches it. In TypeScript, `instanceof TrimError` throws a `TypeError`, and `err.kind` is never `"FELIX_TRIM"` (that is a TypeScript error-kind string, not a Rust name). Rust code that names `felix_client::TrimError` no longer compiles. A 0.8 broker serves head trims, so the client never raised it: remove those branches. `trim_before` no longer completes with `FELIX_STATUS_UNSUPPORTED` in the C API or `Unsupported` in C#; the status stays for record headers. On the broker, a publish stream's `AckOrder` no longer has a mode that keeps request order for plain publishes, since every 0.8 client answers them on completion (#3362).
+- `CommitError::Unsupported` is gone, which breaks an exhaustive `match` on `CommitError` in user code: a 0.8 broker serves commits, so the client never raised it. A commit no longer completes with `FELIX_STATUS_UNSUPPORTED`; the constant stays, since head trims and record headers still report it. The client's per-stream check for the publish-width bit is gone too, because every 0.8 broker negotiates it (#3362).
+- The Rust client no longer probes for what every 0.8 broker advertises: the shard-count, shard-owner, inspect, retained-watch, group-admin, claim-control and member-name checks and their "broker does not support" errors are gone, since the handshake already refuses a broker below the baseline. `Connection::supports_ack_on_commit`, `supports_stream_shards`, `supports_cache_shards`, `supports_shard_owners`, `supports_inspect`, `supports_group_admin` and `supports_group_claim_control` are removed. `felixctl` no longer reports a broker that "does not support inspect" and always asks the broker for shard owners. The C, Python and Node `supports` answers still carry those fields and report them as true (#3362).
+- The retired-variable lists are gone (#3362). A retired `FELIX_*` name, the three control-plane
+  baseline switches included (`FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE`,
+  `FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS`, `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS`),
+  is now reported like any name nothing reads. `FELIX_SHARD_ENGINE` stays known, and `hybrid` is
+  still refused.
+- A forward to an owner that refuses the credentialed kind is refused. It is no longer resent on
+  a kind with no credential.
+- The layout before 0.6 that kept one dead-letter log per group is no longer read, listed or
+  deleted with a stream, and a stream's marker no longer carries a `shards` line.
+- `Connection::supports_offset_for_time` and `Connection::supports_read` are removed, and
+  `offset_for_time`, `read`, `inspect_shard` and `list_subscriptions` no longer check the feature
+  first: every 0.8 broker advertises it. A client always sends its `publish_width`.
+- The JSON `publish` and `publish_batch` messages are gone (#3362). Every publish is a binary
+  batch frame. A broker answers a JSON publish with `unsupported`, naming the request type
+  and id, and keeps the stream open. `felix_broker_json_publishes_total` goes with it, as do
+  the deprecated `Publisher::publish_json` and `Publisher::publish_batch_json` and the
+  `felix_wire::text` module. A hand-written client that still sends JSON publishes must
+  move to the binary frames.
+- `FELIX_QUORUM_READS` is retired. Every `Quorum` read on a Raft shard confirms leadership with a read-index round whatever it says, so `lease` only kept a broker from reporting `lease_free_reads`, which the 0.8 baseline now requires. A broker that finds it set warns at start that nothing reads it (#3362).
+- Storage reads and writes only segment format v9 (#3387). A broker now refuses to open a
+  data directory written by a 0.7 or earlier build, because 0.8 starts fresh and has no
+  upgrade path. The `record_generations` fleet feature is removed, and every log writes
+  format v9. A log that is not a Raft log stamps generation 0 on its records.
+- Both `FelixShardReplicasHalted` alert rules (the Prometheus rules file and the Helm
+  chart's) are gone with the hybrid engine (#3415). Alert on `FelixRaftShardStopped`, which
+  fires on `felix_broker_raft_shards_stopped_on_storage_error`, instead.
+- `FELIX_REPLICATION_REBUILD_MAX_CONCURRENT`, `FELIX_REPLICATION_REBUILD_BYTES_PER_SEC` and
+  `FELIX_SHARD_MOVE_BYTES_PER_SEC` are retired (#3415). Nothing reads them. If one is still
+  set, the broker logs at start that it is retired and has no effect, and carries on.
+- The `felixctl` columns `halted`, `restoring`, `lag_records`, `caught_up` and `drained` are
+  gone, matching the API fields removed in #3438.
+- The release gate's `engine` input no longer offers `hybrid` (#3396). Only `raft` is offered.
+- The hybrid durable claim path in publish is gone: a Raft cluster never took it, and a durable publish whose shard has no Raft group on the broker is now refused as not served. `FELIX_BROKER_PUB_FLUSH_CONCURRENCY` no longer does anything and is removed (#3714). `publish_direct` on a broker without a router used to append such a publish to the stream's local log and now refuses it too.
+- Brokers no longer ask peers which shard engine they run, and `felix_broker_shard_engine_refused_total` is gone. Raft is the only engine, so the check guarded nothing (#3719).
+- The `Engine` trait in `felix-replication` is gone. Its one implementation, `StreamEngine`, keeps `await_commit`, `read_bound`, `records_end` and `confirm_read` as plain methods, and `admit_local_ack` and `placement_changed`, which did nothing there, are removed (#3720).
+- An idempotent publish to a durable stream whose shard has no Raft group on the broker is refused as not served, like a plain one; the branch that appended it to a local log is gone (#3739).
+Removed the hybrid-only `Broker::append_generation_start` and the stint-start bookkeeping behind it. A Raft leader's new term is recorded by its blank entry, so nothing writes a generation-start record on the publish path. (#3750)
+
+### Fixed
+- A frame over the broker's limit is now refused with a typed error instead of a closed stream: `limit_exceeded`, `detail.reason` = `frame_too_large` and the limit in the new `detail.limit_bytes`. The Rust client returns it as a `BrokerError` (with `limit_bytes()`) for a publish, a commit and every other request, and Python and Node.js show the limit in `err.detail` (#1624).
+- `state_get`, `state_get_on_shard` and `offset_for_time` refused by the stream grant now return a typed `BrokerError` (code `Forbidden`), as `subscribe` does, instead of an untyped "unexpected answer" (#1753).
+- A start keeps the hybrid's `copy-trust` files when any store of the data directory
+  (`caches`, `groups`, `dead-letters`, `counters`, not only the root) holds hybrid shard
+  data, using the same check the broker refuses such a root with. The scan runs only when
+  there is a `copy-trust` file to remove. A new test drives the broker's refusal through a
+  full clustered start (#2265).
+- The "OS granted far less UDP socket buffer than requested" warning is logged once per process instead of once per endpoint, so a process that opens many endpoints no longer repeats it (#2503).
+- A consumer group no longer hands out a record again while its extended claim still stands, after a shorter claim beside it lapses (#2753).
+- A subscriber on a broker that follows a Raft shard no longer loses records when the
+  follower catches up (#2946). The follower hands its subscribers everything it applied at
+  once, so a lag longer than the queue holds overflowed a `DropNew` queue even for a reader
+  that kept up. A subscriber whose queue fills now reads the rest from the log at its own
+  pace and rejoins live delivery at the tail, without holding up any other subscriber. It
+  ends with `subscription_lagged` only once its queue has had no room for 5 s.
+- A Raft copy that holds a frame log is read as frames when a re-form surveys it, when a copy is
+  judged or reclaimed, and when a start checks the vouch rule (#2640). Its last entry, terms,
+  membership and trim entries come from its frames, and its saved commit from `raft-committed`.
+  Read as a record log, it looked empty and uncommitted (#3359).
+- A restored group claim at its attempt bound that lapsed on a new Raft leader is dead-lettered instead of being handed out once more (#3360).
+- On a Raft shard, an ack of a redriven record that was not handed out since the redrive is refused with `stale_claim` and writes nothing (#3360). It comes from a consumer that held the record before it was dead-lettered, and taking it finished the redrive with no delivery. The record is delivered again.
+- `felix-broker --help` prints usage and exits, and an unknown argument is refused, instead of either one starting a broker (#3383).
+- Raft leader balancing no longer moves a leader away and then back on a healthy
+  cluster (#3434). A broker gives leaders only down to its share and takes them
+  only up to it, for each stream and within one of its share for the totals, and
+  every move must lower the spread. Balance settles without handing any leader
+  back. Totals now end within one of their share instead of within one of each
+  other, and a balance move that would need a broker past its share, such as in
+  a zone with no free seat or beside a capped broker, is not made.
+- A Raft message shed at a peer's in-flight limit is no longer reported `Unreachable` (#3447). It is a retryable network error, so the peer is not backed off and not counted down by the shed itself. A peer that holds its slots and answers nothing still goes down through its timed-out requests. Connection, TLS and timeout failures are still `Unreachable`.
+- The record-header restart tests close the old broker's logs before opening the directory
+  again, so a client connection that outlives the stop no longer makes the reopen fail with
+  "locked by another open" (#3514). `docs/durable-storage.md` says that code serving a
+  `Broker` itself must call `Broker::shutdown_storage` before reopening its directory.
+- Moving an in-memory stream's shard off a broker that is still up (a drain, an
+  internal label, a region change or an operator move) no longer lets the old and
+  new owner both take writes while the old owner's assignment feed catches up
+  (#3526). The control plane now releases the shard first: the old owner stops
+  taking writes, closes it and reports that on its heartbeat (`released_shards`),
+  and only then is the new owner named. A move takes about one heartbeat
+  interval longer. A write still unanswered two seconds after the close is refused
+  at its answer. The operator move API and `felix_shard_move_steps_total` report
+  the release as `owner_released`.
+  A broker on an older release never sends that report, so a new control plane
+  leaves its drained in-memory shards unavailable until it is marked down: during a
+  mixed-version roll, upgrade brokers before the control plane, or stop an older
+  broker rather than drain it.
+- `felixctl stream create --routing modulo` now sends `modulo` instead of
+  dropping the field, so the control plane no longer picks jump hash for it
+  (#3533). Without the flag the request carries no routing and the cluster
+  default applies.
+- A refused publish is now counted once in `felix_publish_requests_total`, under
+  the reason it was refused (`unroutable`, `not_owner`, `stale_width`, ...),
+  instead of also as `error` (#3534). An alert on `result="error"` no longer
+  fires on ordinary routing refusals during a leader change or placement.
+- A refused `group_redrive` or `group_discard` is now reported as "group redrive
+  refused" or "group discard refused" instead of "group dead letter refused",
+  which names a different call (#3536).
+- A broker no longer acknowledges a write it claimed under its lease once the
+  lease has lapsed by the time the answer goes out (#3568). An owner paused past
+  its lease could acknowledge a write after the control plane had already
+  placed the shard on a new owner, whose history does not hold it.
+  The answer now reads the lease again and reports `leadership_lost` (outcome
+  unknown) instead. This covers plain, batched and idempotent publishes,
+  conditional publishes and trims, MQTT and Kafka produces, forwarded
+  publishes, cache and counter writes (direct and forwarded), and
+  consumer-group polls, acks, nacks, dead-letter changes, seeks, deletes and
+  claim extensions.
+- The cluster test `a_retry_after_a_failed_fsync_is_not_trusted` failed now and then
+  for no defect (#3571). Its one-off flush fault could land on a Raft mark flush. When a
+  mark flush fails, the member stops, its mark log is rewritten from the synced marks,
+  and it opens again; the acknowledgements it gives after that are sound. The storage fault file now
+  takes `fsync_to=segments|marks` to aim a flush fault, and the test aims its fault at
+  segment flushes. A new cluster test fails a mark flush and checks that every
+  publish acknowledged before the failure and after the reopen survives a restart.
+- Raft cache groups get a thread of their own again on brokers with four to seven cores. Since stream
+  group threads start at eight cores, cache groups there shared the broker runtime with every stream
+  group, and lease-cache reads during bulk shard creation took over 2 s (#3577).
+- A sync no longer counts as durable when it passed only because another sync of the same file
+  or directory took the kernel's one-time write error (#3578). On a Raft frame log, a flush whose
+  caller stopped waiting keeps its turn until its sync returns. Once a sync of a log's directory
+  fails, every later sync of that directory fails too, so a seal, a vote or a commit id is never
+  saved on a rename the failed sync may have dropped. A frame log opened again at the same path
+  keeps that failure until the directory is removed or moved aside, or the process restarts. A
+  log opened again while the old one still syncs the directory waits for those syncs, and the
+  old log's syncs still fail with a failure the reopen cleared. A failed directory sync of a
+  cache snapshot now poisons the cache shard's log instead of being retried. On a record log
+  with background rollover, a flush waits for a running seal's sync of the retired segment and
+  for its failure to be recorded. Before this, a power cut could lose
+  entries acknowledged under `OnCommit`, or let a node vote twice in one term.
+- A Raft frame log keeps a durable mark in `frames.mark` (#3591). A power cut that dropped one
+  unsynced page of the newest segment and kept a later one used to stop the next open with
+  `FrameChecksum`. Damage past the last sync in the newest segment is now cut as a torn tail.
+  Damage before it, or in an older segment, still stops the open. The mark is written after each
+  sync returns and moved back, synced, when a truncation cuts below it.
+- Closing a Raft frame log now waits for a write already under way (#3594). Before, a
+  purge's segment removal that passed its check before the close could still unlink
+  segments after the close returned, so a copy, restore or reopen of that directory could
+  find segments missing below its purged id. A write that starts after the close finds
+  the log closed.
+An ack of a record on the group's dead-letter list is now refused with `stale_claim` and the letter stays listed. It used to be answered OK with nothing written, so a later redrive delivered a record the consumer had been told was settled (#3595).
+- Acknowledging a group record again after it was already acknowledged ahead of the cursor no longer writes another entry to the group's log (#3616).
+- The Raft simulator checks for stale reads again (#3617). The check had not run since the
+  hybrid simulator was removed. Each simulator read now passes the broker's read barrier,
+  then reads up to the member's read bound, so the history checker runs with `exact_tails`
+  on and reports a read that missed an acknowledged record. A test has a cut-off leader skip
+  the barrier and checks that its read is reported as stale.
+- A retried ack of a redriven record on a Raft shard is answered only once the first ack's entry has applied (#3620). It used to be answered OK as soon as the first ack had settled the record in the leader's memory, so a leader change before that entry committed delivered the record again.
+- `stale_claim` is now sent as `fatal` on every path. An ack or nack for an offset the group never handed out was sent as `retry`, although resending it cannot succeed and, once the record goes out again, would settle the new holder's claim. The Rust, Python, TypeScript and C clients already treated it as `fatal`.
+- A stale ack of a redriven record is now refused in two more cases (#3653). After a change of leader, a claim restored from a poll that gave up no longer counts as a delivery, so that ack can no longer finish the redrive with no delivery. Memory groups now refuse the ack as well.
+- A Raft leader on a disk slower than its writes no longer loses the leadership when a segment rolls, and no publish waits long for a seal. Once half a segment's ceiling overshoot is unsynced and would take over 500 ms to sync, the leader paces its writes before they reach openraft, each drain by its bytes over the rate its syncs measure. Appends at a seal's ceiling wait at most 100 ms in all per seal on a leader and not at all on a follower, then write on, so no Raft core waits long on the disk. New metrics: `felix_storage_raft_log_admit_wait_seconds`, `felix_storage_raft_log_ceiling_passed_total` and `felix_storage_raft_log_ceiling_wait_seconds` (#3666).
+- A consumer-group slot created by an ack is stamped from the runtime clock like every other slot, so a simulation whose virtual time runs ahead no longer sees it as idle at birth (#3695).
+A simulated run no longer pauses inline appends after a write that was slow on the wall clock, so a seed's schedule does not depend on how loaded the host is (#3695).
+- A debug build of the broker no longer panics when a reader asks the Raft frame log for its tail offset while an append is moving the tail. The check compared two separately stored values and tripped on the in-between state, which wedged the shard and hung the coverage run's loadgen tests.
+- The Raft frame log's base, tail and tail offset are read as one snapshot, so a restore or a bound lookup that lands during a move can no longer pair one move's base with another's tail and refuse a point the log holds.
+- A panic in the Raft state machine's apply or in a log append, truncate or purge now stops the member with a storage failure that the broker reports, instead of leaving the shard waiting forever on a task openraft never joins. The member is not restarted.
+- A conditional publish or commit to an in-memory stream is refused before it is dispatched, with the error it always gave. It no longer reaches the shard, where on a standalone broker the dispatch alone opened the stream's memory group (#3780).
+- An MQTT QoS 1 message sent through a Raft follower while its leader dies is no
+  longer refused `not_owner`. A forward the dead or not yet open leader could not
+  take, with nothing written, now waits for the next leader within the forward
+  budget, as a group with no leader here already did.
+
+### Performance
+- A consumer-group poll on a Raft shard no longer pays a read-index round
+  when its group's tracker is current in the term the leader serves. The
+  claim entry the poll writes is bound to that term and answered once
+  applied, so it already proves the term, as an ack's entries do. The poll
+  still waits for the leader to apply every publish it acknowledged before
+  the poll, so it hands those records out as before. A poll that would hand
+  nothing out still takes the round before it answers empty (#2756).
+- A Raft log's replica state is written in place, to one of two slots each in its own block, and the Raft mark log is grown with zeros ahead of its frames. Most of these syncs now flush data only. Before, each one forced an ext4 journal commit that the segment flushes and appends waited behind. The replica file of a Raft log is now version 3, which older builds cannot read.
+- A Raft leader keeps up to three appends in flight to a follower whose answers
+  run late, instead of one, so a write that arrives while a slow append is out
+  no longer waits for it before it is sent. While answers come on time it
+  still sends one at a time, which batches better. A follower hands a leader's
+  appends to openraft in the order they were sent, and answers reach openraft
+  in send order. The peer budgets for Raft appends grow with the window, an
+  append past the leader's budget waits for a free slot, and a full budget on
+  either broker no longer marks a healthy follower down or hides one that has
+  stopped answering.
+  `felix_broker_raft_append_ended_behind_ack_total` counts appends sent again
+  because one arrived out of order. Modelled in
+  `docs/formal/FelixRaftPipeline.tla`.
+- Under `periodic` fsync, every log on a broker now flushes on the same ticks instead of on a timer started when it opened, so the fdatasyncs of many shards land together and can share one filesystem journal commit. The loss window is unchanged: a write is flushed within one interval plus the flush itself (#3452).
+- A memory group's writes no longer go through openraft (#3482). Once the
+  group has formed, the writer's task appends the entries openraft's leader
+  would write, at the next indexes, and marks them committed and applied in
+  the same step. openraft proposes nothing more for the group, and its log
+  refuses openraft's appends, so the two never take the same index. The lease
+  is still read when a write is admitted and before it is answered, and a
+  group that has begun to close answers nothing. `felix-cluster up` takes
+  `--in-memory`, and the performance gate has three in-memory cells,
+  `mem-1k-b1`, `mem-1k` and `mem-64k`, which run when named.
+- A Raft leader's append that carries only a new commit now goes to the follower at once instead of waiting in a heartbeat batch. A write sent behind it waited out the batch window too, since a follower's answers reach the leader in send order, so with writes spread over many shards a `Quorum` acknowledgement often took about 2 ms longer than it should. Heartbeats are still batched (#3687).
+
+### Documentation
+- New `docs/invariants.md`: one row per invariant Felix keeps, with the TLA+ property,
+  simulator check, history rule and test that hold it, and a list of the gaps (#2265).
+- New "Upgrading to 0.8" page. 0.8 starts fresh: there is no upgrade from 0.7, and the
+  page says what a 0.7 data directory gets at start. The pages that still described the
+  hybrid engine as live are restated for Raft, and "Failover without the control plane"
+  is folded into "Control plane HA" (#2265).
+- With `FELIX_ACK_ON_COMMIT=0`, the docs now say that an ack can arrive before
+  the record is readable, so a read from that offset right after the ack may not
+  find it yet (#3371).
+
 ## [0.8.0-preview.2] - 2026-11-30
 
 ### Security

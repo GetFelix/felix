@@ -1,1 +1,0 @@
-- A restored group claim at its attempt bound that lapsed on a new Raft leader is dead-lettered instead of being handed out once more (#3360).

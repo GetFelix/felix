@@ -1,1 +1,0 @@
-- A Raft stream snapshot can carry the offset after its last entry, so a member that installs it resumes there (#3359). Snapshots carry it once the fleet finalizes `raft_snapshot_offsets`, as a new cluster does; until then they keep the older layout.

@@ -1,1 +1,0 @@
-- `serving::quic::serve`, the single-node entry that the latency demo and tests use, now runs a broker without logs of its own as a standalone broker does: each in-memory stream shard is written through a memory group of one. Before, it wrote in-memory streams directly, a path no 0.8 broker started through `felix-broker` takes (#3361).

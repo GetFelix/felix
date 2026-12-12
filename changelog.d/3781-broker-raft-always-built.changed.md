@@ -1,1 +1,0 @@
-- `felix-broker-service` always builds the Raft engine now, and `--no-default-features` compiles again (it only drops mimalloc). The `raft` feature is still accepted but does nothing (#3781).

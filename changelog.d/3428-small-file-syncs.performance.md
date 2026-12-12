@@ -1,1 +1,0 @@
-- A Raft log's replica state is written in place, to one of two slots each in its own block, and the Raft mark log is grown with zeros ahead of its frames. Most of these syncs now flush data only. Before, each one forced an ext4 journal commit that the segment flushes and appends waited behind. The replica file of a Raft log is now version 3, which older builds cannot read.

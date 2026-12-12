@@ -1,1 +1,0 @@
-- Brokers no longer ask peers which shard engine they run, and `felix_broker_shard_engine_refused_total` is gone. Raft is the only engine, so the check guarded nothing (#3719).

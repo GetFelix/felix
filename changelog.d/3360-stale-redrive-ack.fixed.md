@@ -1,1 +1,0 @@
-- On a Raft shard, an ack of a redriven record that was not handed out since the redrive is refused with `stale_claim` and writes nothing (#3360). It comes from a consumer that held the record before it was dead-lettered, and taking it finished the redrive with no delivery. The record is delivered again.

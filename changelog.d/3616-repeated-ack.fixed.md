@@ -1,1 +1,0 @@
-- Acknowledging a group record again after it was already acknowledged ahead of the cursor no longer writes another entry to the group's log (#3616).

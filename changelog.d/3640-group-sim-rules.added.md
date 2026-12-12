@@ -1,1 +1,0 @@
-- `felix-sim` runs a consumer group on each shard (`FELIX_SIM_GROUPS=leader` or `durable`) while the nemesis moves leaders, and the history checker has two group rules: a drained group loses no acknowledged append (rule 23) and does not hand a record out again after its ack and every lower ack were answered (rule 24) (#3640).
