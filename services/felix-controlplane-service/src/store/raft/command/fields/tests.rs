@@ -219,6 +219,7 @@ fn assignment() -> ShardAssignment {
             epoch: 1,
             index: 1,
             term: 1,
+            next_offset: Some(1),
         }),
         raft_formed: Some(crate::model::RaftFormed {
             incarnation: 1,
@@ -758,6 +759,7 @@ fn commands() -> Vec<MetaCommand> {
                 index: 1,
                 term: 1,
                 voters: Some(any_map(1)),
+                next_offset: Some(1),
             }],
             mark_formed: true,
             vouched_voters: true,

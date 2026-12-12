@@ -269,6 +269,7 @@ fn a_short_raft_set_with_any_trace_of_a_group_is_not_filled() {
                 epoch: 0,
                 index: 4,
                 term: 1,
+                next_offset: None,
             });
         }),
         ("an epoch seed", |a| {

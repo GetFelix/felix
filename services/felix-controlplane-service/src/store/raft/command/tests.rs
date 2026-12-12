@@ -419,6 +419,7 @@ fn a_floor_report_is_refused_below_level_38() {
             index: 1,
             term: 1,
             voters: None,
+            next_offset: None,
         }],
         mark_formed: false,
         vouched_voters: false,

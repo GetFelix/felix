@@ -21,9 +21,9 @@ use crate::store::raft::{
     ABANDON_EPOCH_LEVEL, ASSERTION_CUTOFF_LEVEL, AUDIT_LEVEL, DECLARE_DEAD_LEVEL,
     DELETED_NAMES_LEVEL, FIRST_FORM_LEVEL, FORMED_SET_LEVEL, PATCH_FENCE_LEVEL, PLACED_LEVEL,
     PREVIOUS_GENERATION_LEVEL, RAFT_FLOOR_LEVEL, RAFT_LEADER_LEVEL, RAFT_NATIVE_LEVEL,
-    RAFT_TARGET_LEVEL, REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL,
-    SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL, TARGET_COUNTER_LEVEL,
-    VOUCHED_VOTERS_LEVEL,
+    RAFT_OFFSET_FLOOR_LEVEL, RAFT_TARGET_LEVEL, REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL,
+    REFORM_RECORD_LEVEL, SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL,
+    TARGET_COUNTER_LEVEL, VOUCHED_VOTERS_LEVEL,
 };
 use crate::store::{
     AssignmentWrite, AuthChange, Revocation, StoreError, StoreResult, TenantAuthSeed,
@@ -732,6 +732,11 @@ pub(crate) async fn record_raft_floors(
     if level < FORMED_SET_LEVEL {
         for floor in &mut floors {
             floor.voters = None;
+        }
+    }
+    if level < RAFT_OFFSET_FLOOR_LEVEL {
+        for floor in &mut floors {
+            floor.next_offset = None;
         }
     }
     match port

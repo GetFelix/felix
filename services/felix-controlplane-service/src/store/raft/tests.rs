@@ -3906,6 +3906,60 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
     .await;
 }
 
+/// A report's next offset is left out below level 60, where a member would
+/// refuse the entry, and kept from 60 on.
+#[tokio::test]
+async fn a_floor_keeps_the_next_offset_only_at_level_60() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), RAFT_OFFSET_FLOOR_LEVEL - 1).await;
+    let shared: &dyn ControlPlaneStore = store.as_ref();
+    crate::store::contract::shards::on_streams_of_its_own(shared, async {
+        let shard = crate::store::contract::raft_targets::switched(shared).await;
+        let report = |index| crate::model::RaftFloorReport {
+            next_offset: Some(index - 3),
+            ..crate::store::contract::raft_floors::entry(&shard, index, 1)
+        };
+        let held = || async {
+            shared
+                .get_shard_assignment(&shard.key)
+                .await
+                .expect("read")
+                .raft_floor
+                .map(|floor| (floor.index, floor.next_offset))
+        };
+        shared
+            .record_raft_floors("broker-x", vec![report(10)])
+            .await
+            .expect("below 60");
+        assert_eq!(held().await, Some((10, None)));
+
+        version.store(RAFT_OFFSET_FLOOR_LEVEL, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut index = 11;
+        while held().await.and_then(|(_, next)| next).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no next offset at level 60"
+            );
+            shared
+                .record_raft_floors("broker-x", vec![report(index)])
+                .await
+                .expect("at 60");
+            index += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The first report that carries one keeps the higher of it and one
+        // past the offset floor.
+        assert_eq!(held().await, Some((index - 1, Some(index - 1))));
+        shared
+            .record_raft_floors("broker-x", vec![report(index + 10)])
+            .await
+            .expect("at 60");
+        assert_eq!(held().await, Some((index + 10, Some(index + 7))));
+    })
+    .await;
+}
+
 /// On a store of its own: other node contracts enable fleet features.
 #[tokio::test]
 async fn satisfies_the_declared_dead_contract() {

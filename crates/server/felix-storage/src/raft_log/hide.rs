@@ -124,7 +124,8 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// The offset after the entry at `index`, which a purge through it
     /// keeps with the id: read from the log while it holds the entry, else
     /// the stored snapshot's end when the snapshot ends at that entry. Past
-    /// both, `index + 1`, which holds while every entry takes one offset.
+    /// both, `index + 1`, which holds only below the offset-rule marker: past
+    /// it the purge is refused.
     pub(super) fn end_of(&self, index: Index) -> io::Result<Offset> {
         let log = &self.log;
         if index >= self.first_index() && index < log.tail_index_now() {
@@ -134,17 +135,14 @@ impl<K, S: RaftStore> Shared<K, S> {
             .covering
             .get()
             .and_then(|covering| covering.snapshots.covered_end());
-        Ok(match covered {
-            Some((last, end)) if last.index == index => end,
-            _ => {
-                debug_assert!(
-                    !self.known_switched_below(index),
-                    "{}: entry {index} is past the offset-rule marker, so one past its index is not its end",
-                    self.label()
-                );
-                one_per_entry::offset_after(index)
-            }
-        })
+        match covered {
+            Some((last, end)) if last.index == index => Ok(end),
+            _ if self.known_switched_below(index) => Err(invalid(format!(
+                "{}: entry {index} is past the offset-rule marker, so one past its index is not its end",
+                self.label()
+            ))),
+            _ => Ok(one_per_entry::offset_after(index)),
+        }
     }
 
     /// Whether the purged id or the stored snapshot says the entries after
@@ -182,12 +180,14 @@ impl<K, S: RaftStore> Shared<K, S> {
             .get()
             .and_then(|covering| covering.snapshots.covered_end())
             .filter(|(last, _)| last.index == below);
-        debug_assert!(
-            covered.is_some() || !self.known_switched_below(first),
-            "{}: entry {first} is past the offset-rule marker with no end below it",
-            self.label()
-        );
-        Ok(covered.map_or(one_per_entry::offset_at(first), |(_, end)| end))
+        match covered {
+            Some((_, end)) => Ok(end),
+            None if self.known_switched_below(first) => Err(invalid(format!(
+                "{}: entry {first} is past the offset-rule marker with no end below it",
+                self.label()
+            ))),
+            None => Ok(one_per_entry::offset_at(first)),
+        }
     }
 
     /// Whether the entry at `first` an append starts with comes after the

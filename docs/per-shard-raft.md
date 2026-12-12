@@ -4000,7 +4000,9 @@ compiler keeps apart from a record offset, `offsets_taken` and
 `one_per_entry`, the identity that holds only below the marker. A caller
 with a log asks the log; `one_per_entry` is for a record log, a group's
 first entries, and the fallback when neither a log nor a snapshot can say
-where an entry ends.
+where an entry ends. Past the marker there is no fallback: a purge, an
+append past the log's end, a snapshot install or a member's open that finds
+no end for an entry fails with an error.
 
 - **Who proposes it.** A leader of a stream shard whose term is open, on
   its timer check, while its applied log holds no marker
@@ -6761,12 +6763,22 @@ starts a list, and a target written by such an entry marks a started list
 #### Offset floor
 
 The control plane keeps `raft_floor` on each Raft shard's record, per stream
-`incarnation`. It holds two separate things:
+`incarnation`. It holds three separate things:
 
 - `offset_floor`: the highest committed index any leader reported, in any
   reform epoch of the incarnation. The re-form start reads it ("Offsets are
   not reused") so a new epoch gives out no offset at or below one that was
   acknowledged.
+- `next_offset`: the highest committed next offset any leader reported in
+  any reform epoch of the incarnation, that is, the offset after the
+  reported entry. An entry that holds no record does not move it, and it
+  only rises. A
+  report that cannot say counts as one past its index, and a floor kept
+  before any report carried one reads as one past `offset_floor`. Both are
+  at or above the true next offset while every entry holds at most one
+  record. Re-forms still start from `offset_floor`; the offset bound is for
+  when an entry holds a batch (`docs/raft-batch-entries-design.md`,
+  "Re-form and restore start in both numbers").
 - `epoch`, `index` and `term`: the exact last committed log id a leader of
   the current epoch reported. A rule that matches a copy's log against a log
   id reads this one. Its index and term always come from the same report.
@@ -6802,7 +6814,9 @@ The control plane keeps `raft_floor` on each Raft shard's record, per stream
   the rest of the batch still applies. The answer is `raised`, the number of
   floors that moved.
 
-The floor is metadata level 38. Below it every report is refused with 409,
+The floor is metadata level 38, and `next_offset` level 60. Below 60 the
+store leaves the reported next offset out, so the floor keeps none. Below
+38 every report is refused with 409,
 by the store and again by the leader that would append it. Nothing reads
 the floor yet: the re-form's refusal to run a first form for an incarnation
 that has a floor is not built.
@@ -8236,7 +8250,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:107` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:939` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:949` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

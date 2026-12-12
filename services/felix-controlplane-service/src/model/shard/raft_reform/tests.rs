@@ -63,6 +63,7 @@ fn assignment() -> ShardAssignment {
             epoch: 0,
             index: 40,
             term: 5,
+            next_offset: None,
         }),
         raft_formed: None,
         raft_voters: None,
