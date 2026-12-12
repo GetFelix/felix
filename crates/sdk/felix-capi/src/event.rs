@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use felix_client::{Event, RecordHeaders};
+use felix_client::{Event, RecordHeaders, SkipReason};
 
 use crate::boundary::{Failure, guard, guard_void, write_optional};
 use crate::status::{FELIX_STATUS_OK, FelixStatus};
@@ -14,10 +14,25 @@ pub struct FelixEvent {
     payload: Bytes,
     offset: Option<u64>,
     skipped_before: u64,
+    skip_reason: SkipReason,
     publisher: Option<Arc<str>>,
     timestamp_micros: Option<u64>,
     headers: Option<RecordHeaders>,
 }
+
+/// Why offsets a reader passed over hold nothing it will be given: one of
+/// the `FELIX_SKIP_*` codes. A `uint8_t` rather than a C enum, so a code a
+/// later library adds cannot be undefined behaviour in a caller.
+pub type FelixSkipReason = u8;
+
+/// Retention or a trim removed them, or they held records the broker never
+/// delivers. Nothing a publisher was told is stored went missing.
+pub const FELIX_SKIP_REMOVED: FelixSkipReason = 0;
+/// A re-form lost acknowledged records there.
+pub const FELIX_SKIP_LOST_IN_REFORM: FelixSkipReason = 1;
+/// A re-form started past them. The broker cannot tell whether any held a
+/// record, so they are not known to be empty.
+pub const FELIX_SKIP_SKIPPED_BY_REFORM: FelixSkipReason = 2;
 
 impl From<Event> for FelixEvent {
     fn from(event: Event) -> Self {
@@ -25,6 +40,7 @@ impl From<Event> for FelixEvent {
             payload: event.payload,
             offset: event.offset,
             skipped_before: event.skipped_before,
+            skip_reason: event.skip_reason,
             publisher: event.publisher,
             timestamp_micros: event.timestamp_micros,
             headers: event.headers,
@@ -108,6 +124,29 @@ pub unsafe extern "C" fn felix_event_skipped_before(
         let event = unsafe { live(event) }?;
         // SAFETY: checked non-null; the caller promises it is writable.
         unsafe { out_skipped.write(event.skipped_before) };
+        Ok(FELIX_STATUS_OK)
+    })
+}
+
+/// Why the `felix_event_skipped_before` offsets hold no event: a
+/// `FELIX_SKIP_*` code. `FELIX_SKIP_REMOVED` when nothing was skipped.
+///
+/// # Safety
+///
+/// `event` is a live event, and `out_reason` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_event_skip_reason(
+    event: *const FelixEvent,
+    out_reason: *mut FelixSkipReason,
+) -> FelixStatus {
+    guard(|| {
+        if out_reason.is_null() {
+            return Err(Failure::invalid("out_reason is null"));
+        }
+        // SAFETY: null or a live event, per the contract above.
+        let event = unsafe { live(event) }?;
+        // SAFETY: checked non-null; the caller promises it is writable.
+        unsafe { out_reason.write(event.skip_reason.code()) };
         Ok(FELIX_STATUS_OK)
     })
 }

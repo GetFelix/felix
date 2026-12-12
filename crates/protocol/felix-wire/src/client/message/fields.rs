@@ -159,6 +159,78 @@ pub enum CursorErrorReason {
     InFuture,
 }
 
+/// Why offsets a reader passed over hold nothing it will be given. Carried
+/// with every non-zero `skipped_before`, so a reader can tell records the
+/// broker lost from records retention removed. See `docs/protocol.md`,
+/// "Skip reasons".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// Retention or a trim deleted them before the reader got there, or they
+    /// held records that are never delivered (a generation start, or a
+    /// leader's own entries below the offset-rule marker). Nothing a
+    /// publisher was told is stored went missing.
+    #[default]
+    Removed,
+    /// A re-form started the shard's group from a copy that did not hold
+    /// them, though the control plane saw them committed: acknowledged
+    /// records there were lost.
+    LostInReform,
+    /// A re-form started past them to stay clear of every offset an earlier
+    /// epoch may have handed out. The broker cannot tell whether any held a
+    /// record, so a reader must not take them as empty.
+    SkippedByReform,
+}
+
+impl SkipReason {
+    /// The `u8` an event batch carries.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Removed => 0,
+            Self::LostInReform => 1,
+            Self::SkippedByReform => 2,
+        }
+    }
+
+    /// The reason an event batch's `u8` names. `None` for a code this build
+    /// does not know: guessing would tell a reader a loss was a removal.
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Removed),
+            1 => Some(Self::LostInReform),
+            2 => Some(Self::SkippedByReform),
+            _ => None,
+        }
+    }
+
+    /// The name a group record carries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Removed => "removed",
+            Self::LostInReform => "lost_in_reform",
+            Self::SkippedByReform => "skipped_by_reform",
+        }
+    }
+
+    /// The more serious of two reasons, for one count that covers runs of
+    /// both: a loss outranks a re-form's padding, which outranks a removal.
+    pub fn max(self, other: Self) -> Self {
+        if other.severity() > self.severity() {
+            other
+        } else {
+            self
+        }
+    }
+
+    fn severity(self) -> u8 {
+        match self {
+            Self::Removed => 0,
+            Self::SkippedByReform => 1,
+            Self::LostInReform => 2,
+        }
+    }
+}
+
 /// One record handed to a consumer, with the offset it must acknowledge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupRecord {
@@ -182,6 +254,10 @@ pub struct GroupRecord {
     /// client gets the frame it always got.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_before: u64,
+    /// Why the `skipped_before` offsets hold nothing. Sent whenever
+    /// `skipped_before` is, and absent with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<SkipReason>,
     /// The principal that published the record, when the broker recorded
     /// one. Sent only to a client that negotiated `FEATURE_GROUP_PUBLISHER`,
     /// and left out when there is none, so any other client gets the frame

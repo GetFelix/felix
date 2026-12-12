@@ -8,13 +8,28 @@ use super::*;
 use crate::status::FELIX_STATUS_INVALID_ARGUMENT;
 
 fn event(publisher: Option<&str>, timestamp_micros: Option<u64>) -> FelixEvent {
+    skipped_event(
+        publisher,
+        timestamp_micros,
+        0,
+        felix_client::SkipReason::Removed,
+    )
+}
+
+fn skipped_event(
+    publisher: Option<&str>,
+    timestamp_micros: Option<u64>,
+    skipped_before: u64,
+    skip_reason: felix_client::SkipReason,
+) -> FelixEvent {
     FelixEvent::from(Event {
         tenant_id: Arc::from("t"),
         namespace: Arc::from("n"),
         stream: Arc::from("s"),
         payload: Bytes::from_static(b"x"),
         offset: Some(4),
-        skipped_before: 0,
+        skipped_before,
+        skip_reason,
         publisher: publisher.map(Arc::from),
         timestamp_micros,
         headers: None,
@@ -37,6 +52,42 @@ fn a_publisher_and_time_reach_c_when_the_broker_sent_them() {
     assert_eq!(status, FELIX_STATUS_OK);
     assert!(has);
     assert_eq!(micros, 1_700_000_000_123_456);
+}
+
+/// The skip count and its reason reach C as the codes the header names.
+#[test]
+fn a_skip_reason_reaches_c_as_its_code() {
+    let ev = skipped_event(None, None, 17, felix_client::SkipReason::SkippedByReform);
+    let (mut skipped, mut reason) = (0u64, FELIX_SKIP_REMOVED);
+    // SAFETY: a live event and writable out-pointers.
+    assert_eq!(
+        unsafe { felix_event_skipped_before(&ev, &mut skipped) },
+        FELIX_STATUS_OK
+    );
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { felix_event_skip_reason(&ev, &mut reason) },
+        FELIX_STATUS_OK
+    );
+    assert_eq!((skipped, reason), (17, FELIX_SKIP_SKIPPED_BY_REFORM));
+    // SAFETY: a live event; a null out-pointer is refused, not written.
+    assert_eq!(
+        unsafe { felix_event_skip_reason(&ev, ptr::null_mut()) },
+        FELIX_STATUS_INVALID_ARGUMENT
+    );
+    for (reason, code) in [
+        (felix_client::SkipReason::Removed, FELIX_SKIP_REMOVED),
+        (
+            felix_client::SkipReason::LostInReform,
+            FELIX_SKIP_LOST_IN_REFORM,
+        ),
+        (
+            felix_client::SkipReason::SkippedByReform,
+            FELIX_SKIP_SKIPPED_BY_REFORM,
+        ),
+    ] {
+        assert_eq!(reason.code(), code);
+    }
 }
 
 /// A broker that did not negotiate either is not an error.

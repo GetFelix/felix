@@ -1180,6 +1180,25 @@ impl StreamLog {
         }
     }
 
+    /// Why a reader passing over the offsets `run` gets none of them: a
+    /// re-form's padding when any lies in a re-form's gap, else a removal.
+    ///
+    /// A log only knows its epochs' first offsets, not the control plane's
+    /// floor, so a gap that holds acknowledged records lost in the re-form
+    /// is reported as skipped by it too.
+    #[cfg_attr(not(feature = "raft"), allow(unused_variables))]
+    pub fn skip_reason(&self, run: std::ops::Range<Offset>) -> felix_wire::SkipReason {
+        let reform = match &self.log {
+            Backend::Disk(_) => false,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => !run.is_empty() && frames.crosses_reform_gap(run),
+        };
+        match reform {
+            true => felix_wire::SkipReason::SkippedByReform,
+            false => felix_wire::SkipReason::Removed,
+        }
+    }
+
     /// [`BrokerError::CursorTooOld`] for a read from `requested`, below
     /// `oldest`, with the headers of the trim that set the floor when one
     /// did.
@@ -1307,4 +1326,4 @@ fn read_error(err: felix_storage::StorageError) -> BrokerError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

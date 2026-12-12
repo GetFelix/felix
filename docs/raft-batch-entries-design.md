@@ -8,6 +8,20 @@ re-form epoch's start past its base. `RaftLog` runs over a storage trait
 (`raft_log::frame_store`) that has its own group commit, vote and commit
 id. Every stream and cache group opens on the frame store; only the control
 plane's metadata log stays on the record log (#3567).
+
+Step 6's wire is built: the `u8 skip_reason` in the 0.8 event batch layout
+and `skipped_reason` on group records, surfaced by every client. The broker
+reports a run that overlaps a re-form's gap (the frame log's
+`[base next offset, epoch first offset)`) as skipped by re-form, and every
+other run as removed. It never sends lost in re-form yet: a member knows its
+epochs' first offsets but not the control plane's `offset_floor`, so it
+cannot tell where the lost range ends. Step 5c adds the end of the lost range
+to the epoch record, and from it the broker reports
+`[base next offset, offset_floor)` as lost in re-form and the rest of the jump
+as skipped. A run that holds both a removal and a re-form gap carries the more
+serious reason; the split across two batches described below is not built. Cache watch
+changes carry no skip count to attach a reason to, so they gain none here: a
+watch's offsets are sparse by design, and a count on its changes is not built.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk

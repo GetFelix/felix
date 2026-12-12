@@ -12,6 +12,7 @@ use crate::client::flags::{
     FLAG_EVENT_BATCH_TIMESTAMPS, FLAG_EXTENDED,
 };
 use crate::client::frame::{Frame, FrameHeader};
+use crate::client::message::SkipReason;
 use crate::error::{Error, Result};
 
 /// Parsed representation of a binary event batch frame.
@@ -25,6 +26,9 @@ pub struct EventBatch {
     /// How many offsets immediately before `base_offset` hold no event, from
     /// `FLAG_EVENT_BATCH_SKIPPED`. Zero when the frame does not carry it.
     pub skipped_before: u64,
+    /// Why those offsets hold no event. [`SkipReason::Removed`] when the
+    /// frame carries no skip.
+    pub skip_reason: SkipReason,
     /// The principal that published every event in the batch, from
     /// `FLAG_EVENT_BATCH_PUBLISHER`. `None` when the frame does not carry one.
     pub publisher: Option<Bytes>,
@@ -48,6 +52,8 @@ pub struct SharedEventBatch {
     pub base_offset: Option<u64>,
     /// See [`EventBatch::skipped_before`].
     pub skipped_before: u64,
+    /// See [`EventBatch::skip_reason`].
+    pub skip_reason: SkipReason,
     /// See [`EventBatch::publisher`].
     pub publisher: Option<Bytes>,
     /// See [`EventBatch::timestamps`].
@@ -67,6 +73,8 @@ pub struct EventBatchMeta<'a> {
     /// (`FLAG_EVENT_BATCH_SKIPPED`). Written only when non-zero and with an
     /// offset.
     pub skipped_before: u64,
+    /// Why those offsets hold no event, written with `skipped_before`.
+    pub skip_reason: SkipReason,
     /// The principal that published every event in the batch
     /// (`FLAG_EVENT_BATCH_PUBLISHER`), at most 255 bytes.
     pub publisher: Option<&'a [u8]>,
@@ -139,7 +147,7 @@ pub fn encode_event_batch_bytes_with_offset(
 }
 
 /// [`encode_event_batch_bytes_with_offset`], also saying how many offsets
-/// immediately before `base_offset` hold no event.
+/// immediately before `base_offset` hold no event, and why.
 ///
 /// With `skipped_before` zero the frame is exactly the offsets-only one. Only
 /// for a peer that negotiated `FLAG_EVENT_BATCH_SKIPPED`.
@@ -148,6 +156,7 @@ pub fn encode_event_batch_bytes_with_skip(
     payloads: &[Bytes],
     base_offset: u64,
     skipped_before: u64,
+    skip_reason: SkipReason,
 ) -> Result<Bytes> {
     encode_event_batch_bytes_with_meta(
         subscription_id,
@@ -155,6 +164,7 @@ pub fn encode_event_batch_bytes_with_skip(
         EventBatchMeta {
             base_offset: Some(base_offset),
             skipped_before,
+            skip_reason,
             ..EventBatchMeta::default()
         },
     )
@@ -267,12 +277,14 @@ pub fn encode_shared_event_batch_bytes_with_skip(
     payloads: &[Bytes],
     base_offset: u64,
     skipped_before: u64,
+    skip_reason: SkipReason,
 ) -> Result<Bytes> {
     encode_shared_event_batch_bytes_with_meta(
         payloads,
         EventBatchMeta {
             base_offset: Some(base_offset),
             skipped_before,
+            skip_reason,
             ..EventBatchMeta::default()
         },
     )
@@ -298,7 +310,8 @@ struct BatchPlan<'a> {
 }
 
 /// Check `meta` against `payloads` and size the frame. The optional fields
-/// follow the subscription id in a fixed order: offset, skip count, publisher.
+/// follow the subscription id in a fixed order: offset, skip count and
+/// reason, publisher.
 /// Timestamps, then blocks, go before each payload's length.
 fn plan_batch<'a>(
     subscription_id: Option<u64>,
@@ -316,7 +329,7 @@ fn plan_batch<'a>(
     }
     if skipped_before > 0 {
         flags |= FLAG_EVENT_BATCH_SKIPPED;
-        payload_len += 8;
+        payload_len += SKIP_LEN;
     }
     if let Some(publisher) = meta.publisher {
         if publisher.len() > MAX_PUBLISHER_BYTES {
@@ -374,7 +387,7 @@ impl BatchPlan<'_> {
             }
             + if subscription_id.is_some() { 8 } else { 0 }
             + if meta.base_offset.is_some() { 8 } else { 0 }
-            + if self.skipped_before > 0 { 8 } else { 0 }
+            + if self.skipped_before > 0 { SKIP_LEN } else { 0 }
             + meta.publisher.map_or(0, |publisher| 1 + publisher.len())
             + 4
     }
@@ -400,6 +413,7 @@ impl BatchPlan<'_> {
         }
         if self.skipped_before > 0 {
             buf.put_u64(self.skipped_before);
+            buf.put_u8(meta.skip_reason.code());
         }
         if let Some(publisher) = meta.publisher {
             buf.put_u8(publisher.len() as u8);
@@ -435,6 +449,9 @@ fn encode_meta_batch(
 }
 
 const EXTENSION_LEN: usize = 4;
+
+/// `u64 skipped_before` and `u8 skip_reason`, under `FLAG_EVENT_BATCH_SKIPPED`.
+const SKIP_LEN: usize = 8 + 1;
 
 /// The longest publisher an event batch carries: its length is one byte.
 pub const MAX_PUBLISHER_BYTES: usize = u8::MAX as usize;
@@ -508,6 +525,20 @@ fn take_payloads(buf: &mut Bytes, timestamped: bool, with_headers: bool) -> Resu
     })
 }
 
+/// Read the skip count and reason a batch carries when `present`.
+fn take_skip(buf: &mut Bytes, present: bool) -> Result<(u64, SkipReason)> {
+    if !present {
+        return Ok((0, SkipReason::Removed));
+    }
+    if buf.remaining() < SKIP_LEN {
+        return Err(Error::Incomplete);
+    }
+    let skipped_before = buf.get_u64();
+    let code = buf.get_u8();
+    let reason = SkipReason::from_code(code).ok_or(Error::UnknownSkipReason(code))?;
+    Ok((skipped_before, reason))
+}
+
 /// Read the publisher a batch carries when `present`, after its fixed fields.
 fn take_publisher(buf: &mut Bytes, present: bool) -> Result<Option<Bytes>> {
     if !present {
@@ -537,13 +568,13 @@ pub fn decode_event_batch(frame: &Frame) -> Result<EventBatch> {
     let mut buf = frame.payload.clone();
     let fields = meta_fields(frame.header.flags)?;
     let ext = take_event_extension(frame.header.flags, &mut buf)?;
-    let fixed = 8 + if fields.offsets { 8 } else { 0 } + if fields.skip { 8 } else { 0 };
+    let fixed = 8 + if fields.offsets { 8 } else { 0 };
     if buf.remaining() < fixed {
         return Err(Error::Incomplete);
     }
     let subscription_id = buf.get_u64();
     let base_offset = fields.offsets.then(|| buf.get_u64());
-    let skipped_before = if fields.skip { buf.get_u64() } else { 0 };
+    let (skipped_before, skip_reason) = take_skip(&mut buf, fields.skip)?;
     let publisher = take_publisher(&mut buf, fields.publisher)?;
     let taken = take_payloads(&mut buf, fields.timestamps, ext & EXT_RECORD_HEADERS != 0)?;
     Ok(EventBatch {
@@ -551,6 +582,7 @@ pub fn decode_event_batch(frame: &Frame) -> Result<EventBatch> {
         payloads: taken.payloads,
         base_offset,
         skipped_before,
+        skip_reason,
         publisher,
         timestamps: taken.timestamps,
         record_headers: taken.record_headers,
@@ -562,18 +594,18 @@ pub fn decode_shared_event_batch(frame: &Frame) -> Result<SharedEventBatch> {
     let mut buf = frame.payload.clone();
     let fields = meta_fields(frame.header.flags)?;
     let ext = take_event_extension(frame.header.flags, &mut buf)?;
-    let fixed = if fields.offsets { 8 } else { 0 } + if fields.skip { 8 } else { 0 };
-    if buf.remaining() < fixed {
+    if fields.offsets && buf.remaining() < 8 {
         return Err(Error::Incomplete);
     }
     let base_offset = fields.offsets.then(|| buf.get_u64());
-    let skipped_before = if fields.skip { buf.get_u64() } else { 0 };
+    let (skipped_before, skip_reason) = take_skip(&mut buf, fields.skip)?;
     let publisher = take_publisher(&mut buf, fields.publisher)?;
     let taken = take_payloads(&mut buf, fields.timestamps, ext & EXT_RECORD_HEADERS != 0)?;
     Ok(SharedEventBatch {
         payloads: taken.payloads,
         base_offset,
         skipped_before,
+        skip_reason,
         publisher,
         timestamps: taken.timestamps,
         record_headers: taken.record_headers,

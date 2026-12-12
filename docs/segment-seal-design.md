@@ -63,7 +63,7 @@ segment before me is whole".
 - **Provisional files.** A provisional segment is
   `pending-<n>.frames`, with `pending-<n>.fidx` beside it. `<n>` comes from
   a counter in the open `FrameLog`, so a spare build and a fallback create
-  never pick the same name. `segment_firsts` (`frame_log.rs:1175`) does
+  never pick the same name. `segment_firsts` (`frame_log.rs:1183`) does
   not parse these names, so they never count as segments.
 - **The spare.** The next segment is created ahead of time under a
   provisional name: preallocated, directory entry synced, header blank.
@@ -78,7 +78,7 @@ segment before me is whole".
 
 ### Reads while a seal is pending
 
-`segments()` (`frame_log.rs:872-890`) builds the active segment's path from
+`segments()` (`frame_log.rs:880-898`) builds the active segment's path from
 its first index, and `read_from` (`:769-790`) opens that path. Under a
 provisional name that is ENOENT, a fatal storage error, on the leader
 reading fresh entries to replicate. So `FrameLog` keeps the active
@@ -99,7 +99,7 @@ the same index, so deleting a pending N+1 at open would, after a majority
 process crash, delete committed entries from all of them. Nothing would
 report it: the gate (`raft_copy/gate.rs:1-13`) rotates a copy only on a
 root that went back, not on a process crash, and `load_committed`
-(`frame_store.rs:836-870`) silently lowers the commit id to the log's end.
+(`frame_store.rs:844-878`) silently lowers the commit id to the log's end.
 So the open keeps a provisional N+1 when the evidence says N is whole.
 
 `FrameLog::open` (`frame_log.rs:171`), before it lists segments:
@@ -154,10 +154,10 @@ never come back for the keep rule to judge. A header field, such as the
 term of N+1's first entry checked against N's tail, would also work, but
 the directory sync needs no format change,
 it matches what `remove_segment` already does for live segments
-(`frame_log.rs:1163-1171`), and it costs one directory sync on a leader
+(`frame_log.rs:1171-1179`), and it costs one directory sync on a leader
 change, which is rare.
 
-The old "unfinished" check (`frame_log.rs:970`) stays for live segments
+The old "unfinished" check (`frame_log.rs:978`) stays for live segments
 created by `reset_to` and `restart_at`, and runs before step 1. A crash
 inside `restart_at`'s segment create leaves a headerless newest segment,
 and N must be the segment before it, or a pending N+1 is judged against an
@@ -261,7 +261,7 @@ installs it under `log.write()` if no spare is there, and deletes it
 otherwise. If a roll finds no spare, it creates one itself under a fresh
 provisional name and writes the header, with no syncs at all: step 2
 syncs the header and step 4 syncs the directory entry. It never calls
-`create_segment` (`frame_log.rs:1143`), which would give N+1 a live name
+`create_segment` (`frame_log.rs:1151`), which would give N+1 a live name
 before N is synced, so a power cut could leave N torn behind a live N+1
 and the open would refuse the log (`:224-262`). The fallback costs a
 create and a preallocate under the lock, and still skips the sync of N.
@@ -339,12 +339,12 @@ All of these take the seal lock before `log.write()`
   The core waits on this, but only on a leader change in the window of
   about one flush after a roll.
 - **Purge** (`trim_before`, `frame_store.rs:673`, and `purge_through`,
-  `frame_log.rs:690`). Purge stops before N until step 5 clears the slot,
+  `frame_log.rs:698`). Purge stops before N until step 5 clears the slot,
   renamed or not, and removes it on a later purge. openraft's purge is lazy, so this costs only
   disk space, and the seal's file handle never points at a removed
   segment.
 - **`reset_to` and `restart_at`** (`frame_store.rs:624`,
-  `frame_log.rs:716`). They empty the slot and delete the provisional files
+  `frame_log.rs:724`). They empty the slot and delete the provisional files
   with the rest, and sync the directory before returning. The new segment is created and synced before the old ones
   go, as today.
 - **`start_epoch`** (`frame_log.rs:506`). It finishes any pending seal and

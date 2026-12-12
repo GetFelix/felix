@@ -120,13 +120,13 @@ impl Reader {
                 continue;
             }
             let mut skip_from = cursor;
-            for batch in group_records(page, &mut skip_from) {
+            for batch in group_records(log, page, &mut skip_from) {
                 let batch = batch.batch;
                 let end = batch.first_offset + batch.payloads.len() as u64;
                 let envelope = DeliveryEnvelope::published(
                     &batch.payloads,
                     Some(batch.first_offset),
-                    batch.skipped_before,
+                    (batch.skipped_before, batch.skip_reason),
                     batch.publisher,
                     batch.timestamp_micros,
                     batch.record_headers,

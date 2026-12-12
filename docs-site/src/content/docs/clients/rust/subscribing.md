@@ -29,7 +29,7 @@ progress keeps running in the background and the next call picks it up.
 
 ```rust
 use bytes::Bytes;
-use felix_client::RecordHeaders;
+use felix_client::{RecordHeaders, SkipReason};
 use std::sync::Arc;
 
 pub struct Event {
@@ -41,8 +41,11 @@ pub struct Event {
     /// against a broker that did not negotiate offsets.
     pub offset: Option<u64>,
     /// Offsets just before `offset` that hold no event. Non-zero only on the
-    /// first event after a leader change.
+    /// first event after records the broker never delivers, or after a
+    /// re-form's jump.
     pub skipped_before: u64,
+    /// Why those offsets hold no event. `Removed` when nothing was skipped.
+    pub skip_reason: SkipReason,
     /// Who published it, when `ClientConfig::publishers` asked and the broker
     /// recorded one.
     pub publisher: Option<Arc<str>>,
@@ -211,10 +214,26 @@ while let Some(event) = subscription.next_event().await? {
             tracing::warn!(dropped = first - want, "subscriber queue overflowed");
         }
     }
+    match event.skip_reason {
+        SkipReason::LostInReform => {
+            tracing::error!(lost = event.skipped_before, "the broker lost acknowledged records");
+        }
+        SkipReason::SkippedByReform => {
+            tracing::warn!(skipped = event.skipped_before, "a re-form skipped offsets");
+        }
+        SkipReason::Removed => {}
+    }
     expected = event.offset.map(|offset| offset + 1);
     handle(&event.payload);
 }
 ```
+
+`skip_reason` says why the skipped offsets hold nothing. `Removed` covers
+records the broker never delivers and records retention removed.
+`LostInReform` means a re-form started the shard's group from a copy that did
+not hold acknowledged records, so they are gone. `SkippedByReform` means a
+re-form started past offsets it could not vouch for, and some may have held a
+record. See [skip reasons](/architecture/wire-protocol/#skip-reasons) for the wire side.
 
 Write this even if you never resume from offsets, because it is the only signal
 that the queue overflowed. A broker older than the skip count reports none, so

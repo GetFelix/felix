@@ -20,6 +20,8 @@ pub struct ShardedGroupRecord {
     /// How many times this record has been handed out, this delivery included.
     pub attempts: u32,
     pub skipped_before: BigInt,
+    /// Why those offsets hold nothing, as for `Event.skipReason`.
+    pub skipped_reason: String,
     /// The principal that published the record. Null unless `publishers` was
     /// set on `connect`.
     pub publisher: Either<String, Null>,
@@ -46,6 +48,7 @@ impl ShardedGroupDelivery {
                 payload: Default::default(),
                 attempts: self.attempts,
                 skipped_before: 0,
+                skipped_reason: None,
                 publisher: None,
                 timestamp_micros: None,
                 term: None,
@@ -93,6 +96,7 @@ impl ShardedGroupHandle {
                 payload: r.record.payload.to_vec().into(),
                 attempts: r.record.attempts,
                 skipped_before: BigInt::from(r.record.skipped_before),
+                skipped_reason: crate::types::skipped_reason(r.record.skipped_reason),
                 publisher: or_null(r.record.publisher),
                 timestamp_micros: or_null(r.record.timestamp_micros.map(BigInt::from)),
             })

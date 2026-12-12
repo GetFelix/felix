@@ -861,6 +861,12 @@ with client.subscribe("t1", "default", "events") as events:
 Write this check even when you do not resume from offsets. It is the only
 signal that the queue overflowed.
 
+`event.skip_reason` says why the skipped offsets hold nothing. `"removed"`
+covers records the broker never delivers and records retention removed.
+`"lost_in_reform"` and `"skipped_by_reform"` follow a re-form, and mean
+acknowledged records were lost or may have been. Group records carry the same
+value as `skipped_reason`.
+
 ### A consumer that survives a restart
 
 The pattern the offset semantics exist for: checkpoint what you handled, and

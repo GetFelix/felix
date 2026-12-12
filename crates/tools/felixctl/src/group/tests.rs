@@ -160,6 +160,7 @@ fn a_polled_record_prints_its_claim() {
         payload: bytes::Bytes::from_static(b"hello"),
         attempts: 2,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: Some(1_700_000),
         term: None,

@@ -24,9 +24,12 @@ pub struct Event {
     /// between two consecutive events.
     pub offset: Option<u64>,
     /// How many offsets just before `offset` hold no event. Non-zero only on
-    /// the first event after a leader change, whose generation-start record
-    /// took an offset; always zero from a broker that predates it.
+    /// the first event after records the broker never delivers, or after a
+    /// re-form's jump.
     pub skipped_before: u64,
+    /// Why those offsets hold no event: `"removed"`, `"lost_in_reform"` or
+    /// `"skipped_by_reform"`. `"removed"` when nothing was skipped.
+    pub skip_reason: &'static str,
     /// The principal that published the record. `None` unless the client was
     /// created with `publishers=True`, and for a record the broker did not
     /// attribute.
@@ -75,6 +78,8 @@ pub struct GroupRecord {
     /// delivered (generation starts, records retention removed), so a hole
     /// with this count will not fill. `0` from a broker that predates it.
     pub skipped_before: u64,
+    /// Why those offsets hold nothing, as for `Event.skip_reason`.
+    pub skipped_reason: &'static str,
     /// The principal that published the record, as for `Event.publisher`.
     /// Needs `publishers=True`.
     pub publisher: Option<String>,
@@ -92,6 +97,7 @@ impl GroupRecord {
             payload: bytes::Bytes::new(),
             attempts: self.attempts,
             skipped_before: self.skipped_before,
+            skipped_reason: None,
             publisher: self.publisher.clone(),
             timestamp_micros: self.timestamp_micros,
             term: None,
@@ -334,6 +340,7 @@ pub(crate) struct OwnedEvent {
     payload: Vec<u8>,
     offset: Option<u64>,
     skipped_before: u64,
+    skip_reason: felix_client::SkipReason,
     publisher: Option<String>,
     timestamp_micros: Option<u64>,
     headers: Option<felix_client::RecordHeaders>,
@@ -348,6 +355,7 @@ impl From<felix_client::Event> for OwnedEvent {
             payload: event.payload.to_vec(),
             offset: event.offset,
             skipped_before: event.skipped_before,
+            skip_reason: event.skip_reason,
             publisher: event.publisher.as_deref().map(str::to_owned),
             timestamp_micros: event.timestamp_micros,
             headers: event.headers,
@@ -374,6 +382,7 @@ impl<'py> IntoPyObject<'py> for OwnedEvent {
                 payload: PyBytes::new(py, &self.payload).unbind(),
                 offset: self.offset,
                 skipped_before: self.skipped_before,
+                skip_reason: self.skip_reason.as_str(),
                 publisher: self.publisher,
                 timestamp_micros: self.timestamp_micros,
                 headers,
@@ -389,6 +398,7 @@ pub(crate) struct OwnedGroupRecord {
     pub payload: Vec<u8>,
     pub attempts: u32,
     pub skipped_before: u64,
+    pub skipped_reason: felix_wire::SkipReason,
     pub publisher: Option<String>,
     pub timestamp_micros: Option<u64>,
 }
@@ -400,6 +410,7 @@ impl From<felix_wire::GroupRecord> for OwnedGroupRecord {
             payload: record.payload.to_vec(),
             attempts: record.attempts,
             skipped_before: record.skipped_before,
+            skipped_reason: record.skipped_reason.unwrap_or_default(),
             publisher: record.publisher,
             timestamp_micros: record.timestamp_micros,
         }
@@ -419,6 +430,7 @@ impl<'py> IntoPyObject<'py> for OwnedGroupRecord {
                 payload: PyBytes::new(py, &self.payload).unbind(),
                 attempts: self.attempts,
                 skipped_before: self.skipped_before,
+                skipped_reason: self.skipped_reason.as_str(),
                 publisher: self.publisher,
                 timestamp_micros: self.timestamp_micros,
             },

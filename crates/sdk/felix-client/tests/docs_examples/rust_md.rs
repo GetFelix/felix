@@ -1533,7 +1533,7 @@ mod creating_subscriptions_1 {
 mod event_structure_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use bytes::Bytes;
-    use felix_client::RecordHeaders;
+    use felix_client::{RecordHeaders, SkipReason};
     use std::sync::Arc;
 
     pub struct Event {
@@ -1545,8 +1545,11 @@ mod event_structure_1 {
         /// against a broker that did not negotiate offsets.
         pub offset: Option<u64>,
         /// Offsets just before `offset` that hold no event. Non-zero only on the
-        /// first event after a leader change.
+        /// first event after records the broker never delivers, or after a
+        /// re-form's jump.
         pub skipped_before: u64,
+        /// Why those offsets hold no event. `Removed` when nothing was skipped.
+        pub skip_reason: SkipReason,
         /// Who published it, when `ClientConfig::publishers` asked and the broker
         /// recorded one.
         pub publisher: Option<Arc<str>>,
@@ -1559,12 +1562,12 @@ mod event_structure_1 {
     }
 
     fn mirrors(real: felix_client::Event) -> Event {
-    let felix_client::Event { tenant_id, namespace, stream, payload, offset, skipped_before, publisher, timestamp_micros, headers } = real;
-    Event { tenant_id, namespace, stream, payload, offset, skipped_before, publisher, timestamp_micros, headers }
+    let felix_client::Event { tenant_id, namespace, stream, payload, offset, skipped_before, skip_reason, publisher, timestamp_micros, headers } = real;
+    Event { tenant_id, namespace, stream, payload, offset, skipped_before, skip_reason, publisher, timestamp_micros, headers }
     }
 }
 
-/// rust/subscribing.md line 65: "Who published an event", block 1.
+/// rust/subscribing.md line 68: "Who published an event", block 1.
 mod who_published_an_event_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1586,7 +1589,7 @@ mod who_published_an_event_1 {
     }
 }
 
-/// rust/subscribing.md line 93: "Sizing the broker's queue for a subscription", block 1.
+/// rust/subscribing.md line 96: "Sizing the broker's queue for a subscription", block 1.
 mod sizing_the_broker_s_queue_for_a_subscription_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1602,7 +1605,7 @@ mod sizing_the_broker_s_queue_for_a_subscription_1 {
     }
 }
 
-/// rust/subscribing.md line 117: "When an event was written, and replaying from a time", block 1.
+/// rust/subscribing.md line 120: "When an event was written, and replaying from a time", block 1.
 mod when_an_event_was_written_and_replaying_from_a_time_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1623,7 +1626,7 @@ mod when_an_event_was_written_and_replaying_from_a_time_1 {
     }
 }
 
-/// rust/subscribing.md line 144: "Reading a range and stopping", block 1.
+/// rust/subscribing.md line 147: "Reading a range and stopping", block 1.
 mod reading_a_range_and_stopping_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1648,7 +1651,7 @@ mod reading_a_range_and_stopping_1 {
     }
 }
 
-/// rust/subscribing.md line 172: "Subscribing to a range", block 1.
+/// rust/subscribing.md line 175: "Subscribing to a range", block 1.
 mod subscribing_to_a_range_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1672,7 +1675,7 @@ mod subscribing_to_a_range_1 {
     }
 }
 
-/// rust/subscribing.md line 204: "Offsets are how you notice a drop", block 1.
+/// rust/subscribing.md line 207: "Offsets are how you notice a drop", block 1.
 mod offsets_are_how_you_notice_a_drop_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1689,6 +1692,15 @@ mod offsets_are_how_you_notice_a_drop_1 {
                     tracing::warn!(dropped = first - want, "subscriber queue overflowed");
                 }
             }
+            match event.skip_reason {
+                SkipReason::LostInReform => {
+                    tracing::error!(lost = event.skipped_before, "the broker lost acknowledged records");
+                }
+                SkipReason::SkippedByReform => {
+                    tracing::warn!(skipped = event.skipped_before, "a re-form skipped offsets");
+                }
+                SkipReason::Removed => {}
+            }
             expected = event.offset.map(|offset| offset + 1);
             handle(&event.payload);
         }
@@ -1696,7 +1708,7 @@ mod offsets_are_how_you_notice_a_drop_1 {
     }
 }
 
-/// rust/subscribing.md line 228: "A consumer that survives a restart", block 1.
+/// rust/subscribing.md line 247: "A consumer that survives a restart", block 1.
 mod a_consumer_that_survives_a_restart_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1758,7 +1770,7 @@ mod a_consumer_that_survives_a_restart_1 {
     }
 }
 
-/// rust/subscribing.md line 285: "Where a subscription joined", block 1.
+/// rust/subscribing.md line 304: "Where a subscription joined", block 1.
 mod where_a_subscription_joined_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1773,7 +1785,7 @@ mod where_a_subscription_joined_1 {
     }
 }
 
-/// rust/subscribing.md line 318: "When a shard moves", block 1.
+/// rust/subscribing.md line 337: "When a shard moves", block 1.
 mod when_a_shard_moves_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1794,7 +1806,7 @@ mod when_a_shard_moves_1 {
     }
 }
 
-/// rust/subscribing.md line 346: "When a subscription falls behind", block 1.
+/// rust/subscribing.md line 365: "When a subscription falls behind", block 1.
 mod when_a_subscription_falls_behind_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1826,7 +1838,7 @@ mod when_a_subscription_falls_behind_1 {
     }
 }
 
-/// rust/subscribing.md line 378: "Multiple Subscriptions", block 1.
+/// rust/subscribing.md line 397: "Multiple Subscriptions", block 1.
 mod multiple_subscriptions_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1862,7 +1874,7 @@ mod multiple_subscriptions_1 {
     }
 }
 
-/// rust/subscribing.md line 411: "Async Event Processing", block 1.
+/// rust/subscribing.md line 430: "Async Event Processing", block 1.
 mod async_event_processing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1892,7 +1904,7 @@ mod async_event_processing_1 {
     }
 }
 
-/// rust/subscribing.md line 437: "Subscription Lifecycle", block 1.
+/// rust/subscribing.md line 456: "Subscription Lifecycle", block 1.
 mod subscription_lifecycle_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
