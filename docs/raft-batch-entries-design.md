@@ -298,9 +298,16 @@ control plane refuses a broker that lacks it, and finalizing it needs level
 - an abandon records its offsets only when every member is at level 61,
   and its first offset is its first index (the time line) either way.
 
-Once it is finalized the plan takes the highest of the offset column below,
-and the write checks that the first offset reaches the floor's next offset
-and every earlier epoch's first offset. Two bounds have no offset form in
+Finalizing skips brokers that are down, and one of them can still be
+running an older build. If its network comes back it can answer a survey
+and start the epoch from its first index. So a plan uses the offset bounds
+only when every broker it asks, the placed ones not declared dead, reports
+the feature in its node record. Otherwise it keeps the first index.
+
+Once it is finalized and every asked broker reports it, the plan takes the
+highest of the offset column below, and the write checks that the first
+offset reaches the floor's next offset and every earlier epoch's first
+offset. Two bounds have no offset form in
 the survey yet: the base's next offset and each copy's next offset are read
 as the index after the entry. That is an upper bound while an entry holds
 at most one record, so step 7 needs the survey to report them first. A
