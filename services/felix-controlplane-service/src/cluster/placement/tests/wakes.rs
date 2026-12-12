@@ -12,6 +12,7 @@ fn voters_report(index: u64, epoch: u64, voters: &[&str]) -> crate::model::RaftF
         index,
         term: 1,
         voters: Some(voters.iter().map(|node| (node.to_string(), 7)).collect()),
+        next_offset: None,
     }
 }
 

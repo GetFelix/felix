@@ -25,6 +25,7 @@ impl From<(ShardKey, u64, LogPoint)> for Led {
             incarnation,
             epoch: 0,
             at,
+            next_offset: None,
             voters: None,
             formed: false,
         }
@@ -172,6 +173,7 @@ async fn a_refresh_skips_a_group_marked_formed() {
                 incarnation: 1,
                 epoch: 0,
                 at: at(1, a_index),
+                next_offset: None,
                 voters: None,
                 formed: a_formed,
             },
@@ -298,14 +300,18 @@ fn a_floor_carries_the_group_epoch_and_a_new_epoch_is_owed_again() {
         incarnation: 1,
         epoch,
         at: at(1, 5),
+        next_offset: Some(4),
         voters: None,
         formed: false,
     };
     floors.observe([led(2)]);
     let batch = floors.batch();
     assert_eq!(
-        batch.iter().map(|floor| floor.epoch).collect::<Vec<_>>(),
-        [2]
+        batch
+            .iter()
+            .map(|floor| (floor.epoch, floor.next_offset))
+            .collect::<Vec<_>>(),
+        [(2, Some(4))]
     );
     floors.accepted(&batch);
     floors.observe([led(2)]);

@@ -288,6 +288,7 @@ fn floored(incarnation: u64, epoch: u64, index: u64) -> ShardAssignment {
             offset_floor: index,
             epoch,
             index,
+            next_offset: None,
         }),
         ..assignment(0, "broker-a", 3)
     }

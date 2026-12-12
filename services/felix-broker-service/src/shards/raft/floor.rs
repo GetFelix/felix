@@ -51,6 +51,8 @@ pub(crate) struct Led {
     /// The group epoch the copy proves (`super::proven_epoch`).
     pub(crate) epoch: u64,
     pub(crate) at: LogPoint,
+    /// The offset after the entry at `at`, when the log can say.
+    pub(crate) next_offset: Option<u64>,
     /// The group's voters, copy id by broker, when its membership is
     /// committed at `at` and not joint.
     pub(crate) voters: Option<BTreeMap<String, u64>>,
@@ -65,6 +67,7 @@ pub(crate) struct Led {
 struct Entry {
     epoch: u64,
     at: LogPoint,
+    next_offset: Option<u64>,
     voters: Option<BTreeMap<String, u64>>,
     acked: Option<(u64, LogPoint)>,
     formed: bool,
@@ -92,6 +95,7 @@ impl Floors {
             incarnation,
             epoch,
             at,
+            next_offset,
             voters,
             formed,
         } in led.into_iter().map(Into::into)
@@ -105,6 +109,7 @@ impl Floors {
                 Entry {
                     epoch,
                     at,
+                    next_offset,
                     voters,
                     acked,
                     formed,
@@ -141,6 +146,7 @@ impl Floors {
                 epoch: entry.epoch,
                 index: entry.at.index.get(),
                 term: entry.at.term,
+                next_offset: entry.next_offset,
                 voters: entry.voters.clone(),
             })
             .collect();

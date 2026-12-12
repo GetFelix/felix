@@ -154,9 +154,14 @@ pub struct PlacedEpoch {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RaftFloor {
     pub incarnation: u64,
+    /// The highest committed index of any epoch.
     pub offset_floor: u64,
     pub epoch: u64,
     pub index: u64,
+    /// The highest committed next offset of any epoch. `None` from a
+    /// control plane that keeps none yet, which reads as `offset_floor + 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
 }
 
 /// The stream incarnation and group epoch of a Raft group the control

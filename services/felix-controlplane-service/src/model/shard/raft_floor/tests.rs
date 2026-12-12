@@ -72,6 +72,7 @@ fn report(index: u64, term: u64) -> RaftFloorReport {
         index,
         term,
         voters: None,
+        next_offset: None,
     }
 }
 
@@ -213,4 +214,78 @@ fn a_write_at_the_same_incarnation_keeps_the_floor() {
     fresh.raft_floor = held.raft_floor.clone();
     fresh.carry_raft_floor(None);
     assert_eq!(fresh.raft_floor, None, "a caller's value is replaced");
+}
+
+/// The floor keeps the reported next offset, not one past the index: once
+/// an entry need not take an offset the two part, and the next epoch's
+/// offsets are bound by the offset (`docs/raft-batch-entries-design.md`,
+/// "Re-form and restore start in both numbers").
+#[test]
+fn the_floor_keeps_the_reported_next_offset() {
+    let at = |index, term, next| RaftFloorReport {
+        next_offset: Some(next),
+        ..report(index, term)
+    };
+    let next = |a: &ShardAssignment| {
+        a.raft_floor
+            .as_ref()
+            .map(|f| (f.offset_floor, f.next_offset, f.offsets_end()))
+    };
+    let mut a = switched();
+    // Index 100 ends at offset 95: five entries before it took no offset.
+    assert_eq!(a.raise_raft_floor(&at(100, 2, 95)), Ok(true));
+    assert_eq!(next(&a), Some((100, Some(95), 95)));
+    assert_eq!(a.raise_raft_floor(&at(104, 2, 99)), Ok(true));
+    assert_eq!(next(&a), Some((104, Some(99), 99)));
+    // A report that cannot say counts as one past its index.
+    assert_eq!(a.raise_raft_floor(&report(105, 2)), Ok(true));
+    assert_eq!(next(&a), Some((105, Some(106), 106)));
+    // It never drops, even for a lower reported offset.
+    assert_eq!(a.raise_raft_floor(&at(110, 2, 100)), Ok(true));
+    assert_eq!(next(&a), Some((110, Some(106), 106)));
+}
+
+/// A floor written before any report carried a next offset keeps none, so
+/// a floor stored below the level that knows the field stays as it was. It
+/// reads as one past the offset floor, and the first report that carries
+/// one keeps the higher of the two.
+#[test]
+fn a_floor_without_a_next_offset_reads_as_one_past_the_offset_floor() {
+    let mut a = switched();
+    a.raise_raft_floor(&report(100, 2)).expect("index only");
+    let held = a.raft_floor.clone().expect("floor");
+    assert_eq!((held.next_offset, held.offsets_end()), (None, 101));
+    let with = |index, next| RaftFloorReport {
+        next_offset: Some(next),
+        ..report(index, 2)
+    };
+    assert_eq!(a.raise_raft_floor(&with(102, 97)), Ok(true));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(101));
+    assert_eq!(a.raise_raft_floor(&with(110, 104)), Ok(true));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(104));
+}
+
+/// A later epoch starts its exact log id over but keeps the higher next
+/// offset, as it keeps the offset floor.
+#[test]
+fn a_new_epoch_keeps_the_next_offset() {
+    let mut a = switched();
+    a.raise_raft_floor(&RaftFloorReport {
+        next_offset: Some(90),
+        ..report(100, 9)
+    })
+    .expect("epoch 0");
+    a.placed = Some(PlacedInEpoch {
+        epoch: 1,
+        brokers: Default::default(),
+    });
+    let in_epoch_1 = |index, next| RaftFloorReport {
+        epoch: 1,
+        next_offset: Some(next),
+        ..report(index, 1)
+    };
+    assert_eq!(a.raise_raft_floor(&in_epoch_1(3, 2)), Ok(true));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(90));
+    assert_eq!(a.raise_raft_floor(&in_epoch_1(120, 130)), Ok(true));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(130));
 }

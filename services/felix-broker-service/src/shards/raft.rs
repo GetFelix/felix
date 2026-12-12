@@ -458,7 +458,13 @@ impl RaftShards {
         self.runtime
             .led_reports()
             .into_iter()
-            .filter_map(|(group, at, voters)| {
+            .filter_map(|report| {
+                let felix_replication::raft::LedReport {
+                    group,
+                    at,
+                    next_offset,
+                    voters,
+                } = report;
                 let epoch = proven_epoch(
                     *epochs.get(&*group.shard)?,
                     recorded.get(&*group.shard).copied(),
@@ -482,6 +488,7 @@ impl RaftShards {
                     incarnation: group.epoch,
                     epoch,
                     at,
+                    next_offset,
                     voters,
                     formed,
                 })
