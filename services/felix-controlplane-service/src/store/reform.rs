@@ -58,6 +58,7 @@ impl ReformPlans {
         restore: Option<ReformRestore>,
         shards: &[ShardAssignment],
         dead: &BTreeSet<String>,
+        offsets: bool,
         now: Instant,
     ) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -71,7 +72,7 @@ impl ReformPlans {
         });
         let shards = shards
             .iter()
-            .map(|s| ShardSurvey::new(s, dead, restore.as_ref(), now))
+            .map(|s| ShardSurvey::new(s, dead, restore.as_ref(), offsets, now))
             .collect();
         let mut plans = self.plans.lock();
         if plans.len() >= MAX_PLANS {
@@ -454,9 +455,13 @@ impl ShardSurvey {
         shard: &ShardAssignment,
         dead: &BTreeSet<String>,
         restore: Option<&PlannedRestore>,
+        offsets: bool,
         now: Instant,
     ) -> Self {
-        let record = shard.reform_record(dead).map_err(|err| err.to_string());
+        let record = shard
+            .reform_record(dead)
+            .map(|record| GroupRecord { offsets, ..record })
+            .map_err(|err| err.to_string());
         let record = match restore {
             None => record,
             Some(restore) => record.and_then(|mut record| {
@@ -619,8 +624,15 @@ pub(crate) async fn answer(
             }
             let shards = in_scope(store.list_shard_assignments().await?, &scope);
             let dead = store.dead_nodes().await?;
+            // Read once at creation: the post-stop compare re-plans with the
+            // same gate, and finalizing is one-way, so the write that checks
+            // it again never finds it withdrawn.
+            let offsets = store
+                .enabled_fleet_features()
+                .await?
+                .contains(felix_common::fleet::RAFT_REFORM_OFFSETS.name());
             ReformReply::Created {
-                plan_id: plans.create(scope, restore, &shards, &dead, now),
+                plan_id: plans.create(scope, restore, &shards, &dead, offsets, now),
             }
         }
         ReformRequest::View { plan_id } => ReformReply::Plan {

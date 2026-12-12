@@ -127,6 +127,7 @@ pub const BASELINE: &[FleetFeature] = &[
     RAFT_ABANDON,
     RAFT_MEMORY_SHARDS,
     RAFT_SNAPSHOT_OFFSETS,
+    RAFT_REFORM_OFFSETS,
 ];
 
 /// The [`BASELINE`] features `offered` lacks, in order. Empty for any 0.8
@@ -376,10 +377,11 @@ pub const RAFT_ABANDON: FleetFeature = FleetFeature::new("raft_abandon");
 
 /// Every broker starts a re-formed Raft epoch at the first offset its
 /// `raft-epoch` base records, not at one derived from the first index, and
-/// its re-form survey reports each copy's reserved next offset. Until it is
-/// finalized a re-form plan starts the epoch's offsets at its first index,
-/// which an older broker derives by itself. Finalizing needs metadata level
-/// 61, where the control plane keeps a base's first offset
+/// its re-form survey reports each copy's reserved next offset. Baseline, so
+/// the control plane refuses a broker without it, but finalizing needs
+/// metadata level 61, where the control plane keeps a base's first offset.
+/// Until it is finalized a re-form plan starts the epoch's offsets at its
+/// first index, which an older broker derives by itself
 /// (`docs/raft-batch-entries-design.md`, "The fleet gate for offset bounds").
 pub const RAFT_REFORM_OFFSETS: FleetFeature = FleetFeature::new("raft_reform_offsets");
 

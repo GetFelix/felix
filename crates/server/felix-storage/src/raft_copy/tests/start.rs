@@ -1520,7 +1520,11 @@ impl crate::raft_copy::GapFold for CarriesEnd {
     > {
         Box::pin(async move {
             let end = log
-                .epoch_first_offset(base.map(|base| base.index), gap_end.index.next(), first_offset)
+                .epoch_first_offset(
+                    base.map(|base| base.index),
+                    gap_end.index.next(),
+                    first_offset,
+                )
                 .map_err(std::io::Error::other)?
                 .expect("the base is held");
             Ok(crate::raft_log::StoredSnapshot {

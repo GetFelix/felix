@@ -34,6 +34,13 @@ pub struct AbandonEpochStart {
     /// How far past the time line the next epoch starts; at least
     /// `MIN_OFFSET_GAP`.
     pub offset_gap: u64,
+    /// Record the new base's first offset and lost range, and hold the line
+    /// above the floor's next offset and every earlier first offset too.
+    /// Set by the writer only once every control-plane member is at
+    /// metadata level 61, which keeps a base's offsets; a member below it
+    /// would write the base without them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offsets: bool,
 }
 
 /// Why an abandon was not written.
@@ -95,17 +102,27 @@ impl ShardAssignment {
         }
         .first_index()
         .ok_or(AbandonError::NoIndexLeft)?;
-        let floor = self
+        let held = self
             .raft_floor
             .as_ref()
-            .filter(|floor| floor.incarnation == self.incarnation)
-            .map(|floor| floor.index.max(floor.offset_floor));
-        let earlier = self
-            .epoch_bases()?
-            .iter()
-            .map(|base| base.first_index)
-            .max();
-        match floor.max(earlier) {
+            .filter(|floor| floor.incarnation == self.incarnation);
+        let floor = held.map(|floor| floor.index.max(floor.offset_floor));
+        let bases = self.epoch_bases()?;
+        let earlier = bases.iter().map(|base| base.first_index).max();
+        let mut given = floor.max(earlier);
+        // The offset column, the same way: what the floor's next offset
+        // and an earlier epoch's first offset reached.
+        if start.offsets {
+            given = given
+                .max(held.map(|floor| floor.offsets_end().saturating_sub(1)))
+                .max(
+                    bases
+                        .iter()
+                        .map(|base| base.first_offset.unwrap_or(base.first_index))
+                        .max(),
+                );
+        }
+        match given {
             Some(given) if line <= given.saturating_add(MIN_OFFSET_GAP) => {
                 Err(AbandonError::LineBehind { line, given })
             }
@@ -162,11 +179,19 @@ impl ShardAssignment {
         }
         let first_index = self.abandon_first_index(start)?;
         let mut bases = self.epoch_bases()?;
+        // The base is empty, so every offset a leader reported committed is
+        // lost. The epoch starts its offsets on the line, as its indexes.
+        let lost_end = self
+            .raft_floor
+            .as_ref()
+            .filter(|floor| start.offsets && floor.incarnation == self.incarnation)
+            .and_then(|floor| floor.next_offset)
+            .map(|end| end.min(first_index));
         bases.push(RaftEpochBase {
             base_last: None,
             first_index,
-            first_offset: None,
-            lost_end: None,
+            first_offset: start.offsets.then_some(first_index),
+            lost_end,
         });
 
         let mut next = self.clone();

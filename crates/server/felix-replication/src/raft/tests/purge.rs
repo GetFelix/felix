@@ -734,8 +734,7 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
             ShardKind::Stream,
             &voters,
             base,
-            gap_end,
-            None,
+            (gap_end, None),
             carry,
         )
     };

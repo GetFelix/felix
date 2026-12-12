@@ -419,13 +419,16 @@ pub(super) async fn start_reformed_epoch(
     key: &ShardKey,
     start: &crate::model::ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
+    // Nodes, then shards, as a node delete takes them. The fleet's
+    // features are read under the same locks as the write.
+    let nodes = store.nodes.read().await;
     let mut state = store.shards.write().await;
     let Some(existing) = state.records.get(key) else {
         return Err(StoreError::NotFound("shard assignment".into()));
     };
     let mut stored = existing.clone();
     stored
-        .start_reform(start)
+        .start_reform(start, reform_offsets_finalized(&nodes))
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
     // In place, like a copy id: the generation of a switched shard is the
     // base its voters started from.
@@ -478,6 +481,7 @@ pub(super) async fn start_alone_epoch(
             .filter(|(incarnation, _)| *incarnation == existing.incarnation)
             .map(|(_, factor)| factor),
         declared_dead: nodes.dead.iter().any(|dead| dead.node_id == node_id),
+        offsets: reform_offsets_finalized(&nodes),
     };
     let mut stored = existing.clone();
     let written = stored
@@ -516,6 +520,14 @@ pub(super) async fn abandon_raft_epoch(
     state.records.insert(key.clone(), stored.clone());
     state.record(ShardAssignmentChangeOp::Updated, key, Some(stored.clone()));
     Ok(stored)
+}
+
+/// Whether the fleet finalized `raft_reform_offsets`, from the node state
+/// the caller holds across the write it decides.
+fn reform_offsets_finalized(nodes: &super::NodeState) -> bool {
+    nodes
+        .fleet_enabled
+        .contains(felix_common::fleet::RAFT_REFORM_OFFSETS.name())
 }
 
 /// Only the node a seal was ordered from reports it or gives it up.

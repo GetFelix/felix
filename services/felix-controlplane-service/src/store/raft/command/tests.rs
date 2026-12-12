@@ -710,6 +710,7 @@ fn an_abandon_epoch_start_is_refused_below_level_56() {
             leader: "b".to_string(),
             planned_at_millis: 1,
             offset_gap: 1 << 40,
+            offsets: false,
         },
     });
     assert_eq!(op_of(&record).as_deref(), Some(ABANDON_EPOCH_OP));
@@ -766,4 +767,39 @@ fn a_reform_epoch_start_is_refused_below_level_51() {
         "{refused:?}"
     );
     assert_eq!(settle_for_level(&record, level), Ok(None));
+}
+
+/// An abandon that records offsets waits for level 61, where a member keeps
+/// a base's offsets; one without stays at 56.
+#[test]
+fn an_abandon_with_offsets_needs_level_61() {
+    let start = |offsets| crate::model::AbandonEpochStart {
+        incarnation: 1,
+        expected_epoch: 0,
+        expected_generation: 1,
+        leader: "a".to_string(),
+        planned_at_millis: 0,
+        offset_gap: felix_storage::raft_copy::DEFAULT_OFFSET_GAP,
+        offsets,
+    };
+    let key = crate::model::ShardKey {
+        tenant_id: "t".to_string(),
+        namespace: "n".to_string(),
+        stream: "s".to_string(),
+        shard: 0,
+        kind: crate::model::ShardKind::Stream,
+    };
+    let command = |offsets| MetaCommand::AbandonRaftEpoch {
+        key: key.clone(),
+        start: start(offsets),
+    };
+    assert_eq!(command(false).version(), 56);
+    assert_eq!(command(true).version(), 61);
+    let finalize = MetaCommand::FinalizeFleetFeature {
+        feature: felix_common::fleet::RAFT_REFORM_OFFSETS.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    };
+    assert_eq!(finalize.version(), 61);
 }

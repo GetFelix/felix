@@ -489,6 +489,7 @@ async fn a_conflict_leaves_the_shard_down_for_an_operator() {
         ordered: Some(vec![me]),
         restore: None,
         next_offset: None,
+        offsets: false,
     };
     let mut asked = first_probes(&record);
     let read = c.shards.reform_reader();

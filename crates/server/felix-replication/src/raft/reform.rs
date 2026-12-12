@@ -102,8 +102,7 @@ impl GapFold for GapSnapshot {
             self.kind,
             &self.voters,
             base,
-            gap_end,
-            first_offset,
+            (gap_end, first_offset),
             self.carry_offsets,
         ))
     }

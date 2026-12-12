@@ -64,6 +64,7 @@ fn record(members: &[Member], key: &ShardKey) -> GroupRecord<String> {
         ordered: Some(vec![seed]),
         restore: None,
         next_offset: None,
+        offsets: false,
     }
 }
 

@@ -156,6 +156,7 @@ fn every_broker_readable_plans_an_unmarked_reform() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         now,
     );
     assert_eq!(plans.view(&id, now).unwrap().state, "surveying");
@@ -189,6 +190,7 @@ fn a_lost_majority_is_marked_and_names_what_may_be_lost() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         now,
     );
     survey(&plans, now, |node, probes| match node {
@@ -219,6 +221,7 @@ fn an_answer_for_another_round_or_broker_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         now,
     );
     let first = plans.surveys_for("a", now).remove(0);
@@ -262,6 +265,7 @@ fn a_broker_that_never_answers_blocks_its_shard() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         now,
     );
     for node in ["a", "b"] {
@@ -291,6 +295,7 @@ fn a_report_of_another_version_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         now,
     );
     let survey = plans.surveys_for("a", now).remove(0);
@@ -310,6 +315,7 @@ fn another_member_has_no_plan() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         now,
     );
     let next = ReformPlans::default();
@@ -338,7 +344,14 @@ fn a_raft_cache_shard_is_planned_like_a_stream_shard() {
 
     let plans = ReformPlans::default();
     let now = Instant::now();
-    let id = plans.create(ReformScope::Cluster, None, &picked, &BTreeSet::new(), now);
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &picked,
+        &BTreeSet::new(),
+        false,
+        now,
+    );
     let asked = survey(&plans, now, |_, probes| {
         copy(&LOG, Some(4), Some(2), probes)
     });

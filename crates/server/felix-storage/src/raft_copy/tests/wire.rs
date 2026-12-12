@@ -160,3 +160,21 @@ fn optional_report_fields_default_when_missing() {
     assert_eq!(report.copies.current.path, PathBuf::from("/data/current"));
     assert_eq!(report.copies.current.epoch, None);
 }
+
+/// A reservation's offset crosses the wire, and a report without one, from
+/// a broker that predates it, is the same bytes as before and reads back
+/// as none.
+#[test]
+fn a_reservations_offset_is_carried_and_optional() {
+    let mut read = copy("/data/a", None, None);
+    let without = serde_json::to_value(WireCopy::from(&read)).expect("json");
+    assert!(without.get("reserved_offset").is_none());
+    let back: WireCopy = serde_json::from_value(without).expect("old report");
+    assert_eq!(CopyRead::from(back).reserved_offset, None);
+
+    read.reserved_offset = Some(5_100);
+    let with = serde_json::to_value(WireCopy::from(&read)).expect("json");
+    assert_eq!(with["reserved_offset"], 5_100);
+    let back: WireCopy = serde_json::from_value(with).expect("report");
+    assert_eq!(CopyRead::from(back), read);
+}

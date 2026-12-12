@@ -28,6 +28,9 @@ pub(crate) struct AloneFacts {
     pub(crate) replication_factor: Option<u32>,
     /// The caller has a declared-dead entry.
     pub(crate) declared_dead: bool,
+    /// The fleet finalized `raft_reform_offsets`
+    /// ([`ShardAssignment::start_reform`]).
+    pub(crate) offsets: bool,
 }
 
 /// Whether every node in `nodes` is `node`.
@@ -131,7 +134,7 @@ impl ShardAssignment {
         {
             return Err(not_alone("the stored target names another broker"));
         }
-        self.start_reform(start)?;
+        self.start_reform(start, facts.offsets)?;
         Ok(true)
     }
 }

@@ -600,6 +600,8 @@ pub fn abandon_raft_log(
         leader,
         planned_at_millis,
         offset_gap: felix_storage::raft_copy::DEFAULT_OFFSET_GAP,
+        // The store sets it at the write, from the members' level.
+        offsets: false,
     };
     match existing.abandon_epoch(&start, dead) {
         Ok(_) => Ok(start),

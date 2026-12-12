@@ -247,6 +247,10 @@ impl RaftShards {
                 // No control plane holds a floor; the copy and its
                 // bases are all there is.
                 floor: None,
+                next_offset: None,
+                // Offsets start at the first index while an entry holds one
+                // record, so a standalone copy still opens on an older build.
+                offsets: false,
             })
             .await?;
         if let Aloned::Reformed { epoch } = done {

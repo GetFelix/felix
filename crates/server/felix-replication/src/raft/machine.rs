@@ -580,7 +580,9 @@ pub(crate) fn base_snapshot(
 /// stored snapshot of the copy in `dir` with every entry after it through
 /// `base` applied, and `voters` as the membership, held at `gap_end`. The
 /// log must end at `base`. Every voter holds the same base, so every voter
-/// folds the same state whatever snapshot it starts from.
+/// folds the same state whatever snapshot it starts from. The gap's end
+/// comes with the epoch's first offset as its base records it, `None` to
+/// derive it from the base.
 ///
 /// A stored snapshot past `base` is refused: it holds entries the re-form
 /// drops. The one exception is this fold itself, stored by a start that
@@ -591,8 +593,7 @@ pub(crate) async fn gap_snapshot(
     kind: ShardKind,
     voters: &std::collections::BTreeSet<super::types::MemberId>,
     base: Option<LogPoint>,
-    gap_end: LogPoint,
-    first_offset: Option<u64>,
+    (gap_end, first_offset): (LogPoint, Option<u64>),
     carry_offsets: bool,
 ) -> io::Result<StoredSnapshot> {
     let label = dir.display().to_string();
@@ -660,7 +661,16 @@ pub(crate) async fn gap_snapshot_in(
         felix_storage::raft_log::FrameStoreConfig::from(config),
     )
     .map_err(io::Error::other)?;
-    let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end, None, carry_offsets).await;
+    let folded = gap_snapshot(
+        dir,
+        &log,
+        kind,
+        voters,
+        base,
+        (gap_end, None),
+        carry_offsets,
+    )
+    .await;
     log.close().await.map_err(io::Error::other)?;
     folded
 }

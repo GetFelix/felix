@@ -232,7 +232,14 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
     let (_copies, old, new) = rotated(&root, 3).await;
     let kept = kept_dir(&root).join(format!("0.{old:016x}"));
     assert_eq!(rotated_by::load(&kept).expect("by"), RotatedBy::Restore);
-    reserved::store(&kept, Index::new(9)).expect("reserve");
+    reserved::store(
+        &kept,
+        reserved::Reservation {
+            index: Index::new(9),
+            next_offset: 7,
+        },
+    )
+    .expect("reserve");
     new.log.close().await.expect("close");
 
     let probes = BTreeSet::from([1, 3, 8]);
@@ -252,6 +259,7 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
     );
     assert_eq!(kept_read.rotated_by, Some(RotatedBy::Restore));
     assert_eq!(kept_read.reserved, Some(9));
+    assert_eq!(kept_read.reserved_offset, Some(7));
     assert_eq!(kept_read.epoch, None);
     assert_eq!(
         kept_read.terms,

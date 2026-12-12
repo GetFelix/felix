@@ -1903,8 +1903,14 @@ Version 1 has 40-byte bases without the last two fields, and flags of 0
 or 1. A file whose bases record no offsets is still written as version 1,
 byte for byte as before, so a copy's file changes only once a re-form
 records them (metadata level 61). A version 1 base reads with no recorded
-offsets: its first offset is its first index, which is what every re-form
-has chosen so far.
+offsets: its first offset is its first index.
+
+When a base records a first offset, the copy's log starts the epoch's first
+entry there, not at an offset derived from the first index. A recorded
+first offset below where the base ends in the log is refused. Until the
+fleet finalizes `raft_reform_offsets`, a re-form records the first index as
+the first offset, so a broker that predates it, which derives the start
+from the first index, starts at the same offset.
 
 An epoch's lost range runs from its base's next offset up to the lost
 end: offsets a leader reported committed that the base does not hold. The

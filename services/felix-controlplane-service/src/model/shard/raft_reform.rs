@@ -129,6 +129,17 @@ pub(crate) enum ReformWriteError {
     BaseBehind(&'static str),
     #[error("the floor rose to {stored} after the plan read {planned}")]
     FloorRaised { planned: u64, stored: u64 },
+    #[error(
+        "the base starts its offsets at {first_offset}, below its first index {first_index}, \
+         and the fleet has not finalized raft_reform_offsets"
+    )]
+    OffsetsNotFinalized { first_index: u64, first_offset: u64 },
+    #[error("its first offset {first_offset} is below {bound}, {what}")]
+    OffsetBehind {
+        first_offset: u64,
+        bound: u64,
+        what: &'static str,
+    },
 }
 
 /// Why no [`GroupRecord`] can be built for a shard.
@@ -188,6 +199,7 @@ impl ShardAssignment {
             }),
             ordered: self.ordered_voter_sets(),
             restore: None,
+            offsets: false,
         })
     }
 
@@ -262,9 +274,15 @@ impl ShardAssignment {
     /// another stream or cache incarnation is refused: the new incarnation's
     /// group starts at epoch 0 too, so the epoch alone would not tell them
     /// apart.
+    ///
+    /// `offsets` says whether the fleet finalized `raft_reform_offsets`.
+    /// Until then a base must start its offsets at its first index, which a
+    /// broker that predates the feature derives by itself
+    /// ([`Self::check_first_offset`]).
     pub(crate) fn start_reform(
         &mut self,
         start: &ReformEpochStart,
+        offsets: bool,
     ) -> Result<(), ReformWriteError> {
         if start.incarnation != self.incarnation {
             return Err(ReformWriteError::OtherIncarnation {
@@ -272,6 +290,7 @@ impl ShardAssignment {
                 current: self.incarnation,
             });
         }
+        self.check_first_offset(&start.base, offsets)?;
         self.start_reformed_epoch(
             start.expected_epoch,
             &start.dead,
@@ -281,6 +300,54 @@ impl ShardAssignment {
         )?;
         if let Some(seed) = &mut self.raft_seed {
             seed.starts = start.starts.clone();
+        }
+        Ok(())
+    }
+
+    /// The offset half of a base's checks, against the record before the
+    /// write. A base with no first offset starts its offsets at its first
+    /// index, which the index checks cover. One below it needs the fleet
+    /// gate, since a broker without it would start at the first index and
+    /// its group's members would disagree. It must reach the floor's next
+    /// offset and every earlier epoch's first offset, the offset forms of
+    /// the floor and earlier-epoch bounds.
+    fn check_first_offset(
+        &self,
+        base: &RaftEpochBase,
+        offsets: bool,
+    ) -> Result<(), ReformWriteError> {
+        let Some(first_offset) = base.first_offset else {
+            return Ok(());
+        };
+        if !offsets && first_offset != base.first_index {
+            return Err(ReformWriteError::OffsetsNotFinalized {
+                first_index: base.first_index,
+                first_offset,
+            });
+        }
+        let floor = self
+            .raft_floor
+            .as_ref()
+            .filter(|floor| floor.incarnation == self.incarnation)
+            .map(super::RaftFloor::offsets_end);
+        if let Some(bound) = floor.filter(|bound| first_offset < *bound) {
+            return Err(ReformWriteError::OffsetBehind {
+                first_offset,
+                bound,
+                what: "the floor's next offset",
+            });
+        }
+        let earlier = self
+            .epoch_bases()?
+            .iter()
+            .map(|base| base.first_offset.unwrap_or(base.first_index))
+            .max();
+        if let Some(bound) = earlier.filter(|bound| first_offset < *bound) {
+            return Err(ReformWriteError::OffsetBehind {
+                first_offset,
+                bound,
+                what: "an earlier epoch's first offset",
+            });
         }
         Ok(())
     }

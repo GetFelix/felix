@@ -112,6 +112,7 @@ fn the_record_carries_what_the_shard_holds() {
             ]),
             restore: None,
             next_offset: None,
+            offsets: false,
         }
     );
 }
@@ -487,17 +488,20 @@ fn a_plan_for_another_incarnation_is_refused() {
     };
     let before = a.clone();
     assert_eq!(
-        a.start_reform(&start),
+        a.start_reform(&start, false),
         Err(ReformWriteError::OtherIncarnation {
             planned: 2,
             current: 3
         })
     );
     assert_eq!(a, before);
-    a.start_reform(&ReformEpochStart {
-        incarnation: 3,
-        ..start
-    })
+    a.start_reform(
+        &ReformEpochStart {
+            incarnation: 3,
+            ..start
+        },
+        false,
+    )
     .expect("this incarnation");
     assert_eq!(a.group_epoch(), 1);
 }
@@ -517,4 +521,72 @@ fn a_lost_range_ending_below_the_bases_end_is_refused() {
     ok.lost_end = Some(41);
     a.start_reformed_epoch(0, &BTreeSet::new(), Some(40), ok, copies(&[("a", 11)]))
         .expect("at the base's end");
+}
+
+/// A start whose base begins its offsets at `first_offset`, past a floor
+/// whose committed next offset is `next_offset`.
+fn offset_start(
+    first_offset: u64,
+    next_offset: Option<u64>,
+) -> (ShardAssignment, ReformEpochStart) {
+    let mut a = assignment();
+    if let Some(floor) = &mut a.raft_floor {
+        floor.next_offset = next_offset;
+    }
+    let mut base = base(Some((40, 0, 5)), 45);
+    base.first_offset = Some(first_offset);
+    let start = ReformEpochStart {
+        incarnation: 3,
+        expected_epoch: 0,
+        planned_floor: Some(40),
+        base,
+        voters: copies(&[("a", 11), ("b", 12)]),
+        dead: set(&["c"]),
+        starts: BTreeMap::new(),
+    };
+    (a, start)
+}
+
+/// Until the fleet finalizes `raft_reform_offsets` a base starts its
+/// offsets at its first index: a broker without it would derive that start
+/// by itself while the others started lower, and the group would disagree.
+#[test]
+fn offsets_below_the_first_index_need_the_fleet_gate() {
+    let (mut a, start) = offset_start(42, Some(41));
+    let before = a.clone();
+    assert_eq!(
+        a.start_reform(&start, false),
+        Err(ReformWriteError::OffsetsNotFinalized {
+            first_index: 45,
+            first_offset: 42
+        })
+    );
+    assert_eq!(a, before);
+    a.start_reform(&start, true).expect("finalized");
+    assert_eq!(a.group_epoch(), 1);
+
+    // At the first index it needs no gate.
+    let (mut a, start) = offset_start(45, Some(41));
+    a.start_reform(&start, false).expect("at the first index");
+}
+
+/// A first offset below the floor's committed next offset would give out a
+/// committed offset again, whatever the index bounds say.
+#[test]
+fn a_first_offset_below_the_floors_next_offset_is_refused() {
+    let (mut a, start) = offset_start(42, Some(43));
+    assert_eq!(
+        a.start_reform(&start, true),
+        Err(ReformWriteError::OffsetBehind {
+            first_offset: 42,
+            bound: 43,
+            what: "the floor's next offset"
+        })
+    );
+    // Without a reported next offset the offset floor plus one stands in.
+    let (mut a, start) = offset_start(40, None);
+    assert!(matches!(
+        a.start_reform(&start, true),
+        Err(ReformWriteError::OffsetBehind { bound: 41, .. })
+    ));
 }
