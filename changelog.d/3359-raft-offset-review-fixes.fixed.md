@@ -12,3 +12,8 @@
 - A purge, an append past the log's end, a snapshot install or an open that has no
   recorded end for an entry past the marker now fails with an error. These were debug
   assertions before, and a release build numbered the entry as one past its index (#3359).
+- A reader's committed or durable bound that falls below a Raft log's oldest entry now
+  stops at the oldest offset. It used the entry's index as an offset, which past the
+  marker could let a reader past records not yet committed (#3359).
+- A duplicate publish whose batch a snapshot install reset away answers at once. The
+  durable wait looked for an entry past the log's end and failed (#3359).

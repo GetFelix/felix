@@ -993,7 +993,19 @@ impl FrameStore {
         let Some(last) = target.checked_sub(1) else {
             return Ok(());
         };
-        let holding = self.index_at_offset(last)?;
+        // A reset that discarded every entry at or above the record leaves
+        // it below the log: a snapshot covers it, so nothing is owed.
+        let holding = self
+            .blocking(move |inner| {
+                let log = inner.log.read();
+                let holding = first_index_at(&log, last)?;
+                let below = holding >= log.next_index() && last < log.oldest_offset();
+                Ok((!below).then_some(holding))
+            })
+            .await?;
+        let Some(holding) = holding else {
+            return Ok(());
+        };
         self.sync_through(holding.next()).await
     }
 }
