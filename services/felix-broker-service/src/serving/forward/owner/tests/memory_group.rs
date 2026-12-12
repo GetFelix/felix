@@ -307,9 +307,14 @@ async fn a_forward_to_a_released_in_memory_shard_is_refused_unwritten() {
     );
 
     let answer = served.handler.apply(forwarded()).await;
+    // The typed moving code, so a forwarding front-end waits for the
+    // successor instead of retrying a broker that no longer holds the shard.
     assert!(
-        matches!(answer, InternalMessage::ForwardPublishError(_)),
-        "a forward to a released shard was not refused: {answer:?}"
+        matches!(
+            &answer,
+            InternalMessage::ForwardPublishError(err) if err.code == ErrorCode::Moving
+        ),
+        "a forward to a released shard was not refused as moving: {answer:?}"
     );
     let heard = tokio::time::timeout(Duration::from_millis(200), subscription.recv()).await;
     assert!(

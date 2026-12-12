@@ -382,6 +382,7 @@ impl ClientError {
                 Some(Internal::Unavailable) => {
                     Self::new(ErrorCode::ShardUnavailable, message).with_reason(reason::NOT_READY)
                 }
+                Some(Internal::Moving) => Self::unavailable(&Reason::Moving, message),
                 // The owner checks the client's own credential on a forward.
                 Some(Internal::Unauthorized) => Self::forbidden(message),
                 Some(Internal::StorageFailed) => Self::new(ErrorCode::Storage, message),

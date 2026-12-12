@@ -3,9 +3,9 @@
 //! The old owner releases the shard before the successor serves it, and a
 //! write that lands in between is refused as `moving` with nothing written.
 //! A `Client` publisher sees the refusal and sends again; an MQTT client has
-//! no redirect, so the broker waits the move out for it. Either way a
-//! message is acknowledged once, or refused without having been written, and
-//! the retry lands on the successor.
+//! no redirect, so the broker sends the write again itself until the routes
+//! name the successor. A refused message is not in the log, so the retry
+//! stores it once on the successor.
 //!
 //! Run with `cargo test -p felix-cluster --test routing in_memory_move::`.
 //! The harness runs a prebuilt `target/<profile>/felix-broker`; build it first
@@ -24,8 +24,7 @@ use tokio::sync::Mutex;
 
 const STREAM: &str = "plant";
 
-/// How a message ended: when it was acknowledged, and how many tries the
-/// refusals before it took.
+/// The messages acknowledged, with when, and how many sends were refused.
 #[derive(Default)]
 struct Log {
     acked: Mutex<Vec<(String, Instant)>>,
@@ -36,8 +35,9 @@ struct Log {
 /// stores none twice, over QUIC and over MQTT v5 QoS 1.** One publisher of
 /// each kind writes without a pause while the shard moves. A message is
 /// sent again only after a refusal, and the QUIC refusals must be ones the
-/// client may retry. Once the successor leads, a subscriber on it must hear
-/// every message acknowledged after it attached, each once.
+/// client may retry. Every node is subscribed from offset 0 before the move.
+/// Once the successor leads, a read of it from offset 0 must hold every
+/// acknowledged message exactly once and no message twice.
 #[serial]
 #[tokio::test]
 async fn publishes_through_a_planned_move_land_once_on_the_successor() {
@@ -76,50 +76,63 @@ async fn publishes_through_a_planned_move_land_once_on_the_successor() {
     let quic = Log::default();
     let mqtt = Log::default();
     let stop = AtomicBool::new(false);
+    // Held from offset 0 on every node, so the move happens under live readers.
+    let mut readers = Vec::new();
+    for id in cluster.node_ids() {
+        readers.push(
+            cluster
+                .replay_on(&id, STREAM)
+                .await
+                .expect("subscribe from 0"),
+        );
+    }
     let mover = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let successor = cluster.move_shard(STREAM).await.expect("the move");
         assert_ne!(successor, owner, "the shard did not leave {owner}");
-        let (_client, mut subscription) = cluster
-            .subscribe_on(&successor, STREAM)
-            .await
-            .expect("subscribe on the successor");
-        let attached = Instant::now();
         tokio::time::sleep(Duration::from_secs(2)).await;
         stop.store(true, Ordering::Release);
-        let mut heard = Vec::new();
-        while let Ok(Ok(Some(event))) =
-            tokio::time::timeout(Duration::from_secs(2), subscription.next_event()).await
-        {
-            heard.push(String::from_utf8_lossy(&event.payload).to_string());
-        }
-        (attached, heard)
+        successor
     };
-    let ((attached, heard), (), ()) = tokio::join!(
+    let (successor, (), ()) = tokio::join!(
         mover,
         through_quic(&cluster, &other, &stop, &quic),
         through_mqtt(&cluster, port_of[&other], &stop, &mqtt),
     );
 
-    let mut seen = HashMap::<&str, u32>::new();
-    for payload in &heard {
-        *seen.entry(payload).or_default() += 1;
+    let held = cluster
+        .whole_replay_on(
+            &successor,
+            STREAM,
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("read the successor from offset 0");
+    let mut seen = HashMap::<String, u32>::new();
+    for event in &held {
+        *seen
+            .entry(String::from_utf8_lossy(&event.payload).to_string())
+            .or_default() += 1;
     }
+    // A refused message was not written, so a retry stores it once.
     for (payload, count) in &seen {
-        assert_eq!(*count, 1, "{payload} reached the successor {count} times");
+        assert_eq!(
+            *count, 1,
+            "{payload} is in the successor's log {count} times"
+        );
     }
     for log in [&quic, &mqtt] {
         let acked = log.acked.lock().await;
         assert!(!acked.is_empty(), "nothing was acknowledged");
-        for (payload, at) in acked.iter().filter(|(_, at)| *at > attached) {
+        for (payload, _) in acked.iter() {
             assert!(
-                seen.contains_key(payload.as_str()),
-                "{payload} was acknowledged {:?} after the successor was \
-                 subscribed and never reached it",
-                at.duration_since(attached),
+                seen.contains_key(payload),
+                "{payload} was acknowledged and is missing from the successor's log",
             );
         }
     }
+    drop(readers);
     println!(
         "in-memory move: {} QUIC and {} MQTT acknowledged, {} and {} refused first",
         quic.acked.lock().await.len(),

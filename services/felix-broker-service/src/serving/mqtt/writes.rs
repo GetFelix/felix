@@ -67,7 +67,7 @@ struct Forwarding<P> {
 
 /// How long a batch waits out a shard that is moving to another broker, and
 /// the first pause before it dispatches again (doubling). An MQTT client has
-/// no redirect to follow, so the front-end retries for it.
+/// no redirect to follow, so the broker sends the write again for it.
 const MOVE_WAIT: Duration = Duration::from_secs(2);
 const MOVE_FIRST_PAUSE: Duration = Duration::from_millis(20);
 
@@ -361,7 +361,9 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     Some(reason) => reason,
                     None => {
                         let pause = MOVE_FIRST_PAUSE * 2u32.pow(moves.min(7));
-                        if moving_since.elapsed() + pause > MOVE_WAIT {
+                        let ends = moving_since + MOVE_WAIT;
+                        let ends = deadline.map_or(ends, |deadline| ends.min(deadline));
+                        if Instant::now() + pause > ends {
                             return Err(WriteError::Refused(Refusal::NotOwner));
                         }
                         tokio::time::sleep(pause).await;
@@ -441,7 +443,9 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 .await
             {
                 Ok(written) => turn = Some(written),
-                Err(CommitError::NotAppended { .. }) => return Sent::Refused(Refusal::NotOwner),
+                // Nothing was appended: the group closed or the lease lapsed
+                // under the write, as a release for a move does.
+                Err(CommitError::NotAppended { .. }) => return Sent::Moving,
                 // In the memory group but not acknowledged: the same sequence
                 // sent again is settled by whoever owns the shard then.
                 Err(_) => return Sent::Unanswered("memory_group_unanswered"),
@@ -682,6 +686,8 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     // failed: it may be in the log.
                     Some(ErrorCode::StorageFailed) => Sent::Unknown("write_failed"),
                     Some(ErrorCode::Unauthorized) => Sent::Refused(Refusal::NotAuthorized),
+                    // Released for a move before anything was written.
+                    Some(ErrorCode::Moving) => Sent::Moving,
                     // The leader a Raft member follows died or has not opened
                     // its term: nothing was written, and the group elects or
                     // opens a successor within about a lease, so it is waited

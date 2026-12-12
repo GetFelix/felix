@@ -505,8 +505,8 @@ async fn a_batch_for_an_in_memory_shard_without_a_group_is_refused() {
 
 /// **A write that meets a released shard is dispatched again until the routes
 /// name the successor**, then forwarded there once and acknowledged. An MQTT
-/// client cannot follow a redirect, and a `not_owner` refusal is final for
-/// it, so the front-end waits the move out.
+/// client cannot follow a redirect and treats `not_owner` as final, so the
+/// broker sends the write again itself.
 #[tokio::test]
 async fn a_write_to_a_shard_that_is_moving_is_sent_again_to_its_successor() {
     let owner = ScriptedOwner::new([ok()]);
@@ -564,4 +564,34 @@ async fn a_shard_that_stays_moving_is_refused_after_the_wait() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(owner.sent().is_empty());
     assert!(stored(&broker).await.is_empty());
+}
+
+/// **An owner that has released the shard answers a forward `Moving`; the
+/// write is dispatched again and lands on the successor.** The refusal comes
+/// before any write, so the retry cannot duplicate the batch.
+#[tokio::test]
+async fn a_forward_the_owner_refuses_as_moving_is_sent_again_to_the_successor() {
+    let owner = ScriptedOwner::new([refused(ErrorCode::Moving), ok()]);
+    let (writes, broker, _dir) = forwarding(&owner, Duration::from_secs(2)).await;
+
+    writes
+        .write(batch(0, 41, &["plant/a"]))
+        .await
+        .expect("the retry was acknowledged");
+
+    assert_eq!(owner.sent().len(), 2, "sent again after the moving refusal");
+    assert!(stored(&broker).await.is_empty(), "nothing written here");
+}
+
+/// An owner from before the moving code answers a plain `Unavailable`, which
+/// stays a `not_owner` refusal for the client.
+#[tokio::test]
+async fn a_plain_unavailable_from_the_owner_is_not_waited_out_as_a_move() {
+    let owner =
+        ScriptedOwner::new(std::iter::repeat_with(|| refused(ErrorCode::Unavailable)).take(64));
+    let (writes, _broker, _dir) = forwarding(&owner, Duration::from_millis(300)).await;
+
+    let result = writes.write(batch(0, 41, &["plant/a"])).await;
+
+    assert_eq!(result, Err(WriteError::Refused(Refusal::NotOwner)));
 }
