@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797105297941,
+  "lastUpdate": 1797112984017,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85124,6 +85124,58 @@ window.BENCHMARK_DATA = {
             "range": "20183.18",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1196198.93\nmean: 1198014.08\nstdev: 20183.18\ncv: 1.68%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bcf3a3783ade492307ed226b584a4a186cd77e0a",
+          "message": "raft: reserved and epoch files carry offsets (#3359 step 5, slice 2) (#3815)\n\n* raft: keep the committed next offset beside the offset floor (#3359 step 5, slice 1)\n\nA leader's floor report now carries the offset after its committed entry,\nread from its log. The control plane keeps the highest one per incarnation\nacross epochs (`raft_floor.next_offset`, metadata level 60) and the\nbroker's copy of the floor carries it. Below level 60 the store leaves the\nfield out, so the floor keeps none; a missing value reads as one past its\nindex or `offset_floor`, which covers the true next offset while every\nentry holds at most one record.\n\nNothing reads it yet: re-forms still start from the index floor. The\nlater slices of step 5 move the re-form and restore bounds to offsets.\n\nSpec-Unaffected: records a value no re-form or restore reads yet; the\nmodelled start rule is unchanged.\n\n* raft: read a floor's next offset only for the groups a report carries\n\nReview follow-ups on the committed next offset. The floor tick read the\noffset after every led group's committed entry on every tick, idle and\nalready-taken groups included, which can read the log on the async thread.\nThe runtime now answers `offset_after` for one group, and the floor batch\nasks it only for the groups it is about to send.\n\nA runtime test checks the offset past the offset-rule marker, where the\nmarker and blanks take none, comes from the log rather than the index. The\nfloor doc no longer says a re-form reads `next_offset`: nothing does yet.\n\nSpec-Unaffected: when a value is read for a report, not what it is or who\nreads it.\n\n* raft: keep offsets in raft-reserved and raft-epoch (#3359 step 5, slice 2)\n\n`raft-reserved` is version 2: the reserved index and a next offset below\nwhich every offset of those entries lies. A version 1 file reads as index\n+ 1, an upper bound while no entry holds more than one record. A raise\ntakes its offset bound from the index for now and lowers neither number; a\nstart reserves below the epoch's first offset; a rotation carries the\nhighest of each number, and reclaim holds a kept copy uncovered in either.\n\n`EpochBase` gains an optional first offset and lost range end. `raft-epoch`\nis version 2 when any base records one and stays version 1, byte for byte,\notherwise. A re-form plan records the first offset (its first index, so no\noffset given out changes) and the lost end (the control plane's committed\nnext offset, capped at the first offset). The control plane keeps both on\n`RaftEpochBase` from metadata level 61 and strips them from a start below\nit. Bases match between a copy and the record by base and first index\nonly, so a copy started below level 61 is not refused.\n\n`SurveyStep::Planned` boxes its plan, which grew past clippy's variant size\nlimit. Citations into shards/raft.rs moved with the previous commit.\n\nSpec-Unaffected: stores the offsets beside the indexes; every re-form,\nrestore and reservation bound still reads the index, so no modelled start\nor offset changes.\n\n* storage: compare epoch bases without offsets in fresh-epoch checks; bound lost_end below; note raft-reserved has no downgrade\n\nSpec-Unaffected: copy-side epoch comparison and format validation, no modelled behaviour\n\n* Merge origin/main into storage/raft-reform-offsets-3359s5b\n\nSpec-Unaffected: merge of main; no modelled behaviour changed",
+          "timestamp": "2026-12-12T21:55:23Z",
+          "tree_id": "8950c44247f3cea45ab6cdccac5df552b85c0ac2",
+          "url": "https://github.com/GetFelix/felix/commit/bcf3a3783ade492307ed226b584a4a186cd77e0a"
+        },
+        "date": 1797112983286,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 641640.67,
+            "range": "46449.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 641640.67\nmean: 666816.38\nstdev: 46449.34\ncv: 6.97%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 641640.67,
+            "range": "46449.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 641640.67\nmean: 666816.38\nstdev: 46449.34\ncv: 6.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 156195.73,
+            "range": "2017.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 156195.73\nmean: 155817.84\nstdev: 2017.08\ncv: 1.29%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1561957.33,
+            "range": "20170.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1561957.33\nmean: 1558178.44\nstdev: 20170.84\ncv: 1.29%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
