@@ -4000,7 +4000,9 @@ compiler keeps apart from a record offset, `offsets_taken` and
 `one_per_entry`, the identity that holds only below the marker. A caller
 with a log asks the log; `one_per_entry` is for a record log, a group's
 first entries, and the fallback when neither a log nor a snapshot can say
-where an entry ends.
+where an entry ends. Past the marker there is no fallback: a purge, an
+append past the log's end, a snapshot install or a member's open that finds
+no end for an entry fails with an error.
 
 - **Who proposes it.** A leader of a stream shard whose term is open, on
   its timer check, while its applied log holds no marker

@@ -188,13 +188,17 @@ impl StreamSnapshot {
         })
     }
 
-    /// The offset after the snapshot's last entry at `index`.
-    pub(crate) fn end_after(&self, index: u64) -> u64 {
-        // FLSW always carries its end: one past the index holds only below
-        // the marker.
-        debug_assert!(self.next_offset.is_some() || !self.switched);
-        self.next_offset
-            .unwrap_or_else(|| super::commit::end_without_marker(Index::new(index)))
+    /// The offset after the snapshot's last entry at `index`. One past the
+    /// index holds only below the offset-rule marker, so a switched snapshot
+    /// that carries no end is refused rather than read that way.
+    pub(crate) fn end_after(&self, index: u64) -> io::Result<u64> {
+        match self.next_offset {
+            Some(end) => Ok(end),
+            None if self.switched => Err(invalid(format!(
+                "a stream snapshot at entry {index} is past the offset-rule marker and carries no end"
+            ))),
+            None => Ok(super::commit::end_without_marker(Index::new(index))),
+        }
     }
 
     /// Refused when the data is not one of the layouts above: a member that

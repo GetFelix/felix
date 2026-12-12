@@ -1017,3 +1017,36 @@ async fn a_read_by_offset_past_the_marker_holds_only_entries_that_take_one() {
     assert!(at(4).await.expect("read at the tail").records.is_empty());
     store.close().await.expect("close");
 }
+
+/// **A purge past the log's end, past the marker, with no snapshot ending
+/// there is refused.** Nothing says where that entry ends, and one past its
+/// index holds only below the marker.
+#[tokio::test]
+async fn a_purge_past_the_end_past_the_marker_with_no_end_is_refused() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(
+        &mut raft,
+        &[
+            normal(1, 1, "a"),
+            normal(1, 2, "rule"),
+            blank(2, 3),
+            normal(2, 4, "b"),
+        ],
+    )
+    .await;
+    raft.purge(log_id(2, 4))
+        .await
+        .expect("purge through the end");
+    let refused = raft
+        .purge(log_id(2, 9))
+        .await
+        .expect_err("refused")
+        .to_string();
+    // A refusal, not a debug assertion caught as a panic.
+    assert!(
+        refused.contains("offset-rule marker") && !refused.contains("panicked"),
+        "{refused}"
+    );
+    raft.frame_store().close().await.expect("close");
+}

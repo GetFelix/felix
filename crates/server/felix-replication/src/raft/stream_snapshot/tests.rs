@@ -102,13 +102,25 @@ fn an_older_snapshot_ends_one_past_its_last_index() {
         .encode();
         let read = StreamSnapshot::decode(&old).expect("decoded");
         assert_eq!(read.next_offset, None);
-        assert_eq!(read.end_after(9), 10);
+        assert_eq!(read.end_after(9).expect("end"), 10);
     }
     let new = StreamSnapshot {
         next_offset: Some(31),
         ..StreamSnapshot::default()
     };
-    assert_eq!(new.end_after(9), 31);
+    assert_eq!(new.end_after(9).expect("end"), 31);
+}
+
+/// **A switched snapshot with no end is refused, not read as one past its
+/// index.** Past the offset-rule marker an index is no offset, so a guessed
+/// end would set this member's offsets apart from the others'.
+#[test]
+fn a_switched_snapshot_without_an_end_is_refused() {
+    let broken = StreamSnapshot {
+        switched: true,
+        ..StreamSnapshot::default()
+    };
+    assert!(broken.end_after(9).is_err());
 }
 
 /// Every combination of carried state loads back as it was built.
