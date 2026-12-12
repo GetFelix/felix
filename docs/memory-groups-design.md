@@ -64,7 +64,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1022` `durable_rf`,
 `shards/raft.rs:1041` `Durable`), and `take` skips it
 (`shards/raft.rs:1690` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1111` `in_memory`), and anything left after
+shard left (`shards/routing.rs:970` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
@@ -117,14 +117,14 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
-(`shards/routing.rs:219` `require_lease`). The lease is bound to the
+(`shards/routing.rs:210` `require_lease`). The lease is bound to the
 ingress router at startup (`felix-broker-service/src/node.rs:283` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
 (`shards/lifecycle.rs:90` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
-(`publish/route.rs:139` `looks_valid`), or wait when it is about to run
+(`publish/route.rs:137` `looks_valid`), or wait when it is about to run
 out (`handlers/publish.rs:248` `must_wait_for_write`). Reads are refused on a
 lapse (`handlers/redirect.rs:195` `lease_valid`).
 
@@ -141,7 +141,7 @@ one is seeded from the restore incarnation and the change sequence
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
 | `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
-| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:137-138` `reader_and_log`, `serving/group_ops.rs:715` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
+| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:141` `on_raft`) and group ops (`serving/group_ops.rs:137-138` `reader_and_log`, `serving/group_ops.rs:715` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
 | `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2358` `head`, `shards/raft.rs:2376` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |

@@ -121,7 +121,7 @@ wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answe
 - MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
 - Atomic commits: `serving/commit_ops.rs:429` `check_acknowledgeable`
-- Forwarded writes: `serving/forward/owner.rs:281` `check_acknowledgeable`
+- Forwarded writes: `serving/forward/owner.rs:272` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
 `RaftShard::admit_local_ack` (`raft/engine.rs:187` `admit_local_ack`) says the lease holds;
@@ -1295,7 +1295,7 @@ different points after a failover.
    lease does. It is still there as a second gate. It is the time since the
    broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
    write is refused with `LeaseLapsed` when it has lapsed
-   (`shards/routing.rs:212` `lease_valid`). A read on a Raft shard
+   (`shards/routing.rs:203` `lease_valid`). A read on a Raft shard
    does not use it: the read bound is the commit index, and a state read
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard

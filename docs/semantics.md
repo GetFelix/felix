@@ -314,10 +314,10 @@ subscribers, so sent again it can reach a subscriber twice.
 
 What follows is what a client sees when an in-memory shard changes owner.
 
-- **A publish in the gap is refused, not written.** One that arrives between
+- **A publish in the gap is refused and retried.** One that arrives between
   the release and the new owner taking over is refused as `shard_unavailable`
-  / `moving`, which a client retries; once the routes name the new owner the
-  retry goes there. Consumer-group operations are redirected to the new owner
+  / `moving` with nothing written. Once the routes name the new owner, the
+  client's retry goes there. Consumer-group operations are redirected to the new owner
   once it is named, which `Client`'s group calls (and the Python, TypeScript,
   C and C# clients') follow.
 - **Subscriptions follow.** The old owner ends each after the writes in

@@ -716,7 +716,7 @@ In a clustered deployment:
 A drain or a rebalance moves a shard off a live broker. It is not a failure,
 and clients see less of it than of one:
 
-- **A publish during a hand-over is retried, not lost.** A durable shard's
+- **A publish during a hand-over is retried.** A durable shard's
   group hands leadership to the new owner; a publish that meets the gap is
   refused as retryable, and a `Client` retries it. Cache and counter
   operations behave the same. Consumer-group operations are redirected to the
