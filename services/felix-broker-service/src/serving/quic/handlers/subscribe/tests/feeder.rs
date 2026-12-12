@@ -974,6 +974,75 @@ async fn lane_feeder_reports_a_lag_over_a_shard_move() -> Result<()> {
     Ok(())
 }
 
+/// An in-memory stream whose subscriber queue holds one batch, and a
+/// subscription on it that ends at its first drop, with three publishes made:
+/// the first queued, the other two dropped.
+async fn lossy_subscription() -> Result<(
+    Broker,
+    felix_broker::SubscriptionReceiver,
+    felix_broker::SubscriptionGuard,
+)> {
+    let broker = Broker::new(EphemeralCache::new().into()).with_topic_capacity(1)?;
+    broker.register_tenant("t1").await?;
+    broker.register_namespace("t1", "default").await?;
+    broker
+        .register_stream(
+            "t1",
+            "default",
+            "orders",
+            felix_broker::StreamMetadata::default(),
+        )
+        .await?;
+    let (mut event_rx, guard) = broker
+        .subscribe("t1", "default", "orders", 0)
+        .await?
+        .into_parts();
+    event_rx.end_on_loss();
+    for _ in 0..3 {
+        publish(&broker).await?;
+    }
+    Ok((broker, event_rx, guard))
+}
+
+/// **An in-memory subscription that drops records ends with
+/// `subscription_dropped`**, after what was queued before the drop. Before,
+/// the feeder carried on and the client never knew its view had a hole.
+#[tokio::test]
+async fn lane_feeder_ends_a_lossy_in_memory_subscription_with_subscription_dropped() -> Result<()> {
+    let (_broker, event_rx, _guard) = lossy_subscription().await?;
+
+    let (delivered, last) = feed_to_the_end(event_rx).await?;
+    assert_eq!(delivered, 1);
+    assert_eq!(last, Message::SubscriptionDropped { subscription_id: 1 });
+    Ok(())
+}
+
+/// A loss outranks a shard move, as a lag does: following the move would
+/// carry on at the new owner's tail as if nothing were missing.
+#[tokio::test]
+async fn lane_feeder_reports_a_loss_over_a_shard_move() -> Result<()> {
+    let (broker, event_rx, _guard) = lossy_subscription().await?;
+    let ended = broker
+        .end_subscriptions(
+            "t1",
+            "default",
+            "orders",
+            0,
+            Some(felix_broker::ShardHandoff {
+                node_id: Some("b".to_string()),
+                addr: None,
+                generation: 2,
+            }),
+        )
+        .await;
+    assert_eq!(ended, 1);
+
+    let (delivered, last) = feed_to_the_end(event_rx).await?;
+    assert_eq!(delivered, 1);
+    assert_eq!(last, Message::SubscriptionDropped { subscription_id: 1 });
+    Ok(())
+}
+
 /// **A feeder that starts already revoked sends nothing it had queued**, only
 /// the refusal. A replay can hand over with the revoke already landed and
 /// live batches waiting. Repeated because the race it guards was a coin flip.
@@ -1190,6 +1259,141 @@ async fn writer_drops_resume_from_the_feeders_offsets() -> Result<()> {
             subscription_id: 1,
             resume_from: 2,
         }
+    );
+    tokio::time::timeout(Duration::from_secs(2), feeder).await??;
+
+    drop(tx);
+    writer.await?;
+    let _ = crate::observability::timings::take_samples();
+    Ok(())
+}
+
+/// **A drop by the connection's writer ends an in-memory subscription with
+/// `subscription_dropped`.** The writer sheds frames the queue already
+/// accepted; before, on a stream without offsets that went unrecorded and the
+/// subscription carried on.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_writer_drop_ends_an_in_memory_subscription_with_subscription_dropped() -> Result<()> {
+    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
+    broker.register_tenant("t1").await?;
+    broker.register_namespace("t1", "default").await?;
+    broker
+        .register_stream(
+            "t1",
+            "default",
+            "orders",
+            felix_broker::StreamMetadata::default(),
+        )
+        .await?;
+    let (mut event_rx, guard) = broker
+        .subscribe("t1", "default", "orders", 0)
+        .await?
+        .into_parts();
+    event_rx.end_on_loss();
+    let batch: Vec<Bytes> = (0..3).map(|_| make_payload(b"event")).collect();
+    broker
+        .publish_batch("t1", "default", "orders", 0, &batch)
+        .await?;
+    publish(&broker).await?;
+    publish(&broker).await?;
+
+    let (manager, mut lane_rx) = capture_lane();
+    let config = EventWriterConfig {
+        subscription_id: 1,
+        max_events: 2,
+        max_bytes: 64 * 1024,
+        flush_delay: Duration::ZERO,
+        single_event_mode: false,
+        end: None,
+        flush_max_items: 64,
+        flush_max_delay: Duration::from_micros(200),
+        max_bytes_per_write: 256 * 1024,
+        publisher_enabled: false,
+        timestamps_enabled: false,
+        headers_enabled: false,
+    };
+    let feeder = tokio::spawn(run_lane_feeder(
+        event_rx,
+        Arc::downgrade(&manager),
+        0,
+        None,
+        config,
+        IdentityLimits::unlimited(),
+        TenantDelivery::for_tenant("t1"),
+        None,
+    ));
+
+    let mut frames = Vec::new();
+    let mut seen = Vec::new();
+    while seen.iter().map(|(_, count)| count).sum::<usize>() < 5 {
+        match tokio::time::timeout(Duration::from_secs(2), lane_rx.recv())
+            .await?
+            .expect("lane open")
+        {
+            LaneCommand::Delivery {
+                subscriber_id,
+                frame,
+                item_count,
+                base_offset,
+                first_enqueued_at,
+                enqueue_at,
+                held,
+            } => {
+                seen.push((base_offset, item_count));
+                frames.push(ConnectionCommand::Delivery {
+                    subscriber_id,
+                    frame,
+                    item_count,
+                    base_offset,
+                    first_enqueued_at,
+                    enqueue_at,
+                    held,
+                });
+            }
+            other => panic!("unexpected lane command: {other:?}"),
+        }
+    }
+    assert_eq!(seen, [(None, 2), (None, 1), (None, 2)]);
+
+    // A writer holding one frame keeps the first and drops the rest. There is
+    // no offset to resume from, so the subscription ends on the loss.
+    let (connection, _client_conn) = super::connection_writer::quic_pair().await?;
+    let connection_id = connection.info().id.0;
+    let (tx, command_rx) = mpsc::channel(64);
+    tx.send(ConnectionCommand::Register {
+        subscriber_id: 1,
+        connection: connection.clone(),
+        connection_id: Some(connection_id),
+        event_send: connection.open_uni().await?,
+        guard,
+    })
+    .await?;
+    for frame in frames {
+        tx.send(frame).await?;
+    }
+    let writer_config = super::super::writer::ConnectionWriterConfig {
+        max_bytes_per_write: 64 * 1024,
+        max_queued_per_subscriber: 1,
+        block: false,
+    };
+    let writer = tokio::spawn(run_connection_writer(
+        connection_id,
+        command_rx,
+        writer_config,
+    ));
+
+    let LaneCommand::Unregister { last, .. } =
+        tokio::time::timeout(Duration::from_secs(2), lane_rx.recv())
+            .await?
+            .expect("lane open")
+    else {
+        panic!("expected the unregister");
+    };
+    let last = last.expect("a last frame");
+    assert_eq!(
+        Message::decode(felix_wire::Frame::decode(last)?)?,
+        Message::SubscriptionDropped { subscription_id: 1 }
     );
     tokio::time::timeout(Duration::from_secs(2), feeder).await??;
 

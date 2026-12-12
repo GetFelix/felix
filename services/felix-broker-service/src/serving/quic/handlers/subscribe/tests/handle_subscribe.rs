@@ -58,6 +58,7 @@ async fn handle_subscribe_message_sends_event_stream_binary_batch() -> Result<()
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
+            0,
             None,
         )
         .await?;
@@ -167,6 +168,7 @@ async fn handle_subscribe_message_errors_when_stream_missing() -> Result<()> {
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
+            0,
             None,
         )
         .await
@@ -249,6 +251,7 @@ async fn handle_subscribe_message_batches_by_bytes() -> Result<()> {
             None,
             None,
             felix_wire::ORIGINAL_V1_FLAGS,
+            0,
             0,
             0,
             None,
@@ -375,6 +378,7 @@ async fn handle_subscribe_message_hashed_pool_with_generated_id() -> Result<()> 
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
+            0,
             None,
         )
         .await
@@ -479,6 +483,7 @@ async fn handle_subscribe_message_open_uni_failure_sends_error_ack() -> Result<(
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
+            0,
             None,
         )
         .await
@@ -562,6 +567,7 @@ async fn frames_of_a_moved_subscription() -> Result<Vec<bytes::Bytes>> {
             felix_wire::CLIENT_BASELINE_FLAGS,
             0,
             felix_wire::CLIENT_BASELINE_FEATURES,
+            0,
             None,
         )
         .await?;
@@ -734,6 +740,7 @@ async fn frames_across_generation_starts(
             peer_flags,
             0,
             0,
+            0,
             None,
         )
         .await?;
@@ -892,6 +899,7 @@ async fn subscribe_after_admission(
             None,
             None,
             felix_wire::ORIGINAL_V1_FLAGS,
+            0,
             0,
             0,
             None,
@@ -1128,6 +1136,7 @@ async fn cut_mid_replay(end: Option<u64>, records: u64, cut: Cut) -> Result<CutR
             felix_wire::FLAG_EVENT_BATCH_OFFSETS,
             0,
             felix_wire::FEATURE_ERROR_CODES,
+            0,
             Some(&owner),
         )
         .await?;
@@ -1455,6 +1464,7 @@ async fn serve_one_subscribe(
             felix_wire::FLAG_EVENT_BATCH_OFFSETS,
             0,
             felix_wire::FEATURE_ERROR_CODES,
+            0,
             None,
         )
         .await?;
@@ -1721,6 +1731,7 @@ mod on_raft {
                 None,
                 None,
                 felix_wire::ORIGINAL_V1_FLAGS,
+                0,
                 0,
                 0,
                 None,

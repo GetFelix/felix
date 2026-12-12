@@ -29,10 +29,12 @@ first.
   costs a consumer that holds a local copy of state. Both demos run an ephemeral
   stream that drops on overflow; a durable stream replays by offset and a queue
   redelivers, so this is a cost you opt into, not Felix's delivery model.
-- A stalled consumer recovers and everything settles, yet it stays permanently
-  wrong about most of the keyspace, with no signal that it is.
-- It shows what dropping costs, which is the case for choosing a durable
-  stream or a queue when a consumer keeps derived state.
+- A stalled consumer has changes dropped and its copy goes wrong for much of
+  the keyspace. Its subscription ends with `SubscriptionDropped`, so it
+  reloads from the source of record and ends up correct.
+- It shows what dropping costs and how a consumer pays it, which is the case
+  for a durable stream or a log-backed cache when a consumer keeps derived
+  state and has nowhere to reload from.
 - See [Local State Divergence](/demos/state-divergence/).
 
 ```bash

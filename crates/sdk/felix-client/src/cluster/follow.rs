@@ -45,7 +45,10 @@ const FOLLOW_DEADLINE: Duration = Duration::from_secs(30);
 ///
 /// A subscription that fell behind and had records dropped
 /// ([`crate::SubscriptionLagged`]) resubscribes after its last event, which
-/// replays the dropped records from the log.
+/// replays the dropped records from the log. On an in-memory stream there is
+/// no log to replay from, so a drop ends the subscription with
+/// [`crate::SubscriptionDropped`] rather than resuming at the tail and hiding
+/// the hole.
 ///
 /// A lost connection is followed the same way when there is an offset to
 /// resume from: the last one delivered plus one, or where the subscription

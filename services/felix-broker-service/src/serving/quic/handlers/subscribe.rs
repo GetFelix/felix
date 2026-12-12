@@ -112,6 +112,10 @@ pub(crate) async fn handle_subscribe_message(
     // only when this carries `EXT_RECORD_HEADERS`.
     peer_flags_ext: u32,
     peer_features: u32,
+    // The extended feature bits negotiated at auth. An in-memory subscription
+    // ends loudly at its first drop only when this carries
+    // `FEATURE_SUBSCRIPTION_DROPPED`.
+    peer_features_hi: u32,
     owner: Option<&crate::serving::auth::AuthContext>,
 ) -> Result<bool> {
     let principal = owner.map(|auth| auth.subject.clone());
@@ -589,6 +593,12 @@ pub(crate) async fn handle_subscribe_message(
             event_rx.end_at(end);
         }
         event_rx.end_on_lag();
+        // A client that can't be told keeps the old behavior: the drop goes
+        // unseen and the subscription carries on.
+        if felix_wire::supports_feature(peer_features_hi, felix_wire::FEATURE_SUBSCRIPTION_DROPPED)
+        {
+            event_rx.end_on_loss();
+        }
         if manager
             .enqueue(
                 lane_idx,

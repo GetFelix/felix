@@ -490,7 +490,8 @@ fn publish_width_is_the_third_extended_bit() {
                 | crate::FEATURE_PUBLISH_ANSWER_ON_COMPLETION
                 | crate::FEATURE_SUBSCRIBE_END
                 | crate::FEATURE_ACK_DURABILITY
-                | crate::FEATURE_LEADER_CLAIMS),
+                | crate::FEATURE_LEADER_CLAIMS
+                | crate::FEATURE_SUBSCRIPTION_DROPPED),
         crate::FEATURE_INSPECT | crate::FEATURE_STREAM_DELETED | crate::FEATURE_PUBLISH_WIDTH
     );
     assert_eq!(
@@ -528,6 +529,7 @@ fn head_trim_is_the_fifth_extended_bit() {
             | crate::FEATURE_SUBSCRIBE_END
             | crate::FEATURE_ACK_DURABILITY
             | crate::FEATURE_LEADER_CLAIMS
+            | crate::FEATURE_SUBSCRIPTION_DROPPED
     );
     assert_eq!(
         crate::answer_features(crate::KNOWN_FEATURES, crate::FEATURE_HEAD_TRIM, 0),
@@ -604,5 +606,25 @@ fn leader_claims_is_the_tenth_extended_bit() {
     assert_eq!(
         crate::answer_features(crate::KNOWN_FEATURES, crate::FEATURE_LEADER_CLAIMS, 0),
         (crate::KNOWN_FEATURES, None)
+    );
+}
+
+/// Reporting a drop on an in-memory stream is the eleventh extended bit. It
+/// stays out of the client baseline, so a 0.8 client is still let in and
+/// keeps a subscription that carries on past a drop.
+#[test]
+fn subscription_dropped_is_the_eleventh_extended_bit() {
+    assert_eq!(crate::FEATURE_SUBSCRIPTION_DROPPED, 0x0000_0400);
+    assert_ne!(
+        crate::KNOWN_FEATURES_HI & crate::FEATURE_SUBSCRIPTION_DROPPED,
+        0
+    );
+    assert_eq!(
+        crate::CLIENT_BASELINE_FEATURES_HI & crate::FEATURE_SUBSCRIPTION_DROPPED,
+        0
+    );
+    assert_eq!(
+        crate::BROKER_BASELINE_FEATURES_HI & crate::FEATURE_SUBSCRIPTION_DROPPED,
+        0
     );
 }

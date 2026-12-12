@@ -310,7 +310,8 @@ owner delivers everything it committed, then ends the subscription with a
 follows the shard on its own: `next_event` resubscribes on the new owner
 and carries on. On a durable stream it resumes at
 `max(last delivered offset + 1, resume_from)`, so nothing is repeated or
-skipped. An in-memory stream resumes at the new owner's tail. `moves()` counts
+skipped. An in-memory stream resumes at the new owner's tail, unless the
+subscription dropped records first, which ends it with `SubscriptionDropped`. `moves()` counts
 how often it followed, and `client()` is the connection it is on now.
 
 A `Connection` subscription ends instead, and tells you why:
@@ -367,9 +368,19 @@ let subscription = client
 ```
 
 `ClusterSubscription` does this itself, so a slow reader catches up from the
-log instead of losing records. An in-memory stream has no offsets, so it keeps
-dropping as before. `felix_client_sub_queue_dropped_total` and
-`felix_client_sub_dispatch_dropped_total` count those drops.
+log instead of losing records.
+
+An in-memory stream has no offsets and no log to catch up from, so a drop
+ends its subscription with a `SubscriptionDropped` error instead, after the
+events queued before the drop. `ClusterSubscription` returns it too, since
+resuming at the tail would hide the gap. If you keep state from the stream,
+rebuild it from its source before you subscribe again; if you only want
+recent values, subscribe again. For state that has to survive a slow reader,
+use a durable stream or a log-backed cache. The broker reports its own drops
+this way only from a version that advertises `FEATURE_SUBSCRIPTION_DROPPED`;
+an older broker keeps the subscription going, and only drops in the client's
+own queue end it. `felix_client_sub_queue_dropped_total` and
+`felix_client_sub_dispatch_dropped_total` count the client's drops.
 
 ### Multiple Subscriptions
 

@@ -776,8 +776,9 @@ may admit (the lease holds and no release has been read). Once step 5 fans
 out from the group's apply, it is applied and fanned out in log order. Until
 then the broker appends to the ring after the group answers, so ring order
 and group order can differ between lanes. Three things lose an acknowledged record, all as
-today: the owner dies or restarts; the subscriber's queue overflows (dropped
-silently, as documented); or the owner's lease lapses, or a release arrives,
+today: the owner dies or restarts; the subscriber's queue overflows (which ends
+the subscription with `subscription_dropped` for a client that offered it, see
+`docs/state-sync-design.md`); or the owner's lease lapses, or a release arrives,
 after the answer and before the fanout reached a subscriber, which ends that
 subscription with the reason. An in-memory stream's answer comes before the
 write unless `FELIX_ACK_ON_COMMIT` is on, and can be for a write that is then refused.
@@ -947,6 +948,9 @@ Still open:
 1. **Expose offsets on in-memory streams later?** A memory group has indexes
    now, and with a group identity on the wire a subscriber could detect drops.
    Recommendation: not in this work; the wire stays byte-identical, and it is
-   a separate feature with its own negotiated bit.
+   a separate feature with its own negotiated bit. Drops are now visible
+   without offsets: an in-memory subscription ends at its first drop with
+   `subscription_dropped` (`docs/state-sync-design.md`), which leaves only
+   resuming within the ring for this question.
 
 No diagram is included; the steps above are linear.

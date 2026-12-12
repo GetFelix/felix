@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_broker::{Broker, StreamMetadata, SubQueuePolicy};
-use felix_client::{ClientConfig, ClientSubQueuePolicy, Connection};
+use felix_client::{ClientConfig, ClientSubQueuePolicy, Connection, SubscriptionDropped};
 use felix_storage::EphemeralCache;
 use felix_transport::{QuicServer, TransportConfig};
 use felix_wire::AckMode;
@@ -501,6 +501,19 @@ where
                                 window.push(latency);
                             }
                         }
+                    }
+                    // Events were dropped for this consumer. The stream is
+                    // in-memory, so there is no offset to resume from; a
+                    // dashboard only wants recent values, so it subscribes
+                    // again and the gap shows in the sequence numbers.
+                    Ok(Err(err)) if err.downcast_ref::<SubscriptionDropped>().is_some() => {
+                        subscription = match client.subscribe(TENANT, NAMESPACE, STREAM).await {
+                            Ok(sub) => sub,
+                            Err(err) => {
+                                eprintln!("resubscribe failed: {err}");
+                                break;
+                            }
+                        };
                     }
                     Ok(Ok(None)) | Ok(Err(_)) => break,
                     Err(_) => {}

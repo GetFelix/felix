@@ -222,6 +222,8 @@ Under the default a publisher never waits on a subscriber. So one
 stalled consumer cannot degrade the rest, and a subscriber can
 miss records. On a durable stream its subscription ends with
 `subscription_lagged` at the first dropped batch, and it resumes from the log.
+On an in-memory stream it ends with `subscription_dropped`: there is nothing
+to resume from, but the subscriber knows it missed records.
 
 Under `block`, a batch reaches every subscriber with room before the publish
 waits on the full ones. The next batch on the shard waits behind it, though,
@@ -246,8 +248,8 @@ queue that holds them, which is what each of those queues is keeping alive. A
 batch larger than the bound still goes into an empty queue, so an oversize
 record waits for the queue to drain instead of never being delivered. A drop
 caused by the byte bound is the same drop as one caused by the count: the same
-offset gap, the same `subscription_lagged` on a durable stream, the same
-counters, plus `felix_sub_queue_byte_dropped_total`.
+offset gap, the same `subscription_lagged` on a durable stream or
+`subscription_dropped` on an in-memory one, the same counters, plus `felix_sub_queue_byte_dropped_total`.
 
 The subscriber bound counts what waits in the broker queue, and lets a batch
 go once the subscription's feeder has handed its frame to the writer lanes.
@@ -330,7 +332,9 @@ recoverable: delivered events carry log offsets, so a gap in offsets is a drop
 (less any `skipped_before` the event reports, for the generation-start records a
 new leader writes), and the subscriber can resume from the offset it last
 saw. On an
-ephemeral stream there is nothing to resume from.
+in-memory stream there is nothing to resume from, but the loss is still
+detected: the subscription ends with `subscription_dropped` at its first drop,
+for a client that offered `FEATURE_SUBSCRIPTION_DROPPED`.
 
 If you need redelivery rather than detection, use a **consumer group**: it
 acknowledges each record and hands back anything unanswered once the visibility

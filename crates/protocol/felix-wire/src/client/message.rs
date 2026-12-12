@@ -610,6 +610,18 @@ pub enum Message {
         /// it received none.
         resume_from: u64,
     },
+    /// Last message on the event stream of an in-memory stream subscription
+    /// that had records dropped, by its queue on the broker or by the
+    /// connection's write queue for it. The broker finishes the stream after
+    /// it. Nothing published after the first dropped record was sent.
+    ///
+    /// There is no offset to resume from: an in-memory stream has none. A
+    /// subscriber that keeps state built from the stream knows that state is
+    /// now incomplete, and rebuilds it before it resubscribes at the tail.
+    ///
+    /// Sent only to a client that offered `FEATURE_SUBSCRIPTION_DROPPED`; any
+    /// other client keeps its subscription, and the drop goes unseen.
+    SubscriptionDropped { subscription_id: u64 },
     /// Last message on the event stream of a subscription that reached the
     /// `end` it asked for. The broker finishes the stream after it. Every
     /// record below `end` was delivered or holds no event.

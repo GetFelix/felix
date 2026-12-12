@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use felix_client::{
     Client, ClusterSubscription, Event, NotLeaderError, ShardEvent, ShardedSubscription,
-    Subscription,
+    Subscription, SubscriptionDropped,
 };
 use tokio::task::JoinSet;
 
@@ -54,19 +54,16 @@ enum Item {
     ShardLost,
     Other,
     Ended,
+    /// An in-memory stream subscription had records dropped and was ended,
+    /// since there is no offset to resume from.
+    Dropped,
 }
 
 impl Feed {
     async fn next(&mut self) -> Result<Item> {
         match self {
-            Feed::One(sub) => Ok(match sub.next_event().await? {
-                Some(event) => Item::Record(0, event),
-                None => Item::Ended,
-            }),
-            Feed::Direct(sub) => Ok(match sub.next_event().await? {
-                Some(event) => Item::Record(0, event),
-                None => Item::Ended,
-            }),
+            Feed::One(sub) => single(sub.next_event().await),
+            Feed::Direct(sub) => single(sub.next_event().await),
             Feed::All(sub) => Ok(match sub.next().await {
                 Some(ShardEvent::Record { shard, event }) => Item::Record(shard, event),
                 Some(ShardEvent::ShardLost { .. }) => Item::ShardLost,
@@ -74,6 +71,20 @@ impl Feed {
                 None => Item::Ended,
             }),
         }
+    }
+}
+
+/// One shard's next event as an [`Item`]. A drop on an in-memory stream
+/// ends the subscription with [`SubscriptionDropped`]; that is a result of the
+/// run, not a failure of it.
+fn single(next: Result<Option<Event>>) -> Result<Item> {
+    match next {
+        Ok(Some(event)) => Ok(Item::Record(0, event)),
+        Ok(None) => Ok(Item::Ended),
+        Err(err) if err.chain().any(|cause| cause.is::<SubscriptionDropped>()) => {
+            Ok(Item::Dropped)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -92,6 +103,8 @@ struct Tally {
     ahead_of_clock: u64,
     latency: Reservoir,
     ended_early: bool,
+    /// Ended because records were dropped (an in-memory stream).
+    dropped: bool,
 }
 
 /// Subscribe-only: `fanout` subscriptions at the live tail, spread over
@@ -101,7 +114,8 @@ struct Tally {
 ///
 /// A drop shows as a jump in log offsets, so gaps are counted per shard of
 /// each subscription. An in-memory stream has no offsets, and its records are
-/// counted as `records_without_offset` instead.
+/// counted as `records_without_offset` instead, and a drop there ends the
+/// subscription, counted as `subscriptions_dropped`.
 ///
 /// With `stamp_send_time`, delivery latency is receive time minus the send
 /// stamp, two different machines' wall clocks. It is only as good as their
@@ -201,6 +215,7 @@ pub(crate) async fn subscribe(
     let mut shard_losses = 0u64;
     let mut ahead_of_clock = 0u64;
     let mut ended_early = 0usize;
+    let mut dropped_subscriptions = 0usize;
     let mut stamped_records = 0u64;
     let mut latency = crate::stats::Samples::default();
     let mut per_sub = Vec::with_capacity(subscribers);
@@ -214,6 +229,7 @@ pub(crate) async fn subscribe(
         shard_losses += t.shard_losses;
         ahead_of_clock += t.ahead_of_clock;
         ended_early += usize::from(t.ended_early);
+        dropped_subscriptions += usize::from(t.dropped);
         stamped_records += t.latency.seen();
         latency.merge(t.latency.into_samples());
         per_sub.push(t.delivered);
@@ -255,6 +271,12 @@ pub(crate) async fn subscribe(
             "  {ended_early} subscription(s) ended before the window closed"
         );
     }
+    if dropped_subscriptions > 0 {
+        report!(
+            common,
+            "  {dropped_subscriptions} in-memory subscription(s) fell behind, had records dropped and were ended"
+        );
+    }
     match delivery {
         Some(p) => report!(
             common,
@@ -291,6 +313,7 @@ pub(crate) async fn subscribe(
         "records_without_offset": unordered,
         "shard_losses": shard_losses,
         "ended_early": ended_early,
+        "subscriptions_dropped": dropped_subscriptions,
         "direct": opts.direct,
         "served_directly": served_directly,
         "redirected": redirected,
@@ -324,6 +347,7 @@ async fn watch_feed(
         ahead_of_clock: 0,
         latency,
         ended_early: false,
+        dropped: false,
     };
     let mut last_offset: HashMap<u32, u64> = HashMap::new();
     loop {
@@ -341,6 +365,11 @@ async fn watch_feed(
             Item::Other => continue,
             Item::Ended => {
                 tally.ended_early = true;
+                break;
+            }
+            Item::Dropped => {
+                tally.ended_early = true;
+                tally.dropped = true;
                 break;
             }
         };

@@ -1,31 +1,29 @@
 //! # Felix demo: local state divergence
 //!
 //! ## What this shows
-//! Consumers maintaining a local copy of a config keyspace from a change stream.
-//! One consumer stalls briefly, recovers, and then everything quiesces — and it is
-//! still holding wrong values, permanently, with nothing to tell it so.
+//! Consumers maintaining a local copy of a config keyspace from a change stream
+//! on an in-memory stream that drops on overflow. One consumer stalls briefly
+//! and records are dropped for it. Its subscription ends with
+//! `SubscriptionDropped`, so it knows its copy is wrong: it subscribes again,
+//! reloads from the source of record, and ends up correct.
 //!
 //! ## Why this demo exists
-//! This is the deliberate counterpart to the slow-consumer-isolation demo. That one
-//! shows Felix's shipped strength; this one shows what that strength costs and why
-//! the roadmap looks the way it does.
+//! This is the counterpart to the slow-consumer-isolation demo. That one shows
+//! Felix's shipped strength, a slow consumer never holds up the rest; this one
+//! shows what that costs a consumer holding state, and how it recovers.
 //!
-//! `docs-site/docs/getting-started/what-felix-is-for.md` describes Felix's target as
-//! coordination-store watch semantics — "read the current value, then receive every
-//! subsequent change with no gap". It also marks distributed live-state
-//! synchronisation as **not usable today**, and says why:
-//!
-//! > For an event feed, a dropped message means a consumer missed one update. For a
-//! > consumer maintaining a local copy of state, a dropped message means its local
-//! > copy is permanently wrong with no signal that would let it recover on its own.
-//!
-//! This demo makes that sentence executable. It is not a demonstration of a
-//! feature; it is a demonstration of a gap, and it becomes the acceptance test for
-//! gap-free subscribe when that lands.
+//! For an event feed, a dropped message means a consumer missed one update. For a
+//! consumer maintaining a local copy of state, a dropped message means its local
+//! copy is wrong. Before `subscription_dropped`, nothing told it so and the copy
+//! stayed wrong after everything settled. The report still shows how many keys
+//! were wrong at the moment the consumer was told, which is the divergence it
+//! would have kept.
 //!
 //! ## Honest limits
 //! Single-node, loopback. The divergence shown here is a property of at-most-once
-//! delivery, not of any particular scale.
+//! delivery, not of any particular scale. The reload reads an in-process copy of
+//! the publisher's values; a real consumer reloads from wherever the state is
+//! kept, or uses a log-backed cache or a durable stream and never needs to.
 
 mod render;
 mod scenario;
@@ -116,7 +114,7 @@ fn print_usage() {
 Felix demo: local state divergence
 
 Consumers hold a local copy of a config keyspace built from a change stream. One
-stalls, recovers, and is still permanently wrong once everything settles.
+stalls and has changes dropped; it is told, reloads, and ends up correct.
 
   --rate N            changes published per second (default 400)
   --keys N            size of the config keyspace (default 2000)
@@ -178,13 +176,14 @@ mod tests {
     }
 
     /// The claim this demo exists to make: under production defaults a consumer
-    /// that misses updates ends up with permanently wrong local state, while a
-    /// healthy consumer on the same stream ends up correct.
+    /// that misses updates is told so, which is what lets it repair its copy.
+    /// Its copy was wrong when it was told, and once it reloads and everything
+    /// settles every consumer is correct, without blocking the publisher.
     ///
-    /// If gap-free subscribe ever lands, this test should start failing — at which
-    /// point the demo becomes the proof that it works, and this assertion inverts.
+    /// Before `subscription_dropped`, the stalled consumer got no signal and this
+    /// test asserted that its copy stayed wrong.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn lossy_mode_leaves_the_stalled_consumer_permanently_wrong() {
+    async fn lossy_mode_tells_the_stalled_consumer_so_it_can_reload() {
         let args = DemoArgs {
             rate: 400,
             keys: 500,
@@ -207,26 +206,27 @@ mod tests {
             run.ended_early()
         );
 
+        let stalled = run.stalled().expect("a stalled consumer");
         assert!(
-            run.stalled_wrong() > 0,
-            "the stalled consumer should hold permanently wrong state under \
-             at-most-once delivery; consumers: {:?}",
+            stalled.told > 0,
+            "records were dropped for the stalled consumer, so its subscription \
+             should have ended with SubscriptionDropped; consumers: {:?}",
             run.consumers
         );
-
-        // Not `healthy_wrong() == 0`. A healthy consumer has its own bounded
-        // client-side queue, and on a loaded machine it can shed an event for local
-        // reasons entirely unrelated to the stalled consumer — which then shows up
-        // here as a permanently wrong key. The claim being tested is that the
-        // stalled consumer's divergence is categorically larger, not that a busy CI
-        // runner never drops anything.
-        let healthy = run.healthy_wrong();
-        let stalled = run.stalled_wrong();
         assert!(
-            stalled > healthy.saturating_mul(20),
-            "the stalled consumer's divergence should dwarf anything the healthy \
-             consumers pick up: stalled={stalled} keys, healthy={healthy} keys. \
-             consumers: {:?}",
+            stalled.wrong_when_told > 0,
+            "the stalled consumer's copy should have been wrong when it was told, \
+             or the notice told it nothing; consumers: {:?}",
+            run.consumers
+        );
+        // A healthy consumer on a loaded machine can have an event dropped by
+        // its own client queue too. It is told the same way and reloads, so it
+        // ends up correct as well.
+        assert_eq!(
+            run.total_wrong(),
+            0,
+            "every consumer that was told reloaded, so none should be wrong once \
+             everything settled; consumers: {:?}",
             run.consumers
         );
     }

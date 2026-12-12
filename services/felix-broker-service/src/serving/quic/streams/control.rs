@@ -1181,6 +1181,7 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
             | Message::ShardMoved { .. }
             | Message::StreamDeleted { .. }
             | Message::SubscriptionLagged { .. }
+            | Message::SubscriptionDropped { .. }
             | Message::SubscriptionEnded { .. }
             | Message::PublishOk { .. }
             | Message::PublishError { .. }

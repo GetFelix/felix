@@ -201,6 +201,12 @@ pub fn print_report(outcomes: &[Outcome]) {
                     "    {name:<13} applied {applied:>8}   SUBSCRIPTION ENDED EARLY ({why}){marker}"
                 );
             }
+            if c.told > 0 {
+                println!(
+                    "    {name:<13} told of dropped changes {} time(s), {} keys wrong when told, reloaded",
+                    c.told, c.wrong_when_told
+                );
+            }
             if wrong.is_empty() {
                 println!("    {name:<13} applied {applied:>8}   state CORRECT{marker}");
             } else {
@@ -238,31 +244,25 @@ pub fn print_report(outcomes: &[Outcome]) {
   What this shows
 
   A consumer holding a local copy of state is not merely behind when an update is
-  dropped — it is wrong, and it stays wrong. There is no redelivery, no gap signal,
-  and nothing in the API that would let it discover the problem on its own. The
-  keys listed above are ones whose most recent change never arrived; they will stay
-  incorrect until something happens to change them again, which for a cold key may
-  be never.
+  dropped: it is wrong, and on its own it would stay wrong. The keys it missed
+  keep their old values until something changes them again, which for a cold key
+  may be never. The \"keys wrong when told\" figure above is that divergence.
+
+  What changes the outcome is the signal. An in-memory stream has no offsets to
+  resume from, so Felix ends the subscription at the first drop with
+  SubscriptionDropped. The consumer then subscribes again and reloads from the
+  source of record, and ends up correct without slowing anyone else down.
 
   Hot keys largely self-heal, because the next change to the same key overwrites
   the mistake. That is why the damage concentrates in rarely-changed keys, and why
   a uniform workload would make this look far less serious than it is.
 
-  This is the gap between what Felix does today and what it is aimed at. From
-  docs-site/docs/getting-started/what-felix-is-for.md:
+  For state that has to be exact without a reload, use a log-backed cache with a
+  retained watch, or a durable stream, which resume where they left off.
 
-    \"For an event feed, a dropped message means a consumer missed one update. For
-     a consumer maintaining a local copy of state, a dropped message means its
-     local copy is permanently wrong with no signal that would let it recover on
-     its own.\"
-
-  Closing it needs gap-free snapshot-plus-stream subscribe, resumable
-  subscriptions, or an explicit resynchronisation protocol. Until one of those
-  exists, live-state synchronisation is a direction, not a supported use case.
-
-  The lossless column is not the answer either: it converges only by letting the
-  slowest consumer throttle the publisher, which is the trade-off the
-  slow-consumer-isolation demo measures.
+  The lossless column converges too, but only by letting the slowest consumer
+  throttle the publisher, which is the trade-off the slow-consumer-isolation demo
+  measures.
 
   Single-node, loopback, {} keys, {} consumers.
 ",
