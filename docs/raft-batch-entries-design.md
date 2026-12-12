@@ -308,6 +308,14 @@ group of one re-formed by its broker, and a standalone broker, keep the
 first offset at the first index: the broker cannot tell whether the control
 plane has finalized the gate.
 
+`FelixRaftReform` checks this rule with the offset switch on (`OffsetsGate`,
+the `FelixRaftReformMarkerKept` configurations): the gap takes no offset,
+the epoch can start below where the padding would put it, and no offset is
+given out twice. Without the reservations among the bounds, TLC finds one
+that is. The model has no trims and no restore, so the carried trim floor
+and the restore line are not among its bounds; `FelixRaftRestoreRepeated`
+checks the line in offsets.
+
 The gap padding that remains (`gap_end_offset`) only applies to a base
 that records no first offset, so a base written before level 61 still
 opens.

@@ -1281,6 +1281,14 @@ rule (`+0` above a marker) gives a lost record's offset out again:
 `FelixRaftReformMarkerAloneGapZero.cfg` shows it. Batch entries of more than
 one record need an explicit reservation before they can use this bound.
 
+Once the fleet finalizes `raft_reform_offsets`, a re-form of more than one
+broker records its first offset instead (`OffsetsGate`): the highest of the
+floor's next offset, every reservation's, every earlier first offset and
+every copy's next index read as an offset, as `raft_copy/vouch.rs`
+`first_offset` takes them. The gap then takes no offset, so the epoch can
+start below the padded offset. A group of one keeps the padding. The carried
+trim floor and the restore line are not modelled here.
+
 In `FelixRaft` a mixed-up rule cannot reuse a record's offset: offsets are
 stamped by the leader, and a record always takes its count. What can is a
 carried next offset below a record's end, and the switch makes it worse,
@@ -1316,6 +1324,10 @@ the entry the floor starts at loses a record.
 | `FelixRaftReformMarkerAlone.cfg` | `FelixRaftReformBatchAloneIndexOne.cfg` with the switch: a power cut can take a tail holding the marker, or keep it and lose records above it | pass, with `RuleIsPrefixFunction` |
 | `FelixRaftReformMarkerAloneGapZero.cfg` | the gap takes no offset above the marker | violate `NoOffsetReuse` |
 | `FelixRaftReformMarkerAloneReachLost.cfg` | witness: a re-form whose base lost an acknowledged marker | violate `NeverLosesMarker` |
+| `FelixRaftReformMarkerKept.cfg` | the switch in a group of two with kept copies, under the gate: two terms, two writes, a late append and two power cuts, then a re-form | pass, with `RuleIsPrefixFunction` and `StartAboveEarlier` |
+| `FelixRaftReformMarkerKeptThree.cfg` | the same in a group of three at `FelixRaftReformBatchKept.cfg`'s scope | pass the same |
+| `FelixRaftReformMarkerKeptReachUnpadded.cfg` | witness: both copies lose a tail above the marker, and the reservations start the epoch below the padded offset | violate `NeverStartsBelowPad` |
+| `FelixRaftReformMarkerKeptNoReserve.cfg` | the reservations are not among the bounds | violate `NoOffsetReuse` |
 | `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above (39,188,297 distinct states, depth 43, 36 minutes with 4 workers) |
 | `FelixRaftStreamPurgeMarkerSnapDropsRule.cfg` | the stream snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
 | `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |
