@@ -67,10 +67,16 @@ impl FrameProducers {
             .collect()
     }
 
-    /// Account for `records`, just written from `first`. An unmarked
-    /// record is skipped unless a batch is open, as a record log skips it.
-    pub(crate) fn observe(&mut self, first: Offset, records: &[AppendRecord], digests: &[u64]) {
-        for (at, (offset, record)) in (first..).zip(records).enumerate() {
+    /// Account for `records`, just written one per entry, each at its
+    /// entry's base offset in `offsets`. An unmarked record is skipped
+    /// unless a batch is open, as a record log skips it.
+    pub(crate) fn observe(
+        &mut self,
+        offsets: impl IntoIterator<Item = Offset>,
+        records: &[AppendRecord],
+        digests: &[u64],
+    ) {
+        for (at, (offset, record)) in offsets.into_iter().zip(records).enumerate() {
             if record.mark == RecordMark::None && !self.state.is_open() {
                 continue;
             }
