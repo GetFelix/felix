@@ -111,6 +111,7 @@ fn the_record_carries_what_the_shard_holds() {
                 voters(&[("a", 11), ("b", 12), ("d", 14)]),
             ]),
             restore: None,
+            next_offset: None,
         }
     );
 }
@@ -246,6 +247,8 @@ fn base(last: Option<(u64, u64, u64)>, first_index: u64) -> RaftEpochBase {
     RaftEpochBase {
         base_last: last.map(|(index, epoch, term)| RaftLogId { index, epoch, term }),
         first_index,
+        first_offset: None,
+        lost_end: None,
     }
 }
 
@@ -290,6 +293,8 @@ fn a_re_form_writes_the_next_epochs_record() {
                 term: 5
             }),
             first_index: 45,
+            first_offset: None,
+            lost_end: None,
         }]
     );
     assert_eq!(record.seed, Some(voters(&[("a", 11), ("b", 12)])));

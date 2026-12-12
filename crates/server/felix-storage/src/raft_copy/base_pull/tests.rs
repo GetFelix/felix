@@ -8,6 +8,8 @@ fn base(index: u64, term: u64) -> EpochBase {
             term,
         }),
         first_index: index + 10,
+        first_offset: None,
+        lost_end: None,
     }
 }
 
@@ -83,6 +85,8 @@ fn nothing_to_pull_for_an_empty_base_or_a_floor_past_it() {
     let empty = EpochBase {
         base_last: None,
         first_index: 4,
+        first_offset: None,
+        lost_end: None,
     };
     assert_eq!(BaseCheck::new(&empty, 0), None);
     assert_eq!(BaseCheck::new(&base(3, 1), 4), None);

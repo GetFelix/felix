@@ -267,6 +267,8 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
                 term: 1,
             }),
             first_index: 6,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(&kept, &file).expect("epoch");
@@ -322,6 +324,8 @@ fn a_copy_without_an_epoch_file_names_no_epoch() {
         bases: vec![EpochBase {
             base_last: None,
             first_index: 3,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(dir.path(), &file).expect("epoch");
@@ -340,6 +344,8 @@ fn an_epoch_file_that_breaks_its_rules_does_not_decode() {
             term: 1,
         }),
         first_index,
+        first_offset: None,
+        lost_end: None,
     };
     let store = |bases: Vec<EpochBase>| {
         epoch_file::store(
@@ -408,6 +414,8 @@ async fn started(extra: &[(u64, u64)]) -> TempDir {
                 term: 1,
             }),
             first_index: 8,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(dir.path(), &file).expect("epoch");
@@ -491,6 +499,7 @@ async fn replan(extra: &[(u64, u64)]) -> Result<ReformPlan<&'static str>, Refuse
         seed: Some(BTreeSet::from([("a", 1), ("b", 2), ("c", 3)])),
         ordered: Some(Vec::new()),
         restore: None,
+        next_offset: None,
     };
     plan_reform(&record, &reports)
 }
@@ -592,6 +601,7 @@ async fn a_plan_never_takes_a_kept_adopted_base() {
         seed: Some(BTreeSet::from([("a", 1), ("b", 2), ("c", 3)])),
         ordered: Some(Vec::new()),
         restore: None,
+        next_offset: None,
     };
     let plan = plan_reform(&record, &reports).expect("a plan");
     assert_ne!(plan.source.1, Source::Kept(adopted.path().to_path_buf()));

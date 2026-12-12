@@ -87,6 +87,7 @@ async fn a_stopped_copy_reads_and_plans_as_it_did_before_the_stop() {
             seed: Some(BTreeSet::from([("a", copy), ("b", copy), ("c", copy)])),
             ordered: Some(Vec::new()),
             restore: None,
+            next_offset: None,
         };
         plan_reform(&record, &reports)
     };
@@ -211,6 +212,8 @@ fn a_marker_from_an_earlier_epoch_does_not_stop_the_copy() {
             bases: vec![EpochBase {
                 base_last: None,
                 first_index: 0,
+                first_offset: None,
+                lost_end: None,
             }],
         },
     )
@@ -239,6 +242,8 @@ fn bases(last: u64) -> Vec<EpochBase> {
             term: 1,
         }),
         first_index: 10,
+        first_offset: None,
+        lost_end: None,
     }]
 }
 

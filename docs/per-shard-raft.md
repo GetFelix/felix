@@ -727,8 +727,8 @@ alone.
 Only that evidence counts: no age and no timer.
 
 A kept directory is also held while its reservation (`raft-reserved`, see
-`docs/storage-format.md`) is above the current copy's. A rotation carries the
-highest reservation into the new copy, so this holds only a directory some
+`docs/storage-format.md`) is above the current copy's in its index or its
+offset bound. A rotation carries the highest of each into the new copy, so this holds only a directory some
 other path left uncovered, and deleting it would lose how far a re-form must
 pad.
 Each held directory is logged with both reservations, the kept one's and the

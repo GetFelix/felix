@@ -51,6 +51,15 @@ pub struct RaftEpochBase {
     /// The epoch's first index. Offsets from the base's end up to it are
     /// never given out.
     pub first_index: u64,
+    /// The epoch's first offset, when the re-form recorded one; without it
+    /// the first offset is the first index. Needs metadata level 61.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_offset: Option<u64>,
+    /// The end of the offsets the re-form lost: from the base's next offset
+    /// up to here, records were reported committed that the base does not
+    /// hold. Needs metadata level 61.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_end: Option<u64>,
 }
 
 /// A log id with its group epoch.
@@ -70,6 +79,8 @@ impl From<RaftEpochBase> for EpochBase {
                 term: last.term,
             }),
             first_index: base.first_index,
+            first_offset: base.first_offset,
+            lost_end: base.lost_end,
         }
     }
 }
@@ -166,6 +177,7 @@ impl ShardAssignment {
                     term: floor.term,
                 }),
             offset_floor: floor.map(|floor| floor.offset_floor),
+            next_offset: floor.and_then(|floor| floor.next_offset),
             placed: self.placed.as_ref().map(|placed| placed.brokers.clone()),
             dead: dead.clone(),
             seed: self.epoch_seed().map(|seed| {
@@ -372,6 +384,15 @@ impl ShardAssignment {
         {
             return Err(ReformWriteError::BaseBehind(
                 "its first index is not above an earlier epoch's",
+            ));
+        }
+        // A copy refuses a `raft-epoch` that holds such a base.
+        if base
+            .lost_end
+            .is_some_and(|end| end > base.first_offset.unwrap_or(base.first_index))
+        {
+            return Err(ReformWriteError::BaseBehind(
+                "its lost range ends past its first offset",
             ));
         }
         bases.push(base);

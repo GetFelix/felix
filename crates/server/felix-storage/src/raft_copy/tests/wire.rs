@@ -19,6 +19,8 @@ fn copy(path: &str, rotated_by: Option<RotatedBy>, floor: Option<CarriedFloor>) 
                 EpochBase {
                     base_last: None,
                     first_index: 1,
+                    first_offset: None,
+                    lost_end: None,
                 },
                 EpochBase {
                     base_last: Some(EpochLogId {
@@ -27,6 +29,8 @@ fn copy(path: &str, rotated_by: Option<RotatedBy>, floor: Option<CarriedFloor>) 
                         term: 2,
                     }),
                     first_index: 1_000,
+                    first_offset: None,
+                    lost_end: None,
                 },
             ],
         }),

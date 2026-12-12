@@ -21,6 +21,8 @@ fn bases(epochs: u64) -> Vec<EpochBase> {
                 term: 1,
             }),
             first_index: epoch * 10 + 5,
+            first_offset: None,
+            lost_end: None,
         })
         .collect()
 }
@@ -193,6 +195,8 @@ fn abandoned() -> Vec<EpochBase> {
     vec![EpochBase {
         base_last: None,
         first_index: ABANDONED_AT,
+        first_offset: None,
+        lost_end: None,
     }]
 }
 

@@ -182,6 +182,8 @@ async fn re_formed<S: Backend>(base_end: u64) -> TempDir {
                     term: 1,
                 }),
                 first_index: 20,
+                first_offset: None,
+                lost_end: None,
             }],
         },
     )

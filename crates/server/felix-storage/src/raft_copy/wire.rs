@@ -65,6 +65,13 @@ pub struct WireBase {
     /// `(index, epoch, term)`; `None` for an empty base.
     pub base_last: Option<(u64, u64, u64)>,
     pub first_index: u64,
+    /// [`EpochBase::first_offset`]. Left out when `None`, so a base
+    /// without it is the same bytes as before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_offset: Option<u64>,
+    /// [`EpochBase::lost_end`], left out the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_end: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +194,8 @@ impl From<EpochBase> for WireBase {
         Self {
             base_last: base.base_last.map(|l| (l.index, l.epoch, l.term)),
             first_index: base.first_index,
+            first_offset: base.first_offset,
+            lost_end: base.lost_end,
         }
     }
 }
@@ -198,6 +207,8 @@ impl From<WireBase> for EpochBase {
                 .base_last
                 .map(|(index, epoch, term)| EpochLogId { index, epoch, term }),
             first_index: wire.first_index,
+            first_offset: wire.first_offset,
+            lost_end: wire.lost_end,
         }
     }
 }
@@ -208,8 +219,8 @@ pub enum SurveyStep {
     /// Some copy has to be read at more indexes: ask every broker again
     /// with these probes.
     Ask(BTreeSet<u64>),
-    /// The next epoch.
-    Planned(PlanView),
+    /// The next epoch. Boxed: a plan is far larger than the other answers.
+    Planned(Box<PlanView>),
     /// No plan can be made.
     Blocked(String),
     /// A broker leads the current epoch, so the group needs no re-form.
@@ -249,7 +260,7 @@ fn survey_step_as(
     alone: bool,
 ) -> SurveyStep {
     match plan_reform_as(record, reports, alone) {
-        Ok(plan) => SurveyStep::Planned(PlanView::of(&plan, reports)),
+        Ok(plan) => SurveyStep::Planned(Box::new(PlanView::of(&plan, reports))),
         Err(Refused::Leads(broker)) => SurveyStep::Leads(broker),
         Err(Refused::NotProbed { broker, index }) => {
             let next: BTreeSet<u64> = probes(record, reports).union(asked).copied().collect();
@@ -314,6 +325,13 @@ pub struct PlanView {
     /// `(index, epoch, term)` of the base's last entry; `None` when empty.
     pub base_last: Option<(u64, u64, u64)>,
     pub first_index: u64,
+    /// The epoch's first offset. Absent from a plan made before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_offset: Option<u64>,
+    /// Where the offsets the plan loses end ([`EpochBase::lost_end`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_end: Option<u64>,
     /// For a restore, the offsets past the point the new epoch leaves
     /// unused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +371,8 @@ impl PlanView {
             },
             base_last: plan.base_last.map(|l| (l.index, l.epoch, l.term)),
             first_index: plan.first_index,
+            first_offset: Some(plan.first_offset),
+            lost_end: plan.lost_end,
             offset_gap: plan.offset_gap,
             voters: plan
                 .voters

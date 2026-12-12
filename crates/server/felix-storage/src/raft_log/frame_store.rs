@@ -1040,6 +1040,8 @@ impl FrameStore {
                         term: 1,
                     }),
                     first_index: first_index.get(),
+                    first_offset: None,
+                    lost_end: None,
                 }],
             },
         )?;

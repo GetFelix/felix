@@ -1648,15 +1648,26 @@ A shard group's log refuses a purge past its snapshot instead
 ## `raft-reserved`: a Raft copy's reserved index
 
 A Raft copy that has reserved indexes holds a `raft-reserved` file: the
-highest Raft index it may report as flushed before it raises the file again.
+highest Raft index it may report as flushed before it raises the file again,
+and the offset below which every offset of those entries lies.
 
 ```text
  0   4  magic        u32  "FLRS"
- 4   2  version      u16  1
+ 4   2  version      u16  2
  6   2  reserved     u16  zero
  8   8  index        u64  the highest reserved Raft index
-16   4  crc          u32  crc32 over bytes 0..16
+16   8  next offset  u64  every offset of an entry through index is below it
+24   4  crc          u32  crc32 over bytes 0..24
 ```
+
+Version 1, written by earlier builds, is 20 bytes: the same header and
+index, then a crc32 over bytes 0..16. It still reads, as a next offset of
+index + 1. That covers every offset of those entries while no entry holds
+more than one record, since an offset is then never above its index. A file
+whose length does not match its version, or whose crc does not match, does
+not decode. Every write is version 2 and lowers neither number. For now a
+raise takes its next offset from the index too (the raised index + 1), and
+a start reserves every offset below the epoch's first offset.
 
 A re-form must start above every index that was counted toward a commit.
 On a broker whose `fsync_mode` is `periodic` or `none`, a copy will be
@@ -1695,9 +1706,10 @@ rotation reads the highest reservation of the old directory and every kept
 directory of the shard (a re-form reads the same set, including the
 current directory's own file), and writes it into the new directory before the
 copy file, so a directory with a copy file always carries what it replaced,
-and a crash before that leaves a directory the next open rotates again. A
-kept directory whose reservation is above the current copy's is never
-reclaimed.
+and a crash before that leaves a directory the next open rotates again. It
+carries the highest of each number, which can come from different copies.
+A kept directory whose reservation is above the current copy's in either
+number is never reclaimed.
 
 Nothing can rebuild this file, so one that is present and does not decode
 is an error for the rotation, for the reclaim pass and for the re-form's
@@ -1867,18 +1879,38 @@ copy's group epoch".
 
 ```text
  0   4  magic        u32  "FLEP"
- 4   2  version      u16  1
+ 4   2  version      u16  2
  6   2  epochs       u16  E, the copy's group epoch
  8   8  incarnation  u64  the stream incarnation
-16  40  base 1..E    one per epoch, in order:
-          0   1  flags        u8   1 when the base holds an entry, else 0
+16  56  base 1..E    one per epoch, in order:
+          0   1  flags        u8   bit 0: the base holds an entry
+                                   bit 1: the first offset is recorded
+                                   bit 2: the lost range end is recorded
           1   7  reserved          zero
           8   8  base index   u64  the base's last log id: index,
          16   8  base epoch   u64    group epoch
          24   8  base term    u64    and term
          32   8  first index  u64  the epoch's first index
-16+40E 4  crc          u32  crc32 over every byte before it
+         40   8  first offset u64  the epoch's first offset, else zero
+         48   8  lost end     u64  where the lost offsets end, else zero
+16+56E 4  crc          u32  crc32 over every byte before it
 ```
+
+Version 1 has 40-byte bases without the last two fields, and flags of 0
+or 1. A file whose bases record no offsets is still written as version 1,
+byte for byte as before, so a copy's file changes only once a re-form
+records them (metadata level 61). A version 1 base reads with no recorded
+offsets: its first offset is its first index, which is what every re-form
+has chosen so far.
+
+An epoch's lost range runs from its base's next offset up to the lost
+end: offsets a leader reported committed that the base does not hold. The
+rest of the jump, up to the first offset, is padding nobody saw committed.
+A re-form takes the lost end from the highest next offset the control
+plane holds for the group, capped at the first offset, and leaves it out
+when no leader reported one. Bases are matched against the control plane's
+record by base and first index only: a copy started from a record below
+level 61 holds no offsets.
 
 A record carries its term but not its epoch, so the epoch of the entry at
 an index is derived from these bases: in a copy at epoch E, it is the
@@ -1894,7 +1926,11 @@ Written through a temporary, an fsync, a rename and a directory sync. A
 rotation moves it into the kept directory with the rest of the copy. One
 that does not decode fails the re-form's reads, and so does one whose
 reserved bytes are not zero, whose first index is below its base's end,
-or whose base n + 1 ends on an entry of an epoch above n. A kept copy whose file
+whose base n + 1 ends on an entry of an epoch above n, whose flags have a
+bit its version does not define, whose offset field is not zero when its
+flag is clear, or whose lost end is above its first offset. A file whose
+length does not match its version and epoch count does not decode, so a
+short file of either version is refused, never read as the other. A kept copy whose file
 names another incarnation vouches for nothing in a re-form; its
 reservation still counts.
 

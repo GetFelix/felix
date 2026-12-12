@@ -525,7 +525,27 @@ async fn store_with_member_at(
     dir: &std::path::Path,
     level: u16,
 ) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
-    let store = single_node_store(dir).await;
+    with_member_at(single_node_store(dir).await, level).await
+}
+
+/// [`store_with_member_at`] on a cluster that runs Raft shards.
+async fn raft_store_with_member_at(
+    dir: &std::path::Path,
+    level: u16,
+) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
+    let store = unrecorded_store(dir).await;
+    store
+        .local()
+        .expect("caught up")
+        .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
+        .await;
+    with_member_at(store, level).await
+}
+
+async fn with_member_at(
+    store: Arc<RaftStore>,
+    level: u16,
+) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(level));
     let addr = stub_member(Arc::clone(&version)).await;
     store
@@ -3960,6 +3980,39 @@ async fn a_floor_keeps_the_next_offset_only_at_level_60() {
     .await;
 }
 
+/// A re-form base's offsets are left out below level 61, where a member
+/// would refuse the entry, and kept from 61 on.
+#[tokio::test]
+async fn a_reform_base_keeps_its_offsets_only_at_level_61() {
+    for (level, kept) in [
+        (RAFT_EPOCH_OFFSETS_LEVEL - 1, false),
+        (RAFT_EPOCH_OFFSETS_LEVEL, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
+        let shared: &dyn ControlPlaneStore = store.as_ref();
+        crate::store::contract::shards::on_streams_of_its_own(shared, async {
+            let shard = crate::store::contract::raft_targets::held_set(shared).await;
+            shared.delete_node("broker-z").await.expect("deregister");
+            let mut start = crate::store::contract::reform_epochs::start(&shard, 0, 10);
+            start.base.first_offset = Some(10);
+            start.base.lost_end = Some(9);
+            let written = shared
+                .start_reformed_epoch(&shard.key, start)
+                .await
+                .expect("epoch 1");
+            let base = written.raft_bases.expect("bases").bases[0];
+            let offsets = (base.first_offset, base.lost_end);
+            if kept {
+                assert_eq!(offsets, (Some(10), Some(9)), "at {level}");
+            } else {
+                assert_eq!(offsets, (None, None), "at {level}");
+            }
+        })
+        .await;
+    }
+}
+
 /// On a store of its own: other node contracts enable fleet features.
 #[tokio::test]
 async fn satisfies_the_declared_dead_contract() {
@@ -4271,6 +4324,8 @@ async fn a_self_reform_is_refused_below_level_55() {
         base: crate::model::RaftEpochBase {
             base_last: None,
             first_index: 1,
+            first_offset: None,
+            lost_end: None,
         },
         voters: [("broker-a".to_string(), 7)].into(),
         dead: Default::default(),
