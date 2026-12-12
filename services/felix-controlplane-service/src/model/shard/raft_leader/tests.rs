@@ -49,6 +49,7 @@ fn report(a: &ShardAssignment, term: u64) -> RaftFloorReport {
         index: term * 10,
         term,
         voters: None,
+        next_offset: None,
     }
 }
 

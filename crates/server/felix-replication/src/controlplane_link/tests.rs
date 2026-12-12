@@ -164,6 +164,7 @@ async fn raft_floors_carry_the_shard_and_the_committed_log_id() {
             epoch: 0,
             index: 40,
             term: 5,
+            next_offset: None,
             voters: None,
         },
         RaftFloor {
@@ -172,6 +173,7 @@ async fn raft_floors_carry_the_shard_and_the_committed_log_id() {
             epoch: 1,
             index: 7,
             term: 2,
+            next_offset: Some(5),
             voters: None,
         },
     ];
@@ -195,7 +197,7 @@ async fn raft_floors_carry_the_shard_and_the_committed_log_id() {
             {
                 "key": { "tenant_id": "t1", "namespace": "ns", "stream": "prices",
                          "shard": 2, "kind": "cache" },
-                "incarnation": 4, "epoch": 1, "index": 7, "term": 2,
+                "incarnation": 4, "epoch": 1, "index": 7, "term": 2, "next_offset": 5,
             },
         ]})
     );

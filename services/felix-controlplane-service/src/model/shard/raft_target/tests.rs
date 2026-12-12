@@ -210,6 +210,7 @@ fn report(record: &mut ShardAssignment, index: u64, voters: &[&str]) -> bool {
         index,
         term: 1,
         voters: None,
+        next_offset: None,
     };
     let voters = set(voters).into_iter().map(|node| (node, 1)).collect();
     record.note_raft_voters(&report, &voters, false)
@@ -420,6 +421,7 @@ fn a_raised_floor_does_not_freeze_the_voters() {
         epoch: 0,
         index: u64::MAX,
         term: u64::MAX,
+        next_offset: None,
     });
     assert!(report(&mut record, 5, &["1", "2", "3"]));
     let report = super::super::RaftFloorReport {
@@ -429,6 +431,7 @@ fn a_raised_floor_does_not_freeze_the_voters() {
         index: 6,
         term: 1,
         voters: None,
+        next_offset: None,
     };
     let voters = set(&["1", "2"]).into_iter().map(|node| (node, 1)).collect();
     assert!(

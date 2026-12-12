@@ -494,6 +494,19 @@ pub enum Role {
     Stopped,
 }
 
+/// What a leader reports to the control plane for one group it leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedReport {
+    pub group: GroupId,
+    /// The committed log id.
+    pub at: LogPoint,
+    /// The offset after the entry at `at`, which the control plane keeps as
+    /// the group's offset floor. `None` when the log cannot say.
+    pub next_offset: Option<u64>,
+    /// The voters, when the membership is committed at `at` and not joint.
+    pub voters: Option<BTreeSet<MemberId>>,
+}
+
 /// A member's view of its group, as of its last state change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupStatus {
@@ -1757,14 +1770,19 @@ impl GroupRuntime {
     /// [`Self::led_commits`], with each group's voters when its membership
     /// is committed and not joint. The control plane checks a set change
     /// against them (`docs/per-shard-raft.md`, "Changing a formed group's set").
-    pub fn led_reports(&self) -> Vec<(GroupId, LogPoint, Option<BTreeSet<MemberId>>)> {
+    pub fn led_reports(&self) -> Vec<LedReport> {
         self.inner
             .registry
             .ticked()
             .iter()
             .filter_map(|group| {
                 let (at, voters) = group.led_report()?;
-                Some((group.id.clone(), at, voters))
+                Some(LedReport {
+                    group: group.id.clone(),
+                    at,
+                    next_offset: group.offset_after_entry(at.index.get()),
+                    voters,
+                })
             })
             .collect()
     }
