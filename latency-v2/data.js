@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797105293724,
+  "lastUpdate": 1797112980388,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108108,6 +108108,72 @@ window.BENCHMARK_DATA = {
             "range": "296.92",
             "unit": "us",
             "extra": "trials: 5\nmedian: 364.00\nmean: 571.00\nstdev: 296.92\ncv: 52.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bcf3a3783ade492307ed226b584a4a186cd77e0a",
+          "message": "raft: reserved and epoch files carry offsets (#3359 step 5, slice 2) (#3815)\n\n* raft: keep the committed next offset beside the offset floor (#3359 step 5, slice 1)\n\nA leader's floor report now carries the offset after its committed entry,\nread from its log. The control plane keeps the highest one per incarnation\nacross epochs (`raft_floor.next_offset`, metadata level 60) and the\nbroker's copy of the floor carries it. Below level 60 the store leaves the\nfield out, so the floor keeps none; a missing value reads as one past its\nindex or `offset_floor`, which covers the true next offset while every\nentry holds at most one record.\n\nNothing reads it yet: re-forms still start from the index floor. The\nlater slices of step 5 move the re-form and restore bounds to offsets.\n\nSpec-Unaffected: records a value no re-form or restore reads yet; the\nmodelled start rule is unchanged.\n\n* raft: read a floor's next offset only for the groups a report carries\n\nReview follow-ups on the committed next offset. The floor tick read the\noffset after every led group's committed entry on every tick, idle and\nalready-taken groups included, which can read the log on the async thread.\nThe runtime now answers `offset_after` for one group, and the floor batch\nasks it only for the groups it is about to send.\n\nA runtime test checks the offset past the offset-rule marker, where the\nmarker and blanks take none, comes from the log rather than the index. The\nfloor doc no longer says a re-form reads `next_offset`: nothing does yet.\n\nSpec-Unaffected: when a value is read for a report, not what it is or who\nreads it.\n\n* raft: keep offsets in raft-reserved and raft-epoch (#3359 step 5, slice 2)\n\n`raft-reserved` is version 2: the reserved index and a next offset below\nwhich every offset of those entries lies. A version 1 file reads as index\n+ 1, an upper bound while no entry holds more than one record. A raise\ntakes its offset bound from the index for now and lowers neither number; a\nstart reserves below the epoch's first offset; a rotation carries the\nhighest of each number, and reclaim holds a kept copy uncovered in either.\n\n`EpochBase` gains an optional first offset and lost range end. `raft-epoch`\nis version 2 when any base records one and stays version 1, byte for byte,\notherwise. A re-form plan records the first offset (its first index, so no\noffset given out changes) and the lost end (the control plane's committed\nnext offset, capped at the first offset). The control plane keeps both on\n`RaftEpochBase` from metadata level 61 and strips them from a start below\nit. Bases match between a copy and the record by base and first index\nonly, so a copy started below level 61 is not refused.\n\n`SurveyStep::Planned` boxes its plan, which grew past clippy's variant size\nlimit. Citations into shards/raft.rs moved with the previous commit.\n\nSpec-Unaffected: stores the offsets beside the indexes; every re-form,\nrestore and reservation bound still reads the index, so no modelled start\nor offset changes.\n\n* storage: compare epoch bases without offsets in fresh-epoch checks; bound lost_end below; note raft-reserved has no downgrade\n\nSpec-Unaffected: copy-side epoch comparison and format validation, no modelled behaviour\n\n* Merge origin/main into storage/raft-reform-offsets-3359s5b\n\nSpec-Unaffected: merge of main; no modelled behaviour changed",
+          "timestamp": "2026-12-12T21:55:23Z",
+          "tree_id": "8950c44247f3cea45ab6cdccac5df552b85c0ac2",
+          "url": "https://github.com/GetFelix/felix/commit/bcf3a3783ade492307ed226b584a4a186cd77e0a"
+        },
+        "date": 1797112966310,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 60.60\nstdev: 0.89\ncv: 1.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 89,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 89.40\nstdev: 2.07\ncv: 2.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 113,
+            "range": "4.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 113.00\nmean: 114.00\nstdev: 4.36\ncv: 3.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 78.60\nstdev: 0.55\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 183,
+            "range": "7.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 180.20\nstdev: 7.95\ncv: 4.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 302,
+            "range": "260.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 302.00\nmean: 480.80\nstdev: 260.88\ncv: 54.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
