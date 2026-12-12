@@ -138,16 +138,7 @@ impl ForwardingHandler {
             kind: ShardKind::Stream,
         };
 
-        // A forward can reach this broker between a move's fence and its
-        // cut-over, or ahead of this broker's own routes. Either settles in
-        // milliseconds, so it waits here rather than bouncing the requester.
-        // A Raft shard has no move to wait out: its group says who leads.
         let on_raft = self.engine.on_raft(&key);
-        if !on_raft {
-            self.ingress
-                .settle(&key, publish.shard.generation, publish.shard.incarnation)
-                .await;
-        }
         if let Some(denial) = self.check_ownership(correlation_id, &key, &publish.shard) {
             return denial.into_publish_answer(correlation_id);
         }
@@ -528,14 +519,7 @@ impl ForwardingHandler {
             kind: ShardKind::Cache,
         };
 
-        // The same wait a forwarded publish makes, for the same reason, and
-        // as there, none for a Raft shard.
         let on_raft = self.engine.on_raft(&key);
-        if !on_raft {
-            self.ingress
-                .settle(&key, op.shard.generation, op.shard.incarnation)
-                .await;
-        }
         if let Some(denial) = self.check_ownership(correlation_id, &key, &op.shard) {
             return denial.into_cache_answer(correlation_id);
         }
@@ -1071,9 +1055,8 @@ impl ForwardingHandler {
 
     /// A write that passed the ownership check and was then refused by the
     /// fence: the shard stopped serving here while the request was on its way
-    /// in. Waits for the routes that say where it went, so the requester is
-    /// sent there; refused, and retried by the requester, only if the move
-    /// has not cut over within the hold.
+    /// in. Checked once more so a requester whose routes are behind is sent to
+    /// the new owner; otherwise refused, and the requester retries.
     async fn fenced(
         &self,
         correlation_id: u64,
@@ -1081,8 +1064,8 @@ impl ForwardingHandler {
         claimed: &ShardRef,
         refused: Fenced,
     ) -> Denial {
-        // A lapsed lease is not a move: no newer route is coming to wait for,
-        // and this broker must not name itself the owner while it lasts.
+        // A lapsed lease is not a move, and this broker must not name itself
+        // the owner while it lasts.
         if refused == Fenced::LeaseLapsed {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             return Denial::Refused {
@@ -1090,13 +1073,6 @@ impl ForwardingHandler {
                 detail: refused.to_string(),
             };
         }
-        self.ingress
-            .settle(
-                key,
-                claimed.generation.saturating_add(1),
-                claimed.incarnation,
-            )
-            .await;
         if let Some(denial) = self.check_ownership(correlation_id, key, claimed) {
             return denial;
         }

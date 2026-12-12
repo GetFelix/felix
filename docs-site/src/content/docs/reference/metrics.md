@@ -164,9 +164,6 @@ How a broker joins the cluster, holds its lease and follows shard assignments.
 | `felix_broker_shard_assignments` | gauge | - | Assignments held after the last snapshot. |
 | `felix_broker_shard_open_failures_total` | counter | - | Local logs that could not be opened. Non-zero means a shard the cluster believes is placed here is not being served. |
 | `felix_broker_shard_open_file_limit_total` | counter | - | Shard opens put off because the broker was out of file descriptors. Each shard is opened again on the next assignment pass. See [Open files](/deployment/production/#open-files). |
-| `felix_broker_shard_move_held_total` | counter | - | Writes held for a moving shard. |
-| `felix_broker_shard_move_hold_seconds` | histogram | - | Seconds each held write waited, however it ended. |
-| `felix_broker_shard_move_hold_refused_total` | counter | `reason` | Writes to a moving shard refused: `timed_out` or `full`. |
 | `felix_broker_shard_watch_checkpoint` | gauge | - | Checkpoint the assignment watch has reached. Compare with the control plane's `next_seq` to see lag. |
 | `felix_broker_shard_watch_snapshots_total` | counter | - | Assignment snapshots taken. Rises at start and on every forced resync. |
 | `felix_broker_shard_watch_resyncs_total` | counter | `reason` | Forced resyncs: `gap_in_history` or `sequence_reset`. |

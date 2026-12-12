@@ -2505,7 +2505,7 @@ client MUST act on the class it received, not on this table.
 | `forbidden` | `fatal` | 2 | The credential does not grant this operation. | A missing permission, or a tenant other than the token's. Also a forward the owner refused on the client's credential. |
 | `not_found` | `retry_after` | 3 | The tenant, namespace, stream or cache does not exist on this broker. | An unknown stream or cache. Retryable because a broker learns streams from the control plane, and one promoted a moment ago says "not found" for a stream it is about to serve. A publish refused for any other reason keeps that reason's own code and text: an unservable shard is `shard_unavailable`, never "stream not found". |
 | `invalid_request` | `fatal` | 4 | The request can never succeed as sent. | A malformed frame or batch, unknown frame flags, a missing `request_id`, a second `auth`, a bad watch filter or shard. A `trim_before` past its own record (`detail.reason` = `trim_past_tail`) or on an in-memory stream (`not_durable`). |
-| `shard_unavailable` | `retry` | 5 | Nobody can serve the shard right now. `detail.reason` says why: `not_assigned`, `owner_unavailable`, `not_ready`, `stale`, `fenced`, `moving` or `region_not_routable`. | The shard is unassigned, its owner unreachable, still opening, or the routing view is behind; `not_ready` also when a storage error stopped this broker's Raft copy of the shard, and the message says so without the error itself; `fenced` when this broker's lease lapsed, the owner's epoch was superseded, or the shard stopped serving here between admitting a write and claiming its place in the log (nothing was written). `moving` when the shard is being moved to another broker and the move had not cut over within `FELIX_SHARD_MOVE_HOLD_MS`, or too many publishes were already waiting on moving shards; `detail.retry_after_ms` then suggests when to try again. `region_not_routable` when the leader is in a region this broker has no `FELIX_REGION_BRIDGES` bridge to, so it will not forward there; a client routing to the leader directly is not refused. An older client sees the reason as text and treats the error like any other `shard_unavailable`. |
+| `shard_unavailable` | `retry` | 5 | Nobody can serve the shard right now. `detail.reason` says why: `not_assigned`, `owner_unavailable`, `not_ready`, `stale`, `fenced`, `moving` or `region_not_routable`. | The shard is unassigned, its owner unreachable, still opening, or the routing view is behind; `not_ready` also when a storage error stopped this broker's Raft copy of the shard, and the message says so without the error itself; `fenced` when this broker's lease lapsed, the owner's epoch was superseded, or the shard stopped serving here between admitting a write and claiming its place in the log (nothing was written). `moving` when the shard's owner has released it for a move and the successor is not serving yet; `detail.retry_after_ms` then suggests when to try again. `region_not_routable` when the leader is in a region this broker has no `FELIX_REGION_BRIDGES` bridge to, so it will not forward there; a client routing to the leader directly is not refused. An older client sees the reason as text and treats the error like any other `shard_unavailable`. |
 | `not_leader` | `redirect` | 6 | Another broker owns the shard. | Only where the `not_leader` message cannot be sent: to a client without `FEATURE_REDIRECT`, or a publish this broker cannot forward. |
 | `quorum_timeout` | `outcome_unknown` | 7 | A majority did not confirm the batch in time. The leader may have written it, and it may survive. | A write to a `Quorum` stream or cache, or a consumer-group write on a Raft shard, the engine took and did not see commit. |
 | `leadership_lost` | `outcome_unknown` | 8 | Leadership moved after the leader wrote the batch and before a majority held it. | A write to a `Quorum` stream or cache during a move, or a Raft consumer-group write whose leader stopped or was deposed after it queued the write. |
@@ -2524,20 +2524,15 @@ client MUST act on the class it received, not on this table.
 
 `Number` is the `u16` the binary ack carries. `0` is never sent.
 
-A publish that reaches a broker while its shard is moving is not refused at
-once. Between a move's fence and its cut-over nobody serves the shard, so the
-broker holds the publish, before accepting it, until its routes show where the
-shard went and then sends it there, forwarded if that is another broker. A
-client sees a slower acknowledgement, not an error. Only a move that takes
-longer than `FELIX_SHARD_MOVE_HOLD_MS` (2 s by default), or a burst beyond
-`FELIX_SHARD_MOVE_HOLD_MAX` held publishes, is answered with
-`shard_unavailable` / `moving`, whose `message` names the stream and the reason,
-such as `publish to t1/ns/orders refused: shard is moving to another broker`.
-Cache
-and counter operations are held and forwarded the same way, under the same
-bounds. A write that reaches the new owner while it is still opening or
-fencing the shard is held the same way until it serves. A consumer-group operation is held too, and once the move cuts over is
-answered with `NotLeader` naming the new owner (an error with code
+A publish that reaches a broker while an in-memory shard is moving, between
+its owner's release and its successor taking over, is answered with
+`shard_unavailable` / `moving` and nothing is written. The `message` names the
+stream and the reason, such as `publish to t1/ns/orders refused: shard is
+moving to another broker`, and the client retries; once the routes name the
+successor the retry goes there. A write that reaches the new owner while it is
+still opening the shard is refused as `not_ready` the same way. A
+consumer-group operation, once the move cuts over, is answered with
+`NotLeader` naming the new owner (an error with code
 `not_leader` to a client without `FEATURE_REDIRECT`), because group operations
 are served only by the shard's leader and never forwarded. A group poll that
 is waiting for records when its shard moves away answers with no records.

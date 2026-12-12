@@ -716,15 +716,12 @@ In a clustered deployment:
 A drain or a rebalance moves a shard off a live broker. It is not a failure,
 and clients see less of it than of one:
 
-- **Publishes are held, not refused.** Between the fence and the cut-over
-  nobody serves the shard; a publish arriving then waits and is forwarded to
-  the new owner, which also holds it while it fences its replicas, usually a
-  round trip. Only a switch-over longer than `FELIX_SHARD_MOVE_HOLD_MS`
-  (2 s) refuses one, as `shard_unavailable` with reason `moving`, unwritten.
-- **Cache and counter operations are held and forwarded** the same way.
-  Consumer-group operations are held and then redirected to the new owner,
-  which `Client`'s group calls (and the Python, TypeScript, C and C# clients')
-  follow.
+- **A publish during a hand-over is retried, not lost.** A durable shard's
+  group hands leadership to the new owner; a publish that meets the gap is
+  refused as retryable, and a `Client` retries it. Cache and counter
+  operations behave the same. Consumer-group operations are redirected to the
+  new owner, which `Client`'s group calls (and the Python, TypeScript, C and
+  C# clients') follow.
 - **Subscriptions follow.** The old leader delivers what it committed, then
   ends each subscription with `shard_moved`. A `Client` subscription
   resumes on the new owner with nothing repeated or skipped. A cache watch
@@ -735,7 +732,8 @@ and clients see less of it than of one:
 - **An in-memory stream is never served by two brokers.** It has nothing to
   copy, so the old owner stops taking writes, closes the shard and says so,
   and only then does the new owner open it, empty. That costs about one
-  heartbeat interval, during which publishes are held. A write still
+  heartbeat interval, during which publishes are refused as `moving` and
+  retried. A write still
   unanswered two seconds after the close is refused, though it may already
   have reached the old owner's subscribers.
 

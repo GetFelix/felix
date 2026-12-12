@@ -2173,9 +2173,6 @@ not the same event as the shard becoming servable.
 | Metric | Meaning |
 | --- | --- |
 | `felix_broker_shard_open_failures_total` | non-zero means a shard the cluster believes is placed here is not being served |
-| `felix_broker_shard_move_held_total` | publishes that reached this broker while their shard was moving and were held for the cut-over instead of refused |
-| `felix_broker_shard_move_hold_seconds` | histogram: how long each held publish waited, however it ended |
-| `felix_broker_shard_move_hold_refused_total{reason}` | publishes to a moving shard refused as `moving`: `timed_out` when the move did not cut over within `FELIX_SHARD_MOVE_HOLD_MS`, `full` when `FELIX_SHARD_MOVE_HOLD_MAX` were already waiting |
 
 #### Resolving a shard to a node
 
@@ -2465,9 +2462,6 @@ Broker side:
 | `felix_broker_shard_watch_resyncs_total{reason}` | forced resnapshots: `gap_in_history` or `sequence_reset` |
 | `felix_broker_shard_watch_failures_total` | polls that failed outright |
 | `felix_broker_shard_watch_withheld_rereads_total` | snapshots taken to read again a Raft target withheld from a shard with none held |
-| `felix_broker_shard_move_held_total` | publishes held for a move's cut-over instead of refused |
-| `felix_broker_shard_move_hold_seconds` | histogram: how long each held publish waited |
-| `felix_broker_shard_move_hold_refused_total{reason}` | publishes to a moving shard refused: `timed_out` or `full` |
 
 Broker:
 

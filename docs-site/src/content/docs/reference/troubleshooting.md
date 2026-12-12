@@ -232,7 +232,7 @@ The error's `detail.reason` says why:
 
 | `reason` | Meaning |
 | --- | --- |
-| `moving` | The shard is moving and the move did not cut over within `FELIX_SHARD_MOVE_HOLD_MS` (default 2 s). Nothing was accepted. Retry after `detail.retry_after_ms`. |
+| `moving` | The shard's owner has released it for a move and its successor is not serving yet. Nothing was accepted. Retry after `detail.retry_after_ms`. |
 | `not_assigned` | Placement has not assigned the shard. `felixctl placement plan` says why it is waiting. |
 | `owner_unavailable` | The leader is known but not live or not reachable. |
 | `not_ready` | The leader has not finished opening the shard. |

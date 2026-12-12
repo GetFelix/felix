@@ -18,8 +18,6 @@
 /// The wire crate is where both sides already meet.
 pub use felix_wire::routing::shard_for;
 
-pub mod hold;
-
 use felix_common::random::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,7 +30,6 @@ use felix_router::{Resolution, ShardRouter, Unavailable};
 use crate::cluster::lease::LeaseState;
 use crate::cluster::lease::metrics as lease_metrics;
 use crate::shards::lifecycle::fence::Fenced;
-use crate::shards::routing::hold::MoveHold;
 use crate::shards::{ShardKey, ShardKind};
 
 /// Bound on one node catalog read. A control plane that accepts the request
@@ -153,13 +150,9 @@ pub use super::engine::{
 pub struct IngressRouter {
     router: Arc<ShardRouter>,
     view: ArcSwap<View>,
-    /// Woken on every new routing view, for writes held while their shard
-    /// moves.
-    changed: tokio::sync::Notify,
     /// The broker's control-plane lease, once membership has one. Unset only
     /// where there is no control plane to grant one.
     lease: std::sync::OnceLock<Arc<LeaseState>>,
-    hold: MoveHold,
     /// Routes for the shards the hybrid does not run. They never reach the
     /// view, so they are asked for first.
     engine_shards: std::sync::OnceLock<Arc<dyn EngineShards>>,
@@ -186,9 +179,7 @@ impl IngressRouter {
         Self {
             router,
             view,
-            changed: tokio::sync::Notify::new(),
             lease: std::sync::OnceLock::new(),
-            hold: MoveHold::disabled(),
             engine_shards: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_publish: std::sync::Mutex::new(None),
@@ -329,18 +320,7 @@ impl IngressRouter {
             .unwrap_or_default()
     }
 
-    /// Hold writes to a moving shard under `hold` rather than refusing them.
-    pub fn with_move_hold(mut self, hold: MoveHold) -> Self {
-        self.hold = hold;
-        self
-    }
-
-    /// The limits writes to a moving shard are held under.
-    pub fn move_hold(&self) -> &MoveHold {
-        &self.hold
-    }
-
-    /// Publish new routes and wake the writes held for a move.
+    /// Publish new routes.
     pub fn publish(
         &self,
         table: felix_router::RoutingTable,
@@ -476,123 +456,25 @@ impl IngressRouter {
         self.dispatch_in(&self.view.load(), key)
     }
 
-    /// [`Self::dispatch`] for a write, waiting out a planned move.
+    /// [`Self::dispatch`] for a write.
     ///
-    /// A shard between its fence and its cut-over is held until the routes
-    /// show where it went, then dispatched there; see [`hold`].
-    pub(crate) async fn dispatch_write(&self, key: &ShardKey) -> Dispatch {
-        self.dispatch_write_by(key).await.0
+    /// A shard whose owner has released it for a move is refused as moving
+    /// rather than forwarded: the released group admits nothing, and the
+    /// client's retry finds the successor once the routes name it.
+    pub(crate) fn dispatch_write(&self, key: &ShardKey) -> Dispatch {
+        self.dispatch_write_engine(key).0
     }
 
-    /// [`Self::dispatch_write`], and whether another engine runs `key` here:
-    /// what [`Self::engine_dispatch`]`.is_some()` would answer right after,
-    /// without a second dispatch when the first already asked the engine.
-    pub(crate) async fn dispatch_write_engine(&self, key: &ShardKey) -> (Dispatch, bool) {
-        let (dispatch, by) = self.dispatch_write_by(key).await;
-        let other_engine = match by {
-            AnsweredBy::Engine => true,
-            AnsweredBy::View { waited: false } => false,
-            // The engine may have taken the shard during the wait.
-            AnsweredBy::View { waited: true } => self.engine_dispatch(key).is_some(),
-        };
-        (dispatch, other_engine)
-    }
-
-    async fn dispatch_write_by(&self, key: &ShardKey) -> (Dispatch, AnsweredBy) {
-        // Not held through an election: the group answers who leads next,
-        // and the client's retry finds it.
+    /// [`Self::dispatch_write`], and whether another engine runs `key` here.
+    pub(crate) fn dispatch_write_engine(&self, key: &ShardKey) -> (Dispatch, bool) {
         if let Some(dispatch) = self.engine_dispatch(key) {
-            return (dispatch, AnsweredBy::Engine);
+            return (dispatch, true);
         }
-        let mut held = None;
-        let mut waited = false;
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            // Registered before the view is read, so a view published in
-            // between still wakes this.
-            changed.as_mut().enable();
-            let view = self.view.load();
-            let dispatch = self.dispatch_in(&view, key);
-            let moving = match &dispatch {
-                Dispatch::Unavailable(Reason::Moving) => true,
-                // The write waits for a takeover as it waits out a move,
-                // rather than failing the cut-over it arrived at.
-                Dispatch::Unavailable(Reason::NotReady) => false,
-                // The leader named here is fenced and will not take it,
-                // whether this broker would forward to it or cannot reach it.
-                _ => draining(&view, key),
-            };
-            if !moving {
-                return (settled(held, dispatch), AnsweredBy::View { waited });
-            }
-            if held.is_none() {
-                match self.hold.begin() {
-                    Ok(hold) => held = Some(hold),
-                    Err(_) => return (gave_up(dispatch), AnsweredBy::View { waited }),
-                }
-            }
-            let deadline = held.as_ref().map(hold::Held::deadline).expect("held");
-            waited = true;
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                if let Some(hold) = held.take() {
-                    hold.timed_out();
-                }
-                return (gave_up(dispatch), AnsweredBy::View { waited });
-            }
+        let view = self.view.load();
+        if draining(&view, key) {
+            return (Dispatch::Unavailable(Reason::Moving), false);
         }
-    }
-
-    /// Wait until `key` is not moving, this broker's routes have reached
-    /// `generation` (and `incarnation`, when the requester named one), and a
-    /// shard this broker has just taken is serving, or the hold gives up.
-    ///
-    /// Routes for a newer incarnation than the requester named are settled
-    /// at any generation: the ownership check refuses the forward, and no
-    /// wait would change that.
-    ///
-    /// For a write forwarded here: the requester may have seen a cut-over this
-    /// broker has not, may have sent it here in the gap before one, or may
-    /// have sent it the moment the routes named this broker, while it still
-    /// fences the replicas. Each settles in milliseconds, and the answer after
-    /// waiting is a definite one, and usually a success.
-    pub(crate) async fn settle(&self, key: &ShardKey, generation: u64, incarnation: Option<u64>) {
-        let mut held = None;
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let view = self.view.load();
-            let unsettled = match view.routes.table().get(&to_router_key(key)) {
-                Some(route) => {
-                    route.draining
-                        || match incarnation {
-                            Some(sent) if sent != route.incarnation => route.incarnation < sent,
-                            _ => route.generation < generation,
-                        }
-                }
-                None => generation > 0 || incarnation.is_some(),
-            };
-            if !unsettled {
-                if let Some(hold) = held {
-                    hold::Held::settled(hold);
-                }
-                return;
-            }
-            if held.is_none() {
-                match self.hold.begin() {
-                    Ok(hold) => held = Some(hold),
-                    Err(_) => return,
-                }
-            }
-            let deadline = held.as_ref().map(hold::Held::deadline).expect("held");
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                if let Some(hold) = held.take() {
-                    hold.timed_out();
-                }
-                return;
-            }
-        }
+        (self.dispatch_in(&view, key), false)
     }
 
     fn dispatch_in(&self, view: &View, key: &ShardKey) -> Dispatch {
@@ -633,17 +515,7 @@ impl IngressRouter {
 
     fn store(&self, view: View) {
         self.view.store(Arc::new(view));
-        self.changed.notify_waiters();
     }
-}
-
-/// What answered a write's dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnsweredBy {
-    /// Another engine that runs the shard here.
-    Engine,
-    /// The routes and the fence, after waiting out a move or not.
-    View { waited: bool },
 }
 
 /// Whether `key`'s leader in `view` has been fenced for a move.
@@ -652,19 +524,6 @@ fn draining(view: &View, key: &ShardKey) -> bool {
         .table()
         .get(&to_router_key(key))
         .is_some_and(|route| route.draining)
-}
-
-fn settled(held: Option<hold::Held<'_>>, dispatch: Dispatch) -> Dispatch {
-    if let Some(hold) = held {
-        hold.settled();
-    }
-    dispatch
-}
-
-/// What a write is told when the hold gives up on a moving shard: refused as
-/// moving, because forwarding to a fenced leader would only be refused there.
-fn gave_up(_dispatch: Dispatch) -> Dispatch {
-    Dispatch::Unavailable(Reason::Moving)
 }
 
 /// Decide what to do with a request, for a broker that may or may not be in a
@@ -687,7 +546,7 @@ pub fn dispatch(
     }
 }
 
-/// [`dispatch`] for a write, held through a planned move; see
+/// [`dispatch`] for a write; see
 /// [`IngressRouter::dispatch_write`].
 pub(crate) async fn dispatch_write(
     ingress: Option<&IngressRouter>,
@@ -699,7 +558,7 @@ pub(crate) async fn dispatch_write(
             .standalone_dispatch_write(key)
             .await
             .unwrap_or(Dispatch::Local { generation: 0 }),
-        Some(ingress) => ingress.dispatch_write(key).await,
+        Some(ingress) => ingress.dispatch_write(key),
     }
 }
 

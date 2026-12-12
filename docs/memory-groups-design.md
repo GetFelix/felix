@@ -11,8 +11,8 @@ ingress router, not the fence. The fence's gates, its shard guard and the
 servable set are deleted too; `fence::enter` and `fence::answer` stay as the
 mapping from a memory group's lease answer to a refusal. A standalone broker
 runs its in-memory streams as memory groups too, and one without a disk runs
-the memory-only runtime (see "Brokers without a disk"). The move hold and the
-non-Raft serving branches are not deleted yet. The
+the memory-only runtime (see "Brokers without a disk"). The move hold is
+deleted; the non-Raft serving branches are not deleted yet. The
 release in "Moving a live owner's shard" runs on the engine
 ([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
 is still only planned. Tracks
@@ -147,8 +147,8 @@ one is seeded from the restore incarnation and the change sequence
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
 
-The servable set is gone. The routing feed still keeps the move hold for
-these shards.
+The servable set and the move hold are gone: a write to a released shard is
+refused as `moving` and the client retries.
 
 ### What in-memory streams guarantee now
 
@@ -835,7 +835,7 @@ Counted at ebbd6ae31, tests included:
 | `shards/lifecycle/` lifecycle, open path, stores and their tests | About 5,900 lines | Done |
 | `shards/lifecycle/` fence gates and shard guard | 397 lines, 215 left | Done (#3361) |
 | `shards/routing/` servable set | part of 3,540 in 5 files | Done (#3361) |
-| `shards/routing/` move hold, `dispatch_in`, the lifecycle and memory feed arms | part of 3,540 in 5 files | PR 6 |
+| `shards/routing/` move hold and `settle` | part of 3,540 in 5 files | Done (#3361) |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
 | Non-Raft branches of `publish/worker.rs`, `serving/cache_routing.rs`, `serving/commit_ops.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6 |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |
