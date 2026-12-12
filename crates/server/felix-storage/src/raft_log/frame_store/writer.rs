@@ -564,7 +564,6 @@ impl Inner {
         digests: &[u64],
     ) -> std::result::Result<Written, (StorageError, bool)> {
         let first = log.next_index();
-        let first_offset = log.next_offset();
         let sealing = log.sealing();
         let passed = self.ceiling.is_passed(sealing);
         let wrote = match if passed {
@@ -628,10 +627,13 @@ impl Inner {
             }
         };
         // The whole append is in the tables from here: a failure writing
-        // the rest of it poisons the log.
-        producers
-            .unwrap_or_else(|| self.producers.lock())
-            .observe(first_offset, records, digests);
+        // the rest of it poisons the log. Each record at its own entry's
+        // base offset: past the marker an entry that holds none takes none.
+        producers.unwrap_or_else(|| self.producers.lock()).observe(
+            frames.iter().map(|frame| frame.base_offset),
+            records,
+            digests,
+        );
         let holds_trim = records
             .iter()
             .any(|record| matches!(record.mark, RecordMark::Trim { .. }));

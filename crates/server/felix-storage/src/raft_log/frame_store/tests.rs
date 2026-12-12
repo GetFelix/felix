@@ -1324,3 +1324,45 @@ async fn a_restore_point_is_bounded_by_the_logs_indexes() {
     assert_eq!(store.tail_index_now(), Index::new(4));
     store.close().await.expect("close");
 }
+
+/// **A wait for a record offset to be durable syncs the entry holding it.**
+/// Past the offset-rule marker entries that hold no record take no offset,
+/// so the offset read as an index names an entry far below the record's,
+/// one an earlier sync already covered.
+#[tokio::test]
+async fn a_durable_wait_past_the_marker_syncs_the_records_entry() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    let marks = std::iter::once(RecordMark::OffsetRule)
+        .chain((0..20).map(|_| RecordMark::Trim { floor: 0 }))
+        .map(|mark| AppendRecord {
+            payload: bytes::Bytes::new(),
+            timestamp_micros: 0,
+            mark,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    store
+        .append_pending_at_timed(Index::new(10), marks, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append")
+        .expect("followed the log");
+    store.sync().await.expect("sync");
+    assert_eq!(store.durable_next_index(), Index::new(31));
+    put(&store, 31, 10).await;
+    let last = store
+        .next_offset_after(Index::new(40))
+        .expect("read")
+        .expect("held");
+    assert!(last < 31, "offsets run behind indexes: {last}");
+
+    store.ensure_durable(last).await.expect("durable");
+    assert_eq!(store.durable_next_index(), Index::new(41));
+}

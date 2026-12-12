@@ -42,7 +42,6 @@ use crate::disk_log::{
     ProducerSequence, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::Index;
-use crate::log::position::one_per_entry;
 use crate::log::{
     AppendRecord, AppendResult, BoxFuture, CondPiece, FsyncMode, LogConfig, LogRecord, Offset,
     ReadPage, ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
@@ -605,13 +604,16 @@ impl FrameStore {
     pub async fn forgotten_cuts_from(&self, base: Offset) -> Result<ForgottenCuts> {
         self.blocking(move |inner| {
             'scan: loop {
-                let (oldest, mut from, mut carried) = {
+                let (oldest, mut from, mut at, mut carried) = {
                     let log = inner.log.read();
                     inner.check_usable()?;
                     let carried = inner.producers.lock().carried_from();
-                    (log.oldest_index(), log.oldest_index(), carried)
+                    let oldest = log.oldest_index();
+                    (oldest, oldest, log.oldest_offset(), carried)
                 };
-                while one_per_entry::offset_at(from) < base {
+                // By offset: indexes and offsets part past the marker and
+                // at every batch entry.
+                while at < base {
                     let frames = {
                         let log = inner.log.read();
                         inner.check_usable()?;
@@ -622,6 +624,8 @@ impl FrameStore {
                     };
                     let Some(last) = frames.last() else { break };
                     from = last.index.next();
+                    at = offset_after(last.base_offset, last.count(), last.switched)
+                        .unwrap_or(Offset::MAX);
                     'frames: for frame in frames {
                         for record in records_from_frame(frame).map_err(StorageError::Io)? {
                             if record.offset >= base {
@@ -983,9 +987,14 @@ impl FrameStore {
         if self.inner.written_commit() {
             return Ok(());
         }
-        // The durable bound counts entries, and `target` is a record offset:
-        // the two agree only below the offset-rule marker.
-        self.sync_through(one_per_entry::entry_at(target)).await
+        // The durable bound counts entries and `target` is a record offset,
+        // so sync through the entry holding the record below it. Past the
+        // offset-rule marker an index is no offset.
+        let Some(last) = target.checked_sub(1) else {
+            return Ok(());
+        };
+        let holding = self.index_at_offset(last)?;
+        self.sync_through(holding.next()).await
     }
 }
 
@@ -1487,7 +1496,9 @@ impl Inner {
         };
         let log = self.log.read();
         if skip {
-            let base = one_per_entry::offset_at(log.oldest_index());
+            // The oldest entry's own offset: past the offset-rule marker
+            // indexes run ahead of offsets, so the index is no offset.
+            let base = log.oldest_offset();
             let mut head = self.head.lock();
             self.apply_head(&mut head);
             let oldest = base.max(head.floor());

@@ -225,3 +225,58 @@ async fn the_producer_table_is_pruned_at_the_oldest_offset() {
     assert_eq!(answers(&store), before, "after a reopen");
     store.close().await.expect("close");
 }
+
+/// **Past the marker an append numbers each record at its entry's base
+/// offset.** The marker and a trim there take no offset, so a batch
+/// written in the same append right after the trim starts at offset 2, as
+/// an open reads it.
+#[tokio::test]
+async fn a_batch_after_a_trim_past_the_marker_is_held_at_its_offsets() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 2).await;
+    let rule = AppendRecord {
+        payload: bytes::Bytes::new(),
+        timestamp_micros: 0,
+        mark: RecordMark::OffsetRule,
+        publisher: None,
+        headers: None,
+    };
+    let trim = AppendRecord {
+        mark: RecordMark::Trim { floor: 0 },
+        ..rule.clone()
+    };
+    write(&store, 2, vec![rule]).await;
+    write(
+        &store,
+        3,
+        vec![trim, piece(0, 0, 2, "a"), piece(0, 1, 2, "b")],
+    )
+    .await;
+    let held = |store: &FrameStore| match store.producer_sequence(9, 0) {
+        ProducerSequence::Held { first, last, .. } => (first, last),
+        other => panic!("batch 0 not held: {other:?}"),
+    };
+    assert_eq!(held(&store), (2, 3));
+    store.close().await.expect("close");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    assert_eq!(held(&store), (2, 3));
+}
+
+/// **The cut batches a copy must refuse are read up to its base offset,
+/// not its base index.** Indexes run ten ahead of offsets here, so batch 1,
+/// cut at offsets 2 and 3, sits at indexes past the copy's base of 5.
+#[tokio::test]
+async fn forgotten_cuts_are_read_up_to_an_offset() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    store
+        .reset_to_at_for_tests(Index::new(10), 0)
+        .await
+        .expect("reset");
+    write(&store, 10, vec![piece(0, 0, 2, "a"), piece(0, 1, 2, "b")]).await;
+    write(&store, 12, vec![piece(1, 0, 3, "c"), piece(1, 1, 3, "d")]).await;
+    put(&store, 14, 1).await;
+    let cuts = store.forgotten_cuts_from(5).await.expect("cuts");
+    assert_eq!(cuts.sequence(9), Some(1));
+}
