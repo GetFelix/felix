@@ -22,7 +22,7 @@ that `compose.yaml` pins, and its credentials are for local use only. See
 **Next:** the [Quickstart](https://docs.getfelix.dev/getting-started/quickstart/) has the Rust client and a
 three-node cluster, and the rest is at [docs.getfelix.dev](https://docs.getfelix.dev).
 
-**Watch it survive a killed leader.** [See failover on your laptop](https://docs.getfelix.dev/getting-started/failover-on-your-laptop/)
+**Watch it survive a killed leader.** [See failover on your laptop](https://docs.getfelix.dev/next/getting-started/failover-on-your-laptop/)
 starts three brokers, kills the leader mid-write, and checks from outside that no acknowledged write was lost
 (`demos/failover/run.sh up`).
 
@@ -92,7 +92,7 @@ From 0.8 each durable shard is a Raft group. A publish can wait for a quorum of 
 before it is acknowledged, and a shard whose leader dies elects a new one, also while the
 control plane is down. The 0.7 releases replicate with leader leases and log shipping instead,
 and 0.8 cannot read their data: see
-[Upgrading to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/).
+[Upgrading to 0.8](https://docs.getfelix.dev/next/release-notes/upgrading-to-0-8/).
 
 [`docs/overview.md`](docs/overview.md) is the whole system in ten minutes, and
 [ARCHITECTURE.md](ARCHITECTURE.md) maps the code.
