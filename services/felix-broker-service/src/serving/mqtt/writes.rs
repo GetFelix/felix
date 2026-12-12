@@ -37,7 +37,7 @@ use crate::serving::forward::{
 use crate::serving::limits::TenantRates;
 use crate::shards::lifecycle::fence;
 use crate::shards::routing::{
-    Dispatch, RaftIdempotentPublish, RaftRefusal, StreamEngine, dispatch_write,
+    Dispatch, RaftIdempotentPublish, RaftRefusal, Reason, StreamEngine, dispatch_write,
 };
 use crate::shards::{ShardKey, ShardKind};
 
@@ -65,6 +65,12 @@ struct Forwarding<P> {
     budget: Duration,
 }
 
+/// How long a batch waits out a shard that is moving to another broker, and
+/// the first pause before it dispatches again (doubling). An MQTT client has
+/// no redirect to follow, so the front-end retries for it.
+const MOVE_WAIT: Duration = Duration::from_secs(2);
+const MOVE_FIRST_PAUSE: Duration = Duration::from_millis(20);
+
 /// How one send of a batch ended.
 enum Sent {
     Written,
@@ -73,6 +79,9 @@ enum Sent {
     /// Nothing was written: the shard's Raft group here has no leader to
     /// take it right now, as during an election.
     Leaderless,
+    /// Nothing was written: the shard's owner has released it for a move and
+    /// the routes do not yet name the successor.
+    Moving,
     /// It may be in the log and sending it again cannot tell: the owner's
     /// write or its quorum wait failed after the batch took offsets.
     Unknown(&'static str),
@@ -234,7 +243,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 Sent::Written => return Ok(()),
                 Sent::Unknown(reason) => return Err(WriteError::OutcomeUnknown(reason)),
                 Sent::Unanswered(reason) => lost = Some(reason),
-                Sent::Refused(_) | Sent::Leaderless => {
+                Sent::Refused(_) | Sent::Leaderless | Sent::Moving => {
                     unreachable!("a proposed batch is written or unanswered")
                 }
             }
@@ -246,7 +255,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 Some(Sent::Written) => return Ok(()),
                 Some(Sent::Unknown(reason)) => return Err(WriteError::OutcomeUnknown(reason)),
                 Some(Sent::Unanswered(reason)) => lost = Some(reason),
-                Some(Sent::Refused(_) | Sent::Leaderless) | None => {}
+                Some(Sent::Refused(_) | Sent::Leaderless | Sent::Moving) | None => {}
             }
         }
         for at in 0..batch.records.len() {
@@ -321,6 +330,8 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         // success says what happened to the batch, so every other ending is
         // an unknown outcome rather than a refusal.
         let mut resends = 0u32;
+        let mut moves = 0u32;
+        let moving_since = Instant::now();
         loop {
             let sent = self
                 .send(batch, key, handle, &payloads, &headers, deadline)
@@ -342,6 +353,21 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                         continue;
                     }
                     (None, _) => return Err(WriteError::Refused(Refusal::NotOwner)),
+                },
+                // Dispatched afresh each time, so the retry follows the routes
+                // to the successor once they name it. A batch whose answer was
+                // lost keeps to its own resend cadence.
+                Sent::Moving => match unanswered {
+                    Some(reason) => reason,
+                    None => {
+                        let pause = MOVE_FIRST_PAUSE * 2u32.pow(moves.min(7));
+                        if moving_since.elapsed() + pause > MOVE_WAIT {
+                            return Err(WriteError::Refused(Refusal::NotOwner));
+                        }
+                        tokio::time::sleep(pause).await;
+                        moves += 1;
+                        continue;
+                    }
                 },
                 Sent::Refused(refusal) => match unanswered {
                     None => return Err(WriteError::Refused(refusal)),
@@ -402,6 +428,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     .await;
             }
             Dispatch::Unavailable(_) if on_raft => return Sent::Leaderless,
+            Dispatch::Unavailable(Reason::Moving) => return Sent::Moving,
             Dispatch::Unavailable(_) => return Sent::Refused(Refusal::NotOwner),
         };
         // Held through the fanout and asked before the answer, for an

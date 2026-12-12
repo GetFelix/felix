@@ -2,6 +2,7 @@
 //! group when this broker runs Raft.
 
 use super::*;
+use crate::shards::routing::EngineShards;
 use crate::test_support::memory_groups::set_raft_without_groups;
 use felix_storage::log::Index;
 
@@ -50,14 +51,13 @@ struct Served {
     broker: Arc<Broker>,
     runtime: felix_replication::raft::GroupRuntime,
     lease: Arc<crate::cluster::lease::LeaseState>,
+    shards: Arc<crate::shards::raft::RaftShards>,
     key: crate::shards::ShardKey,
     handler: ForwardingHandler,
     _root: TempDir,
 }
 
 async fn served() -> Served {
-    use crate::shards::routing::EngineShards;
-
     let root = tempfile::tempdir().expect("tempdir");
     let config = felix_storage::log::LogConfig {
         fsync_mode: felix_storage::log::FsyncMode::None,
@@ -134,6 +134,7 @@ async fn served() -> Served {
         broker,
         runtime,
         lease,
+        shards,
         key,
         handler,
         _root: root,
@@ -278,5 +279,41 @@ async fn a_forward_to_an_in_memory_shard_whose_lease_lapsed_is_refused() {
         served.probe().await,
         Index::new(before.get() + 1),
         "the refused write landed"
+    );
+}
+
+/// **A forward that reaches an owner that has released the shard is refused
+/// and writes nothing**: the release closed the group to new writes, so the
+/// sender's retry finds the successor rather than a copy of the batch landing
+/// on the old owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_to_a_released_in_memory_shard_is_refused_unwritten() {
+    let served = served().await;
+    let mut subscription = served
+        .broker
+        .subscribe(TENANT, NAMESPACE, STREAM, 0)
+        .await
+        .expect("subscribe");
+    let mut release = crate::test_support::memory_groups::ticks_on(LOCAL, GENERATION + 1);
+    release.key = served.key.clone();
+    release.state = "draining".to_string();
+    release.successor = Some("broker-b".to_string());
+    release.replicas = vec!["broker-b".to_string()];
+    let fed = [(served.key.clone(), release)].into_iter().collect();
+    served.shards.serve_memory(&fed).await;
+    assert_eq!(
+        served.shards.released_memory(),
+        vec![(served.key.clone(), GENERATION + 1)]
+    );
+
+    let answer = served.handler.apply(forwarded()).await;
+    assert!(
+        matches!(answer, InternalMessage::ForwardPublishError(_)),
+        "a forward to a released shard was not refused: {answer:?}"
+    );
+    let heard = tokio::time::timeout(Duration::from_millis(200), subscription.recv()).await;
+    assert!(
+        !matches!(heard, Ok(Some(_))),
+        "the refused forward reached a subscriber: {heard:?}"
     );
 }

@@ -835,7 +835,7 @@ Counted at ebbd6ae31, tests included:
 | `shards/lifecycle/` lifecycle, open path, stores and their tests | About 5,900 lines | Done |
 | `shards/lifecycle/` fence gates and shard guard | 397 lines, 215 left | Done (#3361) |
 | `shards/routing/` servable set | part of 3,540 in 5 files | Done (#3361) |
-| `shards/routing/` move hold and `settle` | part of 3,540 in 5 files | Done (#3361) |
+| `shards/routing/` `dispatch_in` and the memory feed arm (the move hold and `settle` are deleted, #3361) | part of 3,540 in 5 files | PR 6 |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
 | Non-Raft branches of `publish/worker.rs`, `serving/cache_routing.rs`, `serving/commit_ops.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6 |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |

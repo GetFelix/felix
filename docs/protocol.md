@@ -2529,7 +2529,11 @@ its owner's release and its successor taking over, is answered with
 `shard_unavailable` / `moving` and nothing is written. The `message` names the
 stream and the reason, such as `publish to t1/ns/orders refused: shard is
 moving to another broker`, and the client retries; once the routes name the
-successor the retry goes there. A write that reaches the new owner while it is
+successor the retry goes there. `Connection::publisher` and the streaming
+publishers do not retry for you, because a resend would reorder the stream, so
+they return the refusal. `Client` retries it. An MQTT connection has no
+redirect to follow, so the broker retries the write itself for up to two
+seconds before refusing it. A write that reaches the new owner while it is
 still opening the shard is refused as `not_ready` the same way. A
 consumer-group operation, once the move cuts over, is answered with
 `NotLeader` naming the new owner (an error with code

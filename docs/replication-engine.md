@@ -118,7 +118,7 @@ memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:814` `check_acknowledgeable`
-- MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
+- MQTT: `serving/mqtt/writes.rs:482` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
 - Atomic commits: `serving/commit_ops.rs:429` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:272` `check_acknowledgeable`
@@ -1300,7 +1300,7 @@ different points after a failover.
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard
    (`shards/engine/local.rs:115` `committed_bound`, `:135` `confirm_read`,
-   `serving/forward/owner.rs:610`).
+   `serving/forward/owner.rs` `check_ownership`).
 2. **One delivery rule.** Readers receive only committed records, on
    `Leader` streams as well as `Quorum` ones, through every read path. A
    `Leader` publisher is still acknowledged as soon as the leader has the

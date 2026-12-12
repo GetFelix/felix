@@ -44,6 +44,12 @@ fn ingress(leader: &str) -> Arc<IngressRouter> {
 
 /// Publish a view in which `leader` leads the shard at `generation`.
 fn show(ingress: &IngressRouter, leader: &str, generation: u64) {
+    show_as(ingress, leader, generation, "active");
+}
+
+/// [`show`] with the shard in `state`; "draining" is a leader that has
+/// released it for a move.
+fn show_as(ingress: &IngressRouter, leader: &str, generation: u64, state: &str) {
     let nodes: HashMap<String, NodeRef> = [(LOCAL, 7001), (OWNER, 7002), ("broker-c", 7003)]
         .into_iter()
         .map(|(id, port)| {
@@ -66,8 +72,8 @@ fn show(ingress: &IngressRouter, leader: &str, generation: u64) {
             leader: leader.to_string(),
             replicas: vec![follower.to_string()],
             generation,
-            state: "active".to_string(),
-            successor: None,
+            state: state.to_string(),
+            successor: (state == "draining").then(|| OWNER.to_string()),
             routing: Default::default(),
             incarnation: 0,
             fence_storage_ids: Default::default(),
@@ -495,4 +501,67 @@ async fn a_batch_for_an_in_memory_shard_without_a_group_is_refused() {
         .write_batch(&batch(0, 41, &["plant/a"]), &shard(), &handle, None, None)
         .await;
     assert_eq!(result, Err(WriteError::Refused(Refusal::NotOwner)));
+}
+
+/// **A write that meets a released shard is dispatched again until the routes
+/// name the successor**, then forwarded there once and acknowledged. An MQTT
+/// client cannot follow a redirect, and a `not_owner` refusal is final for
+/// it, so the front-end waits the move out.
+#[tokio::test]
+async fn a_write_to_a_shard_that_is_moving_is_sent_again_to_its_successor() {
+    let owner = ScriptedOwner::new([ok()]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let broker = broker(true, dir.path()).await;
+    broker.record_headers_when(|| true);
+    let routes = ingress(LOCAL);
+    show_as(&routes, LOCAL, GENERATION + 1, "draining");
+    let writes = BrokerWrites::new(
+        Arc::clone(&broker),
+        Arc::new(crate::shards::routing::StreamEngine::new(Some(Arc::clone(
+            &routes,
+        )))),
+        Duration::from_secs(1),
+    )
+    .with_forwarding(Arc::clone(&owner), Duration::from_secs(5));
+    let moved = Arc::clone(&routes);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        show(&moved, OWNER, GENERATION + 2);
+    });
+
+    writes
+        .write(batch(0, 41, &["plant/a"]))
+        .await
+        .expect("the retry reached the successor");
+
+    let sent = owner.sent();
+    assert_eq!(sent.len(), 1, "forwarded once, after the routes moved");
+    assert_eq!(sent[0].1.shard.generation, GENERATION + 2);
+    assert!(stored(&broker).await.is_empty(), "nothing written here");
+}
+
+/// A shard that stays moving past the wait is refused, as before.
+#[tokio::test]
+async fn a_shard_that_stays_moving_is_refused_after_the_wait() {
+    let owner = ScriptedOwner::new([]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let broker = broker(true, dir.path()).await;
+    broker.record_headers_when(|| true);
+    let routes = ingress(LOCAL);
+    show_as(&routes, LOCAL, GENERATION + 1, "draining");
+    let writes = BrokerWrites::new(
+        Arc::clone(&broker),
+        Arc::new(crate::shards::routing::StreamEngine::new(Some(routes))),
+        Duration::from_secs(1),
+    )
+    .with_forwarding(Arc::clone(&owner), Duration::from_secs(5));
+
+    let started = Instant::now();
+    let result = writes.write(batch(0, 41, &["plant/a"])).await;
+
+    assert_eq!(result, Err(WriteError::Refused(Refusal::NotOwner)));
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(owner.sent().is_empty());
+    assert!(stored(&broker).await.is_empty());
 }
