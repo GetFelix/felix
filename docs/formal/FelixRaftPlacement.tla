@@ -1201,6 +1201,19 @@ DirectScope ==
     /\ \A c \in Brokers : (term'[c] > term[c] /\ role'[c] = "candidate")
         => \A s \in Brokers \ {c} : term[s] < term'[c]
 
+\* A VIEW that folds states differing only in values no step, invariant or
+\* property reads. votedFor is never read: one vote a term follows from
+\* GrantVote's term[s] < term[c]. A broker's granted is read only while it
+\* is a candidate, and Campaign sets it afresh; its match only while it
+\* leads, and BecomeLeader resets it. A wipe moves the role with them, so
+\* folded states keep the same successors and the same verdicts.
+GhostView ==
+    <<role, term,
+      [s \in Brokers |-> IF role[s] = "candidate" THEN granted[s] ELSE {}],
+      elected, xfer, log, commitIdx,
+      [s \in Brokers |-> IF role[s] = "leader" THEN match[s] ELSE [m \in Ids |-> 0]],
+      committed, ident, plane, delivered, used>>
+
 ----------------------------------------------------------------------------
 
 TypeOK ==
@@ -1367,5 +1380,15 @@ NeverWipedLeads == ~(used.wiped # Nobody /\ role[used.wiped] = "leader")
 
 \* A removed copy's directory was deleted.
 NeverDeletes == ~used.deleted
+
+\* The wiped member's old process still runs in the spare slot, its
+\* successor has claimed the slot and votes again, a write is
+\* acknowledged, and some broker has reached the last term.
+NeverGhostOutlived ==
+    ~(/\ who[GhostSlot] # Nobody
+      /\ claimed[who[GhostSlot]]
+      /\ hold[who[GhostSlot]] = 0
+      /\ Acked # {}
+      /\ \E s \in Brokers : term[s] = MaxTerm)
 
 =============================================================================
