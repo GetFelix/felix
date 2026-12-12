@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797094343416,
+  "lastUpdate": 1797104086509,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85020,6 +85020,58 @@ window.BENCHMARK_DATA = {
             "range": "76498.09",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 985002.98\nmean: 951519.39\nstdev: 76498.09\ncv: 8.04%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e74691e69553833b85e9433f68400a1aa4e40a72",
+          "message": "storage(raft): read, sync and cut by offset past the offset-rule marker (#3359) (#3810)\n\n* storage(raft): read, durable wait, cuts and producers by offset past the marker (#3359)\n\nFour places still read a Raft index as a record offset, which only holds\nbelow the offset-rule marker:\n\n- read_records refused a client read below one_per_entry::offset_at(oldest\n  index). Past the marker indexes run ahead of offsets, so after a purge\n  an Earliest reader was told the oldest record was past records the log\n  still held, and resumed past them. It now uses the oldest segment's\n  base offset.\n- ensure_durable (a duplicate idempotent publish's wait) synced through\n  entry_at(offset), an entry below the record's. It now syncs through the\n  entry holding the record below the target.\n- forgotten_cuts_from stopped its scan at an index, so it missed cut\n  batches when indexes ran ahead of offsets.\n- An append numbered producer records first_offset + i; a trim past the\n  marker takes no offset, so the live table disagreed with a reopen.\n  Each record now takes its frame's base offset.\n\nSpec-Unaffected: storage offset lookups; the modelled rule is unchanged, the code now follows it\n\n* storage, replication: refuse a missing end past the marker instead of asserting (#3359)\n\nhide.rs end_of and append_offset, StreamSnapshot::end_after, the\nmachine's applied_end and snapshot install fell back to index + 1 past\nthe offset-rule marker with only a debug_assert. A release build would\nnumber the entry wrong. Each now returns an error. Docs and changelog.\n\nSpec-Unaffected: turns unreachable-by-design fallbacks into errors; no modelled behaviour changes\n\n* docs: move machine.rs citations past the new lines (#3359)\n\nSpec-Unaffected: line citations only\n\n* storage(raft): hold a bound below the log at the oldest offset; answer a durable wait a reset passed (#3359)\n\nA reader's bound below the log's oldest entry read the entry's index as an\noffset. Past the offset-rule marker offsets can run behind indexes, so that\ncould pass readers over records entries above the base hold. It now stops at\nthe oldest offset, as the failed-read arm does.\n\nensure_durable for a record a reset left below the log looked for an entry\npast the log's end and failed; it now answers Ok. Its offset lookup runs on\nthe blocking pool, as the other readers do.\n\nSpec-Unaffected: storage-local offset lookups; the Raft model does not cover record offsets",
+          "timestamp": "2026-12-12T19:23:56Z",
+          "tree_id": "194f9780f14df41a043c6b858327660f9071912b",
+          "url": "https://github.com/GetFelix/felix/commit/e74691e69553833b85e9433f68400a1aa4e40a72"
+        },
+        "date": 1797104085608,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 405749.46,
+            "range": "36072.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 405749.46\nmean: 414795.03\nstdev: 36072.61\ncv: 8.70%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 405749.46,
+            "range": "36072.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 405749.46\nmean: 414795.03\nstdev: 36072.61\ncv: 8.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 96659.97,
+            "range": "842.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 96659.97\nmean: 96558.75\nstdev: 842.20\ncv: 0.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 966599.69,
+            "range": "8422.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 966599.69\nmean: 965587.46\nstdev: 8422.03\ncv: 0.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
