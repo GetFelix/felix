@@ -736,13 +736,14 @@ built on Felix that keeps its leases in a Felix cache.) The causes found in
   threads of their own, but only where stream groups had them, and those
   start at eight cores. On the 4-core CI runner the lease cache was back on
   the broker runtime, and reads took up to 2.7 s (#3577).
-- With its own thread, the cache group's messages still went through the
-  peer transport on the broker runtime, where the stream groups' tasks run
-  under eight cores. Its queue ran 100 to 400 ms behind while shards opened,
-  a heartbeat round took up to 0.8 s, and a read waits for up to two rounds,
-  so reads reached 2.4 s (#3808). The peer transport now gets a runtime of
-  its own on such hosts. That cut the median read under load from 0.2 to
-  0.35 s to about 0.1 s, but the slowest reads still take about 1 s.
+- With its own thread, the cache group's heartbeats were still batched,
+  sent and answered on the broker runtime, where the stream groups' tasks
+  run under eight cores. Its queue ran 100 to 400 ms behind while shards
+  opened, a heartbeat round took up to 0.8 s, and a read waits for up to
+  two rounds, so reads reached 2.4 s (#3808). The peer transport now has a
+  runtime of its own on such hosts. In three paired runs the slowest
+  heartbeat round was 0.6 to 0.77 s before and 0.11 s after, and the
+  slowest read 0.5 to 1.1 s before and 0.2 to 0.8 s after.
 
 The test starts three brokers with the fleet features felixd finalizes and a
 one-shard `Quorum` cache with three replicas, `leases`. A canary renews four
@@ -794,7 +795,7 @@ one later, and the gap between two renewals can then exceed 2 s. The lapse
 check covers that case: it fails the run whenever the cache refuses a renewal
 because the entry has expired, whatever the timings were.
 
-Reads stay under 0.4 s on a saturated runner. Starvation looks different: the
+Reads stay under 1 s on a saturated runner. Starvation looks different: the
 canary's renewals and reads time out at 5 to 6 s, several rounds in a row.
 With copies opened on a runtime worker (#3032), a few reads in each run took 2
 to 2.8 s.

@@ -56,7 +56,7 @@ const RENEWAL_BOUND_PER_PR: Duration = TTL.saturating_sub(RENEW_EVERY);
 /// The same on the nightly runner. Release brokers leave CPU to spare and
 /// healthy renewals take about 0.33 s, so the guard stays tight there.
 const RENEWAL_BOUND_NIGHTLY: Duration = Duration::from_secs(2);
-/// The slowest a read under load may be. Reads stay under 0.4 s on a saturated
+/// The slowest a read under load may be. Reads stay under 1 s on a saturated
 /// runner. Without the #1799 and #1800 fixes they took 2.5 to 2.7 s, and
 /// without the #1801 fix 5 to 6 s. `docs/cluster-harness.md` has the runs.
 const READ_BOUND: Duration = Duration::from_secs(2);

@@ -49,9 +49,11 @@ pub(super) fn shard_state(config: &BrokerConfig) -> Option<ShardState> {
 }
 
 /// The runtime the peer transport runs on, when it needs one of its own:
-/// its QUIC endpoints, the answers to peers' Raft messages, and the timing
-/// and sending of heartbeat batches. Forwarded publishes and every other
-/// request stay on the broker runtime.
+/// the answers to peers' Raft messages, the timing and sending of heartbeat
+/// batches, and its QUIC endpoints' drivers and stream pumps unless the QUIC
+/// I/O runtime pool has them (the default on macOS). Forwarded publishes,
+/// which can release and fan out inline, and every other request stay on the
+/// broker runtime.
 ///
 /// Under eight cores stream groups get no group threads and their openraft
 /// tasks run on the broker runtime, while the cache group has a thread of

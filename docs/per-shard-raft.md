@@ -3237,8 +3237,8 @@ that thread's queue, and one wake-up runs every ready task of every group.
   driver and the group's other tasks.
 - Elsewhere: publishers, subscribers, the ticker and `follow_commits` (one
   pass can fan a page out to many subscribers without yielding) stay on the
-  broker runtime, and log IO on the log's own thread. The peer transport stays
-  there too, except where stream groups have no group threads (below).
+  broker runtime, and log IO on the log's own thread. So does the peer
+  transport, except where stream groups have no group threads (below).
   A write still crosses threads entering a group (publisher to publish task,
   peer to core) and leaving it (answers, fanout, network sends).
 - A group thread does not wait on disk in normal operation. Log work goes to
@@ -3256,17 +3256,25 @@ that thread's queue, and one wake-up runs every ready task of every group.
   takes no lock held across an await (one waits only while the pool dials up
   to its size). Quinn drivers and stream pumps run on the QUIC I/O runtime,
   or else the runtime the peer endpoint was bound on.
-- Where stream groups have no group threads, the peer transport gets a
-  runtime of its own with two threads: its QUIC drivers, its stream pumps and
-  the handlers of peers' messages (`node/cluster.rs`, `peer_runtime`). There
-  the stream groups' tasks share the broker runtime, and opening hundreds of
-  shards at once kept its queue 100 to 400 ms long. A message crosses that
-  queue several times each way, so a cache group's heartbeats took up to
-  0.8 s to come back though the group had its own thread, and lease reads,
-  which wait for up to two heartbeat rounds, went past 2 s (#3808). With the
-  transport moved, the canary's median read under load fell from 0.2 to
-  0.35 s to about 0.1 s. The slowest reads still take about 1 s, because the
-  heartbeat round trip itself shrank only a little.
+- Where stream groups have no group threads but the cache group has one
+  (four to seven cores), a broker with peers gives the peer transport a
+  runtime of its own with two threads (`node/cluster.rs`, `peer_runtime`).
+  Peers' Raft messages are answered there, and heartbeat batches are timed
+  and sent from there. The QUIC endpoints are bound on it too, so their
+  drivers and stream pumps run there, except where the QUIC I/O runtime
+  pool already holds them (by default on macOS, see
+  `FELIX_IO_RUNTIME_THREADS`). Forwarded publishes, pings and every other
+  request stay on the broker runtime, because a forwarded publish can
+  release and fan out inline.
+  Opening hundreds of shards at once kept the broker runtime's queue 100 to
+  400 ms long, and the cache group's heartbeats waited in it while being
+  batched, sent and answered, though the group had its own thread. A lease
+  read waits for up to two heartbeat rounds, and one went past 2 s (#3808).
+  In three paired CI runs of the canary (before and after on one runner),
+  the slowest cache heartbeat round trip was 0.6 to 0.77 s before and
+  0.11 s after. The median read was 0.16 to 0.38 s before and 0.06 to
+  0.08 s after, and the slowest read 0.5 to 1.1 s before and 0.2 to 0.8 s
+  after.
 - A panic in a group task ends only that task, as on the broker runtime.
   The thread and its other groups keep running.
 
