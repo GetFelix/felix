@@ -85,8 +85,8 @@ pub(super) fn peer_runtime(
         .map(|runtime| runtime.handle().clone())
 }
 
-/// Threads of the peer transport's own runtime: one to drive the sockets and
-/// one to answer while it does.
+/// Threads of the peer transport's own runtime. It carries messages, not
+/// group work, so two keep up on a small host.
 const PEER_RUNTIME_THREADS: usize = 2;
 
 /// Whether the peer transport gets a runtime of its own: only when stream

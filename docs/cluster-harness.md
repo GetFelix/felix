@@ -741,7 +741,8 @@ built on Felix that keeps its leases in a Felix cache.) The causes found in
   under eight cores. Its queue ran 100 to 400 ms behind while shards opened,
   a heartbeat round took up to 0.8 s, and a read waits for up to two rounds,
   so reads reached 2.4 s (#3808). The peer transport now gets a runtime of
-  its own on such hosts.
+  its own on such hosts. That cut the median read under load from 0.2 to
+  0.35 s to about 0.1 s, but the slowest reads still take about 1 s.
 
 The test starts three brokers with the fleet features felixd finalizes and a
 one-shard `Quorum` cache with three replicas, `leases`. A canary renews four

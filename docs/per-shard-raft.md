@@ -3263,7 +3263,10 @@ that thread's queue, and one wake-up runs every ready task of every group.
   shards at once kept its queue 100 to 400 ms long. A message crosses that
   queue several times each way, so a cache group's heartbeats took up to
   0.8 s to come back though the group had its own thread, and lease reads,
-  which wait for up to two heartbeat rounds, went past 2 s (#3808).
+  which wait for up to two heartbeat rounds, went past 2 s (#3808). With the
+  transport moved, the canary's median read under load fell from 0.2 to
+  0.35 s to about 0.1 s. The slowest reads still take about 1 s, because the
+  heartbeat round trip itself shrank only a little.
 - A panic in a group task ends only that task, as on the broker runtime.
   The thread and its other groups keep running.
 
