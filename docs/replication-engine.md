@@ -120,7 +120,6 @@ wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answe
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:816` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
-- Atomic commits: `serving/commit_ops.rs:429` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:272` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
@@ -168,7 +167,7 @@ reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:340` `read_bound`,
-`serving/group_ops.rs:283` `confirm_read_leader` and `:437` `confirm_read_leader`, `serving/commit_ops.rs:475` `confirm_read_leader`,
+`serving/group_ops.rs:283` `confirm_read_leader` and `:437` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
