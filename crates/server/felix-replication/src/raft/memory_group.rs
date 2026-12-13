@@ -454,7 +454,6 @@ pub(super) fn command(record: Record) -> Command {
         publisher: None,
         headers: record.headers.map(Box::new),
         written: None,
-        cond: None,
     }
 }
 

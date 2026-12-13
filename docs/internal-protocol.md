@@ -771,9 +771,7 @@ After the report byte comes the message:
   entries. An entry is its log id and a payload: `u8` 0 for a blank entry,
   1 for a record (append time `u64`, `u32` length, the bytes), 2 for a
   membership, 3 for the one record of an idempotent batch (producer id
-  `u64` and sequence `u64`, then the record), 4 for a record of an
-  idempotent batch of several (producer id `u64`, sequence `u64`, position
-  `u32`, batch length `u32`, then the record), 5 for a conditional
+  `u64` and sequence `u64`, then the record), 5 for a conditional
   publish's record (the offset it must be written at, `u64`, then the
   record). A member writes entry 5 as the record only when the entry's
   index is that offset, and as a blank entry otherwise. A leader replicates
@@ -790,7 +788,7 @@ After the report byte comes the message:
   record with its publisher id, its key-and-headers block, or both: a flags
   byte (1 publisher, 2 headers; any other value is refused), each present
   one as a `u32` length and its bytes, publisher first, then the record
-  under its own tag (1, 3, 4 or 5). A record with neither is never wrapped,
+  under its own tag (1, 3 or 5). A record with neither is never wrapped,
   so its frame is unchanged. A build without 7 refuses the whole append
   (`7 is not an entry payload`), so a leader writes one only once the fleet
   has finalized `raft_record_headers`. A trim with either is refused to
@@ -806,15 +804,10 @@ After the report byte comes the message:
   headers is refused to encode. A build without 9 refuses the whole append
   (`9 is not an entry payload`), so a leader writes one only once the fleet
   has finalized `raft_consumer_groups`.
-  10 is a record of a conditional batch of more than one record: a flag
-  byte (1 when the batch's expected offset follows as a u64, 0 for a piece
-  read back from the log), the piece's position and the batch's length as
-  u32s, then laid out as 1. It may sit inside 7. A piece whose position is
-  not below its length, or whose length is under 2, is refused at decode. A
-  build without 10 refuses the whole append: a piece with no publisher
-  with `10 is not an entry payload`, and one inside 7 with `10 is not a
-  record a publisher names`. So a leader writes one only once the fleet has finalized
-  `raft_conditional_batches`.
+  Tags 4 and 10 carried one record of a batch of several (a "piece") in
+  builds before batch entries. They are retired and never reused: this
+  build refuses an entry tagged with either, at the top level or inside 7,
+  with an error naming it a piece entry from a build before batch entries.
 - **Vote and pre-vote**: the candidate's vote, its last log id (optional),
   and the vote of the leader that asked for the election (optional), which
   is present only when a leader hands over leadership.

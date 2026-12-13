@@ -2593,9 +2593,9 @@ async fn retention_frees_the_disk_of_every_raft_member() {
 
 /// **A conditional publish of several records on a Raft shard is written
 /// whole at its expected offset and refused whole off it, and a leader that
-/// dies as a batch lands leaves all of it or none.** Each record is a piece
-/// kept only at the expected offset plus its place, and readers on every
-/// member skip a batch the next leader cut short.
+/// dies as a batch lands leaves all of it or none.** The batch is one entry
+/// kept only at its expected offset, so every member holds all of it or
+/// none. Until the fleet finalizes batch entries such a batch is refused.
 #[tokio::test]
 #[serial]
 async fn a_conditional_batch_on_a_raft_shard_is_read_whole_or_not_at_all() {
@@ -2607,11 +2607,15 @@ async fn a_conditional_batch_on_a_raft_shard_is_read_whole_or_not_at_all() {
     let mut cluster = Cluster::start(raft_cluster()).await.expect("start cluster");
     cluster
         .finalize_fleet_features(
-            &["raft_conditional_batches", "raft_follower_read"],
+            &[
+                "raft_conditional_batches",
+                "raft_batch_entries",
+                "raft_follower_read",
+            ],
             Duration::from_secs(30),
         )
         .await
-        .expect("finalize raft_conditional_batches");
+        .expect("finalize raft_conditional_batches and raft_batch_entries");
     let nodes = cluster.node_ids();
     let leader = leader_among(&cluster, &nodes).await;
     let survivors: Vec<String> = nodes.into_iter().filter(|node| *node != leader).collect();

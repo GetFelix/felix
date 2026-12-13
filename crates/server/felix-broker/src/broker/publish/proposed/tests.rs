@@ -922,14 +922,86 @@ async fn a_conditional_publish_refused_before_its_append_keeps_the_ring() {
     );
 }
 
-/// **A refused conditional publish of three records releases all three
-/// offsets in its turn.** The engine stores the batch as three blanks, so the
-/// stream's sequence moves past all of them while the ring stays. Moved past
-/// only one, the stream would expect the next record two offsets too low.
+/// **Until the fleet takes batch entries, a conditional publish or an
+/// idempotent batch of several records is refused before it is handed
+/// over**, with nothing written: an entry per record could commit only
+/// some of them. A batch of one is not held back.
+#[tokio::test]
+async fn several_records_that_must_land_whole_wait_for_batch_entries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    broker.allow_raft_batch_entries_when(|| false);
+    let two = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
+    let proposed = AtomicBool::new(false);
+    let never = || {
+        proposed.store(true, Ordering::Relaxed);
+        async { Err::<ProposalCommitted, _>(ProposalFailed::refused("never proposed")) }
+    };
+    let conditional = broker.propose_publish_at(
+        &handle,
+        two.clone(),
+        crate::Attribution::default(),
+        0,
+        Duration::MAX,
+        |_| "mismatch",
+        |_| never(),
+    );
+    assert!(
+        matches!(
+            &conditional,
+            Err(BrokerError::NotOnEngineStream { what }) if what.contains("raft_batch_entries")
+        ),
+        "{:?}",
+        conditional.err()
+    );
+    let turn = broker.producer_turn(&handle, 7).await;
+    let idempotent = broker.propose_idempotent(
+        &handle,
+        turn,
+        0,
+        two,
+        crate::Attribution::default(),
+        crate::SequenceReuse::Refuse,
+        Duration::MAX,
+        |_, _, _| never(),
+    );
+    assert!(
+        matches!(
+            &idempotent,
+            Err(BrokerError::NotOnEngineStream { what }) if what.contains("raft_batch_entries")
+        ),
+        "{:?}",
+        idempotent.err()
+    );
+    // One record passes the gate: this stream has no log, which is what
+    // refuses it next.
+    let turn = broker.producer_turn(&handle, 7).await;
+    let one = broker.propose_idempotent(
+        &handle,
+        turn,
+        0,
+        vec![Bytes::from_static(b"a")],
+        crate::Attribution::default(),
+        crate::SequenceReuse::Refuse,
+        Duration::MAX,
+        |_, _, _| never(),
+    );
+    assert!(
+        matches!(one, Err(BrokerError::Storage(_))),
+        "{:?}",
+        one.err()
+    );
+    assert!(!proposed.load(Ordering::Relaxed), "nothing was proposed");
+}
+
+/// **A refused conditional publish releases every offset its blank took,
+/// in its turn.** The engine here reports three, so the stream's sequence
+/// moves past all of them while the ring stays. Moved past only one, the
+/// stream would expect the next record two offsets too low.
 #[tokio::test]
 async fn a_refused_conditional_batch_releases_every_offset() {
     let (broker, handle, _) = broker(ReadBound::Unbounded).await;
-    broker.allow_raft_conditional_batches_when(|| true);
+    broker.allow_raft_batch_entries_when(|| true);
     let (mut receiver, _guard) = subscriber(&broker).await;
     let engine = Arc::new(Engine::default());
     let first = {

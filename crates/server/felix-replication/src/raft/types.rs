@@ -10,7 +10,7 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use felix_storage::log::{BatchPiece, ProducerBatch, RecordMark};
+use felix_storage::log::{ProducerBatch, RecordMark};
 use felix_storage::raft_log::WrittenToken;
 use openraft::errors::MembershipError;
 use openraft::impls::{ChangeMembers, EmptyNode};
@@ -93,82 +93,62 @@ impl fmt::Display for MemberId {
     }
 }
 
-/// The idempotent producer's batch a record belongs to, and its place in
-/// it. Stored as the record's mark, so every member's log knows the
-/// producer's place the way the leader's does.
+/// The idempotent producer's batch an entry holds: a single record, or a
+/// batch entry's records ([`Command::packed`]). Stored as the record's
+/// mark, so every member's log knows the producer's place the way the
+/// leader's does.
 ///
-/// Each record of a batch is an entry of its own and names the whole
-/// batch, so a member tells which records of it are in its log even when a
-/// leader change has put other entries between them, and a re-send writes
-/// only the records a log does not hold.
+/// A batch is always one entry, so it is held whole or not at all, and a
+/// re-send is either a duplicate or new.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProducerMark {
     pub(crate) producer_id: u64,
     pub(crate) sequence: u64,
-    /// The record's place in the batch, from zero.
-    pub(crate) position: u32,
-    /// Records in the batch.
-    pub(crate) len: u32,
 }
 
 impl ProducerMark {
+    /// The mark a single record is stored with. A batch entry's mark is
+    /// [`RecordMark::Batch`], made by `codec::batch_mark`.
     pub(crate) fn record_mark(mark: Option<Self>) -> RecordMark {
         match mark {
             None => RecordMark::None,
             Some(Self {
                 producer_id,
                 sequence,
-                position: 0,
-                len,
             }) => RecordMark::Opens(ProducerBatch {
                 producer_id,
                 sequence,
-                len,
-            }),
-            Some(Self {
-                producer_id,
-                sequence,
-                position,
-                len,
-            }) => RecordMark::Piece(BatchPiece {
-                producer_id,
-                sequence,
-                position,
-                len,
+                len: 1,
             }),
         }
     }
 
-    /// The producer mark a stored record carries, if it carries one. A
-    /// record that continues the one before it without naming its batch is
-    /// refused: no Raft log is written one, and an entry cannot be told
-    /// from its neighbours.
+    /// The producer mark a stored single record carries, if it carries one.
+    /// Only a batch of one record is stored with its own mark. A record
+    /// that opens a batch of more, continues one, or is a piece of one is
+    /// refused: no Raft leader writes one any more, and reading it as a
+    /// plain record would let part of a batch pass for all of it.
     pub(crate) fn of_record(mark: RecordMark) -> io::Result<Option<Self>> {
         match mark {
             RecordMark::Opens(ProducerBatch {
                 producer_id,
                 sequence,
-                len,
+                len: 1,
             }) => Ok(Some(Self {
                 producer_id,
                 sequence,
-                position: 0,
-                len,
             })),
-            RecordMark::Piece(BatchPiece {
-                producer_id,
-                sequence,
-                position,
-                len,
-            }) => Ok(Some(Self {
-                producer_id,
-                sequence,
-                position,
-                len,
-            })),
+            RecordMark::Opens(ProducerBatch { len, .. }) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("a Raft log holds a record that opens a batch of {len} records"),
+            )),
             RecordMark::Continues => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "a Raft log holds a record that continues a batch without naming it",
+            )),
+            RecordMark::Piece(_) | RecordMark::CondPiece(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a Raft log holds a piece of a batch, written by a build before batch entries",
             )),
             _ => Ok(None),
         }
@@ -180,7 +160,8 @@ impl ProducerMark {
 pub(crate) struct Command {
     pub(crate) timestamp_micros: u64,
     pub(crate) payload: Bytes,
-    /// Set on the records of an idempotent producer's batch.
+    /// Set on an idempotent producer's batch: a single record, or a batch
+    /// entry's records.
     pub(crate) producer: Option<ProducerMark>,
     /// Set on a conditional publish: the offset the record must be written
     /// at. The propose task sends it with a precondition that makes any
@@ -217,14 +198,6 @@ pub(crate) struct Command {
     /// follower's command, and one read back from the log, has none.
     #[serde(skip)]
     pub(crate) written: Option<WrittenToken>,
-    /// Set on each record of a conditional batch of more than one record:
-    /// its place in the batch. With `expected` it is kept only at index
-    /// `expected + position`, and the batch is one run, so every piece is
-    /// kept or every piece blanked. Read back from the log it is the
-    /// record's `CondPiece` mark, with `expected` unset. Left out when
-    /// unset, so a peer sees the same message an older build sends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) cond: Option<CondPlace>,
     /// Set on the offset-rule marker, which names nothing else and holds no
     /// record. Entries after the first marker in a log take one offset per
     /// record they hold, so an entry that holds none takes none; later
@@ -246,13 +219,6 @@ fn is_zero(count: &u32) -> bool {
     *count == 0
 }
 
-/// A record's place in a conditional batch: see `log::conditional`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CondPlace {
-    pub(crate) position: u32,
-    pub(crate) len: u32,
-}
-
 /// The same record, whoever waits on it.
 impl PartialEq for Command {
     fn eq(&self, other: &Self) -> bool {
@@ -268,7 +234,6 @@ impl PartialEq for Command {
             publisher,
             headers,
             written: _,
-            cond,
             offset_rule,
             packed,
         } = self;
@@ -281,7 +246,6 @@ impl PartialEq for Command {
             && *group == other.group
             && *publisher == other.publisher
             && *headers == other.headers
-            && *cond == other.cond
             && *offset_rule == other.offset_rule
             && *packed == other.packed
     }
@@ -296,30 +260,7 @@ impl Command {
     /// so the leader's append cannot store the record elsewhere, and an
     /// entry a later leader cuts takes its outcome with it.
     pub(crate) fn blank_at(&self, offset: u64) -> bool {
-        let position = self.cond.map_or(0, |cond| u64::from(cond.position));
-        self.expected
-            .is_some_and(|expected| expected.checked_add(position) != Some(offset))
-    }
-
-    /// Whether a conditional piece past its batch's first is blanked because
-    /// the piece before it was not kept: a batch is kept as one run from its
-    /// first piece or not at all. Past the offset-rule marker a missed piece
-    /// takes no offset, so the next one could land at its own expected
-    /// offset; below the marker this never changes an outcome. `below`
-    /// reads the kept piece the entry below is, if any.
-    pub(crate) fn misses_its_run(
-        &self,
-        below: &mut dyn FnMut() -> std::io::Result<Option<felix_storage::log::CondPiece>>,
-    ) -> std::io::Result<bool> {
-        let (Some(_), Some(cond)) = (self.expected, self.cond) else {
-            return Ok(false);
-        };
-        if cond.position == 0 {
-            return Ok(false);
-        }
-        let kept = below()?
-            .is_some_and(|piece| piece.len == cond.len && piece.position + 1 == cond.position);
-        Ok(!kept)
+        self.expected.is_some_and(|expected| expected != offset)
     }
 
     /// Whether the command, as an entry whose base offset is `offset`,
@@ -349,7 +290,6 @@ impl Command {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
             offset_rule: true,
             packed: 0,
         }
@@ -368,7 +308,6 @@ impl Command {
             && !self.group
             && self.publisher.is_none()
             && self.headers.is_none()
-            && self.cond.is_none()
             && self.packed == 0
     }
 }

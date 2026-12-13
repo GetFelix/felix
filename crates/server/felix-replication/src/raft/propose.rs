@@ -34,7 +34,7 @@ use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
 use super::offset_bucket::{self, OffsetBucket};
-use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
+use super::types::{Command, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
 
@@ -137,21 +137,19 @@ pub struct Batch {
 /// re-send of the batch. The caller checks the sequence against the
 /// leader's log before proposing, and proposes the producer's next batch
 /// only once this one is written.
+///
+/// A batch of several records is one entry, so a log holds all of it or
+/// none. Until the fleet finalizes `raft_batch_entries` such a batch is
+/// refused with nothing written ([`split`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sequenced {
     pub producer_id: u64,
     pub sequence: u64,
-    /// The place in the producer's batch of the first record handed over.
-    /// Zero for a whole batch. Above zero the records are the rest of a
-    /// batch the log already holds up to there.
-    pub position: u32,
-    /// Records in the producer's whole batch.
-    pub len: u32,
     /// Set for a producer that numbers records, not batches (Kafka): each
     /// record is a one-record batch of its own, at `sequence` plus its
-    /// place here, so `position` is 0 and `len` 1. The records are still
-    /// one proposal, which is what lets such a producer's records share a
-    /// drain instead of taking a round trip each.
+    /// place here. The records are still one proposal, which is what lets
+    /// such a producer's records share a drain instead of taking a round
+    /// trip each.
     pub per_record: bool,
 }
 
@@ -182,8 +180,7 @@ const EMPTY: &str = "the batch held no record";
 pub(crate) const NO_INDEX: &str =
     "the write names no log entry, so it is acknowledged only at its commit";
 const WRONG_KIND: &str = "the shard's group does not take this kind of write";
-const NOT_THE_REST: &str =
-    "the records are not the rest of the producer's batch, so nothing was written";
+const NO_BATCH_ENTRIES: &str = "a conditional or idempotent batch of several records lands whole only once the fleet finalizes raft_batch_entries, so nothing was written";
 const NO_TERM: &str = "a conditional write names no term this broker leads, so nothing was written";
 const CONDITIONAL_SHAPE: &str = "a conditional publish or a trim cannot carry a producer, and a trim or a commit is one record, so nothing was written";
 
@@ -457,9 +454,11 @@ pub(crate) struct Waiting<W = WrittenAt> {
 /// ([`Command::packed`]): it commits or is cut whole, a conditional one is
 /// decided once at the entry's base offset, and an idempotent one is held
 /// or not as a unit. Only a leader whose fleet finalized
-/// `raft_batch_entries` passes it. A Kafka producer's records, each a batch
-/// of its own, and the rest of a producer's batch an earlier leader cut,
-/// still go as an entry per record.
+/// `raft_batch_entries` passes it. Without it a plain batch goes as an
+/// entry per record, and a conditional or idempotent batch of several
+/// records is refused with [`CommitError::NotAppended`]: an entry per
+/// record could commit only some of them. A Kafka producer's records, each
+/// a batch of its own, go as an entry per record either way.
 pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), CommitError> {
     let Batch {
         records,
@@ -480,8 +479,7 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
     // A trim is one entry, so its index alone says whether it landed where
     // expected. A trim with no expected offset is retention's: its floor is
     // at or below the tail it was proposed at, so below any index it can
-    // take. A conditional batch of several records is one run of entries,
-    // each naming its place, so all land at their offsets or none do.
+    // take.
     if (expected.is_some() || trim.is_some()) && producer.is_some() || trim.is_some() && count != 1
     {
         return Err(lost(CONDITIONAL_SHAPE));
@@ -491,56 +489,29 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
     if expected.is_some() && term.is_none() {
         return Err(lost(NO_TERM));
     }
-    let cond_len = match expected {
-        Some(_) if count > 1 => Some(u32::try_from(count).map_err(|_| lost(CONDITIONAL_SHAPE))?),
-        _ => None,
-    };
     // A commit is one record, so it lands whole or not at all.
     if commit && (count != 1 || producer.is_some() || trim.is_some()) {
         return Err(lost(CONDITIONAL_SHAPE));
     }
     let per_record = producer.is_some_and(|producer| producer.per_record);
-    let first = match producer {
-        None => None,
-        // Each record is a whole batch, so a cut anywhere leaves whole
-        // batches behind.
-        Some(Sequenced {
-            per_record: true,
-            position,
-            len,
-            ..
-        }) if position != 0 || len != 1 => return Err(lost(NOT_THE_REST)),
-        // Several records are several entries, which a leader change can
-        // cut. Each names its place, so a log that holds only some of them
-        // knows it, and the re-send writes just the rest.
-        Some(Sequenced {
-            position,
-            len,
-            per_record: false,
-            ..
-        }) if u64::from(position) + count as u64 != u64::from(len) => {
-            return Err(lost(NOT_THE_REST));
-        }
-        Some(Sequenced {
+    let first = producer.map(
+        |Sequenced {
+             producer_id,
+             sequence,
+             ..
+         }| ProducerMark {
             producer_id,
             sequence,
-            position,
-            len,
-            ..
-        }) => Some(ProducerMark {
-            producer_id,
-            sequence,
-            position,
-            len,
-        }),
-    };
-    let packs = whole
-        && count > 1
-        && !per_record
-        && first.is_none_or(|first| first.position == 0 && expected.is_none())
-        && trim.is_none()
-        && !commit;
-    if packs {
+        },
+    );
+    let several = count > 1 && !per_record;
+    if several && !whole && (expected.is_some() || first.is_some()) {
+        return Err(CommitError::NotAppended {
+            what: "write",
+            detail: NO_BATCH_ENTRIES,
+        });
+    }
+    if several && whole {
         let packed = pack(records, publisher.as_deref())?;
         let command = Command {
             offset_rule: false,
@@ -554,7 +525,6 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
             packed: packed.count,
         };
         return queued(vec![command], Vec::new(), term, packed.bytes, ack);
@@ -565,7 +535,7 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
     let mut publisher = publisher;
     let commands = records
         .into_iter()
-        .zip(0u32..)
+        .zip(0u64..)
         .map(|(record, index)| {
             let publisher = match index as usize + 1 == count {
                 true => publisher.take(),
@@ -577,15 +547,11 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
                 packed: 0,
                 timestamp_micros: record.timestamp_micros,
                 payload: record.payload,
-                producer: first.map(|first| match per_record {
-                    true => ProducerMark {
-                        sequence: first.sequence + u64::from(index),
-                        ..first
-                    },
-                    false => ProducerMark {
-                        position: first.position + index,
-                        ..first
-                    },
+                // Past the first record only a per-record producer's,
+                // each the batch at its own sequence.
+                producer: first.map(|first| ProducerMark {
+                    sequence: first.sequence + index,
+                    ..first
                 }),
                 expected,
                 trim,
@@ -594,10 +560,6 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
                 publisher,
                 headers: record.headers.map(Box::new),
                 written: None,
-                cond: cond_len.map(|len| CondPlace {
-                    position: index,
-                    len,
-                }),
             }
         })
         .collect();
@@ -680,7 +642,6 @@ pub(crate) fn split_group(
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         })
         .collect();
     queued(commands, Vec::new(), Some(term), bytes, AckAt::Written)
@@ -716,7 +677,6 @@ pub(crate) fn split_cache(writes: Vec<Unstamped>) -> Result<(Proposal, Waiting),
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         })
         .collect();
     queued(commands, writes, None, 0, AckAt::Written)

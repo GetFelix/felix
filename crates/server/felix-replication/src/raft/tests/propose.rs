@@ -750,7 +750,6 @@ async fn a_token_does_not_leave_with_an_append() {
         payload: Bytes::from_static(b"p"),
         producer: None,
         written: Some(token),
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -847,9 +846,9 @@ fn a_batch_of_more_records_than_the_bucket_holds_is_refused() {
 
 /// **With batch entries, a publish of several records is one command**
 /// holding them packed, plain, conditional or numbered as a whole batch. A
-/// batch of one, a Kafka producer's records and the rest of a cut batch
-/// stay an entry per record. A packed batch past one append is refused
-/// before it takes an index, though each record would fit alone.
+/// batch of one and a Kafka producer's records stay an entry per record. A
+/// packed batch past one append is refused before it takes an index,
+/// though each record would fit alone.
 #[test]
 fn a_batch_entry_is_one_command_only_where_it_may_be() {
     use super::super::propose::{Sequenced, split};
@@ -863,15 +862,12 @@ fn a_batch_entry_is_one_command_only_where_it_may_be() {
             .collect::<Vec<_>>()
     };
     let three = || batch(&[b"a", b"b", b"c"], AckAt::Flushed);
-    let sequenced = |position, len, per_record| Sequenced {
+    let sequenced = |per_record| Sequenced {
         producer_id: 7,
         sequence: 1,
-        position,
-        len,
         per_record,
     };
     assert_eq!(commands(three(), true), [3]);
-    assert_eq!(commands(three(), false), [0, 0, 0]);
     assert_eq!(commands(batch(&[b"a"], AckAt::Flushed), true), [0]);
     let conditional = Batch {
         expected: Some(4),
@@ -883,13 +879,20 @@ fn a_batch_entry_is_one_command_only_where_it_may_be() {
         producer: Some(producer),
         ..three()
     };
-    assert_eq!(commands(numbered(sequenced(0, 3, false)), true), [3]);
-    assert_eq!(commands(numbered(sequenced(2, 5, false)), true), [0, 0, 0]);
-    let kafka = Batch {
-        producer: Some(sequenced(0, 1, true)),
-        ..batch(&[b"a", b"b", b"c"], AckAt::Flushed)
-    };
-    assert_eq!(commands(kafka, true), [0, 0, 0]);
+    assert_eq!(commands(numbered(sequenced(false)), true), [3]);
+    for whole in [true, false] {
+        let kafka = Batch {
+            producer: Some(sequenced(true)),
+            ..batch(&[b"a", b"b", b"c"], AckAt::Flushed)
+        };
+        let (proposal, _) = split(kafka, whole).expect("split");
+        let sequences: Vec<_> = proposal
+            .commands()
+            .iter()
+            .map(|command| (command.packed, command.producer.map(|mark| mark.sequence)))
+            .collect();
+        assert_eq!(sequences, [(0, Some(1)), (0, Some(2)), (0, Some(3))]);
+    }
 
     let half = |n: usize| {
         let mut big = batch(&[], AckAt::Flushed);
@@ -978,7 +981,6 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
         payload: Bytes::from(vec![7u8; 30_000_000]),
         producer: None,
         written: None,
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -1145,7 +1147,6 @@ pub(super) async fn cut_after_first(
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let (first, rest) = payloads.split_first().expect("a record");
     let (to, told) = oneshot::channel();
@@ -1232,7 +1233,6 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
 
     // The writers run only while the drain is handed over, which is when a
@@ -1312,6 +1312,66 @@ fn a_drain_takes_batches_admitted_at_one_term() {
         drains.push((drain.term, drain.answers.len()));
     }
     assert_eq!(drains, [(Some(4), 2), (Some(5), 1), (None, 2)]);
+}
+
+/// **Until the fleet finalizes batch entries, a conditional or idempotent
+/// batch of several records is refused with nothing written**, since an
+/// entry per record could commit only some of them. A plain batch still
+/// goes as an entry per record with no mark, and a batch of one is taken.
+#[test]
+fn a_conditional_or_idempotent_batch_is_refused_without_batch_entries() {
+    use super::super::propose::{Sequenced, split};
+    let two = || batch(&[b"a", b"b"], AckAt::Flushed);
+    let producer = Sequenced {
+        producer_id: 7,
+        sequence: 1,
+        per_record: false,
+    };
+    let conditional = Batch {
+        expected: Some(4),
+        term: Some(2),
+        ..two()
+    };
+    let idempotent = Batch {
+        producer: Some(producer),
+        ..two()
+    };
+    for refused in [conditional, idempotent] {
+        let refused = split(refused, false).err();
+        assert!(
+            matches!(
+                &refused,
+                Some(CommitError::NotAppended { detail, .. })
+                    if detail.contains("raft_batch_entries")
+                        && detail.contains("nothing was written")
+            ),
+            "{refused:?}"
+        );
+    }
+
+    let (proposal, _) = split(two(), false).expect("split");
+    let commands = proposal.commands();
+    assert_eq!(commands.len(), 2);
+    for command in commands {
+        assert_eq!(command.packed, 0);
+        assert_eq!(command.producer, None);
+        assert_eq!(command.expected, None);
+        assert_eq!(
+            ShardCodec.encode_data(command).expect("encode").mark,
+            felix_storage::log::RecordMark::None
+        );
+    }
+    let one_conditional = Batch {
+        expected: Some(4),
+        term: Some(2),
+        ..batch(&[b"a"], AckAt::Flushed)
+    };
+    assert!(split(one_conditional, false).is_ok());
+    let one_idempotent = Batch {
+        producer: Some(producer),
+        ..batch(&[b"a"], AckAt::Flushed)
+    };
+    assert!(split(one_idempotent, false).is_ok());
 }
 
 /// **A conditional batch is a call of its own.** openraft checks its

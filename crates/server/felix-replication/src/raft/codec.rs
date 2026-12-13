@@ -10,7 +10,7 @@ use felix_storage::raft_log::{EntryCodec, WrittenToken};
 use serde::{Deserialize, Serialize};
 
 use super::membership::TargetVersion;
-use super::types::{Command, CondPlace, MemberId, Membership, ProducerMark, ShardTypes};
+use super::types::{Command, MemberId, Membership, ProducerMark, ShardTypes};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShardCodec;
@@ -140,28 +140,10 @@ impl EntryCodec<ShardTypes> for ShardCodec {
                     .into(),
             ));
         }
-        // Readers apply the whole-batch rule to the piece mark alone, so it
-        // must not share a record with any other meaning.
-        if let Some(cond) = data.cond
-            && (data.trim.is_some()
-                || data.commit
-                || data.group
-                || data.producer.is_some()
-                || cond.len < 2
-                || cond.position >= cond.len)
-        {
-            return Err(invalid(format!(
-                "a conditional piece {}/{} names a trim, a commit, a group or a producer, or is no batch's",
-                cond.position, cond.len
-            )));
-        }
         Ok(AppendRecord {
             payload: data.payload.clone(),
             timestamp_micros: data.timestamp_micros,
             mark: match data.trim {
-                _ if let Some(CondPlace { position, len }) = data.cond => {
-                    RecordMark::CondPiece(CondPiece { position, len })
-                }
                 Some(floor) => RecordMark::Trim { floor },
                 None if data.commit => RecordMark::Commit,
                 None if data.group => RecordMark::Group,
@@ -192,10 +174,6 @@ impl EntryCodec<ShardTypes> for ShardCodec {
             RecordMark::Trim { floor } => Some(floor),
             _ => None,
         };
-        let cond = match record.mark {
-            RecordMark::CondPiece(CondPiece { position, len }) => Some(CondPlace { position, len }),
-            _ => None,
-        };
         Ok(Command {
             offset_rule: record.mark.is_offset_rule(),
             timestamp_micros: record.timestamp_micros,
@@ -208,7 +186,6 @@ impl EntryCodec<ShardTypes> for ShardCodec {
             publisher: record.publisher,
             headers: record.headers,
             written: None,
-            cond,
             packed: 0,
         })
     }
@@ -217,15 +194,14 @@ impl EntryCodec<ShardTypes> for ShardCodec {
         &self,
         data: &Command,
         offset: u64,
-        below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
+        _below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
     ) -> io::Result<bool> {
-        let blank = data.blank_at(offset) || data.misses_its_run(below)?;
+        let blank = data.blank_at(offset);
         // Only the leader's own append of a proposed command carries a
         // token, and the propose task sends every conditional batch with a
         // log-id precondition. A blank here means that check let through a
-        // write that misses its offset. Counted once per batch, at its first
-        // piece, which a blanked batch always has.
-        if blank && data.written.is_some() && data.cond.is_none_or(|cond| cond.position == 0) {
+        // write that misses its offset.
+        if blank && data.written.is_some() {
             backstop_blanked(data, offset);
         }
         Ok(blank)
@@ -280,8 +256,8 @@ fn encode_batch(data: &Command) -> io::Result<AppendRecord> {
 
 /// The batch mark of `data`, a batch entry, or why it is not one a leader
 /// proposes: fewer than two records, a publisher or headers outside its
-/// records, a kind of entry that holds one record, or a producer mark that
-/// is not the whole batch's.
+/// records, a kind of entry that holds one record, or a producer and an
+/// expected offset both.
 pub(crate) fn batch_mark(data: &Command) -> io::Result<EntryBatch> {
     let shaped = data.packed >= 2
         && data.publisher.is_none()
@@ -290,11 +266,7 @@ pub(crate) fn batch_mark(data: &Command) -> io::Result<EntryBatch> {
         && !data.commit
         && !data.group
         && !data.offset_rule
-        && data.cond.is_none()
-        && !(data.producer.is_some() && data.expected.is_some())
-        && data
-            .producer
-            .is_none_or(|mark| mark.position == 0 && mark.len == data.packed);
+        && !(data.producer.is_some() && data.expected.is_some());
     if !shaped {
         return Err(invalid(format!(
             "a batch entry of {} records is not one a leader proposes",
@@ -318,8 +290,6 @@ fn decode_batch(batch: EntryBatch, record: LogRecord) -> io::Result<Command> {
     let producer = batch.sequenced.then_some(ProducerMark {
         producer_id: batch.producer_id,
         sequence: batch.sequence,
-        position: 0,
-        len: batch.count,
     });
     Ok(Command {
         timestamp_micros: record.timestamp_micros,
@@ -332,7 +302,6 @@ fn decode_batch(batch: EntryBatch, record: LogRecord) -> io::Result<Command> {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
         offset_rule: false,
         packed: batch.count,
     })

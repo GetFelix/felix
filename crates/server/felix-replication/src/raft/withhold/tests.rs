@@ -35,7 +35,6 @@ fn record(index: u64) -> EntryOf<ShardTypes> {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         },
     )
 }

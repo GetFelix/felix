@@ -852,7 +852,7 @@ async fn a_waiting_raft_poll_is_woken_by_a_commit() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "the poll answered before a publish");
 
-    let at = fixture::write_batch(&shards, &orders, 1, 0, 0, 1, &[b"late"]).await;
+    let at = fixture::write_batch(&shards, &orders, 1, 0, b"late").await;
     assert_eq!(answered(waiting, "a commit").await, vec![at]);
     EngineShards::shutdown(&*shards).await;
 }
@@ -898,7 +898,7 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
         .await
         .expect("polled")
     };
-    let first = fixture::write_batch(&shards, &orders, 1, 0, 0, 1, &[b"first"]).await;
+    let first = fixture::write_batch(&shards, &orders, 1, 0, b"first").await;
     let claimed = poll_here(1).await;
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].offset, first);
@@ -907,7 +907,7 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
     // Not yet passed by any poll.
     assert_refused_as_never_handed_out(&broker, &publish_ctx, "t1", "ns", "orders", entry).await;
 
-    let second = fixture::write_batch(&shards, &orders, 2, 0, 0, 1, &[b"second"]).await;
+    let second = fixture::write_batch(&shards, &orders, 2, 0, b"second").await;
     let claimed = poll_here(10).await;
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].offset, second, "the group entries are skipped");
@@ -933,20 +933,18 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
     EngineShards::shutdown(&*shards).await;
 }
 
-/// **On Raft, every record of a whole batch can be settled, and the pieces
-/// of a cut conditional batch cannot** (#2784). A settle in the middle of a
-/// whole conditional batch reads the log from that piece, and the rule must
-/// still find the batch whole; a producer batch's later records carry `Piece`
-/// marks. The cut batch's pieces are skipped by the poll and never handed out.
+/// **On Raft, every record of a batch entry can be settled** (#2784). A
+/// settle in the middle of a conditional or an idempotent batch reads the
+/// log from inside the entry, and must find a record there.
 #[tokio::test]
 async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
     use crate::shards::raft::tests as fixture;
     use crate::shards::routing::EngineShards;
-    use felix_storage::log::RecordMark;
+    use felix_replication::raft::{AckAt, Batch, Record, Sequenced};
 
     let root = tempfile::tempdir().expect("tempdir");
     let broker = fixture::broker(root.path()).await;
-    let shards = fixture::shards(&broker);
+    let shards = fixture::batched_shards(&broker);
     let orders = fixture::key("orders", 0);
     let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
     fixture::take_formed(&shards, assigned).await;
@@ -966,14 +964,50 @@ async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
         .log()
         .cloned()
         .expect("a durable log");
-    let whole = fixture::write_cond(&shards, &orders, 0, 3, &[b"c0", b"c1", b"c2"]).await;
-    let produced = fixture::write_batch(&shards, &orders, 5, 0, 0, 3, &[b"p0", b"p1", b"p2"]).await;
-    let cut = fixture::write_cond(&shards, &orders, 0, 3, &[b"x0", b"x1"]).await;
-    // Anything but the next piece cuts the batch above.
-    let after = fixture::write_batch(&shards, &orders, 6, 0, 0, 1, &[b"after"]).await;
+    let raft = shards.shard_for(&orders).expect("raft engine");
+    let term = shards.leading(&orders).expect("term");
+    let batch = |payloads: &[&'static [u8]], expected, producer| Batch {
+        records: payloads
+            .iter()
+            .map(|payload| Record {
+                timestamp_micros: 1_700_000_000,
+                payload: Bytes::from_static(payload),
+                headers: None,
+            })
+            .collect(),
+        ack: AckAt::Flushed,
+        term: Some(term),
+        producer,
+        expected,
+        trim: None,
+        commit: false,
+        publisher: None,
+    };
+    let mut written = Vec::new();
+    for (payloads, conditional, producer) in [
+        (&[&b"c0"[..], b"c1", b"c2"][..], true, None),
+        (&[&b"p0"[..], b"p1", b"p2"][..], false, Some(5)),
+        (&[&b"after"[..]][..], false, None),
+    ] {
+        let producer = producer.map(|producer_id| Sequenced {
+            producer_id,
+            sequence: 0,
+            per_record: false,
+        });
+        let expected = conditional.then(|| raft.read_bound());
+        let at = raft
+            .propose(batch(payloads, expected, producer))
+            .await
+            .expect("written");
+        raft.await_commit(at, Duration::from_secs(10))
+            .await
+            .expect("committed");
+        written.push(at);
+    }
+    let (whole, produced, after) = (written[0], written[1], written[2].first);
     assert_eq!(
-        (whole[0] + 3, produced + 3, cut[1] + 1),
-        (produced, cut[0], after),
+        (whole.end, produced.end),
+        (produced.first, after),
         "the writes are not one run"
     );
 
@@ -1004,32 +1038,9 @@ async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
         claimed.extend(more);
     }
     let offsets: Vec<u64> = claimed.iter().map(|c| c.offset).collect();
-    let mut expected = whole.clone();
-    expected.extend([produced, produced + 1, produced + 2, after]);
-    assert_eq!(offsets, expected, "the cut pieces are skipped");
-    let read = log.read_log_from(produced, usize::MAX).await.expect("read");
-    assert!(
-        matches!(
-            read.records[..3].iter().map(|r| r.mark).collect::<Vec<_>>()[..],
-            [
-                RecordMark::Opens(_),
-                RecordMark::Piece(_),
-                RecordMark::Piece(_)
-            ]
-        ),
-        "{:?}",
-        read.records
-    );
-
+    let expected: Vec<u64> = (whole.first..=after).collect();
+    assert_eq!(offsets, expected, "every record is handed out once");
     settle_each_twice(&broker, &publish_ctx, "t1", "ns", "orders", &log, &claimed).await;
-    for piece in cut {
-        assert!(
-            log.holds_no_client_record(piece).await.expect("classified"),
-            "cut piece {piece} taken for a record"
-        );
-        assert_refused_as_never_handed_out(&broker, &publish_ctx, "t1", "ns", "orders", piece)
-            .await;
-    }
     EngineShards::shutdown(&*shards).await;
 }
 
@@ -1056,8 +1067,8 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
             ..ClusterContext::default()
         },
     );
-    fixture::write_batch(&shards, &orders, 1, 0, 0, 1, &[b"first"]).await;
-    fixture::write_batch(&shards, &orders, 2, 0, 0, 1, &[b"second"]).await;
+    fixture::write_batch(&shards, &orders, 1, 0, b"first").await;
+    fixture::write_batch(&shards, &orders, 2, 0, b"second").await;
     let poll_ack = async |max| {
         let claimed = poll(
             &broker,

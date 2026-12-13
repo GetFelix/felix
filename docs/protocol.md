@@ -778,8 +778,8 @@ no group table to keep the setting in, and refuses the request with
 
 An offset at or past the shard's log tail was never handed out and is refused
 with `invalid_request`. So is an offset that holds a log entry rather than a
-record: a generation start, a trim record, a piece of a cut batch, or on a
-Raft shard one of the group's own entries. A poll passes over these without
+record: a generation start, a trim record, or on a Raft shard one of the
+group's own entries. A poll passes over these without
 handing them out, so a `group_ack`, `group_nack`, `group_extend` or dead
 letter naming one is refused, never answered `ok` (#2784). The group's in-flight state is kept in memory, so
 after it is evicted (idle for 10 minutes) or the shard moves or fails over, a
@@ -2180,12 +2180,11 @@ last, after the owner if `0x0080` is set too:
 u64 offset
 ```
 
-A batch's offsets are contiguous, so the record at index `i` is at `offset + i`,
-with one exception: on a Raft shard, a re-sent idempotent batch that a leader
-change cut short is answered with its first record's original offset, and other
-records can lie between the part written before the cut and the rest. A batch
-written as one entry, once the cluster finalizes `raft_batch_entries`, is never
-cut. See `docs/per-shard-raft.md`, "Idempotent publishes".
+A batch's offsets are contiguous, so the record at index `i` is at `offset + i`.
+On a Raft shard an idempotent or conditional batch of several records is one
+entry and is never cut; until the cluster finalizes `raft_batch_entries` such a
+batch is refused with nothing written. See `docs/per-shard-raft.md`,
+"Idempotent publishes".
 
 An ack carries an offset only if the broker sent it after the batch was
 written. The broker leaves the bit off when it has no offset to give: the stream

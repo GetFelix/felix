@@ -18,7 +18,6 @@ fn command(payload: Bytes) -> Command {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     }
 }
 

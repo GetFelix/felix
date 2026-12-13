@@ -298,14 +298,31 @@ pub(crate) fn no_fleet() -> Arc<felix_common::fleet::FleetGate> {
 
 /// [`unbound_shards`] whose data root has not passed the restore gate.
 pub(crate) fn held_shards(broker: &Arc<Broker>) -> Arc<RaftShards> {
+    held_shards_in(broker, no_fleet())
+}
+
+fn held_shards_in(
+    broker: &Arc<Broker>,
+    fleet: Arc<felix_common::fleet::FleetGate>,
+) -> Arc<RaftShards> {
     let runtime =
         GroupRuntime::start("broker-a", timers(), Arc::new(AgreeingPeers)).expect("runtime");
-    RaftShards::new(
-        Arc::clone(broker),
-        runtime,
-        "broker-a".to_string(),
-        no_fleet(),
-    )
+    RaftShards::new(Arc::clone(broker), runtime, "broker-a".to_string(), fleet)
+}
+
+/// [`shards`] whose fleet finalized `raft_batch_entries`, on a broker that
+/// then takes conditional and idempotent batches of several records: each
+/// is one entry.
+pub(crate) fn batched_shards(broker: &Arc<Broker>) -> Arc<RaftShards> {
+    broker.allow_raft_batch_entries_when(|| true);
+    let features = [felix_common::fleet::RAFT_BATCH_ENTRIES.name()];
+    let fleet = Arc::new(felix_common::fleet::FleetGate::seeded(features, features));
+    let shards = held_shards_in(broker, fleet);
+    open_root(broker, &shards);
+    broker.set_read_bounds(Arc::new(crate::shards::routing::CommittedReads::new(
+        Arc::new(engine(&shards)),
+    )));
+    shards
 }
 
 /// Pass `broker`'s data root through the restore gate and let `shards` open
@@ -2027,67 +2044,21 @@ pub(crate) fn engine(shards: &Arc<RaftShards>) -> crate::shards::routing::Stream
     engine
 }
 
-/// Write `payloads` to `shard`'s group as records `position..` of
-/// `producer_id`'s batch `sequence`, `len` records long, with no check
-/// against the log: what a leader that stops partway leaves. Returns the
-/// first record's offset.
-#[allow(clippy::too_many_arguments)]
+/// Write `payload` to `shard`'s group as `producer_id`'s one-record batch
+/// `sequence`, with no check against the log. Returns its offset.
 pub(crate) async fn write_batch(
     shards: &RaftShards,
     shard: &ShardKey,
     producer_id: u64,
     sequence: u64,
-    position: u32,
-    len: u32,
-    payloads: &[&'static [u8]],
+    payload: &'static [u8],
 ) -> u64 {
-    let records = payloads
-        .iter()
-        .zip(position..)
-        .map(|(payload, at)| {
-            let mark = (producer_id, sequence, at, len);
-            (bytes::Bytes::from_static(payload), Some(mark))
-        })
-        .collect();
-    let written = shards.runtime.write_unchecked(shard, records).await;
+    let record = (
+        bytes::Bytes::from_static(payload),
+        Some((producer_id, sequence)),
+    );
+    let written = shards.runtime.write_unchecked(shard, vec![record]).await;
     written.expect("written")[0]
-}
-
-/// Write `payloads` to `shard`'s group as pieces `position..` of a
-/// conditional batch of `len` records, with no check against the log.
-/// Returns each piece's offset.
-pub(crate) async fn write_cond(
-    shards: &RaftShards,
-    shard: &ShardKey,
-    position: u32,
-    len: u32,
-    payloads: &[&'static [u8]],
-) -> Vec<u64> {
-    let pieces = payloads
-        .iter()
-        .map(|p| bytes::Bytes::from_static(p))
-        .collect();
-    let written = shards
-        .runtime
-        .write_cond_unchecked(shard, position, len, pieces)
-        .await;
-    written.expect("written")
-}
-
-/// Leave `producer_id`'s batch `sequence` cut and then forgotten: its
-/// first record, then the first records of one more cut batch than a log
-/// keeps, each another producer's, so the oldest cut is kept by name only.
-pub(crate) async fn forget_cut(
-    shards: &RaftShards,
-    shard: &ShardKey,
-    producer_id: u64,
-    sequence: u64,
-) {
-    write_batch(shards, shard, producer_id, sequence, 0, 2, &[b"cut"]).await;
-    // The log keeps 4096 cut batches, and the last of these is still open.
-    let others = (1..=4097u64)
-        .map(|other| write_batch(shards, shard, producer_id + other, 0, 0, 2, &[b"other"]));
-    futures::future::join_all(others).await;
 }
 
 /// Routes that ask `shards` first and know every broker's address, with a
@@ -2412,7 +2383,7 @@ async fn shutdown_writes_the_last_batched_log_marks() {
     lead_orders(&shards).await;
     let orders = key("orders", 0);
     for sequence in 0..3 {
-        write_batch(&shards, &orders, 1, sequence, 0, 1, &[b"one"]).await;
+        write_batch(&shards, &orders, 1, sequence, b"one").await;
     }
     let last = written(&shards, &orders);
     let marks = shards.root.get().expect("root").mark_log().clone();

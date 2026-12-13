@@ -4040,14 +4040,13 @@ no end for an entry fails with an error.
   The propose task first waits until the log holds every entry openraft
   does, so a trim or blank still in flight, which takes no offset, does
   not get a guessed one and refuse a batch at the right offset.
-  A batch is kept as one run from its first piece: once a piece misses,
-  the rest miss too, so a missed piece that takes no offset cannot leave a
-  later one at its own expected offset (`Command::misses_its_run`).
+  A batch of several records is one batch entry, decided at its base
+  offset, so no part of it can land on its own.
 
 > **Tests:** `raft::tests::offset_rule::a_finalized_fleet_switches_at_one_index_and_blanks_after_take_no_offset`,
 > `raft::tests::deliver::a_conditional_publish_behind_a_trim_in_flight_lands_at_the_tail`,
 > `raft::tests::offset_rule::an_unfinalized_fleet_never_proposes_the_marker`,
-> `raft::tests::offset_rule::a_conditional_batch_past_the_marker_is_kept_as_one_run`,
+> `raft::tests::offset_rule::a_conditional_entry_past_the_marker_is_kept_whole_at_its_offset`,
 > `raft::tests::commit::entries_after_the_marker_take_one_offset_per_record` and
 > `raft::wire::tests::an_offset_rule_marker_is_its_own_tag_and_carries_nothing_else`.
 
@@ -4068,9 +4067,12 @@ batch all go this way:
   re-send is answered from it or written as new; no leader change leaves
   part of it to finish.
 
-Three publishes stay an entry per record: a batch of one record, a Kafka
-producer's records (each its own one-record batch), and the rest of a batch
-an earlier leader wrote as pieces and a leader change cut. A batch entry is
+Two publishes stay an entry per record: a batch of one record and a Kafka
+producer's records (each its own one-record batch). Before the fleet
+finalizes `raft_batch_entries`, a plain publish of several records is an
+entry per record too, and a conditional or idempotent batch of several
+records is refused with nothing written, since an entry per record could
+commit only part of it. A batch entry is
 at most one append (`MAX_RECORD_BYTES`), so a publish past that is refused
 with `TooLarge` before it takes an index, even when each record would fit
 on its own.
@@ -4136,12 +4138,10 @@ entries, into a watch channel: the commit table. openraft's metrics change on
 every heartbeat answer and would wake every waiter. An entry is applied only
 after it commits, so `RaftShard::read_bound`, the last applied index plus
 one, can trail the commit index and never passes it, on a follower too.
-Inside a conditional batch the bound stays at the batch's first piece
-("Conditional publishes"); waits on an applied index use the index itself.
+Waits on an applied index use the index itself.
 
 > `crates/server/felix-replication/src/raft/tests/commit.rs`,
-> `the_read_bound_never_passes_the_commit_index` and
-> `an_undecided_batch_holds_the_read_bound_until_it_is_whole`.
+> `the_read_bound_never_passes_the_commit_index`.
 
 The commit index to compare the bound with is the Raft core's.
 `status(shard).committed` comes from openraft's metrics, published once per
@@ -4892,82 +4892,19 @@ read bound it already is. Above it, the leader wrote it in this term and
 the answer waits for that entry's commit, so a re-send is never
 acknowledged ahead of the batch it repeats.
 
-**A batch of several records is one write.** An entry's index is its
-record's offset, so a batch of several records is several entries.
-openraft appends a drain whole or not at all, so a lapsed lease cannot
-leave a hole in a batch (#2472). But nothing commits several entries all
-or none: a leader can stop with only the start of the batch replicated.
-Written again whole, that start would be in the stream twice (#2516).
+**A batch of several records is one write.** openraft commits entries one
+at a time, so a batch written as an entry per record could be cut by a
+leader change with only its start replicated, and written again whole it
+would be in the stream twice (#2516). An idempotent batch of several
+records is therefore one batch entry ("Batch entries"): it commits whole or
+not at all, and every member's producer table holds all of it or none.
 
-So every record of a batch is an entry that names the batch and its own
-position in it (`docs/storage-format.md`, "Producer marks"). That is
-enough for each member to know exactly which records of a batch its log
-holds, even with other entries between them.
-
-**A batch cut by a leader change is finished, not written again.** Say a
-leader stops with the first two of a batch's four records replicated. The
-next leader's log holds those two, and its blank entry follows them. Each
-member's log remembers the batch as cut: two of four held. When the
-producer sends the batch again, the leader
-
-1. checks the two records it holds against the start of the re-send, the
-   way it checks a whole batch that is sent again, and refuses a different
-   batch under the same sequence (`sequence_reused`);
-2. writes only records three and four, as pieces of the same batch;
-3. answers with the first record's original offset and the last piece's
-   offset.
-
-```mermaid
-sequenceDiagram
-    participant P as Producer
-    participant A as Leader A
-    participant B as Leader B, elected later
-    P->>A: producer 7, sequence 4: r0 r1 r2 r3
-    A->>B: r0 at offset 20, r1 at offset 21
-    Note over A: stops
-    Note over B: blank entry at offset 22, sequence 4 is cut at 2 of 4
-    P->>B: producer 7, sequence 4, again: r0 r1 r2 r3
-    B->>B: r0 r1 match what the log holds
-    B->>B: writes r2 at offset 23, r3 at offset 24
-    B-->>P: publish_ok, offsets 20 to 24
-```
-
-Three things follow, and a client has to know them.
-
-- **A reader sees each record once, in order, but not as one run.** The
-  records of a finished batch keep the order the producer gave them. Other
-  records (here the blank entry, which no reader is sent) can lie between
-  the part an earlier leader wrote and the rest.
-- **The start is visible before the batch is acknowledged.** Records the
-  earlier leader committed are delivered when they commit. A batch is not an atomic unit for readers.
-- **The answer's offsets are the first and the last record's.** A client
-  must not compute a record's offset as the first offset plus its position.
-
-**A batch the log cannot account for is refused, never rewritten.** The
-re-send is refused with `sequence_expired` when the member cannot tell what
-it holds of the batch:
-
-- its log starts inside the batch (a purge, or a copy that started above
-  the batch's first record), so it holds later records of the batch
-  without the first;
-- a purge removed every record the log held of it, or the member already
-  remembers 4096 other cut batches. The member keeps only the producer and
-  the sequence then, and refuses that sequence and older ones, a first
-  batch's sequence 0 included, until a purge passes a later batch of the
-  producer. It is saved before the purge removes anything, so a restart,
-  a truncation or a reset keeps the refusal;
-- the records it holds of the batch do not follow one another;
-- the re-send has a different number of records than the batch in the log.
-
-Refusing is the only safe answer there. Writing the batch again would put
-the records that are still in the log into the stream a second time. The
-cut batch is remembered for as long as one of its records is in the log,
-and by name after that. A restart keeps it: while records of it are in the
-log, the log's marks rebuild it, and the by-name entry is in a flushed
-`producers.forgotten` file in the log's directory. A member that was caught
-up by copying segments derives it from the records it was sent, since a
-segment copy carries no producer state, so it does not know a cut batch none
-of whose records it was sent.
+Until the fleet finalizes `raft_batch_entries`, the broker refuses an
+idempotent batch of more than one record before anything is written. The
+refusal is permanent for that request (`NotOnEngineStream`, reported to the
+client as a fatal error), so a producer must send single-record batches or
+wait for the fleet. A Kafka producer's records are each their own
+one-record batch and are taken either way.
 
 A member that installs a snapshot holds no record below it, so it cannot
 read those refusals from its log. They travel in the snapshot instead. A
@@ -5026,9 +4963,8 @@ names its producer"). The leader takes both.
 > `a_resend_of_an_uncommitted_batch_waits_for_its_commit`,
 > `a_producers_next_batch_is_checked_once_the_one_before_is_written`,
 > `a_batch_refused_at_its_term_stays_unwritten_and_the_next_is_a_gap`,
-> `a_batch_of_several_records_is_written_once`,
-> `a_record_of_a_batch_names_its_place_in_the_log`,
-> `a_batch_cut_by_a_leader_change_is_finished_by_its_resend` and
+> `a_batch_of_several_records_is_refused_until_batch_entries`,
+> `a_batch_entry_is_held_whole_and_its_resend_answered` and
 > `a_batch_resent_to_the_next_leader_is_not_written_again`;
 > `crates/server/felix-storage/src/disk_log/producers/tests.rs`,
 > `a_purge_past_a_cut_first_batch_refuses_its_resend`,
@@ -5038,8 +4974,6 @@ names its producer"). The leader takes both.
 > `a_purge_past_a_cut_batch_refuses_its_resend` and
 > `a_copy_past_a_cut_batch_refuses_its_resend_with_the_carried_cuts` and
 > `a_snapshot_carries_nothing_its_sender_alone_held`;
-> `crates/server/felix-replication/src/raft/tests/idempotent.rs`,
-> `a_member_installed_past_a_cut_batch_refuses_its_resend`;
 > `services/felix-broker-service/src/shards/raft/tests.rs`,
 > `an_idempotent_batch_sent_again_after_its_leader_stopped_is_written_once`;
 > `services/felix-broker-service/src/serving/quic/handlers/publish/worker/tests.rs`,
@@ -5047,13 +4981,11 @@ names its producer"). The leader takes both.
 > `a_batch_waiting_for_its_producers_turn_holds_up_only_its_own_connection`,
 > `an_idempotent_batch_of_several_records_is_written_once_on_raft`,
 > `a_batch_of_several_records_is_checked_at_its_producers_turn`,
-> `a_resent_cut_batch_is_finished_and_answered_from_its_start`,
 > `a_resent_batch_the_log_holds_whole_is_answered_as_a_duplicate` and
-> `a_resent_forgotten_batch_is_refused_as_expired`;
+> `a_batch_of_several_is_refused_until_batch_entries`;
 > `services/felix-broker-service/src/serving/forward/owner/tests.rs`,
-> `a_forward_to_a_raft_leader_commits_through_its_group`,
-> `a_forwarded_resend_of_a_cut_batch_is_finished_on_the_owner` and
-> `a_forwarded_resend_of_a_forgotten_batch_is_refused_as_expired`;
+> `a_forward_to_a_raft_leader_commits_through_its_group` and
+> `a_forwarded_resend_of_a_held_batch_is_answered_on_the_owner`;
 > `crates/protocol/felix-wire/src/internal/tests/forward.rs`,
 > `a_sequenced_forward_without_a_block_round_trips_without_headers`.
 
@@ -5103,34 +5035,16 @@ of a record off its offset, logging an error and counting it in
 zero. Followers copy what the leader stored.
 
 A conditional publish may carry several records. A cluster takes such a
-batch once its fleet finalizes `raft_conditional_batches`, as every 0.8 cluster
-does; until then it is refused by name. A lone broker takes it from the
-start. Each record of such a batch is its own entry, a
-conditional piece that names its place in the batch, and the leader keeps a
-piece only at the expected offset plus its place. The batch is one write
-with one precondition, so it is appended whole at its offsets or not at
-all.
-A leader change can still commit only a prefix of a kept batch, so every
-reader applies the whole-batch rule (`docs/storage-format.md`, "Conditional
-batches") in two places. The state machine holds the read bound at the
-first piece of a batch it has not yet seen end, so no reader at any level
-gets past it, and a confirmed read still waits only for the apply. When the
-entry where the next piece belongs is anything else, the batch is cut: its
-pieces hold no record, the bound moves past them, and the next record's
-publisher reports them as skipped with the entry that cut them. A member
-that restarts or installs a snapshot inside a batch reads the open batch
-back from its log while the log still holds the snapshot's last entry.
-Once a purge or an install has dropped it, the member counts the rest of
-the batch the way a disk read of that log does, and its bound can sit just
-above the snapshot, inside the batch. That is harmless: the snapshot is
-below the trim floor, and no reader reads below the floor. Every disk read goes through `read_log_from`, which
-drops a cut batch's pieces like blanks and stops before an undecided one,
-so history reads, follower delivery, consumer groups, queues and Kafka
-fetches see a batch whole or not at all. A refused batch consumes no offset.
-A piece is an entry (tag 10) and a record kind an older build refuses,
-which the fleet gate also covers. A batch with no record is refused. Like a plain Raft publish, a `publish_if` keeps the publisher id
-on every piece when the publisher features are finalized, and stores none
-otherwise ("Publishers and record headers").
+batch once its fleet finalizes both `raft_conditional_batches` and
+`raft_batch_entries`, as every new 0.8 cluster does; until then it is
+refused with nothing written. A lone broker takes it from the start. The
+batch is one batch entry ("Batch entries") with one precondition, decided
+once at its base offset, so it is appended and committed whole or not at
+all, and every reader sees all of it or none. A refused batch consumes no
+offset. A batch with no record is refused. Like a plain Raft publish, a
+`publish_if` keeps the publisher id on the entry when the publisher
+features are finalized, and stores none otherwise ("Publishers and record
+headers").
 
 A conditional publish of one record needs no fleet setting. On disk the
 leader writes only
@@ -5164,15 +5078,11 @@ with broken twins for each part; see
 > `a_conditional_batch_is_kept_whole_or_refused_with_nothing_appended` and
 > `a_conditional_publish_of_other_than_one_record_is_refused`; `tests/propose.rs`, `a_conditional_batch_is_drained_alone`;
 > `crates/server/felix-replication/src/raft/tests/commit.rs`,
-> `a_leader_change_that_cuts_a_batch_leaves_no_bound_inside_it`,
-> `a_lapsed_lease_mid_batch_keeps_readers_out_of_it`,
-> `a_batch_cut_by_the_next_leader_is_never_read_into_and_is_skipped`,
-> `a_member_resuming_inside_a_batch_reads_it_back_from_its_log` and
-> `a_batch_applied_from_mid_way_is_counted_as_resolve_reads_it`;
-> `crates/server/felix-replication/src/raft/tests/deliver.rs`,
-> `a_refused_batch_of_three_takes_no_offset`;
-> `crates/server/felix-broker/src/durable/tests.rs`,
-> `a_read_skips_a_cut_conditional_batch_and_stops_before_an_undecided_one`;
+> `a_batch_entry_takes_its_records_and_the_run_below_it_is_skipped`;
+> `crates/server/felix-replication/src/raft/tests/propose.rs`,
+> `a_conditional_or_idempotent_batch_is_refused_without_batch_entries`;
+> `crates/server/felix-broker/src/broker/publish/proposed/tests.rs`,
+> `several_records_that_must_land_whole_wait_for_batch_entries`;
 > `crates/server/felix-broker/src/stream/state/tests.rs`,
 > `a_blanked_batch_of_three_releases_three_offsets`;
 > `crates/server/felix-broker/src/broker/publish/proposed/tests.rs`,
@@ -8341,7 +8251,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:107` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:975` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:917` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

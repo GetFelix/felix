@@ -35,9 +35,9 @@ use tokio::sync::{Semaphore, watch};
 
 use super::cache::{CacheCommand, CacheState, CacheWatch, Cut};
 use super::codec::{ShardCodec, StoredMembership, invalid};
-use super::commit::{self, Commits, Holds, OpenBatch, Skips};
+use super::commit::{self, Commits, Holds, Skips};
 use super::stream_snapshot::StreamSnapshot;
-use super::types::{CondPlace, ShardTypes};
+use super::types::ShardTypes;
 use crate::ShardKind;
 
 /// A cache group's projection, shared by its state machine, which writes
@@ -188,8 +188,7 @@ impl Machine {
                 .unwrap_or(snapshot_rule),
             _ => snapshot_rule,
         };
-        let commits = Commits::resumed(applied, end, switched)
-            .in_batch(open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), end).await?);
+        let commits = Commits::resumed(applied, end, switched);
         let (published, watched) = watch::channel(commits.clone());
         let applied = Queue::new();
         let waiters = applied.waiters();
@@ -322,63 +321,6 @@ fn rule_after(log: &FrameStore, snapshots: &SnapshotStore, index: Option<u64>) -
             log.label()
         ))),
     }
-}
-
-/// The conditional batch a stream shard's log holds the applied entries
-/// inside, read back from the log the way a disk read resolves it. `end`
-/// is the offset after the last applied entry. Apply keeps it in memory, so
-/// only a member that resumes there asks. `None` when the log no longer
-/// holds the entries (a purge or an install dropped them): its reads then
-/// see the rest of the batch the same way.
-async fn open_batch(log: Option<&FrameStore>, end: u64) -> io::Result<Option<OpenBatch>> {
-    use felix_storage::log::{AppendOnlyLog, ReadRange, RecordMark, conditional};
-    // The last record below `end`.
-    let (Some(log), Some(at)) = (log, end.checked_sub(1)) else {
-        return Ok(None);
-    };
-    let last = log
-        .read_range_with_trims(ReadRange {
-            start: at.max(log.base_offset()),
-            max_bytes: 1,
-        })
-        .await
-        .map_err(io::Error::other)?;
-    let Some(RecordMark::CondPiece(piece)) = last
-        .first()
-        .filter(|record| record.offset == at)
-        .map(|record| record.mark)
-    else {
-        return Ok(None);
-    };
-    let from = at
-        .saturating_sub(u64::from(piece.position))
-        .max(log.base_offset());
-    let mut records = Vec::new();
-    let mut next = from;
-    while next < end {
-        let page = log
-            .read_range_with_trims(ReadRange {
-                start: next,
-                max_bytes: 1 << 20,
-            })
-            .await
-            .map_err(io::Error::other)?;
-        let Some(last) = page.last() else { break };
-        next = last.offset + 1;
-        records.extend(page.into_iter().filter(|record| record.offset < end));
-    }
-    let resolved = conditional::resolve(records, end, end);
-    let (Some(first), Some(last)) = (resolved.pending.first(), resolved.pending.last()) else {
-        return Ok(None);
-    };
-    Ok(match last.mark {
-        RecordMark::CondPiece(piece) => Some(OpenBatch {
-            first: first.offset,
-            next: piece.position + 1,
-            len: piece.len,
-        }),
-        _ => None,
-    })
 }
 
 /// A state machine as [`Machine::open`] opened it, and what the member's
@@ -1371,10 +1313,9 @@ impl Machine {
             let holds = match &entry.payload {
                 EntryPayload::Normal(command) if command.offset_rule => Holds::Marker,
                 EntryPayload::Normal(command) if command.holds_record_at(base) => {
-                    match command.cond {
-                        Some(CondPlace { position, len }) => Holds::Piece { position, len },
-                        None if command.packed > 1 => Holds::Records(command.packed),
-                        None => Holds::Record,
+                    match command.packed {
+                        packed if packed > 1 => Holds::Records(packed),
+                        _ => Holds::Record,
                     }
                 }
                 _ => Holds::Nothing,
@@ -1594,8 +1535,7 @@ impl Machine {
         // By index: past the marker, entries that hold no record take no
         // offset, so a snapshot can be ahead at the same end.
         if applied.map(|at| at.index) > self.commits.applied().map(|at| at.index) {
-            let batch = open_batch(self.log.as_ref(), end).await?;
-            self.commits = Commits::resumed(applied, end, installed_rule).in_batch(batch);
+            self.commits = Commits::resumed(applied, end, installed_rule);
             self.quiet = 0..0;
             if self.publish() {
                 self.wake();

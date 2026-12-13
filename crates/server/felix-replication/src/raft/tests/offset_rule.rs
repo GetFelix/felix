@@ -127,19 +127,28 @@ async fn an_unfinalized_fleet_never_proposes_the_marker() {
     cluster.stop().await;
 }
 
-/// A conditional piece of a batch of `len` expected at `expected`.
-fn piece(
+/// A conditional publish of `count` records expected at `expected`: one
+/// record, or a batch entry of several.
+fn conditional(
     index: u64,
     expected: u64,
-    position: u32,
-    len: u32,
+    count: u32,
 ) -> openraft::type_config::alias::EntryOf<ShardTypes> {
     use openraft::entry::RaftEntry;
     let mut command = Command::offset_rule_marker();
     command.offset_rule = false;
-    command.payload = Bytes::from_static(b"piece");
     command.expected = Some(expected);
-    command.cond = Some(super::super::types::CondPlace { position, len });
+    command.timestamp_micros = 1;
+    if count == 1 {
+        command.payload = Bytes::from_static(b"record");
+    } else {
+        let mut packed =
+            felix_storage::segment::frame::PackedRecords::with_capacity(count as usize, 8);
+        for _ in 0..count {
+            packed.push(1, b"record", None, None);
+        }
+        (command.packed, command.payload) = packed.finish();
+    }
     openraft::type_config::alias::EntryOf::<ShardTypes>::new_normal(log_id(index), command)
 }
 
@@ -177,14 +186,12 @@ async fn kept(
         .collect()
 }
 
-/// **A conditional batch is kept as one run from its first piece.** Past
-/// the marker a missed piece takes no offset, so the piece after it can
-/// sit at its own expected offset. A batch whose first piece misses by
-/// one keeps none of it, and a batch whose first piece is kept keeps
-/// nothing after an entry that cuts it, though the next piece then lands
-/// at its expected offset. Offsets here are not indexes.
+/// **A conditional entry past the marker is kept whole at its expected
+/// offset or blanked whole, and a blanked one takes no offset.** A batch
+/// entry is decided once at its base offset, so none of its records lands
+/// anywhere else. Offsets here are not indexes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
+async fn a_conditional_entry_past_the_marker_is_kept_whole_at_its_offset() {
     use openraft::entry::RaftEntry;
     use openraft::type_config::alias::EntryOf;
     let dir = tempfile::tempdir().expect("dir");
@@ -206,37 +213,24 @@ async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
     .await;
     assert_eq!(disk.next_position(), (Index::new(2), 1));
 
-    // Expected at 0, its first piece lands at 1 and misses; the second
-    // would sit at 1 = 0 + 1, the third at 2.
-    append(
-        &mut raft,
-        (0..3)
-            .map(|at| piece(2 + u64::from(at), 0, at, 3))
-            .collect(),
-    )
-    .await;
-    assert_eq!(kept(&mut raft, 2, 5).await, [false, false, false]);
+    // A batch of three expected at 0 lands at 1 and misses: none of it is
+    // kept, and it takes no offset.
+    append(&mut raft, vec![conditional(2, 0, 3)]).await;
+    assert_eq!(kept(&mut raft, 2, 3).await, [false]);
     assert_eq!(
         disk.next_position(),
-        (Index::new(5), 1),
-        "missed pieces take no offset"
+        (Index::new(3), 1),
+        "a miss takes none"
     );
 
-    // Expected at 1: the first piece lands; a blank cuts the batch, and the
-    // second piece then sits at 2 = 1 + 1. One entry per append, so the
-    // piece below is read back from the log.
-    append(&mut raft, vec![piece(5, 1, 0, 3)]).await;
-    append(&mut raft, vec![EntryOf::<ShardTypes>::new_blank(log_id(6))]).await;
-    append(&mut raft, vec![piece(7, 1, 1, 3)]).await;
-    append(&mut raft, vec![piece(8, 1, 2, 3)]).await;
-    assert_eq!(kept(&mut raft, 5, 9).await, [true, false, false, false]);
-    assert_eq!(disk.next_position(), (Index::new(9), 2));
-
-    // A whole batch, one piece per append, is kept.
-    append(&mut raft, vec![piece(9, 2, 0, 2)]).await;
-    append(&mut raft, vec![piece(10, 2, 1, 2)]).await;
-    assert_eq!(kept(&mut raft, 9, 11).await, [true, true]);
-    assert_eq!(disk.next_position(), (Index::new(11), 4));
+    // A record expected at 1 lands; after a blank, a batch of two expected
+    // at 2 lands whole and a record still expected at 3 misses.
+    append(&mut raft, vec![conditional(3, 1, 1)]).await;
+    append(&mut raft, vec![EntryOf::<ShardTypes>::new_blank(log_id(4))]).await;
+    append(&mut raft, vec![conditional(5, 2, 2)]).await;
+    append(&mut raft, vec![conditional(6, 3, 1)]).await;
+    assert_eq!(kept(&mut raft, 3, 7).await, [true, false, true, false]);
+    assert_eq!(disk.next_position(), (Index::new(7), 4));
     disk.close().await.expect("close");
 }
 

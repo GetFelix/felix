@@ -60,7 +60,6 @@ async fn commit_time(
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     });
     let answer = tokio::time::timeout(PATIENCE, written)
         .await
@@ -209,7 +208,6 @@ async fn a_seal_held_at_the_ceiling_leaves_the_leader_answering() {
                         publisher: None,
                         headers: None,
                         written: None,
-                        cond: None,
                     });
                     if tokio::time::timeout(PATIENCE, written).await.is_err() {
                         failed += 1;
@@ -386,7 +384,6 @@ async fn a_follower_core_never_waits_on_a_pending_seal() {
                         publisher: None,
                         headers: None,
                         written: None,
-                        cond: None,
                     });
                     let _ = tokio::time::timeout(PATIENCE, written).await;
                 }
