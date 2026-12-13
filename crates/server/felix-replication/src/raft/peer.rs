@@ -248,34 +248,6 @@ impl RaftHandler for GroupRuntime {
     fn layouts(&self) -> RaftLayouts {
         wire::LAYOUTS
     }
-
-    fn diag_describe(&self, body: &Bytes) -> Option<String> {
-        if wire::is_beats(body) {
-            let (beats, _, _) = wire::decode_beats(body.clone()).ok()?;
-            let caches: Vec<String> = beats
-                .iter()
-                .filter(|beat| beat.group.shard.kind == crate::ShardKind::Cache)
-                .map(|beat| beat.group.shard.stream.clone())
-                .collect();
-            return (!caches.is_empty())
-                .then(|| format!("beats n={} caches={caches:?}", beats.len()));
-        }
-        let request = wire::decode_request(body.clone()).ok()?;
-        if request.group.shard.kind != crate::ShardKind::Cache {
-            return None;
-        }
-        let kind = match &request.body {
-            super::network::Request::Append(rpc) if rpc.entries.is_empty() => {
-                "heartbeat".to_owned()
-            }
-            super::network::Request::Append(rpc) => format!("append entries={}", rpc.entries.len()),
-            other => format!("{:?}", std::mem::discriminant(other)),
-        };
-        Some(format!(
-            "{} {kind} alone={}",
-            request.group.shard.stream, request.beat.alone
-        ))
-    }
 }
 
 impl GroupRuntime {

@@ -762,59 +762,6 @@ impl GroupRuntime {
         transport: Arc<dyn RaftTransport>,
     ) -> Result<Self, InvalidTimers> {
         let started = tokio::time::Instant::now();
-        let runtime = Self::without_ticker_inner(broker, config, transport, started)?;
-        runtime.diag_probes();
-        Ok(runtime)
-    }
-
-    /// Diagnostics (#3808): warn when a runtime runs a ready task late.
-    fn diag_probes(&self) {
-        let inner = &self.inner;
-        let mut probes: Vec<(String, tokio::runtime::Handle)> = Vec::new();
-        if let Some(home) = &inner.home {
-            probes.push(("broker".to_owned(), home.clone()));
-        }
-        if let Some(threads) = &inner.cache_threads {
-            for (at, handle) in threads.diag_handles().into_iter().enumerate() {
-                probes.push((format!("cache-{at}"), handle));
-            }
-        }
-        if let Some(threads) = &inner.threads {
-            for (at, handle) in threads.diag_handles().into_iter().enumerate() {
-                probes.push((format!("group-{at}"), handle));
-            }
-        }
-        for (name, handle) in probes {
-            let stop = inner.stop.clone();
-            let broker = inner.broker.clone();
-            handle.spawn(async move {
-                let step = Duration::from_millis(20);
-                loop {
-                    let began = std::time::Instant::now();
-                    tokio::select! {
-                        () = stop.cancelled() => return,
-                        () = tokio::time::sleep(step) => {}
-                    }
-                    let late = began.elapsed().saturating_sub(step);
-                    if late >= Duration::from_millis(100) {
-                        tracing::warn!(
-                            broker,
-                            runtime = name,
-                            late_ms = late.as_millis() as u64,
-                            "diag3808 runtime ran late"
-                        );
-                    }
-                }
-            });
-        }
-    }
-
-    fn without_ticker_inner(
-        broker: impl Into<String>,
-        config: RuntimeConfig,
-        transport: Arc<dyn RaftTransport>,
-        started: tokio::time::Instant,
-    ) -> Result<Self, InvalidTimers> {
         Ok(Self {
             inner: Arc::new(Inner {
                 broker: broker.into(),

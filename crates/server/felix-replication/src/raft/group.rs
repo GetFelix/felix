@@ -705,18 +705,6 @@ pub(crate) enum Round {
     Stopped,
 }
 
-impl Round {
-    fn diag_name(&self) -> &'static str {
-        match self {
-            Self::Leads { .. } => "leads",
-            Self::LeaseExpired => "lease-expired",
-            Self::NotLeader => "not-leader",
-            Self::QuorumNotEnough => "quorum-not-enough",
-            Self::Stopped => "stopped",
-        }
-    }
-}
-
 /// Runs a future on the caller's task, and finishes it on a task of its
 /// own if the caller stops waiting first. An append or vote handed to
 /// openraft must still restart the election timer once it is taken, and a
@@ -2655,13 +2643,7 @@ impl Group {
         // round covers that answer and still refuses a cut-off leader early.
         let unanswered_by = started + round_limit + timers.peer_deadline;
         let _waiting = self.reading.enter();
-        let mut diag = Diag3808 {
-            group: self.cache.is_some().then(|| self.id.to_string()),
-            started: std::time::Instant::now(),
-            rounds: Vec::new(),
-        };
         loop {
-            let diag_round = std::time::Instant::now();
             let raft = self.raft.clone();
             let stop = self.stop.clone();
             let entered = self.reads.enter(
@@ -2683,13 +2665,9 @@ impl Group {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
                     }
-                    Err(_) => {
-                        diag.round("deadline", diag_round);
-                        return Err(unanswered());
-                    }
+                    Err(_) => return Err(unanswered()),
                 },
             };
-            diag.round(round.diag_name(), diag_round);
             match round {
                 Round::Leads { term: leads, index } if leads == term => {
                     return self.end_after(index);
@@ -2710,12 +2688,10 @@ impl Group {
             if tokio::time::Instant::now() >= deadline {
                 return Err(unanswered());
             }
-            let diag_again = std::time::Instant::now();
             let _ = self.raft.trigger().heartbeat().await;
             let answered = lead::quorum_answered(&self.raft);
             let again = Duration::from_millis(timers.heartbeat);
             let _ = tokio::time::timeout(again, answered).await;
-            diag.round("asked-again", diag_again);
         }
     }
 
@@ -2989,13 +2965,11 @@ impl Group {
             detail: "this broker does not have the shard open",
         };
         let term = self.open_term().ok_or(lost)?;
-        let diag_at = std::time::Instant::now();
         let bound = self.read_index(term).await?;
-        let diag_index = diag_at.elapsed();
         let applied = self.applied.wait_for(&self.commits, bound, |commits| {
             (commits.applied_end() >= bound).then_some(())
         });
-        let out = tokio::select! {
+        tokio::select! {
             biased;
             () = self.stop.cancelled() => Err(propose::stopped()),
             applied = applied => applied.map(|_| cache).map_err(|_| propose::stopped()),
@@ -3003,17 +2977,7 @@ impl Group {
                 what: "read",
                 timeout,
             }),
-        };
-        let diag_total = diag_at.elapsed();
-        if diag_total >= Duration::from_millis(500) {
-            tracing::warn!(
-                group = %self.id,
-                index_ms = diag_index.as_millis() as u64,
-                apply_ms = (diag_total - diag_index).as_millis() as u64,
-                "diag3808 slow cache read"
-            );
         }
-        out
     }
 
     /// A cache watch's live edge on this member, one past the last entry
@@ -4021,34 +3985,5 @@ pub(crate) fn snapshot_store(
             super::stream_snapshot::StreamSnapshot::next_offset_of,
         ),
         ShardKind::Cache => SnapshotStore::open(dir),
-    }
-}
-
-/// Diagnostics (#3808): what a slow cache read's rounds were.
-struct Diag3808 {
-    group: Option<String>,
-    started: std::time::Instant,
-    rounds: Vec<(&'static str, u64)>,
-}
-
-impl Diag3808 {
-    fn round(&mut self, what: &'static str, began: std::time::Instant) {
-        self.rounds.push((what, began.elapsed().as_millis() as u64));
-    }
-}
-
-impl Drop for Diag3808 {
-    fn drop(&mut self) {
-        let took = self.started.elapsed();
-        if let Some(group) = &self.group
-            && took >= Duration::from_millis(400)
-        {
-            tracing::warn!(
-                group,
-                took_ms = took.as_millis() as u64,
-                rounds = ?self.rounds,
-                "diag3808 slow read index"
-            );
-        }
     }
 }

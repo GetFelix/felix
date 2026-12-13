@@ -485,31 +485,7 @@ impl Router {
             body,
         };
         let sent_at = self.reach.now();
-        let diag = (matches!(&request.body, Request::Append(rpc) if rpc.entries.is_empty())
-            && request.group.shard.kind == crate::ShardKind::Cache)
-            .then(|| {
-                (
-                    request.group.shard.stream.clone(),
-                    request.to.broker.clone(),
-                    alone,
-                )
-            });
-        let diag_at = std::time::Instant::now();
         let answer = tokio::time::timeout(deadline, self.transport.send(request)).await;
-        if let Some((stream, to, alone)) = diag {
-            let took = diag_at.elapsed();
-            if took >= Duration::from_millis(250) || !matches!(&answer, Ok(Ok(_))) {
-                tracing::warn!(
-                    stream,
-                    to = %to,
-                    alone,
-                    took_ms = took.as_millis() as u64,
-                    ok = matches!(&answer, Ok(Ok(_))),
-                    timed_out = answer.is_err(),
-                    "diag3808 slow cache heartbeat"
-                );
-            }
-        }
         if let Some(sent) = sent.sent.take() {
             match &answer {
                 Ok(Ok(RaftReply(Reply::Append(Ok(_))))) => self.pace.answered(&to, &sent),

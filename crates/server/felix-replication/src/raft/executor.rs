@@ -124,14 +124,6 @@ impl GroupThreads {
         Ok(pool)
     }
 
-    /// Diagnostics (#3808): every thread's runtime.
-    pub(crate) fn diag_handles(&self) -> Vec<Handle> {
-        self.threads
-            .iter()
-            .map(|thread| thread.handle.clone())
-            .collect()
-    }
-
     /// A place on the least busy thread, and of those within a step of it
     /// the one with the fewest groups. Groups never move, since tasks
     /// cannot, so placing new ones is the only balancing: a thread a hot

@@ -171,49 +171,7 @@ pub(crate) async fn apply_cache_request(
     if lease.is_some() && !matches!(request, CacheRequest::PutIf { .. }) {
         return Err(ClientError::internal("only a conditional put mints a lease token").into());
     }
-    let diag_at = std::time::Instant::now();
-    let diag_op = format!("{request:?}").chars().take(12).collect::<String>();
-    let diag_route =
-        resolve_cache_route(ingress, Some(quorum.0), tenant_id, namespace, cache, key).await;
-    let diag_routed = diag_at.elapsed();
-    let diag_local = matches!(diag_route, CacheRoute::Local { .. });
-    let out = apply_cache_routed(
-        diag_route, broker, quorum, ingress, peers, credential, tenant_id, namespace, cache, key,
-        request, lease,
-    )
-    .await;
-    let total = diag_at.elapsed();
-    if total >= std::time::Duration::from_millis(500) {
-        tracing::warn!(
-            cache,
-            key,
-            op = diag_op,
-            local = diag_local,
-            routed_ms = diag_routed.as_millis() as u64,
-            total_ms = total.as_millis() as u64,
-            ok = out.is_ok(),
-            "diag3808 slow cache request"
-        );
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn apply_cache_routed(
-    route: CacheRoute,
-    broker: &felix_broker::Broker,
-    quorum: (&StreamEngine, std::time::Duration),
-    ingress: Option<&IngressRouter>,
-    peers: Option<&felix_replication::peer::PeerPool>,
-    credential: &ForwardCredential,
-    tenant_id: &str,
-    namespace: &str,
-    cache: &str,
-    key: &str,
-    request: CacheRequest,
-    lease: Option<&LeaseMint>,
-) -> anyhow::Result<CacheAnswer> {
-    match route {
+    match resolve_cache_route(ingress, Some(quorum.0), tenant_id, namespace, cache, key).await {
         CacheRoute::Local { shard, generation } => {
             apply_cache_local(
                 broker, quorum, ingress, tenant_id, namespace, cache, key, request, lease, shard,
