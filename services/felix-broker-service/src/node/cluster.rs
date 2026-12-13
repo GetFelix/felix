@@ -172,6 +172,7 @@ pub(super) struct RaftShards {
 
 /// Start the group runtime and hand it this broker's Raft shards. Call it
 /// before the peer listener binds and before the routing feed starts.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_raft_shards(
     config: &BrokerConfig,
     settings: crate::config::RaftSettings,
