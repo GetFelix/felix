@@ -291,10 +291,16 @@ where
     // client may connect.
     let client_endpoints = Arc::new(crate::cluster::client_endpoints::ClientEndpoints::new());
     let peer_shutdown = CancellationToken::new();
+    // Bound from inside it, the pool's and the listener's drivers, pumps and
+    // handlers run on the peer runtime when there is one.
+    let peer_runtime = cluster::peer_runtime(shard_raft);
     let cluster::Peers {
         tls: peer_tls,
         pool: peers,
-    } = cluster::connect_peers(&config, &peer_shutdown)?;
+    } = {
+        let _on = peer_runtime.as_ref().map(tokio::runtime::Handle::enter);
+        cluster::connect_peers(&config, &peer_shutdown)?
+    };
     let sync_shutdown = CancellationToken::new();
     let metrics_shutdown = CancellationToken::new();
     for token in [
@@ -802,6 +808,7 @@ where
     // Its own token, so a stopping broker can stop taking forwarded writes
     // while it still sends over the pool.
     let peer_listener_shutdown = peer_shutdown.child_token();
+    let on_peer_runtime = peer_runtime.as_ref().map(tokio::runtime::Handle::enter);
     let peer_listener = cluster::bind_peer_listener(
         &config,
         &cluster,
@@ -820,6 +827,7 @@ where
         raft_shards.handler,
         &peer_listener_shutdown,
     );
+    drop(on_peer_runtime);
     // The last bind, with the client listeners, membership and the catalog
     // sync already running: they stop before storage closes.
     let peer_listener = match peer_listener {

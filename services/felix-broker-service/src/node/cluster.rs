@@ -48,6 +48,54 @@ pub(super) fn shard_state(config: &BrokerConfig) -> Option<ShardState> {
     })
 }
 
+/// The runtime the peer transport runs on, when it needs one of its own:
+/// its QUIC drivers, its stream pumps and the handlers of peers' messages.
+///
+/// Where stream groups get no group threads (under eight cores), their
+/// openraft tasks run on the broker runtime. Opening hundreds of shards at
+/// once then queues every task there for hundreds of milliseconds, and a
+/// message crosses that queue several times each way. A cache group's
+/// heartbeats took up to 0.8 s to come back though the group has a thread of
+/// its own, and a lease read, which waits for up to two heartbeat rounds,
+/// went past 2 s (#3808). `None` keeps the transport on the broker runtime.
+pub(super) fn peer_runtime(
+    settings: crate::config::RaftSettings,
+) -> Option<tokio::runtime::Handle> {
+    static PEER_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let group_threads = settings
+        .group_threads
+        .unwrap_or_else(|| replication::raft::RuntimeConfig::default().group_threads);
+    if !needs_peer_runtime(group_threads) {
+        return None;
+    }
+    PEER_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(PEER_RUNTIME_THREADS)
+                .thread_name("felix-peer")
+                .enable_all()
+                .build()
+                .inspect_err(|err| {
+                    tracing::warn!(error = %err, "could not start the peer transport's runtime, so it shares the broker runtime");
+                })
+                .ok()
+        })
+        .as_ref()
+        .map(|runtime| runtime.handle().clone())
+}
+
+/// Threads of the peer transport's own runtime: one to drive the sockets and
+/// one to answer while it does.
+const PEER_RUNTIME_THREADS: usize = 2;
+
+/// Whether the peer transport gets a runtime of its own: only when stream
+/// groups have no group threads and so share the broker runtime. With group
+/// threads the broker runtime is left to the transport and clients already.
+pub(super) fn needs_peer_runtime(group_threads: usize) -> bool {
+    group_threads == 0
+}
+
 /// Outbound peer connections, and the mTLS identity both ends of the peer
 /// transport use.
 ///
