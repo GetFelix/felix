@@ -105,6 +105,12 @@ pub trait RaftHandler: Send + Sync + 'static {
     /// The Raft body layouts this handler reads and answers in, given to a
     /// caller that offers [`PeerCapabilities::RAFT_LAYOUTS`].
     fn layouts(&self) -> felix_wire::internal::RaftLayouts;
+
+    /// Diagnostics (#3808): a short description of a cache group's message.
+    fn diag_describe(&self, body: &bytes::Bytes) -> Option<String> {
+        let _ = body;
+        None
+    }
 }
 
 /// Answers every forwarded request with `Unavailable`.
@@ -866,15 +872,31 @@ async fn serve_connection(
                         // handler's task may start after a later one's.
                         let turn = raft.order_key(&call.body).map(|key| order.take(key));
                         let send = Arc::clone(&send);
+                        let diag_read_at = std::time::Instant::now();
+                        let diag_body = call.body.clone();
                         app.spawn(async move {
                             let _running = running;
                             let correlation_id = call.correlation_id;
+                            let diag_queued = diag_read_at.elapsed();
+                            let diag_raft = Arc::clone(&raft);
                             answer_out_of_order(&send, offered_by, async move {
                                 let answer = async {
-                                    match turn {
+                                    let body = match turn {
                                         Some(turn) => raft.answer_in_turn(from, call.body, turn).await,
                                         None => raft.answer(from, call.body).await,
+                                    };
+                                    let total = diag_read_at.elapsed();
+                                    if total >= std::time::Duration::from_millis(250)
+                                        && let Some(what) = diag_raft.diag_describe(&diag_body)
+                                    {
+                                        tracing::warn!(
+                                            queued_ms = diag_queued.as_millis() as u64,
+                                            total_ms = total.as_millis() as u64,
+                                            what,
+                                            "diag3808 slow raft answer"
+                                        );
                                     }
+                                    body
                                 };
                                 match tokio::time::timeout(deadline, answer).await {
                                     Ok(body) => InternalMessage::RaftAnswer(RaftAnswer {

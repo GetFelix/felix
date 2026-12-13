@@ -53,13 +53,14 @@ env:
 
 jobs:
   canary:
-    name: lease canary (${{ matrix.variant }})
+    name: lease canary (${{ matrix.variant }} ${{ matrix.copy }})
     runs-on: ubuntu-latest
     timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
         variant: ["${{ inputs.variant || 'nightly' }}"]
+        copy: [1, 2, 3, 4]
     permissions:
       contents: read
       issues: write
@@ -130,28 +131,28 @@ jobs:
             echo "### Lease canary"
             echo
             echo '```'
-            grep -E 'lease canary:|failover heal:|panicked at|the lease canary failed|did not serve' "$RUNNER_TEMP/scale-output.txt" | head -20 || true
+            grep -E 'lease canary:|failover heal:|panicked at|the lease canary failed|did not serve|diag3808' "$RUNNER_TEMP/scale-output.txt" | head -40 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compress broker logs
-        if: failure() || matrix.variant == 'failover'
+        if: always()
         run: |
           find "$RUNNER_TEMP/cluster-logs" -type f -name '*.log*' ! -name '*.gz' -exec gzip -f {} + || true
           du -sh "$RUNNER_TEMP/cluster-logs" || true
 
       - name: Upload broker logs
-        if: failure() || matrix.variant == 'failover'
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: scale-logs-${{ matrix.variant }}-${{ github.run_attempt }}
+          name: scale-logs-${{ matrix.variant }}-${{ matrix.copy }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/cluster-logs
             ${{ runner.temp }}/scale-output.txt
           retention-days: 7
 
       - name: Report
-        if: ${{ always() && job.status != 'cancelled' && github.event_name == 'schedule' }}
+        if: ${{ false }}
         env:
           GH_TOKEN: ${{ github.token }}
           STATUS: ${{ job.status }}

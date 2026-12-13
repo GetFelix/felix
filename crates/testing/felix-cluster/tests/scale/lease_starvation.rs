@@ -437,6 +437,8 @@ struct Sample {
     op: Op,
     loaded: bool,
     took: Duration,
+    /// Diagnostics (#3808): when it started, as UNIX seconds.
+    at: f64,
 }
 
 /// Renews [`KEYS`] leases the way felixd does: a conditional put on the
@@ -567,10 +569,16 @@ impl Canary {
     }
 
     fn record(&self, op: Op, loaded: bool, took: Duration) {
-        self.samples
-            .lock()
-            .expect("samples")
-            .push(Sample { op, loaded, took });
+        self.samples.lock().expect("samples").push(Sample {
+            op,
+            loaded,
+            took,
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(took)
+                .as_secs_f64(),
+        });
     }
 
     fn lapse(&self, key: &str, seq: u64, how: String) {
@@ -582,6 +590,21 @@ impl Canary {
 
     fn report(&self, renewal_bound: Duration) -> Report {
         let samples = self.samples.lock().expect("samples");
+        for sample in samples
+            .iter()
+            .filter(|sample| sample.took >= Duration::from_millis(900))
+        {
+            eprintln!(
+                "diag3808 slow {} at {:.3} took {:.3?}",
+                if sample.op == Op::Read {
+                    "read"
+                } else {
+                    "renewal"
+                },
+                sample.at,
+                sample.took
+            );
+        }
         let latencies = |op: Op, loaded: bool| {
             let mut took: Vec<Duration> = samples
                 .iter()
