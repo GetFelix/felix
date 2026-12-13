@@ -489,8 +489,11 @@ Decided: such a log is refused, never read.
   frame whose header verifies and names code 9 fails the open with an error
   that names the piece and what to do. It is never repaired as a torn tail,
   past the durable mark or with `repair_checksum_tail` included, since
-  dropping it would cut a committed entry from one copy. A header that does
-  not verify is damage and follows the usual rules.
+  dropping it would cut a committed entry from one copy. A piece in the tail
+  or active segment fails the open. One inside a sealed segment with a valid
+  index is not decoded at open and fails the first read that reaches it, by
+  entry index or by offset. Neither is ever skipped. A header that does not
+  verify is damage and follows the usual rules.
 - **On the wire.** A peer's append that carries a piece (tags 4 and 10) is
   refused when it is decoded, so a member never stores one as a plain
   record. The tags are retired and never reused.

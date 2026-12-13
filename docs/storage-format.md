@@ -771,8 +771,11 @@ frame whose header verifies and names code 9 fails the open with
 `RetiredPiece`, which names the entry. Its tag is still 28 bytes so the
 header can be checked. It is never repaired: not as a torn tail, not past
 the durable mark, and not with `repair_checksum_tail`, because dropping it
-would cut a committed entry from this copy alone. A header that does not
-verify is damage and follows the usual rules. The copy, or the cluster,
+would cut a committed entry from this copy alone. A piece in the tail or
+active segment fails the open. One inside a sealed segment with a valid
+index is not decoded at open, so it fails the first read that reaches it,
+by entry index or by offset. Neither is ever skipped. A header that does
+not verify is damage and follows the usual rules. The copy, or the cluster,
 starts again on empty directories. See "Logs that hold pieces" in
 `docs/raft-batch-entries-design.md`.
 

@@ -262,9 +262,10 @@ pub const RAFT_ATOMIC_COMMIT: FleetFeature = FleetFeature::new("raft_atomic_comm
 pub const RAFT_CONSUMER_GROUPS: FleetFeature = FleetFeature::new("raft_consumer_groups");
 
 /// A stream shard on the Raft engine takes conditional publishes of several
-/// records: each record is a conditional piece, a Raft entry and a record
-/// kind a build that predates this refuses. So it waits for the whole fleet.
-/// Until it is finalized such a publish is refused. See `docs/per-shard-raft.md` ("Conditional publishes").
+/// records: the batch is one entry, a Raft entry kind a build that predates
+/// this refuses. So it waits for the whole fleet, and for
+/// [`RAFT_BATCH_ENTRIES`], which carries the entry. Until it is finalized
+/// such a publish is refused. See `docs/per-shard-raft.md` ("Conditional publishes").
 pub const RAFT_CONDITIONAL_BATCHES: FleetFeature = FleetFeature::new("raft_conditional_batches");
 
 /// The Raft engine serves in-memory stream shards: each runs as a memory
@@ -397,8 +398,9 @@ pub const RAFT_REFORM_OFFSETS: FleetFeature = FleetFeature::new("raft_reform_off
 /// it is in a log an offset can be far above its entry's index. So it waits
 /// for the whole fleet and for [`RAFT_SNAPSHOT_OFFSETS`] and
 /// [`RAFT_REFORM_OFFSETS`]: snapshots and re-forms must already work in
-/// offsets. Until it is finalized a publish is an entry per record, as
-/// before. Every build that reports it applies such entries, whatever its
+/// offsets. Until it is finalized a plain publish of several records is an
+/// entry per record, and a conditional or idempotent one of several is
+/// refused with nothing written. Every build that reports it applies such entries, whatever its
 /// fleet has finalized (`docs/raft-batch-entries-design.md`).
 pub const RAFT_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_batch_entries");
 

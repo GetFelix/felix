@@ -708,6 +708,73 @@ fn a_retired_piece_inside_the_log_fails_the_open() {
     assert!(is_retired(&err, 3), "{err}");
 }
 
+/// **A piece inside a sealed segment with a valid index is not decoded at
+/// open, and no read steps over it**: the first read that reaches it, by
+/// entry index or by offset, fails with the retired code.
+#[test]
+fn a_retired_piece_inside_a_sealed_segment_is_refused_by_every_read() {
+    use crate::segment::frame::encode_frame;
+    use crate::segment::frame::index::{FrameIndex, FrameIndexEntry};
+
+    let dir = new_dir();
+    let header = FrameSegmentHeader {
+        switched: false,
+        base_offset: 1,
+        first_index: Index::new(1),
+        created_at_micros: 0,
+    };
+    let frame = |index: u64| {
+        frame_from_entry::<Types, Codec>(
+            &Codec,
+            &normal(1, index, &format!("record {index}")),
+            index,
+            false,
+            7,
+        )
+        .expect("frame")
+    };
+    let mut bytes = header.encode().to_vec();
+    let mut index = FrameIndex::new(&header);
+    // Index entries sit at frames 1 and 5, so the piece at 3 lies before
+    // the last one and the open never walks it.
+    for at in 1..=5u64 {
+        if at == 1 || at == 5 {
+            index.push(FrameIndexEntry {
+                index: Index::new(at),
+                base_offset: at,
+                position: bytes.len() as u64,
+            });
+        }
+        if at == 3 {
+            bytes.extend_from_slice(&crate::segment::frame::tests::retired_piece(at, at));
+        } else {
+            encode_frame(&mut bytes, &frame(at));
+        }
+    }
+    std::fs::write(segment_path(dir.path(), Index::new(1)), &bytes).expect("write");
+    index
+        .persist(&index_path(dir.path(), Index::new(1)), &header)
+        .expect("index");
+
+    let mut next = segment_header(6, 6).to_vec();
+    encode_frame(&mut next, &frame(6));
+    std::fs::write(segment_path(dir.path(), Index::new(6)), &next).expect("write");
+
+    let log = open(dir.path(), None).expect("a sealed segment is not walked at open");
+    for (from, until) in [(1, 7), (2, 7), (4, 7)] {
+        let err = log
+            .read_range(Index::new(from), Index::new(until))
+            .expect_err("a read across the piece");
+        assert!(is_retired(&err, 3), "{from}..{until}: {err}");
+    }
+    for offset in [0, 1, 4] {
+        let err = log
+            .read_from_offset(offset, u64::MAX)
+            .expect_err("a read across the piece");
+        assert!(is_retired(&err, 3), "offset {offset}: {err}");
+    }
+}
+
 #[test]
 fn a_sync_covers_what_was_appended_before_it() {
     let dir = new_dir();
