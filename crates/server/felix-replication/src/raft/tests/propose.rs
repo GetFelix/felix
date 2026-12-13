@@ -149,6 +149,19 @@ async fn a_drain_wakes_the_publish_task_once() {
     let member = cluster.runtime(&leader.broker).group(&shard(0));
     let member = member.expect("group");
     let gate = Arc::clone(&member.gate);
+    // A new leader's first publish waits on its offset bucket, which is a
+    // poll of its own; one publish first pays that debt.
+    let warm = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"warm"], AckAt::Flushed))
+        .await;
+    assert!(warm.is_ok(), "{warm:?}");
+    let committed = committed + 1;
+    cluster.committed_everywhere(0, committed).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let polled_before = gate.polls.load(Relaxed);
+    let writes_before = status(&cluster, &leader).client_writes;
     let held = hold_group_thread(&member).await;
 
     let queued: Vec<_> = (0..16)
@@ -181,8 +194,12 @@ async fn a_drain_wakes_the_publish_task_once() {
             break;
         }
     }
-    assert_eq!(status(&cluster, &leader).client_writes, 1);
-    assert_eq!(gate.polls.load(Relaxed), 1, "polls of the publish task");
+    assert_eq!(status(&cluster, &leader).client_writes, writes_before + 1);
+    assert_eq!(
+        gate.polls.load(Relaxed) - polled_before,
+        1,
+        "polls of the publish task"
+    );
     cluster.stop().await;
 }
 
