@@ -65,3 +65,4 @@ FelixRaftCondMarkerBatchPrecondition  runs past a CI runner's six hours (run 481
 FelixRaftReformMarkerKeptTwoTerms  past two hours on a CI runner, no violation at 132M distinct, depth 22 (dispatch 49043915072)
 FelixRaftReformMarkerKeptFull  runs past a CI runner's six hours, no violation at 385M distinct, depth 19 (dispatch 49021780461, as MarkerKept)
 FelixRaftReformMarkerKeptThree  runs past a CI runner's six hours, no violation at 283M distinct, depth 26 (dispatch 49021780461)
+FelixRaftCondWholeBatch  no violation after two hours on a CI runner (1.39M distinct, 530k queued and growing, run 49135603605); its piece twin CondMarkerBatch takes 172 minutes
