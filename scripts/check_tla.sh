@@ -1084,6 +1084,10 @@ fi
 # hours on a CI runner (run 47207121536, at least 186M distinct states at
 # depth 23, 64M queued) with no violation. The nightly exhaustive job in
 # tla-walk.yml runs it; LeaderClaimsThreeEntries is its bounded twin here.
+# On a 16-core box it passes: 282,847,997 distinct states, depth 39, 1 h 34 min
+# (#3697). FelixRaftPlacementFull passes there too (118,259,159 distinct, depth
+# 48, 3 h 43 min) and FelixRaftReformTwoReformsOldRestore (444,290,549, depth
+# 43, 2 h 45 min).
 # FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
 # ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
 # OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
