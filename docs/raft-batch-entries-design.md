@@ -9,7 +9,10 @@ re-form epoch's start past its base. `RaftLog` runs over a storage trait
 id. Every stream and cache group opens on the frame store; only the control
 plane's metadata log stays on the record log (#3567). Of step 5, a
 leader's floor report carries its next offset and the control plane keeps
-the highest one (`raft_floor.next_offset`, metadata level 60).
+the highest one (`raft_floor.next_offset`, metadata level 60). From
+metadata level 62 that holds for a shard that started on Raft as well as for
+one that switched. Below 62 a shard that started on Raft keeps no floor, so its re-form
+plans record no lost range and a loss reads as skipped by re-form.
 `raft-reserved` and `raft-epoch` are at version 2 with their offsets, and a
 re-form records its base's first offset and lost range end (metadata level
 61). A copy starts a re-formed epoch at the first offset its base records,

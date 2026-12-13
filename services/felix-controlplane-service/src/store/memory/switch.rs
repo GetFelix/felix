@@ -127,6 +127,7 @@ pub(crate) struct FloorRules {
     pub(crate) mark_formed: bool,
     pub(crate) vouched_voters: bool,
     pub(crate) note_leader: bool,
+    pub(crate) native_floor: bool,
 }
 
 /// What a copy id report carries from level 41: the stream or cache
@@ -313,6 +314,9 @@ pub(super) async fn record_raft_copy_id(
 /// `note_leader`: each report also records its reporter as the broker the
 /// group elected ([`crate::model::ShardAssignment::note_raft_leader`]), in
 /// place like the floor; false below level 52.
+///
+/// `native_floor`: a shard that started on Raft keeps a floor too, not only
+/// one that switched; false below level 62.
 pub(super) async fn record_raft_floors(
     store: &InMemoryStore,
     node_id: &str,
@@ -323,6 +327,7 @@ pub(super) async fn record_raft_floors(
         mark_formed,
         vouched_voters,
         note_leader,
+        native_floor,
     } = rules;
     let mut state = store.shards.write().await;
     let mut raised = 0;
@@ -338,7 +343,7 @@ pub(super) async fn record_raft_floors(
         };
         // Only a leader reports, so a member of the target leads a group at
         // this incarnation and epoch. Before the floor, which a shard started
-        // on Raft does not keep.
+        // on Raft keeps only from level 62.
         let in_target = record
             .raft_target
             .as_ref()
@@ -365,7 +370,7 @@ pub(super) async fn record_raft_floors(
         if note_leader {
             record.note_raft_leader(node_id, report);
         }
-        let floor = record.raise_raft_floor(report);
+        let floor = record.raise_raft_floor(report, native_floor);
         // Only a proposer at level 46 leaves voters in. Below 48 they count
         // only in a report the floor took; from 48 the reporter gate alone
         // decides, since any broker can push the floor past honest reports.

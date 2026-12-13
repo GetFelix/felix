@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 61;
+pub const METADATA_VERSION: u16 = 62;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -610,6 +610,10 @@ pub enum MetaCommand {
         /// the group elected (`ShardAssignment::raft_leader`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         note_leader: bool,
+        /// Level 62: a shard that started on Raft keeps its floor too, not
+        /// only one that switched from the old engine.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        native_floor: bool,
     },
     /// Declare a node's data directory dead under the storage id its record
     /// holds as this applies

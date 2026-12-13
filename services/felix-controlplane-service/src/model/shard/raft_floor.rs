@@ -82,7 +82,9 @@ fn is_zero(value: &u64) -> bool {
 /// Why a floor report was not kept.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RaftFloorError {
-    #[error("the shard has not switched to Raft")]
+    /// The shard is not on Raft, or started on Raft and the entry was
+    /// proposed below the level that keeps such a shard's floor.
+    #[error("the shard is not on Raft")]
     NotSwitched,
     #[error("the report is for stream incarnation {reported}, the shard is at {current}")]
     OtherIncarnation { reported: u64, current: u64 },
@@ -121,6 +123,10 @@ impl ShardAssignment {
     /// first report of a later epoch replaces the exact log id and keeps the
     /// higher `offset_floor` and `next_offset`.
     ///
+    /// `native`: a stream shard that started on Raft keeps one too, not only one
+    /// that switched from the old engine. False for an entry proposed below
+    /// metadata level 62, where such a shard keeps none.
+    ///
     /// Refused for a shard not on Raft, or a report for another incarnation
     /// or reform epoch: a late report from an old group must not set the new
     /// group's floor, and one from an epoch this record has not reached is
@@ -129,8 +135,9 @@ impl ShardAssignment {
     pub(crate) fn raise_raft_floor(
         &mut self,
         report: &RaftFloorReport,
+        native: bool,
     ) -> Result<bool, RaftFloorError> {
-        if !self.switched() {
+        if !self.switched() && !(native && self.started_on_raft()) {
             return Err(RaftFloorError::NotSwitched);
         }
         if report.incarnation != self.incarnation {
@@ -181,6 +188,21 @@ impl ShardAssignment {
             next_offset: raised_next_offset(held, report),
         });
         Ok(true)
+    }
+
+    /// Whether this is a stream shard holding a trace only a Raft group
+    /// leaves. A copy id is stored only for a shard on Raft, and a set change
+    /// that drops the copy ids leaves the formed mark or the ordered list.
+    /// Cache groups keep no floor.
+    fn started_on_raft(&self) -> bool {
+        if self.key.kind != super::ShardKind::Stream {
+            return false;
+        }
+        !self.raft_copy_ids.is_empty()
+            || self.raft_target.is_some()
+            || self.raft_formed.is_some()
+            || self.raft_ordered.is_some()
+            || self.raft_floor.is_some()
     }
 
     /// Keep `previous`'s floor when this write is at the same stream

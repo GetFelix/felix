@@ -40,6 +40,7 @@ pub(crate) async fn run_raft_native_target_contract(store: Arc<dyn ControlPlaneS
         a_native_set_short_of_the_replica_count_takes_no_copy_id(store).await;
         a_cache_shard_started_on_raft_gets_its_target(store).await;
         a_set_holds_until_its_group_forms(store).await;
+        a_shard_started_on_raft_keeps_its_floor(store).await;
     })
     .await;
 }
@@ -94,6 +95,26 @@ pub(crate) async fn held_set(store: &dyn ControlPlaneStore) -> ShardAssignment {
     let held = read(store, &shard.key).await;
     assert!(held.holds_unformed_set());
     held
+}
+
+/// A shard that started on Raft keeps its floor and the next offset a
+/// leader reports, which a re-form plan reads as the end of the range it
+/// lost (#3359).
+async fn a_shard_started_on_raft_keeps_its_floor(store: &dyn ControlPlaneStore) {
+    let shard = held_set(store).await;
+    let report = crate::model::RaftFloorReport {
+        next_offset: Some(12),
+        ..super::raft_floors::entry(&shard, 10, 1)
+    };
+    let raised = store
+        .record_raft_floors("broker-x", vec![report])
+        .await
+        .expect("floor");
+    assert_eq!(raised, 1);
+    let floor = read(store, &shard.key).await.raft_floor.expect("kept");
+    assert_eq!((floor.index, floor.next_offset), (10, Some(12)));
+    clear(store).await;
+    store.delete_node("broker-z").await.expect("deregister");
 }
 
 /// A broker cut off from the control plane keeps forming the first target
