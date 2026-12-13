@@ -478,7 +478,7 @@ not necessarily the ideal width for a standalone broker.
 Static analysis (correctly) identified that `event_batch_max_bytes` defaults to
 64 KiB (`services/felix-broker-service/src/config.rs`), that
 `handlers/subscribe/feeder.rs` splits a 256 KiB envelope into four separately
-encoded 64 KiB lane frames, and that `_lane_flush_hints` in `handlers/subscribe/feeder.rs:67-71` `_lane_flush_hints` is
+encoded 64 KiB lane frames, and that `_lane_flush_hints` in `handlers/subscribe/feeder.rs:68-72` `_lane_flush_hints` is
 a dead binding: `flush_max_items`, `flush_max_delay` and `max_bytes_per_write`
 are captured and never used. **All three verified in the code.**
 
@@ -729,7 +729,7 @@ with the direct writer are the natural place to start.
    show it directly. This is the highest-value next step.
 5. **Set runtime width deliberately.** Worth ~20–33% and already measurable, but
    validate against a standalone broker before changing any default.
-6. **Fix `_lane_flush_hints`** (`handlers/subscribe/feeder.rs:67-71` `_lane_flush_hints`): the configured flush delay
+6. **Fix `_lane_flush_hints`** (`handlers/subscribe/feeder.rs:68-72` `_lane_flush_hints`): the configured flush delay
    is silently ignored. A correctness/config-honesty bug, not a throughput fix,
    though it may interact with the bimodality above since coalescing is exactly
    what the dead hints were meant to control.

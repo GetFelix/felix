@@ -768,6 +768,7 @@ async fn a_skip_count_reaches_the_first_event_of_its_batch() -> Result<()> {
                     &[Bytes::from_static(b"b"), Bytes::from_static(b"c")],
                     9,
                     1,
+                    felix_wire::SkipReason::SkippedByReform,
                 )?;
                 uni.write_all(&after).await?;
                 let _ = uni.finish();
@@ -802,10 +803,19 @@ async fn a_skip_count_reaches_the_first_event_of_its_batch() -> Result<()> {
         let event = timeout(Duration::from_secs(5), subscription.next_event())
             .await??
             .expect("an event");
-        seen.push((event.offset, event.skipped_before));
+        seen.push((event.offset, event.skipped_before, event.skip_reason));
     }
-    // 7 then 9 with one skipped offset between: no drop.
-    assert_eq!(seen, vec![(Some(7), 0), (Some(9), 1), (Some(10), 0)]);
+    // 7 then 9 with one offset a re-form skipped between: no drop, and the
+    // reason reaches only the event the skip describes.
+    use felix_wire::SkipReason::{Removed, SkippedByReform};
+    assert_eq!(
+        seen,
+        vec![
+            (Some(7), 0, Removed),
+            (Some(9), 1, SkippedByReform),
+            (Some(10), 0, Removed)
+        ]
+    );
 
     let _ = shutdown_tx.send(());
     server_task.abort();

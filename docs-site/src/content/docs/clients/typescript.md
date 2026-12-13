@@ -805,6 +805,12 @@ for (;;) {
 }
 ```
 
+`event.skipReason` says why the skipped offsets hold nothing. `"removed"`
+covers records the broker never delivers and records retention removed.
+`"lost_in_reform"` and `"skipped_by_reform"` follow a re-form, and mean
+acknowledged records were lost or may have been. `"unknown"` is a reason a newer broker sent that this client does not name. Group records carry the same
+value as `skippedReason`.
+
 ### A consumer that survives a restart
 
 ```ts

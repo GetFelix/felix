@@ -70,6 +70,7 @@ internal unsafe struct NativeGroupRecord
     public nuint PublisherLen;
     public byte HasTimestamp;
     public ulong TimestampMicros;
+    public byte SkippedReason;
 }
 
 /// <summary><c>FelixShardedGroupRecord</c>.</summary>
@@ -274,6 +275,9 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(Lib)]
     internal static partial int felix_event_skipped_before(nint ev, ulong* outSkipped);
+
+    [LibraryImport(Lib)]
+    internal static partial int felix_event_skip_reason(nint ev, byte* outReason);
 
     [LibraryImport(Lib)]
     internal static partial void felix_event_free(nint ev);

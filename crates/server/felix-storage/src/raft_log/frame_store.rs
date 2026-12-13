@@ -754,6 +754,14 @@ impl FrameStore {
         self.inner.positions.base_offset()
     }
 
+    /// Whether any offset of `run` lies in the gap a re-form left between
+    /// an epoch's base and its first entry. Those offsets never hold a
+    /// record, and a reader passing over them is told a re-form skipped
+    /// them.
+    pub fn crosses_reform_gap(&self, run: std::ops::Range<Offset>) -> bool {
+        self.inner.log.read().crosses_reform_gap(run)
+    }
+
     /// The offset the next record gets.
     pub(crate) fn tail_offset_now(&self) -> Offset {
         self.inner.positions.next().1

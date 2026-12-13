@@ -253,9 +253,9 @@ const RUST_MD_EXAMPLES: &[Example] = &[
             // a field's name or type, or when either has a field the other lacks.
             context: "fn mirrors(real: felix_client::Event) -> Event {\n\
                       let felix_client::Event { tenant_id, namespace, stream, payload, offset, \
-                      skipped_before, publisher, timestamp_micros, headers } = real;\n\
+                      skipped_before, skip_reason, publisher, timestamp_micros, headers } = real;\n\
                       Event { tenant_id, namespace, stream, payload, offset, skipped_before, \
-                      publisher, timestamp_micros, headers }\n}",
+                      skip_reason, publisher, timestamp_micros, headers }\n}",
         },
     ),
     example(

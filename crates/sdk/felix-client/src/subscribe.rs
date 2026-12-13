@@ -158,6 +158,7 @@ impl Subscription {
                 payload,
                 offset,
                 skipped_before,
+                skip_reason,
                 publisher,
                 timestamp_micros,
                 headers,
@@ -174,6 +175,7 @@ impl Subscription {
                     payload,
                     offset,
                     skipped_before,
+                    skip_reason,
                     publisher,
                     timestamp_micros,
                     headers,
@@ -235,12 +237,24 @@ pub struct Event {
     pub offset: Option<u64>,
     /// How many offsets immediately before [`Event::offset`] hold no event.
     ///
-    /// Zero almost always. Non-zero on the first event after a leader change,
-    /// whose generation-start record took an offset. Only ever describes the
-    /// offsets just before this event, so if the event carrying it was itself
-    /// dropped, the next jump counts those offsets as dropped too: a drop is
-    /// still reported, only its size is overstated.
+    /// Zero almost always. Non-zero after records the broker never delivers
+    /// (a shard's first entries, a generation start) and after a re-form's
+    /// jump. Only ever describes the offsets just before this event, so if
+    /// the event carrying it was itself dropped, the next jump counts those
+    /// offsets as dropped too: a drop is still reported, only its size is
+    /// overstated.
     pub skipped_before: u64,
+    /// Why the [`Event::skipped_before`] offsets hold no event:
+    /// [`SkipReason::Removed`] for records that are never delivered or that
+    /// retention removed, [`SkipReason::LostInReform`] for acknowledged
+    /// records the broker lost, and [`SkipReason::SkippedByReform`] for
+    /// offsets a re-form passed over without knowing what they held.
+    /// `Removed` when `skipped_before` is zero.
+    ///
+    /// [`SkipReason::Removed`]: crate::SkipReason::Removed
+    /// [`SkipReason::LostInReform`]: crate::SkipReason::LostInReform
+    /// [`SkipReason::SkippedByReform`]: crate::SkipReason::SkippedByReform
+    pub skip_reason: crate::SkipReason,
     /// The principal that published this event: the subject of the token
     /// the broker accepted the write from. `None` unless
     /// [`crate::ClientConfig::publishers`] asked for it, and for an event
@@ -297,6 +311,7 @@ enum QueuedEvent {
         payload: Bytes,
         offset: Option<u64>,
         skipped_before: u64,
+        skip_reason: crate::SkipReason,
         publisher: Option<Arc<str>>,
         timestamp_micros: Option<u64>,
         headers: Option<RecordHeaders>,

@@ -831,6 +831,7 @@ fn claim_record(claim: &Claim, attempts: u32) -> GroupRecord {
         payload: bytes::Bytes::new(),
         attempts,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,

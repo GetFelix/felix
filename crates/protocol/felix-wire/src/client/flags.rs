@@ -108,9 +108,11 @@ pub const FLAG_BINARY_PUBLISH_ACK_CODE: u16 = 0x0200;
 /// advertised it, and only alongside the code.
 pub const FLAG_BINARY_PUBLISH_ACK_DETAIL: u16 = 0x0400;
 
-/// Modifier on `FLAG_EVENT_BATCH_OFFSETS`: a `u64 skipped_before` follows the
-/// `base_offset`, counting the offsets immediately before the batch's first
-/// event that hold no event.
+/// Modifier on `FLAG_EVENT_BATCH_OFFSETS`: a `u64 skipped_before` and a
+/// `u8 skip_reason` follow the `base_offset`, counting the offsets
+/// immediately before the batch's first event that hold no event and saying
+/// why ([`SkipReason`](crate::SkipReason)). The reason is part of the 0.8
+/// layout of this field, not a bit of its own.
 ///
 /// A durable stream's log holds records that are not events: a promoted
 /// leader writes a generation-start record before it serves, and it takes an

@@ -20,7 +20,7 @@ fn encode_batch(
     config: &EventWriterConfig,
     batch: &[Bytes],
     base_offset: Option<u64>,
-    skipped_before: u64,
+    (skipped_before, skip_reason): (u64, felix_wire::SkipReason),
     publisher: Option<&Bytes>,
     timestamps: Option<&[u64]>,
     headers: Option<&[Option<Bytes>]>,
@@ -28,6 +28,7 @@ fn encode_batch(
     let meta = felix_wire::binary::EventBatchMeta {
         base_offset,
         skipped_before,
+        skip_reason,
         publisher: publisher
             .filter(|_| config.publisher_enabled)
             .map(Bytes::as_ref),
@@ -176,9 +177,9 @@ pub(super) async fn run_lane_feeder(
                 // offsets are contiguous, so this sub-batch begins `start`
                 // records into the run. Only the first follows the skip.
                 let skipped = if start == 0 {
-                    envelope.skipped_before()
+                    (envelope.skipped_before(), envelope.skip_reason())
                 } else {
-                    0
+                    (0, felix_wire::SkipReason::Removed)
                 };
                 let times = envelope
                     .timestamp_micros()
@@ -234,7 +235,7 @@ pub(super) async fn run_lane_feeder(
         // `base_offset` describes the frame only while that holds, so a break in
         // the run ends the batch exactly as a byte or count limit would.
         let batch_base = envelope.base_offset();
-        let batch_skipped = envelope.skipped_before();
+        let batch_skipped = (envelope.skipped_before(), envelope.skip_reason());
         // One publisher describes the frame, so a different one ends it.
         let batch_publisher = envelope.publisher().cloned();
         // Each coalesced publish brings its own time.

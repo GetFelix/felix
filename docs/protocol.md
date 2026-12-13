@@ -91,7 +91,7 @@ Field definitions:
   | `0x0100` | `BINARY_PUBLISH_IDEMPOTENT` | Modifier on `0x0008`: the batch carries an idempotent producer's id and sequence |
   | `0x0200` | `BINARY_PUBLISH_ACK_CODE` | Modifier on `0x0010`: a failed ack carries an error code and retry class |
   | `0x0400` | `BINARY_PUBLISH_ACK_DETAIL` | Modifier on `0x0200`: the code is followed by the error's `detail` (reason, suggested wait) |
-  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event |
+  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event, and a `skip_reason` |
   | `0x1000` | `BINARY_PUBLISH_ACK_OFFSET` | Modifier on `0x0010`: a successful ack ends with the offset of the batch's first record. Offered by a client, it also lets `publish_ok` carry `offset` |
   | `0x2000` | `EVENT_BATCH_PUBLISHER` | Modifier on `0x0002` or `0x0004`: the batch carries the principal that published its events. See [Event batch publisher](#event-batch-publisher) |
   | `0x4000` | `EVENT_BATCH_TIMESTAMPS` | Modifier on `0x0002` or `0x0004`: each event is preceded by its record's append time. See [Event batch timestamps](#event-batch-timestamps) |
@@ -584,7 +584,8 @@ owed to the group again. Omitted or `0` is the broker's
 ```
 { "type": "group_records",
   "records": [{ "offset": <number>, "payload": "<base64>", "attempts": <number>,
-                "skipped_before": <number>?, "publisher": "<principal>"?,
+                "skipped_before": <number>?, "skipped_reason": "<reason>"?,
+                "publisher": "<principal>"?,
                 "timestamp_micros": <number>? }],
   "request_id": <number> }
 ```
@@ -602,6 +603,12 @@ does not cover is a record still to come. It is sent only to a client that
 offered `FEATURE_GROUP_SKIPPED` in `Auth`, and left out when it is `0`, so any
 other client gets the frame it always did. A broker that advertises the bit
 reports it, so for that client an absent field means `0`.
+
+`skipped_reason` says why those offsets hold nothing: `"removed"`,
+`"lost_in_reform"`, `"skipped_by_reform"` or `"unknown"`, as in
+[Skip reasons](#skip-reasons). It is sent whenever `skipped_before` is, and is
+absent with it. A client echoing a record in a settle request may omit it; the
+broker ignores both fields there.
 
 `publisher` is the principal that published the record, when the broker
 stored one (see [Event batch publisher](#event-batch-publisher)). It is sent
@@ -2826,11 +2833,12 @@ nothing to `skipped_before`
 the numbers they were given.
 
 When `flags & 0x0800 != 0` (only ever alongside `0x0020`), a `u64 skipped_before`
-follows `base_offset`:
+and a `u8 skip_reason` follow `base_offset`:
 
 ```
 u64 base_offset          # offset of the first payload
 u64 skipped_before       # offsets just below base_offset that hold no event
+u8  skip_reason          # why, see Skip reasons
 u32 count
 ...
 ```
@@ -2851,6 +2859,36 @@ the gap at generation starts as a drop. That is a false drop signal, once per
 leader change, move or leader restart, and only after `generation_start` is
 finalized.
 
+### Skip reasons
+
+`skip_reason` is part of the 0.8 layout of `0x0800`, not a negotiated bit of
+its own. Every 0.8 client offers `0x0800` (it is in the 0.8 baseline), so
+every 0.8 peer reads the byte, and a peer before 0.8 never gets this far: a
+0.8 broker refuses it at the baseline check.
+
+| Code | Name | What the skipped offsets were |
+| --- | --- | --- |
+| `0` | `removed` | Records retention or a trim removed before the reader got there, or records the broker never delivers: a generation start, and a shard's own entries below the offset-rule marker |
+| `1` | `lost_in_reform` | Offsets in `[base next offset, offset_floor)` of a re-form: the control plane saw them committed and the copy the group re-formed from did not hold them, so acknowledged records there were lost (`docs/per-shard-raft.md`, "Re-forming a group") |
+| `2` | `skipped_by_reform` | The rest of a re-form's jump, which it started past to stay clear of every offset an earlier epoch may have handed out. Nobody saw them committed, but a record a copy counted before a power cut may have been there, so a reader must not take them as empty |
+| `255` | `unknown` | Not sent by a broker today. A reader reports any code it does not know under this name |
+
+A reader MUST accept a code it does not know and report it as `unknown`,
+never as `removed`, which would hide a loss. Refusing the frame would end
+every subscription when a later release adds a reason. A new code needs no
+new flag bit, because the byte is always there and the layout does not
+change. Group records carry the same reason by name, as
+`skipped_reason` (see [GroupRecords](#grouprecords-server---client)).
+
+When one count covers runs with two reasons, such as records retention
+removed just below a re-form's gap, the batch carries the more serious one:
+`lost_in_reform`, then `skipped_by_reform`, then `removed`.
+
+A broker today knows where each re-form epoch's gap starts and ends but not
+where the lost range inside it ends, so it reports every offset of a re-form
+jump as `skipped_by_reform` and never sends `lost_in_reform`. A reader should
+treat both re-form reasons as a possible loss.
+
 ## Event batch publisher
 
 When `flags & 0x2000 != 0`, the batch names the principal that published its
@@ -2861,6 +2899,7 @@ the count:
 ```
 u64 base_offset          # with 0x0020
 u64 skipped_before       # with 0x0800
+u8  skip_reason          # with 0x0800
 u8  publisher_len
 u8[publisher_len] publisher
 u32 count
