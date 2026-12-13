@@ -313,11 +313,19 @@ control plane refuses a broker that lacks it, and finalizing it needs level
 
 Finalizing skips brokers that are down, and one of them can still be
 running an older build. If its network comes back it can answer a survey
-and start the epoch from its first index. So a plan uses the offset bounds
-only when every broker it asks, the placed ones not declared dead, reports
-the feature in its node record. Otherwise it keeps the first index.
+and start the epoch from its first index. A broker rolled back after
+finalizing is in the same spot: registration refuses it, but a refused
+registration leaves its old node record, feature included, and it still
+answers surveys. So each survey answer lists the features of the build
+that sent it, and a plan uses the offset bounds only when every broker it
+asks, the placed ones not declared dead, answered with the feature. An
+answer without the list, from a build that predates it, counts as lacking
+it. Otherwise the plan keeps the first index. The post-stop compare reads
+the stop answers the same way: if a broker was rolled back between the
+survey and the stop, the plan either starts at the first index or differs
+from the one applied, and then nothing is written.
 
-Once it is finalized and every asked broker reports it, the plan takes the
+Once it is finalized and every asked broker answered with it, the plan takes the
 highest of the offset column below, and the write checks that the first
 offset reaches the floor's next offset and every earlier epoch's first
 offset. Two bounds have no offset form in

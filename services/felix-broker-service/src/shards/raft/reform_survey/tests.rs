@@ -15,6 +15,10 @@ fn survey_json(stream: &str, round: u32) -> serde_json::Value {
     })
 }
 
+fn features() -> BTreeSet<String> {
+    BTreeSet::from([felix_common::fleet::RAFT_REFORM_OFFSETS.name().to_string()])
+}
+
 fn no_stop() -> Stop {
     Arc::new(|_| Box::pin(async { panic!("nothing is stopped") }))
 }
@@ -55,7 +59,7 @@ async fn answers_carry_the_plan_and_round_they_were_read_for() {
         assert_eq!(survey.probes, BTreeSet::from([1, 4]));
         (survey.key.stream == "held").then(report)
     });
-    tick(&link, "b1", None, read, no_stop()).await;
+    tick(&link, "b1", None, &features(), read, no_stop()).await;
     let sent = link.reform_reports();
     assert_eq!(sent.len(), 1, "one request per tick");
     let reports = sent[0]["reports"].as_array().expect("reports");
@@ -64,6 +68,11 @@ async fn answers_carry_the_plan_and_round_they_were_read_for() {
     assert_eq!(reports[0]["round"], 2);
     assert_eq!(reports[0]["key"]["stream"], "held");
     assert_eq!(reports[0]["report"]["version"], REPORT_VERSION);
+    assert_eq!(
+        reports[0]["features"],
+        serde_json::json!([felix_common::fleet::RAFT_REFORM_OFFSETS.name()]),
+        "the answer says what this build has"
+    );
 }
 
 /// A control plane without surveys, or with none for this broker, is sent
@@ -72,10 +81,10 @@ async fn answers_carry_the_plan_and_round_they_were_read_for() {
 async fn nothing_is_sent_without_a_survey() {
     let read: Read = Arc::new(|_: &Survey| Some(report()));
     let old = FakeLink::default().status("reform_surveys", StatusCode::NOT_FOUND);
-    tick(&old, "b1", None, Arc::clone(&read), no_stop()).await;
+    tick(&old, "b1", None, &features(), Arc::clone(&read), no_stop()).await;
     assert!(old.reform_reports().is_empty());
     let idle = FakeLink::default().reply("reform_surveys", serde_json::json!({ "surveys": [] }));
-    tick(&idle, "b1", None, read, no_stop()).await;
+    tick(&idle, "b1", None, &features(), read, no_stop()).await;
     assert!(idle.reform_reports().is_empty());
 }
 
@@ -143,7 +152,7 @@ async fn a_stop_is_answered_by_the_stopper_under_its_kind() {
     let stopped: Stop = Arc::new(|survey: Survey| {
         Box::pin(async move { (survey.key.stream == "held").then(report) })
     });
-    tick(&link, "b1", None, read, stopped).await;
+    tick(&link, "b1", None, &features(), read, stopped).await;
     let sent = link.reform_reports();
     let reports = sent[0]["reports"].as_array().expect("reports");
     assert_eq!(reports.len(), 1, "{reports:?}");

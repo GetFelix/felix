@@ -885,7 +885,8 @@ How the plan is made:
   epoch. A survey names its plan id and round, and an answer counts only
   for the current round and only from a broker that round asked, so no
   earlier answer is reused (issue #2304). The answer is keyed by the
-  broker the credential belongs to.
+  broker the credential belongs to, and lists the fleet features the
+  broker's running build reports.
 - The control plane plans from the answers (`raft_copy::wire::survey_step`).
   A plan that needs a broker's commit or last index it was not told asks
   again, at most 8 rounds. A broker that does not answer a round within
