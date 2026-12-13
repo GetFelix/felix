@@ -15,9 +15,11 @@ re-form records its base's first offset and lost range end (metadata level
 61). A copy starts a re-formed epoch at the first offset its base records,
 and once the fleet finalizes `raft_reform_offsets` a control-plane re-form
 takes that offset from the offset bounds (see "The fleet gate for offset
-bounds"). The base's and each copy's next offset are still read as their
-indexes, groups of one and abandons still start their offsets at the first
-index, and the restore line is still in indexes.
+bounds"). The re-form survey reports each copy's next offset and the
+offset after each probed entry, so the plan reads the base's and each
+copy's next offset from the log. A leader's propose task caps the offset
+rate with the token bucket below. Groups of one and abandons still start
+their offsets at the first index.
 
 Step 6's wire is built: the `u8 skip_reason` in the 0.8 event batch layout
 and `skipped_reason` on group records, surfaced by every client. The broker
@@ -120,7 +122,9 @@ The whole batch lands or none of it does, so the publisher hears one answer.
 
 **A batch is at most one append.** The cap is `MAX_APPEND_BYTES`
 (32 MiB) less framing, as for one record now. A larger publish is refused
-with `TooLarge` before it takes an index. Splitting it into several entries
+with `TooLarge` before it takes an index. A batch is also at most 2^21
+records, the offset bucket's capacity, and one with more is refused with
+`TooManyRecords` (see "The restore time line moves to offsets"). Splitting it into several entries
 would bring back the cuts this design removes. The cap is decided for 0.8;
 seek cost inside a large frame and the replication delay a large entry puts
 on small ones are measured later and may lower it.
@@ -328,10 +332,12 @@ from the one applied, and then nothing is written.
 Once it is finalized and every asked broker answered with it, the plan takes the
 highest of the offset column below, and the write checks that the first
 offset reaches the floor's next offset and every earlier epoch's first
-offset. Two bounds have no offset form in
-the survey yet: the base's next offset and each copy's next offset are read
-as the index after the entry. That is an upper bound while an entry holds
-at most one record, so step 7 needs the survey to report them first. A
+offset. The survey reports the base's next offset and each copy's next
+offset: a copy's report carries the offset after its last entry
+(`next_offset`) and after each probed entry (`ends`), read from the frames
+or, for the purged id, from `raft-purged`. A broker that predates them
+leaves them out, and the plan reads the index after the entry instead,
+an upper bound while an entry holds at most one record. A
 group of one re-formed by its broker, and a standalone broker, keep the
 first offset at the first index: the broker cannot tell whether the control
 plane has finalized the gate.
@@ -370,27 +376,47 @@ restated in offsets, and the rate is enforced instead of assumed:
   millisecond on a monotonic clock, up to a capacity of 2^21 offsets
   (256 ms of the allowance). That is the smallest power of two above one
   maximum entry, so a full bucket takes the largest batch without debt, and
-  it keeps `B` below 2^22. A publish takes its record count. A publish may take the bucket into debt by up to one
-  entry, so a batch that is large but within the cap is never refused for
-  its size; every later publish waits until the bucket is positive again.
+  it keeps `B` below 2^22. A drain of publishes takes its record count. It
+  goes once the bucket is positive and holds all of it past the debt
+  allowance `DEBT` (2^12, the most records one drain of several batches
+  holds), so it leaves the bucket at most `DEBT` short. A batch that is
+  large but within the cap is never refused for its size: it waits for the
+  bucket to cover it. The code is `felix-replication`
+  `raft/offset_bucket.rs`.
+- **No proposal holds more records than the bucket.** Empty records cost
+  the wire 4 bytes each, so one 16 MiB frame can carry about 4.19 million
+  of them, twice the capacity. A take that large would leave the bucket
+  far deeper in debt than a new leader pays back. So a batch of more than
+  2^21 records (`MAX_BATCH_RECORDS`) is refused with `TooManyRecords`
+  before it is queued (`within_records` in `raft/propose.rs`), and the
+  publish worker stops merging publishes into one proposal at the same
+  count. The client gets `invalid_request` (`fatal`) and nothing is
+  written. That makes the model's `MaxBatch - Debt <= Capacity` a fact of
+  the code.
 - **Only at propose, never in the log append.** Blanks, membership changes,
   trims, group writes and the commits that ride on heartbeats take no
   offsets and never wait on the bucket, so the cap cannot stall a leader's
   own entries or an election.
 - **The burst.** Over any span of `t` ms a shard gives out at most
-  `2^13 * t` offsets plus a burst `B`: the bucket's capacity (2^21), one
-  entry's worth (32 MiB over the smallest record frame, 20 bytes: 1,677,721)
-  and, for each relaxed re-form in the span, up to `STEP` (2^20,
-  `raft_log/reserved.rs`) offsets it skips between the last counted entry
-  and the reservation it starts from. With no re-form, `B` is 3,774,873
-  offsets, under 2^22.
-- **A new leader's bucket starts in debt by one maximum entry.** A publish
-  may leave the bucket in debt by up to one entry, and a new leader cannot
-  know how much its predecessor owed. Starting at minus one maximum entry
-  means it pays back the most that can be owed before it proposes, so a
-  leader change, a power cut or a restore adds nothing to `B`. An empty
-  bucket would forgive the debt and add up to one entry at every leader
-  change (`FelixRaftRestoreRepeatedBatchStartsEmpty.cfg`).
+  `2^13 * t` offsets plus a burst `B`: the bucket's capacity (2^21), the
+  debt allowance (2^12) and, for each relaxed re-form in the span, up to
+  `STEP` (2^20, `raft_log/reserved.rs`) offsets it skips between the last
+  counted entry and the reservation it starts from. The bound used below
+  takes one largest entry's worth (32 MiB over the smallest record frame,
+  20 bytes: 1,677,721) in place of the allowance, so with no re-form `B` is
+  at most 3,774,873 offsets, under 2^22.
+- **A new leader's bucket starts in debt by `DEBT`.** A take may leave the
+  bucket that far short, and a new leader cannot know how much its
+  predecessor owed. Starting at minus `DEBT` means it pays back the most
+  that can be owed before it proposes, so a leader change, a power cut or a
+  restore adds nothing to `B`. An empty bucket would forgive the debt and
+  add it at every leader change
+  (`FelixRaftRestoreRepeatedBatchStartsEmpty.cfg`). The allowance is small
+  on purpose: a debt of one largest entry would hold every new leader's
+  first publish back about 205 ms. `FelixRaftRestoreRepeated`'s `Debt`
+  checks the smaller allowance (`...BatchSkewBucketDebt.cfg`), and
+  `...DebtUnchecked.cfg`, which lets a large entry go on any positive
+  bucket, breaks `BucketFloor`.
 - **What absorbs the burst is the restore spacing, not the gap.** Each
   restored epoch starts at the line plus its gap, so between two restores
   with the same gap it cancels. The per-restore check does the work: a

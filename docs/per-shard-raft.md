@@ -1140,9 +1140,12 @@ mechanism:
   restores from one backup read the same copy, floor, reservation and
   bases, so the index cannot come from them.
 
-  It comes from a time line instead. The assumption: a shard gives out at
-  most 2^13 offsets per millisecond (8 per microsecond, half the line's
-  slope R = 2^14), counting every offset a re-form skips. Epoch 0 starts
+  It comes from a time line instead. The rule: a shard gives out at most
+  2^13 offsets per millisecond (8 per microsecond, half the line's slope
+  R = 2^14), plus a bounded burst, counting every offset a re-form skips.
+  A leader enforces it with a token bucket when it proposes
+  (`docs/raft-batch-entries-design.md`, "The restore time line moves to
+  offsets"). Epoch 0 starts
   near 0, far below the line. Every restored epoch starts on the line at
   its plan time, and the line rises twice as fast as the epoch can give
   out offsets, so at any time t every offset ever given out is below
@@ -1195,9 +1198,8 @@ mechanism:
   out twice (`FelixRaftRestoreRepeated`); without the line a second restore
   from one backup reuses one (`FelixRaftRestoreRepeatedNoTime`), and so does
   adding the gap past the backup's end (`FelixRaftRestoreRepeatedEndGap`).
-- What this does not cover: a shard giving out offsets faster than 2^13
-  per millisecond sustained, or control-plane clocks more than about four
-  minutes apart. Either can give an offset out again, and readers who kept
+- What this does not cover: control-plane clocks more than about four
+  minutes apart. That can give an offset out again, and readers who kept
   offsets past the point must then treat them as reassigned. The check
   reads the floor and bases the control plane holds, so a restore over
   metadata restored from before an epoch does not see that epoch. The line

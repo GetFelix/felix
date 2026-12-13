@@ -85,6 +85,7 @@ pub(crate) fn copy(
         copy: Some(1),
         epoch: Some((3, Vec::new())),
         last: terms.last().map(|t| (*t, terms.len() as u64 - 1)),
+        next_offset: None,
         purged: None,
         committed,
         vote,
@@ -96,6 +97,7 @@ pub(crate) fn copy(
             .iter()
             .map(|i| (*i, terms.get(*i as usize).copied()))
             .collect(),
+        ends: Default::default(),
     }
 }
 

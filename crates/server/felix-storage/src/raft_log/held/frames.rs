@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 
 use crate::disk_log::carried_floor::CarriedFloor;
-use crate::log::Index;
+use crate::log::position::offset_after;
+use crate::log::{Index, Offset};
 use crate::raft_log::frame_log::{segment_firsts, segment_path, unfinished};
 use crate::segment::frame::reader::FrameReader;
 use crate::segment::frame::scan::{FrameScan, scan_frames};
@@ -82,10 +83,11 @@ impl<'a> FrameSegments<'a> {
 }
 
 /// The first index of the oldest segment that holds a frame, and the last
-/// frame's index and generation.
+/// frame's index, generation and the offset after it (`None` past
+/// `u64::MAX`).
 pub(super) struct Ends {
     pub(super) lowest: Option<Index>,
-    pub(super) last: Option<(Index, u64)>,
+    pub(super) last: Option<(Index, u64, Option<Offset>)>,
 }
 
 pub(super) fn ends(segments: &FrameSegments<'_>) -> io::Result<Ends> {
@@ -100,7 +102,7 @@ pub(super) fn ends(segments: &FrameSegments<'_>) -> io::Result<Ends> {
     let mut last = None;
     for (first, path) in segments.files.iter().rev() {
         if let Some(header) = segments.scan(*first, path)?.last_header {
-            last = Some((header.index, header.generation));
+            last = Some((header.index, header.generation, header.next_offset()));
             break;
         }
     }
@@ -123,6 +125,30 @@ pub(super) fn generation_at(segments: &FrameSegments<'_>, index: Index) -> io::R
             .frame_at_index(&scanned.index, index, scanned.valid_bytes)
             .map_err(io::Error::other)?
             .map(|frame| frame.generation));
+    }
+    Ok(None)
+}
+
+/// The offset after the frame at `index`, by its offset rule: `None` when no
+/// segment holds it, `Some(None)` when it ends past `u64::MAX`.
+pub(super) fn next_offset_at(
+    segments: &FrameSegments<'_>,
+    index: Index,
+) -> io::Result<Option<Option<Offset>>> {
+    for (first, path) in segments.files.iter().rev() {
+        let scanned = segments.scan(*first, path)?;
+        if scanned.header.first_index > index {
+            continue;
+        }
+        if scanned.last_header.is_none_or(|last| last.index < index) {
+            return Ok(None);
+        }
+        let reader =
+            FrameReader::open(path, first.get(), segments.label).map_err(io::Error::other)?;
+        return Ok(reader
+            .frame_at_index(&scanned.index, index, scanned.valid_bytes)
+            .map_err(io::Error::other)?
+            .map(|frame| offset_after(frame.base_offset, frame.count(), frame.switched)));
     }
     Ok(None)
 }

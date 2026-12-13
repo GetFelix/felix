@@ -48,6 +48,11 @@ pub struct WireCopy {
     pub epoch: Option<(u64, Vec<WireBase>)>,
     /// The last entry, as `(term, index)`.
     pub last: Option<(u64, u64)>,
+    /// The offset after the last entry. Left out when `None`, so a report
+    /// without it is the same bytes as before it existed; a planner reads
+    /// its absence as the last index plus one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
     pub purged: Option<u64>,
     pub committed: Option<u64>,
     pub vote: Option<u64>,
@@ -63,6 +68,10 @@ pub struct WireCopy {
     /// The term at each probed index, `None` where the copy has no entry.
     #[serde(default)]
     pub terms: BTreeMap<u64, Option<u64>>,
+    /// The offset after the entry at each probed index the copy holds.
+    /// Left out when empty, the same way as `next_offset`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ends: BTreeMap<u64, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +162,7 @@ impl From<&CopyRead> for WireCopy {
                 )
             }),
             last: read.last.map(|last| (last.term, last.index.get())),
+            next_offset: read.next_offset,
             purged: read.purged,
             committed: read.committed,
             vote: read.vote,
@@ -164,6 +174,7 @@ impl From<&CopyRead> for WireCopy {
                 RotatedBy::Restore => WireRotated::Restore,
             }),
             terms: read.terms.clone(),
+            ends: read.ends.clone(),
         }
     }
 }
@@ -181,6 +192,7 @@ impl From<WireCopy> for CopyRead {
                 term,
                 index: Index::new(index),
             }),
+            next_offset: wire.next_offset,
             purged: wire.purged,
             committed: wire.committed,
             vote: wire.vote,
@@ -192,6 +204,7 @@ impl From<WireCopy> for CopyRead {
                 WireRotated::Restore => RotatedBy::Restore,
             }),
             terms: wire.terms,
+            ends: wire.ends,
         }
     }
 }

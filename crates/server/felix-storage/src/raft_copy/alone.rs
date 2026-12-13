@@ -366,11 +366,9 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                 let start = plan_starts_alone(&record, &reports)
                     .and_then(|mut starts| starts.remove(&me))
                     .ok_or_else(|| refuse("no plan for this broker".into()))?;
-                let last = reports[&me]
-                    .copies
-                    .current
-                    .last
-                    .map(|last| last.index.get());
+                let current = &reports[&me].copies.current;
+                let last = current.last.map(|last| last.index.get());
+                let last_offset = current.next_offset.map(|end| end.saturating_sub(1));
                 let mut base = new_base(&view);
                 if restored {
                     let mut given = bases
@@ -382,7 +380,8 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                     if a.offsets {
                         given = given
                             .max(bases.iter().map(EpochBase::first_offset).max())
-                            .max(a.next_offset.map(|end| end.saturating_sub(1)));
+                            .max(a.next_offset.map(|end| end.saturating_sub(1)))
+                            .max(last_offset);
                     }
                     let now = now_millis();
                     base.first_index =

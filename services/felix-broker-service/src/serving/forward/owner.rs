@@ -380,7 +380,7 @@ impl ForwardingHandler {
                 CommitError::LeadershipLost { .. } | CommitError::NotAppended { .. } => {
                     ErrorCode::LeadershipLost
                 }
-                _ => ErrorCode::StorageFailed,
+                _ => refused_code(&err),
             };
             (code, err.to_string())
         };
@@ -446,7 +446,7 @@ impl ForwardingHandler {
                         .complete()
                         .await
                         .map(|first| first.map(|first| (first, first + records.saturating_sub(1))))
-                        .map_err(|err| (ErrorCode::StorageFailed, err.to_string())),
+                        .map_err(|err| (refused_code(&err), err.to_string())),
                     Some(Err(refused)) => return not_taken(refused),
                     None => return not_taken(RaftRefusal::NotLeading { term }),
                 }
@@ -1252,6 +1252,15 @@ fn cache_error(correlation_id: u64, code: ErrorCode, detail: String) -> Internal
     })
 }
 
+/// The code for a publish the engine refused or failed. A batch refused for
+/// its size was never appended, and is answered as a direct write is.
+fn refused_code(err: &CommitError) -> ErrorCode {
+    match err {
+        CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. } => ErrorCode::TooLarge,
+        _ => ErrorCode::StorageFailed,
+    }
+}
+
 /// The code a Raft cache op that was not served is answered with.
 ///
 /// A requester sends a retryable code again, so only a refusal made before
@@ -1267,7 +1276,9 @@ fn raft_cache_code(
             ErrorCode::Unavailable
         }
         // Refused before the append, and answered as a direct write is.
-        NotServed::Commit(CommitError::TooLarge { .. }) => ErrorCode::TooLarge,
+        NotServed::Commit(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {
+            ErrorCode::TooLarge
+        }
         NotServed::Full(_) => ErrorCode::CacheFull,
         // A read changed nothing and is only not available here.
         _ if !writes => ErrorCode::Unavailable,

@@ -34,6 +34,7 @@ fn report() -> WireReport {
             copy: Some(1),
             epoch: None,
             last: None,
+            next_offset: None,
             purged: None,
             committed: None,
             vote: None,
@@ -42,6 +43,7 @@ fn report() -> WireReport {
             floor: None,
             rotated_by: None,
             terms: Default::default(),
+            ends: Default::default(),
         },
         kept: Vec::new(),
     }

@@ -32,6 +32,7 @@ use super::cache::{self, CacheCommand};
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
+use super::offset_bucket::{self, OffsetBucket};
 use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
@@ -159,6 +160,13 @@ pub struct Sequenced {
 /// past either on its own is drained alone.
 pub(super) const DRAIN_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const DRAIN_RECORDS: usize = 4096;
+
+/// The most records one proposal takes: the offset bucket's capacity, so no
+/// take leaves the bucket more than its debt allowance short and the burst
+/// stays under 2^22 offsets. A batch of more is refused before it is queued.
+/// `docs/raft-batch-entries-design.md`, "The restore time line moves to
+/// offsets".
+pub const MAX_BATCH_RECORDS: usize = offset_bucket::CAPACITY as usize;
 
 const NOT_LEADING: &str = "this broker does not lead the shard";
 const OTHER_TERM: &str =
@@ -451,6 +459,8 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
     if count == 0 {
         return Err(lost(EMPTY));
     }
+    // Checked again in `queued`, but here before a command is built.
+    within_records(count)?;
     // A trim is one entry, so its index alone says whether it landed where
     // expected. A trim with no expected offset is retention's: its floor is
     // at or below the tail it was proposed at, so below any index it can
@@ -629,6 +639,7 @@ fn queued(
     if count == 0 {
         return Err(lost(EMPTY));
     }
+    within_records(count)?;
     // Every write reaches the log through here. A record no append can
     // carry would be sent and refused forever, holding back every entry
     // after it, so it is refused before it takes an index.
@@ -669,6 +680,19 @@ fn queued(
             answer: answered,
         },
     ))
+}
+
+/// Refuse a batch of more records than [`MAX_BATCH_RECORDS`]. Each record
+/// takes an offset, and the offset bucket bounds the burst only for takes
+/// of at most its capacity.
+pub(super) fn within_records(records: usize) -> Result<(), CommitError> {
+    match records > MAX_BATCH_RECORDS {
+        true => Err(CommitError::TooManyRecords {
+            records,
+            max: MAX_BATCH_RECORDS,
+        }),
+        false => Ok(()),
+    }
 }
 
 /// The batches of one call, in queue order.
@@ -790,7 +814,8 @@ pub(crate) async fn run(
             }
             continue;
         }
-        if leads(&raft) {
+        let leading = leads(&raft);
+        if leading {
             pace.wrote();
             // Paced here, off the Raft core: a leader whose log is ahead of
             // its disk spreads the wait across writes, and the core keeps
@@ -802,6 +827,24 @@ pub(crate) async fn run(
             {
                 return;
             }
+        }
+        // The restore time line needs the offset rate capped here, at
+        // propose, and nowhere else: blanks, trims and membership take no
+        // offsets and never wait. A write bound to a term is charged to that
+        // term's bucket whatever openraft's metrics say, since openraft
+        // appends it only in that term. A write with no term is charged
+        // while the metrics say this member leads.
+        let count = offset_bucket::offsets_taken(&commands);
+        if count > 0
+            && (term.is_some() || leading)
+            && until_stopped(
+                Box::pin(rate_cap(&raft, &mut log.bucket, term, count, &pace)),
+                &stop,
+            )
+            .await
+            .is_none()
+        {
+            return;
         }
         // The renewal and the write are boxed: inline they are most of this
         // future, which every group keeps for its life, idle or not. One
@@ -871,11 +914,32 @@ pub(crate) async fn run(
     }
 }
 
+/// Wait until the leader's offset bucket takes `count` offsets, and take
+/// them. The term is the write's, or openraft's for a write with none, so a
+/// new term starts a new bucket.
+async fn rate_cap(
+    raft: &Raft<ShardTypes, Machine>,
+    bucket: &mut OffsetBucket,
+    term: Option<u64>,
+    count: u64,
+    #[cfg_attr(not(test), allow(unused_variables))] pace: &Pace,
+) {
+    use openraft::async_runtime::watch::WatchReceiver;
+    let term = term.unwrap_or_else(|| raft.metrics().borrow_watched().current_term);
+    while let Some(wait) = bucket.wait(term, count, tokio::time::Instant::now()) {
+        #[cfg(test)]
+        pace.offsets_paced.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(wait).await;
+    }
+    bucket.take(count);
+}
+
 /// The shard's log as the propose task reads it. Boxed, so the task's
 /// future, which every group keeps, stays small.
 pub(crate) struct ProposeLog {
     pub(crate) store: FrameStore,
     pub(crate) positions: watch::Receiver<LogPositions>,
+    pub(crate) bucket: OffsetBucket,
 }
 
 impl ProposeLog {

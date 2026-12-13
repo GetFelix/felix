@@ -2010,6 +2010,12 @@ repeated count times:
 This is the encoding for every client publish. There is no JSON form (see
 [Publish and PublishBatch](#publish-and-publishbatch-retired)).
 
+A publish to a durable stream takes one offset per record, and a Raft shard
+takes at most 2,097,152 (2^21) records in one write. A batch with more is
+refused with `invalid_request` (`fatal`) and nothing is written. Only empty
+or very small records get there inside one frame. Send them as several
+batches.
+
 ## Forwarded publish acks
 
 A publish for a shard the receiving broker does not own is **forwarded** to the

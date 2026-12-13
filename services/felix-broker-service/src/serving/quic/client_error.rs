@@ -243,7 +243,8 @@ impl ClientError {
                     }
                     // A known refusal, as the hybrid's is.
                     felix_replication::engine::CommitError::OffsetMismatch { .. }
-                    | felix_replication::engine::CommitError::TooLarge { .. } => {
+                    | felix_replication::engine::CommitError::TooLarge { .. }
+                    | felix_replication::engine::CommitError::TooManyRecords { .. } => {
                         return Self::invalid(message).with_retry(RetryClass::Fatal);
                     }
                 };
