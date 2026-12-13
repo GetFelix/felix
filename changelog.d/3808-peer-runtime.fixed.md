@@ -1,0 +1,1 @@
+- On hosts with fewer than eight cores, the peer transport now runs on a runtime of its own instead of the broker runtime that the stream groups' Raft tasks share there. While hundreds of shards were opening, a lease cache's heartbeats waited behind those tasks on every hop, and reads of the cache took over 2 s (#3808).

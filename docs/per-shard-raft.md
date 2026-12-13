@@ -3235,9 +3235,10 @@ that thread's queue, and one wake-up runs every ready task of every group.
 
 - On the group thread: openraft's tasks, the publish task, the membership
   driver and the group's other tasks.
-- Elsewhere: publishers, subscribers, the peer transport, the ticker and
-  `follow_commits` (one pass can fan a page out to many subscribers without
-  yielding) stay on the broker runtime, and log IO on the log's own thread.
+- Elsewhere: publishers, subscribers, the ticker and `follow_commits` (one
+  pass can fan a page out to many subscribers without yielding) stay on the
+  broker runtime, and log IO on the log's own thread. The peer transport stays
+  there too, except where stream groups have no group threads (below).
   A write still crosses threads entering a group (publisher to publish task,
   peer to core) and leaving it (answers, fanout, network sends).
 - A group thread does not wait on disk in normal operation. Log work goes to
@@ -3255,6 +3256,14 @@ that thread's queue, and one wake-up runs every ready task of every group.
   takes no lock held across an await (one waits only while the pool dials up
   to its size). Quinn drivers and stream pumps run on the QUIC I/O runtime,
   or else the runtime the peer endpoint was bound on.
+- Where stream groups have no group threads, the peer transport gets a
+  runtime of its own with two threads: its QUIC drivers, its stream pumps and
+  the handlers of peers' messages (`node/cluster.rs`, `peer_runtime`). There
+  the stream groups' tasks share the broker runtime, and opening hundreds of
+  shards at once kept its queue 100 to 400 ms long. A message crosses that
+  queue several times each way, so a cache group's heartbeats took up to
+  0.8 s to come back though the group had its own thread, and lease reads,
+  which wait for up to two heartbeat rounds, went past 2 s (#3808).
 - A panic in a group task ends only that task, as on the broker runtime.
   The thread and its other groups keep running.
 

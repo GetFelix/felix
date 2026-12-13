@@ -359,3 +359,38 @@ async fn a_raft_root_under_an_unregistered_storage_id_stops_the_broker() {
     stop.cancel();
     members.shutdown().await;
 }
+
+/// **Where stream groups have no group threads, the peer transport runs on a
+/// runtime of its own, and only there.** Stream groups opening in bulk keep
+/// the broker runtime's queue hundreds of milliseconds long, and a lease
+/// cache's heartbeats crossed it on every hop (#3808).
+#[test]
+fn the_peer_transport_gets_its_own_runtime_only_where_stream_groups_share_the_broker_runtime() {
+    let threaded = crate::config::RaftSettings {
+        group_threads: Some(4),
+        ..Default::default()
+    };
+    assert!(peer_runtime(threaded).is_none());
+
+    let shared = crate::config::RaftSettings {
+        group_threads: Some(0),
+        ..Default::default()
+    };
+    let peer = peer_runtime(shared).expect("a runtime for the peer transport");
+    // A broker runtime whose one worker is held: the peer runtime still runs
+    // what is spawned on it.
+    let broker = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("broker runtime");
+    broker.block_on(async {
+        assert_ne!(peer.id(), tokio::runtime::Handle::current().id());
+        let (tx, rx) = std::sync::mpsc::channel();
+        peer.spawn(async move {
+            let _ = tx.send(());
+        });
+        // Blocking, so nothing else on this runtime runs meanwhile.
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the peer runtime ran its task while the broker runtime was held");
+    });
+}

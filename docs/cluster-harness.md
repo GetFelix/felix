@@ -725,7 +725,7 @@ guards against the failure behind #1760: at felixd's scale, a lease cache's
 renewals waited longer than the lease TTL while every broker stayed up, no
 leader changed and nothing was logged at ERROR. (felixd is a workload runner
 built on Felix that keeps its leases in a Felix cache.) The causes found in
-0.7's replication engine are gone with it. Two were found on Raft:
+0.7's replication engine are gone with it. Three were found on Raft:
 
 - Opening each new shard's copy synced its directory, copy file and
   log on a runtime worker, one shard after another. Every task queued on that
@@ -736,6 +736,12 @@ built on Felix that keeps its leases in a Felix cache.) The causes found in
   threads of their own, but only where stream groups had them, and those
   start at eight cores. On the 4-core CI runner the lease cache was back on
   the broker runtime, and reads took up to 2.7 s (#3577).
+- With its own thread, the cache group's messages still went through the
+  peer transport on the broker runtime, where the stream groups' tasks run
+  under eight cores. Its queue ran 100 to 400 ms behind while shards opened,
+  a heartbeat round took up to 0.8 s, and a read waits for up to two rounds,
+  so reads reached 2.4 s (#3808). The peer transport now gets a runtime of
+  its own on such hosts.
 
 The test starts three brokers with the fleet features felixd finalizes and a
 one-shard `Quorum` cache with three replicas, `leases`. A canary renews four
