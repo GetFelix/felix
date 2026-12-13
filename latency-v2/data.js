@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797112980388,
+  "lastUpdate": 1797124224939,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108174,6 +108174,72 @@ window.BENCHMARK_DATA = {
             "range": "260.88",
             "unit": "us",
             "extra": "trials: 5\nmedian: 302.00\nmean: 480.80\nstdev: 260.88\ncv: 54.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f504143d390e566545f1e61fc5ba9138e669320c",
+          "message": "wire: say why offsets were skipped (#3359 step 6) (#3813)\n\n* wire: skip reasons on event batches and group records (#3359 step 6)\n\nAn event batch with skipped_before (0x0800) now carries a u8 skip_reason\nafter the count, part of the 0.8 layout rather than a negotiated bit, and a\ngroup record carries skipped_reason beside a non-zero skipped_before. The\nreasons are removed, lost_in_reform and skipped_by_reform; a decoder refuses\nan unknown code.\n\nThe broker reports a run that overlaps a re-form epoch's gap in the frame\nlog as skipped_by_reform (follower log pass, catch-up, replay from disk,\ngroup polls) and every other run as removed. It does not send\nlost_in_reform yet: the lost range's end needs the control plane floor that\nstep 5c stores with the epoch.\n\nThe Rust client surfaces Event::skip_reason and GroupRecord::skipped_reason;\nthe C API adds felix_event_skip_reason and FelixGroupRecord.skipped_reason\n(appended last), and the Python, Node and .NET bindings expose the same.\n\nSpec-Unaffected: reports a reason beside an existing count; no modelled state changes\n\n* wire: read an unknown skip reason as unknown instead of refusing the frame\n\nA reason code does not change the payload layout, so a later release can add\none without a flag bit. Decoders and JSON map a code they do not know to\nSkipReason::Unknown (FELIX_SKIP_UNKNOWN in C), and a failed reason lookup\nduring replay reports unknown rather than failing the replay. Settle requests\nmay omit skipped_reason.\n\nSpec-Unaffected: client wire decoding and labels only, no TLA-modelled behaviour\n\n* docs: fix two stale citations after merge\n\nSpec-Unaffected: doc citations only",
+          "timestamp": "2026-12-13T01:02:07Z",
+          "tree_id": "56b4885cefc305232866938f0fb50bf2be994475",
+          "url": "https://github.com/GetFelix/felix/commit/f504143d390e566545f1e61fc5ba9138e669320c"
+        },
+        "date": 1797124192207,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 71,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 71.00\nmean: 70.80\nstdev: 1.30\ncv: 1.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 125,
+            "range": "2.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 125.00\nmean: 123.20\nstdev: 2.49\ncv: 2.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 151,
+            "range": "5.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 151.00\nmean: 152.80\nstdev: 5.36\ncv: 3.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 83,
+            "range": "1.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 83.00\nmean: 83.00\nstdev: 1.22\ncv: 1.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 191,
+            "range": "13.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 191.00\nmean: 192.00\nstdev: 13.49\ncv: 7.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 592,
+            "range": "441.43",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 592.00\nmean: 722.00\nstdev: 441.43\ncv: 61.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
