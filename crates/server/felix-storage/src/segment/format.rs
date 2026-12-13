@@ -10,7 +10,7 @@
 
 use bytes::Bytes;
 
-use crate::log::{BatchPiece, CondPiece, Offset, ProducerBatch, RecordMark};
+use crate::log::{Offset, ProducerBatch, RecordMark};
 use crate::{Corruption, CorruptionKind};
 
 /// `"FLSG"` — **F**e**L**ix **S**e**g**ment. Identifies a segment data file.
@@ -43,12 +43,6 @@ pub const SEGMENT_HEADER_LEN: u64 = 32;
 pub const RECORD_HEADER_LEN: u64 = 36;
 /// Bytes a record opening a producer batch carries after its header.
 pub const PRODUCER_TAG_LEN: u64 = 20;
-/// Bytes a batch piece carries after its header: the producer tag and the
-/// record's position.
-pub const PIECE_TAG_LEN: u64 = 24;
-/// Bytes a conditional batch's record carries after its header: the batch's
-/// length and the record's position.
-pub const COND_PIECE_TAG_LEN: u64 = 8;
 /// Bytes a trim record carries after its header: the floor.
 pub const TRIM_TAG_LEN: u64 = 8;
 /// Bytes occupied by an index file header.
@@ -179,6 +173,8 @@ impl SegmentHeader {
 /// mark a trim record (see `RecordMark::Trim`). Bits 30 and 29 mark
 /// a membership record, bits 30 and 28 a counter delta, bits 30, 29 and 28
 /// a counter checkpoint, and bits 31, 30 and 29 a consumer group's write.
+/// Bits 31 and 30 alone, and bits 31 and 28 alone, are not used: they are
+/// refused as unknown flags.
 /// Bit 27 is not a kind:
 /// it says the body ends with the principal that published the record,
 /// followed by that principal's length in one byte. Bit 26 is not a kind
@@ -221,12 +217,6 @@ pub enum RecordKind {
     Opens,
     /// Bit 30: continues the producer batch before it.
     Continues,
-    /// Bits 31 and 30: a later record of a producer batch, and the
-    /// 24-byte piece tag follows.
-    Piece,
-    /// Bits 31 and 28: a record of a conditional batch, and the
-    /// 8-byte conditional tag follows.
-    CondPiece,
     /// Bit 29: a leader's generation-start record.
     GenerationStart,
     /// Bit 28: an atomic commit.
@@ -248,8 +238,6 @@ impl RecordKind {
     pub fn tag_len(self) -> u64 {
         match self {
             Self::Opens => PRODUCER_TAG_LEN,
-            Self::Piece => PIECE_TAG_LEN,
-            Self::CondPiece => COND_PIECE_TAG_LEN,
             Self::Trim => TRIM_TAG_LEN,
             Self::Plain
             | Self::Continues
@@ -273,8 +261,6 @@ const FLAG_MEMBERSHIP: u32 = FLAG_CONTINUES_BATCH | FLAG_GENERATION_START;
 const FLAG_COUNTER_DELTA: u32 = FLAG_CONTINUES_BATCH | FLAG_COMMIT;
 const FLAG_COUNTER_CHECKPOINT: u32 = FLAG_CONTINUES_BATCH | FLAG_GENERATION_START | FLAG_COMMIT;
 const FLAG_GROUP: u32 = FLAG_OPENS_BATCH | FLAG_CONTINUES_BATCH | FLAG_GENERATION_START;
-const FLAG_PIECE: u32 = FLAG_OPENS_BATCH | FLAG_CONTINUES_BATCH;
-const FLAG_COND_PIECE: u32 = FLAG_OPENS_BATCH | FLAG_COMMIT;
 const KIND_MASK: u32 =
     FLAG_OPENS_BATCH | FLAG_CONTINUES_BATCH | FLAG_GENERATION_START | FLAG_COMMIT;
 const FLAG_PUBLISHER: u32 = 1 << 27;
@@ -303,8 +289,6 @@ pub fn body_fits(body_len: usize, has_headers: bool) -> bool {
 pub fn record_len(body_len: usize, mark: &RecordMark) -> u64 {
     let tag = match mark {
         RecordMark::Opens(_) => PRODUCER_TAG_LEN,
-        RecordMark::Piece(_) => PIECE_TAG_LEN,
-        RecordMark::CondPiece(_) => COND_PIECE_TAG_LEN,
         RecordMark::Trim { .. } => TRIM_TAG_LEN,
         RecordMark::None
         | RecordMark::Continues
@@ -357,8 +341,6 @@ impl RecordHeader {
             FLAG_GENERATION_START => RecordKind::GenerationStart,
             FLAG_COMMIT => RecordKind::Commit,
             FLAG_TRIM => RecordKind::Trim,
-            FLAG_PIECE => RecordKind::Piece,
-            FLAG_COND_PIECE => RecordKind::CondPiece,
             FLAG_MEMBERSHIP => RecordKind::Membership,
             FLAG_COUNTER_DELTA => RecordKind::CounterDelta,
             FLAG_COUNTER_CHECKPOINT => RecordKind::CounterCheckpoint,
@@ -440,8 +422,6 @@ pub fn encode_record_at(
         RecordMark::None => 0,
         RecordMark::Opens(_) => FLAG_OPENS_BATCH,
         RecordMark::Continues => FLAG_CONTINUES_BATCH,
-        RecordMark::Piece(_) => FLAG_PIECE,
-        RecordMark::CondPiece(_) => FLAG_COND_PIECE,
         RecordMark::GenerationStart => FLAG_GENERATION_START,
         RecordMark::Commit => FLAG_COMMIT,
         RecordMark::Trim { .. } => FLAG_TRIM,
@@ -466,25 +446,13 @@ pub fn encode_record_at(
     // read the payload it describes.
     let header_crc = crc32(&[&out[start..start + crc_at]]);
     out.extend_from_slice(&header_crc.to_be_bytes());
-    let mut tag = [0u8; PIECE_TAG_LEN as usize];
+    let mut tag = [0u8; PRODUCER_TAG_LEN as usize];
     let tag: &[u8] = match mark {
         RecordMark::Opens(batch) => {
             tag[0..8].copy_from_slice(&batch.producer_id.to_be_bytes());
             tag[8..16].copy_from_slice(&batch.sequence.to_be_bytes());
             tag[16..20].copy_from_slice(&batch.len.to_be_bytes());
-            &tag[..PRODUCER_TAG_LEN as usize]
-        }
-        RecordMark::Piece(piece) => {
-            tag[0..8].copy_from_slice(&piece.producer_id.to_be_bytes());
-            tag[8..16].copy_from_slice(&piece.sequence.to_be_bytes());
-            tag[16..20].copy_from_slice(&piece.len.to_be_bytes());
-            tag[20..24].copy_from_slice(&piece.position.to_be_bytes());
             &tag
-        }
-        RecordMark::CondPiece(piece) => {
-            tag[0..4].copy_from_slice(&piece.len.to_be_bytes());
-            tag[4..8].copy_from_slice(&piece.position.to_be_bytes());
-            &tag[..COND_PIECE_TAG_LEN as usize]
         }
         RecordMark::Trim { floor } => {
             tag[0..8].copy_from_slice(&floor.to_be_bytes());
@@ -623,16 +591,6 @@ pub(crate) fn decode_record_after(
             len: read_u32(tag, 16),
         }),
         RecordKind::Continues => RecordMark::Continues,
-        RecordKind::Piece => RecordMark::Piece(BatchPiece {
-            producer_id: read_u64(tag, 0),
-            sequence: read_u64(tag, 8),
-            len: read_u32(tag, 16),
-            position: read_u32(tag, 20),
-        }),
-        RecordKind::CondPiece => RecordMark::CondPiece(CondPiece {
-            len: read_u32(tag, 0),
-            position: read_u32(tag, 4),
-        }),
         RecordKind::GenerationStart => RecordMark::GenerationStart,
         RecordKind::Commit => RecordMark::Commit,
         RecordKind::Trim => RecordMark::Trim {

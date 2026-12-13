@@ -146,10 +146,6 @@ impl ProducerMark {
                 io::ErrorKind::InvalidData,
                 "a Raft log holds a record that continues a batch without naming it",
             )),
-            RecordMark::Piece(_) | RecordMark::CondPiece(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a Raft log holds a piece of a batch, written by a build before batch entries",
-            )),
             _ => Ok(None),
         }
     }

@@ -995,7 +995,7 @@ starts, which is left for later.
 at `first_index - 1`, so the member applies nothing at or below it: the
 snapshot stored there must hold the state machine as of the base, not
 empty data. A stream shard's snapshot holds
-its group table and the cuts it must still refuse; a cache shard's holds
+its group table and the forgotten producers it must still refuse; a cache shard's holds
 the cache. The broker builds it like a purge snapshot
 (`felix_replication::raft::GapSnapshot`): the copy's stored snapshot, with
 every entry after it through the base's last index applied, and the new
@@ -4807,16 +4807,14 @@ written, and a gap, an unknown producer, an expired sequence and a reused
 one are refused with the same errors.
 
 What makes it hold across a leader change is where the sequences live.
-Each record of a producer's batch is an entry that carries the producer's
-mark: the producer id, the sequence, the record's position in the batch and
-the batch's length. Once the fleet has finalized batch entries a new batch
-is one entry that names the producer and the sequence, and the log holds it
-whole or not at all ("Batch entries"). The mark is stored in the record and
-sent with the entry, so every member's log holds it, and each member
-derives every producer's place from its own log, the same way every log
-does (`docs/storage-format.md`, "Producer marks"). A log that a
-later leader cuts back forgets the batches that were cut. Nothing about a
-producer is kept in a leader's memory alone.
+A producer's batch is one entry that names the producer and the sequence,
+and the log holds it whole or not at all ("Batch entries"). The producer
+and sequence are stored in the entry's frame and sent with the entry, so
+every member's log holds them, and each member derives every producer's
+place from its own log, the same way every log does
+(`docs/storage-format.md`, "Producer marks"). A log that a later leader
+cuts back forgets the batches that were cut. Nothing about a producer is
+kept in a leader's memory alone.
 
 `FelixRaftIdempotent.tla` checks this over Raft elections, for a producer
 with two batches in flight: a re-send to any leader, after a change of
@@ -4906,29 +4904,30 @@ client as a fatal error), so a producer must send single-record batches or
 wait for the fleet. A Kafka producer's records are each their own
 one-record batch and are taken either way.
 
-A member that installs a snapshot holds no record below it, so it cannot
-read those refusals from its log. They travel in the snapshot instead. A
-stream shard's snapshot data is the list of cut batches, by producer and
-sequence, that a log starting right after the snapshot's last entry has to
-refuse, and the group table as of that entry ("Consumer groups", below).
-It is what the committed records up to that entry say, and nothing
-else: the cut batches in those records, plus the ones earlier purges and
-installs carried. The sender's own refusals do not go in. A batch evicted
-from a full table of cut batches goes in only once a purge passes its
-records, and the cut batches a reset dropped after an install never do,
-since the records they came from may be ones the leader never had. So every
-member's snapshot at one entry carries the same list. The member saves the
-list to its own `producers.forgotten` before it stores the snapshot, and
-the reset to the snapshot's base then drops what its old records said, so
-it answers a re-send the way a member that holds the records does. A crash
-in between leaves the old snapshot and only more refusals. Empty data
-carries none: a base snapshot, or a snapshot taken with nothing
-forgotten.
-
 A producer whose batches a purge removed altogether is not just dropped. Its
-newest sequence stays as a tombstone, carried in the snapshot data with the
-cut batches, so a re-send of its first batch is refused as expired instead of
-being written a second time. Kafka producers are the exception: they
+newest sequence stays as a tombstone, so a re-send of its first batch is
+refused as expired instead of being written a second time.
+
+A member that installs a snapshot holds no record below it, so it cannot
+read those tombstones from its log. They travel in the snapshot instead. A
+stream shard's snapshot data is the list of forgotten producers, by
+producer and sequence, that a log starting right after the snapshot's last
+entry has to refuse, and the group table as of that entry ("Consumer
+groups", below). It is what the committed records up to that entry say,
+and nothing else: the producers those records hold all of, plus the ones
+earlier purges and installs carried. The sender's own refusals do not go
+in, so every member's snapshot at one entry carries the same list. The
+member saves the list to its own `producers.forgotten` before it stores the
+snapshot, and the reset to the snapshot's base then drops what its old
+records said, so it answers a re-send the way a member that holds the
+records does. A crash in between leaves the old snapshot and only more
+refusals. Empty data carries none: a base snapshot, or a snapshot taken
+with nothing forgotten.
+
+The list's first table held cut batches in builds before batch entries. It
+is always written empty, and a snapshot or `producers.forgotten` file where
+it is not is refused, so every member that reads it stops alike ("Logs
+that hold pieces" in `docs/raft-batch-entries-design.md`). Kafka producers are the exception: they
 restart at sequence 0 under the same id after an epoch bump, so their re-send
 is written. Up to 4096 are kept per shard, oldest out first;
 see "`producers`: the producer snapshot" in `docs/storage-format.md`.
@@ -4967,13 +4966,15 @@ names its producer"). The leader takes both.
 > `a_batch_entry_is_held_whole_and_its_resend_answered` and
 > `a_batch_resent_to_the_next_leader_is_not_written_again`;
 > `crates/server/felix-storage/src/disk_log/producers/tests.rs`,
-> `a_purge_past_a_cut_first_batch_refuses_its_resend`,
-> `a_purge_past_an_open_batch_refuses_its_resend` and
-> `past_the_bound_a_cut_first_batch_is_still_refused`;
+> `a_producer_forgotten_by_a_purge_refuses_its_first_batch_again` and
+> `a_forgotten_file_or_carried_data_that_holds_a_cut_is_refused`;
 > `crates/server/felix-storage/src/disk_log/tests/producers.rs`,
-> `a_purge_past_a_cut_batch_refuses_its_resend` and
-> `a_copy_past_a_cut_batch_refuses_its_resend_with_the_carried_cuts` and
+> `a_raft_purge_past_a_producer_refuses_its_first_batch_again`,
+> `a_copy_past_a_batch_refuses_its_resend_with_the_carried_tombstones`,
+> `a_snapshot_that_holds_a_cut_fails_the_open` and
 > `a_snapshot_carries_nothing_its_sender_alone_held`;
+> `crates/server/felix-replication/src/raft/stream_snapshot/tests.rs`,
+> `a_snapshot_whose_forgotten_producers_hold_a_cut_is_refused`;
 > `services/felix-broker-service/src/shards/raft/tests.rs`,
 > `an_idempotent_batch_sent_again_after_its_leader_stopped_is_written_once`;
 > `services/felix-broker-service/src/serving/quic/handlers/publish/worker/tests.rs`,
@@ -5227,7 +5228,7 @@ Raft shard is a trim the leader proposes, so the same holds for it
 feature, which needs `head_trim` and `raft_head_trim`). The design is checked in
 `docs/formal/FelixRaftStreamPurge.tla`. A member purges in two steps: it
 writes and fsyncs a stream snapshot at a point P below its floor, with the
-cut batches and group table as of P and the floor and headers it serves,
+forgotten producers and group table as of P and the floor and headers it serves,
 then drops its log up to P. A member behind the purge installs that
 snapshot only when P ends at or below the floor the snapshot carries. Where
 P ends is the next offset the snapshot carries once the fleet finalizes
@@ -5435,9 +5436,9 @@ kept in memory, and every member gets there the same way:
   runtime"), so this is for the purge that will send them (#2602).
 
 So the stream snapshot carries the table as of its last entry, beside the
-cut batches ("Idempotent publishes"): a member that installs it holds no
+forgotten producers ("Idempotent publishes"): a member that installs it holds no
 group entry below it to fold. A snapshot with no group writes is still the
-older layout, cut batches only. A group entry a member cannot decode stops
+older layout, forgotten producers only. A group entry a member cannot decode stops
 the member, as a cache entry does: skipping it would leave that member's
 table unlike the others'.
 

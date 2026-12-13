@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use felix_storage::log::{AppendRecord, CondPiece, EntryBatch, LogRecord, RecordMark};
+use felix_storage::log::{AppendRecord, EntryBatch, LogRecord, RecordMark};
 use felix_storage::raft_log::{EntryCodec, WrittenToken};
 use serde::{Deserialize, Serialize};
 
@@ -190,12 +190,7 @@ impl EntryCodec<ShardTypes> for ShardCodec {
         })
     }
 
-    fn blank_at(
-        &self,
-        data: &Command,
-        offset: u64,
-        _below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
-    ) -> io::Result<bool> {
+    fn blank_at(&self, data: &Command, offset: u64) -> io::Result<bool> {
         let blank = data.blank_at(offset);
         // Only the leader's own append of a proposed command carries a
         // token, and the propose task sends every conditional batch with a

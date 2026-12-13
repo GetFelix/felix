@@ -2,8 +2,8 @@
 //! and resolves.
 
 use super::*;
+use crate::log::AppendOnlyLog;
 use crate::log::Index;
-use crate::log::{AppendOnlyLog, CondPiece, conditional};
 
 async fn write(store: &FrameStore, first: u64, marks: &[RecordMark]) {
     let records = marks
@@ -103,32 +103,6 @@ async fn a_page_of_trims_moves_past_them() {
     .expect("read");
     assert!(page.records.is_empty());
     assert_eq!(page.next, 1);
-}
-
-/// **A conditional batch resolves over frames as over records.** An
-/// undecided batch is held back, and a whole one is read.
-#[tokio::test]
-async fn conditional_batches_resolve_over_frames() {
-    let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
-    let piece = |position| RecordMark::CondPiece(CondPiece { position, len: 2 });
-    put(&store, 0, 1).await;
-    write(&store, 1, &[piece(0)]).await;
-    let range = ReadRange {
-        start: 0,
-        max_bytes: 1 << 20,
-    };
-    let page = conditional::read_range(&store, range.clone(), u64::MAX)
-        .await
-        .expect("read");
-    assert_eq!(offsets(&page.records), [0]);
-    assert_eq!(page.next, 1, "the undecided batch waits");
-
-    write(&store, 2, &[piece(1)]).await;
-    let page = conditional::read_range(&store, range, u64::MAX)
-        .await
-        .expect("read");
-    assert_eq!(offsets(&page.records), [0, 1, 2]);
 }
 
 /// **Writes and cuts go through the Raft log only.**

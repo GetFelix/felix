@@ -4209,12 +4209,12 @@ fn a_dropped_tick_is_counted_for_the_broker() {
 }
 
 /// **A conditional record is kept only at its expected offset, and a stored
-/// piece of a batch is never read back as a record.** No leader writes a
-/// piece any more, so a log that holds one is refused rather than serve
-/// part of a batch as if it were all of it.
+/// record of a longer batch is never read back as a command.** A batch of
+/// more than one record is one batch entry, so a log that holds one record
+/// of it alone is refused rather than serve part of a batch as all of it.
 #[test]
-fn a_stored_piece_is_refused_and_a_conditional_record_kept_at_its_offset() {
-    use felix_storage::log::{BatchPiece, CondPiece, LogRecord, ProducerBatch, RecordMark};
+fn a_stored_batch_record_is_refused_and_a_conditional_record_kept_at_its_offset() {
+    use felix_storage::log::{LogRecord, ProducerBatch, RecordMark};
     let conditional = Command {
         offset_rule: false,
         packed: 0,
@@ -4243,16 +4243,6 @@ fn a_stored_piece_is_refused_and_a_conditional_record_kept_at_its_offset() {
         generation: 3,
     };
     let pieces = [
-        RecordMark::CondPiece(CondPiece {
-            position: 1,
-            len: 3,
-        }),
-        RecordMark::Piece(BatchPiece {
-            producer_id: 1,
-            sequence: 1,
-            position: 1,
-            len: 3,
-        }),
         RecordMark::Opens(ProducerBatch {
             producer_id: 1,
             sequence: 1,

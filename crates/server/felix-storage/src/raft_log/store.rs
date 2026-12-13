@@ -17,9 +17,7 @@ use crate::disk_log::Refused;
 use crate::disk_log::{PendingAppend, WriteClock, WriterAt};
 use crate::log::Index;
 use crate::log::position::one_per_entry;
-use crate::log::{
-    AppendOnlyLog, AppendRecord, CondPiece, FsyncMode, LogRecord, Offset, ReadRange, WrittenBy,
-};
+use crate::log::{AppendOnlyLog, AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, WrittenBy};
 use crate::{DiskLog, Result};
 
 /// What an append returns: the pending flush and the records back, `None`
@@ -100,9 +98,6 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// an `index` the log holds or its next index. Read from the log, never
     /// guessed: every member derives offsets from it.
     fn switched_at(&self, index: Index) -> Result<bool>;
-    /// The conditional piece the entry at `index` holds, kept as a record,
-    /// or `None` for any other entry or one the log does not hold.
-    fn cond_piece_at(&self, index: Index) -> Result<Option<CondPiece>>;
     /// Counts cuts and restarts: a read that sees it change may have joined
     /// records from before one to records from after it.
     fn cuts(&self) -> u64;
@@ -233,12 +228,6 @@ impl RaftStore for DiskLog {
     /// A record log refuses the marker, so it never switches.
     fn switched_at(&self, _index: Index) -> Result<bool> {
         Ok(false)
-    }
-
-    /// A record log's Raft logs (the metadata store's) take no conditional
-    /// batch.
-    fn cond_piece_at(&self, _index: Index) -> Result<Option<CondPiece>> {
-        Ok(None)
     }
 
     fn cuts(&self) -> u64 {

@@ -231,11 +231,11 @@ segment, so damage here is never a torn write. It is always an error.
 | 20 | 8 | `generation` | the generation that wrote the record, or `0` for an unknown writer (see [Generations](#generations)) |
 | 28 | 4 | `header_crc` | CRC-32 over bytes `0..28` |
 | 32 | 4 | `checksum` | CRC-32 over bytes `0..32`, **followed by** the tag and the body |
-| 36 | 20, 24 or 8 | `tag` | 20 bytes when only bit 31 is set: `producer_id u64`, `sequence u64`, `len u32`. 24 bytes on a batch piece (bits 31 and 30): the same, then `position u32`. 8 bytes on a conditional piece (bits 31 and 28): `len u32`, `position u32`. 8 bytes on a trim record: `floor u64` |
-| 36, 44, 56 or 60 | n | body | the payload, opaque bytes; with bit 26, preceded by the key and headers and their `u32` length; with bit 27, followed by the publisher and its `u8` length |
+| 36 | 20 or 8 | `tag` | 20 bytes when only bit 31 is set: `producer_id u64`, `sequence u64`, `len u32`. 8 bytes on a trim record: `floor u64` |
+| 36, 44 or 56 | n | body | the payload, opaque bytes; with bit 26, preceded by the key and headers and their `u32` length; with bit 27, followed by the publisher and its `u8` length |
 
-Most records have no tag: only an idempotent producer's records, conditional
-pieces and trim records carry one.
+Most records have no tag: only the first record of an idempotent producer's
+batch and trim records carry one.
 
 `header_crc` is what makes recovery decidable. It is verified *before* any other
 field is used, so `payload_len` is only ever acted on once it is known to be
@@ -302,46 +302,17 @@ every copy of the log says whose it is:
 - **Bit 31** of `payload_len`: the record opens a batch. The 20-byte tag names
   the producer, the batch's sequence, and how many records the batch has.
 - **Bit 30**: the record continues the batch the record before it belongs to.
-- **Bits 31 and 30**: a batch piece, below.
 - Neither is an ordinary record.
+
+Bits 31 and 30 together, and bits 31 and 28 together, are not used. Builds
+before batch entries wrote batch pieces and conditional pieces there; a
+record with either is refused as an unknown kind.
 
 Marking every record rather than only the first is what lets a log tell a
 batch it holds all of from one whose leader stopped partway: a batch is held
 once its last record is, and one whose next record does not continue it was
 abandoned. The step to the next record is `36 + (20 if bit 31) + payload_len`,
 still from the header alone.
-
-**Batch pieces.** On a Raft log every record is an entry of its own, and a
-leader change can put other entries (the new leader's blank entry, another
-writer's records) between the records of one batch. "Continues the record
-before it" cannot describe that, so a Raft log never writes bit 30 alone.
-A record after a batch's first is a *piece*: bits 31 and 30, and a 24-byte
-tag.
-
-| Tag offset | Size | Field | Notes |
-| --- | --- | --- | --- |
-| 0 | 8 | `producer_id` | |
-| 8 | 8 | `sequence` | the batch's sequence |
-| 16 | 4 | `len` | records in the whole batch |
-| 20 | 4 | `position` | this record's place in the batch, from 0; never 0, since the first record is the one that opens the batch (bit 31 alone) |
-
-A piece belongs to its batch wherever it lies. That gives a log three
-things the unnamed mark cannot:
-
-- A batch cut after `k` records is finished by pieces `k..len`, written
-  later, after whatever cut it. The batch is then held once, from its first
-  record's offset to its last piece's, and those offsets are not one run.
-- A log that has lost a batch's first record (a purge, or a copy that starts
-  inside the batch) still sees from the pieces left that the batch is
-  there, so a re-send of it is refused and never written a second time.
-  Once no record of the batch is left the snapshot still names it, so the
-  re-send stays refused.
-- Pieces that do not follow one another (position 2 with no position 1)
-  mark a batch that cannot be finished.
-
-Only a Raft log writes a piece: anywhere else the append is refused
-(`Unsupported`). The
-step to the next record is `36 + 24 + payload_len`.
 
 ### Generation-start records
 
@@ -500,70 +471,22 @@ shards (`docs/per-shard-raft.md`, "Consumer groups").
 ### Conditional batches
 
 A conditional publish names the offset it must land at, and lands there or
-not at all. On a Raft log a conditional batch of several records is one
-entry per record, at consecutive offsets. Each record is a *conditional
-piece*: bits 31 and 28, and an 8-byte tag.
-
-| Tag offset | Size | Field | Notes |
-| --- | --- | --- | --- |
-| 0 | 4 | `len` | records in the whole batch, at least 1 |
-| 4 | 4 | `position` | this record's place in the batch, from 0, below `len` |
-
-Every member keeps the whole batch at its expected offsets or blanks all
-of it, so a batch never lands half at one place and half at another. But
-the commit is not atomic. A leader change can commit the first records of
-a batch and then write the new leader's blank entry where the next one
-belonged. That prefix is a *cut* batch: it stays in the log, and no reader
-may see it.
-
-A reader decides from the marks alone, in its own member's committed log:
-
-- **Whole.** The pieces follow one another, each at the next offset with
-  the next position and the same length, up to the last (`position` =
-  `len - 1`), all committed. The batch is read whole.
-- **Cut.** A committed offset where the next piece belongs holds anything
-  else: another kind of record, a piece of another batch, or a trim. The
-  batch can never become whole. Its pieces are skipped like blank entries,
-  keeping their offsets, and the read goes on past them.
-- **Undecided.** The batch's next piece would be past the committed end.
-  The batch can still turn out either way, so the read bound stops before
-  its first piece until it is decided.
-
-Raft appends a batch as one run and a log only ever loses a suffix, so
-looking forward is enough. A read resumed from where the last one stopped
-never starts inside a batch, so it gets each batch whole; a read that a
-caller starts inside a whole batch gets the rest of it. What a reader sees below the bound never changes as the
-commit grows, and the bound never falls. `docs/formal/FelixRaftCond.tla`
-checks both (`WholeBatchesOnly`, `ReadsStable`). The model's bound waits
-until the batch's last offset is committed; the code also passes a batch
-as soon as a committed entry shows it was cut: a committed entry never
-changes, so a batch it shows as cut can never become whole.
-
-`felix_storage::log::conditional` holds the rule: `resolve` for a page of
-records, `read_range` for a read that carries on to the end of the batch
-a page stops inside (so a page can run past `max_bytes` by one batch),
-and `read_bound` for the bound.
-
-Only a Raft log writes a conditional piece: a stream log refuses the append
-(`Unsupported`). A Raft shard writes one for each record of a conditional batch
-of more than one record (`felix-replication`, `raft/propose.rs`).
+not at all. On a Raft log a conditional batch of several records is one batch
+entry (a data frame, under [Batch frames](#batch-frames)), so it commits or is
+cut as a unit and a reader never sees part of it. Until the fleet finalizes
+`raft_batch_entries` a Raft shard refuses such a batch and writes nothing
+(`felix-replication`, `raft/propose.rs`).
 
 ### Record kinds
 
 Every kind takes an offset, and offsets stay contiguous whatever the kind.
-Only **data** records reach a client: plain records, producer batch records,
-conditional pieces of a whole batch (above) and commit records (returned as
-their event). Generation-start, trim,
+Only **data** records reach a client: plain records, producer batch records
+and commit records (returned as their event). Generation-start, trim,
 membership, counter and group records are skipped by every client read:
 subscriptions and replay, `StreamRead`, Kafka fetch and offset lookups,
 consumer groups, cache watches, and the cache and counter projections. One
 predicate, `RecordMark::is_data`, makes that call at each of those sites, so
-a new kind must be decided once and cannot be missed at one site. A
-conditional piece is the one exception: `is_data` says yes, and whether its
-batch is whole needs the records after it, which is
-`log::conditional`'s call. `StreamLog::read_log_from` (`felix-broker`,
-`durable.rs`) makes it for pages read from the log, and a Raft shard's
-delivery makes the same call as it applies entries (`raft/commit.rs`).
+a new kind must be decided once and cannot be missed at one site.
 
 A skipped record still holds its offset, so a reader sees a gap there. A
 subscriber that negotiated event offsets and skip counts (`docs/protocol.md`,
@@ -682,10 +605,9 @@ command stored as a trim record is refused.
 | counter delta | 30 and 28 | no |
 | counter checkpoint | 30, 29 and 28 | no |
 | group | 31, 30 and 29 | no |
-| batch piece | 31 and 30 | yes |
-| conditional piece | 31 and 28 | once its batch is whole |
 
-Any other combination of kind bits is `RecordFlags`.
+Any other combination of kind bits is `RecordFlags`, bits 31 and 30 and bits
+31 and 28 included (see [Producer marks](#producer-marks)).
 
 ### Keys and headers
 
@@ -832,7 +754,7 @@ written. Damage to it is always an error.
 | 6 | trim | 0 | 8 bytes: the floor, an offset |
 | 7 | group | 0 | none |
 | 8 | refused | 0 | 8 bytes: the conditional batch's expected offset |
-| 9 | piece | exactly 1 | 28 bytes: producer id, sequence, position (u32), length (u32), flags (u32, bit 0 conditional) |
+| 9 | retired: refused | | 28 bytes |
 | 10 | offset rule | 0 | none; the body is the engine's |
 
 A data frame of more than one record is a publish written as one entry,
@@ -843,17 +765,16 @@ batch's. Such a frame is written whole or not at all, so a reader never
 sees part of it. A publish of one record is always a data frame of one
 record, so a frame of several records comes only from a batch entry.
 
-A piece frame holds one record of a batch stored as an entry per record:
-an idempotent producer's batch of more than one record or a conditional
-batch written before the fleet finalized batch entries, the rest of such a
-batch a later leader finishes, and a Kafka producer's records. It keeps the
-record's place in its batch, so a reader still treats a conditional batch
-as data only once its last piece is in. It goes in a later step, before
-format v9 freezes. The tag
-has one encoding: a flag bit other than bit 0, a position outside the
-batch, a producer or sequence on a conditional piece, or a producer's batch
-of one record (which is a data frame) is refused when written and when
-read.
+Code 9 is a piece: one record of a batch stored as an entry per record,
+which builds before batch entries wrote. This build cannot apply one, so a
+frame whose header verifies and names code 9 fails the open with
+`RetiredPiece`, which names the entry. Its tag is still 28 bytes so the
+header can be checked. It is never repaired: not as a torn tail, not past
+the durable mark, and not with `repair_checksum_tail`, because dropping it
+would cut a committed entry from this copy alone. A header that does not
+verify is damage and follows the usual rules. The copy, or the cluster,
+starts again on empty directories. See "Logs that hold pieces" in
+`docs/raft-batch-entries-design.md`.
 
 #### The offset rule
 
@@ -1078,12 +999,8 @@ control plane's metadata log still stores entries as records (see
   whose log ends at or below the purged id restarts it at the start the
   caller gives (the snapshot's), so a crash before the restart began does
   not leave a log that refuses the next entry.
-- **A read by offset returns a conditional batch only whole.** A read that
-  starts inside one goes back to its first piece, and one whose first
-  pieces were purged reads as trimmed. A page that ends inside one reads
-  only the rest of that batch. A batch cut short by a leader change is
-  never returned, and one whose last piece is not in the log yet is held
-  back.
+- **A read by offset starts at the entry that holds the offset.** A batch
+  entry is one frame, so a read never returns part of a batch.
 - **A newest segment whose creation never finished is removed.** A
   segment's header is synced before any frame goes after it, so a newest
   file shorter than a header, or exactly a header that does not decode,
@@ -1299,8 +1216,8 @@ encode_record_at(generation = 5, offset = 7, timestamp = 9, payload = "hi"):
   01 BF 2C E8
   68 69
 
-encode_record_at(generation = 5, offset = 7, timestamp = 9, payload = "hi",
-  conditional piece position = 2, len = 5):
+A conditional piece as builds before batch entries wrote it (position 2,
+len 5). Decoding it fails with `RecordFlags`, found `0x9000_0002`:
   90 00 00 02
   00 00 00 00 00 00 00 07
   00 00 00 00 00 00 00 09
@@ -1816,15 +1733,15 @@ is the offset, so a file or snapshot from an older build reads the same.
 ### The purge snapshot (`FLSP`)
 
 A stream snapshot written for a purge is laid out under its own magic, so
-a build that predates purges refuses it instead of reading it as cut
-batches. It travels in the snapshot message and is stored in
+a build that predates purges refuses it instead of reading it as forgotten
+producers. It travels in the snapshot message and is stored in
 `raft-snapshot`.
 
 ```text
  0   4  magic        u32  "FLSP"
  4   4  crc          u32  crc32 over the body
- 8   4  cuts_len     u32
-12   c  cuts         the cut batches, as `producers.forgotten` lays them out
+ 8   4  forgotten_len  u32
+12   c  forgotten    the forgotten producers, as `producers.forgotten` lays them out
  .   8  offset       u64  the carried trim's Raft index
  .   8  floor        u64  the carried floor (the one a member installs against)
  .   4  headers_len  u32
@@ -1855,8 +1772,8 @@ build that predates the layout refuses it, as it refuses `FLSP`.
  .   8  floor        u64  the carried floor            } has_floor
  .   4  headers_len  u32                               } is 1
  .   n  headers      the carried trim's headers        }
- .   4  cuts_len     u32
- .   c  cuts         the cut batches, as `producers.forgotten` lays them out
+ .   4  forgotten_len  u32
+ .   c  forgotten    the forgotten producers, as `producers.forgotten` lays them out
  .   -  groups       the group table, to the end
 ```
 
@@ -2042,20 +1959,20 @@ once it is whole and its checksum matches. It has its own name because a
 local build can finish while a receive is in flight. The open deletes a
 `raft-snapshot.recv` a crash left, and it is never read.
 
-A stream shard's snapshot data is empty, or the cut batches alone in the
-`producers.forgotten` layout, or, once the shard has group writes, both
-together. The cut batches here are the file's first list, followed by the
-tombstones (count u32, then producer_id, sequence, last, u64 each) when there
-are any, all under the one crc. Without tombstones the bytes are the older
-layout, so a member that predates them reads every snapshot a log with no
-tombstones sends. A member that predates them refuses the install of one with
-tombstones: the data does not parse.
+A stream shard's snapshot data is empty, or the forgotten producers alone in
+the `producers.forgotten` layout, or, once the shard has group writes, both
+together. The forgotten producers here are the file's first list, always
+empty, followed by the tombstones (count u32, then producer_id, sequence,
+last, u64 each), all under the one crc. A member that predates tombstones
+refuses the install of a snapshot with them: the data does not parse. The
+first list held cut batches in builds before batch entries, and a snapshot
+where it is not empty is refused, in every layout below.
 
 ```text
 0   4  magic          u32  "FLST"
 4   4  crc            u32  crc32 over the rest
-8   4  cuts length    u32  zero for none
-12     cut batches (producers.forgotten layout), then the group table to the end
+8   4  forgotten length  u32  zero for none
+12     forgotten producers (producers.forgotten layout), then the group table to the end
 ```
 
 The group table is the shard's consumer groups as of the snapshot's last
@@ -2389,8 +2306,7 @@ both before any segment is touched.
 
 Each idempotent producer's place in the log is derived from the marks: for
 every producer, the newest sequence held and where its recent batches landed,
-plus a batch still waiting for records and, per producer, a batch that was
-cut short. Each remembered batch also carries a
+plus a batch still waiting for records. Each remembered batch also carries a
 digest of its payloads, which is how a leader tells a re-send from a different
 batch under the same sequence (see `docs/protocol.md`, "Idempotent producers"). Replaying the whole log on every open
 would make opening a large shard slow, so the state is saved at each rollover,
@@ -2404,53 +2320,31 @@ as of the new segment's base offset, once the retired segment is sealed.
 16   4  producers    u32
 20   4  body_crc     u32  crc32 over what follows
 24   1  open              1 when a batch is waiting for records, then one `partial`
-     4  cuts         u32  then cuts × partial
-     4  forgotten    u32  then forgotten × { producer_id u64, sequence u64 }
-     4  evicted      u32  then evicted × { producer_id u64, sequence u64, next u64 }
-     4  carried      u32  then carried × { producer_id u64, sequence u64 }
+     4  cuts         u32  always 0
+     4  forgotten    u32  always 0
+     4  evicted      u32  always 0
+     4  carried      u32  always 0
      …  producers × { id u64, last_sequence u64, batches u16,
-                      batches × { first u64, last u64, pieces u32, digest } }
+                      batches × { first u64, last u64, pieces u32 (0), digest } }
 
 partial = producer_id u64, sequence u64, len u32,
-          has_first u8 (0 or 1), first u64 (0 when absent),
-          held u32, next u64, pieces u8 (0 or 1), digest
+          has_first u8 (1), first u64,
+          held u32, next u64, pieces u8 (0), digest
 digest  = present u8 (0 or 1), value u64 (0 when absent)
 ```
 
-A `partial` is a batch the log holds some records of and not all. `held` is
-the position its next record has, `next` is one past the offset of the last
-record held, and `pieces` says whether a batch piece has continued it. The
-one in `open` is at the tail and may still be continued in place. A cut one
-was followed by a record that did not continue it; each producer has at most
-one, its newest batch, and it stays until the producer opens a batch again or
-the last record held of it leaves the log. Only pieces finish a cut batch.
+The `open` batch is a batch at the tail the log holds some records of and
+not all. `held` is the position its next record has and `next` is one past
+the offset of the last record held. Only a record log has one between
+appends: on a Raft log a batch is one entry, so it is held whole or not at
+all. A held batch's `last` is `first + len - 1`.
 
-`has_first` is 0 for a batch that cannot be finished: the log no longer
-holds its first record, or its pieces do not follow one another. Such a batch
-has no digest. It is kept so that a re-send is refused instead of being taken
-as a new batch, which would write the records still in the log a second
-time. A batch held whole whose first record has left the log, with pieces of
-it still there, is kept the same way, with `held` equal to `len`.
-
-A `forgotten` entry is a cut batch the log no longer holds a record of (a
-purge passed its last one) or that went past the 4096 cut batches kept
-whole. Only the producer and the batch's sequence are kept: a re-send of that
-sequence or an older one is refused with `sequence_expired`, even while the
-producer is otherwise unknown, so a cut first batch is not taken as a new
-producer's sequence 0. A later record of the producer does not lift it, since
-a truncation could still remove that record. It goes when a purge passes a
-later batch of the producer, which is committed by then.
-
-A `carried` entry is the part of `forgotten` that committed records below
-the log's base account for: what a purge forgot, and what an installed
-snapshot carried. It is what this log's snapshot hands on (see "Idempotent
-publishes" in `docs/per-shard-raft.md`). An `evicted` entry is a cut batch
-that went past the 4096 kept whole, with `next` one past its last record. A
-purge past `next` moves it to `carried`; until then it is only this log's.
-
-A held batch's `last` is the offset of its last record, which is not
-`first + len - 1` when the batch was finished after a cut. `pieces` is the
-batch's length when its later records are pieces and 0 otherwise.
+The four tables, the batches' `pieces` and the partial's `has_first` and
+`pieces` held cut batches, which builds before batch entries kept. They are
+always written empty, 0, 1 and 0. A snapshot with anything else there holds a
+cut batch this build cannot account for, so it fails the open with an error
+that says so, rather than be rebuilt from a log that may no longer hold the
+batch. See "Logs that hold pieces" in `docs/raft-batch-entries-design.md`.
 
 The digest is CRC-64/XZ, chained over the batch's records in order: starting
 from 0, each record takes it to `crc64(digest u64 ‖ r u64)`, where
@@ -2478,23 +2372,26 @@ rename but not flushed: one lost to a crash costs a longer open.
 What is remembered is a function of the log. A producer is known while one of
 its batches is in the log; retention that removes the last of them forgets it,
 on every replica alike. Each producer keeps its last 64 batches, and past 4096
-producers the one whose newest batch is oldest is forgotten. Past 4096 cut
-batches the oldest is kept only as a `forgotten` entry, and its producer is
-forgotten.
+producers the one whose newest batch is oldest is forgotten.
 
-A `forgotten` entry is the one thing that is not a function of the records
-left, and the snapshot is neither flushed nor kept across a truncation. So
-the entries are also saved in their own file, `producers.forgotten`, beside
-the snapshot:
+A producer a purge forgot completely is the one thing that is not a function
+of the records left, and the snapshot is neither flushed nor kept across a
+truncation. So those producers are saved in their own file,
+`producers.forgotten`, beside the snapshot:
 
 ```text
 magic  u32  0x464C5046
 crc    u32  crc32 of the rest
-count  u32  then count × { producer_id u64, sequence u64 }
-count  u32  then count × { producer_id u64, sequence u64 }   carried
+count  u32  always 0
+count  u32  always 0
 base   u64  the installed snapshot's base, u64::MAX for none
 count  u32  then count × { producer_id u64, sequence u64, last u64 }   tombstones
 ```
+
+The two empty lists held cut batches in builds before batch entries. A file
+where either is not empty fails the open, as a snapshot holding a cut does.
+A file that ends after the first list was written before the rest were kept,
+and holds nothing else.
 
 The tombstones are present only when there is at least one. A tombstone is a
 producer a purge (or a reset with no snapshot installed) forgot completely:
@@ -2502,46 +2399,37 @@ every batch of it was below the new base. `sequence` is its newest batch and
 `last` the offset of that batch's last record. A re-send of that sequence or
 an older one is refused with `sequence_expired`; without it, a re-send at
 sequence 0 would look like a new producer's first batch and be written
-again. A producer whose batch still has pieces past the base gets no
-tombstone: it is refused as a cut batch, as a copy that starts at the base
-sees it. At most 4096 tombstones are kept, and past that the one with the
+again. At most 4096 tombstones are kept, and past that the one with the
 lowest `last` goes. A producer whose tombstone went that way and that then
 re-sends its sequence 0 is written again: the one case the tombstones do not
 cover. Only the native idempotent path is refused: a Kafka producer keeps its
 id across an epoch bump and restarts at sequence 0, so its re-send is written
-as before (see issue 2702). Tombstones are derived from committed records below the base, so they
-are carried like `carried` entries.
+as before (see issue 2702). Tombstones are derived from committed records
+below the base, so a snapshot carries them (see "Idempotent publishes" in
+`docs/per-shard-raft.md`).
 
 A build that predates tombstones reads a file with them as damaged and
 refuses to open the Raft log.
 
-The second list is the `carried` entries, and `base` is the base of the
-snapshot whose carried batches were taken in last. It is cleared only once
-the reset to it has dropped the log, so a reset redone after a crash still
-follows the install. A file that ends after the first list, as one written
-before these were kept does, carries every entry in it: it cannot say which
-were this log's own, and refusing too much is safe, since every copy that
-holds or purged the records refuses them too.
+`base` is the base of the snapshot whose tombstones were taken in last. It
+is cleared only once the reset to it has dropped the log, so a reset redone
+after a crash still follows the install.
 
 It is written through a temporary and a rename, and flushed with its
 directory, before a purge unlinks a segment and before a reset drops the
 log. A purge or reset that cannot write it fails and removes nothing. Every
-open and every rebuild after a truncation merges it into the table, keeping
-the higher sequence per producer. A reset forgets every unfinished batch
-with a record below the new base, and carries it, unless a snapshot at that
-base was installed: then the snapshot's carried batches speak for those
-records, and the log's own are dropped. An unreadable file fails the open:
-the log cannot say what it held.
+open and every rebuild after a truncation merges it into the table. A reset of
+a Raft log buries every producer whose batches are all below the new base,
+unless a snapshot at that base was installed: then the snapshot's tombstones
+speak for those records. An unreadable file fails the open: the log cannot say what it held.
 
-A member installed from a snapshot takes in the batches the snapshot
+A member installed from a snapshot takes in the tombstones the snapshot
 carries. A member caught up by copying segments knows only what the records
 it was sent say.
 
-Because pieces name their batch, the same holds for a log read from any
-base: a log pruned to an offset and a copy that starts at that offset
-remember the same batches, as long as neither bound above was reached.
-Cut batches are kept only on a Raft log. On any other log nothing can
-finish one, so it is abandoned as before.
+A purge or snapshot base is an entry boundary and a batch is one entry, so
+a log pruned to an offset and a copy that starts at that offset remember the
+same producers, as long as neither bound above was reached.
 
 
 ## `head`: the trim records' head entries

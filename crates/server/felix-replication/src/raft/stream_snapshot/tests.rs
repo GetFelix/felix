@@ -3,34 +3,35 @@ use felix_storage::log::Index;
 
 use super::*;
 
-/// Cut batches as `producers.forgotten` lays them out: producer 7 refused
-/// up to sequence 3.
-fn cuts() -> ForgottenCuts {
-    let mut body = Vec::new();
-    body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&7u64.to_be_bytes());
-    body.extend_from_slice(&3u64.to_be_bytes());
+/// `producers.forgotten` bytes: the cut batches table `(producer,
+/// sequence)`, then the tombstones `(producer, sequence, last offset)`.
+fn forgotten_bytes(cuts: &[(u64, u64)], tombstones: &[(u64, u64, u64)]) -> Vec<u8> {
+    let mut body = (cuts.len() as u32).to_be_bytes().to_vec();
+    for (id, sequence) in cuts {
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(&sequence.to_be_bytes());
+    }
+    body.extend_from_slice(&(tombstones.len() as u32).to_be_bytes());
+    for (id, sequence, last) in tombstones {
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(&sequence.to_be_bytes());
+        body.extend_from_slice(&last.to_be_bytes());
+    }
     let mut bytes = 0x464C_5046u32.to_be_bytes().to_vec();
     bytes.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
     bytes.extend_from_slice(&body);
-    ForgottenCuts::decode(&bytes).expect("cut batches")
+    bytes
 }
 
-/// [`cuts`] plus a tombstone: producer 8, forgotten by a purge after its
-/// batch 5, whose last record was at offset 40.
-fn cuts_and_tombstones() -> ForgottenCuts {
-    let mut body = Vec::new();
-    body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&7u64.to_be_bytes());
-    body.extend_from_slice(&3u64.to_be_bytes());
-    body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&8u64.to_be_bytes());
-    body.extend_from_slice(&5u64.to_be_bytes());
-    body.extend_from_slice(&40u64.to_be_bytes());
-    let mut bytes = 0x464C_5046u32.to_be_bytes().to_vec();
-    bytes.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
-    bytes.extend_from_slice(&body);
-    ForgottenCuts::decode(&bytes).expect("cut batches and tombstones")
+/// Producer 7, forgotten by a purge after its batch 3, whose last record
+/// was at offset 20.
+fn forgotten() -> ForgottenProducers {
+    ForgottenProducers::decode(&forgotten_bytes(&[], &[(7, 3, 20)])).expect("forgotten")
+}
+
+/// [`forgotten`] plus producer 8, forgotten after its batch 5 at offset 40.
+fn two_forgotten() -> ForgottenProducers {
+    ForgottenProducers::decode(&forgotten_bytes(&[], &[(7, 3, 20), (8, 5, 40)])).expect("forgotten")
 }
 
 fn groups() -> GroupTable {
@@ -66,7 +67,7 @@ fn an_older_reader_refuses_a_purge_snapshot() {
         ..StreamSnapshot::default()
     }
     .encode();
-    assert!(ForgottenCuts::decode(&bytes).is_none());
+    assert!(ForgottenProducers::decode(&bytes).is_err());
 }
 
 /// A member that predates next offsets refuses a snapshot that carries one,
@@ -75,14 +76,14 @@ fn an_older_reader_refuses_a_purge_snapshot() {
 fn an_older_reader_refuses_a_snapshot_with_a_next_offset() {
     for purge in [None, Some(floors())] {
         let bytes = StreamSnapshot {
-            cuts: cuts(),
+            forgotten: forgotten(),
             groups: groups(),
             purge,
             next_offset: Some(31),
             switched: false,
         }
         .encode();
-        assert!(ForgottenCuts::decode(&bytes).is_none());
+        assert!(ForgottenProducers::decode(&bytes).is_err());
         assert_ne!(bytes[..4], MAGIC.to_be_bytes());
         assert_ne!(bytes[..4], PURGE_MAGIC.to_be_bytes());
     }
@@ -93,7 +94,7 @@ fn an_older_reader_refuses_a_snapshot_with_a_next_offset() {
 fn an_older_snapshot_ends_one_past_its_last_index() {
     for purge in [None, Some(floors())] {
         let old = StreamSnapshot {
-            cuts: cuts(),
+            forgotten: forgotten(),
             groups: groups(),
             purge,
             next_offset: None,
@@ -126,8 +127,8 @@ fn a_switched_snapshot_without_an_end_is_refused() {
 /// Every combination of carried state loads back as it was built.
 #[test]
 fn a_stream_snapshot_round_trips() {
-    assert_eq!(cuts_and_tombstones().sequence(8), Some(5));
-    for cuts in [ForgottenCuts::default(), cuts(), cuts_and_tombstones()] {
+    assert_eq!(two_forgotten().sequence(8), Some(5));
+    for forgotten in [ForgottenProducers::default(), forgotten(), two_forgotten()] {
         for groups in [GroupTable::default(), groups()] {
             for purge in [None, Some(floors())] {
                 for (next_offset, switched) in [
@@ -137,7 +138,7 @@ fn a_stream_snapshot_round_trips() {
                     (Some(31), true),
                 ] {
                     let snapshot = StreamSnapshot {
-                        cuts: cuts.clone(),
+                        forgotten: forgotten.clone(),
                         groups: groups.clone(),
                         purge: purge.clone(),
                         next_offset,
@@ -151,18 +152,62 @@ fn a_stream_snapshot_round_trips() {
     }
 }
 
+/// **A snapshot whose forgotten producers hold a cut batch is refused**, in
+/// every layout. Builds before batch entries wrote one; this build cannot
+/// read the batch it names, and every member that installs the snapshot
+/// must refuse it alike.
+#[test]
+fn a_snapshot_whose_forgotten_producers_hold_a_cut_is_refused() {
+    let held = forgotten().encode();
+    let cut = forgotten_bytes(&[(7, 3)], &[(8, 5, 40)]);
+    for groups in [GroupTable::default(), groups()] {
+        for purge in [None, Some(floors())] {
+            for next_offset in [None, Some(31)] {
+                let mut bytes = StreamSnapshot {
+                    forgotten: forgotten(),
+                    groups: groups.clone(),
+                    purge: purge.clone(),
+                    next_offset,
+                    switched: false,
+                }
+                .encode()
+                .to_vec();
+                assert!(StreamSnapshot::decode(&bytes).is_ok());
+                let at = bytes
+                    .windows(held.len())
+                    .position(|window| window == held.as_slice())
+                    .expect("the forgotten producers");
+                bytes.splice(at..at + held.len(), cut.iter().copied());
+                if at > 0 {
+                    bytes[at - 4..at].copy_from_slice(&(cut.len() as u32).to_be_bytes());
+                    let crc = crc32fast::hash(&bytes[8..]);
+                    bytes[4..8].copy_from_slice(&crc.to_be_bytes());
+                }
+                let err = StreamSnapshot::decode(&bytes).expect_err("a cut");
+                assert!(
+                    err.to_string().contains("cut by a leader change"),
+                    "{groups:?} {purge:?} {next_offset:?}: {err}"
+                );
+            }
+        }
+    }
+}
+
 /// Without group writes the data is the older layout, byte for byte, so a
 /// member that predates group tables reads it.
 #[test]
 fn a_snapshot_without_groups_keeps_the_older_layout() {
-    let only_cuts = StreamSnapshot {
-        cuts: cuts(),
+    let only_forgotten = StreamSnapshot {
+        forgotten: forgotten(),
         groups: GroupTable::default(),
         purge: None,
         next_offset: None,
         switched: false,
     };
-    assert_eq!(only_cuts.encode().as_ref(), cuts().encode().as_slice());
+    assert_eq!(
+        only_forgotten.encode().as_ref(),
+        forgotten().encode().as_slice()
+    );
     assert!(StreamSnapshot::default().encode().is_empty());
 }
 
@@ -179,7 +224,7 @@ fn a_damaged_stream_snapshot_is_refused() {
 
 fn refused_when_damaged(purge: Option<CarriedFloor>, next_offset: Option<u64>, switched: bool) {
     let bytes = StreamSnapshot {
-        cuts: cuts(),
+        forgotten: forgotten(),
         groups: groups(),
         purge,
         next_offset,
@@ -214,7 +259,7 @@ fn an_envelope_with_an_empty_table_is_refused() {
 #[test]
 fn the_next_offset_is_read_from_the_head_of_the_data() {
     let carried = StreamSnapshot {
-        cuts: cuts(),
+        forgotten: forgotten(),
         groups: groups(),
         purge: Some(floors()),
         next_offset: Some(57),
@@ -245,7 +290,7 @@ fn the_next_offset_is_read_from_the_head_of_the_data() {
 #[test]
 fn a_switched_snapshot_carries_its_rule_in_the_head_of_the_data() {
     let switched = StreamSnapshot {
-        cuts: cuts(),
+        forgotten: forgotten(),
         groups: groups(),
         purge: None,
         next_offset: Some(57),
@@ -268,7 +313,7 @@ fn a_switched_snapshot_carries_its_rule_in_the_head_of_the_data() {
 #[test]
 fn a_base_pull_starts_at_the_floor_only_while_it_is_an_index() {
     let mut snapshot = StreamSnapshot {
-        cuts: cuts(),
+        forgotten: forgotten(),
         groups: groups(),
         purge: Some(floors()),
         next_offset: None,
@@ -288,7 +333,7 @@ async fn a_stream_groups_snapshot_store_reads_the_carried_end() {
     use felix_storage::raft_log::{SnapshotId, StoredSnapshot};
 
     let data = StreamSnapshot {
-        cuts: cuts(),
+        forgotten: forgotten(),
         groups: groups(),
         purge: None,
         next_offset: Some(57),

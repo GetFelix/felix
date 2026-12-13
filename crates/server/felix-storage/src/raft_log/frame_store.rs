@@ -38,13 +38,13 @@ use super::purged;
 use super::store::{Appended, RaftStore};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{
-    CarriedFloor, ForgottenCuts, FrameHead, FrameProducers, HeadTrim, InlineWrites,
-    ProducerSequence, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
+    CarriedFloor, ForgottenProducers, FrameHead, FrameProducers, HeadTrim, InlineWrites,
+    ProducerSequence, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::Index;
 use crate::log::{
-    AppendRecord, AppendResult, BoxFuture, CondPiece, FsyncMode, LogConfig, LogRecord, Offset,
-    ReadPage, ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
+    ReadRange, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
@@ -574,14 +574,6 @@ impl FrameStore {
             .classify(producer_id, sequence)
     }
 
-    pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
-        self.inner
-            .producers
-            .lock()
-            .state()
-            .unfinished(producer_id, sequence)
-    }
-
     pub fn producer_next_sequence(&self, producer_id: u64) -> Option<u64> {
         self.inner
             .producers
@@ -598,10 +590,10 @@ impl FrameStore {
         self.inner.producers.lock().state().highest_known(ids)
     }
 
-    /// The cut batches a copy of this log that starts at `base` has to
-    /// refuse by name. Read from the log's oldest record a few entries at a
+    /// The producers a copy of this log that starts at `base` has to refuse
+    /// by name. Read from the log's oldest record a few entries at a
     /// time, so appends go on in between; a purge meanwhile starts it over.
-    pub async fn forgotten_cuts_from(&self, base: Offset) -> Result<ForgottenCuts> {
+    pub async fn forgotten_producers_from(&self, base: Offset) -> Result<ForgottenProducers> {
         self.blocking(move |inner| {
             'scan: loop {
                 let (oldest, mut from, mut at, mut carried) = {
@@ -641,13 +633,17 @@ impl FrameStore {
         .await
     }
 
-    /// Take in the cut batches a snapshot at `base` carries, saved before
+    /// Take in the producers a snapshot at `base` carries, saved before
     /// this returns, ahead of the reset to `base`.
-    pub async fn remember_forgotten_cuts(&self, base: Offset, cuts: ForgottenCuts) -> Result<()> {
+    pub async fn remember_forgotten_producers(
+        &self,
+        base: Offset,
+        carried: ForgottenProducers,
+    ) -> Result<()> {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
-            let installed = inner.producers.lock().install(base, cuts);
-            inner.poison_on_sync_failure("the forgotten cuts", installed)
+            let installed = inner.producers.lock().install(base, carried);
+            inner.poison_on_sync_failure("the forgotten producers", installed)
         })
         .await
     }
@@ -1940,24 +1936,6 @@ impl RaftStore for FrameStore {
             return Err(StorageError::Closed(self.inner.label.clone()));
         }
         write().map_err(StorageError::Io)
-    }
-
-    fn cond_piece_at(&self, index: Index) -> Result<Option<CondPiece>> {
-        let log = self.inner.log.read();
-        if index < log.oldest_index() || index >= log.next_index() {
-            return Ok(None);
-        }
-        Ok(log
-            .read_held(index, index.next())?
-            .first()
-            .filter(|frame| frame.index == index)
-            .and_then(|frame| match frame.kind {
-                FrameKind::Piece(piece) => match super::entry_frame::mark_of(piece) {
-                    Some(RecordMark::CondPiece(piece)) => Some(piece),
-                    _ => None,
-                },
-                _ => None,
-            }))
     }
 
     fn writer_at(&self, index: Index) -> impl Future<Output = Result<WriterAt>> + Send {

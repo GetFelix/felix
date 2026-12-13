@@ -85,12 +85,7 @@ impl EntryCodec<Types> for Codec {
     }
 
     /// `at:<n>` holds its record only at offset `n`.
-    fn blank_at(
-        &self,
-        data: &String,
-        offset: Offset,
-        _below: &mut dyn FnMut() -> std::io::Result<Option<crate::log::CondPiece>>,
-    ) -> std::io::Result<bool> {
+    fn blank_at(&self, data: &String, offset: Offset) -> std::io::Result<bool> {
         Ok(data
             .strip_prefix("at:")
             .and_then(|at| at.parse::<Offset>().ok())
@@ -263,7 +258,6 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
                 entry,
                 entry.log_id.index(),
                 1_700_000_000,
-                &mut || Ok(None),
             )?;
             generation = stamped;
             records.push(record);

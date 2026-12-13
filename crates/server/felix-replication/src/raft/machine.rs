@@ -695,8 +695,8 @@ async fn fold_through(
                 log.label()
             ))
         })?;
-    let cuts = log
-        .forgotten_cuts_from(end)
+    let forgotten = log
+        .forgotten_producers_from(end)
         .await
         .map_err(io::Error::other)?;
     let purge = log
@@ -708,7 +708,7 @@ async fn fold_through(
             headers: trim.headers,
         });
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups: groups.table().clone(),
         purge,
         next_offset: carried_end(carry_offsets, switched, Some(gap_end.index.get()), end)?,
@@ -1032,15 +1032,15 @@ impl Builder {
                 }
             }
         };
-        let cuts = log
-            .forgotten_cuts_from(end)
+        let forgotten = log
+            .forgotten_producers_from(end)
             .await
             .map_err(io::Error::other)?;
         let trim = log
             .head_trim()
             .ok_or_else(|| io::Error::other("the floor a purge snapshot carries is gone"))?;
         let data = StreamSnapshot {
-            cuts,
+            forgotten,
             groups: groups.table().clone(),
             purge: Some(CarriedFloor {
                 offset: trim.offset,
@@ -1086,8 +1086,8 @@ async fn stream_data(
     switched: bool,
     groups: GroupTable,
 ) -> io::Result<Bytes> {
-    let cuts = log
-        .forgotten_cuts_from(base)
+    let forgotten = log
+        .forgotten_producers_from(base)
         .await
         .map_err(io::Error::other)?;
     // Only a member that keeps a carried floor names one, and then the
@@ -1101,7 +1101,7 @@ async fn stream_data(
             headers: trim.headers,
         });
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups,
         purge,
         next_offset,
@@ -1452,7 +1452,7 @@ impl Machine {
             (
                 Some(log),
                 Some(StreamSnapshot {
-                    cuts,
+                    forgotten,
                     groups,
                     purge,
                     next_offset,
@@ -1467,7 +1467,7 @@ impl Machine {
                 // there would lower the floor of a member installing it.
                 if rewrite {
                     data = StreamSnapshot {
-                        cuts: cuts.clone(),
+                        forgotten: forgotten.clone(),
                         groups: groups.clone(),
                         purge: log.carried_floor(),
                         next_offset,
@@ -1488,7 +1488,7 @@ impl Machine {
                 };
                 installed_end = Some(base);
                 installed_rule = switched;
-                log.remember_forgotten_cuts(base, cuts)
+                log.remember_forgotten_producers(base, forgotten)
                     .await
                     .map_err(io::Error::other)?;
                 Some(groups)
@@ -1518,7 +1518,7 @@ impl Machine {
         // Only the snapshot's last entry is known by term now.
         let applied = meta.last_log_id.as_ref().map(point);
         // A stream snapshot's end is the one it carries, as the forgotten
-        // cuts' base above is. A cache shard's offsets are its indexes.
+        // producers' base above is. A cache shard's offsets are its indexes.
         let end = match (installed_end, applied) {
             (Some(end), _) => end,
             (None, None) => 0,

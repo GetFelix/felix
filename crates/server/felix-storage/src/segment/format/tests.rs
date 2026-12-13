@@ -947,10 +947,11 @@ fn the_log_kinds_round_trip() {
     }
 }
 
-/// The kind pairs no record uses are refused.
+/// The kind pairs no record uses are refused, the retired piece kinds
+/// (bits 31 and 30, and bits 31 and 28) among them.
 #[test]
 fn unused_kind_bits_are_record_flags() {
-    for kinds in [0xA0u8, 0xB0, 0xD0, 0xF0] {
+    for kinds in [0xA0u8, 0xB0, 0xC0, 0x90, 0xD0, 0xF0] {
         let mut buf = Vec::new();
         encode_record_at(&mut buf, 1, 4, 1, b"x", None, None, &RecordMark::None);
         buf[0] |= kinds;
@@ -966,39 +967,11 @@ fn unused_kind_bits_are_record_flags() {
     }
 }
 
-/// A batch piece is bits 31 and 30 with a 24-byte tag.
+/// A conditional piece as an earlier build wrote it, bytes pinned: its
+/// header verifies, and its kind bits are refused.
 #[test]
-fn a_batch_piece_round_trips() {
-    let mark = RecordMark::Piece(crate::log::BatchPiece {
-        producer_id: 0x0102_0304_0506_0708,
-        sequence: 9,
-        position: 2,
-        len: 5,
-    });
-    let mut buf = Vec::new();
-    let len = encode_record_at(&mut buf, 3, 4, 5, b"body", None, Some(b"p"), &mark);
-    assert_eq!(buf[0] & 0xF0, 0xC0);
-    assert_eq!(len, record_len(body_len(4, None, Some(b"p")), &mark));
-    let (decoded, used) = decode_record(&buf).expect("decode");
-    assert_eq!(used, len);
-    assert_eq!(decoded.header.kind, RecordKind::Piece);
-    assert_eq!(decoded.header.kind.tag_len(), PIECE_TAG_LEN);
-    assert_eq!(decoded.mark, mark);
-    assert_eq!(decoded.payload, Bytes::from_static(b"body"));
-    assert_eq!(decoded.publisher, Some(Bytes::from_static(b"p")));
-}
-
-/// A conditional piece is bits 31 and 28 with an 8-byte tag (length, then
-/// position). Pinned bytes, so the layout cannot drift.
-#[test]
-fn a_conditional_piece_is_a_stable_golden_vector() {
-    let mark = RecordMark::CondPiece(crate::log::CondPiece {
-        position: 2,
-        len: 5,
-    });
-    let mut buf = Vec::new();
-    let len = encode_record_at(&mut buf, 5, 7, 9, b"hi", None, None, &mark);
-    let expected = [
+fn a_retired_conditional_piece_is_refused() {
+    let old = [
         [0x90, 0x00, 0x00, 0x02].as_slice(),
         &[0, 0, 0, 0, 0, 0, 0, 7],
         &[0, 0, 0, 0, 0, 0, 0, 9],
@@ -1009,21 +982,12 @@ fn a_conditional_piece_is_a_stable_golden_vector() {
         b"hi",
     ]
     .concat();
-    assert_eq!(buf, expected);
-    assert_eq!(len, RECORD_HEADER_LEN + COND_PIECE_TAG_LEN + 2);
-    assert_eq!(len, record_len(body_len(2, None, None), &mark));
-    let (decoded, used) = decode_record(&buf).expect("decode");
-    assert_eq!(used, len);
-    assert_eq!(decoded.header.kind, RecordKind::CondPiece);
-    assert_eq!(decoded.header.kind.tag_len(), COND_PIECE_TAG_LEN);
-    assert_eq!(decoded.mark, mark);
-    assert_eq!(decoded.payload, Bytes::from_static(b"hi"));
-
-    // The tag is under the checksum.
-    let mut damaged = buf.clone();
-    damaged[RECORD_HEADER_LEN as usize + 7] ^= 1;
+    assert_eq!(
+        crc32(&[&old[0..28]]).to_be_bytes(),
+        [0x2D, 0xEC, 0x30, 0x7B]
+    );
     assert!(matches!(
-        decode_record(&damaged).expect_err("damaged").kind,
-        CorruptionKind::RecordChecksum { .. }
+        decode_record(&old).expect_err("retired").kind,
+        CorruptionKind::RecordFlags { found: 0x9000_0002 }
     ));
 }

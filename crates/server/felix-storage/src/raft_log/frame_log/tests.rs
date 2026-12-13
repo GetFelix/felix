@@ -588,23 +588,12 @@ fn a_sealed_segment_is_checked_after_its_last_index_entry_and_on_reads() {
     assert!(matches!(err, StorageError::Corruption(_)), "{err}");
 }
 
-/// A one-record frame at `index`, at the log's derived base: a plain
-/// record, or with `piece` a conditional batch's piece `(position, len)`.
-fn record_frame(index: u64, piece: Option<(u32, u32)>) -> Frame {
-    use crate::segment::frame::{FrameBody, FrameKind, FrameRecord, PIECE_CONDITIONAL, PieceTag};
-    let kind = match piece {
-        Some((position, len)) => FrameKind::Piece(PieceTag {
-            producer_id: 0,
-            sequence: 0,
-            position,
-            len,
-            flags: PIECE_CONDITIONAL,
-        }),
-        None => FrameKind::Data { producer: None },
-    };
+/// A one-record frame at `index`, at the log's derived base.
+fn record_frame(index: u64) -> Frame {
+    use crate::segment::frame::{FrameBody, FrameKind, FrameRecord};
     Frame {
         switched: false,
-        kind,
+        kind: FrameKind::Data { producer: None },
         index: Index::new(index),
         generation: 2,
         base_offset: index,
@@ -626,104 +615,97 @@ fn read_indexes(log: &FrameLog, offset: u64, max_bytes: u64) -> Vec<u64> {
 }
 
 #[test]
-fn a_conditional_batch_is_read_by_offset_only_whole() {
+fn a_read_by_offset_starts_at_the_entry_that_holds_it() {
     let dir = new_dir();
     let mut log = open(dir.path(), None).expect("open");
-    let frames = [
-        record_frame(1, None),
-        // Whole.
-        record_frame(2, Some((0, 3))),
-        record_frame(3, Some((1, 3))),
-        record_frame(4, Some((2, 3))),
-        record_frame(5, None),
-        // Cut short by a leader change: its last piece was never appended.
-        record_frame(6, Some((0, 3))),
-        record_frame(7, Some((1, 3))),
-        record_frame(8, None),
-        // Its last piece is not in the log yet.
-        record_frame(9, Some((0, 3))),
-        record_frame(10, Some((1, 3))),
-    ];
+    let frames: Vec<Frame> = (1..=6).map(record_frame).collect();
     log.append(&frames).expect("append");
 
-    assert_eq!(read_indexes(&log, 0, u64::MAX), vec![1, 2, 3, 4, 5, 8]);
-    // Starting inside a batch goes back to its first piece to decide it.
-    assert_eq!(read_indexes(&log, 3, u64::MAX), vec![3, 4, 5, 8]);
-    assert_eq!(read_indexes(&log, 7, u64::MAX), vec![8]);
-    // A page that ends inside a batch reads on to its last piece.
+    assert_eq!(read_indexes(&log, 0, u64::MAX), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(read_indexes(&log, 3, u64::MAX), vec![3, 4, 5, 6]);
+    // A page holds at least one entry.
     assert_eq!(read_indexes(&log, 0, 1), vec![1]);
-    assert_eq!(read_indexes(&log, 2, 1), vec![2, 3, 4]);
-    assert_eq!(read_indexes(&log, 9, u64::MAX), Vec::<u64>::new());
+    assert_eq!(read_indexes(&log, 7, u64::MAX), Vec::<u64>::new());
+}
 
-    log.append(&[record_frame(11, Some((2, 3)))])
-        .expect("last piece");
-    assert_eq!(read_indexes(&log, 9, u64::MAX), vec![9, 10, 11]);
+fn is_retired(err: &StorageError, at: u64) -> bool {
+    matches!(
+        err,
+        StorageError::Corruption(crate::Corruption {
+            kind: CorruptionKind::RetiredPiece { index },
+            ..
+        }) if *index == at
+    )
+}
 
-    // A cut batch followed at once by a whole one, then pieces split by an
-    // entry between them, which no single batch could be.
-    use crate::segment::frame::{FrameBody, FrameKind};
-    let blank = Frame {
-        switched: false,
-        kind: FrameKind::Blank,
-        index: Index::new(17),
-        generation: 2,
-        base_offset: 17,
-        body: FrameBody::Opaque(bytes::Bytes::copy_from_slice(&2u64.to_be_bytes())),
+/// **A log whose last entry is a piece fails the open, and nothing cuts
+/// it**: not the durable mark it lies past, and not
+/// `repair_checksum_tail`. Dropped as a torn tail it would leave this copy
+/// without a committed entry the others hold.
+#[test]
+fn a_retired_piece_at_the_tail_fails_the_open_and_is_not_cut() {
+    let dir = new_dir();
+    let (path, _) = synced_then_written(dir.path());
+    let log = open_wide(dir.path(), 1 << 20).expect("open");
+    let (next_index, next_offset) = (log.next_index().get(), log.next_offset());
+    drop(log);
+    let mut bytes = std::fs::read(&path).expect("read");
+    bytes.extend_from_slice(&crate::segment::frame::tests::retired_piece(
+        next_index,
+        next_offset,
+    ));
+    std::fs::write(&path, &bytes).expect("write");
+
+    let repairing = FrameLogConfig {
+        segment_bytes: 1 << 20,
+        repair_checksum_tail: true,
+        ..config()
     };
-    let more = [
-        record_frame(12, Some((0, 3))),
-        record_frame(13, Some((1, 3))),
-        record_frame(14, Some((0, 2))),
-        record_frame(15, Some((1, 2))),
-        record_frame(16, Some((0, 2))),
-        blank,
-        record_frame(18, Some((1, 2))),
-        record_frame(19, None),
-    ];
-    log.append(&more).expect("append");
-    assert_eq!(read_indexes(&log, 12, u64::MAX), vec![14, 15, 19]);
-    assert_eq!(read_indexes(&log, 18, u64::MAX), vec![19]);
+    let err = FrameLog::open(dir.path(), LABEL, repairing, START, None, &[]).expect_err("a piece");
+    assert!(is_retired(&err, next_index), "{err}");
+    assert_eq!(
+        std::fs::read(&path).expect("read"),
+        bytes,
+        "nothing was cut"
+    );
 }
 
+/// **A piece inside a log fails the open too.**
 #[test]
-fn a_page_that_ends_inside_a_batch_reads_only_the_rest_of_it() {
+fn a_retired_piece_inside_the_log_fails_the_open() {
+    use crate::segment::frame::encode_frame;
+
     let dir = new_dir();
-    let mut log = open(dir.path(), None).expect("open");
-    let plain: Vec<Frame> = (1..10).map(|index| record_frame(index, None)).collect();
-    log.append(&plain).expect("append");
-    // Ten batches of seven, every frame the same size. Pages of six would
-    // end inside a batch until the 42nd frame if each page read a page more.
-    let batches: Vec<Frame> = (0..70u32)
-        .map(|at| record_frame(10 + u64::from(at), Some((at % 7, 7))))
-        .collect();
-    log.append(&batches).expect("append");
-    let frame_len = batches[0].encoded_len();
+    let mut bytes = segment_header(1, 1).to_vec();
+    let mut entry = |index: u64| {
+        let frame = frame_from_entry::<Types, Codec>(
+            &Codec,
+            &normal(1, index, &format!("record {index}")),
+            index,
+            false,
+            7,
+        )
+        .expect("frame");
+        encode_frame(&mut bytes, &frame);
+    };
+    entry(1);
+    entry(2);
+    bytes.extend_from_slice(&crate::segment::frame::tests::retired_piece(3, 3));
+    let mut after = Vec::new();
+    encode_frame(
+        &mut after,
+        &frame_from_entry::<Types, Codec>(&Codec, &normal(1, 4, "record 4"), 4, false, 7)
+            .expect("frame"),
+    );
+    bytes.extend_from_slice(&after);
+    std::fs::write(segment_path(dir.path(), Index::new(1)), &bytes).expect("write");
 
-    let read = read_indexes(&log, 10, 6 * frame_len - 1);
-    assert_eq!(read, (10..17).collect::<Vec<_>>());
-}
-
-#[test]
-fn a_batch_whose_first_pieces_were_purged_reads_as_trimmed() {
-    let dir = new_dir();
-    let mut log = open(dir.path(), None).expect("open");
-    let frames = [
-        record_frame(1, Some((0, 3))),
-        record_frame(2, Some((1, 3))),
-        record_frame(3, Some((2, 3))),
-        record_frame(4, None),
-    ];
-    log.append(&frames).expect("append");
-    log.purge_through(Index::new(1)).expect("purge");
-
-    for offset in [0, 2, 3] {
-        let err = log.read_from_offset(offset, u64::MAX).expect_err("trimmed");
-        assert!(
-            matches!(err, StorageError::Trimmed { oldest: 4, .. }),
-            "{offset}: {err:?}"
-        );
-    }
-    assert_eq!(read_indexes(&log, 4, u64::MAX), vec![4]);
+    let repairing = FrameLogConfig {
+        repair_checksum_tail: true,
+        ..config()
+    };
+    let err = FrameLog::open(dir.path(), LABEL, repairing, START, None, &[]).expect_err("a piece");
+    assert!(is_retired(&err, 3), "{err}");
 }
 
 #[test]
