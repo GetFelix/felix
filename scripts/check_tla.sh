@@ -1270,6 +1270,8 @@ weights=(
   "FelixRaftIdempotent 20"
   "FelixRaftIdempotentWhole 20"
   "FelixRaftIdempotentWholeMixed 20"
+  "FelixRaftIdempotentWholeSnapshot 8"
+  "FelixRaftIdempotentWholeMixedSnapshot 11"
   "FelixRaftReads 8"
   "FelixRaftReadsWritten 1"
   "FelixRaftSessionsSubscriber 25"
