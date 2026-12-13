@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797112984017,
+  "lastUpdate": 1797124228755,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85176,6 +85176,58 @@ window.BENCHMARK_DATA = {
             "range": "20170.84",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1561957.33\nmean: 1558178.44\nstdev: 20170.84\ncv: 1.29%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f504143d390e566545f1e61fc5ba9138e669320c",
+          "message": "wire: say why offsets were skipped (#3359 step 6) (#3813)\n\n* wire: skip reasons on event batches and group records (#3359 step 6)\n\nAn event batch with skipped_before (0x0800) now carries a u8 skip_reason\nafter the count, part of the 0.8 layout rather than a negotiated bit, and a\ngroup record carries skipped_reason beside a non-zero skipped_before. The\nreasons are removed, lost_in_reform and skipped_by_reform; a decoder refuses\nan unknown code.\n\nThe broker reports a run that overlaps a re-form epoch's gap in the frame\nlog as skipped_by_reform (follower log pass, catch-up, replay from disk,\ngroup polls) and every other run as removed. It does not send\nlost_in_reform yet: the lost range's end needs the control plane floor that\nstep 5c stores with the epoch.\n\nThe Rust client surfaces Event::skip_reason and GroupRecord::skipped_reason;\nthe C API adds felix_event_skip_reason and FelixGroupRecord.skipped_reason\n(appended last), and the Python, Node and .NET bindings expose the same.\n\nSpec-Unaffected: reports a reason beside an existing count; no modelled state changes\n\n* wire: read an unknown skip reason as unknown instead of refusing the frame\n\nA reason code does not change the payload layout, so a later release can add\none without a flag bit. Decoders and JSON map a code they do not know to\nSkipReason::Unknown (FELIX_SKIP_UNKNOWN in C), and a failed reason lookup\nduring replay reports unknown rather than failing the replay. Settle requests\nmay omit skipped_reason.\n\nSpec-Unaffected: client wire decoding and labels only, no TLA-modelled behaviour\n\n* docs: fix two stale citations after merge\n\nSpec-Unaffected: doc citations only",
+          "timestamp": "2026-12-13T01:02:07Z",
+          "tree_id": "56b4885cefc305232866938f0fb50bf2be994475",
+          "url": "https://github.com/GetFelix/felix/commit/f504143d390e566545f1e61fc5ba9138e669320c"
+        },
+        "date": 1797124228002,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 511971.42,
+            "range": "18811.10",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 511971.42\nmean: 517713.93\nstdev: 18811.10\ncv: 3.63%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 511971.42,
+            "range": "18811.10",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 511971.42\nmean: 517713.93\nstdev: 18811.10\ncv: 3.63%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 120413.83,
+            "range": "1174.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 120413.83\nmean: 120848.20\nstdev: 1174.89\ncv: 0.97%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1204138.33,
+            "range": "11748.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1204138.33\nmean: 1208481.97\nstdev: 11748.93\ncv: 0.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
