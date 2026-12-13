@@ -129,6 +129,28 @@ fn is_beat(request: &RaftRequest) -> bool {
 #[async_trait]
 impl RaftTransport for Beats {
     async fn send(&self, request: RaftRequest) -> Answer {
+        let diag_cache = is_beat(&request) && request.group.shard.kind == crate::ShardKind::Cache;
+        let diag_alone = request.beat.alone;
+        let diag_at = std::time::Instant::now();
+        let answer = self.send_inner(request).await;
+        if diag_cache {
+            tracing::info!(
+                took_us = diag_at.elapsed().as_micros() as u64,
+                alone = diag_alone,
+                ok = answer.is_ok(),
+                "diag3808 cache beat"
+            );
+        }
+        answer
+    }
+
+    async fn send_beats(&self, beats: Vec<RaftRequest>, wait: Duration) -> Vec<Answer> {
+        self.inner.send_beats(beats, wait).await
+    }
+}
+
+impl Beats {
+    async fn send_inner(&self, request: RaftRequest) -> Answer {
         // A heartbeat a read waits on is answered whenever its member
         // answers, not cut short by another group's answer in the batch.
         if !is_beat(&request) || request.beat.alone {
@@ -183,10 +205,6 @@ impl RaftTransport for Beats {
                 "the heartbeat was dropped before it was sent".into(),
             ))
         })
-    }
-
-    async fn send_beats(&self, beats: Vec<RaftRequest>, wait: Duration) -> Vec<Answer> {
-        self.inner.send_beats(beats, wait).await
     }
 }
 
