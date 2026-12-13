@@ -6799,7 +6799,9 @@ The control plane keeps `raft_floor` on each Raft shard's record, per stream
   again.
 - **Cache groups are reported too.** The control plane skips a shard it does
   not keep a floor for, a cache shard or one not on Raft, without failing the
-  batch.
+  batch. A stream shard keeps one whether it switched from the old engine or
+  started on Raft. One that started on Raft keeps it only from metadata level
+  62, so before that its re-form plans have no `next_offset` to read.
 - **It only rises within an epoch.** A report replaces the exact log id when
   its index is higher and its term is not lower. An equal or lower index
   changes nothing. A higher index at a lower term contradicts the held log
@@ -6818,8 +6820,10 @@ The control plane keeps `raft_floor` on each Raft shard's record, per stream
   the rest of the batch still applies. The answer is `raised`, the number of
   floors that moved.
 
-The floor is metadata level 38, and `next_offset` level 60. Below 60 the
-store leaves the reported next offset out, so the floor keeps none. Below
+The floor is metadata level 38, `next_offset` level 60, and the floor of a
+shard that started on Raft level 62. Below 60 the store leaves the reported
+next offset out, so the floor keeps none. Below 62 the store proposes the
+batch without `native_floor`, and every member skips such a shard's entry. Below
 38 every report is refused with 409,
 by the store and again by the leader that would append it. Nothing reads
 the floor yet: the re-form's refusal to run a first form for an incarnation
@@ -7015,6 +7019,9 @@ Why it is safe:
   standalone broker, and the same refusal applies, with the offset floor
   the broker's assignment carries as one more index the line must clear.
   The control plane checks only that the first index is above the floor.
+  The broker's assignment carries the floor because the assignment view
+  sends it. A plan made without it is refused as `FloorRaised` while the
+  control plane holds one.
 - A directory restored from before an earlier re-form plans an epoch the
   record already holds, for another copy, so the broker neither asks nor
   stops it. A start from that record's seed would be refused anyway: the

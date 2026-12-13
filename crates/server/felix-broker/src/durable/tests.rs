@@ -394,6 +394,12 @@ pub(crate) mod frames {
     /// [`filled`]'s records, re-formed: the base ends at offset 3, and the
     /// epoch from index 20 starts at offset 20 with one record, `c`.
     pub(crate) async fn reformed(dir: &std::path::Path) -> StreamLog {
+        reformed_losing(dir, None).await
+    }
+
+    /// [`reformed`], with the re-form recording that offsets from the base's
+    /// end up to `lost_end` were committed and lost.
+    pub(crate) async fn reformed_losing(dir: &std::path::Path, lost_end: Option<u64>) -> StreamLog {
         let frames = store(dir);
         let records = vec![
             record("a", RecordMark::None),
@@ -408,7 +414,8 @@ pub(crate) mod frames {
         drop(frames);
         let base_last = felix_storage::log::Index::new(2);
         let first = felix_storage::log::Index::new(20);
-        FrameStore::re_form_for_tests(dir, base_last, 3, first).expect("re-form");
+        FrameStore::re_form_lost_for_tests(dir, base_last, 3, first, None, lost_end)
+            .expect("re-form");
         let frames = store(dir);
         frames.open_epoch_for_tests(first).await.expect("epoch");
         frames
@@ -443,6 +450,23 @@ pub(crate) mod frames {
         );
         assert_eq!(log.skip_reason(1..2), felix_wire::SkipReason::Removed);
         assert_eq!(log.skip_reason(20..20), felix_wire::SkipReason::Removed);
+    }
+
+    /// **Offsets a re-form lost are reported lost**, the rest of its jump
+    /// skipped. The control plane saw offsets 3 to 9 committed, and the base
+    /// ends at 3: a reader passing over any of them is told acknowledged
+    /// records are gone, not only that a re-form moved past them.
+    #[tokio::test]
+    async fn a_run_over_a_reform_loss_is_lost_in_reform() {
+        let dir = tempdir().expect("dir");
+        let log = reformed_losing(dir.path(), Some(10)).await;
+        assert_eq!(log.skip_reason(3..20), felix_wire::SkipReason::LostInReform);
+        assert_eq!(log.skip_reason(9..10), felix_wire::SkipReason::LostInReform);
+        assert_eq!(
+            log.skip_reason(10..20),
+            felix_wire::SkipReason::SkippedByReform
+        );
+        assert_eq!(log.skip_reason(1..2), felix_wire::SkipReason::Removed);
     }
 
     #[tokio::test]

@@ -506,21 +506,23 @@ fn a_plan_for_another_incarnation_is_refused() {
     assert_eq!(a.group_epoch(), 1);
 }
 
-/// A lost range ends at or above the base's end: below it, the range would
-/// start before the base's next offset, and a copy refuses the file.
+/// A lost range may end below the base's end index: an entry without a
+/// record takes no offset, so a base that ends at index 41 can end its
+/// offsets at 40 (the offset switch's marker is one such entry).
 #[test]
-fn a_lost_range_ending_below_the_bases_end_is_refused() {
+fn a_lost_range_ending_below_the_bases_end_index_is_kept() {
     let mut a = assignment();
     let mut low = base(Some((40, 0, 5)), 45);
     low.lost_end = Some(40);
-    assert!(matches!(
-        a.start_reformed_epoch(0, &BTreeSet::new(), Some(40), low, copies(&[("a", 11)])),
-        Err(ReformWriteError::BaseBehind(_))
-    ));
-    let mut ok = base(Some((40, 0, 5)), 45);
-    ok.lost_end = Some(41);
-    a.start_reformed_epoch(0, &BTreeSet::new(), Some(40), ok, copies(&[("a", 11)]))
-        .expect("at the base's end");
+    a.start_reformed_epoch(0, &BTreeSet::new(), Some(40), low, copies(&[("a", 11)]))
+        .expect("offsets lag the indexes");
+    assert_eq!(
+        a.raft_bases
+            .as_ref()
+            .and_then(|b| b.bases.last())
+            .and_then(|b| b.lost_end),
+        Some(40)
+    );
 }
 
 /// A start whose base begins its offsets at `first_offset`, past a floor

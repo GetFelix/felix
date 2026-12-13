@@ -771,6 +771,7 @@ fn commands() -> Vec<MetaCommand> {
             mark_formed: true,
             vouched_voters: true,
             note_leader: true,
+            native_floor: true,
         },
         MetaCommand::SealShard {
             key: shard_key(),

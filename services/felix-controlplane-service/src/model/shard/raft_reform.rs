@@ -462,15 +462,9 @@ impl ShardAssignment {
                 "its lost range ends past its first offset",
             ));
         }
-        if base.lost_end.is_some_and(|end| {
-            end < base
-                .base_last
-                .map_or(0, |last| last.index.saturating_add(1))
-        }) {
-            return Err(ReformWriteError::BaseBehind(
-                "its lost range ends below the base's end",
-            ));
-        }
+        // No lower bound from the base: its end is an index, and an entry
+        // without a record takes no offset, so the base's next offset can
+        // sit below it. A copy clamps the range to its own log.
         bases.push(base);
         self.placed = Some(placed);
         self.raft_bases = Some(RaftBases {

@@ -15,6 +15,7 @@ const EPOCH: EpochStart = EpochStart {
         index: Index::new(20),
         offset: 20,
     },
+    lost_end: None,
 };
 
 /// The copy as a re-form's start leaves it: its base, and the purged id
@@ -75,16 +76,55 @@ fn an_epoch_starts_past_its_base_and_reopens_the_same() {
 }
 
 /// The offsets between the base's end and the epoch's first entry are the
-/// re-form's gap, and only those.
+/// re-form's gap, and only those. Up to the epoch's lost end they were lost,
+/// and a run that holds any of them is reported lost.
 #[test]
-fn a_run_crosses_the_reform_gap_only_where_it_overlaps_it() {
+fn a_run_in_the_reform_jump_says_whether_it_was_lost() {
     let dir = new_dir();
     let log = started(dir.path());
-    assert!(log.crosses_reform_gap(BASE_END + 1..20));
-    assert!(log.crosses_reform_gap(5..BASE_END + 2));
-    assert!(log.crosses_reform_gap(19..21));
-    assert!(!log.crosses_reform_gap(0..BASE_END + 1));
-    assert!(!log.crosses_reform_gap(20..25));
+    let skipped = Some(ReformSkip::Skipped);
+    assert_eq!(log.reform_skip(BASE_END + 1..20), skipped);
+    assert_eq!(log.reform_skip(5..BASE_END + 2), skipped);
+    assert_eq!(log.reform_skip(19..21), skipped);
+    assert_eq!(log.reform_skip(0..BASE_END + 1), None);
+    assert_eq!(log.reform_skip(20..25), None);
+    drop(log);
+
+    // Offsets 8 to 11 were committed and lost; 12 to 19 are padding.
+    let lost = EpochStart {
+        lost_end: Some(12),
+        ..EPOCH
+    };
+    let log = FrameLog::open(
+        dir.path(),
+        LABEL,
+        config(),
+        lost.first,
+        Some(lost.first.index.prev().expect("past zero")),
+        &[lost],
+    )
+    .expect("reopen");
+    assert_eq!(log.reform_skip(BASE_END + 1..20), Some(ReformSkip::Lost));
+    assert_eq!(log.reform_skip(11..12), Some(ReformSkip::Lost));
+    assert_eq!(log.reform_skip(12..20), skipped);
+    assert_eq!(log.reform_skip(0..BASE_END + 1), None);
+
+    // An end past the jump is read as the jump's end.
+    let past = EpochStart {
+        lost_end: Some(40),
+        ..EPOCH
+    };
+    let log = FrameLog::open(
+        dir.path(),
+        LABEL,
+        config(),
+        past.first,
+        Some(past.first.index.prev().expect("past zero")),
+        &[past],
+    )
+    .expect("reopen");
+    assert_eq!(log.reform_skip(19..20), Some(ReformSkip::Lost));
+    assert_eq!(log.reform_skip(20..25), None);
 }
 
 #[test]
@@ -160,6 +200,7 @@ fn an_epoch_over_an_empty_base_replaces_the_empty_segment() {
             index: Index::new(9),
             offset: 9,
         },
+        lost_end: None,
     };
     let mut log = FrameLog::open(
         dir.path(),
@@ -235,6 +276,7 @@ fn a_crash_at_each_step_of_an_epoch_over_an_empty_segment_reopens() {
             index: Index::new(9),
             offset: 9,
         },
+        lost_end: None,
     };
     let open =
         |dir: &Path| FrameLog::open(dir, LABEL, config(), start, Some(Index::new(8)), &[epoch]);
@@ -396,6 +438,7 @@ fn offsets_are_exact_across_an_uneven_epoch_jump() {
             index: Index::new(20),
             offset: 12,
         },
+        lost_end: None,
     };
     let open = || {
         FrameLog::open(

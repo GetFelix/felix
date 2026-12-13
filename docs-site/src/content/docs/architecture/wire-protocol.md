@@ -963,9 +963,10 @@ A reader accepts a code it does not know and reports it as `unknown`, never as
 `removed`, which would hide a loss. Refusing the frame would end every
 subscription when a later release adds a reason. A new code needs no flag bit,
 because the byte is always there and the layout does not change. When one count covers runs of two reasons, the batch carries the
-more serious one. Today a broker reports a whole re-form jump as
-`skipped_by_reform`: it does not yet know where in the jump the lost range
-ends, so it never sends `lost_in_reform`.
+more serious one. The broker reads where a re-form's lost range ends from
+the epoch's record, and reports the rest of the jump as `skipped_by_reform`.
+A re-form that recorded no end reports its whole jump as
+`skipped_by_reform`, so treat both re-form reasons as a possible loss.
 
 With `0x2000` (`FLAG_EVENT_BATCH_PUBLISHER`), the principal that published the
 batch follows the offset fields, as a `u8` length and its bytes, before

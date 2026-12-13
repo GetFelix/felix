@@ -81,6 +81,12 @@ fn notes_leader(floor: u16, carried: bool) -> bool {
     carried || floor >= crate::store::raft::RAFT_LEADER_LEVEL
 }
 
+/// Whether a floor entry keeps the floor of a shard that started on Raft:
+/// carried by the entry, or the join floor is at the level that knows it.
+fn keeps_native_floor(floor: u16, carried: bool) -> bool {
+    carried || floor >= crate::store::raft::RAFT_NATIVE_FLOOR_LEVEL
+}
+
 /// The set holds an entry applies: the unformed hold as
 /// [`holds_unformed`] decides, and the formed group's hold (#2905)
 /// once the join floor is at the level that knows it. The target counter
@@ -465,6 +471,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             mark_formed,
             vouched_voters,
             note_leader,
+            native_floor,
         } => Ok(MetaResponse::Count {
             count: u64::from(
                 store
@@ -475,6 +482,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                             mark_formed: holds_unformed(hooks.join_floor(), mark_formed),
                             vouched_voters: vouches_voters(hooks.join_floor(), vouched_voters),
                             note_leader: notes_leader(hooks.join_floor(), note_leader),
+                            native_floor: keeps_native_floor(hooks.join_floor(), native_floor),
                         },
                     )
                     .await,
