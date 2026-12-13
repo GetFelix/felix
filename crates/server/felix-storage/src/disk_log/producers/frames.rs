@@ -12,7 +12,7 @@ use super::{
     store_forgotten,
 };
 use crate::log::{AppendRecord, BatchPiece, LogRecord, Offset, ProducerBatch, RecordMark};
-use crate::segment::frame::unpack_records;
+use crate::segment::frame::packed_payloads;
 
 pub(crate) struct FrameProducers {
     dir: PathBuf,
@@ -70,12 +70,8 @@ impl FrameProducers {
                 RecordMark::Batch(batch) if batch.sequenced => {
                     // The frame check refuses a body that does not unpack,
                     // before anything is observed.
-                    match unpack_records(&record.payload, batch.count) {
-                        Ok(packed) => digests.extend(
-                            packed
-                                .iter()
-                                .map(|record| crate::log::record_digest(&record.payload)),
-                        ),
+                    match packed_payloads(&record.payload, batch.count) {
+                        Ok(payloads) => digests.extend(payloads.map(crate::log::record_digest)),
                         Err(_) => digests.push(0),
                     }
                 }

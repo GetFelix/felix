@@ -470,6 +470,33 @@ pub fn pack_records(records: &[FrameRecord]) -> Bytes {
     packed.finish().1
 }
 
+/// The payloads of the `count` records `body` packs, in order, as slices
+/// of it: no copy and no allocation. An error for a body
+/// [`check_packed`] refuses.
+#[cfg(feature = "raft")]
+pub fn packed_payloads(
+    body: &[u8],
+    count: u32,
+) -> Result<impl Iterator<Item = &[u8]>, &'static str> {
+    check_packed(body, count)?;
+    let mut at = 0usize;
+    Ok((0..count).map(move |_| {
+        let rest = &body[at..];
+        let word = read_u32(rest, 0);
+        let body_len = (word & RECORD_LEN_MASK) as usize;
+        let headers_len = read_u32(rest, 4) as usize;
+        let start = at + FRAME_RECORD_HEADER_LEN as usize;
+        let end = start + body_len;
+        let payload_end = if word & RECORD_PUBLISHER != 0 {
+            end - 1 - usize::from(body[end - 1])
+        } else {
+            end
+        };
+        at = end;
+        &body[start + headers_len..payload_end]
+    }))
+}
+
 /// Why `body` is not `count` packed records a frame may hold, without
 /// copying or allocating: it walks the record headers only. The checks are
 /// [`decode_records`]' and [`check_frame`]'s per record.
@@ -666,13 +693,42 @@ impl WriteFrame for FrameRef<'_> {
 }
 
 /// What a frame carries after its header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum FrameBody {
     /// The records of a data, commit or cache frame, at least one.
     Records(Vec<FrameRecord>),
+    /// Several records with the bytes they are slices of, laid out as the
+    /// frame holds them ([`PackedRecords`]). A decoded frame of more than
+    /// one record keeps them, so an entry of them reads back as one buffer
+    /// without packing it again. Equal to [`Self::Records`] of the same
+    /// records.
+    Packed {
+        records: Vec<FrameRecord>,
+        bytes: Bytes,
+    },
     /// The one body of a frame that holds no record, possibly empty.
     Opaque(Bytes),
 }
+
+impl FrameBody {
+    fn records(&self) -> Option<&[FrameRecord]> {
+        match self {
+            Self::Records(records) | Self::Packed { records, .. } => Some(records),
+            Self::Opaque(_) => None,
+        }
+    }
+}
+
+impl PartialEq for FrameBody {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Opaque(a), Self::Opaque(b)) => a == b,
+            _ => self.records().is_some() && self.records() == other.records(),
+        }
+    }
+}
+
+impl Eq for FrameBody {}
 
 /// One Raft entry as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -693,10 +749,9 @@ pub struct Frame {
 impl Frame {
     /// Records in the frame: the offsets it holds.
     pub fn count(&self) -> u32 {
-        match &self.body {
-            FrameBody::Records(records) => records.len() as u32,
-            FrameBody::Opaque(_) => 0,
-        }
+        self.body
+            .records()
+            .map_or(0, |records| records.len() as u32)
     }
 
     /// One past the frame's last offset, or `None` when that is past
@@ -706,10 +761,7 @@ impl Frame {
     }
 
     pub fn records(&self) -> &[FrameRecord] {
-        match &self.body {
-            FrameBody::Records(records) => records,
-            FrameBody::Opaque(_) => &[],
-        }
+        self.body.records().unwrap_or(&[])
     }
 
     /// The records at `offset` and after. Empty when `offset` is at or past
@@ -725,7 +777,7 @@ impl Frame {
     fn body_len(&self) -> u64 {
         match &self.body {
             FrameBody::Records(records) => records.iter().map(FrameRecord::encoded_len).sum(),
-            FrameBody::Opaque(body) => body.len() as u64,
+            FrameBody::Opaque(body) | FrameBody::Packed { bytes: body, .. } => body.len() as u64,
         }
     }
 
@@ -737,10 +789,10 @@ impl Frame {
     /// Why this frame cannot be written, if it cannot: a body its kind does
     /// not hold, a record that does not fit, or a frame over the limit.
     pub fn check(&self) -> Result<(), &'static str> {
-        let records = match &self.body {
-            FrameBody::Records(records) => Some(records.iter().map(FrameRecord::borrowed)),
-            FrameBody::Opaque(_) => None,
-        };
+        let records = self
+            .body
+            .records()
+            .map(|records| records.iter().map(FrameRecord::borrowed));
         check_frame(self.kind, records, self.end_offset(), self.encoded_len())
     }
 }
@@ -871,7 +923,9 @@ pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
                     encode_record(out, position as u32, record.borrowed());
                 }
             }
-            FrameBody::Opaque(body) => out.extend_from_slice(body),
+            FrameBody::Opaque(body) | FrameBody::Packed { bytes: body, .. } => {
+                out.extend_from_slice(body)
+            }
         },
     )
 }
@@ -1041,7 +1095,15 @@ pub fn decode_frame_after(header: FrameHeader, buf: &[u8]) -> DecodeResult<Frame
     // One copy for the whole body; records are slices of it.
     let body = Bytes::copy_from_slice(body);
     let body = if header.kind.holds_records() {
-        FrameBody::Records(decode_records(&body, header.count)?)
+        let records = decode_records(&body, header.count)?;
+        if records.len() > 1 {
+            FrameBody::Packed {
+                records,
+                bytes: body,
+            }
+        } else {
+            FrameBody::Records(records)
+        }
     } else {
         FrameBody::Opaque(body)
     };

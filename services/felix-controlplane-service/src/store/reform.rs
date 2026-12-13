@@ -106,6 +106,17 @@ impl ReformPlans {
         id
     }
 
+    /// The fleet finalized `raft_batch_entries` since some plan was made.
+    /// A plan made before cannot settle or apply by index after it: a leader
+    /// may already have put many records in one entry.
+    fn batches_finalized(&self) {
+        for plan in self.plans.lock().iter_mut() {
+            for shard in &mut plan.shards {
+                shard.batches_finalized = true;
+            }
+        }
+    }
+
     pub(crate) fn view(&self, id: &str, now: Instant) -> Option<ReformPlanView> {
         let mut plans = self.plans.lock();
         let plan = plans.iter_mut().find(|p| p.id == id)?;
@@ -465,8 +476,9 @@ struct ShardSurvey {
     asked_brokers: BTreeSet<String>,
     /// The fleet finalized `raft_reform_offsets` when the plan was made.
     offsets_finalized: bool,
-    /// The fleet finalized `raft_batch_entries` when the plan was made, so
-    /// the shard's log may hold offsets far above their indexes.
+    /// The fleet finalized `raft_batch_entries` when the plan was made or
+    /// at any request since, so the shard's log may hold offsets far above
+    /// their indexes.
     batches_finalized: bool,
     /// Brokers whose answer this round says they have
     /// `raft_reform_offsets`.
@@ -694,6 +706,14 @@ pub(crate) async fn answer(
     request: ReformRequest,
 ) -> StoreResult<ReformReply> {
     let now = Instant::now();
+    // Every request can settle or apply a plan, so each reads the gate
+    // again: one made before the fleet finalized batch entries must not
+    // settle by index after it.
+    let enabled = store.enabled_fleet_features().await?;
+    let batches = enabled.contains(BATCHES);
+    if batches {
+        plans.batches_finalized();
+    }
     let reply = match request {
         ReformRequest::Create { scope, restore } => {
             if let Some(reason) = restore.as_ref().and_then(ReformRestore::refused) {
@@ -701,12 +721,11 @@ pub(crate) async fn answer(
             }
             let shards = in_scope(store.list_shard_assignments().await?, &scope);
             let dead = store.dead_nodes().await?;
-            // Read once at creation: finalizing is one-way, so the write
-            // that checks it again never finds it withdrawn. Which brokers
-            // have the feature comes from their answers
+            // Finalizing is one-way, so the write that checks the offsets
+            // gate again never finds it withdrawn. Which brokers have the
+            // feature comes from their answers
             // ([`ShardSurvey::planned_record`]).
-            let enabled = store.enabled_fleet_features().await?;
-            let (offsets, batches) = (enabled.contains(OFFSETS), enabled.contains(BATCHES));
+            let offsets = enabled.contains(OFFSETS);
             ReformReply::Created {
                 plan_id: plans.create(scope, restore, &shards, &dead, offsets, batches, now),
             }

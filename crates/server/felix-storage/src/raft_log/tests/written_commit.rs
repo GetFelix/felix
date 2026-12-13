@@ -733,3 +733,47 @@ fn appends_racing_syncs_raise_flushed_in_order() {
             .expect("flushed never fell");
     });
 }
+
+/// **A batch entry reserves its offsets, not only its index.** One entry
+/// of many records takes many offsets, and a re-form bounds its first
+/// offset by the reservation, so a raise covers the entry's last offset
+/// plus [`reserved::STEP`]. An open raises a reservation that covers the
+/// entries on disk by index but not in offsets.
+#[tokio::test]
+async fn a_batch_entry_reserves_its_offsets_not_only_its_index() {
+    const RECORDS: u64 = 5000;
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append(
+        &mut raft,
+        vec![blank(1, 0), normal(1, 1, &format!("batch:{RECORDS}"))],
+    )
+    .await
+    .expect("append");
+    let held = reserved::load_reservation(dir.path())
+        .expect("load")
+        .expect("reserved");
+    assert_eq!(held.index, Index::new(1 + reserved::STEP));
+    assert!(
+        held.next_offset >= RECORDS + reserved::STEP,
+        "the raise covers the entry's offsets: {held:?}"
+    );
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    // Past the entry by index, short of it in offsets.
+    let short = reserved::Reservation {
+        index: Index::new(1 + reserved::STEP),
+        next_offset: RECORDS / 2,
+    };
+    reserved::store(dir.path(), short).expect("store");
+    let raft = open_frames(&dir);
+    let held = reserved::load_reservation(dir.path())
+        .expect("load")
+        .expect("reserved");
+    assert!(
+        held.next_offset >= RECORDS + reserved::STEP,
+        "the open raises it over the entry's offsets: {held:?}"
+    );
+    raft.frame_store().close().await.expect("close");
+}

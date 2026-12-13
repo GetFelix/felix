@@ -350,9 +350,13 @@ offset: a copy's report carries the offset after its last entry
 or, for the purged id, from `raft-purged`. A broker that predates them
 leaves them out, and the plan reads the index after the entry instead,
 an upper bound while an entry holds at most one record. A
-group of one re-formed by its broker, and a standalone broker, keep the
-first offset at the first index: the broker cannot tell whether the control
-plane has finalized the gate.
+group of one re-formed by its broker, and a standalone broker, cannot tell
+from `raft_reform_offsets`, a baseline feature, whether the control plane
+finalized it. A clustered one plans in offsets once its fleet finalized
+`raft_batch_entries`, which needs it. Otherwise the plan keeps the first
+offset at the first index unless an offset bound from the copy is higher,
+which only a copy that held batch entries has; the epoch then starts above
+it.
 
 `FelixRaftReform` checks this rule with the offset switch on (`OffsetsGate`,
 the `FelixRaftReformMarkerKept` configurations): the gap takes no offset,

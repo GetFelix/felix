@@ -69,10 +69,11 @@ pub(crate) fn frame_from_record(
     let (kind, holds_record) = kind_of(&record, index)?;
     let switched = stamp(rule, kind);
     let body = match record.mark {
-        RecordMark::Batch(batch) => FrameBody::Records(
-            unpack_records(&record.payload, batch.count)
+        RecordMark::Batch(batch) => FrameBody::Packed {
+            records: unpack_records(&record.payload, batch.count)
                 .map_err(|why| invalid(format!("entry {index}: {why}")))?,
-        ),
+            bytes: record.payload,
+        },
         _ if holds_record => one(record),
         _ => FrameBody::Opaque(record.payload),
     };
@@ -282,9 +283,10 @@ pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
     let (index, base, generation) = (frame.index, frame.base_offset, frame.generation);
     let switched = frame.switched;
     let (producer, records) = match (frame.kind, frame.body) {
-        (FrameKind::Data { producer }, FrameBody::Records(records)) if records.len() > 1 => {
-            (producer, records)
-        }
+        (
+            FrameKind::Data { producer },
+            FrameBody::Records(records) | FrameBody::Packed { records, .. },
+        ) if records.len() > 1 => (producer, records),
         (kind, body) => {
             let frame = Frame {
                 kind,
@@ -330,6 +332,36 @@ pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
         .collect()
 }
 
+/// A batch entry's frame as one record: the packed records in `bytes`,
+/// which `records` are slices of, under the frame's producer.
+fn batch_record(
+    producer: Option<ProducerTag>,
+    records: &[FrameRecord],
+    bytes: Bytes,
+    index: Index,
+    offset: Offset,
+    generation: u64,
+) -> io::Result<LogRecord> {
+    let count = u32::try_from(records.len())
+        .map_err(|_| invalid(format!("the frame at index {index} holds too many records")))?;
+    let batch = EntryBatch {
+        count,
+        sequenced: producer.is_some(),
+        producer_id: producer.map_or(0, |tag| tag.producer_id),
+        sequence: producer.map_or(0, |tag| tag.first_sequence),
+    };
+    Ok(LogRecord {
+        offset,
+        timestamp_micros: records.first().map_or(0, |record| record.timestamp_micros),
+        checksum: 0,
+        payload: bytes,
+        mark: RecordMark::Batch(batch),
+        publisher: None,
+        headers: None,
+        generation,
+    })
+}
+
 /// A command's frame as the record [`EntryCodec::decode_data`] reads.
 fn record_of(
     kind: FrameKind,
@@ -348,27 +380,13 @@ fn record_of(
         }
         // Only a batch entry writes a data frame of several records: a
         // batch stored as an entry per record is a frame per record.
+        (FrameKind::Data { producer }, FrameBody::Packed { records, bytes }) => {
+            return batch_record(producer, &records, bytes, index, offset, generation);
+        }
+        // Only a frame built by hand holds several records unpacked.
         (FrameKind::Data { producer }, FrameBody::Records(records)) if records.len() > 1 => {
-            let count = u32::try_from(records.len()).map_err(|_| {
-                invalid(format!("the frame at index {index} holds too many records"))
-            })?;
-            let batch = EntryBatch {
-                count,
-                sequenced: producer.is_some(),
-                producer_id: producer.map_or(0, |tag| tag.producer_id),
-                sequence: producer.map_or(0, |tag| tag.first_sequence),
-            };
-            let timestamp_micros = records[0].timestamp_micros;
-            return Ok(LogRecord {
-                offset,
-                timestamp_micros,
-                checksum: 0,
-                payload: pack_records(&records),
-                mark: RecordMark::Batch(batch),
-                publisher: None,
-                headers: None,
-                generation,
-            });
+            let bytes = pack_records(&records);
+            return batch_record(producer, &records, bytes, index, offset, generation);
         }
         (kind, FrameBody::Records(mut records)) if records.len() == 1 => {
             let mark = match kind {

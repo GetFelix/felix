@@ -370,6 +370,12 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                 let last = current.last.map(|last| last.index.get());
                 let last_offset = current.next_offset.map(|end| end.saturating_sub(1));
                 let mut base = new_base(&view);
+                // The plan takes offset bounds above the first index only
+                // for a copy that held batch entries, and then this must too.
+                let offsets = a.offsets
+                    || base
+                        .first_offset
+                        .is_some_and(|first| first > base.first_index);
                 if restored {
                     let mut given = bases
                         .iter()
@@ -377,7 +383,7 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                         .chain(a.floor)
                         .chain(last)
                         .max();
-                    if a.offsets {
+                    if offsets {
                         given = given
                             .max(bases.iter().map(EpochBase::first_offset).max())
                             .max(a.next_offset.map(|end| end.saturating_sub(1)))
@@ -388,7 +394,7 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                         restored_first(base.first_index, given, now).map_err(refuse)?;
                     // Without the offset bounds offsets start at the first
                     // index, as in every such plan.
-                    base.first_offset = match (a.offsets, base.first_offset) {
+                    base.first_offset = match (offsets, base.first_offset) {
                         (true, Some(first)) => {
                             Some(restored_first(first, given, now).map_err(refuse)?)
                         }

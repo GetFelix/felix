@@ -80,6 +80,11 @@ async fn written_copy(copies: &CopyRoot, dir: &Path, count: u64) -> u64 {
 /// A copy holding `count` synced records whose saved commit covers only the
 /// first `saved`, as a commit saved at most once a second leaves it.
 async fn written_copy_saved(copies: &CopyRoot, dir: &Path, count: u64, saved: u64) -> u64 {
+    written_copy_of(copies, dir, count, saved, "x").await
+}
+
+/// [`written_copy_saved`], every entry holding `data`.
+async fn written_copy_of(copies: &CopyRoot, dir: &Path, count: u64, saved: u64, data: &str) -> u64 {
     let opened = copies
         .open_copy(SHARD, dir, LABEL, config())
         .await
@@ -92,7 +97,7 @@ async fn written_copy_saved(copies: &CopyRoot, dir: &Path, count: u64, saved: u6
     .expect("a Raft log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
-    let entries: Vec<_> = (0..count).map(|index| normal(1, index, "x")).collect();
+    let entries: Vec<_> = (0..count).map(|index| normal(1, index, data)).collect();
     append(&mut log, &entries)
         .await
         .expect("append")
@@ -115,6 +120,12 @@ async fn written_copy_saved(copies: &CopyRoot, dir: &Path, count: u64, saved: u6
 }
 
 async fn reform(copies: &CopyRoot, dir: &Path) -> io::Result<Aloned> {
+    reform_planning(copies, dir, false).await
+}
+
+/// [`reform`], with `offsets` as the broker passes it: whether it knows the
+/// fleet plans re-forms in offsets.
+async fn reform_planning(copies: &CopyRoot, dir: &Path, offsets: bool) -> io::Result<Aloned> {
     let spacing = config().index_spacing_bytes;
     let dir_owned = dir.to_path_buf();
     let read = move |probes: &BTreeSet<u64>, epoch: u64| {
@@ -137,7 +148,7 @@ async fn reform(copies: &CopyRoot, dir: &Path) -> io::Result<Aloned> {
             record: &LocalRecord,
             floor: None,
             next_offset: None,
-            offsets: false,
+            offsets,
         })
         .await
 }
@@ -196,6 +207,48 @@ async fn crashed_saved(count: u64, saved: u64) -> (Root, PathBuf) {
     relaxed_crash(&root, 2);
     root.witness_current_id();
     (root, dir)
+}
+
+/// Two batch entries of 600,000 records: their offsets run past the
+/// reservation's [`STEP`](crate::raft_log::reserved::STEP) above their
+/// indexes, where an index bound stops covering them.
+const BATCH: u64 = 600_000;
+
+/// **A group of one that held batch entries re-forms past their offsets**,
+/// whether or not its broker knows the fleet plans re-forms in offsets: a
+/// standalone broker and one that has not heard from the control plane
+/// pass `offsets: false`. Its first offset clears every offset the crashed
+/// run gave out and every one it reserved, and the copy opens on it.
+#[tokio::test]
+async fn a_group_of_one_with_batch_entries_re_forms_past_their_offsets() {
+    for offsets in [false, true] {
+        let root = Root::new();
+        run_state::begin(root.path(), true, None, boot(1), || false, || [9; 16]).expect("begin");
+        let dir = root.shard_dir();
+        written_copy_of(&root.open(), &dir, 2, 2, &format!("batch:{BATCH}")).await;
+        relaxed_crash(&root, 2);
+        root.witness_current_id();
+        let copies = root.open();
+        let done = reform_planning(&copies, &dir, offsets)
+            .await
+            .expect("re-form");
+        assert_eq!(done, Aloned::Reformed { epoch: 1 }, "offsets {offsets}");
+        let base = crate::raft_copy::epoch_file::load(&dir)
+            .expect("epoch")
+            .expect("an epoch file")
+            .bases[0];
+        let given = 2 * BATCH;
+        assert!(
+            base.first_offset() >= given + crate::raft_log::reserved::STEP,
+            "offsets {offsets}: the epoch starts past every offset reserved, at {}",
+            base.first_offset()
+        );
+        let opened = copies
+            .open_copy(SHARD, &dir, LABEL, config())
+            .await
+            .expect("open");
+        opened.log.close().await.expect("close");
+    }
 }
 
 #[tokio::test]

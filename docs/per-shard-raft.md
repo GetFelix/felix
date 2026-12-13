@@ -4028,11 +4028,12 @@ no end for an entry fails with an error.
   (version 3), and a learner pulling a re-formed group's base is told the
   first entry's offset and rule (base answer 10). A re-form's gap still
   reserves one offset for every index a lost tail could have held, marker
-  or not: counting fewer could give out an acknowledged offset again. The
-  epoch also starts no lower than its first index: no entry takes more
-  than one offset, so no lost tail below that index held an offset at or
-  past it, however far blanks left the base's offsets behind its indexes
-  (`frame_log::gap_end_offset`).
+  or not: counting fewer could give out an acknowledged offset again. Such
+  a base, written before the control plane kept first offsets, also starts
+  the epoch no lower than its first index: it predates batch entries, so no
+  entry took more than one offset and no lost tail below that index held
+  an offset at or past it, however far blanks left the base's offsets
+  behind its indexes (`frame_log::gap_end_offset`).
 - **Conditional writes.** A conditional batch expects the log id of the
   entry its offset follows, read from the leader's log
   (`propose::expected_last`), since an offset no longer names an index.
@@ -4081,12 +4082,30 @@ Every build that has the tag applies both shapes, and old entries in a log
 apply as they always did. The feature needs `raft_snapshot_offsets` and
 `raft_reform_offsets` finalized first: once an entry can take several
 offsets, an offset can sit far above its index, and a re-form that started
-an epoch's offsets at its first index would hand out offsets again. For the
-same reason, once `raft_batch_entries` is finalized the control plane
-blocks a re-form plan for a shard where a broker it asked did not answer
-that it plans in offsets (a broker rolled back to an older build), instead
-of planning by index. It is not part of the broker's baseline: a broker
-waits for the control plane to finalize it.
+an epoch's offsets at its first index would hand out offsets again. It is
+not part of the broker's baseline: a broker waits for the control plane to
+finalize it.
+
+**No re-form plans a batch entry's offsets by index.** Each path that
+plans a re-form takes the first offset from the offset bounds once batch
+entries can be in the log:
+
+- **The control plane's survey.** Once `raft_batch_entries` is finalized, a
+  shard where a broker it asked did not answer that it plans in offsets (a
+  broker rolled back to an older build) is blocked instead of planned. Every
+  request reads the gate again, so a plan made just before the gate was
+  finalized blocks the same way when it settles or applies after it.
+- **A group of one, in a cluster or standalone.** Its broker plans by
+  itself, in offsets once it knows the fleet finalized batch entries.
+  Until then, and always on a standalone broker, the plan keeps the first
+  offset at the first index unless an offset bound from its copy is higher.
+  Only a copy that held batch entries has one, and the epoch then starts
+  above it.
+- **The reservation.** `raft-reserved` covers a batch entry's offsets:
+  each raise goes `STEP` offsets past the end of the entry that needs it,
+  and an open raises it over the entries on disk in offsets as well as
+  indexes. So a relaxed crash that takes counted batch entries still
+  leaves a bound above every offset they were given.
 
 > **Tests:** `raft::tests::batch_entries::a_finalized_fleet_writes_a_publish_as_one_entry`,
 > `raft::tests::batch_entries::an_unfinalized_fleet_writes_an_entry_per_record`,
@@ -4095,7 +4114,14 @@ waits for the control plane to finalize it.
 > `raft::tests::idempotent::a_batch_entry_is_held_whole_and_its_resend_answered`,
 > `raft::tests::propose::a_batch_entry_is_one_command_only_where_it_may_be`,
 > `raft::wire::tests::a_batch_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build`
-> and `store::reform::tests::finalized_batch_entries_block_a_plan_that_is_not_in_offsets`.
+> `raft::tests::batch_entries::a_read_from_inside_a_batch_entry_starts_at_its_offset`,
+> `raft::tests::batch_entries::a_member_with_the_gate_shut_applies_batch_entries_and_proposes_per_record`,
+> `raft::tests::batch_entries::a_batch_entry_cut_by_a_leader_change_is_lost_whole_and_resent_whole`,
+> `raft::tests::batch_entries::a_snapshot_ending_at_a_batch_entry_installs_at_its_end_offset`,
+> `raft_log::tests::written_commit::a_batch_entry_reserves_its_offsets_not_only_its_index`,
+> `raft_copy::tests::alone::a_group_of_one_with_batch_entries_re_forms_past_their_offsets`,
+> `store::reform::tests::finalized_batch_entries_block_a_plan_that_is_not_in_offsets`
+> and `store::reform::tests::a_plan_made_before_batch_entries_are_finalized_does_not_settle_by_index`.
 
 ### Reads
 

@@ -455,3 +455,38 @@ fn finalized_batch_entries_block_a_plan_that_is_not_in_offsets() {
     let (state, reason) = planned(&["a", "b", "c"]);
     assert_eq!(state, "reform", "{reason:?}");
 }
+
+/// **A plan made before batch entries were finalized does not settle by
+/// index after it.** A request that finds the gate finalized marks every
+/// open plan, so the rest of the survey blocks where an answer is not in
+/// offsets, as a plan made after the gate does.
+#[test]
+fn a_plan_made_before_batch_entries_are_finalized_does_not_settle_by_index() {
+    let plans = ReformPlans::default();
+    let now = Instant::now();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard()],
+        &BTreeSet::new(),
+        true,
+        false,
+        now,
+    );
+    let answer_as = |node: &str, offsets: bool| {
+        for survey in plans.surveys_for(node, now) {
+            let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+            if offsets {
+                answer.features = set(&[OFFSETS]);
+            }
+            plans.record(node, vec![answer], now);
+        }
+    };
+    answer_as("a", true);
+    answer_as("b", true);
+    plans.batches_finalized();
+    answer_as("c", false);
+    let shard = plans.view(&id, now).expect("plan").shards[0].clone();
+    assert_eq!(shard.state, "blocked", "{:?}", shard.reason);
+    assert!(shard.reason.expect("why").contains("raft_batch_entries"));
+}

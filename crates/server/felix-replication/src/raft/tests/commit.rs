@@ -114,20 +114,29 @@ pub(super) async fn led_batched() -> Led {
 
 /// [`led_batched`] with the batch-entry gate read from `batches`.
 pub(super) async fn led_batched_when(batches: Arc<AtomicBool>) -> Led {
-    led_gated(timers(), true, Some(batches)).await
+    led_batched_by(|_| Arc::clone(&batches)).await
+}
+
+/// Each broker's batch-entry gate, by name.
+type BatchGate<'a> = dyn Fn(&str) -> Arc<AtomicBool> + 'a;
+
+/// [`led_batched`] with each broker's gate read from its own flag.
+pub(super) async fn led_batched_by(gate: impl Fn(&str) -> Arc<AtomicBool>) -> Led {
+    led_gated(timers(), true, Some(&gate)).await
 }
 
 async fn led_switched_when(timers: RuntimeConfig, switched: bool) -> Led {
     led_gated(timers, switched, None).await
 }
 
-async fn led_gated(timers: RuntimeConfig, switched: bool, batches: Option<Arc<AtomicBool>>) -> Led {
+async fn led_gated(timers: RuntimeConfig, switched: bool, batches: Option<&BatchGate<'_>>) -> Led {
     let (mut cluster, hosts) = hosted_with(timers);
-    for runtime in cluster.runtimes() {
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
         if switched {
             runtime.carry_snapshot_offsets_when(|| true);
         }
-        if let Some(batches) = batches.clone() {
+        if let Some(batches) = batches.map(|gate| gate(broker)) {
             runtime.propose_batch_entries_when(move || batches.load(Ordering::Acquire));
         }
     }
