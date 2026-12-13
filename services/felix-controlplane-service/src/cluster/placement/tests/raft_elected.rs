@@ -182,6 +182,7 @@ fn the_higher_term_report_wins() {
         index: term * 10,
         term,
         voters: None,
+        next_offset: None,
     };
     let (older, newer) = (floor(4), floor(5));
     let elected = other_than(&fewest_choice(&nodes));
@@ -257,6 +258,7 @@ fn repeated_passes_do_not_flap() {
                     index: 60,
                     term: 5,
                     voters: None,
+                    next_offset: None,
                 },
             );
         }

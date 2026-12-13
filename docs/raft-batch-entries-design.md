@@ -7,7 +7,34 @@ re-form epoch's start past its base. `RaftLog` runs over a storage trait
 (`raft_log::store`) with two stores, the record log and a frame store
 (`raft_log::frame_store`) that has its own group commit, vote and commit
 id. Every stream and cache group opens on the frame store; only the control
-plane's metadata log stays on the record log (#3567).
+plane's metadata log stays on the record log (#3567). Of step 5, a
+leader's floor report carries its next offset and the control plane keeps
+the highest one (`raft_floor.next_offset`, metadata level 60). From
+metadata level 62 that holds for a shard that started on Raft as well as for
+one that switched. Below 62 a shard that started on Raft keeps no floor, so its re-form
+plans record no lost range and a loss reads as skipped by re-form.
+`raft-reserved` and `raft-epoch` are at version 2 with their offsets, and a
+re-form records its base's first offset and lost range end (metadata level
+61). A copy starts a re-formed epoch at the first offset its base records,
+and once the fleet finalizes `raft_reform_offsets` a control-plane re-form
+takes that offset from the offset bounds (see "The fleet gate for offset
+bounds"). The re-form survey reports each copy's next offset and the
+offset after each probed entry, so the plan reads the base's and each
+copy's next offset from the log. A leader's propose task caps the offset
+rate with the token bucket below. Groups of one and abandons still start
+their offsets at the first index.
+
+Step 6's wire is built: the `u8 skip_reason` in the 0.8 event batch layout
+and `skipped_reason` on group records, surfaced by every client. The broker
+reports a run that overlaps a re-form's gap (the frame log's
+`[base next offset, epoch first offset)`) as skipped by re-form, and every
+other run as removed. A run inside the epoch's lost range,
+`[base next offset, lost_end)` with `lost_end` read from the copy's
+`raft-epoch`, is lost in re-form instead (`FrameLog::reform_skip`), and the
+broker logs the first such run once per log. A run that holds both a removal and a re-form gap carries the more
+serious reason; the split across two batches described below is not built. Cache watch
+changes carry no skip count to attach a reason to, so they gain none here: a
+watch's offsets are sparse by design, and a count on its changes is not built.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -97,7 +124,9 @@ The whole batch lands or none of it does, so the publisher hears one answer.
 
 **A batch is at most one append.** The cap is `MAX_APPEND_BYTES`
 (32 MiB) less framing, as for one record now. A larger publish is refused
-with `TooLarge` before it takes an index. Splitting it into several entries
+with `TooLarge` before it takes an index. A batch is also at most 2^21
+records, the offset bucket's capacity, and one with more is refused with
+`TooManyRecords` (see "The restore time line moves to offsets"). Splitting it into several entries
 would bring back the cuts this design removes. The cap is decided for 0.8;
 seek cost inside a large frame and the replication delay a large entry puts
 on small ones are measured later and may lower it.
@@ -264,8 +293,75 @@ epoch-0 death after the election. The broader
 `FelixRaftReformBatchKept{TwoReforms,OldKept}` configs and their NoEarlier
 twins stay unregistered: none finished in six hours.
 
-Three places outside `vouch.rs` fold the two numbers into one today and must
-split them: `offset_floor` and `request`'s planned floor in
+**The fleet gate for offset bounds.** An epoch's first offset is only
+safe below its first index if every member of the group starts the epoch
+there. A broker that predates it derives the start from the first index
+(the gap padding), and one on an older binary may drop the base's offsets
+and write a version 1 `raft-epoch`. Its members would then disagree on
+every offset of the epoch, and `BasesDiffer` would not notice, because it
+matches bases by log id. Metadata level 61 covers only the control plane's
+members.
+
+The gate is the fleet feature `raft_reform_offsets`. A broker reports it
+once it starts an epoch at its base's recorded first offset and reports its
+reservations' offsets in the survey. It is in the 0.8 baseline, so the
+control plane refuses a broker that lacks it, and finalizing it needs level
+61, so a finalized fleet has both. Until it is finalized:
+
+- a re-form plan sets its first offset to its first index, which every
+  broker derives by itself, so the old padding still decides;
+- the control plane refuses to write a base whose first offset differs
+  from its first index (`OffsetsNotFinalized`). It reads the gate from its
+  own replicated state in the same apply as the write, so every member
+  decides alike;
+- an abandon records its offsets only when every member is at level 61,
+  and its first offset is its first index (the time line) either way.
+
+Finalizing skips brokers that are down, and one of them can still be
+running an older build. If its network comes back it can answer a survey
+and start the epoch from its first index. A broker rolled back after
+finalizing is in the same spot: registration refuses it, but a refused
+registration leaves its old node record, feature included, and it still
+answers surveys. So each survey answer lists the features of the build
+that sent it, and a plan uses the offset bounds only when every broker it
+asks, the placed ones not declared dead, answered with the feature. An
+answer without the list, from a build that predates it, counts as lacking
+it. Otherwise the plan keeps the first index. The post-stop compare reads
+the stop answers the same way: if a broker was rolled back between the
+survey and the stop, the plan either starts at the first index or differs
+from the one applied, and then nothing is written.
+
+Once it is finalized and every asked broker answered with it, the plan takes the
+highest of the offset column below, and the write checks that the first
+offset reaches the floor's next offset and every earlier epoch's first
+offset. The survey reports the base's next offset and each copy's next
+offset: a copy's report carries the offset after its last entry
+(`next_offset`) and after each probed entry (`ends`), read from the frames
+or, for the purged id, from `raft-purged`. A broker that predates them
+leaves them out, and the plan reads the index after the entry instead,
+an upper bound while an entry holds at most one record. A
+group of one re-formed by its broker, and a standalone broker, keep the
+first offset at the first index: the broker cannot tell whether the control
+plane has finalized the gate.
+
+`FelixRaftReform` checks this rule with the offset switch on (`OffsetsGate`,
+the `FelixRaftReformMarkerKept` configurations): the gap takes no offset,
+the epoch can start below where the padding would put it, and no offset is
+given out twice. Without the reservations among the bounds, TLC finds one
+that is. The model has no trims and no restore, so the carried trim floor
+and the restore line are not among its bounds; `FelixRaftRestoreRepeated`
+checks the line in offsets.
+
+The gap padding that remains (`gap_end_offset`) only applies to a base
+that records no first offset, so a base written before level 61 still
+opens.
+
+Three places outside `vouch.rs` folded the two numbers into one. The
+abandon bound now adds the floor's next offset and earlier first offsets
+when it records offsets. The alone-cluster plan carries the floor's next
+offset beside its index floor. The planned floor stays an index check, and
+the write holds the first offset to the floor's next offset itself. The
+three were `offset_floor` and `request`'s planned floor in
 `felix-broker-service` `shards/raft/alone_cluster.rs`, and the abandon bound
 (`floor.index.max(floor.offset_floor)`) in `felix-controlplane-service`
 `model/shard/raft_reform/abandon.rs`.
@@ -282,27 +378,47 @@ restated in offsets, and the rate is enforced instead of assumed:
   millisecond on a monotonic clock, up to a capacity of 2^21 offsets
   (256 ms of the allowance). That is the smallest power of two above one
   maximum entry, so a full bucket takes the largest batch without debt, and
-  it keeps `B` below 2^22. A publish takes its record count. A publish may take the bucket into debt by up to one
-  entry, so a batch that is large but within the cap is never refused for
-  its size; every later publish waits until the bucket is positive again.
+  it keeps `B` below 2^22. A drain of publishes takes its record count. It
+  goes once the bucket is positive and holds all of it past the debt
+  allowance `DEBT` (2^12, the most records one drain of several batches
+  holds), so it leaves the bucket at most `DEBT` short. A batch that is
+  large but within the cap is never refused for its size: it waits for the
+  bucket to cover it. The code is `felix-replication`
+  `raft/offset_bucket.rs`.
+- **No proposal holds more records than the bucket.** Empty records cost
+  the wire 4 bytes each, so one 16 MiB frame can carry about 4.19 million
+  of them, twice the capacity. A take that large would leave the bucket
+  far deeper in debt than a new leader pays back. So a batch of more than
+  2^21 records (`MAX_BATCH_RECORDS`) is refused with `TooManyRecords`
+  before it is queued (`within_records` in `raft/propose.rs`), and the
+  publish worker stops merging publishes into one proposal at the same
+  count. The client gets `invalid_request` (`fatal`) and nothing is
+  written. That makes the model's `MaxBatch - Debt <= Capacity` a fact of
+  the code.
 - **Only at propose, never in the log append.** Blanks, membership changes,
   trims, group writes and the commits that ride on heartbeats take no
   offsets and never wait on the bucket, so the cap cannot stall a leader's
   own entries or an election.
 - **The burst.** Over any span of `t` ms a shard gives out at most
-  `2^13 * t` offsets plus a burst `B`: the bucket's capacity (2^21), one
-  entry's worth (32 MiB over the smallest record frame, 20 bytes: 1,677,721)
-  and, for each relaxed re-form in the span, up to `STEP` (2^20,
-  `raft_log/reserved.rs`) offsets it skips between the last counted entry
-  and the reservation it starts from. With no re-form, `B` is 3,774,873
-  offsets, under 2^22.
-- **A new leader's bucket starts in debt by one maximum entry.** A publish
-  may leave the bucket in debt by up to one entry, and a new leader cannot
-  know how much its predecessor owed. Starting at minus one maximum entry
-  means it pays back the most that can be owed before it proposes, so a
-  leader change, a power cut or a restore adds nothing to `B`. An empty
-  bucket would forgive the debt and add up to one entry at every leader
-  change (`FelixRaftRestoreRepeatedBatchStartsEmpty.cfg`).
+  `2^13 * t` offsets plus a burst `B`: the bucket's capacity (2^21), the
+  debt allowance (2^12) and, for each relaxed re-form in the span, up to
+  `STEP` (2^20, `raft_log/reserved.rs`) offsets it skips between the last
+  counted entry and the reservation it starts from. The bound used below
+  takes one largest entry's worth (32 MiB over the smallest record frame,
+  20 bytes: 1,677,721) in place of the allowance, so with no re-form `B` is
+  at most 3,774,873 offsets, under 2^22.
+- **A new leader's bucket starts in debt by `DEBT`.** A take may leave the
+  bucket that far short, and a new leader cannot know how much its
+  predecessor owed. Starting at minus `DEBT` means it pays back the most
+  that can be owed before it proposes, so a leader change, a power cut or a
+  restore adds nothing to `B`. An empty bucket would forgive the debt and
+  add it at every leader change
+  (`FelixRaftRestoreRepeatedBatchStartsEmpty.cfg`). The allowance is small
+  on purpose: a debt of one largest entry would hold every new leader's
+  first publish back about 205 ms. `FelixRaftRestoreRepeated`'s `Debt`
+  checks the smaller allowance (`...BatchSkewBucketDebt.cfg`), and
+  `...DebtUnchecked.cfg`, which lets a large entry go on any positive
+  bucket, breaks `BucketFloor`.
 - **What absorbs the burst is the restore spacing, not the gap.** Each
   restored epoch starts at the line plus its gap, so between two restores
   with the same gap it cancels. The per-restore check does the work: a

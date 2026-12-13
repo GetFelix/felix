@@ -896,6 +896,7 @@ async fn finish<E>(
             trim: None,
             ring_applied: applied.take(),
             skipped_before: at.skipped_before,
+            skip_reason: felix_wire::SkipReason::Removed,
             gap: false,
             gap_end: None,
             blanks: 0,

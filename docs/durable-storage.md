@@ -1923,9 +1923,9 @@ stopped. It records the restore in `relaxed-crash-id` as well as rotating
 the id, and each group then re-forms from its restored copy with its next
 epoch on the backup-point restore's time line: 2^14 offsets per
 millisecond of the broker's clock, plus 2^40. That is above every offset
-given out since the copy was taken, as long as a shard averaged at most
-2^13 offsets per millisecond since its last restore and the clock has not
-gone back. What it loses is what was acknowledged after the copy.
+given out since the copy was taken: a leader gives out at most 2^13
+offsets per millisecond plus a bounded burst, which it enforces when it
+proposes, and the clock must not have gone back. What it loses is what was acknowledged after the copy.
 
 The tool writes `restore-pending` before it starts and removes it once the
 evidence and the new id are on disk. A start that finds it refuses, naming

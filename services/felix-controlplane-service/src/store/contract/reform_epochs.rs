@@ -20,7 +20,11 @@ pub(crate) async fn run_reform_epoch_contract(store: Arc<dyn ControlPlaneStore>)
     .await;
 }
 
-fn start(shard: &ShardAssignment, expected_epoch: u64, first_index: u64) -> ReformEpochStart {
+pub(crate) fn start(
+    shard: &ShardAssignment,
+    expected_epoch: u64,
+    first_index: u64,
+) -> ReformEpochStart {
     ReformEpochStart {
         incarnation: shard.incarnation,
         expected_epoch,
@@ -32,6 +36,8 @@ fn start(shard: &ShardAssignment, expected_epoch: u64, first_index: u64) -> Refo
                 term: 1,
             }),
             first_index,
+            first_offset: None,
+            lost_end: None,
         },
         voters: [("broker-x".to_string(), 41)].into(),
         dead: Default::default(),

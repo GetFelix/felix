@@ -46,6 +46,7 @@ fn event(payload: &'static str) -> Event {
         payload: Bytes::from_static(payload.as_bytes()),
         offset: None,
         skipped_before: 0,
+        skip_reason: felix_client::SkipReason::Removed,
         publisher: None,
         timestamp_micros: None,
         headers: None,

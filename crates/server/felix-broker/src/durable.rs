@@ -456,6 +456,9 @@ impl DurableStorage {
 #[derive(Debug, Clone)]
 pub struct StreamLog {
     log: Backend,
+    /// Set once a reader was told of a re-form loss, which is logged once.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    reported_loss: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -484,6 +487,7 @@ impl StreamLog {
     /// divergence — is the same work on either, so it is the same type.
     pub fn from_log(log: DiskLog) -> Self {
         Self {
+            reported_loss: Arc::default(),
             log: Backend::Disk(log),
         }
     }
@@ -492,6 +496,7 @@ impl StreamLog {
     #[cfg(feature = "raft")]
     pub fn from_frames(frames: FrameStore) -> Self {
         Self {
+            reported_loss: Arc::default(),
             log: Backend::Frames(frames),
         }
     }
@@ -1180,6 +1185,40 @@ impl StreamLog {
         }
     }
 
+    /// Why a reader passing over the offsets `run` gets none of them: lost
+    /// in a re-form when any lies in the range its epoch records as lost,
+    /// else skipped by it when any lies in its jump, else a removal. A run
+    /// that holds more than one kind reports the more serious.
+    #[cfg_attr(not(feature = "raft"), allow(unused_variables))]
+    pub fn skip_reason(&self, run: std::ops::Range<Offset>) -> felix_wire::SkipReason {
+        match &self.log {
+            Backend::Disk(_) => felix_wire::SkipReason::Removed,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => {
+                use felix_storage::raft_log::frame_log::ReformSkip;
+                match frames.reform_skip(run.clone()).filter(|_| !run.is_empty()) {
+                    Some(ReformSkip::Lost) => {
+                        // Acknowledged records are gone; say so once per log.
+                        if !self
+                            .reported_loss
+                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            tracing::warn!(
+                                from = run.start,
+                                to = run.end,
+                                "a reader passed offsets a re-form lost: they were committed, \
+                                 and the copy the group re-formed from did not hold them"
+                            );
+                        }
+                        felix_wire::SkipReason::LostInReform
+                    }
+                    Some(ReformSkip::Skipped) => felix_wire::SkipReason::SkippedByReform,
+                    None => felix_wire::SkipReason::Removed,
+                }
+            }
+        }
+    }
+
     /// [`BrokerError::CursorTooOld`] for a read from `requested`, below
     /// `oldest`, with the headers of the trim that set the floor when one
     /// did.
@@ -1307,4 +1346,4 @@ fn read_error(err: felix_storage::StorageError) -> BrokerError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

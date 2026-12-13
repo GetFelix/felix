@@ -286,3 +286,81 @@ async fn retention_passes_what_a_trim_hides() {
         .expect("cut");
     assert_eq!(cut, Some(below.get()));
 }
+
+/// Records 0..10, the marker at 10, then five trims to 0, then records at
+/// indexes 16..21. Past the marker the trims take no offset, so offsets
+/// run behind indexes.
+async fn past_the_marker(store: &FrameStore) {
+    put(store, 0, 10).await;
+    append_marks(store, 10, std::iter::once(RecordMark::OffsetRule)).await;
+    append_marks(store, 11, (0..5).map(|_| RecordMark::Trim { floor: 0 })).await;
+    put(store, 16, 5).await;
+    let end = store
+        .next_offset_after(Index::new(20))
+        .expect("read")
+        .expect("held");
+    assert!(end < 21, "offsets run behind indexes: {end}");
+}
+
+/// **Past the marker a trim applies once its index is committed.** Its
+/// offset runs behind its index, so an offset below the commit says
+/// nothing about whether a later leader can still cut it.
+#[tokio::test]
+async fn a_trim_past_the_marker_waits_for_its_index_to_commit() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    past_the_marker(&store).await;
+    trim(&store, 21, 13).await;
+    RaftStore::sync(&store).await.expect("sync");
+    store
+        .save_committed(Index::new(18), 1)
+        .await
+        .expect("commit");
+    assert_eq!(store.readable_base(), 0, "the trim at 21 is not committed");
+    assert_eq!(store.pending_trim_floor(), Some(13));
+
+    store
+        .save_committed(Index::new(21), 1)
+        .await
+        .expect("commit");
+    assert_eq!(store.readable_base(), 13);
+    let applied = store.head_trim().expect("a trim applies");
+    assert_eq!((applied.offset, applied.floor), (21, 13));
+}
+
+/// **Past the marker a cut drops the trims at and above its index and
+/// keeps those below**, before and after a reopen.
+#[tokio::test]
+async fn a_cut_past_the_marker_drops_trims_by_index() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    past_the_marker(&store).await;
+    trim(&store, 21, 6).await;
+    put(&store, 22, 1).await;
+    trim(&store, 23, 13).await;
+    assert_eq!(store.pending_trim_floor(), Some(13));
+    RaftStore::truncate(&store, Index::new(23))
+        .await
+        .expect("truncate");
+    assert_eq!(
+        store.pending_trim_floor(),
+        Some(6),
+        "the trim at 23 was cut"
+    );
+    put(&store, 23, 3).await;
+    store
+        .save_committed(Index::new(25), 1)
+        .await
+        .expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+    assert_eq!(store.readable_base(), 6);
+    store.close().await.expect("close");
+
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    store
+        .save_committed(Index::new(25), 1)
+        .await
+        .expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+    assert_eq!(store.readable_base(), 6, "after a reopen");
+}

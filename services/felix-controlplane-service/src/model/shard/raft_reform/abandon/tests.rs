@@ -40,6 +40,7 @@ fn stranded() -> ShardAssignment {
         epoch: 0,
         index: 40,
         term: 2,
+        next_offset: None,
     });
     shard.start_raft_ordered();
     shard
@@ -53,6 +54,7 @@ fn start(shard: &ShardAssignment) -> AbandonEpochStart {
         leader: "b".to_string(),
         planned_at_millis: 1_800_000_000_000,
         offset_gap: DEFAULT_OFFSET_GAP,
+        offsets: false,
     }
 }
 
@@ -317,5 +319,35 @@ fn an_abandon_asked_at_another_generation_or_incarnation_is_refused() {
     assert_eq!(
         shard.abandon_epoch(&onto_dead, &set(&["a"])),
         Err(AbandonError::LeaderDead("a".to_string()))
+    );
+}
+
+/// With the offsets field the new base records its first offset and that
+/// every committed offset was lost, and the line must clear the floor's
+/// next offset as well as its index. Without it the base is as before.
+#[test]
+fn an_abandon_with_offsets_records_them_and_clears_the_next_offset() {
+    let mut shard = stranded();
+    shard.raft_floor.as_mut().unwrap().next_offset = Some(37);
+    let mut at = start(&shard);
+    let line = RESTORE_OFFSETS_PER_MILLI * at.planned_at_millis + DEFAULT_OFFSET_GAP;
+
+    let plain = shard.abandon_epoch(&at, &set(&["a"])).expect("abandon");
+    let base = plain.raft_bases.as_ref().unwrap().bases[0];
+    assert_eq!((base.first_offset, base.lost_end), (None, None));
+
+    at.offsets = true;
+    let next = shard.abandon_epoch(&at, &set(&["a"])).expect("abandon");
+    let base = next.raft_bases.as_ref().unwrap().bases[0];
+    assert_eq!(base.first_offset, Some(line));
+    assert_eq!(base.lost_end, Some(37));
+
+    // A next offset the line does not clear by a full gap refuses, though
+    // the index floor is far below it.
+    let given = line - MIN_OFFSET_GAP;
+    shard.raft_floor.as_mut().unwrap().next_offset = Some(given + 1);
+    assert_eq!(
+        shard.abandon_epoch(&at, &set(&["a"])),
+        Err(AbandonError::LineBehind { line, given })
     );
 }

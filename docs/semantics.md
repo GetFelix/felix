@@ -304,7 +304,7 @@ The old owner stops taking writes, closes the shard and says so on its next
 heartbeat, and only then is the new owner named, which starts empty. Two
 brokers never take writes for the shard at once, during a drain, an
 operator move or a change of region or role. A move costs about one
-heartbeat interval, during which publishes are held as below. A write still
+heartbeat interval, during which publishes are refused as below. A write still
 unanswered two seconds after the old owner closed is refused rather than
 acknowledged, though it may already have reached the old owner's
 subscribers, so sent again it can reach a subscriber twice.
@@ -314,12 +314,12 @@ subscribers, so sent again it can reach a subscriber twice.
 
 What follows is what a client sees when an in-memory shard changes owner.
 
-- **A publish is held, not refused.** One that arrives between the release
-  and the new owner taking over waits until the broker's routes show the new owner, then goes
-  there. It is refused as `shard_unavailable` / `moving`, not written, only
-  past `FELIX_SHARD_MOVE_HOLD_MS` or `FELIX_SHARD_MOVE_HOLD_MAX`. Consumer-group
-  operations are held and then redirected to the new owner, which
-  `Client`'s group calls (and the Python, TypeScript, C and C# clients') follow.
+- **A publish in the gap is refused and retried.** One that arrives between
+  the release and the new owner taking over is refused as `shard_unavailable`
+  / `moving` with nothing written. Once the routes name the new owner, the
+  client's retry goes there. Consumer-group operations are redirected to the new owner
+  once it is named, which `Client`'s group calls (and the Python, TypeScript,
+  C and C# clients') follow.
 - **Subscriptions follow.** The old owner ends each after the writes in
   flight have fanned out, and sends `shard_moved` naming the new owner. A
   `Client` subscription resumes there at the new owner's tail.

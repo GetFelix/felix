@@ -705,7 +705,9 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
     // A restarted broker's new Raft term opens with an entry that holds no
     // record, at the end of the log. It is never delivered, so `Latest` joins
     // before it: a client reading history up to `live_offset - 1` stops at the
-    // last event instead of waiting.
+    // last event instead of waiting. Before the offset-rule marker commits,
+    // that entry takes an offset; after it, none. The marker is proposed on a
+    // leader's tick, so which rule the restart sees depends on timing.
     let last_record_tail = base + TOTAL as u64;
     drop(resumed);
     drop(client2);
@@ -793,9 +795,11 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
         .await??
         .expect("the next event");
     let offset = event.offset.expect("offset");
+    // Whatever the rule, the skip count covers exactly the gap.
     let blanks = offset - last_record_tail;
-    assert!(blanks >= 1, "the new term's entry takes an offset");
     assert_eq!(event.skipped_before, blanks);
+    // The reason crossed the wire: generation starts are removals, not a loss.
+    assert_eq!(event.skip_reason, felix_client::SkipReason::Removed);
     let previous = latest.start_offset().expect("start") - 1;
     assert_eq!(
         offset - previous - 1 - event.skipped_before,

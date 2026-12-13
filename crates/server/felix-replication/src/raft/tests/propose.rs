@@ -149,6 +149,19 @@ async fn a_drain_wakes_the_publish_task_once() {
     let member = cluster.runtime(&leader.broker).group(&shard(0));
     let member = member.expect("group");
     let gate = Arc::clone(&member.gate);
+    // A new leader's first publish waits on its offset bucket, which is a
+    // poll of its own; one publish first pays that debt.
+    let warm = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"warm"], AckAt::Flushed))
+        .await;
+    assert!(warm.is_ok(), "{warm:?}");
+    let committed = committed + 1;
+    cluster.committed_everywhere(0, committed).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let polled_before = gate.polls.load(Relaxed);
+    let writes_before = status(&cluster, &leader).client_writes;
     let held = hold_group_thread(&member).await;
 
     let queued: Vec<_> = (0..16)
@@ -181,8 +194,12 @@ async fn a_drain_wakes_the_publish_task_once() {
             break;
         }
     }
-    assert_eq!(status(&cluster, &leader).client_writes, 1);
-    assert_eq!(gate.polls.load(Relaxed), 1, "polls of the publish task");
+    assert_eq!(status(&cluster, &leader).client_writes, writes_before + 1);
+    assert_eq!(
+        gate.polls.load(Relaxed) - polled_before,
+        1,
+        "polls of the publish task"
+    );
     cluster.stop().await;
 }
 
@@ -793,6 +810,38 @@ fn a_record_no_append_can_carry_is_refused_before_the_log() {
         split_cache(expire(MAX_RECORD_BYTES + 1)).err(),
         Some(CommitError::TooLarge { .. })
     ));
+}
+
+/// A batch of more records than the offset bucket holds is refused before
+/// it is queued: each record takes an offset, and a take past the capacity
+/// would leave the bucket deeper in debt than a new leader pays back. Empty
+/// records make such a batch small enough for one wire frame.
+#[test]
+fn a_batch_of_more_records_than_the_bucket_holds_is_refused() {
+    use super::super::offset_bucket::{CAPACITY, DEBT};
+    use super::super::propose::{MAX_BATCH_RECORDS, within_records};
+    assert_eq!(MAX_BATCH_RECORDS as u64, CAPACITY);
+    let empty = |count: usize| {
+        let mut batch = batch(&[], AckAt::Flushed);
+        batch.records = vec![
+            Record {
+                timestamp_micros: 1,
+                payload: Bytes::new(),
+                headers: None,
+            };
+            count
+        ];
+        batch
+    };
+    for count in [MAX_BATCH_RECORDS + 1, (CAPACITY + DEBT + 1) as usize] {
+        let refused = split(empty(count)).err();
+        assert!(
+            matches!(refused, Some(CommitError::TooManyRecords { records, max }) if records == count && max == MAX_BATCH_RECORDS),
+            "{count}: {refused:?}"
+        );
+    }
+    assert!(within_records(MAX_BATCH_RECORDS).is_ok());
+    assert!(split(empty(DRAIN_RECORDS + 1)).is_ok());
 }
 
 /// Takes as long as a message's records take on a 1 Gbit/s link.
@@ -1780,4 +1829,24 @@ async fn an_applied_write_ends_where_the_machine_says() {
             last: ends,
         })
     );
+}
+
+/// **A new leader's first publish waits on its offset bucket**, which
+/// starts in debt by what a predecessor may have left unpaid. Started
+/// empty, a leader change would forgive that debt and add it to the burst
+/// the restore time line has to cover.
+#[tokio::test]
+async fn a_new_leaders_first_publish_waits_on_its_offset_bucket() {
+    let (mut cluster, leader, engine, _) = led().await;
+    let member = cluster.runtime(&leader.broker).group(&shard(0));
+    let member = member.expect("group");
+    assert_eq!(member.offsets_paced(), 0);
+    let written = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"one"], AckAt::Flushed))
+        .await;
+    assert!(written.is_ok(), "{written:?}");
+    assert!(member.offsets_paced() >= 1);
+    cluster.stop().await;
 }

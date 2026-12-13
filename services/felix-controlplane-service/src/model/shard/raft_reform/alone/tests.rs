@@ -63,6 +63,7 @@ fn alone() -> ShardAssignment {
             epoch: 0,
             index: 40,
             term: 5,
+            next_offset: None,
         }),
         raft_formed: None,
         raft_voters: None,
@@ -87,6 +88,7 @@ fn facts() -> AloneFacts {
     AloneFacts {
         replication_factor: Some(1),
         declared_dead: false,
+        offsets: false,
     }
 }
 
@@ -98,6 +100,8 @@ fn base(first_index: u64) -> RaftEpochBase {
             term: 5,
         }),
         first_index,
+        first_offset: None,
+        lost_end: None,
     }
 }
 

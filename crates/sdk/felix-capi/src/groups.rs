@@ -63,6 +63,10 @@ pub struct FelixGroupRecord {
     /// When the broker appended the record, in microseconds since the Unix
     /// epoch, by the clock of the broker that led the shard.
     pub timestamp_micros: u64,
+    /// Why the `skipped_before` offsets hold nothing: a `FELIX_SKIP_*` code,
+    /// `FELIX_SKIP_REMOVED` when nothing was skipped. Last, so the fields
+    /// before it keep their offsets.
+    pub skipped_reason: crate::event::FelixSkipReason,
 }
 
 /// Called once when `felix_client_group_poll` finishes.
@@ -245,6 +249,7 @@ pub(crate) fn record_row(record: &GroupRecord) -> FelixGroupRecord {
         publisher_len: publisher.map_or(0, str::len),
         has_timestamp: record.timestamp_micros.is_some(),
         timestamp_micros: record.timestamp_micros.unwrap_or(0),
+        skipped_reason: record.skipped_reason.unwrap_or_default().code(),
     }
 }
 
@@ -1155,6 +1160,7 @@ fn claim(offset: u64, attempts: u32) -> GroupRecord {
         payload: Bytes::new(),
         attempts,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,

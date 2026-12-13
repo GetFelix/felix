@@ -164,7 +164,10 @@ impl Machine {
             // the group entries above it again.
             ShardKind::Stream => {
                 let carried = StreamSnapshot::decode(&data)?;
-                snapshot_end = state.last_applied.map(|id| carried.end_after(id.index));
+                snapshot_end = state
+                    .last_applied
+                    .map(|id| carried.end_after(id.index))
+                    .transpose()?;
                 snapshot_rule = carried.switched;
                 let mut groups = ShardGroups::default();
                 groups.reset(carried.groups);
@@ -177,7 +180,7 @@ impl Machine {
             }
         };
         let applied = state.last_applied.as_ref().map(point);
-        let end = applied_end(log, applied, snapshot_end)?;
+        let end = applied_end(log, applied, snapshot_end, kind)?;
         let switched = match (log.filter(|_| matches!(kind, ShardKind::Stream)), applied) {
             (Some(log), Some(at)) => log
                 .switched_after(at.index)
@@ -249,20 +252,27 @@ impl Machine {
 /// snapshot's end: that comes from the stream snapshot, `snapshot_end`, or
 /// for a cache shard from the index. A log that holds the entry and cannot
 /// read it fails the open: resuming at a guessed offset would set this
-/// member apart.
-fn applied_end(
+/// member apart. So does a stream with neither: the snapshot it applied
+/// from always gives one.
+pub(super) fn applied_end(
     log: Option<&FrameStore>,
     applied: Option<LogPoint>,
     snapshot_end: Option<u64>,
+    kind: ShardKind,
 ) -> io::Result<u64> {
     let Some(at) = applied else { return Ok(0) };
     let held = match log {
         Some(log) => log.next_offset_after(at.index).map_err(io::Error::other)?,
         None => None,
     };
-    Ok(held
-        .or(snapshot_end)
-        .unwrap_or_else(|| commit::end_without_marker(at.index)))
+    match (held.or(snapshot_end), kind) {
+        (Some(end), _) => Ok(end),
+        (None, ShardKind::Cache) => Ok(commit::end_without_marker(at.index)),
+        (None, ShardKind::Stream) => Err(invalid(format!(
+            "a stream applied through entry {} has no end in its log or snapshot",
+            at.index
+        ))),
+    }
 }
 
 /// The next offset a stream snapshot at the entry `index` ending at `end`
@@ -580,7 +590,9 @@ pub(crate) fn base_snapshot(
 /// stored snapshot of the copy in `dir` with every entry after it through
 /// `base` applied, and `voters` as the membership, held at `gap_end`. The
 /// log must end at `base`. Every voter holds the same base, so every voter
-/// folds the same state whatever snapshot it starts from.
+/// folds the same state whatever snapshot it starts from. The gap's end
+/// comes with the epoch's first offset as its base records it, `None` to
+/// derive it from the base.
 ///
 /// A stored snapshot past `base` is refused: it holds entries the re-form
 /// drops. The one exception is this fold itself, stored by a start that
@@ -591,7 +603,7 @@ pub(crate) async fn gap_snapshot(
     kind: ShardKind,
     voters: &std::collections::BTreeSet<super::types::MemberId>,
     base: Option<LogPoint>,
-    gap_end: LogPoint,
+    (gap_end, first_offset): (LogPoint, Option<u64>),
     carry_offsets: bool,
 ) -> io::Result<StoredSnapshot> {
     let label = dir.display().to_string();
@@ -629,7 +641,16 @@ pub(crate) async fn gap_snapshot(
         None => 0,
     };
     let data = stored.map(|stored| stored.data).unwrap_or_default();
-    let data = fold_through(log, kind, data, from, base, gap_end, carry_offsets).await?;
+    let data = fold_through(
+        log,
+        kind,
+        data,
+        from,
+        base,
+        (gap_end, first_offset),
+        carry_offsets,
+    )
+    .await?;
     Ok(StoredSnapshot { last, meta, data })
 }
 
@@ -650,7 +671,16 @@ pub(crate) async fn gap_snapshot_in(
         felix_storage::raft_log::FrameStoreConfig::from(config),
     )
     .map_err(io::Error::other)?;
-    let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end, carry_offsets).await;
+    let folded = gap_snapshot(
+        dir,
+        &log,
+        kind,
+        voters,
+        base,
+        (gap_end, None),
+        carry_offsets,
+    )
+    .await;
     log.close().await.map_err(io::Error::other)?;
     folded
 }
@@ -663,7 +693,7 @@ async fn fold_through(
     data: Bytes,
     from: u64,
     base: Option<LogPoint>,
-    gap_end: LogPoint,
+    (gap_end, first_offset): (LogPoint, Option<u64>),
     carry_offsets: bool,
 ) -> io::Result<Bytes> {
     let applied = from > 0;
@@ -712,7 +742,7 @@ async fn fold_through(
     if let Some(mut cache) = cache {
         return cpu(move || cache.cut().snapshot()).await;
     }
-    let end = gap_end_offset(log, base, gap_end)?;
+    let end = gap_end_offset(log, base, gap_end, first_offset)?;
     // The gap carries the base's rule over, as the re-form's purged id does.
     let switched = log
         .epoch_switched(base.map(|base| base.index))
@@ -746,11 +776,17 @@ async fn fold_through(
 }
 
 /// The offset after a re-form's gap: where the epoch's first entry starts,
-/// as the frame log derives it from the base's end. A member that installs
-/// the gap snapshot and one that keeps the base must agree on it.
-fn gap_end_offset(log: &FrameStore, base: Option<LogPoint>, gap_end: LogPoint) -> io::Result<u64> {
+/// the first offset its base records or, without one, as the frame log
+/// derives it from the base's end. A member that installs the gap snapshot
+/// and one that keeps the base must agree on it.
+fn gap_end_offset(
+    log: &FrameStore,
+    base: Option<LogPoint>,
+    gap_end: LogPoint,
+    first_offset: Option<u64>,
+) -> io::Result<u64> {
     let base = base.map(|base| base.index);
-    log.epoch_first_offset(base, gap_end.index.next())
+    log.epoch_first_offset(base, gap_end.index.next(), first_offset)
         .map_err(io::Error::other)?
         .ok_or_else(|| {
             invalid(format!(
@@ -1497,10 +1533,17 @@ impl Machine {
                     }
                     .encode();
                 }
-                debug_assert!(next_offset.is_some() || !switched, "FLSW carries its end");
-                let base = meta.last_log_id.map_or(0, |id| {
-                    next_offset.unwrap_or_else(|| commit::end_without_marker(Index::new(id.index)))
-                });
+                let base = match (meta.last_log_id, next_offset) {
+                    (None, _) => 0,
+                    (Some(_), Some(end)) => end,
+                    (Some(id), None) if switched => {
+                        return Err(invalid(format!(
+                            "a stream snapshot at entry {} is past the offset-rule marker and carries no end",
+                            id.index
+                        )));
+                    }
+                    (Some(id), None) => commit::end_without_marker(Index::new(id.index)),
+                };
                 installed_end = Some(base);
                 installed_rule = switched;
                 log.remember_forgotten_cuts(base, cuts)
@@ -1534,8 +1577,19 @@ impl Machine {
         let applied = meta.last_log_id.as_ref().map(point);
         // A stream snapshot's end is the one it carries, as the forgotten
         // cuts' base above is. A cache shard's offsets are its indexes.
-        let end = installed_end
-            .unwrap_or_else(|| applied.map_or(0, |at| commit::end_without_marker(at.index)));
+        let end = match (installed_end, applied) {
+            (Some(end), _) => end,
+            (None, None) => 0,
+            // Only a cache shard gets here, and its offsets are its indexes:
+            // past the marker that no longer holds.
+            (None, Some(at)) if self.commits.switched() => {
+                return Err(invalid(format!(
+                    "a snapshot through entry {} is past the offset-rule marker and carries no end",
+                    at.index
+                )));
+            }
+            (None, Some(at)) => commit::end_without_marker(at.index),
+        };
         // By index: past the marker, entries that hold no record take no
         // offset, so a snapshot can be ahead at the same end.
         if applied.map(|at| at.index) > self.commits.applied().map(|at| at.index) {

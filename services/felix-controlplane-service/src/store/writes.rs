@@ -20,10 +20,10 @@ use crate::store::raft::command::{CHAIN_END_LEVEL, MetaCommand, MetaResponse};
 use crate::store::raft::{
     ABANDON_EPOCH_LEVEL, ASSERTION_CUTOFF_LEVEL, AUDIT_LEVEL, DECLARE_DEAD_LEVEL,
     DELETED_NAMES_LEVEL, FIRST_FORM_LEVEL, FORMED_SET_LEVEL, PATCH_FENCE_LEVEL, PLACED_LEVEL,
-    PREVIOUS_GENERATION_LEVEL, RAFT_FLOOR_LEVEL, RAFT_LEADER_LEVEL, RAFT_NATIVE_LEVEL,
-    RAFT_TARGET_LEVEL, REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL,
-    SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL, TARGET_COUNTER_LEVEL,
-    VOUCHED_VOTERS_LEVEL,
+    PREVIOUS_GENERATION_LEVEL, RAFT_EPOCH_OFFSETS_LEVEL, RAFT_FLOOR_LEVEL, RAFT_LEADER_LEVEL,
+    RAFT_NATIVE_FLOOR_LEVEL, RAFT_NATIVE_LEVEL, RAFT_OFFSET_FLOOR_LEVEL, RAFT_TARGET_LEVEL,
+    REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL, SHARD_RENEWAL_LEVEL,
+    STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL, TARGET_COUNTER_LEVEL, VOUCHED_VOTERS_LEVEL,
 };
 use crate::store::{
     AssignmentWrite, AuthChange, Revocation, StoreError, StoreResult, TenantAuthSeed,
@@ -367,6 +367,7 @@ pub(crate) async fn start_reformed_epoch(
     start: ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
     require_members_at(port, REFORM_EPOCH_LEVEL).await?;
+    let start = base_offsets_at_level(port, start).await;
     assignment_of(
         port,
         MetaCommand::StartReformedEpoch {
@@ -384,6 +385,7 @@ pub(crate) async fn start_alone_epoch(
     start: ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
     require_members_at(port, REFORM_ALONE_LEVEL).await?;
+    let start = base_offsets_at_level(port, start).await;
     assignment_of(
         port,
         MetaCommand::StartAloneEpoch {
@@ -395,12 +397,35 @@ pub(crate) async fn start_alone_epoch(
     .await
 }
 
+/// `start` with its base's offsets left out below the level that keeps
+/// them, where a member would refuse the entry. The base then reads as
+/// starting its offsets at its first index, which is what every re-form
+/// does until the bounds move to offsets.
+async fn base_offsets_at_level(
+    port: &dyn Propose,
+    mut start: ReformEpochStart,
+) -> ReformEpochStart {
+    if port
+        .cluster_version_if_known()
+        .await
+        .is_none_or(|level| level < RAFT_EPOCH_OFFSETS_LEVEL)
+    {
+        start.base.first_offset = None;
+        start.base.lost_end = None;
+    }
+    start
+}
+
 pub(crate) async fn abandon_raft_epoch(
     port: &dyn Propose,
     key: &ShardKey,
-    start: AbandonEpochStart,
+    mut start: AbandonEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
     require_members_at(port, ABANDON_EPOCH_LEVEL).await?;
+    start.offsets = port
+        .cluster_version_if_known()
+        .await
+        .is_some_and(|level| level >= RAFT_EPOCH_OFFSETS_LEVEL);
     assignment_of(
         port,
         MetaCommand::AbandonRaftEpoch {
@@ -734,6 +759,11 @@ pub(crate) async fn record_raft_floors(
             floor.voters = None;
         }
     }
+    if level < RAFT_OFFSET_FLOOR_LEVEL {
+        for floor in &mut floors {
+            floor.next_offset = None;
+        }
+    }
     match port
         .propose(MetaCommand::RecordRaftFloors {
             node_id: node_id.to_string(),
@@ -741,6 +771,7 @@ pub(crate) async fn record_raft_floors(
             mark_formed: level >= FIRST_FORM_LEVEL,
             vouched_voters: level >= VOUCHED_VOTERS_LEVEL,
             note_leader: level >= RAFT_LEADER_LEVEL,
+            native_floor: level >= RAFT_NATIVE_FLOOR_LEVEL,
         })
         .await?
     {

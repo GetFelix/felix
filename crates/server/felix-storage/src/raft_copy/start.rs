@@ -89,14 +89,17 @@ pub(crate) struct Start {
 /// voter's snapshot at the gap's end is a fold".
 pub trait GapFold: Send + Sync {
     /// The snapshot at `gap_end` for the copy in `dir`, whose log, `log`,
-    /// ends at `base` (`None`: it holds no entry). The start holds `dir`'s
-    /// lock through `log`, so the fold reads it and opens no other.
+    /// ends at `base` (`None`: it holds no entry). `first_offset` is the
+    /// epoch's first offset as its base records it, `None` to pad by index
+    /// ([`FrameStore::epoch_first_offset`]). The start holds `dir`'s lock
+    /// through `log`, so the fold reads it and opens no other.
     fn fold<'a>(
         &'a self,
         dir: &'a Path,
         log: &'a FrameStore,
         base: Option<LogPoint>,
         gap_end: LogPoint,
+        first_offset: Option<u64>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<StoredSnapshot>> + Send + 'a>>;
 }
 
@@ -377,11 +380,12 @@ pub(super) async fn start_with(
     step()?;
     // Before the first append, so an offset below the first index is never
     // given out again (#2640).
-    if let Some(top) = gap_end
-        && reserved::load(dir)? < Some(Index::new(top))
-    {
-        reserved::store(dir, Index::new(top))?;
-        step()?;
+    if let Some(wanted) = gap_reservation(&base) {
+        let held = reserved::load_reservation(dir)?;
+        if !held.is_some_and(|held| held.covers(wanted)) {
+            reserved::store(dir, held.map_or(wanted, |held| held.max(wanted)))?;
+            step()?;
+        }
     }
     let held = held::read(dir, &label, index_spacing_bytes)?;
     let record_last = held.last_record.map(|(index, _)| index.get());
@@ -534,11 +538,14 @@ pub(super) async fn start_with(
                 index: Index::new(last.index),
             });
             let log = open_under(dir, &label, config, lock)?;
-            let end =
-                log.epoch_first_offset(base_last.map(|last| last.index), Index::new(index + 1));
+            let end = log.epoch_first_offset(
+                base_last.map(|last| last.index),
+                Index::new(index + 1),
+                base.first_offset,
+            );
             let switched = log.epoch_switched(base_last.map(|last| last.index));
             let folded = match fold {
-                Some(fold) => Some(fold.fold(dir, &log, base_last, at).await),
+                Some(fold) => Some(fold.fold(dir, &log, base_last, at, base.first_offset).await),
                 None => None,
             };
             lock = close_keeping(&log, dir).await?;
@@ -606,6 +613,17 @@ pub(super) async fn start_with(
     Ok(())
 }
 
+/// The reservation a start takes: through the index before the epoch's
+/// first, and every offset below its first offset. `None` for an epoch at
+/// index 0.
+fn gap_reservation(base: &EpochBase) -> Option<reserved::Reservation> {
+    let top = base.first_index.checked_sub(1)?;
+    Some(reserved::Reservation {
+        index: Index::new(top),
+        next_offset: base.first_offset(),
+    })
+}
+
 /// The two promises the vouch rule depends on (#2640), checked before the
 /// marker goes: a voter's saved commit is at or above the base's end, and
 /// every copy is reserved through `first_index - 1`.
@@ -614,11 +632,13 @@ pub(super) fn check_started(dir: &Path, start: &Start) -> io::Result<()> {
         return Ok(());
     };
     let label = dir.display();
-    if let Some(top) = base.first_index.checked_sub(1)
-        && reserved::load(dir)? < Some(Index::new(top))
+    if let Some(wanted) = gap_reservation(base)
+        && !reserved::load_reservation(dir)?.is_some_and(|held| held.covers(wanted))
     {
         return Err(invalid(format!(
-            "{label}: started without a reservation through {top}"
+            "{label}: started without a reservation through index {} and offset {}",
+            wanted.index,
+            wanted.next_offset.saturating_sub(1)
         )));
     }
     if start.role == Role::Voter {

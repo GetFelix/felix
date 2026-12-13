@@ -582,6 +582,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftRestoreRepeatedBatchSkewStep.cfg` | the same with `Step` = 3, the offsets a relaxed re-form skips | violate `OffsetNeverReused` (depth 17) |
 | `FelixRaftRestoreRepeatedBatchSkewBucket.cfg` | the same with a bucket of four, twice the largest entry, that epoch 0 starts full, and `Apart` = 12, twice the bucket plus one entry | pass the same (60.3M distinct states, depth 43, 7 min) |
 | `FelixRaftRestoreRepeatedBatchSkewBucketShort.cfg` | the same with `Apart` = 6, the spacing for a bucket of one: epoch 0 spends its full bucket and a restore on a slow clock starts below it | violate `OffsetNeverReused` (depth 18) |
+| `FelixRaftRestoreRepeatedBatchSkewBucketDebt.cfg` | the bucket of four with entries of up to three and `Debt` = 1, as the code's bucket holds back all but its debt: an entry waits until the bucket can take it with at most one left owing, and a new leader starts one in debt. `Apart` = 14 | pass `OffsetNeverReused`, `ReservedCovers` and `BucketFloor` (111.0M distinct states, depth 41, 9 min) |
+| `FelixRaftRestoreRepeatedBatchSkewBucketDebtUnchecked.cfg` | the same with `DebtUnchecked`: an entry goes on any positive bucket and can leave it two in debt | violate `BucketFloor` (depth 6) |
 | `FelixRaftSwitch.cfg` | `FelixRaftSwitch.tla`: three copies that all hold the log up to `N`, one wipe at any step, two campaigns, one Raft write, every rule on | pass `LeaderCompleteness`, `StateMachineSafety`, `BaseAgree`, `OneBase`, `OneLeaderPerTerm` (2.3M distinct states) |
 | `FelixRaftSwitchLag.cfg` | b may lag: a and c acknowledge, b starts empty as a learner and is promoted; no wipe | pass the same (1.4M distinct states) |
 | `FelixRaftSwitchLagWipe.cfg` | the same with one wipe and no Raft write | pass the same (1.1M distinct states) |
@@ -1184,9 +1186,14 @@ the end of its lost range, and `LossReported` holds it to the floor.
 
 In `FelixRaftRestoreRepeated.tla`, `Batch` replaces the assumed rate with the
 propose-time token bucket: it fills at `Rate` per tick up to `Capacity`, a
-publish takes its count when the bucket is positive and may leave it in debt
-by up to one entry, and a new leader's bucket starts in debt by one maximum
-entry (`MaxBatch`). An entry is counted before it is synced, so an entry past
+publish takes its count when the bucket is positive and holds all of it past
+`Debt`, so it leaves the bucket at most `Debt` short, and a new leader's
+bucket starts `Debt` in debt. With `Debt = MaxBatch` a positive bucket is
+enough, as the design first stated the rule; the code's allowance is
+smaller than its largest entry. The spec assumes `MaxBatch - Debt <=
+Capacity`; the code holds it by refusing a batch of more records than the
+bucket's capacity before it is queued (`within_records` in
+`raft/propose.rs`). An entry is counted before it is synced, so an entry past
 the reservation waits for a raise that is synced first (`Raise`); the raise
 covers the entry and `Step` offsets past it, and a power cut re-forms the
 shard at the higher of its synced end and its reservation. `ReservedCovers`
@@ -1233,12 +1240,15 @@ checked.
 
 What the model shows about the restore time line:
 
-- **A new leader's bucket starts in debt.** A publish may leave the bucket in
-  debt by one entry. An empty bucket at every leader change forgives that
-  debt, so each leader change adds up to one entry to the burst:
-  `...BatchStartsEmpty.cfg` reuses an offset at a spacing that passes with
-  no leader change. Starting at minus one maximum entry, the leader changes
-  in `...Batch.cfg` add nothing.
+- **A new leader's bucket starts in debt.** A publish may leave the bucket
+  `Debt` short. An empty bucket at every leader change forgives that debt,
+  so each leader change adds it to the burst: `...BatchStartsEmpty.cfg`
+  reuses an offset at a spacing that passes with no leader change. Starting
+  at minus `Debt`, the leader changes in `...Batch.cfg` add nothing. With
+  entries of three and `Debt = 1`, an entry waits until the bucket covers
+  all of it past one (`...BatchSkewBucketDebt.cfg`); letting it go on any
+  positive bucket leaves more debt than a new leader pays back
+  (`...BatchSkewBucketDebtUnchecked.cfg` violates `BucketFloor`).
 - **The gap cancels between two epochs on the line.** Each restored epoch
   starts at the line plus the gap, so what covers the burst between two
   restores is their spacing. With the debt rule, batches need the same five
@@ -1281,6 +1291,14 @@ rule (`+0` above a marker) gives a lost record's offset out again:
 `FelixRaftReformMarkerAloneGapZero.cfg` shows it. Batch entries of more than
 one record need an explicit reservation before they can use this bound.
 
+Once the fleet finalizes `raft_reform_offsets`, a re-form of more than one
+broker records its first offset instead (`OffsetsGate`): the highest of the
+floor's next offset, every reservation's, every earlier first offset and
+every copy's next offset as its survey reports it, as `raft_copy/vouch.rs`
+`first_offset` takes them. The gap then takes no offset, so the epoch can
+start below the padded offset. A group of one keeps the padding. The carried
+trim floor and the restore line are not modelled here.
+
 In `FelixRaft` a mixed-up rule cannot reuse a record's offset: offsets are
 stamped by the leader, and a record always takes its count. What can is a
 carried next offset below a record's end, and the switch makes it worse,
@@ -1316,6 +1334,12 @@ the entry the floor starts at loses a record.
 | `FelixRaftReformMarkerAlone.cfg` | `FelixRaftReformBatchAloneIndexOne.cfg` with the switch: a power cut can take a tail holding the marker, or keep it and lose records above it | pass, with `RuleIsPrefixFunction` |
 | `FelixRaftReformMarkerAloneGapZero.cfg` | the gap takes no offset above the marker | violate `NoOffsetReuse` |
 | `FelixRaftReformMarkerAloneReachLost.cfg` | witness: a re-form whose base lost an acknowledged marker | violate `NeverLosesMarker` |
+| `FelixRaftReformMarkerKept.cfg` | the switch in a group of two with kept copies, under the gate: one term per epoch, one write and two power cuts, then a re-form | pass, with `RuleIsPrefixFunction` and `StartAboveEarlier` (12,775,265 distinct states, 10 minutes on a CI runner) |
+| `FelixRaftReformMarkerKeptTwoTerms.cfg` | the same with two terms per epoch, so a blank above the marker takes no offset | pass the same. Not registered: no violation at 132M distinct states after two hours on a CI runner |
+| `FelixRaftReformMarkerKeptFull.cfg` | two terms, two writes, a late append and two power cuts | pass the same. Not registered: no violation at 385M distinct states after six hours on a CI runner |
+| `FelixRaftReformMarkerKeptThree.cfg` | a group of three at `FelixRaftReformBatchKept.cfg`'s scope | pass the same. Not registered: no violation at 283M distinct states after six hours on a CI runner |
+| `FelixRaftReformMarkerKeptReachUnpadded.cfg` | witness: both copies lose a tail above the marker, and the reservations start the epoch below the padded offset | violate `NeverStartsBelowPad` |
+| `FelixRaftReformMarkerKeptNoReserve.cfg` | the reservations are not among the bounds | violate `NoOffsetReuse` |
 | `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above (39,188,297 distinct states, depth 43, 36 minutes with 4 workers) |
 | `FelixRaftStreamPurgeMarkerSnapDropsRule.cfg` | the stream snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
 | `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |

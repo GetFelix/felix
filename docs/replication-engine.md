@@ -117,11 +117,11 @@ up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:814` `check_acknowledgeable`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:816` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
 - Atomic commits: `serving/commit_ops.rs:429` `check_acknowledgeable`
-- Forwarded writes: `serving/forward/owner.rs:281` `check_acknowledgeable`
+- Forwarded writes: `serving/forward/owner.rs:272` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
 `RaftShard::admit_local_ack` (`raft/engine.rs:187` `admit_local_ack`) says the lease holds;
@@ -168,7 +168,7 @@ reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:340` `read_bound`,
-`serving/group_ops.rs:282` `confirm_read_leader` and `:436` `confirm_read_leader`, `serving/commit_ops.rs:475` `confirm_read_leader`,
+`serving/group_ops.rs:283` `confirm_read_leader` and `:437` `confirm_read_leader`, `serving/commit_ops.rs:475` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:675` `confirm_read`.
 
 ## The interface
@@ -243,7 +243,7 @@ Raft log from Felix's write path and format.
 under `DiskLog`. These `disk_log` and `io` paths are in
 `crates/server/felix-storage/src/`. Nothing in `felix-replication` writes a
 file itself: a follower stores records through the broker's `DurableLog`
-(`crates/server/felix-broker/src/durable.rs:647` `append_pending_at`), which calls `DiskLog`. An
+(`crates/server/felix-broker/src/durable.rs:652` `append_pending_at`), which calls `DiskLog`. An
 engine that writes through `DiskLog` keeps all of them.
 
 **openraft's `RaftLogStorage` maps onto `DiskLog`** (paths in
@@ -727,7 +727,7 @@ ordinary records.
 The blank entry is the generation-start record: a leader writes one when it
 opens, for the reason Raft writes its no-op (Raft's Figure 8, see
 `replication-design.md`, "The generation-start record"). It takes an
-offset, readers skip it (`crates/server/felix-broker/src/durable.rs:773` `is_data`),
+offset, readers skip it (`crates/server/felix-broker/src/durable.rs:778` `is_data`),
 and a client that negotiated `skipped_before` does not count it as a drop
 (`docs/protocol.md`, Event batch offsets). The Raft engine writes its blank
 entry as that record, with no format change.
@@ -1144,7 +1144,7 @@ skip the record the way they skip a generation-start record.
 
 **Performance.** The skip is one check of the record's mark, made on records
 already decoded for the read. That check sits at several read sites:
-`crates/server/felix-broker/src/durable.rs:773` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:389` `is_data`,
+`crates/server/felix-broker/src/durable.rs:778` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:389` `is_data`,
 and in the Kafka layer at `felix-kafka/src/records.rs:44` `is_data` and
 `api/list_offsets.rs:139` `is_data`. One predicate on `RecordMark` (in
 `crates/server/felix-storage/src/log.rs`) replaces those checks, so a new kind
@@ -1152,7 +1152,7 @@ cannot be missed at one site. Set changes are rare, so the bytes and skipped
 offsets do not show in any A/B cell.
 
 Drop detection stays exact. A delivered batch's `skipped_before`
-(`crates/server/felix-broker/src/stream/delivery.rs:38` `skipped_before`) counts offsets that
+(`crates/server/felix-broker/src/stream/delivery.rs:46` `skipped_before`) counts offsets that
 hold no event. A membership record is one of those, so a client using event
 offsets still reads any other jump as a drop. A client without event offsets
 (`0x0800`) sees a gap there, as it already does at a generation-start record
@@ -1295,12 +1295,12 @@ different points after a failover.
    lease does. It is still there as a second gate. It is the time since the
    broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
    write is refused with `LeaseLapsed` when it has lapsed
-   (`shards/routing.rs:212` `lease_valid`). A read on a Raft shard
+   (`shards/routing.rs:203` `lease_valid`). A read on a Raft shard
    does not use it: the read bound is the commit index, and a state read
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard
    (`shards/engine/local.rs:115` `committed_bound`, `:135` `confirm_read`,
-   `serving/forward/owner.rs:610`).
+   `serving/forward/owner.rs` `check_ownership`).
 2. **One delivery rule.** Readers receive only committed records, on
    `Leader` streams as well as `Quorum` ones, through every read path. A
    `Leader` publisher is still acknowledged as soon as the leader has the

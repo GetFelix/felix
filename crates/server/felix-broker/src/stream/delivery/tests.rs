@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use felix_wire::{Frame, binary};
+use felix_wire::{Frame, SkipReason, binary};
 
 use super::{DeliveryEnvelope, FrameShape};
 
@@ -25,7 +25,7 @@ fn the_publisher_rides_only_the_frames_that_asked_for_it() {
     let envelope = DeliveryEnvelope::published(
         &payloads,
         Some(7),
-        0,
+        (0, SkipReason::Removed),
         Some(Bytes::from_static(b"alice")),
         None,
         None,
@@ -57,12 +57,40 @@ fn the_publisher_rides_only_the_frames_that_asked_for_it() {
     );
 }
 
+/// A batch's skip reason rides the shared frame with its count, and a slice
+/// that keeps the skip keeps the reason.
+#[test]
+fn the_skip_reason_rides_the_shared_frame() {
+    let payloads = [Bytes::from_static(b"a"), Bytes::from_static(b"b")];
+    let envelope = DeliveryEnvelope::published(
+        &payloads,
+        Some(20),
+        (12, SkipReason::SkippedByReform),
+        None,
+        None,
+        None,
+    );
+    let batch = decode(envelope.shared_event_frame_as(ALL).expect("encode"));
+    assert_eq!(
+        (batch.skipped_before, batch.skip_reason),
+        (12, SkipReason::SkippedByReform)
+    );
+    let first = envelope.take_records(1);
+    assert_eq!(first.skip_reason(), SkipReason::SkippedByReform);
+    let rest = envelope.skip_records(1);
+    assert_eq!(
+        (rest.skipped_before(), rest.skip_reason()),
+        (0, SkipReason::Removed)
+    );
+}
+
 /// A batch with no recorded publisher is the plainer frame, even for a
 /// subscriber that asked.
 #[test]
 fn no_publisher_is_the_frame_without_one() {
     let payloads = [Bytes::from_static(b"a")];
-    let envelope = DeliveryEnvelope::published(&payloads, None, 0, None, None, None);
+    let envelope =
+        DeliveryEnvelope::published(&payloads, None, (0, SkipReason::Removed), None, None, None);
     assert_eq!(
         envelope.shared_event_frame_as(ALL).expect("encode"),
         envelope.shared_event_frame().expect("encode")
@@ -75,7 +103,14 @@ fn no_publisher_is_the_frame_without_one() {
 #[test]
 fn the_time_rides_only_the_frames_that_asked_for_it() {
     let payloads = [Bytes::from_static(b"a"), Bytes::from_static(b"b")];
-    let envelope = DeliveryEnvelope::published(&payloads, Some(3), 0, None, Some(42), None);
+    let envelope = DeliveryEnvelope::published(
+        &payloads,
+        Some(3),
+        (0, SkipReason::Removed),
+        None,
+        Some(42),
+        None,
+    );
     let batch = decode(envelope.shared_event_frame_as(ALL).expect("encode"));
     assert_eq!(batch.timestamps.as_deref(), Some(&[42, 42][..]));
     assert_eq!(batch.base_offset, Some(3));
@@ -93,7 +128,8 @@ fn the_time_rides_only_the_frames_that_asked_for_it() {
     );
     assert_eq!(rest.timestamps.as_deref(), Some(&[42][..]));
     // An in-memory batch has no time to send.
-    let memory = DeliveryEnvelope::published(&payloads, None, 0, None, None, None);
+    let memory =
+        DeliveryEnvelope::published(&payloads, None, (0, SkipReason::Removed), None, None, None);
     assert_eq!(
         memory.shared_event_frame_as(ALL).expect("encode"),
         memory.shared_event_frame().expect("encode")
@@ -126,7 +162,7 @@ fn with_headers() -> (DeliveryEnvelope, [Bytes; 3]) {
     let envelope = DeliveryEnvelope::published(
         &payloads,
         Some(10),
-        0,
+        (0, SkipReason::Removed),
         None,
         None,
         Some(blocks(&[None, Some(BLOCK), Some(BLOCK)])),
@@ -154,9 +190,16 @@ fn headers_ride_only_the_frames_that_negotiated_them() {
         envelope
             .shared_event_frame_as(offsets_only)
             .expect("encode"),
-        DeliveryEnvelope::published(&payloads, Some(10), 0, None, None, None)
-            .shared_event_frame_as(offsets_only)
-            .expect("encode")
+        DeliveryEnvelope::published(
+            &payloads,
+            Some(10),
+            (0, SkipReason::Removed),
+            None,
+            None,
+            None
+        )
+        .shared_event_frame_as(offsets_only)
+        .expect("encode")
     );
     assert_eq!(
         envelope
@@ -203,7 +246,14 @@ fn each_shape_with_headers_is_encoded_once() {
 #[test]
 fn a_batch_without_headers_is_one_frame_for_every_shape() {
     let payloads = [Bytes::from_static(b"x")];
-    let envelope = DeliveryEnvelope::published(&payloads, Some(10), 0, None, None, None);
+    let envelope = DeliveryEnvelope::published(
+        &payloads,
+        Some(10),
+        (0, SkipReason::Removed),
+        None,
+        None,
+        None,
+    );
     let plain = FrameShape {
         headers: false,
         ..HEADERS
@@ -233,7 +283,7 @@ fn skip_records_keeps_headers_aligned() {
     let only_first = DeliveryEnvelope::published(
         &payloads,
         Some(0),
-        0,
+        (0, SkipReason::Removed),
         None,
         None,
         Some(blocks(&[

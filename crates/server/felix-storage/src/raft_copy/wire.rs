@@ -48,16 +48,30 @@ pub struct WireCopy {
     pub epoch: Option<(u64, Vec<WireBase>)>,
     /// The last entry, as `(term, index)`.
     pub last: Option<(u64, u64)>,
+    /// The offset after the last entry. Left out when `None`, so a report
+    /// without it is the same bytes as before it existed; a planner reads
+    /// its absence as the last index plus one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
     pub purged: Option<u64>,
     pub committed: Option<u64>,
     pub vote: Option<u64>,
     pub reserved: Option<u64>,
+    /// The next offset `raft-reserved` reserves below. Left out when
+    /// `None`, so a report without it is the same bytes as before it
+    /// existed; a planner reads its absence as `reserved + 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_offset: Option<u64>,
     pub floor: Option<WireFloor>,
     /// `"restore"`, or the copy id a power cut rotated into.
     pub rotated_by: Option<WireRotated>,
     /// The term at each probed index, `None` where the copy has no entry.
     #[serde(default)]
     pub terms: BTreeMap<u64, Option<u64>>,
+    /// The offset after the entry at each probed index the copy holds.
+    /// Left out when empty, the same way as `next_offset`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ends: BTreeMap<u64, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +79,13 @@ pub struct WireBase {
     /// `(index, epoch, term)`; `None` for an empty base.
     pub base_last: Option<(u64, u64, u64)>,
     pub first_index: u64,
+    /// [`EpochBase::first_offset`]. Left out when `None`, so a base
+    /// without it is the same bytes as before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_offset: Option<u64>,
+    /// [`EpochBase::lost_end`], left out the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_end: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,16 +162,19 @@ impl From<&CopyRead> for WireCopy {
                 )
             }),
             last: read.last.map(|last| (last.term, last.index.get())),
+            next_offset: read.next_offset,
             purged: read.purged,
             committed: read.committed,
             vote: read.vote,
             reserved: read.reserved,
+            reserved_offset: read.reserved_offset,
             floor: read.floor.as_ref().map(WireFloor::from),
             rotated_by: read.rotated_by.map(|by| match by {
                 RotatedBy::PowerCut { to } => WireRotated::PowerCut { to },
                 RotatedBy::Restore => WireRotated::Restore,
             }),
             terms: read.terms.clone(),
+            ends: read.ends.clone(),
         }
     }
 }
@@ -168,16 +192,19 @@ impl From<WireCopy> for CopyRead {
                 term,
                 index: Index::new(index),
             }),
+            next_offset: wire.next_offset,
             purged: wire.purged,
             committed: wire.committed,
             vote: wire.vote,
             reserved: wire.reserved,
+            reserved_offset: wire.reserved_offset,
             floor: wire.floor.as_ref().map(CarriedFloor::from),
             rotated_by: wire.rotated_by.map(|by| match by {
                 WireRotated::PowerCut { to } => RotatedBy::PowerCut { to },
                 WireRotated::Restore => RotatedBy::Restore,
             }),
             terms: wire.terms,
+            ends: wire.ends,
         }
     }
 }
@@ -187,6 +214,8 @@ impl From<EpochBase> for WireBase {
         Self {
             base_last: base.base_last.map(|l| (l.index, l.epoch, l.term)),
             first_index: base.first_index,
+            first_offset: base.first_offset,
+            lost_end: base.lost_end,
         }
     }
 }
@@ -198,6 +227,8 @@ impl From<WireBase> for EpochBase {
                 .base_last
                 .map(|(index, epoch, term)| EpochLogId { index, epoch, term }),
             first_index: wire.first_index,
+            first_offset: wire.first_offset,
+            lost_end: wire.lost_end,
         }
     }
 }
@@ -208,8 +239,8 @@ pub enum SurveyStep {
     /// Some copy has to be read at more indexes: ask every broker again
     /// with these probes.
     Ask(BTreeSet<u64>),
-    /// The next epoch.
-    Planned(PlanView),
+    /// The next epoch. Boxed: a plan is far larger than the other answers.
+    Planned(Box<PlanView>),
     /// No plan can be made.
     Blocked(String),
     /// A broker leads the current epoch, so the group needs no re-form.
@@ -249,7 +280,7 @@ fn survey_step_as(
     alone: bool,
 ) -> SurveyStep {
     match plan_reform_as(record, reports, alone) {
-        Ok(plan) => SurveyStep::Planned(PlanView::of(&plan, reports)),
+        Ok(plan) => SurveyStep::Planned(Box::new(PlanView::of(&plan, reports))),
         Err(Refused::Leads(broker)) => SurveyStep::Leads(broker),
         Err(Refused::NotProbed { broker, index }) => {
             let next: BTreeSet<u64> = probes(record, reports).union(asked).copied().collect();
@@ -314,6 +345,13 @@ pub struct PlanView {
     /// `(index, epoch, term)` of the base's last entry; `None` when empty.
     pub base_last: Option<(u64, u64, u64)>,
     pub first_index: u64,
+    /// The epoch's first offset. Absent from a plan made before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_offset: Option<u64>,
+    /// Where the offsets the plan loses end ([`EpochBase::lost_end`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_end: Option<u64>,
     /// For a restore, the offsets past the point the new epoch leaves
     /// unused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +391,8 @@ impl PlanView {
             },
             base_last: plan.base_last.map(|l| (l.index, l.epoch, l.term)),
             first_index: plan.first_index,
+            first_offset: Some(plan.first_offset),
+            lost_end: plan.lost_end,
             offset_gap: plan.offset_gap,
             voters: plan
                 .voters

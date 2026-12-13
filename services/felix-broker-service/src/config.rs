@@ -27,6 +27,7 @@ pub use limits::{LimitsConfig, TenantQuota};
 pub use membership::MembershipConfig;
 #[cfg(test)]
 pub(crate) use membership::cluster_features;
+pub(crate) use membership::reported_features;
 pub use mqtt::{MqttListenerConfig, MqttWsConfig};
 pub use subscriber::{SubStreamMode, SubscriberLaneShard};
 pub use tls::{ClientTlsConfig, ClientTlsFiles, ControlPlaneClientCert};
@@ -328,12 +329,6 @@ pub struct BrokerConfig {
     /// How long a publish to a `Quorum` stream waits for a majority before the
     /// broker says it cannot vouch for the write.
     pub publish_quorum_timeout_ms: u64,
-    /// How long a write to a shard that is moving waits for the move to cut
-    /// over before it is refused as `moving`; zero refuses at once.
-    pub shard_move_hold_ms: u64,
-    /// How many writes may wait on moving shards at once. Each holds its
-    /// payload, so this bounds the memory a move can pin.
-    pub shard_move_hold_max: usize,
     /// Per-address connection caps, per-tenant publish quotas and the
     /// per-tenant metrics guard.
     pub limits: LimitsConfig,
@@ -568,8 +563,6 @@ impl Default for BrokerConfig {
             sub_streams_per_conn: DEFAULT_SUB_STREAMS_PER_CONN,
             sub_stream_mode: DEFAULT_SUB_STREAM_MODE,
             publish_quorum_timeout_ms: DEFAULT_PUBLISH_QUORUM_TIMEOUT_MS,
-            shard_move_hold_ms: DEFAULT_SHARD_MOVE_HOLD_MS,
-            shard_move_hold_max: DEFAULT_SHARD_MOVE_HOLD_MAX,
             limits: LimitsConfig::default(),
         }
     }

@@ -83,6 +83,10 @@ struct Answer<'a> {
     round: u32,
     key: &'a ShardKey,
     report: WireReport,
+    /// The fleet features this build reports. The control plane plans
+    /// from these rather than this broker's node record, which a refused
+    /// registration leaves stale.
+    features: &'a BTreeSet<String>,
 }
 
 /// Reads this broker's report for a survey; `None` when it cannot speak
@@ -95,11 +99,12 @@ pub(crate) type Stop =
     Arc<dyn Fn(Survey) -> Pin<Box<dyn Future<Output = Option<WireReport>> + Send>> + Send + Sync>;
 
 /// One tick: fetch the surveys owed and post every answer read, in one
-/// request each way.
+/// request each way. Each answer carries `features`.
 pub(crate) async fn tick<L: ControlPlaneLink>(
     link: &L,
     node_id: &str,
     bearer: Option<&str>,
+    features: &BTreeSet<String>,
     read: Read,
     stop: Stop,
 ) {
@@ -152,6 +157,7 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
             round: survey.round,
             key: &survey.key,
             report: report.clone(),
+            features,
         })
         .collect();
     let body = serde_json::json!({ "reports": reports });
@@ -341,6 +347,7 @@ pub(crate) async fn run<L: ControlPlaneLink>(
     credential: Option<NodeCredential>,
     stop: CancellationToken,
 ) {
+    let features = crate::config::reported_features();
     let mut every = tokio::time::interval(INTERVAL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -353,6 +360,7 @@ pub(crate) async fn run<L: ControlPlaneLink>(
             &link,
             &node_id,
             bearer.as_deref().map(String::as_str),
+            &features,
             shards.reform_reader(),
             shards.reform_stopper(),
         );

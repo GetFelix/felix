@@ -9,6 +9,7 @@ fn polled() -> Vec<GroupRecord> {
         payload: Bytes::from_static(b"v"),
         attempts: 1,
         skipped_before: 2,
+        skipped_reason: Some(felix_wire::SkipReason::Removed),
         publisher: Some("alice".to_string()),
         timestamp_micros: Some(1_700_000_000_000_000),
         term: None,
@@ -27,7 +28,9 @@ fn frame(records: Vec<GroupRecord>) -> String {
 fn every_client_gets_skipped_before() {
     let records = for_peer(polled(), 0);
     assert_eq!(records[0].skipped_before, 2);
-    assert!(frame(records).contains("\"skipped_before\":2"));
+    let frame = frame(records);
+    assert!(frame.contains("\"skipped_before\":2"));
+    assert!(frame.contains("\"skipped_reason\":\"removed\""), "{frame}");
 }
 
 /// The publisher goes only to a client that asked: any other gets the frame
@@ -57,7 +60,7 @@ fn only_a_client_with_the_feature_gets_the_time() {
     assert!(!frame(without).contains("timestamp_micros"));
     assert_eq!(
         frame(for_peer(polled(), 0)),
-        r#"{"type":"group_records","records":[{"offset":7,"payload":"dg==","attempts":1,"skipped_before":2}],"request_id":1}"#
+        r#"{"type":"group_records","records":[{"offset":7,"payload":"dg==","attempts":1,"skipped_before":2,"skipped_reason":"removed"}],"request_id":1}"#
     );
 
     let with = for_peer(polled(), felix_wire::FEATURE_RECORD_TIMESTAMPS);

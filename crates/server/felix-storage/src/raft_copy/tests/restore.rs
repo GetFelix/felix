@@ -100,6 +100,8 @@ async fn a_copy_re_formed_past_the_point_refuses_the_cut() {
         bases: vec![EpochBase {
             base_last: None,
             first_index: 6,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(dir.path(), &file).expect("store");
@@ -153,6 +155,8 @@ async fn a_point_above_the_saved_commit_plans_at_the_point() {
             gap: DEFAULT_OFFSET_GAP,
             planned_at_millis: 0,
         }),
+        next_offset: None,
+        offsets: false,
     };
     let empty = |name: &str| CopyRead {
         path: PathBuf::from(name),
@@ -371,6 +375,8 @@ async fn re_formed_copy() -> TempDir {
                     term: 1,
                 }),
                 first_index: 100,
+                first_offset: None,
+                lost_end: None,
             }],
         },
     )

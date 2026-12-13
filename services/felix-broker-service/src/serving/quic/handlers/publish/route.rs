@@ -78,9 +78,7 @@ pub(crate) async fn resolve_route(
         None => built.insert(make_key()),
     };
     if let Some(ingress) = ingress {
-        // Held here, before anything is queued or acknowledged, while the
-        // shard is between its fence and its cut-over.
-        let (dispatched, engine_runs) = ingress.dispatch_write_engine(key).await;
+        let (dispatched, engine_runs) = ingress.dispatch_write_engine(key);
         other_engine = engine_runs;
         match dispatched {
             Dispatch::Local { generation: at } => {

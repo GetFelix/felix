@@ -30,6 +30,7 @@ pub(crate) fn entry(a: &ShardAssignment, index: u64, term: u64) -> RaftFloorRepo
         index,
         term,
         voters: None,
+        next_offset: None,
     }
 }
 

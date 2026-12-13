@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 59;
+pub const METADATA_VERSION: u16 = 62;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -610,6 +610,10 @@ pub enum MetaCommand {
         /// the group elected (`ShardAssignment::raft_leader`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         note_leader: bool,
+        /// Level 62: a shard that started on Raft keeps its floor too, not
+        /// only one that switched from the old engine.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        native_floor: bool,
     },
     /// Declare a node's data directory dead under the storage id its record
     /// holds as this applies
@@ -809,6 +813,14 @@ impl MetaCommand {
             {
                 55
             }
+            // Finalizing re-form offsets lets a plan start an epoch's offsets
+            // below its first index, which members before level 61 would
+            // drop from the base and so start at the first index.
+            Self::FinalizeFleetFeature { feature, .. }
+                if feature == felix_common::fleet::RAFT_REFORM_OFFSETS.name() =>
+            {
+                61
+            }
             Self::RegisterNodeInFleet { .. } | Self::FinalizeFleetFeature { .. } => 2,
             Self::CreateResources { .. } => 5,
             Self::RevokePrincipals { .. } => 7,
@@ -842,6 +854,9 @@ impl MetaCommand {
             Self::StartAloneEpoch { .. } => 55,
             // A member before level 56 would refuse the entry and keep the
             // lost epoch where the others start the next one.
+            // One that records the base's offsets needs level 61, where a
+            // member keeps them.
+            Self::AbandonRaftEpoch { start, .. } if start.offsets => 61,
             Self::AbandonRaftEpoch { .. } => 56,
             // A member before level 57 would refuse the entry and keep a
             // fence the others ended.

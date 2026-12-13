@@ -63,7 +63,7 @@ pub use client::message::{
     AckMode, BrokerEndpoint, CacheCondition, CursorErrorReason, GroupClaims, GroupRecord,
     InspectedAssignment, InspectedFence, InspectedLease, InspectedRaft, InspectedReplica,
     InspectedStop, InspectedSubscription, LeaseToken, Message, PublishRefusalReason,
-    ShardInspection, ShardKind, ShardOwner, StartPosition, StateChange, StreamRecord,
+    ShardInspection, ShardKind, ShardOwner, SkipReason, StartPosition, StateChange, StreamRecord,
     SubscriptionCursor, SubscriptionFilter, UnknownRequest,
 };
 pub use client::record_headers::{RESERVED_HEADER_PREFIX, RecordHeaders};

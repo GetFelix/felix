@@ -37,6 +37,7 @@ use super::network::{
     Addressee, Ask, Beat, Network, RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request,
     Router, term_of,
 };
+use super::offset_bucket::OffsetBucket;
 use super::propose::{
     self, AckAt, Batch, Clock, Heard, Proposal, Stamper, Unacknowledged, Unstamped, Waiting,
 };
@@ -325,6 +326,9 @@ pub(crate) struct Pace {
     /// the publish task, whose future every member keeps.
     #[cfg(feature = "testing")]
     pub(super) shard: Arc<crate::ShardKey>,
+    /// How often the publish task waited on its offset bucket.
+    #[cfg(test)]
+    pub(super) offsets_paced: AtomicU64,
 }
 
 /// A vote or pre-vote request on its way, counted in [`Pace`] until it is
@@ -378,6 +382,8 @@ impl Pace {
             saving: Arc::default(),
             #[cfg(feature = "testing")]
             shard: Arc::clone(&group.shard),
+            #[cfg(test)]
+            offsets_paced: AtomicU64::new(0),
         }
     }
 
@@ -2837,6 +2843,11 @@ impl Group {
     }
 
     #[cfg(test)]
+    pub(crate) fn offsets_paced(&self) -> u64 {
+        self.pace.offsets_paced.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn watcher_looks(&self) -> u64 {
         self.leadership.looks.load(Ordering::Relaxed)
     }
@@ -2867,6 +2878,7 @@ impl Group {
                 Box::new(propose::ProposeLog {
                     store: self.log.frame_store().clone(),
                     positions: self.log.positions(),
+                    bucket: OffsetBucket::new(tokio::time::Instant::now()),
                 }),
             );
             #[cfg(test)]
@@ -3906,7 +3918,9 @@ pub(super) fn stream_installable(
     {
         return Ok(());
     }
-    let end = snapshot.end_after(last.index);
+    let end = snapshot
+        .end_after(last.index)
+        .map_err(|err| err.to_string())?;
     let Some(purge) = snapshot.purge else {
         return Err("taking it would purge records this member was not sent".into());
     };

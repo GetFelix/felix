@@ -11,8 +11,6 @@ fn no_catalog() -> Option<CatalogSource<HttpControlPlaneLink>> {
     None
 }
 
-mod hold;
-
 fn key(shard: u32) -> ShardKey {
     ShardKey {
         tenant_id: "t1".to_string(),
@@ -123,6 +121,27 @@ async fn a_shard_owned_elsewhere_is_forwardable() {
             incarnation: 0,
         },
     );
+}
+
+/// **A write to a released in-memory shard is refused as moving at once.**
+/// Its owner has stopped admitting, so a forward would only be refused there,
+/// and nothing waits for the successor: the client's retry finds it.
+#[tokio::test]
+async fn a_write_to_a_released_shard_is_refused_as_moving_without_waiting() {
+    let mut released = assignment(0, "broker-b", 2);
+    released.state = "draining".to_string();
+    released.successor = Some("broker-a".to_string());
+    let ingress = ingress(&[released]);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        ingress.dispatch_write(&key(0)),
+        Dispatch::Unavailable(Reason::Moving)
+    );
+    assert_eq!(
+        ingress.dispatch_write_engine(&key(0)),
+        (Dispatch::Unavailable(Reason::Moving), false)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
 }
 
 /// The acceptance criterion: an unassigned shard must never be accepted
@@ -1293,9 +1312,9 @@ async fn a_write_dispatch_names_the_engine_exactly_when_it_answers() {
         ),
     ];
     for (n, ingress) in routers.iter().enumerate() {
-        let expected = ingress.dispatch_write(&key(0)).await;
+        let expected = ingress.dispatch_write(&key(0));
         let expected_engine = ingress.engine_dispatch(&key(0)).is_some();
-        let (dispatch, other_engine) = ingress.dispatch_write_engine(&key(0)).await;
+        let (dispatch, other_engine) = ingress.dispatch_write_engine(&key(0));
         assert_eq!(dispatch, expected, "router {n}");
         assert_eq!(other_engine, expected_engine, "router {n}");
     }

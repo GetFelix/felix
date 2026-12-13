@@ -783,6 +783,7 @@ async fn a_placement_write_keeps_the_floor_at_its_incarnation() {
         epoch: 0,
         index: 12,
         term: 2,
+        next_offset: None,
     };
     store
         .shards
@@ -941,6 +942,8 @@ async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store(
         base: crate::model::RaftEpochBase {
             base_last: None,
             first_index: 10,
+            first_offset: None,
+            lost_end: None,
         },
         voters: [("broker-x".to_string(), 41)].into(),
         dead: Default::default(),
@@ -1023,5 +1026,119 @@ async fn a_lone_store_refuses_a_single_use_token_older_than_itself() {
     assert_eq!(
         store.apply_claim_jti("i", "old", now + 60, now).await,
         JtiClaim::Claimed
+    );
+}
+
+/// A broker rolled back after `raft_reform_offsets` was finalized is refused
+/// at registration, which leaves its old record, with the feature, in place.
+/// It still answers surveys, and its build starts an epoch from the first
+/// index. The plan reads the feature from each answer, so one answer
+/// without it plans no offset bounds (#3817).
+#[tokio::test]
+async fn a_re_form_plans_offsets_from_the_answers_not_the_node_records() {
+    use crate::model::RaftFloor;
+    use crate::store::ControlPlaneStore;
+    use crate::store::contract::nodes::{node, with_features};
+    use crate::store::reform::tests::{LOG, answer, copy, shard};
+    use crate::store::reform::{ReformReply, ReformRequest, ReformScope};
+
+    let offsets = felix_common::fleet::RAFT_REFORM_OFFSETS.name();
+    let baseline: Vec<&str> = felix_common::fleet::BASELINE
+        .iter()
+        .map(|feature| feature.name())
+        .collect();
+    let plan_with = |without: &'static [&'static str]| {
+        let baseline = baseline.clone();
+        async move {
+            let store = store_with_limits(100, 1000).with_shard_engine("raft");
+            for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+                store
+                    .register_node(with_features(node(id, 7600 + i as u16), &baseline))
+                    .await
+                    .expect("node");
+            }
+            store
+                .finalize_fleet_feature(offsets)
+                .await
+                .expect("finalize");
+            // The leader reported offsets up to 900 committed, far past the
+            // index, so offset bounds move the first offset.
+            let mut shard = shard();
+            shard.raft_floor = Some(RaftFloor {
+                incarnation: 3,
+                offset_floor: 4,
+                epoch: 0,
+                index: 4,
+                term: 2,
+                next_offset: Some(900),
+            });
+            store
+                .shards
+                .write()
+                .await
+                .records
+                .insert(shard.key.clone(), shard);
+            let created = store
+                .reform(ReformRequest::Create {
+                    scope: ReformScope::Cluster,
+                    restore: None,
+                })
+                .await
+                .expect("create");
+            let ReformReply::Created { plan_id } = created else {
+                panic!("{created:?}");
+            };
+            for _ in 0..8 {
+                for id in ["a", "b", "c"] {
+                    let ReformReply::Surveys { surveys } = store
+                        .reform(ReformRequest::Surveys {
+                            node_id: id.to_string(),
+                        })
+                        .await
+                        .expect("surveys")
+                    else {
+                        panic!("surveys");
+                    };
+                    let answers = surveys
+                        .iter()
+                        .map(|survey| {
+                            let mut answer = serde_json::to_value(answer(
+                                survey,
+                                copy(&LOG, Some(4), Some(2), &survey.probes),
+                            ))
+                            .expect("json");
+                            if !without.contains(&id) {
+                                answer["features"] = serde_json::json!([offsets]);
+                            }
+                            serde_json::from_value(answer).expect("answer")
+                        })
+                        .collect();
+                    store
+                        .reform(ReformRequest::Reports {
+                            node_id: id.to_string(),
+                            answers,
+                        })
+                        .await
+                        .expect("reports");
+                }
+            }
+            let ReformReply::Plan { plan: Some(plan) } = store
+                .reform(ReformRequest::View { plan_id })
+                .await
+                .expect("view")
+            else {
+                panic!("no plan");
+            };
+            let shard = &plan.shards[0];
+            assert_eq!(shard.state, "reform", "{shard:?}");
+            let plan = shard.plan.clone().expect("plan");
+            (plan.first_index, plan.first_offset)
+        }
+    };
+    assert_eq!(plan_with(&[]).await, (5, Some(900)), "every answer has it");
+    assert_eq!(
+        plan_with(&["c"]).await,
+        (5, Some(5)),
+        "c's answer lacks it, though its record has it"
     );
 }

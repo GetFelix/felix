@@ -14,6 +14,7 @@ pub(crate) fn delivery(record: GroupDelivery) -> Result<felix_wire::GroupRecord>
         payload: Default::default(),
         attempts: record.attempts,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,

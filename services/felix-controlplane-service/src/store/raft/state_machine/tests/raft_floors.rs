@@ -22,6 +22,7 @@ fn raise(shard: &crate::model::ShardAssignment, index: u64) -> MetaCommand {
         mark_formed: false,
         vouched_voters: false,
         note_leader: false,
+        native_floor: false,
     }
 }
 

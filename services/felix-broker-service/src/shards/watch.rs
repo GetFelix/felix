@@ -154,9 +154,14 @@ pub struct PlacedEpoch {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RaftFloor {
     pub incarnation: u64,
+    /// The highest committed index of any epoch.
     pub offset_floor: u64,
     pub epoch: u64,
     pub index: u64,
+    /// The highest committed next offset of any epoch. `None` from a
+    /// control plane that keeps none yet, which reads as `offset_floor + 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
 }
 
 /// The stream incarnation and group epoch of a Raft group the control
@@ -174,13 +179,18 @@ pub struct RaftBases {
     pub bases: Vec<RaftEpochBase>,
 }
 
-/// One re-form's base: its last log id, none for an empty base, and the
-/// epoch's first index.
+/// One re-form's base: its last log id, none for an empty base, the
+/// epoch's first index and, when recorded, its first offset and the end of
+/// the offsets it lost.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RaftEpochBase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_last: Option<RaftLogId>,
     pub first_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_end: Option<u64>,
 }
 
 /// A log id with its group epoch.
@@ -274,6 +284,8 @@ impl ShardAssignment {
                             term: last.term,
                         }),
                     first_index: base.first_index,
+                    first_offset: base.first_offset,
+                    lost_end: base.lost_end,
                 })
                 .collect(),
         )

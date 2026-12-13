@@ -155,6 +155,20 @@ pub(crate) const REFORM_ALONE_LEVEL: u16 = 55;
 /// (`MetaCommand::AbandonRaftEpoch`).
 pub(crate) const ABANDON_EPOCH_LEVEL: u16 = 56;
 
+/// The metadata level whose members keep each Raft shard's committed next
+/// offset beside its offset floor (`RaftFloor::next_offset`), from the
+/// offset a leader's floor report carries.
+pub(crate) const RAFT_OFFSET_FLOOR_LEVEL: u16 = 60;
+
+/// The metadata level whose members keep each re-form base's first offset
+/// and lost range end (`RaftEpochBase::first_offset`, `lost_end`).
+pub(crate) const RAFT_EPOCH_OFFSETS_LEVEL: u16 = 61;
+
+/// The metadata level whose members keep the offset floor of a shard that
+/// started on Raft, not only of one that switched
+/// (`MetaCommand::RecordRaftFloors::native_floor`).
+pub(crate) const RAFT_NATIVE_FLOOR_LEVEL: u16 = 62;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;

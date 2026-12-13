@@ -45,6 +45,7 @@ async fn an_abandon_waits_for_the_stores_own_dead_set(store: &dyn ControlPlaneSt
         leader: "abandon-b".to_string(),
         planned_at_millis: 1_800_000_000_000,
         offset_gap: DEFAULT_OFFSET_GAP,
+        offsets: false,
     };
 
     let refused = store.abandon_raft_epoch(&shard.key, start.clone()).await;

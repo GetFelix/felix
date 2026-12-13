@@ -734,16 +734,16 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
             ShardKind::Stream,
             &voters,
             base,
-            gap_end,
+            (gap_end, None),
             carry,
         )
     };
     let folded = fold(true).await.expect("fold");
     let snapshot = StreamSnapshot::decode(&folded.data).expect("decode");
-    assert_eq!(snapshot.end_after(19), 20);
+    assert_eq!(snapshot.end_after(19).expect("end"), 20);
     let older = fold(false).await.expect("the older layout reads 20 too");
     let older = StreamSnapshot::decode(&older.data).expect("decode");
-    assert_eq!(older.end_after(19), 20);
+    assert_eq!(older.end_after(19).expect("end"), 20);
     log.close().await.expect("close");
 }
 

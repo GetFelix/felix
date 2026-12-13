@@ -78,6 +78,10 @@ pub struct LogStart {
 pub struct EpochStart {
     pub after: LogStart,
     pub first: LogStart,
+    /// Where the offsets the re-form lost end: from `after` up to here the
+    /// control plane saw them committed and the base does not hold them.
+    /// `None` when the re-form recorded no end. Read clamped to the jump.
+    pub lost_end: Option<Offset>,
 }
 
 impl EpochStart {
@@ -96,14 +100,29 @@ impl EpochStart {
     }
 }
 
-/// A re-form epoch as the copy's `raft-epoch` file names it, by index: its
-/// base ends at index `after` and its first entry is at index `first`. The
-/// offsets come from the log, which alone knows where the base ends, so
-/// every member that holds the base derives the same [`EpochStart`].
+/// Why a run of offsets in a re-form's jump holds no record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReformSkip {
+    /// Committed, but the re-form's base did not hold them.
+    Lost,
+    /// Padding above the base no one saw committed.
+    Skipped,
+}
+
+/// A re-form epoch as the copy's `raft-epoch` file names it: its base ends
+/// at index `after` and its first entry is at index `first`. When the file
+/// records the epoch's first offset, the epoch starts there; otherwise the
+/// offsets come from the log, which alone knows where the base ends. Either
+/// way every member that holds the base derives the same [`EpochStart`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpochGap {
     pub after: Index,
     pub first: Index,
+    /// The first offset the re-form planned, from the base's
+    /// `first_offset`. `None` pads by index ([`gap_end_offset`]).
+    pub first_offset: Option<Offset>,
+    /// The base's `lost_end`, see [`EpochStart::lost_end`].
+    pub lost_end: Option<Offset>,
 }
 
 impl EpochGap {
@@ -117,10 +136,19 @@ impl EpochGap {
             after,
             first: LogStart {
                 index: self.first,
-                offset: gap_end_offset(after, self.first),
+                offset: epoch_offset(after, self.first, self.first_offset),
             },
+            lost_end: self.lost_end,
         }
     }
+}
+
+/// Where an epoch at index `first` over a base that ends at `after` starts
+/// its offsets: at `planned`, the first offset the re-form recorded, or by
+/// index padding without one. A planned offset below the base's end is
+/// kept as it is, so [`EpochStart`]'s check refuses it.
+pub fn epoch_offset(after: LogStart, first: Index, planned: Option<Offset>) -> Offset {
+    planned.unwrap_or_else(|| gap_end_offset(after, first))
 }
 
 /// The base offset of a re-form epoch's first entry, at index `first`,
@@ -638,6 +666,26 @@ impl FrameLog {
         self.sealed
             .first()
             .map_or(self.active.header().base_offset, |s| s.header.base_offset)
+    }
+
+    /// Why a reader passing over `run` got none of its offsets, when any of
+    /// them lies in a re-form's jump between an epoch's base and its first
+    /// entry. A run that holds offsets the re-form lost is reported as lost,
+    /// the more serious of the two.
+    pub fn reform_skip(&self, run: std::ops::Range<Offset>) -> Option<ReformSkip> {
+        let overlaps = |from: Offset, to: Offset| from < to && run.start < to && from < run.end;
+        let mut found = None;
+        for epoch in &self.epochs {
+            let (after, first) = (epoch.after.offset, epoch.first.offset);
+            let lost_end = epoch.lost_end.map_or(after, |end| end.clamp(after, first));
+            if overlaps(after, lost_end) {
+                return Some(ReformSkip::Lost);
+            }
+            if overlaps(after, first) {
+                found = Some(ReformSkip::Skipped);
+            }
+        }
+        found
     }
 
     /// The last entry on disk, at or below the purged id too.

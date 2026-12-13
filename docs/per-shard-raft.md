@@ -727,8 +727,8 @@ alone.
 Only that evidence counts: no age and no timer.
 
 A kept directory is also held while its reservation (`raft-reserved`, see
-`docs/storage-format.md`) is above the current copy's. A rotation carries the
-highest reservation into the new copy, so this holds only a directory some
+`docs/storage-format.md`) is above the current copy's in its index or its
+offset bound. A rotation carries the highest of each into the new copy, so this holds only a directory some
 other path left uncovered, and deleting it would lose how far a re-form must
 pad.
 Each held directory is logged with both reservations, the kept one's and the
@@ -885,7 +885,8 @@ How the plan is made:
   epoch. A survey names its plan id and round, and an answer counts only
   for the current round and only from a broker that round asked, so no
   earlier answer is reused (issue #2304). The answer is keyed by the
-  broker the credential belongs to.
+  broker the credential belongs to, and lists the fleet features the
+  broker's running build reports.
 - The control plane plans from the answers (`raft_copy::wire::survey_step`).
   A plan that needs a broker's commit or last index it was not told asks
   again, at most 8 rounds. A broker that does not answer a round within
@@ -1005,8 +1006,9 @@ drops; a stored snapshot past the base is refused. The state machine is
 deterministic and every voter holds the same base, so every voter stores
 the same state whatever snapshot its fold began from, and a learner that installs it from the leader gets the
 same state. The purged id the start writes at the gap's end carries the
-offset the fold carries, both read from where the base ends in the log
-(`FrameStore::epoch_first_offset`), so the voter and that learner start the
+offset the fold carries: the first offset the base records, or without one
+the offset derived from where the base ends in the log
+(`FrameStore::epoch_first_offset`). So the voter and that learner start the
 epoch's first entry at the same offset.
 
 **The marks follow the start.** A start can leave a log below its marks: a
@@ -1138,9 +1140,12 @@ mechanism:
   restores from one backup read the same copy, floor, reservation and
   bases, so the index cannot come from them.
 
-  It comes from a time line instead. The assumption: a shard gives out at
-  most 2^13 offsets per millisecond (8 per microsecond, half the line's
-  slope R = 2^14), counting every offset a re-form skips. Epoch 0 starts
+  It comes from a time line instead. The rule: a shard gives out at most
+  2^13 offsets per millisecond (8 per microsecond, half the line's slope
+  R = 2^14), plus a bounded burst, counting every offset a re-form skips.
+  A leader enforces it with a token bucket when it proposes
+  (`docs/raft-batch-entries-design.md`, "The restore time line moves to
+  offsets"). Epoch 0 starts
   near 0, far below the line. Every restored epoch starts on the line at
   its plan time, and the line rises twice as fast as the epoch can give
   out offsets, so at any time t every offset ever given out is below
@@ -1193,9 +1198,8 @@ mechanism:
   out twice (`FelixRaftRestoreRepeated`); without the line a second restore
   from one backup reuses one (`FelixRaftRestoreRepeatedNoTime`), and so does
   adding the gap past the backup's end (`FelixRaftRestoreRepeatedEndGap`).
-- What this does not cover: a shard giving out offsets faster than 2^13
-  per millisecond sustained, or control-plane clocks more than about four
-  minutes apart. Either can give an offset out again, and readers who kept
+- What this does not cover: control-plane clocks more than about four
+  minutes apart. That can give an offset out again, and readers who kept
   offsets past the point must then treat them as reassigned. The check
   reads the floor and bases the control plane holds, so a restore over
   metadata restored from before an epoch does not see that epoch. The line
@@ -4000,7 +4004,9 @@ compiler keeps apart from a record offset, `offsets_taken` and
 `one_per_entry`, the identity that holds only below the marker. A caller
 with a log asks the log; `one_per_entry` is for a record log, a group's
 first entries, and the fallback when neither a log nor a snapshot can say
-where an entry ends.
+where an entry ends. Past the marker there is no fallback: a purge, an
+append past the log's end, a snapshot install or a member's open that finds
+no end for an entry fails with an error.
 
 - **Who proposes it.** A leader of a stream shard whose term is open, on
   its timer check, while its applied log holds no marker
@@ -6761,12 +6767,22 @@ starts a list, and a target written by such an entry marks a started list
 #### Offset floor
 
 The control plane keeps `raft_floor` on each Raft shard's record, per stream
-`incarnation`. It holds two separate things:
+`incarnation`. It holds three separate things:
 
 - `offset_floor`: the highest committed index any leader reported, in any
   reform epoch of the incarnation. The re-form start reads it ("Offsets are
   not reused") so a new epoch gives out no offset at or below one that was
   acknowledged.
+- `next_offset`: the highest committed next offset any leader reported in
+  any reform epoch of the incarnation, that is, the offset after the
+  reported entry. An entry that holds no record does not move it, and it
+  only rises. A
+  report that cannot say counts as one past its index, and a floor kept
+  before any report carried one reads as one past `offset_floor`. Both are
+  at or above the true next offset while every entry holds at most one
+  record. Re-forms still start from `offset_floor`; the offset bound is for
+  when an entry holds a batch (`docs/raft-batch-entries-design.md`,
+  "Re-form and restore start in both numbers").
 - `epoch`, `index` and `term`: the exact last committed log id a leader of
   the current epoch reported. A rule that matches a copy's log against a log
   id reads this one. Its index and term always come from the same report.
@@ -6783,7 +6799,9 @@ The control plane keeps `raft_floor` on each Raft shard's record, per stream
   again.
 - **Cache groups are reported too.** The control plane skips a shard it does
   not keep a floor for, a cache shard or one not on Raft, without failing the
-  batch.
+  batch. A stream shard keeps one whether it switched from the old engine or
+  started on Raft. One that started on Raft keeps it only from metadata level
+  62, so before that its re-form plans have no `next_offset` to read.
 - **It only rises within an epoch.** A report replaces the exact log id when
   its index is higher and its term is not lower. An equal or lower index
   changes nothing. A higher index at a lower term contradicts the held log
@@ -6802,7 +6820,11 @@ The control plane keeps `raft_floor` on each Raft shard's record, per stream
   the rest of the batch still applies. The answer is `raised`, the number of
   floors that moved.
 
-The floor is metadata level 38. Below it every report is refused with 409,
+The floor is metadata level 38, `next_offset` level 60, and the floor of a
+shard that started on Raft level 62. Below 60 the store leaves the reported
+next offset out, so the floor keeps none. Below 62 the store proposes the
+batch without `native_floor`, and every member skips such a shard's entry. Below
+38 every report is refused with 409,
 by the store and again by the leader that would append it. Nothing reads
 the floor yet: the re-form's refusal to run a first form for an incarnation
 that has a floor is not built.
@@ -6997,6 +7019,9 @@ Why it is safe:
   standalone broker, and the same refusal applies, with the offset floor
   the broker's assignment carries as one more index the line must clear.
   The control plane checks only that the first index is above the floor.
+  The broker's assignment carries the floor because the assignment view
+  sends it. A plan made without it is refused as `FloorRaised` while the
+  control plane holds one.
 - A directory restored from before an earlier re-form plans an epoch the
   record already holds, for another copy, so the broker neither asks nor
   stops it. A start from that record's seed would be refused anyway: the
@@ -8236,7 +8261,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:107` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:939` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:975` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

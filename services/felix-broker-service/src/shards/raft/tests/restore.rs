@@ -169,6 +169,8 @@ async fn replan(
             gap: DEFAULT_OFFSET_GAP,
             planned_at_millis: PLANNED_AT,
         }),
+        next_offset: None,
+        offsets: false,
     };
     let mut asked = first_probes(&record);
     let mut reports = BTreeMap::new();
@@ -186,7 +188,7 @@ async fn replan(
             SurveyStep::Planned(view) => {
                 // The wiped copies' votes are unknown: the operator accepts.
                 let starts = plan_starts(&record, &parsed, true).expect("starts");
-                return (view, starts);
+                return (*view, starts);
             }
             SurveyStep::Ask(next) => {
                 asked = next;

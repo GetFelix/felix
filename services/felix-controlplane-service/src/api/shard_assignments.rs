@@ -275,9 +275,9 @@ fn routed(
     assignment.raft_copy_ids.clear();
     // `placed` stays: a broker reads the group epoch from it, and
     // `raft_formed` too: a broker stops re-sending a marked group's floor.
-    // No broker reads the floor, the ordered targets or the reported
-    // leader yet.
-    assignment.raft_floor = None;
+    // The floor stays: a group of one's re-form plans from it, and a plan
+    // below it is refused. No broker reads the ordered targets or the
+    // reported leader yet.
     assignment.raft_ordered = None;
     assignment.raft_leader = None;
     let target = assignment

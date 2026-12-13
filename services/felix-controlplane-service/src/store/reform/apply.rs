@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use felix_storage::raft_copy::{
-    BrokerReport, PlanView, SurveyStep, WireStart, plan_starts, survey_step,
+    BrokerReport, GroupRecord, PlanView, SurveyStep, WireStart, plan_starts, survey_step,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -45,6 +45,9 @@ pub(super) struct ShardApply {
 enum Phase {
     Stopping {
         reports: BTreeMap<String, BrokerReport<String>>,
+        /// Brokers whose stop answer says they have
+        /// `raft_reform_offsets`.
+        offsets_from: BTreeSet<String>,
         started: Instant,
     },
     /// The compare passed; the next request writes it.
@@ -207,11 +210,12 @@ impl ReformPlans {
                 shard.round += 1;
                 Phase::Stopping {
                     reports: BTreeMap::new(),
+                    offsets_from: BTreeSet::new(),
                     started: now,
                 }
             };
             shard.apply = Some(ShardApply {
-                planned: planned.clone(),
+                planned: (**planned).clone(),
                 accepted,
                 starts: BTreeMap::new(),
                 phase,
@@ -338,15 +342,23 @@ pub(super) fn record(
         return false;
     }
     let taken = match (&mut apply.phase, answer.kind) {
-        (Phase::Stopping { reports, .. }, SurveyKind::Stop) if !reports.contains_key(node) => {
-            match BrokerReport::try_from(answer.report) {
-                Ok(report) => {
-                    reports.insert(node.to_string(), report);
-                    true
+        (
+            Phase::Stopping {
+                reports,
+                offsets_from,
+                ..
+            },
+            SurveyKind::Stop,
+        ) if !reports.contains_key(node) => match BrokerReport::try_from(answer.report) {
+            Ok(report) => {
+                reports.insert(node.to_string(), report);
+                if answer.features.contains(super::OFFSETS) {
+                    offsets_from.insert(node.to_string());
                 }
-                Err(_) => false,
+                true
             }
-        }
+            Err(_) => false,
+        },
         (Phase::Starting { started, .. }, SurveyKind::Start) => started.insert(node.to_string()),
         _ => false,
     };
@@ -362,7 +374,11 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
     let Some(apply) = &shard.apply else { return };
     let mut starts = None;
     let next = match &apply.phase {
-        Phase::Stopping { reports, started } => {
+        Phase::Stopping {
+            reports,
+            offsets_from,
+            started,
+        } => {
             let missing: Vec<&str> = shard
                 .asked_brokers
                 .iter()
@@ -370,9 +386,12 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
                 .map(String::as_str)
                 .collect();
             if missing.is_empty() {
-                let mut next = compare(shard, &apply.planned, reports);
+                // Offsets again from the post-stop answers: a broker rolled
+                // back since the survey would start from its first index.
+                let record = shard.planned_record(offsets_from);
+                let mut next = compare(shard, record.as_ref(), &apply.planned, reports);
                 if let Phase::Due(due) = &mut next
-                    && let Some(record) = &shard.record
+                    && let Some(record) = &record
                 {
                     starts = plan_starts(record, reports, apply.accepted);
                     due.starts = starts.clone().unwrap_or_default();
@@ -413,14 +432,15 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
 /// operator read is written: nothing is done that the operator did not see.
 fn compare(
     shard: &ShardSurvey,
+    record: Option<&GroupRecord<String>>,
     planned: &PlanView,
     reports: &BTreeMap<String, BrokerReport<String>>,
 ) -> Phase {
-    let Some(record) = &shard.record else {
+    let Some(record) = record else {
         return ended("failed", "the shard has no record to re-form from");
     };
     match survey_step(record, reports, &shard.probes) {
-        SurveyStep::Planned(now) if &now == planned => {
+        SurveyStep::Planned(now) if *now == *planned => {
             let planned_floor = [record.floor.map(|f| f.index), record.offset_floor]
                 .into_iter()
                 .flatten()
@@ -436,6 +456,8 @@ fn compare(
                         term,
                     }),
                     first_index: now.first_index,
+                    first_offset: now.first_offset,
+                    lost_end: now.lost_end,
                 },
                 voters: now.voters.iter().cloned().collect(),
                 dead: record.dead.clone(),

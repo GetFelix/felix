@@ -44,6 +44,7 @@ mod machine;
 mod membership;
 mod memory_group;
 mod network;
+mod offset_bucket;
 mod offsets;
 mod peer;
 mod propose;
@@ -82,12 +83,12 @@ pub use membership::{Target, TargetVersion};
 pub use memory_group::{BrokerLease, MemoryRefusal, MemoryWrite};
 pub use network::{Addressee, AgreeingPeers, RaftReply, RaftRequest, RaftTransport, Refused};
 pub use peer::{PeerAddresses, PeerTransport};
-pub use propose::{AckAt, AnswerAt, Batch, Record, Sequenced};
+pub use propose::{AckAt, AnswerAt, Batch, MAX_BATCH_RECORDS, Record, Sequenced};
 pub use reform::{GapSnapshot, reform_report};
 pub use root::{RootOpened, RootReport, open_root};
 pub use runtime::{
     ElectionLoad, FollowerProgress, GroupRuntime, GroupStatus, InitializeError, InvalidTimers,
-    NotBlank, OpenError, OpenedMember, Role, RuntimeConfig,
+    LedReport, NotBlank, OpenError, OpenedMember, Role, RuntimeConfig,
 };
 pub use stream_snapshot::stream_snapshot_end;
 #[cfg(any(test, feature = "testing"))]

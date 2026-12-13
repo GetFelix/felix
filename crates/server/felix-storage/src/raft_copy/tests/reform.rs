@@ -232,7 +232,14 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
     let (_copies, old, new) = rotated(&root, 3).await;
     let kept = kept_dir(&root).join(format!("0.{old:016x}"));
     assert_eq!(rotated_by::load(&kept).expect("by"), RotatedBy::Restore);
-    reserved::store(&kept, Index::new(9)).expect("reserve");
+    reserved::store(
+        &kept,
+        reserved::Reservation {
+            index: Index::new(9),
+            next_offset: 7,
+        },
+    )
+    .expect("reserve");
     new.log.close().await.expect("close");
 
     let probes = BTreeSet::from([1, 3, 8]);
@@ -252,6 +259,7 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
     );
     assert_eq!(kept_read.rotated_by, Some(RotatedBy::Restore));
     assert_eq!(kept_read.reserved, Some(9));
+    assert_eq!(kept_read.reserved_offset, Some(7));
     assert_eq!(kept_read.epoch, None);
     assert_eq!(
         kept_read.terms,
@@ -267,6 +275,8 @@ async fn a_survey_reads_every_copy_with_its_reason_and_terms() {
                 term: 1,
             }),
             first_index: 6,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(&kept, &file).expect("epoch");
@@ -322,6 +332,8 @@ fn a_copy_without_an_epoch_file_names_no_epoch() {
         bases: vec![EpochBase {
             base_last: None,
             first_index: 3,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(dir.path(), &file).expect("epoch");
@@ -340,6 +352,8 @@ fn an_epoch_file_that_breaks_its_rules_does_not_decode() {
             term: 1,
         }),
         first_index,
+        first_offset: None,
+        lost_end: None,
     };
     let store = |bases: Vec<EpochBase>| {
         epoch_file::store(
@@ -408,6 +422,8 @@ async fn started(extra: &[(u64, u64)]) -> TempDir {
                 term: 1,
             }),
             first_index: 8,
+            first_offset: None,
+            lost_end: None,
         }],
     };
     epoch_file::store(dir.path(), &file).expect("epoch");
@@ -491,6 +507,8 @@ async fn replan(extra: &[(u64, u64)]) -> Result<ReformPlan<&'static str>, Refuse
         seed: Some(BTreeSet::from([("a", 1), ("b", 2), ("c", 3)])),
         ordered: Some(Vec::new()),
         restore: None,
+        next_offset: None,
+        offsets: false,
     };
     plan_reform(&record, &reports)
 }
@@ -592,6 +610,8 @@ async fn a_plan_never_takes_a_kept_adopted_base() {
         seed: Some(BTreeSet::from([("a", 1), ("b", 2), ("c", 3)])),
         ordered: Some(Vec::new()),
         restore: None,
+        next_offset: None,
+        offsets: false,
     };
     let plan = plan_reform(&record, &reports).expect("a plan");
     assert_ne!(plan.source.1, Source::Kept(adopted.path().to_path_buf()));

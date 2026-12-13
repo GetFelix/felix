@@ -525,7 +525,27 @@ async fn store_with_member_at(
     dir: &std::path::Path,
     level: u16,
 ) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
-    let store = single_node_store(dir).await;
+    with_member_at(single_node_store(dir).await, level).await
+}
+
+/// [`store_with_member_at`] on a cluster that runs Raft shards.
+async fn raft_store_with_member_at(
+    dir: &std::path::Path,
+    level: u16,
+) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
+    let store = unrecorded_store(dir).await;
+    store
+        .local()
+        .expect("caught up")
+        .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
+        .await;
+    with_member_at(store, level).await
+}
+
+async fn with_member_at(
+    store: Arc<RaftStore>,
+    level: u16,
+) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(level));
     let addr = stub_member(Arc::clone(&version)).await;
     store
@@ -3862,6 +3882,7 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
             mark_formed: false,
             vouched_voters: false,
             note_leader: false,
+            native_floor: false,
         });
         let answer = store.handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
@@ -3904,6 +3925,140 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
         );
     })
     .await;
+}
+
+/// A report's next offset is left out below level 60, where a member would
+/// refuse the entry, and kept from 60 on.
+#[tokio::test]
+async fn a_floor_keeps_the_next_offset_only_at_level_60() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), RAFT_OFFSET_FLOOR_LEVEL - 1).await;
+    let shared: &dyn ControlPlaneStore = store.as_ref();
+    crate::store::contract::shards::on_streams_of_its_own(shared, async {
+        let shard = crate::store::contract::raft_targets::switched(shared).await;
+        let report = |index| crate::model::RaftFloorReport {
+            next_offset: Some(index - 3),
+            ..crate::store::contract::raft_floors::entry(&shard, index, 1)
+        };
+        let held = || async {
+            shared
+                .get_shard_assignment(&shard.key)
+                .await
+                .expect("read")
+                .raft_floor
+                .map(|floor| (floor.index, floor.next_offset))
+        };
+        shared
+            .record_raft_floors("broker-x", vec![report(10)])
+            .await
+            .expect("below 60");
+        assert_eq!(held().await, Some((10, None)));
+
+        version.store(RAFT_OFFSET_FLOOR_LEVEL, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut index = 11;
+        while held().await.and_then(|(_, next)| next).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no next offset at level 60"
+            );
+            shared
+                .record_raft_floors("broker-x", vec![report(index)])
+                .await
+                .expect("at 60");
+            index += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The first report that carries one keeps the higher of it and one
+        // past the offset floor.
+        assert_eq!(held().await, Some((index - 1, Some(index - 1))));
+        shared
+            .record_raft_floors("broker-x", vec![report(index + 10)])
+            .await
+            .expect("at 60");
+        assert_eq!(held().await, Some((index + 10, Some(index + 7))));
+    })
+    .await;
+}
+
+/// A shard that started on Raft keeps no floor below level 62, where a
+/// member would keep none, and keeps one from 62 on.
+#[tokio::test]
+async fn a_shard_started_on_raft_keeps_its_floor_only_at_level_62() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = unrecorded_store(dir.path()).await;
+    store
+        .local()
+        .expect("caught up")
+        .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
+        .await;
+    let (store, version) = with_member_at(store, RAFT_NATIVE_FLOOR_LEVEL - 1).await;
+    let shared: &dyn ControlPlaneStore = store.as_ref();
+    crate::store::contract::shards::on_streams_of_its_own(shared, async {
+        let shard = crate::store::contract::raft_targets::held_set(shared).await;
+        let report = |index| crate::store::contract::raft_floors::entry(&shard, index, 1);
+        let held = || async {
+            shared
+                .get_shard_assignment(&shard.key)
+                .await
+                .expect("read")
+                .raft_floor
+                .map(|floor| floor.index)
+        };
+        shared
+            .record_raft_floors("broker-x", vec![report(10)])
+            .await
+            .expect("below 62");
+        assert_eq!(held().await, None);
+
+        version.store(RAFT_NATIVE_FLOOR_LEVEL, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut index = 11;
+        while held().await.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no floor at level 62");
+            shared
+                .record_raft_floors("broker-x", vec![report(index)])
+                .await
+                .expect("at 62");
+            index += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(held().await, Some(index - 1));
+    })
+    .await;
+}
+
+/// A re-form base's offsets are left out below level 61, where a member
+/// would refuse the entry, and kept from 61 on.
+#[tokio::test]
+async fn a_reform_base_keeps_its_offsets_only_at_level_61() {
+    for (level, kept) in [
+        (RAFT_EPOCH_OFFSETS_LEVEL - 1, false),
+        (RAFT_EPOCH_OFFSETS_LEVEL, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
+        let shared: &dyn ControlPlaneStore = store.as_ref();
+        crate::store::contract::shards::on_streams_of_its_own(shared, async {
+            let shard = crate::store::contract::raft_targets::held_set(shared).await;
+            shared.delete_node("broker-z").await.expect("deregister");
+            let mut start = crate::store::contract::reform_epochs::start(&shard, 0, 10);
+            start.base.first_offset = Some(10);
+            start.base.lost_end = Some(9);
+            let written = shared
+                .start_reformed_epoch(&shard.key, start)
+                .await
+                .expect("epoch 1");
+            let base = written.raft_bases.expect("bases").bases[0];
+            let offsets = (base.first_offset, base.lost_end);
+            if kept {
+                assert_eq!(offsets, (Some(10), Some(9)), "at {level}");
+            } else {
+                assert_eq!(offsets, (None, None), "at {level}");
+            }
+        })
+        .await;
+    }
 }
 
 /// On a store of its own: other node contracts enable fleet features.
@@ -4217,6 +4372,8 @@ async fn a_self_reform_is_refused_below_level_55() {
         base: crate::model::RaftEpochBase {
             base_last: None,
             first_index: 1,
+            first_offset: None,
+            lost_end: None,
         },
         voters: [("broker-a".to_string(), 7)].into(),
         dead: Default::default(),

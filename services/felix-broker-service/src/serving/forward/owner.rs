@@ -138,16 +138,7 @@ impl ForwardingHandler {
             kind: ShardKind::Stream,
         };
 
-        // A forward can reach this broker between a move's fence and its
-        // cut-over, or ahead of this broker's own routes. Either settles in
-        // milliseconds, so it waits here rather than bouncing the requester.
-        // A Raft shard has no move to wait out: its group says who leads.
         let on_raft = self.engine.on_raft(&key);
-        if !on_raft {
-            self.ingress
-                .settle(&key, publish.shard.generation, publish.shard.incarnation)
-                .await;
-        }
         if let Some(denial) = self.check_ownership(correlation_id, &key, &publish.shard) {
             return denial.into_publish_answer(correlation_id);
         }
@@ -389,7 +380,7 @@ impl ForwardingHandler {
                 CommitError::LeadershipLost { .. } | CommitError::NotAppended { .. } => {
                     ErrorCode::LeadershipLost
                 }
-                _ => ErrorCode::StorageFailed,
+                _ => refused_code(&err),
             };
             (code, err.to_string())
         };
@@ -455,7 +446,7 @@ impl ForwardingHandler {
                         .complete()
                         .await
                         .map(|first| first.map(|first| (first, first + records.saturating_sub(1))))
-                        .map_err(|err| (ErrorCode::StorageFailed, err.to_string())),
+                        .map_err(|err| (refused_code(&err), err.to_string())),
                     Some(Err(refused)) => return not_taken(refused),
                     None => return not_taken(RaftRefusal::NotLeading { term }),
                 }
@@ -528,14 +519,7 @@ impl ForwardingHandler {
             kind: ShardKind::Cache,
         };
 
-        // The same wait a forwarded publish makes, for the same reason, and
-        // as there, none for a Raft shard.
         let on_raft = self.engine.on_raft(&key);
-        if !on_raft {
-            self.ingress
-                .settle(&key, op.shard.generation, op.shard.incarnation)
-                .await;
-        }
         if let Some(denial) = self.check_ownership(correlation_id, &key, &op.shard) {
             return denial.into_cache_answer(correlation_id);
         }
@@ -1071,9 +1055,8 @@ impl ForwardingHandler {
 
     /// A write that passed the ownership check and was then refused by the
     /// fence: the shard stopped serving here while the request was on its way
-    /// in. Waits for the routes that say where it went, so the requester is
-    /// sent there; refused, and retried by the requester, only if the move
-    /// has not cut over within the hold.
+    /// in. Checked once more so a requester whose routes are behind is sent to
+    /// the new owner; otherwise refused, and the requester retries.
     async fn fenced(
         &self,
         correlation_id: u64,
@@ -1081,8 +1064,8 @@ impl ForwardingHandler {
         claimed: &ShardRef,
         refused: Fenced,
     ) -> Denial {
-        // A lapsed lease is not a move: no newer route is coming to wait for,
-        // and this broker must not name itself the owner while it lasts.
+        // A lapsed lease is not a move, and this broker must not name itself
+        // the owner while it lasts.
         if refused == Fenced::LeaseLapsed {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             return Denial::Refused {
@@ -1090,13 +1073,6 @@ impl ForwardingHandler {
                 detail: refused.to_string(),
             };
         }
-        self.ingress
-            .settle(
-                key,
-                claimed.generation.saturating_add(1),
-                claimed.incarnation,
-            )
-            .await;
         if let Some(denial) = self.check_ownership(correlation_id, key, claimed) {
             return denial;
         }
@@ -1276,6 +1252,15 @@ fn cache_error(correlation_id: u64, code: ErrorCode, detail: String) -> Internal
     })
 }
 
+/// The code for a publish the engine refused or failed. A batch refused for
+/// its size was never appended, and is answered as a direct write is.
+fn refused_code(err: &CommitError) -> ErrorCode {
+    match err {
+        CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. } => ErrorCode::TooLarge,
+        _ => ErrorCode::StorageFailed,
+    }
+}
+
 /// The code a Raft cache op that was not served is answered with.
 ///
 /// A requester sends a retryable code again, so only a refusal made before
@@ -1291,7 +1276,9 @@ fn raft_cache_code(
             ErrorCode::Unavailable
         }
         // Refused before the append, and answered as a direct write is.
-        NotServed::Commit(CommitError::TooLarge { .. }) => ErrorCode::TooLarge,
+        NotServed::Commit(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {
+            ErrorCode::TooLarge
+        }
         NotServed::Full(_) => ErrorCode::CacheFull,
         // A read changed nothing and is only not available here.
         _ if !writes => ErrorCode::Unavailable,

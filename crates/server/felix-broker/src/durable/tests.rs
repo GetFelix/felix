@@ -348,7 +348,7 @@ async fn a_shard_opened_at_a_base_begins_there_and_keeps_it() {
 }
 
 #[cfg(feature = "raft")]
-mod frames {
+pub(crate) mod frames {
     use felix_storage::raft_log::frame_log::FrameLogConfig;
     use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 
@@ -389,6 +389,84 @@ mod frames {
             .await
             .expect("append");
         StreamLog::from_frames(frames)
+    }
+
+    /// [`filled`]'s records, re-formed: the base ends at offset 3, and the
+    /// epoch from index 20 starts at offset 20 with one record, `c`.
+    pub(crate) async fn reformed(dir: &std::path::Path) -> StreamLog {
+        reformed_losing(dir, None).await
+    }
+
+    /// [`reformed`], with the re-form recording that offsets from the base's
+    /// end up to `lost_end` were committed and lost.
+    pub(crate) async fn reformed_losing(dir: &std::path::Path, lost_end: Option<u64>) -> StreamLog {
+        let frames = store(dir);
+        let records = vec![
+            record("a", RecordMark::None),
+            record("gen", RecordMark::GenerationStart),
+            record("b", RecordMark::None),
+        ];
+        frames
+            .append_for_tests(felix_storage::log::Index::ZERO, records, 1)
+            .await
+            .expect("append");
+        frames.close().await.expect("close");
+        drop(frames);
+        let base_last = felix_storage::log::Index::new(2);
+        let first = felix_storage::log::Index::new(20);
+        FrameStore::re_form_lost_for_tests(dir, base_last, 3, first, None, lost_end)
+            .expect("re-form");
+        let frames = store(dir);
+        frames.open_epoch_for_tests(first).await.expect("epoch");
+        frames
+            .append_for_tests(first, vec![record("c", RecordMark::None)], 2)
+            .await
+            .expect("append");
+        StreamLog::from_frames(frames)
+    }
+
+    /// **A run over a re-form's gap is skipped by the re-form; any other run
+    /// is a removal.** A reader is told which, so it can tell the broker's
+    /// own records and retention from offsets a re-form passed over.
+    #[tokio::test]
+    async fn a_run_over_a_reform_gap_is_skipped_by_the_reform() {
+        let dir = tempdir().expect("dir");
+        let log = reformed(dir.path()).await;
+        let seen: Vec<_> = log
+            .read_from(0, 1 << 20)
+            .await
+            .expect("read")
+            .iter()
+            .map(|r| r.offset)
+            .collect();
+        assert_eq!(seen, [0, 2, 20]);
+        assert_eq!(
+            log.skip_reason(3..20),
+            felix_wire::SkipReason::SkippedByReform
+        );
+        assert_eq!(
+            log.skip_reason(1..20),
+            felix_wire::SkipReason::SkippedByReform
+        );
+        assert_eq!(log.skip_reason(1..2), felix_wire::SkipReason::Removed);
+        assert_eq!(log.skip_reason(20..20), felix_wire::SkipReason::Removed);
+    }
+
+    /// **Offsets a re-form lost are reported lost**, the rest of its jump
+    /// skipped. The control plane saw offsets 3 to 9 committed, and the base
+    /// ends at 3: a reader passing over any of them is told acknowledged
+    /// records are gone, not only that a re-form moved past them.
+    #[tokio::test]
+    async fn a_run_over_a_reform_loss_is_lost_in_reform() {
+        let dir = tempdir().expect("dir");
+        let log = reformed_losing(dir.path(), Some(10)).await;
+        assert_eq!(log.skip_reason(3..20), felix_wire::SkipReason::LostInReform);
+        assert_eq!(log.skip_reason(9..10), felix_wire::SkipReason::LostInReform);
+        assert_eq!(
+            log.skip_reason(10..20),
+            felix_wire::SkipReason::SkippedByReform
+        );
+        assert_eq!(log.skip_reason(1..2), felix_wire::SkipReason::Removed);
     }
 
     #[tokio::test]

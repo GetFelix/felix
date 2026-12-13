@@ -70,11 +70,17 @@ struct Entry {
     formed: bool,
 }
 
+/// Reads the offset after a led group's entry: shard, incarnation, index.
+pub(crate) type OffsetReader = Arc<dyn Fn(&ShardKey, u64, u64) -> Option<u64> + Send + Sync>;
+
 /// The floors owed to the control plane, by shard and incarnation: a group
 /// of a new incarnation is a different group with a floor of its own.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Floors {
     entries: BTreeMap<(ShardKey, u64), Entry>,
+    /// Where a floor's next offset comes from. Asked only for the groups a
+    /// batch carries: it can read the log, and most led groups are idle.
+    offsets: Option<OffsetReader>,
     /// The last group a full batch carried. The next batch starts after it,
     /// so with more than [`MAX_BATCH`] groups moving every tick each one is
     /// still sent within a few ticks instead of the first ones every time.
@@ -82,6 +88,14 @@ pub(crate) struct Floors {
 }
 
 impl Floors {
+    /// Floors whose reports carry the next offset `offsets` reads.
+    pub(crate) fn reading_offsets(offsets: OffsetReader) -> Self {
+        Self {
+            offsets: Some(offsets),
+            ..Self::default()
+        }
+    }
+
     /// Take this tick's led groups. A group no longer in `led` is dropped,
     /// with whatever it still owed: it stopped here or stopped leading, and
     /// whoever leads it now reports. If it leads here again it starts owed.
@@ -141,6 +155,10 @@ impl Floors {
                 epoch: entry.epoch,
                 index: entry.at.index.get(),
                 term: entry.at.term,
+                next_offset: self
+                    .offsets
+                    .as_ref()
+                    .and_then(|read| read(key, *incarnation, entry.at.index.get())),
                 voters: entry.voters.clone(),
             })
             .collect();
@@ -240,7 +258,10 @@ pub(crate) async fn run<L: ControlPlaneLink>(
     credential: Option<NodeCredential>,
     stop: CancellationToken,
 ) {
-    let mut floors = Floors::default();
+    let mut floors = Floors::reading_offsets({
+        let shards = Arc::clone(&shards);
+        Arc::new(move |key, incarnation, index| shards.led_next_offset(key, incarnation, index))
+    });
     let mut every = tokio::time::interval(INTERVAL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut refreshed = tokio::time::Instant::now();
