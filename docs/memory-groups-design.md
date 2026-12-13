@@ -579,8 +579,9 @@ in-memory stream is refused before its write dispatch (`serving/commit_ops.rs`
 memory group
 (`an_offset_bearing_request_to_an_in_memory_stream_never_reaches_its_group`).
 The refusal is final only on the broker that serves the shard. Any other
-cluster member answers `not_leader` from routing, because its registration of
-the stream may be stale
+cluster member answers from routing, because its registration of the stream
+may be stale: `not_leader` naming the owner, or `shard_unavailable` while the
+owner is unknown or unreachable
 (`an_in_memory_stream_led_elsewhere_answers_not_leader`). One to a durable
 stream goes to the shard's Raft group, and a broker with no group for it
 answers from routing: `not_leader` naming the leader, or not ready
