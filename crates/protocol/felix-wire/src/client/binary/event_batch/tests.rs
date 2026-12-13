@@ -2,7 +2,9 @@ use bytes::{Bytes, BytesMut};
 
 use crate::binary::EventBatchMeta;
 use crate::error::Error;
-use crate::{FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED, Frame, FrameHeader, binary};
+use crate::{
+    FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED, Frame, FrameHeader, SkipReason, binary,
+};
 
 #[test]
 fn binary_event_batch_round_trip() {
@@ -168,7 +170,8 @@ fn skip_count_round_trips_on_both_batch_kinds() {
     let payloads = vec![Bytes::from_static(b"after")];
 
     let frame = Frame::decode(
-        binary::encode_event_batch_bytes_with_skip(9, &payloads, 41, 2).expect("encode"),
+        binary::encode_event_batch_bytes_with_skip(9, &payloads, 41, 2, SkipReason::LostInReform)
+            .expect("encode"),
     )
     .expect("frame");
     assert_eq!(
@@ -180,21 +183,119 @@ fn skip_count_round_trips_on_both_batch_kinds() {
         (
             batch.subscription_id,
             batch.base_offset,
-            batch.skipped_before
+            batch.skipped_before,
+            batch.skip_reason
         ),
-        (9, Some(41), 2)
+        (9, Some(41), 2, SkipReason::LostInReform)
     );
     assert_eq!(batch.payloads, payloads);
     assert_eq!(binary::peek_event_batch_base_offset(&frame), Some(41));
 
     let frame = Frame::decode(
-        binary::encode_shared_event_batch_bytes_with_skip(&payloads, 41, 2).expect("encode"),
+        binary::encode_shared_event_batch_bytes_with_skip(
+            &payloads,
+            41,
+            2,
+            SkipReason::SkippedByReform,
+        )
+        .expect("encode"),
     )
     .expect("frame");
     let batch = binary::decode_shared_event_batch(&frame).expect("decode");
-    assert_eq!((batch.base_offset, batch.skipped_before), (Some(41), 2));
+    assert_eq!(
+        (batch.base_offset, batch.skipped_before, batch.skip_reason),
+        (Some(41), 2, SkipReason::SkippedByReform)
+    );
     assert_eq!(batch.payloads, payloads);
     assert_eq!(binary::peek_event_batch_base_offset(&frame), Some(41));
+}
+
+/// The 0.8 layout puts a `u8` reason right after the count, before the
+/// publisher, on both batch kinds.
+#[test]
+fn the_skip_reason_follows_the_count() {
+    let payloads = vec![Bytes::from_static(b"x")];
+    let meta = binary::EventBatchMeta {
+        base_offset: Some(5),
+        skipped_before: 3,
+        skip_reason: SkipReason::SkippedByReform,
+        publisher: Some(b"p"),
+        ..binary::EventBatchMeta::default()
+    };
+    let bytes = binary::encode_event_batch_bytes_with_meta(1, &payloads, meta).expect("encode");
+    let frame = Frame::decode(bytes).expect("frame");
+    // subscription id, base offset, skip count, then the reason.
+    let at = 8 + 8 + 8;
+    assert_eq!(&frame.payload[at - 8..at], &3u64.to_be_bytes());
+    assert_eq!(frame.payload[at], 2);
+    assert_eq!(&frame.payload[at + 1..at + 3], &[1, b'p']);
+    let batch = binary::decode_event_batch(&frame).expect("decode");
+    assert_eq!(batch.skip_reason, SkipReason::SkippedByReform);
+    assert_eq!(batch.publisher.as_deref(), Some(&b"p"[..]));
+
+    let bytes = binary::encode_shared_event_batch_bytes_with_meta(&payloads, meta).expect("encode");
+    let frame = Frame::decode(bytes).expect("frame");
+    assert_eq!(frame.payload[16], 2);
+    let batch = binary::decode_shared_event_batch(&frame).expect("decode");
+    assert_eq!(
+        (batch.skipped_before, batch.skip_reason),
+        (3, SkipReason::SkippedByReform)
+    );
+}
+
+/// A reason this build does not know decodes as `Unknown` with the count
+/// intact: reading it as a removal would hide a loss, and refusing the frame
+/// would kill the subscription when a later release adds a reason.
+#[test]
+fn an_unknown_skip_reason_decodes_as_unknown() {
+    let payloads = vec![Bytes::from_static(b"x")];
+    let bytes =
+        binary::encode_shared_event_batch_bytes_with_skip(&payloads, 5, 3, SkipReason::Removed)
+            .expect("encode");
+    let frame = Frame::decode(bytes).expect("frame");
+    let mut payload = frame.payload.to_vec();
+    payload[16] = 3;
+    let frame = Frame::new(frame.header.flags, Bytes::from(payload)).expect("frame");
+    let batch = binary::decode_shared_event_batch(&frame).expect("decode");
+    assert_eq!(batch.skipped_before, 3);
+    assert_eq!(batch.skip_reason, SkipReason::Unknown);
+    assert_eq!(batch.payloads.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<SkipReason>("\"a_future_reason\"").expect("json"),
+        SkipReason::Unknown
+    );
+
+    // A frame that ends inside the reason is short, not a removal.
+    let bytes = binary::encode_event_batch_bytes_with_skip(1, &[], 5, 3, SkipReason::Removed)
+        .expect("encode");
+    let frame = Frame::decode(bytes).expect("frame");
+    let cut = Frame::new(frame.header.flags, frame.payload.slice(..8 + 8 + 8)).expect("frame");
+    assert!(matches!(
+        binary::decode_event_batch(&cut),
+        Err(Error::Incomplete)
+    ));
+}
+
+#[test]
+fn skip_reason_codes_round_trip() {
+    for reason in [
+        SkipReason::Removed,
+        SkipReason::LostInReform,
+        SkipReason::SkippedByReform,
+        SkipReason::Unknown,
+    ] {
+        assert_eq!(SkipReason::from_code(reason.code()), reason);
+        let json = serde_json::to_string(&reason).expect("encode");
+        assert_eq!(json, format!("\"{}\"", reason.as_str()));
+    }
+    assert_eq!(
+        SkipReason::Removed.max(SkipReason::SkippedByReform),
+        SkipReason::SkippedByReform
+    );
+    assert_eq!(
+        SkipReason::LostInReform.max(SkipReason::SkippedByReform),
+        SkipReason::LostInReform
+    );
 }
 
 #[test]
@@ -203,11 +304,18 @@ fn a_zero_skip_is_the_offsets_only_frame() {
     // that negotiated the bit costs nothing extra on ordinary batches.
     let payloads = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
     assert_eq!(
-        binary::encode_event_batch_bytes_with_skip(3, &payloads, 10, 0).expect("encode"),
+        binary::encode_event_batch_bytes_with_skip(3, &payloads, 10, 0, SkipReason::LostInReform)
+            .expect("encode"),
         binary::encode_event_batch_bytes_with_offset(3, &payloads, 10).expect("encode"),
     );
     assert_eq!(
-        binary::encode_shared_event_batch_bytes_with_skip(&payloads, 10, 0).expect("encode"),
+        binary::encode_shared_event_batch_bytes_with_skip(
+            &payloads,
+            10,
+            0,
+            SkipReason::LostInReform
+        )
+        .expect("encode"),
         binary::encode_shared_event_batch_bytes_with_offset(&payloads, 10).expect("encode"),
     );
     let frame = Frame::decode(
@@ -238,6 +346,7 @@ fn a_publisher_rides_either_batch_with_or_without_offsets() {
         let meta = binary::EventBatchMeta {
             base_offset,
             skipped_before: 2,
+            skip_reason: SkipReason::SkippedByReform,
             publisher: Some(b"alice"),
             timestamps: None,
             record_headers: None,
@@ -250,6 +359,10 @@ fn a_publisher_rides_either_batch_with_or_without_offsets() {
         assert_eq!(batch.subscription_id, 7);
         assert_eq!(batch.base_offset, base_offset);
         assert_eq!(batch.skipped_before, base_offset.map_or(0, |_| 2));
+        assert_eq!(
+            batch.skip_reason,
+            base_offset.map_or(SkipReason::Removed, |_| SkipReason::SkippedByReform)
+        );
         assert_eq!(batch.publisher.as_deref(), Some(&b"alice"[..]));
         assert_eq!(batch.payloads, payloads);
 
@@ -322,6 +435,7 @@ fn timestamps_ride_either_batch_with_every_other_field() {
         let meta = binary::EventBatchMeta {
             base_offset,
             skipped_before: 2,
+            skip_reason: SkipReason::SkippedByReform,
             publisher: Some(b"alice"),
             timestamps: Some(&times),
             record_headers: None,
@@ -569,6 +683,7 @@ fn headers_that_are_all_none_leave_the_frame_as_it_was() {
         let plain = EventBatchMeta {
             base_offset: Some(9),
             skipped_before: skipped,
+            skip_reason: SkipReason::Removed,
             publisher,
             timestamps: Some(&timestamps),
             record_headers: None,

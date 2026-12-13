@@ -26,9 +26,12 @@ pub struct Event {
     /// `offset - previous - 1 - skippedBefore` records were dropped.
     pub offset: Either<BigInt, Null>,
     /// How many offsets just before `offset` hold no event. Non-zero only on
-    /// the first event after a leader change, whose generation-start record
-    /// took an offset; zero from a broker that predates it.
+    /// the first event after records the broker never delivers, or after a
+    /// re-form's jump.
     pub skipped_before: BigInt,
+    /// Why those offsets hold no event: `"removed"`, `"lost_in_reform"`,
+    /// `"skipped_by_reform"` or `"unknown"`. `"removed"` when nothing was skipped.
+    pub skip_reason: String,
     /// The principal that published the record. Null unless `publishers` was
     /// set on `connect`, and for a record the broker has no principal for.
     pub publisher: Either<String, Null>,
@@ -50,6 +53,7 @@ impl From<felix_client::Event> for Event {
             payload: event.payload.to_vec().into(),
             offset: or_null(event.offset.map(BigInt::from)),
             skipped_before: BigInt::from(event.skipped_before),
+            skip_reason: event.skip_reason.as_str().to_string(),
             publisher: or_null(event.publisher.map(|p| p.to_string())),
             timestamp_micros: or_null(event.timestamp_micros.map(BigInt::from)),
             headers: or_null(event.headers.map(RecordHeaders::from)),
@@ -70,6 +74,8 @@ pub struct GroupRecord {
     /// delivered (generation starts, records retention removed), so a hole
     /// with this count will not fill. Zero from a broker that predates it.
     pub skipped_before: BigInt,
+    /// Why those offsets hold nothing, as for `Event.skipReason`.
+    pub skipped_reason: String,
     /// The principal that published the record. Null unless `publishers` was
     /// set on `connect`.
     pub publisher: Either<String, Null>,
@@ -85,10 +91,16 @@ impl From<felix_wire::GroupRecord> for GroupRecord {
             payload: record.payload.to_vec().into(),
             attempts: record.attempts,
             skipped_before: BigInt::from(record.skipped_before),
+            skipped_reason: skipped_reason(record.skipped_reason),
             publisher: or_null(record.publisher),
             timestamp_micros: or_null(record.timestamp_micros.map(BigInt::from)),
         }
     }
+}
+
+/// A group record's skip reason by name, `"removed"` when it skipped nothing.
+pub(crate) fn skipped_reason(reason: Option<felix_wire::SkipReason>) -> String {
+    reason.unwrap_or_default().as_str().to_string()
 }
 
 /// The delivery a nack names: a [`GroupRecord`] as `groupPoll` returned it.

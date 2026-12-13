@@ -10,8 +10,8 @@ mod inspect;
 
 pub use fields::{
     AckMode, BrokerEndpoint, CacheCondition, CursorErrorReason, GroupClaims, GroupRecord,
-    LeaseToken, PublishRefusalReason, ShardKind, ShardOwner, StartPosition, StateChange,
-    StreamRecord,
+    LeaseToken, PublishRefusalReason, ShardKind, ShardOwner, SkipReason, StartPosition,
+    StateChange, StreamRecord,
 };
 pub use inspect::{
     InspectedAssignment, InspectedFence, InspectedLease, InspectedRaft, InspectedReplica,

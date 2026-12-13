@@ -182,13 +182,13 @@ change:
   to `NotAppended`, so it is answered before its turn
   (`crates/server/felix-broker/src/broker/publish/proposed.rs:829` `refuse`).
 - `finish` holds every failed batch as a gap
-  (`crates/server/felix-broker/src/broker/publish/proposed.rs:907` `gap`),
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:908` `gap`),
   and releasing a gap restarts the replay ring
-  (`crates/server/felix-broker/src/broker/publish/completion.rs:727` `restart_ring`,
+  (`crates/server/felix-broker/src/broker/publish/completion.rs:736` `restart_ring`,
   `crates/server/felix-broker/src/stream/state.rs:330` `clear`). A gap is
   for an unknown outcome. Today a mismatch is held as a blank, which keeps
   the ring
-  (`crates/server/felix-broker/src/stream/committed.rs:457` `blank`). Held
+  (`crates/server/felix-broker/src/stream/committed.rs:460` `blank`). Held
   as a gap, every refused `publish_if` among writers racing for one tail
   would empty the ring and send every resuming reader to the log.
 

@@ -20,6 +20,19 @@ public enum Delivery
     AtLeastOnce = 1,
 }
 
+/// <summary>Why offsets a reader passed over hold nothing it will be given.</summary>
+public enum SkipReason : byte
+{
+    /// <summary>Retention or a trim removed them, or they held records the broker never delivers.</summary>
+    Removed = 0,
+    /// <summary>A re-form lost acknowledged records there.</summary>
+    LostInReform = 1,
+    /// <summary>A re-form started past them. The broker cannot tell whether any held a record.</summary>
+    SkippedByReform = 2,
+    /// <summary>A reason a newer broker sent that this library does not know. The gap is real; only its cause is unnamed.</summary>
+    Unknown = 255,
+}
+
 /// <summary>Why a subscription ended, or that it has not.</summary>
 public enum CloseReason
 {
@@ -374,6 +387,7 @@ public sealed class FelixClientOptions
 /// set none, and unless the broker took record headers.
 /// </param>
 /// <param name="Headers">The headers the publisher gave the record, in order; null or empty for a plain record.</param>
+/// <param name="SkipReason">Why the <paramref name="SkippedBefore"/> offsets hold no event; <see cref="SkipReason.Removed"/> when none were skipped.</param>
 public sealed record FelixEvent(
     ReadOnlyMemory<byte> Payload,
     long? Offset,
@@ -381,7 +395,8 @@ public sealed record FelixEvent(
     string? Publisher = null,
     long? TimestampMicros = null,
     ReadOnlyMemory<byte>? Key = null,
-    IReadOnlyList<Header>? Headers = null)
+    IReadOnlyList<Header>? Headers = null,
+    SkipReason SkipReason = SkipReason.Removed)
 {
     /// <summary><see cref="TimestampMicros"/> as a time; null when it is absent or out of range.</summary>
     public DateTimeOffset? Timestamp => Time.FromMicros(TimestampMicros);

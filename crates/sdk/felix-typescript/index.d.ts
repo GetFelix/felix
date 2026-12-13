@@ -25,6 +25,11 @@ export interface Event {
    */
   skippedBefore: bigint;
   /**
+   * Why the `skippedBefore` offsets hold no event. `"removed"` when nothing was
+   * skipped.
+   */
+  skipReason: SkipReason;
+  /**
    * The principal that published the record. `null` unless `publishers` was set
    * on `connect`, and for a record the broker has no principal for. It says
    * which principal the broker accepted the write from, not who wrote the
@@ -96,6 +101,8 @@ export interface GroupRecord {
    * count will not fill. `0n` from a broker that predates it.
    */
   skippedBefore: bigint;
+  /** Why those offsets hold nothing, as for `Event.skipReason`. */
+  skippedReason: SkipReason;
   /** The principal that published the record. `null` unless `publishers` was set on `connect`. */
   publisher: string | null;
   /**
@@ -169,6 +176,16 @@ export interface ShardEvent {
 
 /** How much the broker must have done before a publish resolves. */
 export type AckMode = "none" | "per_message" | "per_batch";
+
+/**
+ * Why offsets a reader passed over hold nothing it will be given: retention or a
+ * trim removed them, or they held records the broker never delivers
+ * (`"removed"`); a re-form lost acknowledged records there (`"lost_in_reform"`);
+ * or a re-form started past them without knowing whether any held a record
+ * (`"skipped_by_reform"`); or a reason a newer broker sent that this
+ * client does not name (`"unknown"`).
+ */
+export type SkipReason = "removed" | "lost_in_reform" | "skipped_by_reform" | "unknown";
 
 /** Where a new subscription begins. */
 export type StartPosition = "latest" | "earliest" | bigint;
@@ -534,6 +551,8 @@ export interface ShardedGroupRecord {
   /** How many times this record has been handed out, this delivery included. */
   attempts: number;
   skippedBefore: bigint;
+  /** Why those offsets hold nothing, as for `Event.skipReason`. */
+  skippedReason: SkipReason;
   /** The principal that published the record. `null` unless `publishers` was set on `connect`. */
   publisher: string | null;
   /** When the record was appended, in microseconds since the Unix epoch. `null` unless `timestamps` was set on `connect`. */

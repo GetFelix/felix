@@ -464,11 +464,13 @@ impl<C: GroupConsensus> RaftGroups<C> {
                     Some(record) if record.mark.is_data() => {
                         let record = crate::commit::client_record(record);
                         bytes += record.payload.len();
+                        let skipped_before = held.tracker.skipped_before(offset);
                         claimed.push(Claimed {
                             offset,
                             payload: record.payload,
                             attempts: held.tracker.attempts(offset),
-                            skipped_before: held.tracker.skipped_before(offset),
+                            skipped_before,
+                            skipped_reason: log.skip_reason(offset - skipped_before..offset),
                             publisher: record.publisher,
                             timestamp_micros: record.timestamp_micros,
                             term: Some(fresh.term),

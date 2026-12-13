@@ -77,6 +77,7 @@ fn message_cache_operations() {
                 payload: Bytes::from_static(b"one"),
                 attempts: 1,
                 skipped_before: 0,
+                skipped_reason: None,
                 publisher: None,
                 timestamp_micros: None,
                 term: None,
@@ -86,6 +87,7 @@ fn message_cache_operations() {
                 payload: Bytes::new(),
                 attempts: 3,
                 skipped_before: 1,
+                skipped_reason: Some(crate::SkipReason::SkippedByReform),
                 publisher: None,
                 timestamp_micros: None,
                 term: None,
@@ -415,18 +417,27 @@ fn a_group_record_with_nothing_skipped_omits_the_field() {
         payload: Bytes::from_static(b"one"),
         attempts: 1,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,
     };
     let json = serde_json::to_string(&record).expect("encode");
     assert!(!json.contains("skipped_before"), "{json}");
+    assert!(!json.contains("skipped_reason"), "{json}");
     let skipped = crate::GroupRecord {
         skipped_before: 2,
+        skipped_reason: Some(crate::SkipReason::LostInReform),
         ..record
     };
     let json = serde_json::to_string(&skipped).expect("encode");
     assert!(json.contains("\"skipped_before\":2"), "{json}");
+    assert!(
+        json.contains("\"skipped_reason\":\"lost_in_reform\""),
+        "{json}"
+    );
+    let back: crate::GroupRecord = serde_json::from_str(&json).expect("decode");
+    assert_eq!(back, skipped);
 }
 
 /// A group record without a time is byte for byte the record an older
@@ -438,6 +449,7 @@ fn a_group_record_time_is_left_out_unless_set() {
         payload: Bytes::from_static(b"one"),
         attempts: 1,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,
@@ -889,6 +901,7 @@ fn a_group_record_term_is_left_out_unless_set() {
         payload: Bytes::from_static(b"one"),
         attempts: 1,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,

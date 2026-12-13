@@ -247,6 +247,8 @@ internal static unsafe partial class Callbacks
 
         ulong skipped;
         Check(NativeMethods.felix_event_skipped_before(ev, &skipped));
+        byte reason;
+        Check(NativeMethods.felix_event_skip_reason(ev, &reason));
 
         byte* who;
         nuint whoLength;
@@ -288,7 +290,8 @@ internal static unsafe partial class Callbacks
             publisher,
             hasMicros != 0 ? unchecked((long)micros) : null,
             key,
-            headers);
+            headers,
+            (SkipReason)reason);
     }
 
     internal static void Check(int status)

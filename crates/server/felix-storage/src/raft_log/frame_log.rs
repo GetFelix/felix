@@ -640,6 +640,14 @@ impl FrameLog {
             .map_or(self.active.header().base_offset, |s| s.header.base_offset)
     }
 
+    /// Whether any offset of `run` lies between a re-form epoch's base and
+    /// its first entry.
+    pub fn crosses_reform_gap(&self, run: std::ops::Range<Offset>) -> bool {
+        self.epochs
+            .iter()
+            .any(|epoch| run.start < epoch.first.offset && epoch.after.offset < run.end)
+    }
+
     /// The last entry on disk, at or below the purged id too.
     pub fn last_held(&self) -> Option<LastEntry> {
         self.last

@@ -365,6 +365,27 @@ impl Broker {
         log.read_from(from_offset, max_bytes).await
     }
 
+    /// Why a reader of the shard's log that passed over the offsets `run`
+    /// got none of them: skipped by a re-form when any lies in a re-form's
+    /// gap, else removed. A stream with no log has no re-form.
+    pub async fn skip_reason(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+        run: std::ops::Range<u64>,
+    ) -> Result<felix_wire::SkipReason> {
+        let handle = self
+            .resolve_stream_handle(tenant_id, namespace, stream, shard)
+            .await?;
+        Ok(handle
+            .state
+            .durable
+            .as_ref()
+            .map_or(felix_wire::SkipReason::Removed, |log| log.skip_reason(run)))
+    }
+
     /// [`Broker::read_durable`], stopping at the committed mark.
     ///
     /// What a subscription's history is read with. Below the mark it reads as

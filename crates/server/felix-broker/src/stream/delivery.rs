@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
+use felix_wire::SkipReason;
 use parking_lot::Mutex;
 
 use super::budget::HeldBytes;
@@ -25,17 +26,24 @@ pub struct DeliveryEnvelope {
 impl DeliveryEnvelope {
     #[cfg(test)]
     pub(crate) fn with_base_offset(payloads: &[Bytes], base_offset: Option<u64>) -> Self {
-        Self::published(payloads, base_offset, 0, None, None, None)
+        Self::published(
+            payloads,
+            base_offset,
+            (0, SkipReason::Removed),
+            None,
+            None,
+            None,
+        )
     }
 
     /// A batch published by `publisher` and appended at `timestamp_micros`,
-    /// whose first record follows `skipped_before` offsets that hold no event
-    /// (see [`Self::skipped_before`]). `record_headers` is one block per
-    /// record, or `None` when no record has one.
+    /// whose first record follows `skipped_before` offsets that hold no event,
+    /// for `skip_reason` (see [`Self::skipped_before`]). `record_headers` is
+    /// one block per record, or `None` when no record has one.
     pub(crate) fn published(
         payloads: &[Bytes],
         base_offset: Option<u64>,
-        skipped_before: u64,
+        (skipped_before, skip_reason): (u64, SkipReason),
         publisher: Option<Bytes>,
         timestamp_micros: Option<u64>,
         record_headers: Option<Arc<[Option<Bytes>]>>,
@@ -55,6 +63,7 @@ impl DeliveryEnvelope {
                 payloads: Arc::from(payloads),
                 base_offset,
                 skipped_before,
+                skip_reason,
                 publisher,
                 timestamp_micros,
                 record_headers,
@@ -80,7 +89,7 @@ impl DeliveryEnvelope {
         Self::published(
             &self.inner.payloads[index..],
             self.inner.base_offset.map(|base| base + index as u64),
-            0,
+            (0, SkipReason::Removed),
             self.inner.publisher.clone(),
             self.inner.timestamp_micros,
             record_headers,
@@ -100,7 +109,7 @@ impl DeliveryEnvelope {
         Self::published(
             &self.inner.payloads[..count],
             self.inner.base_offset,
-            self.inner.skipped_before,
+            (self.inner.skipped_before, self.inner.skip_reason),
             self.inner.publisher.clone(),
             self.inner.timestamp_micros,
             record_headers,
@@ -144,10 +153,15 @@ impl DeliveryEnvelope {
     }
 
     /// How many offsets immediately below [`Self::base_offset`] hold no
-    /// event: generation-start records, which take an offset but are never
-    /// delivered. Zero for almost every batch.
+    /// event: records that take an offset but are never delivered, or a
+    /// re-form's gap. Zero for almost every batch.
     pub fn skipped_before(&self) -> u64 {
         self.inner.skipped_before
+    }
+
+    /// Why the [`Self::skipped_before`] offsets hold no event.
+    pub fn skip_reason(&self) -> SkipReason {
+        self.inner.skip_reason
     }
 
     /// The principal that published the batch, when one was recorded. A
@@ -243,6 +257,7 @@ impl DeliveryEnvelope {
                 felix_wire::binary::EventBatchMeta {
                     base_offset,
                     skipped_before,
+                    skip_reason: batch.skip_reason,
                     publisher,
                     timestamps: timestamps.as_deref(),
                     record_headers: headers,
@@ -302,6 +317,8 @@ struct DeliveryBatch {
     /// See [`DeliveryEnvelope::skipped_before`]. Like the offsets, a property
     /// of the stream, so it rides the shared encoding too.
     skipped_before: u64,
+    /// See [`DeliveryEnvelope::skip_reason`].
+    skip_reason: SkipReason,
     /// See [`DeliveryEnvelope::publisher`]. One per batch for the same reason
     /// as the offsets.
     publisher: Option<Bytes>,

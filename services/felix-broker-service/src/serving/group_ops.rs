@@ -225,6 +225,7 @@ fn record(claimed: felix_broker::Claimed) -> GroupRecord {
         payload: claimed.payload,
         attempts: claimed.attempts,
         skipped_before: claimed.skipped_before,
+        skipped_reason: (claimed.skipped_before > 0).then_some(claimed.skipped_reason),
         publisher: claimed
             .publisher
             .map(|publisher| String::from_utf8_lossy(&publisher).into_owned()),
