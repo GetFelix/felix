@@ -15,7 +15,7 @@ use felix_wire::StateChange;
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;
 use crate::shards::lifecycle::fence;
-use crate::shards::routing::{Dispatch, RaftRefusal, dispatch, dispatch_write};
+use crate::shards::routing::{Dispatch, RaftRefusal, Reason, dispatch, dispatch_write};
 use crate::shards::{ShardKey, ShardKind};
 
 /// Why a write was not made.
@@ -83,7 +83,12 @@ pub(crate) async fn commit(
         Some(entity_key),
         shard,
     )?;
-    refuse_in_memory(broker, &key, BrokerError::CommitNeedsDurableStream)?;
+    refuse_in_memory(
+        broker,
+        publish_ctx,
+        &key,
+        BrokerError::CommitNeedsDurableStream,
+    )?;
     let ops = changes.into_iter().map(state_op).collect();
     commit_on_raft(
         broker,
@@ -183,6 +188,7 @@ pub(crate) async fn publish_at(
     let shard = shard_key(publish_ctx, tenant_id, namespace, stream, key, named)?;
     refuse_in_memory(
         broker,
+        publish_ctx,
         &shard,
         BrokerError::ExpectedOffsetNeedsDurableStream,
     )?;
@@ -265,7 +271,12 @@ pub(crate) async fn trim_at(
     headers: Bytes,
 ) -> Result<TrimOutcome, NotWritten> {
     let key = shard_key(publish_ctx, tenant_id, namespace, stream, None, Some(shard))?;
-    refuse_in_memory(broker, &key, BrokerError::TrimNeedsDurableStream)?;
+    refuse_in_memory(
+        broker,
+        publish_ctx,
+        &key,
+        BrokerError::TrimNeedsDurableStream,
+    )?;
     trim_at_on_raft(broker, publish_ctx, &key, before, expected_offset, headers).await
 }
 
@@ -333,18 +344,26 @@ fn raft_trim_failed(failed: TrimFailed<CommitError>, expected_offset: u64) -> No
 }
 
 /// Refuse an offset-bearing request to an in-memory stream with `refusal`,
-/// before it is dispatched. Its shard is a memory group, which takes plain
-/// publishes only, and on a standalone broker the dispatch alone would open
-/// the group.
+/// before it is dispatched for a write. Its shard is a memory group, which
+/// takes plain publishes only, and on a standalone broker the write dispatch
+/// alone would open the group.
+///
+/// The refusal is final only where this broker serves the shard. A cluster
+/// member that does not answers from routing as for any shard, since its
+/// registration may predate the stream being recreated as durable.
 fn refuse_in_memory(
     broker: &Broker,
+    publish_ctx: &PublishContext,
     key: &ShardKey,
     refusal: BrokerError,
-) -> Result<(), NotWritten> {
-    if broker.stream_in_memory(&key.tenant_id, &key.namespace, &key.stream) {
-        return Err(NotWritten::from_broker(&refusal, &refusal.to_string()));
+) -> Result<(), ClientError> {
+    if !broker.stream_in_memory(&key.tenant_id, &key.namespace, &key.stream) {
+        return Ok(());
     }
-    Ok(())
+    if let Some(ingress) = publish_ctx.ingress.as_deref() {
+        owned(ingress.dispatch(key), key)?;
+    }
+    Err(ClientError::from_broker(&refusal, refusal.to_string()))
 }
 
 /// Read `key` in the state of the shard `entity_key` routes to, or of
@@ -368,10 +387,12 @@ pub(crate) async fn state_get(
         Some(entity_key),
         named,
     )?;
-    if broker.stream_in_memory(tenant_id, namespace, stream) {
-        let refusal = BrokerError::CommitNeedsDurableStream;
-        return Err(ClientError::from_broker(&refusal, "state read not served"));
-    }
+    refuse_in_memory(
+        broker,
+        publish_ctx,
+        &shard,
+        BrokerError::CommitNeedsDurableStream,
+    )?;
     let term = owned(
         dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &shard),
         &shard,
@@ -390,15 +411,13 @@ async fn state_get_on_raft(
     term: u64,
     key: &str,
 ) -> Result<StateRead, ClientError> {
-    publish_ctx
-        .engine
-        .confirm_raft_read(shard, term)
-        .await
-        .unwrap_or(Err(CommitError::LeadershipLost {
-            what: "read",
-            detail: "the shard is not on Raft here",
-        }))
-        .map_err(|err| ClientError::from_anyhow(&err.into()))?;
+    // No group here yet: nothing was read, so the client retries as for a
+    // shard still opening.
+    let Some(confirmed) = publish_ctx.engine.confirm_raft_read(shard, term).await else {
+        let reason = Reason::NotReady;
+        return Err(ClientError::unavailable(&reason, reason.to_string()));
+    };
+    confirmed.map_err(|err| ClientError::from_anyhow(&err.into()))?;
     let handle = broker
         .resolve_stream_handle(
             &shard.tenant_id,
