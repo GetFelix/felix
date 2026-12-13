@@ -1324,8 +1324,10 @@ the entry the floor starts at loses a record.
 | `FelixRaftReformMarkerAlone.cfg` | `FelixRaftReformBatchAloneIndexOne.cfg` with the switch: a power cut can take a tail holding the marker, or keep it and lose records above it | pass, with `RuleIsPrefixFunction` |
 | `FelixRaftReformMarkerAloneGapZero.cfg` | the gap takes no offset above the marker | violate `NoOffsetReuse` |
 | `FelixRaftReformMarkerAloneReachLost.cfg` | witness: a re-form whose base lost an acknowledged marker | violate `NeverLosesMarker` |
-| `FelixRaftReformMarkerKept.cfg` | the switch in a group of two with kept copies, under the gate: two terms, two writes, a late append and two power cuts, then a re-form | pass, with `RuleIsPrefixFunction` and `StartAboveEarlier` |
-| `FelixRaftReformMarkerKeptThree.cfg` | the same in a group of three at `FelixRaftReformBatchKept.cfg`'s scope | pass the same |
+| `FelixRaftReformMarkerKept.cfg` | the switch in a group of two with kept copies, under the gate: one term per epoch, one write and two power cuts, then a re-form | pass, with `RuleIsPrefixFunction` and `StartAboveEarlier` (12,775,265 distinct states, 10 minutes on a CI runner) |
+| `FelixRaftReformMarkerKeptTwoTerms.cfg` | the same with two terms per epoch, so a blank above the marker takes no offset | pass the same. Not registered: no violation at 132M distinct states after two hours on a CI runner |
+| `FelixRaftReformMarkerKeptFull.cfg` | two terms, two writes, a late append and two power cuts | pass the same. Not registered: no violation at 385M distinct states after six hours on a CI runner |
+| `FelixRaftReformMarkerKeptThree.cfg` | a group of three at `FelixRaftReformBatchKept.cfg`'s scope | pass the same. Not registered: no violation at 283M distinct states after six hours on a CI runner |
 | `FelixRaftReformMarkerKeptReachUnpadded.cfg` | witness: both copies lose a tail above the marker, and the reservations start the epoch below the padded offset | violate `NeverStartsBelowPad` |
 | `FelixRaftReformMarkerKeptNoReserve.cfg` | the reservations are not among the bounds | violate `NoOffsetReuse` |
 | `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above (39,188,297 distinct states, depth 43, 36 minutes with 4 workers) |
