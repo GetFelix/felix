@@ -402,7 +402,7 @@ fn a_plan_uses_offset_bounds_only_when_every_asked_answer_has_them() {
         let all = plans.plans.lock();
         let shard = &all[0].shards[0];
         shard
-            .planned_record(&shard.offsets_from)
+            .planned_record(&shard.offsets_from, &shard.reports)
             .expect("record")
             .offsets
     };
@@ -489,4 +489,52 @@ fn a_plan_made_before_batch_entries_are_finalized_does_not_settle_by_index() {
     let shard = plans.view(&id, now).expect("plan").shards[0].clone();
     assert_eq!(shard.state, "blocked", "{:?}", shard.reason);
     assert!(shard.reason.expect("why").contains("raft_batch_entries"));
+}
+
+/// **A plan that read a stale gate still refuses an index plan when a copy
+/// holds offsets past its indexes.** A control plane leader that has not yet
+/// applied the finalize creates plans with the gate off, so the reports
+/// themselves are the evidence: an offset above its index exists only with
+/// batch entries.
+#[test]
+fn offsets_past_indexes_block_a_plan_that_is_not_in_offsets() {
+    let planned = |next_offset: Option<u64>, end: Option<u64>| {
+        let plans = ReformPlans::default();
+        let now = Instant::now();
+        let id = plans.create(
+            ReformScope::Cluster,
+            None,
+            &[shard()],
+            &BTreeSet::new(),
+            false,
+            false,
+            now,
+        );
+        for _ in 0..8 {
+            for node in ["a", "b", "c"] {
+                for survey in plans.surveys_for(node, now) {
+                    let mut read = copy(&LOG, Some(4), Some(2), &survey.probes);
+                    read.next_offset = next_offset;
+                    if let Some(end) = end {
+                        read.ends.insert(2, end);
+                    }
+                    plans.record(node, vec![answer(&survey, read)], now);
+                }
+            }
+        }
+        let shard = plans.view(&id, now).expect("plan").shards[0].clone();
+        (shard.state, shard.reason)
+    };
+    let (state, reason) = planned(None, None);
+    assert_eq!(state, "reform", "{reason:?}");
+    let (state, _) = planned(Some(5), None);
+    assert_eq!(
+        state, "reform",
+        "the offset after the last entry is its index plus one"
+    );
+    let (state, reason) = planned(Some(500), None);
+    assert_eq!(state, "blocked");
+    assert!(reason.expect("why").contains("past its indexes"));
+    let (state, _) = planned(None, Some(900));
+    assert_eq!(state, "blocked", "an entry that ends far above its index");
 }

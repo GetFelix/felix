@@ -126,6 +126,16 @@ async fn reform(copies: &CopyRoot, dir: &Path) -> io::Result<Aloned> {
 /// [`reform`], with `offsets` as the broker passes it: whether it knows the
 /// fleet plans re-forms in offsets.
 async fn reform_planning(copies: &CopyRoot, dir: &Path, offsets: bool) -> io::Result<Aloned> {
+    reform_given(copies, dir, offsets, None).await
+}
+
+/// [`reform_planning`], with the broker's own next offset as `next_offset`.
+async fn reform_given(
+    copies: &CopyRoot,
+    dir: &Path,
+    offsets: bool,
+    next_offset: Option<u64>,
+) -> io::Result<Aloned> {
     let spacing = config().index_spacing_bytes;
     let dir_owned = dir.to_path_buf();
     let read = move |probes: &BTreeSet<u64>, epoch: u64| {
@@ -147,7 +157,7 @@ async fn reform_planning(copies: &CopyRoot, dir: &Path, offsets: bool) -> io::Re
             member: &member,
             record: &LocalRecord,
             floor: None,
-            next_offset: None,
+            next_offset,
             offsets,
         })
         .await
@@ -643,6 +653,42 @@ fn a_line_exactly_the_margin_above_is_refused() {
     // A copy that is past the line keeps its own first index.
     assert_eq!(restored_first(line + 7, Some(0), T0), Ok(line + 7));
     assert_eq!(restored_first(3, None, T0), Ok(line));
+}
+
+/// **A restored group of one that held batch entries counts its offsets when
+/// it picks the epoch's start**, though its broker passes `offsets: false`.
+/// The copy's offsets sit far above its indexes, so the plan carries offset
+/// bounds; the restore must then check them, and the broker's own next
+/// offset, against the time line as it does a plan in offsets. An offset
+/// past the line is refused, never started below.
+#[tokio::test]
+async fn a_restored_group_of_one_with_batch_entries_counts_its_offsets() {
+    let root = Root::new();
+    run_state::begin(root.path(), true, None, boot(1), || false, || [9; 16]).expect("begin");
+    let dir = root.shard_dir();
+    written_copy_of(&root.open(), &dir, 2, 2, &format!("batch:{BATCH}")).await;
+    restore_again(&root, 5);
+    let copies = root.open();
+    let past_the_line = u64::MAX / 2;
+    let err = reform_given(&copies, &dir, false, Some(past_the_line))
+        .await
+        .expect_err("an offset the line has not cleared");
+    assert!(err.to_string().contains("not re-forming"), "{err}");
+    assert_eq!(group_epoch(&dir).expect("epoch"), None, "nothing started");
+
+    let done = reform_given(&copies, &dir, false, Some(2 * BATCH))
+        .await
+        .expect("re-form");
+    assert_eq!(done, Aloned::Reformed { epoch: 1 });
+    let base = crate::raft_copy::epoch_file::load(&dir)
+        .expect("epoch")
+        .expect("an epoch file")
+        .bases[0];
+    assert!(
+        base.first_offset() > 2 * BATCH,
+        "the epoch starts past every offset the copy held, at {}",
+        base.first_offset()
+    );
 }
 
 /// A restore re-forms the shard on the line, two relaxed crashes in quick

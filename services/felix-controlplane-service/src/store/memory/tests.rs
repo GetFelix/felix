@@ -1142,3 +1142,98 @@ async fn a_re_form_plans_offsets_from_the_answers_not_the_node_records() {
         "c's answer lacks it, though its record has it"
     );
 }
+
+/// **The request path reads the batch gate again.** A plan made before the
+/// fleet finalized `raft_batch_entries` (a control plane leader that had not
+/// applied it) must block, not settle by index, once any request sees it.
+#[tokio::test]
+async fn a_request_after_the_batch_finalize_blocks_an_index_plan() {
+    use crate::store::ControlPlaneStore;
+    use crate::store::contract::nodes::{node, with_features};
+    use crate::store::reform::tests::{LOG, answer, copy, shard};
+    use crate::store::reform::{ReformReply, ReformRequest, ReformScope};
+
+    let batches = felix_common::fleet::RAFT_BATCH_ENTRIES.name();
+    let mut features: Vec<&str> = felix_common::fleet::BASELINE
+        .iter()
+        .map(|feature| feature.name())
+        .collect();
+    features.push(batches);
+    let store = store_with_limits(100, 1000).with_shard_engine("raft");
+    for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+        store
+            .register_node(with_features(node(id, 7600 + i as u16), &features))
+            .await
+            .expect("node");
+    }
+    let offsets = felix_common::fleet::RAFT_REFORM_OFFSETS.name();
+    store
+        .finalize_fleet_feature(offsets)
+        .await
+        .expect("finalize offsets");
+    let shard = shard();
+    store
+        .shards
+        .write()
+        .await
+        .records
+        .insert(shard.key.clone(), shard);
+    let ReformReply::Created { plan_id } = store
+        .reform(ReformRequest::Create {
+            scope: ReformScope::Cluster,
+            restore: None,
+        })
+        .await
+        .expect("create")
+    else {
+        panic!("not created");
+    };
+    store
+        .finalize_fleet_feature(batches)
+        .await
+        .expect("finalize batches");
+    for _ in 0..8 {
+        for id in ["a", "b", "c"] {
+            let ReformReply::Surveys { surveys } = store
+                .reform(ReformRequest::Surveys {
+                    node_id: id.to_string(),
+                })
+                .await
+                .expect("surveys")
+            else {
+                panic!("surveys");
+            };
+            let answers = surveys
+                .iter()
+                .map(|survey| {
+                    let mut answer = serde_json::to_value(answer(
+                        survey,
+                        copy(&LOG, Some(4), Some(2), &survey.probes),
+                    ))
+                    .expect("json");
+                    // c has not got raft_reform_offsets.
+                    if id != "c" {
+                        answer["features"] = serde_json::json!([offsets]);
+                    }
+                    serde_json::from_value(answer).expect("answer")
+                })
+                .collect();
+            store
+                .reform(ReformRequest::Reports {
+                    node_id: id.to_string(),
+                    answers,
+                })
+                .await
+                .expect("reports");
+        }
+    }
+    let ReformReply::Plan { plan: Some(plan) } = store
+        .reform(ReformRequest::View { plan_id })
+        .await
+        .expect("view")
+    else {
+        panic!("no plan");
+    };
+    let shard = &plan.shards[0];
+    assert_eq!(shard.state, "blocked", "{shard:?}");
+}

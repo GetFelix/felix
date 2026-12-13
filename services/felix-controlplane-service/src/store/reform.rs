@@ -550,14 +550,18 @@ impl ShardSurvey {
     /// that its running build has it. Finalizing skips a broker that is
     /// down, and one rolled back to an older build after it can still
     /// answer and would start the epoch from its first index. `None` too
-    /// when batch entries are finalized and the record could not be in
-    /// offsets: see [`Self::index_plan_refused`].
-    fn planned_record(&self, answered: &BTreeSet<String>) -> Option<GroupRecord<String>> {
+    /// when the record could not be in offsets and batch entries may exist:
+    /// see [`Self::index_plan_refused`].
+    fn planned_record(
+        &self,
+        answered: &BTreeSet<String>,
+        reports: &BTreeMap<String, BrokerReport<String>>,
+    ) -> Option<GroupRecord<String>> {
         let record = self.record.as_ref()?;
-        let offsets = self.offsets_finalized && self.asked_brokers.is_subset(answered);
-        if self.batches_finalized && !offsets {
+        if self.index_plan_refused(answered, reports) {
             return None;
         }
+        let offsets = self.offsets_finalized && self.asked_brokers.is_subset(answered);
         Some(GroupRecord {
             offsets,
             ..record.clone()
@@ -567,11 +571,17 @@ impl ShardSurvey {
     /// Once a leader may put many records in one entry, an offset can sit
     /// far above its index, so an epoch whose first offset is its first
     /// index could give out offsets the base already did. Such a plan is
-    /// not made.
-    fn index_plan_refused(&self, answered: &BTreeSet<String>) -> bool {
+    /// not made. The gate this plan read may be stale (a control plane
+    /// leader that has not applied the finalize), so a report holding
+    /// offsets past its indexes refuses it too.
+    fn index_plan_refused(
+        &self,
+        answered: &BTreeSet<String>,
+        reports: &BTreeMap<String, BrokerReport<String>>,
+    ) -> bool {
         self.record.is_some()
-            && self.batches_finalized
             && !(self.offsets_finalized && self.asked_brokers.is_subset(answered))
+            && (self.batches_finalized || reports.values().any(BrokerReport::holds_batch_entries))
     }
 
     /// Plan once every asked broker answered, or the round timed out.
@@ -590,15 +600,16 @@ impl ShardSurvey {
         if !all && now.duration_since(self.started) < ROUND_TIMEOUT {
             return;
         }
-        if self.index_plan_refused(&self.offsets_from) {
+        if self.index_plan_refused(&self.offsets_from, &self.reports) {
             self.outcome = Some(SurveyStep::Blocked(
-                "the fleet finalized raft_batch_entries, and a broker asked did not answer \
-                 that it plans re-forms in offsets, so no first offset is safe to plan"
+                "batch entries may exist (raft_batch_entries is finalized, or a copy holds \
+                 offsets past its indexes), and a broker asked did not answer that it plans \
+                 re-forms in offsets, so no first offset is safe to plan"
                     .to_string(),
             ));
             return;
         }
-        let Some(record) = self.planned_record(&self.offsets_from) else {
+        let Some(record) = self.planned_record(&self.offsets_from, &self.reports) else {
             return;
         };
         match survey_step(&record, &self.reports, &self.probes) {
