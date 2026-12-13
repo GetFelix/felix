@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797124228755,
+  "lastUpdate": 1797136194618,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85228,6 +85228,58 @@ window.BENCHMARK_DATA = {
             "range": "11748.93",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1204138.33\nmean: 1208481.97\nstdev: 11748.93\ncv: 0.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8102d3f2b729b1d5253d5c2d8758c69f99f5695e",
+          "message": "raft: a re-formed epoch starts at its offset bound (#3359 step 5, slice 3) (#3816)\n\n* raft: keep the committed next offset beside the offset floor (#3359 step 5, slice 1)\n\nA leader's floor report now carries the offset after its committed entry,\nread from its log. The control plane keeps the highest one per incarnation\nacross epochs (`raft_floor.next_offset`, metadata level 60) and the\nbroker's copy of the floor carries it. Below level 60 the store leaves the\nfield out, so the floor keeps none; a missing value reads as one past its\nindex or `offset_floor`, which covers the true next offset while every\nentry holds at most one record.\n\nNothing reads it yet: re-forms still start from the index floor. The\nlater slices of step 5 move the re-form and restore bounds to offsets.\n\nSpec-Unaffected: records a value no re-form or restore reads yet; the\nmodelled start rule is unchanged.\n\n* raft: read a floor's next offset only for the groups a report carries\n\nReview follow-ups on the committed next offset. The floor tick read the\noffset after every led group's committed entry on every tick, idle and\nalready-taken groups included, which can read the log on the async thread.\nThe runtime now answers `offset_after` for one group, and the floor batch\nasks it only for the groups it is about to send.\n\nA runtime test checks the offset past the offset-rule marker, where the\nmarker and blanks take none, comes from the log rather than the index. The\nfloor doc no longer says a re-form reads `next_offset`: nothing does yet.\n\nSpec-Unaffected: when a value is read for a report, not what it is or who\nreads it.\n\n* raft: keep offsets in raft-reserved and raft-epoch (#3359 step 5, slice 2)\n\n`raft-reserved` is version 2: the reserved index and a next offset below\nwhich every offset of those entries lies. A version 1 file reads as index\n+ 1, an upper bound while no entry holds more than one record. A raise\ntakes its offset bound from the index for now and lowers neither number; a\nstart reserves below the epoch's first offset; a rotation carries the\nhighest of each number, and reclaim holds a kept copy uncovered in either.\n\n`EpochBase` gains an optional first offset and lost range end. `raft-epoch`\nis version 2 when any base records one and stays version 1, byte for byte,\notherwise. A re-form plan records the first offset (its first index, so no\noffset given out changes) and the lost end (the control plane's committed\nnext offset, capped at the first offset). The control plane keeps both on\n`RaftEpochBase` from metadata level 61 and strips them from a start below\nit. Bases match between a copy and the record by base and first index\nonly, so a copy started below level 61 is not refused.\n\n`SurveyStep::Planned` boxes its plan, which grew past clippy's variant size\nlimit. Citations into shards/raft.rs moved with the previous commit.\n\nSpec-Unaffected: stores the offsets beside the indexes; every re-form,\nrestore and reservation bound still reads the index, so no modelled start\nor offset changes.\n\n* storage: compare epoch bases without offsets in fresh-epoch checks; bound lost_end below; note raft-reserved has no downgrade\n\nSpec-Unaffected: copy-side epoch comparison and format validation, no modelled behaviour\n\n* WIP raft: re-form first offset from offset bounds behind raft_reform_offsets\n\nSpec-Unaffected: WIP\n\n* raft: start a re-formed epoch's offsets from the offset bounds (#3359 step 5, slice 3)\n\nA copy starts a re-formed epoch at the first offset its raft-epoch base records (EpochGap.first_offset, FrameStore::epoch_first_offset, the gap fold and the first append), and refuses one below its base's end. The gap padding now applies only to a base that records none.\n\nvouch.rs takes the first offset from the offset column once GroupRecord::offsets is set: the floor's next offset, every reservation's next offset (WireCopy.reserved_offset, new in the survey), every earlier first offset, the carried trim floor and a restore's line. The base's and each copy's next offset are still read as indexes, an upper bound while an entry holds one record.\n\nThe gate is the baseline fleet feature raft_reform_offsets, finalized at metadata level 61. The control plane reads it when a plan is created, and the write refuses a base whose first offset is below its first index without it (OffsetsNotFinalized) and one below the floor's next offset or an earlier first offset (OffsetBehind). An abandon records its base's offsets when the command carries offsets, set only at level 61. Groups of one and standalone brokers keep the first offset at the first index.\n\nSpec-Unaffected: FelixRaftReform and FelixRaftRestoreRepeated already model an epoch's first offset as the highest of the offset bounds (OffsetBounds = \"offsets\"); this makes the code match. The registered batch configs run by dispatch on this branch.\n\n* Merge origin/main into storage/raft-reform-offsets-3359s5b\n\nSpec-Unaffected: merge of main; no modelled behaviour changed\n\n* tla: model the re-form offset bounds under the switch and the fleet gate (#3359)\n\nFelixRaftReform gains OffsetsGate, set with Switch. A re-form of more than\none broker then starts its epoch at the highest of the floor's next offset,\nevery reservation's offset, every earlier first offset and every copy's next\nindex read as an offset, as raft_copy/vouch.rs first_offset does. The gap\ntakes no offset and one more gap entry takes the jump. A group of one keeps\nthe padding. Without the gate nothing changes.\n\nNew configs: MarkerKept and MarkerKeptThree pass; MarkerKeptReachUnpadded\nshows an epoch starting below the padded offset; MarkerKeptNoReserve drops\nthe reservations from the bounds and violates NoOffsetReuse.\n\n* raft: plan offset bounds only when every asked broker reports raft_reform_offsets (#3359)\n\ncheck_finalize skips brokers that are down, so a broker still running an\nolder build can miss the finalize, then answer a re-form survey (the survey\nendpoints check only its credential) and start the epoch from its first\nindex while the others start at the recorded first offset. A plan now takes\nits first offset from the offset bounds only when every broker it asks\n(placed, not declared dead) reports the feature in its node record;\notherwise it keeps the first index, which every build derives.\n\nSpec-Unaffected: the control plane's choice of gate per plan; FelixRaftReform's OffsetsGate already assumes every member starts at the recorded first offset.\n\n* tla: smaller scopes for the gated re-form configs; expect raft_reform_offsets in NEW_CLUSTER (#3359)\n\nFelixRaftReformMarkerKept and MarkerKeptThree did not finish in a CI job.\nMarkerKept is now one term, one write and no late append; MarkerKeptTwoTerms\nadds a term and MarkerKeptFull keeps the old scope. They are registered once\na run gives their outcome.\n\nThe node heartbeat tests' NEW_CLUSTER list now has raft_reform_offsets,\nwhich is in the 0.8 baseline.\n\nSpec-Unaffected: config scopes and a test's expected feature list; the spec is unchanged.\n\n* tla: register FelixRaftReformMarkerKept at the scope that finishes (#3359)\n\nMarkerKept passes in 10 minutes (12.8M distinct, dispatch 49043915072).\nMarkerKeptTwoTerms, MarkerKeptFull and MarkerKeptThree have no violation\nbut run past a CI job, so they are listed as unregistered with how far they\ngot.\n\nSpec-Unaffected: registration and config notes only.",
+          "timestamp": "2026-12-13T04:21:37Z",
+          "tree_id": "e83499916190e6171b9a88589f274fcdbd107cb9",
+          "url": "https://github.com/GetFelix/felix/commit/8102d3f2b729b1d5253d5c2d8758c69f99f5695e"
+        },
+        "date": 1797136194056,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 592497.78,
+            "range": "54077.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 592497.78\nmean: 569899.07\nstdev: 54077.73\ncv: 9.49%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 592497.78,
+            "range": "54077.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 592497.78\nmean: 569899.07\nstdev: 54077.73\ncv: 9.49%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128141.84,
+            "range": "6563.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128141.84\nmean: 125916.58\nstdev: 6563.31\ncv: 5.21%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1281418.44,
+            "range": "65633.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1281418.44\nmean: 1259165.84\nstdev: 65633.13\ncv: 5.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
