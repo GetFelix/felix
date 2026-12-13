@@ -162,6 +162,19 @@
 (*                           takes no offset, so a later one can land at   *)
 (*                           its own and a batch is kept in part).         *)
 (*                                                                         *)
+(* CondWhole (an override, FALSE by default; needs the switch and          *)
+(* PieceRule = "run"): a conditional batch is one entry that holds every   *)
+(* record, as once the fleet finalized batch entries. Every member decides *)
+(* it once, when it stores the entry, from the offset the entry starts at  *)
+(* in its own log: kept, it takes one offset per record; blanked, none.    *)
+(* An entry is never split, so a change of leader keeps it whole or drops  *)
+(* it whole.                                                               *)
+(*                                                                         *)
+(*   CondOnePerEntry (an override, removes a rule, with CondWhole): a      *)
+(*                   member counts one offset per kept entry when it       *)
+(*                   derives where an entry starts, as it may while an     *)
+(*                   entry holds at most one record.                       *)
+(*                                                                         *)
 (* RetryRefusal (an override, FALSE by default; needs the switch and a     *)
 (* precondition): the code's check is not exact past the marker. It reads  *)
 (* the log id to expect from the log, then openraft compares it, so it can *)
@@ -201,6 +214,10 @@ PieceRule == "run"
 PieceRuleOffset == "offset"
 RetryRefusal == FALSE
 RetryRefusalOn == TRUE
+CondWhole == FALSE
+CondWholeOn == TRUE
+CondOnePerEntry == FALSE
+Yes == TRUE
 
 ASSUME
     /\ MaxTerm \in Nat /\ MaxLog \in Nat /\ MaxPlain \in Nat /\ MaxMembers \in Nat
@@ -216,6 +233,8 @@ ASSUME
     /\ Nobody \notin Servers
     /\ Switch => ~LeaderDecides /\ Hide \in {"whole", "none"}
     /\ RetryRefusal => Switch /\ Pre # "off"
+    /\ CondWhole => Switch /\ PieceRule = "run"
+    /\ CondOnePerEntry => CondWhole
 
 VARIABLES
     term,       \* per member: its current term
@@ -258,9 +277,23 @@ LastTerm(s) == IF log[s] = <<>> THEN 0 ELSE log[s][Len(log[s])].term
 \* does, so an offset is an index.
 TakesOff(e) == ~Switch \/ e.kind = "plain" \/ (e.kind = "cond" /\ e.kept)
 
+\* How many offsets a stored entry takes: with CondWhole a kept
+\* conditional entry takes one per record.
+Cnt(e) ==
+    IF ~TakesOff(e) THEN 0
+    ELSE IF CondWhole /\ e.kind = "cond" THEN e.len ELSE 1
+
+RECURSIVE SumCnt(_)
+SumCnt(l) == IF l = <<>> THEN 0 ELSE Cnt(Head(l)) + SumCnt(Tail(l))
+
 \* The offset the next entry after the entries l starts at.
 NextOff(l) ==
-    IF Switch THEN 1 + Cardinality({j \in 1..Len(l) : TakesOff(l[j])}) ELSE Len(l) + 1
+    IF Switch THEN 1 + SumCnt(l) ELSE Len(l) + 1
+
+\* Where a member derives that the next entry starts, when it decides a
+\* conditional entry. CondOnePerEntry counts one per entry that takes any.
+DecideOff(l) ==
+    IF CondOnePerEntry THEN 1 + Cardinality({j \in 1..Len(l) : TakesOff(l[j])}) ELSE NextOff(l)
 
 \* The offset the entry at index k on s starts at.
 Off(s, k) == IF Switch THEN NextOff(SubSeq(log[s], 1, k - 1)) ELSE k
@@ -277,7 +310,7 @@ RunsOn(e, pre) ==
 \* Whether the conditional entry e, stored after the entries pre, lands at
 \* its offset.
 Lands(e, pre) ==
-    /\ NextOff(pre) = Expected[e.id] + e.pos
+    /\ DecideOff(pre) = Expected[e.id] + e.pos
     /\ Switch /\ PieceRule = "run" /\ e.pos > 0 => RunsOn(e, pre)
 
 \* The entry a member stores after the entries pre. With the rule on, a
@@ -383,7 +416,8 @@ TakeCond(i, c) ==
     /\ role[i] = "leader"
     /\ c \notin sent
     /\ LET guess == Len(log[i]) + Len(queue[i]) + 1
-       IN Take(i, [p \in 1..CondLen[c] |->
+       IN Take(i, IF CondWhole THEN <<Piece(term[i], c, 0)>>
+                  ELSE [p \in 1..CondLen[c] |->
                      [Piece(term[i], c, p - 1) EXCEPT !.kept = LeaderDecides /\ guess = Expected[c]]])
     /\ sent' = sent \cup {c}
     /\ UNCHANGED <<refused, term, role, votedFor, granted, commit, answer, used>>
@@ -418,7 +452,7 @@ Matches(i, c, t) ==
 \* How many entries the write at the head of i's queue holds: a whole
 \* conditional batch, or one plain entry.
 HeadLen(i) ==
-    IF Head(queue[i]).kind = "cond" THEN CondLen[Head(queue[i]).id] ELSE 1
+    IF Head(queue[i]).kind = "cond" /\ ~CondWhole THEN CondLen[Head(queue[i]).id] ELSE 1
 
 \* A write admitted at another term than the one its member now leads, or
 \* reaching RaftCore while its member does not lead, is refused by
@@ -468,7 +502,7 @@ AppendIf(i) ==
     \* expect_leader: the term the batch was admitted at. Pre = "stale"
     \* leaves it out.
     /\ Pre = "stale" \/ Head(queue[i]).term = term[i]
-    /\ AppendChecked(i, Head(queue[i]).id, CondLen[Head(queue[i]).id])
+    /\ AppendChecked(i, Head(queue[i]).id, HeadLen(i))
     /\ UNCHANGED <<term, role, votedFor, granted, commit, sent, used>>
 
 \* Broken: a plain entry queued just ahead of a conditional batch shares its
@@ -480,7 +514,7 @@ MergedAppend(i) ==
     /\ queue[i][1].kind # "cond"
     /\ queue[i][2].kind = "cond"
     /\ queue[i][1].term = term[i]
-    /\ AppendChecked(i, queue[i][2].id, CondLen[queue[i][2].id] + 1)
+    /\ AppendChecked(i, queue[i][2].id, (IF CondWhole THEN 1 ELSE CondLen[queue[i][2].id]) + 1)
     /\ UNCHANGED <<term, role, votedFor, granted, commit, sent, used>>
 
 \* A refusal is answered once the refusing leader, still in the term it
@@ -552,7 +586,7 @@ Answer(i, c) ==
           /\ log[i][k].id = c
           /\ log[i][k].pos = 0
           /\ log[i][k].kept =>
-                LET j == k + CondLen[c] - 1 IN
+                LET j == IF CondWhole THEN k ELSE k + CondLen[c] - 1 IN
                     /\ j <= commit[i]
                     /\ log[i][j].kind = "cond"
                     /\ log[i][j].id = c
@@ -591,6 +625,10 @@ Entries ==
     \cup [term : 1..MaxTerm, kind : {"cond"}, id : Clients,
            pos : 0..MaxLog, len : 1..MaxLog, kept : BOOLEAN]
 
+\* The highest offset an entry can start at: with CondWhole an entry can
+\* take more than one.
+MaxOff == MaxLog * MaxOf({1} \cup {CondLen[c] : c \in Clients})
+
 TypeOK ==
     /\ term \in [Servers -> 0..MaxTerm]
     /\ role \in [Servers -> {"follower", "candidate", "leader"}]
@@ -600,9 +638,9 @@ TypeOK ==
           /\ commit[s] <= Len(log[s])
           /\ \A k \in 1..Len(queue[s]) : queue[s][k] \in Entries
     /\ sent \subseteq Clients
-    /\ answer \in [Clients -> [r : {"none", "ok", "mismatch"}, at : 0..MaxLog,
+    /\ answer \in [Clients -> [r : {"none", "ok", "mismatch"}, at : 0..MaxOff,
                                commit : 0..MaxLog, term : 0..MaxTerm]]
-    /\ refused \in [Clients -> [r : BOOLEAN, at : 0..MaxLog, off : 0..(MaxLog + 1),
+    /\ refused \in [Clients -> [r : BOOLEAN, at : 0..MaxLog, off : 0..(MaxOff + 1),
                                 term : 0..MaxTerm, by : Servers \cup {Nobody},
                                 why : {"none", "mismatch", "retry"}]]
 
@@ -619,7 +657,11 @@ Top(s) == IF Switch THEN NextOff(SubSeq(log[s], 1, commit[s])) - 1 ELSE commit[s
 
 \* With the switch: the committed entry on s holding the record at offset o,
 \* for o in 1..Top(s).
-RecAt(s, o) == CHOOSE j \in 1..commit[s] : TakesOff(log[s][j]) /\ Off(s, j) = o
+\* With CondWhole an entry holds offsets Off(s, j) .. Off(s, j) + Cnt - 1;
+\* the position of offset o in it is its first position plus o - Off(s, j).
+HoldsOff(s, j, o) == TakesOff(log[s][j]) /\ Off(s, j) <= o /\ o < Off(s, j) + Cnt(log[s][j])
+RecAt(s, o) == CHOOSE j \in 1..commit[s] : HoldsOff(s, j, o)
+PosAt(s, j, o) == log[s][j].pos + (o - Off(s, j))
 
 CondKeptAtExpected ==
     \A s \in Servers : \A k \in 1..commit[s] :
@@ -640,10 +682,10 @@ AnswersHold ==
         /\ answer[c].r = "ok" /\ Switch =>
               /\ answer[c].at = Expected[c]
               /\ \A s \in Servers, p \in 0..(CondLen[c] - 1) : \A j \in 1..commit[s] :
-                    TakesOff(log[s][j]) /\ Off(s, j) = answer[c].at + p =>
+                    HoldsOff(s, j, answer[c].at + p) =>
                         /\ log[s][j].kind = "cond"
                         /\ log[s][j].id = c
-                        /\ log[s][j].pos = p
+                        /\ PosAt(s, j, answer[c].at + p) = p
                         /\ log[s][j].kept
         /\ answer[c].r = "ok" /\ ~Switch =>
               /\ answer[c].at = Expected[c]
@@ -699,18 +741,18 @@ Continues(s, k, j) ==
 LastEnd(s, k) ==
     IF Switch THEN Off(s, k) + log[s][k].len - 1 - log[s][k].pos ELSE LastAt(s, k)
 
-ContinuesOff(s, k, j) ==
+ContinuesOff(s, k, j, o) ==
     /\ log[s][j].kind = "cond"
     /\ log[s][j].kept
     /\ log[s][j].len = log[s][k].len
-    /\ log[s][j].pos = log[s][k].pos + (Off(s, j) - Off(s, k))
+    /\ PosAt(s, j, o) = log[s][k].pos + (o - Off(s, k))
 
 \* Every entry up to LastAt is committed and continues the batch. One that
 \* does not, committed before LastAt is, decides the batch cut.
 Whole(s, k) ==
     /\ LastEnd(s, k) <= Top(s)
     /\ IF Switch
-       THEN \A o \in (Off(s, k) + 1)..LastEnd(s, k) : ContinuesOff(s, k, RecAt(s, o))
+       THEN \A o \in (Off(s, k) + 1)..LastEnd(s, k) : ContinuesOff(s, k, RecAt(s, o), o)
        ELSE \A j \in (k + 1)..LastAt(s, k) : Continues(s, k, j)
 
 \* The weaker check of Hide = "kept".
@@ -720,10 +762,13 @@ LastKept(s, k) == LastAt(s, k) <= commit[s] /\ KeptCond(s, LastAt(s, k))
 \* entry at the commit alone.
 ReadBound(s) ==
     IF Hide = "none" \/ Top(s) = 0 THEN Top(s)
-    ELSE LET e == log[s][IF Switch THEN RecAt(s, Top(s)) ELSE commit[s]] IN
-         IF e.kind = "cond" /\ e.kept /\ e.pos + 1 < e.len
-         THEN Top(s) - e.pos - 1
-         ELSE Top(s)
+    ELSE LET j == IF Switch THEN RecAt(s, Top(s)) ELSE commit[s]
+             e == log[s][j]
+             \* The position the last committed offset holds in its batch.
+             at == IF Switch THEN PosAt(s, j, Top(s)) ELSE e.pos
+         IN IF e.kind = "cond" /\ e.kept /\ at + 1 < e.len
+            THEN Top(s) - at - 1
+            ELSE Top(s)
 
 \* The committed entries on s at or below the read bound.
 Below(s) ==

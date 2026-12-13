@@ -107,6 +107,44 @@
 (*                              so a reset finished after a crash leaves   *)
 (*                              the member with the base and no table.     *)
 (*                                                                         *)
+(* Batch entries (docs/raft-batch-entries-design.md, step 7), set by       *)
+(* override in a cfg so the configs without them keep their state spaces:  *)
+(*                                                                         *)
+(*   WholeFrom -- the first leader (counting changes of leader from 1)     *)
+(*                that writes a new batch as one entry holding every       *)
+(*                record, as a leader does once its fleet finalized batch  *)
+(*                entries. The rest of a batch an earlier leader cut is    *)
+(*                still written as pieces. By default no leader does.      *)
+(*                                                                         *)
+(* An entry takes one offset per record it holds, and a blank none. A      *)
+(* member's snapshot holds the next offset at its base beside the table,   *)
+(* and it numbers the entries it holds from there. A purge writes it, an   *)
+(* install and a reset carry it.                                           *)
+(*                                                                         *)
+(*   SnapOffByEntry = TRUE -- removes a rule: a purge advances the         *)
+(*                            snapshot's next offset by one per record     *)
+(*                            entry, as it may while every entry holds at  *)
+(*                            most one record.                             *)
+(*                                                                         *)
+(* With MaxTrims above 0 a trim floor, an offset, rises to any committed   *)
+(* offset, inside a batch entry too (Trim), and a purge removes only       *)
+(* entries whose every offset is below it: a purge never removes a batch   *)
+(* at or above the floor.                                                  *)
+(*                                                                         *)
+(*   PurgeByFloorIndex = TRUE -- removes a rule: a purge reads the floor   *)
+(*                            as an index and removes entries up to it.    *)
+(*                                                                         *)
+(* Checked as well:                                                        *)
+(*                                                                         *)
+(*   BatchWhole        -- a batch written as one entry is in the log as    *)
+(*                        that entry and nothing else of it, so no member, *)
+(*                        purge or install holds part of it.               *)
+(*   OffsetNeverReused -- no two members give one offset to two different  *)
+(*                        records of the log they hold, whatever each      *)
+(*                        purged or installed.                             *)
+(*   PurgeKeepsFloor   -- no member's base removes an offset at or above   *)
+(*                        the trim floor.                                  *)
+(*                                                                         *)
 (* Abstracted: elections, replication and the uncommitted tails of         *)
 (* followers (FelixRaft.tla has them; here a change of leader is one step  *)
 (* that hands a prefix of the tail to the new leader), the lease itself,   *)
@@ -140,6 +178,16 @@ CONSTANTS
     SaveKeepsTable,
     MaxCrashes       \* crashes between a reset's save and its drop
 
+\* Batch entries, offsets and trims, set by override (see the header).
+WholeFrom == MaxChanges + 2
+WholeFromFirst == 1
+WholeFromSecond == 2
+SnapOffByEntry == FALSE
+MaxTrims == 0
+MaxTrimsOne == 1
+PurgeByFloorIndex == FALSE
+Yes == TRUE
+
 ASSUME
     /\ MaxSeq \in Nat /\ MaxChanges \in Nat /\ MaxPurges \in Nat /\ MaxLog \in Nat
     /\ Lens # {} /\ \A n \in Lens : n \in Nat /\ n > 0
@@ -162,10 +210,15 @@ VARIABLES
     changes,   \* budgets spent
     purges,
     pending,   \* per member: the reset it saved and has not finished, or NoReset
-    crashes
+    crashes,
+    boff,      \* per member: its snapshot's next offset, at its base
+    tfloor,    \* the trim floor: offsets below it are removed
+    trims
 
-vars == <<log, tail, inflight, leader, base, snap, cur, blen, acked, changes, purges, pending, crashes>>
-rvars == <<pending, crashes>>
+vars == <<log, tail, inflight, leader, base, snap, cur, blen, acked, changes, purges, pending, crashes,
+          boff, tfloor, trims>>
+\* boff changes only with base, and tfloor only by Trim.
+rvars == <<pending, crashes, tfloor, trims>>
 
 Symm == Permutations(Members) \cup Permutations(Producers)
 
@@ -173,7 +226,16 @@ MaxLen == CHOOSE n \in Lens : \A k \in Lens : k <= n
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 
 Blank == [kind |-> "blank"]
-Piece(p, s, pos, len) == [kind |-> "piece", p |-> p, s |-> s, pos |-> pos, len |-> len]
+\* An entry holds positions pos .. pos + cnt - 1: one for a piece, every
+\* position for a batch entry.
+Piece(p, s, pos, len) == [kind |-> "piece", p |-> p, s |-> s, pos |-> pos, cnt |-> 1, len |-> len]
+WholeE(p, s, len) == [kind |-> "piece", p |-> p, s |-> s, pos |-> 0, cnt |-> len, len |-> len]
+HoldsP(e) == {e.pos + k : k \in 0..(e.cnt - 1)}
+
+\* The offsets an entry takes.
+Cnt(e) == IF e.kind = "piece" THEN e.cnt ELSE 0
+RECURSIVE SumCnt(_)
+SumCnt(l) == IF l = <<>> THEN 0 ELSE Cnt(Head(l)) + SumCnt(Tail(l))
 
 \* What the leader holds.
 Full == log \o tail
@@ -187,7 +249,7 @@ Sorted(S) == CHOOSE f \in [1..Cardinality(S) -> S] :
 \* No batch seen. `known` is whether `held` can be trusted.
 None == [seq |-> 0, held |-> 0, len |-> 0, known |-> TRUE]
 NoSnap == [p \in Producers |-> None]
-NoReset == [base |-> 0, saved |-> NoSnap, held |-> NoSnap, set |-> FALSE]
+NoReset == [base |-> 0, off |-> 0, saved |-> NoSnap, held |-> NoSnap, set |-> FALSE]
 
 Whole(e) == e.known /\ e.held = e.len
 
@@ -200,7 +262,7 @@ Over(sn, L, lo, hi) ==
         ELSE LET sq == Max({L[i].s : i \in I})
                  J == {i \in I : L[i].s = sq}
              IN [seq |-> sq,
-                 held |-> 1 + Max({L[i].pos : i \in J}),
+                 held |-> Max({L[i].pos + L[i].cnt : i \in J}),
                  len |-> L[CHOOSE i \in J : TRUE].len,
                  known |-> TRUE]]
 
@@ -249,6 +311,9 @@ Init ==
     /\ purges = 0
     /\ pending = [m \in Members |-> NoReset]
     /\ crashes = 0
+    /\ boff = [m \in Members |-> 0]
+    /\ tfloor = 0
+    /\ trims = 0
 
 \* A producer starts its next batch once the one before is acknowledged.
 Begin(p, n) ==
@@ -256,7 +321,7 @@ Begin(p, n) ==
     /\ cur[p] = 0 \/ <<p, cur[p]>> \in acked
     /\ cur' = [cur EXCEPT ![p] = @ + 1]
     /\ blen' = [blen EXCEPT ![p] = n]
-    /\ UNCHANGED <<log, tail, inflight, leader, base, snap, acked, changes, purges>>
+    /\ UNCHANGED <<log, tail, inflight, leader, base, snap, acked, changes, purges, boff>>
     /\ UNCHANGED rvars
 
 \* The sets of positions one write of positions k..n-1 can append.
@@ -270,6 +335,8 @@ Propose(p) ==
     LET s == cur[p]
         d == Place(LeaderTable[p], s)
         k == IF d.do = "finish" /\ ResendFinishes THEN d.from ELSE 0
+        \* From WholeFrom on a batch written from its first record is one entry.
+        whole == k = 0 /\ changes + 1 >= WholeFrom
     IN
     /\ s > 0
     /\ ~pending[leader].set
@@ -279,13 +346,20 @@ Propose(p) ==
           /\ acked' = acked \cup {<<p, s>>}
           /\ UNCHANGED <<tail, inflight>>
        \/ /\ d.do \in {"new", "finish"}
+          /\ whole
+          /\ PiecesHeld + 1 <= MaxLog
+          /\ tail' = Append(tail, WholeE(p, s, blen[p]))
+          /\ inflight' = inflight \cup {[p |-> p, s |-> s, from |-> 0, whole |-> TRUE]}
+          /\ UNCHANGED acked
+       \/ /\ d.do \in {"new", "finish"}
+          /\ ~whole
           /\ \E S \in Lands(k, blen[p]) :
                 /\ PiecesHeld + Cardinality(S) <= MaxLog
                 /\ tail' = tail \o [i \in 1..Cardinality(S) |-> Piece(p, s, Sorted(S)[i], blen[p])]
                 /\ inflight' = inflight \cup
                       {[p |-> p, s |-> s, from |-> Sorted(S)[1], whole |-> S = k..(blen[p] - 1)]}
           /\ UNCHANGED acked
-    /\ UNCHANGED <<log, leader, base, snap, cur, blen, changes, purges>>
+    /\ UNCHANGED <<log, leader, base, snap, cur, blen, changes, purges, boff>>
     /\ UNCHANGED rvars
 
 \* The leader's tail commits. A proposal is acknowledged when all it asked
@@ -296,7 +370,7 @@ Commit ==
     /\ tail' = <<>>
     /\ acked' = acked \cup {<<q.p, q.s>> : q \in {r \in inflight : r.whole}}
     /\ inflight' = {}
-    /\ UNCHANGED <<leader, base, snap, cur, blen, changes, purges>>
+    /\ UNCHANGED <<leader, base, snap, cur, blen, changes, purges, boff>>
     /\ UNCHANGED rvars
 
 \* A change of leader. The new leader holds a prefix of the old one's tail,
@@ -310,14 +384,30 @@ ChangeLeader(n, k) ==
     /\ inflight' = {}
     /\ leader' = n
     /\ changes' = changes + 1
-    /\ UNCHANGED <<log, base, snap, cur, blen, acked, purges>>
+    /\ UNCHANGED <<log, base, snap, cur, blen, acked, purges, boff>>
     /\ UNCHANGED rvars
 
-\* A member purges its log up to b and writes its table snapshot there.
+\* Whether a purge up to b keeps the trim floor: every offset of the entries
+\* it removes is below the floor. Unconstrained without trims.
+PurgeAllowed(b) ==
+    \/ MaxTrims = 0
+    \/ ~PurgeByFloorIndex /\ SumCnt(SubSeq(log, 1, b)) <= tfloor
+    \/ PurgeByFloorIndex /\ b <= tfloor
+
+\* What a purge from m's base up to b adds to its snapshot's next offset.
+OffsTo(m, b) ==
+    IF SnapOffByEntry
+    THEN Cardinality({i \in (base[m] + 1)..b : log[i].kind = "piece"})
+    ELSE SumCnt(SubSeq(log, base[m] + 1, b))
+
+\* A member purges its log up to b and writes its table snapshot there, with
+\* the next offset at b.
 Purge(m, b) ==
     /\ purges < MaxPurges
     /\ ~pending[m].set
     /\ b \in (base[m] + 1)..Len(log)
+    /\ PurgeAllowed(b)
+    /\ boff' = [boff EXCEPT ![m] = @ + OffsTo(m, b)]
     /\ snap' = [snap EXCEPT ![m] =
           LET t == Over(snap[m], log, base[m] + 1, b) IN [p \in Producers |-> Kept(t[p])]]
     /\ base' = [base EXCEPT ![m] = b]
@@ -325,11 +415,13 @@ Purge(m, b) ==
     /\ UNCHANGED <<log, tail, inflight, leader, cur, blen, acked, changes>>
     /\ UNCHANGED rvars
 
-\* A member installs another member's snapshot: its base and its table.
+\* A member installs another member's snapshot: its base, its next offset
+\* and its table.
 Install(m, n) ==
     /\ ~pending[m].set
     /\ base[n] > base[m]
     /\ base' = [base EXCEPT ![m] = base[n]]
+    /\ boff' = [boff EXCEPT ![m] = boff[n]]
     /\ snap' = [snap EXCEPT ![m] = IF InstallKeepsTable THEN snap[n] ELSE NoSnap]
     /\ UNCHANGED <<log, tail, inflight, leader, cur, blen, acked, changes, purges>>
     /\ UNCHANGED rvars
@@ -344,8 +436,10 @@ SaveReset(m, n) ==
     /\ base[n] > base[m]
     /\ LET t == IF InstallKeepsTable THEN snap[n] ELSE NoSnap IN
        pending' = [pending EXCEPT ![m] =
-          [base |-> base[n], saved |-> IF SaveKeepsTable THEN t ELSE NoSnap, held |-> t, set |-> TRUE]]
+          [base |-> base[n], off |-> boff[n], saved |-> IF SaveKeepsTable THEN t ELSE NoSnap,
+           held |-> t, set |-> TRUE]]
     /\ UNCHANGED <<log, tail, inflight, leader, base, snap, cur, blen, acked, changes, purges, crashes>>
+    /\ UNCHANGED <<boff, tfloor, trims>>
 
 \* A crash before the drop. The member reopens over its old records, which
 \* it still holds, and keeps only what the save made durable.
@@ -355,15 +449,27 @@ Crash(m) ==
     /\ crashes' = crashes + 1
     /\ pending' = [pending EXCEPT ![m].held = pending[m].saved]
     /\ UNCHANGED <<log, tail, inflight, leader, base, snap, cur, blen, acked, changes, purges>>
+    /\ UNCHANGED <<boff, tfloor, trims>>
 
 \* The drop, run by the reset or, after a crash, by the open that found the
 \* marker. Nothing reads the member's table in between.
 FinishReset(m) ==
     /\ pending[m].set
     /\ base' = [base EXCEPT ![m] = pending[m].base]
+    /\ boff' = [boff EXCEPT ![m] = pending[m].off]
     /\ snap' = [snap EXCEPT ![m] = pending[m].held]
     /\ pending' = [pending EXCEPT ![m] = NoReset]
     /\ UNCHANGED <<log, tail, inflight, leader, cur, blen, acked, changes, purges, crashes>>
+    /\ UNCHANGED <<tfloor, trims>>
+
+\* The trim floor rises to a committed offset, inside a batch entry too.
+Trim(o) ==
+    /\ trims < MaxTrims
+    /\ o \in (tfloor + 1)..SumCnt(log)
+    /\ tfloor' = o
+    /\ trims' = trims + 1
+    /\ UNCHANGED <<log, tail, inflight, leader, base, snap, cur, blen, acked, changes, purges>>
+    /\ UNCHANGED <<pending, crashes, boff>>
 
 Next ==
     \/ \E p \in Producers, n \in Lens : Begin(p, n)
@@ -374,13 +480,17 @@ Next ==
     \/ \E m, n \in Members : Install(m, n)
     \/ \E m, n \in Members : SaveReset(m, n)
     \/ \E m \in Members : Crash(m) \/ FinishReset(m)
+    \/ \E o \in 1..(MaxLog * MaxLen) : Trim(o)
 
 Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
 
 Entries ==
-    {Blank} \cup [kind : {"piece"}, p : Producers, s : 1..MaxSeq, pos : 0..(MaxLen - 1), len : Lens]
+    {Blank} \cup
+    {e \in [kind : {"piece"}, p : Producers, s : 1..MaxSeq, pos : 0..(MaxLen - 1),
+            cnt : 1..MaxLen, len : Lens] :
+        e.cnt = 1 \/ (e.pos = 0 /\ e.cnt = e.len)}
 TableEntries == [seq : 0..MaxSeq, held : 0..MaxLen, len : {0} \cup Lens, known : BOOLEAN]
 
 TypeOK ==
@@ -397,17 +507,21 @@ TypeOK ==
     /\ purges \in 0..MaxPurges
     /\ crashes \in 0..MaxCrashes
     /\ \A m \in Members : pending[m].set => pending[m].base <= Len(log)
+    /\ boff \in [Members -> Nat]
+    /\ tfloor \in Nat /\ trims \in 0..MaxTrims
 
 IsPiece(i, p, s) == log[i].kind = "piece" /\ log[i].p = p /\ log[i].s = s
 At(p, s) == {i \in 1..Len(log) : IsPiece(i, p, s)}
 
 BatchExactlyOnce ==
     /\ \A i, j \in 1..Len(log) :
-          (i < j /\ log[i].kind = "piece" /\ log[j].kind = "piece") => log[i] # log[j]
+          (/\ i < j /\ log[i].kind = "piece" /\ log[j].kind = "piece"
+           /\ log[i].p = log[j].p /\ log[i].s = log[j].s)
+              => HoldsP(log[i]) \cap HoldsP(log[j]) = {}
     /\ \A a \in acked :
           /\ At(a[1], a[2]) # {}
           /\ LET n == log[CHOOSE i \in At(a[1], a[2]) : TRUE].len IN
-             \A pos \in 0..(n - 1) : \E i \in At(a[1], a[2]) : log[i].pos = pos
+             \A pos \in 0..(n - 1) : \E i \in At(a[1], a[2]) : pos \in HoldsP(log[i])
 
 \* Two copies of one piece are BatchExactlyOnce's to report, so equal
 \* identities pass here.
@@ -420,12 +534,32 @@ BatchInOrder ==
           \E i \in 1..(j - 1) :
               /\ IsPiece(i, log[j].p, log[j].s - 1)
               /\ \A pos \in 0..(log[i].len - 1) :
-                    \E h \in 1..(j - 1) : IsPiece(h, log[j].p, log[j].s - 1) /\ log[h].pos = pos
+                    \E h \in 1..(j - 1) : IsPiece(h, log[j].p, log[j].s - 1) /\ pos \in HoldsP(log[h])
 
 ProducerPlaceAgrees ==
     \A m \in Members, p \in Producers, s \in 1..MaxSeq :
         LET d == Place(Table(m)[p], s) IN
         d.do = "refuse" \/ d = Place(Truth[p], s)
+
+IsWholeE(e) == e.kind = "piece" /\ e.cnt = e.len /\ e.len > 1
+
+BatchWhole ==
+    \A i \in 1..Len(log) : IsWholeE(log[i]) => At(log[i].p, log[i].s) = {i}
+
+\* The offset member m gives the entry at i, which it holds: its snapshot's
+\* next offset plus what the entries between its base and i take.
+MOff(m, i) == boff[m] + SumCnt(SubSeq(log, base[m] + 1, i - 1))
+
+OffsetNeverReused ==
+    \A m, n \in Members :
+        \A i \in (base[m] + 1)..Len(log), j \in (base[n] + 1)..Len(log) :
+            (/\ Cnt(log[i]) > 0 /\ Cnt(log[j]) > 0
+             /\ MOff(m, i) < MOff(n, j) + Cnt(log[j])
+             /\ MOff(n, j) < MOff(m, i) + Cnt(log[i]))
+                => i = j /\ MOff(m, i) = MOff(n, j)
+
+PurgeKeepsFloor ==
+    MaxTrims > 0 => \A m \in Members : SumCnt(SubSeq(log, 1, base[m])) <= tfloor
 
 ----------------------------------------------------------------------------
 \* Witnesses. Each says something never happens, and TLC must find it does.
@@ -456,10 +590,19 @@ NeverFinishesFromSnapshot ==
 \* still uncommitted.
 NeverFinishesOverTail ==
     \A q \in inflight :
-        q.from > 0 => \E i \in At(q.p, q.s) : log[i].pos = q.from - 1
+        q.from > 0 => \E i \in At(q.p, q.s) : q.from - 1 \in HoldsP(log[i])
 
 \* A member installs a snapshot: more members have a base than purges ran.
 NeverInstalls == Cardinality({m \in Members : base[m] > 0}) <= purges
+
+\* A member purges or installs past a batch entry.
+NeverPurgesPastBatch ==
+    \A m \in Members : \A i \in 1..base[m] : ~IsWholeE(log[i])
+
+\* The trim floor falls inside a batch entry a member still holds.
+NeverTrimsInsideBatch ==
+    ~\E m \in Members : \E i \in (base[m] + 1)..Len(log) :
+        IsWholeE(log[i]) /\ MOff(m, i) < tfloor /\ tfloor < MOff(m, i) + Cnt(log[i])
 
 \* A send is answered as held: it is acknowledged by a step that neither
 \* appends nor commits. Commit always empties the tail.
