@@ -381,10 +381,14 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftPledgeIgnoreLease.cfg` | a pledged grant ignores the voter's lease promise | violate `LeaseExclusive` |
 | `FelixRaftPledgeStandAtOnce.cfg` | the successor stands while it still promises its leader | violate `LeaseExclusive` |
 | `FelixRaftPledgeHoldLetsAdopted.cfg` | the start hold lets an adopted pledge's candidate through | violate `LeaseExclusive` |
-| `FelixRaftHorizon.cfg` | `FelixRaftHorizon.tla`: three relaxed voters, two terms, two writes, two power cuts, precise horizons, every rule on | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `CommittedHeld`, `VouchCovered`, `HorizonNeverLeads` |
-| `FelixRaftHorizonSlack.cfg` | slack horizons, one entry ahead | pass the same |
-| `FelixRaftHorizonMixed.cfg` | member c strict: it fsyncs before it reports | pass the same |
-| `FelixRaftHorizonClean.cfg` | one power cut and one clean stop that lost unsynced data while down | pass the same |
+| `FelixRaftHorizon.cfg` | `FelixRaftHorizon.tla`: three relaxed voters, two terms, two writes, two power cuts, precise horizons, every rule on | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `CommittedHeld`, `VouchCovered`, `HorizonNeverLeads`; not registered, past the 60 min job limit |
+| `FelixRaftHorizonSmall.cfg` | the same with one client write | pass the same |
+| `FelixRaftHorizonSlack.cfg` | slack horizons, one entry ahead | pass the same; not registered, past the 60 min job limit |
+| `FelixRaftHorizonSlackSmall.cfg` | slack horizons with one client write | pass the same |
+| `FelixRaftHorizonMixed.cfg` | member c strict: it fsyncs before it reports | pass the same; not registered, past the 60 min job limit |
+| `FelixRaftHorizonMixedSmall.cfg` | member c strict, one client write | pass the same |
+| `FelixRaftHorizonClean.cfg` | one power cut and one clean stop that lost unsynced data while down | pass the same; not registered, past the 60 min job limit |
+| `FelixRaftHorizonCleanSmall.cfg` | the clean-stop case with one client write | pass the same |
 | `FelixRaftHorizonLong.cfg` | three terms | pass the same; not registered until measured |
 | `FelixRaftHorizonReachEnter.cfg` | witness: a member starts in horizon mode | violate `NeverEntersHorizon` |
 | `FelixRaftHorizonReachLeave.cfg` | witness: a member catches up and leaves horizon mode | violate `NeverLeavesHorizon` |
@@ -399,7 +403,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftHorizonIndexOnly.cfg` | three terms: a slack horizon covers by index alone | violate `CommittedHeld` |
 | `FelixRaftHorizonLeaveOnLaterTerm.cfg` | three terms: any append from a later-term leader ends horizon mode | violate `CommittedHeld` |
 | `FelixRaftPledgeHorizon.cfg` | `FelixRaftPledgeHorizon.tla`: both on one journal, three relaxed voters, two terms, one write, two power cuts, one designation, every rule on | pass `OneLeaderPerTerm`, `OneVotePerTerm`, `GrantDurable`, `NoStaleAppend`, `LeaderCompleteness`, `StateMachineSafety`, `CommittedHeld`, `VouchCovered`, `HorizonNeverLeads` |
-| `FelixRaftPledgeHorizonReach.cfg` | witness: after two of three members lost power, the survivor wins on pledged grants alone, one from a member in horizon mode | violate `NeverPledgedRecovery` |
+| `FelixRaftPledgeHorizonReach.cfg` | witness: after two of three members lost power, the survivor wins on pledged grants alone, one from a member in horizon mode | violate `NeverPledgedRecovery`; not registered, no trace by the 60 min job limit |
 | `FelixRaftPledgeHorizonIgnoresHorizon.cfg` | a member in horizon mode honours its pledge against its log alone | violate `CommittedHeld` |
 | `FelixRaftPledgeHorizonSuccessorStands.cfg` | a successor in horizon mode stands on its own pledge | violate `HorizonNeverLeads` |
 | `FelixRaftPlacement.cfg` | `FelixRaftPlacement.tla`: three voters and a spare broker, one term, one write, one move by the control plane (a learner entry and a `change_membership` call), no lost disk, every rule on. The change is openraft 0.10's direct one (`Direct`): growing or shrinking the voters is one entry behind the leader's barrier, a seat swap is joint | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `AckedOnDisk`, `OffsetNeverReused`, `DeliveredAgree`, `CommitNeverLowers` (439K distinct states, 2.5 minutes on a CI runner). With one term `LeaderCompleteness` has no earlier term to check, and with one write `OffsetNeverReused` has one record |

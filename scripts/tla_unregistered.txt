@@ -65,4 +65,9 @@ FelixRaftCondMarkerBatchPrecondition  runs past a CI runner's six hours (run 481
 FelixRaftReformMarkerKeptTwoTerms  past two hours on a CI runner, no violation at 132M distinct, depth 22 (dispatch 49043915072)
 FelixRaftReformMarkerKeptFull  runs past a CI runner's six hours, no violation at 385M distinct, depth 19 (dispatch 49021780461, as MarkerKept)
 FelixRaftReformMarkerKeptThree  runs past a CI runner's six hours, no violation at 283M distinct, depth 26 (dispatch 49021780461)
+FelixRaftHorizon  runs past the 60 min job limit (85M distinct at depth 21, no violation, dispatch 49165144454); FelixRaftHorizonSmall is its one-write twin
+FelixRaftHorizonClean  runs past the 60 min job limit (85M distinct at depth 20, no violation, dispatch 49165144454); FelixRaftHorizonCleanSmall is its one-write twin
+FelixRaftHorizonMixed  runs past the 60 min job limit (56M distinct at depth 20, no violation, dispatch 49165144454); FelixRaftHorizonMixedSmall is its one-write twin
+FelixRaftHorizonSlack  runs past the 60 min job limit (76M distinct at depth 18, no violation, dispatch 49165144454); FelixRaftHorizonSlackSmall is its one-write twin
+FelixRaftPledgeHorizonReach  witness needs about 21 steps; 106M distinct at depth 20 with no trace at the 60 min job limit (dispatch 49165144454)
 FelixRaftHorizonLong  three terms of FelixRaftHorizon; measuring in its first dispatch
