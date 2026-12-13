@@ -743,6 +743,15 @@ trial: the harness prints the stream it created, and a broker logs
 side with no such line, or a baseline with one, fails the trial. No ratio
 from two different runs is quoted anywhere in this work.
 
+Two more named cells, `cache-put-1k` and `cache-get-1k`, measure the caches of
+a standalone broker without storage: a control plane, one broker with no node
+id and no storage directory, and `felix-loadgen --scenario cache` with 1 KiB
+values (`scripts/ci/standalone-cache-trial.sh`). A trial counts only if the
+broker logged that its caches have no storage behind them and, where it runs
+them as memory groups, logged `memory_group=true` for the measured cache.
+`perf-pr.yml` runs the same trial on every pull request, merge-base against
+head.
+
 ## RF above 1
 
 An in-memory stream created with a replication factor above 1 gets one copy
