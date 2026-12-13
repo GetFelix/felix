@@ -534,7 +534,7 @@ Each code PR changes its models in the same PR. Step 1's changes to
 | --- | --- |
 | `FelixRaft` | Entries carry a count; a member's offsets are the union of `[base, base + count)` over its committed entries. `OffsetsDense` drops `skipped` |
 | `FelixRaftBatch` | Most of it models pieces, cuts and finishing a cut batch. Shrinks to whole-batch dedupe, and its cut knobs go |
-| `FelixRaftCond` | Retired. Its two checks become trivial; the refused entry is checked in `FelixRaft` |
+| `FelixRaftCond` | Its piece configurations retire and an ASSUME rules pieces out. The model stays for its precondition checks, since `FelixRaft` does not model conditionals |
 | `FelixRaftIdempotent` | Dedupe per batch, not per piece |
 | `FelixRaftReform` | The floor is an offset; the epoch starts at a first index and a first offset, each the maximum of its own bounds; entries hold several records; relaxed fsync, so a power cut takes an entry counted before its fsync; `raft-reserved` in offsets |
 | `FelixRaftPlacement` | `OffsetNeverReused` restated in offsets |
@@ -689,8 +689,8 @@ its index, so index bounds still cover offsets.
    batch.
    `FelixRaftBatch`, `FelixRaftIdempotent`. Needs steps 5 and 6 on main.
 8. **Delete the piece machinery** listed in "What goes away", the piece
-   frame kind with it, and retire
-   `FelixRaftCond`.
+   frame kind with it, and the piece configurations of `FelixRaftCond`,
+   `FelixRaftBatch` and `FelixRaftIdempotent`.
 9. **Cache shards batch writes per entry.** Versions are already offsets
    from step 4.
 10. **Docs and status**: `docs/durable-storage.md`, `docs/per-shard-raft.md`
