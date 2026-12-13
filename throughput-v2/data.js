@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797136566385,
+  "lastUpdate": 1797144757520,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85332,6 +85332,58 @@ window.BENCHMARK_DATA = {
             "range": "108364.49",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1268839.35\nmean: 1229317.20\nstdev: 108364.49\ncv: 8.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b903d8b9590ca565deff9e3f253c35584a6f4682",
+          "message": "controlplane: plan re-form offsets from the survey answers (#3817) (#3818)\n\nThe re-form plan decided whether to use offset bounds from each asked\nbroker's node record. A broker rolled back after `raft_reform_offsets`\nwas finalized is refused at registration, which leaves its old record and\nfeatures in place, and it still answers surveys. The plan counted it as\nhaving offsets, so it would pad its epoch by index while the others\nstarted at the recorded offset.\n\nEach survey answer now lists the features of the build that sent it. A\nshard plans in offsets only if the fleet finalized the feature and every\nasked broker answered with it; an answer without the list counts as\nlacking it. The post-stop compare reads the stop answers the same way.\n\nSpec-Unaffected: FelixRaftReform already assumes every member starts at\nthe recorded first offset when the gate is on; this makes the control\nplane check that assumption from live answers instead of stale records.",
+          "timestamp": "2026-12-13T06:44:29Z",
+          "tree_id": "459daa789652862dc7cff07f3504271c95a3e1d9",
+          "url": "https://github.com/GetFelix/felix/commit/b903d8b9590ca565deff9e3f253c35584a6f4682"
+        },
+        "date": 1797144756871,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 713759.65,
+            "range": "58077.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 713759.65\nmean: 730306.94\nstdev: 58077.35\ncv: 7.95%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 713759.65,
+            "range": "58077.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 713759.65\nmean: 730306.94\nstdev: 58077.35\ncv: 7.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 179734.63,
+            "range": "3371.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 179734.63\nmean: 180378.19\nstdev: 3371.49\ncv: 1.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1797346.33,
+            "range": "33714.95",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1797346.33\nmean: 1803781.95\nstdev: 33714.95\ncv: 1.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
