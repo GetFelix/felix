@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797136562595,
+  "lastUpdate": 1797144753525,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108372,6 +108372,72 @@ window.BENCHMARK_DATA = {
             "range": "41.10",
             "unit": "us",
             "extra": "trials: 5\nmedian: 398.00\nmean: 388.20\nstdev: 41.10\ncv: 10.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b903d8b9590ca565deff9e3f253c35584a6f4682",
+          "message": "controlplane: plan re-form offsets from the survey answers (#3817) (#3818)\n\nThe re-form plan decided whether to use offset bounds from each asked\nbroker's node record. A broker rolled back after `raft_reform_offsets`\nwas finalized is refused at registration, which leaves its old record and\nfeatures in place, and it still answers surveys. The plan counted it as\nhaving offsets, so it would pad its epoch by index while the others\nstarted at the recorded offset.\n\nEach survey answer now lists the features of the build that sent it. A\nshard plans in offsets only if the fleet finalized the feature and every\nasked broker answered with it; an answer without the list counts as\nlacking it. The post-stop compare reads the stop answers the same way.\n\nSpec-Unaffected: FelixRaftReform already assumes every member starts at\nthe recorded first offset when the gate is on; this makes the control\nplane check that assumption from live answers instead of stale records.",
+          "timestamp": "2026-12-13T06:44:29Z",
+          "tree_id": "459daa789652862dc7cff07f3504271c95a3e1d9",
+          "url": "https://github.com/GetFelix/felix/commit/b903d8b9590ca565deff9e3f253c35584a6f4682"
+        },
+        "date": 1797144727451,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 61,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 61.00\nmean: 60.80\nstdev: 1.64\ncv: 2.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 87,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 87.00\nmean: 87.40\nstdev: 2.07\ncv: 2.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 152,
+            "range": "49.13",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 152.00\nmean: 162.60\nstdev: 49.13\ncv: 30.21%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "4.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 81.40\nstdev: 4.83\ncv: 5.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 244,
+            "range": "157.81",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 244.00\nmean: 302.60\nstdev: 157.81\ncv: 52.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 2170,
+            "range": "891.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 2170.00\nmean: 1703.00\nstdev: 891.59\ncv: 52.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
