@@ -53,8 +53,28 @@
 (* With TableFromLog TRUE the table is read from the leader's whole stored *)
 (* log, uncommitted entries included, as the broker reads its own log.     *)
 (*                                                                         *)
-(* Abstracted: disks, crashes, snapshots and purges (FelixRaftBatch.tla    *)
-(* has the table across purges and installs), payloads and the digest that *)
+(* Snapshots, set by override in a cfg so the configs without them keep    *)
+(* their state spaces. With MaxPurges above 0 a member purges its log up   *)
+(* to a committed index and writes its table as of that index into its    *)
+(* snapshot (Purge). A leader that no longer holds the entry a follower    *)
+(* needs sends its snapshot instead (Install): the base, and the table     *)
+(* with it, since the follower holds nothing below the base to read it     *)
+(* from. A member's table is its snapshot's, overridden by the entries it  *)
+(* holds above the base. The model keeps the purged entries in `log` for   *)
+(* the checks; nothing reads them for a decision.                          *)
+(*                                                                         *)
+(*   InstallKeepsTable = FALSE -- an install gives the base and not the    *)
+(*                           table, so the member knows only what it holds *)
+(*                           above the base.                               *)
+(*                                                                         *)
+(* Checked as well, with snapshots:                                        *)
+(*                                                                         *)
+(*   TableFromSnapshot -- every member's table over its committed prefix,  *)
+(*                        read from its snapshot and what it holds above   *)
+(*                        it, is the table read from that whole prefix.    *)
+(*                                                                         *)
+(* Abstracted: disks and crashes (FelixRaftBatch.tla has a crash inside an *)
+(* install's reset), payloads and the digest that *)
 (* ties a re-send to its batch, the lease, and producer expiry. A message  *)
 (* is one atomic step that reads both members. A leader's own write never  *)
 (* fails partway: with batches of at most two records the rest of a cut    *)
@@ -76,6 +96,12 @@ CONSTANTS
     FinishFromHeld,
     WholeFrom
 
+\* Snapshots, set by override (see the header).
+MaxPurges == 0
+MaxPurgesOne == 1
+InstallKeepsTable == TRUE
+No == FALSE
+
 ASSUME
     /\ MaxTerm \in Nat /\ MaxLog \in Nat /\ MaxSeq \in Nat
     /\ Lens # {} /\ \A n \in Lens : n \in Nat /\ n > 0
@@ -94,9 +120,14 @@ VARIABLES
     cur,       \* the producer's highest sequence begun, 0 before the first
     blen,      \* per sequence: that batch's length
     props,     \* proposals written and not yet answered
-    acked      \* history: every acknowledgement, and how it was given
+    acked,     \* history: every acknowledgement, and how it was given
+    pbase,     \* per member: how many entries it purged or installed past
+    psnap,     \* per member: its snapshot's table, as of pbase
+    purges
 
-vars == <<term, role, votedFor, granted, log, commit, mem, cur, blen, props, acked>>
+snapVars == <<pbase, psnap, purges>>
+
+vars == <<term, role, votedFor, granted, log, commit, mem, cur, blen, props, acked, snapVars>>
 
 Symm == Permutations(Servers)
 
@@ -123,17 +154,22 @@ Common(i, j) ==
 
 None == [seq |-> 0, held |-> 0, len |-> 0]
 
-\* The table read from L. Positions land in order, so the count held is
-\* one more than the highest position of the highest sequence.
-Over(L) ==
-    LET I == {k \in 1..Len(L) : L[k].kind = "piece"} IN
-    IF I = {} THEN None
+\* The table read from a snapshot's table sn and entries lo..hi of L. The
+\* entries win: they are past what the snapshot describes. Positions land
+\* in order, so the count held is one more than the highest position of
+\* the highest sequence.
+OverFrom(sn, L, lo, hi) ==
+    LET I == {k \in lo..hi : L[k].kind = "piece"} IN
+    IF I = {} THEN sn
     ELSE LET sq == MaxOf({L[k].s : k \in I})
              J == {k \in I : L[k].s = sq}
          IN [seq |-> sq, held |-> MaxOf({L[k].pos + L[k].cnt : k \in J}),
              len |-> L[CHOOSE k \in J : TRUE].len]
 
-Table(i) == IF TableFromLog THEN Over(log[i]) ELSE mem[i]
+Over(L) == OverFrom(None, L, 1, Len(L))
+
+\* A member reads its table from its snapshot and the entries it holds.
+Table(i) == IF TableFromLog THEN OverFrom(psnap[i], log[i], pbase[i] + 1, Len(log[i])) ELSE mem[i]
 
 Place(e, s) ==
     IF s < e.seq THEN [do |-> "held", from |-> 0]
@@ -164,6 +200,9 @@ Init ==
     /\ blen = [s \in 1..MaxSeq |-> 0]
     /\ props = {}
     /\ acked = {}
+    /\ pbase = [s \in Servers |-> 0]
+    /\ psnap = [s \in Servers |-> None]
+    /\ purges = 0
 
 StepDown(s, t) ==
     /\ term' = [term EXCEPT ![s] = t]
@@ -179,6 +218,7 @@ Campaign(c) ==
     /\ votedFor' = [votedFor EXCEPT ![c] = c]
     /\ granted' = [granted EXCEPT ![c] = {c}]
     /\ UNCHANGED <<log, commit, mem, cur, blen, props, acked>>
+    /\ UNCHANGED snapVars
 
 GrantVote(s, c) ==
     /\ s # c
@@ -194,6 +234,7 @@ GrantVote(s, c) ==
     /\ granted' = [granted EXCEPT ![c] = @ \cup {s},
                                   ![s] = IF term[s] < term[c] THEN {} ELSE @]
     /\ UNCHANGED <<log, commit, mem, cur, blen, props, acked>>
+    /\ UNCHANGED snapVars
 
 \* The winner appends its blank entry. Its in-memory table starts empty.
 BecomeLeader(c) ==
@@ -204,11 +245,13 @@ BecomeLeader(c) ==
     /\ log' = [log EXCEPT ![c] = Append(@, Blank(term[c]))]
     /\ mem' = [mem EXCEPT ![c] = None]
     /\ UNCHANGED <<term, votedFor, granted, commit, cur, blen, props, acked>>
+    /\ UNCHANGED snapVars
 
 LearnTerm(i, j) ==
     /\ term[i] > term[j]
     /\ StepDown(j, term[i])
     /\ UNCHANGED <<log, commit, mem, cur, blen, props, acked>>
+    /\ UNCHANGED snapVars
 
 \* The producer starts its next batch once the one before is written whole
 \* to a member's log, committed or not.
@@ -219,6 +262,7 @@ Begin(n) ==
     /\ cur' = cur + 1
     /\ blen' = [blen EXCEPT ![cur + 1] = n]
     /\ UNCHANGED <<term, role, votedFor, granted, log, commit, mem, props, acked>>
+    /\ UNCHANGED snapVars
 
 \* The producer sends batch s, for the first time or again, to leader i.
 \* From term WholeFrom a new batch is one entry; the rest of a cut one is
@@ -245,6 +289,7 @@ Propose(i, s) ==
                                     last |-> Len(log[i]) + n, from |-> from]}
           /\ UNCHANGED acked
     /\ UNCHANGED <<term, role, votedFor, granted, commit, cur, blen>>
+    /\ UNCHANGED snapVars
 
 \* A leader answers a proposal of its own term once its last piece commits.
 Answer(q) ==
@@ -255,12 +300,14 @@ Answer(q) ==
     /\ acked' = acked \cup {[s |-> q.s, len |-> q.len,
                              how |-> IF q.from = 0 THEN "written" ELSE "finished", t |-> q.t]}
     /\ UNCHANGED <<term, role, votedFor, granted, log, commit, mem, cur, blen>>
+    /\ UNCHANGED snapVars
 
 \* A proposal whose leader moved on is never answered.
 Forget(q) ==
     /\ term[q.by] # q.t
     /\ props' = props \ {q}
     /\ UNCHANGED <<term, role, votedFor, granted, log, commit, mem, cur, blen, acked>>
+    /\ UNCHANGED snapVars
 
 Replicate(i, j) ==
     /\ i # j
@@ -268,9 +315,37 @@ Replicate(i, j) ==
     /\ term[j] = term[i]
     /\ LET p == Common(i, j) IN
        /\ p < Len(log[i])
+       \* The leader still holds the entry it sends.
+       /\ p >= pbase[i]
        /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p), log[i][p + 1])]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ UNCHANGED <<term, votedFor, granted, commit, mem, cur, blen, props, acked>>
+    /\ UNCHANGED snapVars
+
+\* A member purges its log up to a committed index b and writes its table
+\* as of b into its snapshot.
+Purge(i, b) ==
+    /\ purges < MaxPurges
+    /\ b \in (pbase[i] + 1)..commit[i]
+    /\ psnap' = [psnap EXCEPT ![i] = OverFrom(@, log[i], pbase[i] + 1, b)]
+    /\ pbase' = [pbase EXCEPT ![i] = b]
+    /\ purges' = purges + 1
+    /\ UNCHANGED <<term, role, votedFor, granted, log, commit, mem, cur, blen, props, acked>>
+
+\* The leader no longer holds the entry follower j needs, and sends its
+\* snapshot. The follower's log is replaced by the snapshot's prefix, all of
+\* it committed, and it takes the snapshot's table.
+Install(i, j) ==
+    /\ i # j
+    /\ role[i] = "leader"
+    /\ term[j] = term[i]
+    /\ Common(i, j) < pbase[i]
+    /\ log' = [log EXCEPT ![j] = SubSeq(log[i], 1, pbase[i])]
+    /\ commit' = [commit EXCEPT ![j] = pbase[i]]
+    /\ pbase' = [pbase EXCEPT ![j] = pbase[i]]
+    /\ psnap' = [psnap EXCEPT ![j] = IF InstallKeepsTable THEN psnap[i] ELSE None]
+    /\ role' = [role EXCEPT ![j] = "follower"]
+    /\ UNCHANGED <<term, votedFor, granted, mem, cur, blen, props, acked, purges>>
 
 Agree(i, k) == {j \in Servers : Common(i, j) >= k}
 
@@ -281,6 +356,7 @@ AdvanceCommit(i) ==
           /\ Quorum(Agree(i, k))
           /\ commit' = [commit EXCEPT ![i] = k]
     /\ UNCHANGED <<term, role, votedFor, granted, log, mem, cur, blen, props, acked>>
+    /\ UNCHANGED snapVars
 
 LearnCommit(i, j) ==
     /\ i # j
@@ -290,6 +366,7 @@ LearnCommit(i, j) ==
        /\ k > commit[j]
        /\ commit' = [commit EXCEPT ![j] = k]
     /\ UNCHANGED <<term, role, votedFor, granted, log, mem, cur, blen, props, acked>>
+    /\ UNCHANGED snapVars
 
 Next ==
     \/ \E s \in Servers : Campaign(s)
@@ -302,6 +379,8 @@ Next ==
     \/ \E i, j \in Servers : Replicate(i, j)
     \/ \E i \in Servers : AdvanceCommit(i)
     \/ \E i, j \in Servers : LearnCommit(i, j)
+    \/ \E i \in Servers : \E b \in 1..MaxLog : Purge(i, b)
+    \/ \E i, j \in Servers : Install(i, j)
 
 Spec == Init /\ [][Next]_vars
 
@@ -346,6 +425,11 @@ InOrder ==
 MembersAgree ==
     \A s1, s2 \in Servers : \A k \in 1..Min(commit[s1], commit[s2]) :
         log[s1][k] = log[s2][k]
+
+TableFromSnapshot ==
+    \A m \in Servers :
+        /\ pbase[m] <= commit[m]
+        /\ OverFrom(psnap[m], log[m], pbase[m] + 1, commit[m]) = OverFrom(None, log[m], 1, commit[m])
 
 ----------------------------------------------------------------------------
 \* Witnesses. Each says something never happens, and TLC must find it does.
