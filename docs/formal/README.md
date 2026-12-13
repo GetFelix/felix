@@ -366,6 +366,42 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftIdentityRootRestoreCaught.cfg` | witness: a restored root is caught and rotated | violate `NeverRotates` |
 | `FelixRaftIdentityRootRestoreSameRunCaught.cfg` | witness: with no restart, a root restored in its own run is caught by the root sequence and rotated | violate `NeverRotates` |
 | `FelixRaftIdentityRootRestoreNoWitnessCaught.cfg` | witness: the same with no run witness, so the control plane's copy of the sequence caught it | violate `NeverRotates` |
+| `FelixRaftPledge.cfg` | `FelixRaftPledge.tla`: three voters, two terms, logs of up to two entries, one unclean and one clean stop, two designations, every rule on | pass `OneLeaderPerTerm`, `OneVotePerTerm`, `GrantDurable`, `NoStaleAppend`, `LeaderCompleteness`, `StateMachineSafety`, `LeaseExclusive` |
+| `FelixRaftPledgeSkipSave.cfg` | the same with the committed-vote save skipped; a clean stop writes the vote it holds to the ballot | pass the same |
+| `FelixRaftPledgeLiteral.cfg` | a clean stop voids unused pledges and writes no ballot, with the committed-vote save kept | pass the same |
+| `FelixRaftPledgeReachGrant.cfg` | witness: a voter grants from its pledge, with no fsync | violate `NeverPledgedGrant` |
+| `FelixRaftPledgeReachFree.cfg` | witness: a leader wins on pledged grants alone | violate `NeverFreeElection` |
+| `FelixRaftPledgeReachAdopt.cfg` | witness: an unclean start adopts a pledge as a vote it gave | violate `NeverAdopts` |
+| `FelixRaftPledgeFromPending.cfg` | a grant rests on a pledge that is written but not synced | violate `GrantDurable` |
+| `FelixRaftPledgeRefreshRace.cfg` | a grant rests on the synced pledge while a refresh naming another successor is still unsynced | violate `GrantDurable` |
+| `FelixRaftPledgeRestartIgnores.cfg` | an unclean start does not adopt its pledge | violate `NoStaleAppend` |
+| `FelixRaftPledgeJournalWinsTie.cfg` | at one term the pledge beats the ballot at a start | violate `OneVotePerTerm` |
+| `FelixRaftPledgeVoidGranted.cfg` | a clean stop voids the pledge its vote came from and writes no ballot | violate `GrantDurable` |
+| `FelixRaftPledgeLiteralSkipSave.cfg` | three terms: a clean stop voids unused pledges and writes no ballot, with the committed-vote save skipped | violate `GrantDurable` |
+| `FelixRaftPledgeIgnoreLease.cfg` | a pledged grant ignores the voter's lease promise | violate `LeaseExclusive` |
+| `FelixRaftPledgeStandAtOnce.cfg` | the successor stands while it still promises its leader | violate `LeaseExclusive` |
+| `FelixRaftPledgeHoldLetsAdopted.cfg` | the start hold lets an adopted pledge's candidate through | violate `LeaseExclusive` |
+| `FelixRaftHorizon.cfg` | `FelixRaftHorizon.tla`: three relaxed voters, two terms, two writes, two power cuts, precise horizons, every rule on | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `CommittedHeld`, `VouchCovered`, `HorizonNeverLeads` |
+| `FelixRaftHorizonSlack.cfg` | slack horizons, one entry ahead | pass the same |
+| `FelixRaftHorizonMixed.cfg` | member c strict: it fsyncs before it reports | pass the same |
+| `FelixRaftHorizonClean.cfg` | one power cut and one clean stop that lost unsynced data while down | pass the same |
+| `FelixRaftHorizonLong.cfg` | three terms | pass the same; not registered until measured |
+| `FelixRaftHorizonReachEnter.cfg` | witness: a member starts in horizon mode | violate `NeverEntersHorizon` |
+| `FelixRaftHorizonReachLeave.cfg` | witness: a member catches up and leaves horizon mode | violate `NeverLeavesHorizon` |
+| `FelixRaftHorizonReachGrant.cfg` | witness: a member in horizon mode grants a vote | violate `NeverHorizonGrant` |
+| `FelixRaftHorizonReachStale.cfg` | witness: a leader counts a report whose sender has since lost the entry | violate `NeverStaleCount` |
+| `FelixRaftHorizonReachRecover.cfg` | witness: after two of three members lost power, a leader holding every commit is elected with a horizon-mode vote | violate `NeverAutoRecovers` |
+| `FelixRaftHorizonNoHorizon.cfg` | no horizons, and no rotation after a power cut | violate `CommittedHeld` |
+| `FelixRaftHorizonAfterReport.cfg` | a member reports before its horizon covers the entry | violate `CommittedHeld` |
+| `FelixRaftHorizonAgainstL.cfg` | a member in horizon mode votes against its log alone | violate `CommittedHeld` |
+| `FelixRaftHorizonMayLead.cfg` | a member in horizon mode may stand | violate `HorizonNeverLeads` |
+| `FelixRaftHorizonCleanNoCheck.cfg` | a start after a clean stop skips the horizon check | violate `CommittedHeld` |
+| `FelixRaftHorizonIndexOnly.cfg` | three terms: a slack horizon covers by index alone | violate `CommittedHeld` |
+| `FelixRaftHorizonLeaveOnLaterTerm.cfg` | three terms: any append from a later-term leader ends horizon mode | violate `CommittedHeld` |
+| `FelixRaftPledgeHorizon.cfg` | `FelixRaftPledgeHorizon.tla`: both on one journal, three relaxed voters, two terms, one write, two power cuts, one designation, every rule on | pass `OneLeaderPerTerm`, `OneVotePerTerm`, `GrantDurable`, `NoStaleAppend`, `LeaderCompleteness`, `StateMachineSafety`, `CommittedHeld`, `VouchCovered`, `HorizonNeverLeads` |
+| `FelixRaftPledgeHorizonReach.cfg` | witness: after two of three members lost power, the survivor wins on pledged grants alone, one from a member in horizon mode | violate `NeverPledgedRecovery` |
+| `FelixRaftPledgeHorizonIgnoresHorizon.cfg` | a member in horizon mode honours its pledge against its log alone | violate `CommittedHeld` |
+| `FelixRaftPledgeHorizonSuccessorStands.cfg` | a successor in horizon mode stands on its own pledge | violate `HorizonNeverLeads` |
 | `FelixRaftPlacement.cfg` | `FelixRaftPlacement.tla`: three voters and a spare broker, one term, one write, one move by the control plane (a learner entry and a `change_membership` call), no lost disk, every rule on. The change is openraft 0.10's direct one (`Direct`): growing or shrinking the voters is one entry behind the leader's barrier, a seat swap is joint | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `AckedOnDisk`, `OffsetNeverReused`, `DeliveredAgree`, `CommitNeverLowers` (439K distinct states, 2.5 minutes on a CI runner). With one term `LeaderCompleteness` has no earlier term to check, and with one write `OffsetNeverReused` has one record |
 | `FelixRaftPlacementFailover.cfg` | the same with two terms and no write: a new leader finishes the move or acts on the target again | pass the election, log and commit checks (7.8M distinct states). With no write the Acked, Offset and Delivered checks have nothing to hold |
 | `FelixRaftPlacementFull.cfg` | the same with two terms and the write | pass the same (39.3M distinct states, 160 minutes on a CI runner); not registered, checked nightly. It still checks every change as joint (`Direct = FALSE`): with the direct change it did not finish in six hours (62.4M distinct states) |
@@ -1836,6 +1872,33 @@ only for the broker that has a backup, from the backup on: an earlier write
 is in the backup. After a restore the witness is taken to hold the restored
 sequence, where a real one keeps the higher value. No configuration depends
 on that: a second restore of the same root is behind on its incarnation.
+
+### Pledged votes and horizon voting
+
+These three modules check the design in
+[Pledged votes and horizon voting](../pledged-votes-and-horizons-design.md)
+(#3825). Neither mechanism is built yet.
+
+`FelixRaftPledge.tla` keeps a vote in two durable files: the shard's ballot,
+synced as it is written, and the newest pledge in a per-disk journal, synced
+in batches. A grant to the designated successor needs no write when the
+synced pledge names it. An unclean start takes the higher of the two, and the
+ballot wins a tie. The lease is FelixRaftElect's, made explicit: a member's
+promise to its leader, which the leader keeps counting after the member
+crashes.
+
+`FelixRaftHorizon.tla` is FelixRaftWritten with written-majority commit and
+no rotation: a power cut takes part of a member's unsynced tail and the member
+keeps its id and vote. A member records a horizon before it vouches for an
+entry, and after a start below its horizon it votes against the horizon and
+does not stand.
+
+`FelixRaftPledgeHorizon.tla` puts both in one journal: one sync makes a
+pledge and a horizon durable together, and a horizon-mode member honours a
+pledge only for a candidate at or above its horizon.
+
+Each rule has a configuration that drops it and must find the violation it
+guards against.
 
 ### Placement, lost disks and the voter set
 

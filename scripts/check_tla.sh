@@ -113,6 +113,9 @@ module_of() {
     FelixRaftCache*) echo FelixRaftCache ;;
     FelixRaftSwitch*) echo FelixRaftSwitch ;;
     FelixRaftWritten*) echo FelixRaftWritten ;;
+    FelixRaftPledgeHorizon*) echo FelixRaftPledgeHorizon ;;
+    FelixRaftPledge*) echo FelixRaftPledge ;;
+    FelixRaftHorizon*) echo FelixRaftHorizon ;;
     FelixRaftBatch*) echo FelixRaftBatch ;;
     FelixRaftGroups*) echo FelixRaftGroups ;;
     FelixRaftCond*) echo FelixRaftCond ;;
@@ -332,6 +335,41 @@ expectations=(
   "FelixRaftWrittenReformVouchDeadFive violates NeverLosesCommitted"
   "FelixRaftWrittenReformReplacedByBroker violates BaseAgrees"
   "FelixRaftWrittenReformReplacedHappens violates NoDeposedAppend"
+  "FelixRaftPledge pass"
+  "FelixRaftPledgeSkipSave pass"
+  "FelixRaftPledgeLiteral pass"
+  "FelixRaftPledgeReachGrant violates NeverPledgedGrant"
+  "FelixRaftPledgeReachFree violates NeverFreeElection"
+  "FelixRaftPledgeReachAdopt violates NeverAdopts"
+  "FelixRaftPledgeFromPending violates GrantDurable"
+  "FelixRaftPledgeRefreshRace violates GrantDurable"
+  "FelixRaftPledgeRestartIgnores violates NoStaleAppend"
+  "FelixRaftPledgeJournalWinsTie violates OneVotePerTerm"
+  "FelixRaftPledgeVoidGranted violates GrantDurable"
+  "FelixRaftPledgeLiteralSkipSave violates GrantDurable"
+  "FelixRaftPledgeIgnoreLease violates LeaseExclusive"
+  "FelixRaftPledgeStandAtOnce violates LeaseExclusive"
+  "FelixRaftPledgeHoldLetsAdopted violates LeaseExclusive"
+  "FelixRaftHorizon pass"
+  "FelixRaftHorizonSlack pass"
+  "FelixRaftHorizonMixed pass"
+  "FelixRaftHorizonClean pass"
+  "FelixRaftHorizonReachEnter violates NeverEntersHorizon"
+  "FelixRaftHorizonReachLeave violates NeverLeavesHorizon"
+  "FelixRaftHorizonReachGrant violates NeverHorizonGrant"
+  "FelixRaftHorizonReachStale violates NeverStaleCount"
+  "FelixRaftHorizonReachRecover violates NeverAutoRecovers"
+  "FelixRaftHorizonNoHorizon violates CommittedHeld"
+  "FelixRaftHorizonAfterReport violates CommittedHeld"
+  "FelixRaftHorizonAgainstL violates CommittedHeld"
+  "FelixRaftHorizonMayLead violates HorizonNeverLeads"
+  "FelixRaftHorizonCleanNoCheck violates CommittedHeld"
+  "FelixRaftHorizonIndexOnly violates CommittedHeld"
+  "FelixRaftHorizonLeaveOnLaterTerm violates CommittedHeld"
+  "FelixRaftPledgeHorizon pass"
+  "FelixRaftPledgeHorizonReach violates NeverPledgedRecovery"
+  "FelixRaftPledgeHorizonIgnoresHorizon violates CommittedHeld"
+  "FelixRaftPledgeHorizonSuccessorStands violates HorizonNeverLeads"
   "FelixRaftPipelineSmall pass"
   "FelixRaftPipelineSmallAcceptGap violates LogMatching"
   "FelixRaftPipelineSmallEveryConflict violates ConflictAboveMatch"
