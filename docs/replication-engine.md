@@ -243,7 +243,7 @@ Raft log from Felix's write path and format.
 under `DiskLog`. These `disk_log` and `io` paths are in
 `crates/server/felix-storage/src/`. Nothing in `felix-replication` writes a
 file itself: a follower stores records through the broker's `DurableLog`
-(`crates/server/felix-broker/src/durable.rs:647` `append_pending_at`), which calls `DiskLog`. An
+(`crates/server/felix-broker/src/durable.rs:652` `append_pending_at`), which calls `DiskLog`. An
 engine that writes through `DiskLog` keeps all of them.
 
 **openraft's `RaftLogStorage` maps onto `DiskLog`** (paths in
@@ -727,7 +727,7 @@ ordinary records.
 The blank entry is the generation-start record: a leader writes one when it
 opens, for the reason Raft writes its no-op (Raft's Figure 8, see
 `replication-design.md`, "The generation-start record"). It takes an
-offset, readers skip it (`crates/server/felix-broker/src/durable.rs:773` `is_data`),
+offset, readers skip it (`crates/server/felix-broker/src/durable.rs:778` `is_data`),
 and a client that negotiated `skipped_before` does not count it as a drop
 (`docs/protocol.md`, Event batch offsets). The Raft engine writes its blank
 entry as that record, with no format change.
@@ -1144,7 +1144,7 @@ skip the record the way they skip a generation-start record.
 
 **Performance.** The skip is one check of the record's mark, made on records
 already decoded for the read. That check sits at several read sites:
-`crates/server/felix-broker/src/durable.rs:773` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:389` `is_data`,
+`crates/server/felix-broker/src/durable.rs:778` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:389` `is_data`,
 and in the Kafka layer at `felix-kafka/src/records.rs:44` `is_data` and
 `api/list_offsets.rs:139` `is_data`. One predicate on `RecordMark` (in
 `crates/server/felix-storage/src/log.rs`) replaces those checks, so a new kind

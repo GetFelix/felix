@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
-    EpochGap, FrameLog, FrameLogConfig, LogStart, offset_after, remove_segments,
+    EpochGap, FrameLog, FrameLogConfig, LogStart, ReformSkip, offset_after, remove_segments,
 };
 use super::purged;
 use super::store::{Appended, RaftStore};
@@ -754,12 +754,12 @@ impl FrameStore {
         self.inner.positions.base_offset()
     }
 
-    /// Whether any offset of `run` lies in the gap a re-form left between
-    /// an epoch's base and its first entry. Those offsets never hold a
-    /// record, and a reader passing over them is told a re-form skipped
-    /// them.
-    pub fn crosses_reform_gap(&self, run: std::ops::Range<Offset>) -> bool {
-        self.inner.log.read().crosses_reform_gap(run)
+    /// Why a reader passing over `run` got none of it, when any offset of
+    /// it lies in the jump a re-form left between an epoch's base and its
+    /// first entry ([`FrameLog::reform_skip`]). Those offsets never hold a
+    /// record.
+    pub fn reform_skip(&self, run: std::ops::Range<Offset>) -> Option<ReformSkip> {
+        self.inner.log.read().reform_skip(run)
     }
 
     /// The offset the next record gets.
@@ -1086,6 +1086,20 @@ impl FrameStore {
         first_index: Index,
         first_offset: Option<Offset>,
     ) -> Result<()> {
+        Self::re_form_lost_for_tests(dir, base_last, base_end, first_index, first_offset, None)
+    }
+
+    /// [`Self::re_form_at_for_tests`] with the re-form's lost range ending
+    /// at `lost_end`. Not an API.
+    #[doc(hidden)]
+    pub fn re_form_lost_for_tests(
+        dir: &Path,
+        base_last: Index,
+        base_end: Offset,
+        first_index: Index,
+        first_offset: Option<Offset>,
+        lost_end: Option<Offset>,
+    ) -> Result<()> {
         use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
         epoch_file::store(
             dir,
@@ -1099,7 +1113,7 @@ impl FrameStore {
                     }),
                     first_index: first_index.get(),
                     first_offset,
-                    lost_end: None,
+                    lost_end,
                 }],
             },
         )?;
@@ -2344,6 +2358,7 @@ fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
             after: Index::new(base.base_end()),
             first: Index::new(base.first_index),
             first_offset: base.first_offset,
+            lost_end: base.lost_end,
         })
         .collect())
 }

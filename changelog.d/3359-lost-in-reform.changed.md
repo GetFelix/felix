@@ -1,0 +1,1 @@
+- A subscriber or consumer group that passes offsets a Raft re-form lost is now told `lost_in_reform`: the broker reads where the lost range ends from the re-form's epoch record in its copy, and reports the rest of the re-form's jump as `skipped_by_reform`. A run that covers both reports `lost_in_reform`. The broker logs the first lost run it reports for each log (#3359).

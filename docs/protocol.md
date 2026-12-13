@@ -2883,10 +2883,13 @@ When one count covers runs with two reasons, such as records retention
 removed just below a re-form's gap, the batch carries the more serious one:
 `lost_in_reform`, then `skipped_by_reform`, then `removed`.
 
-A broker today knows where each re-form epoch's gap starts and ends but not
-where the lost range inside it ends, so it reports every offset of a re-form
-jump as `skipped_by_reform` and never sends `lost_in_reform`. A reader should
-treat both re-form reasons as a possible loss.
+A broker reads where each re-form's lost range ends from the epoch's record
+in its copy (`raft-epoch`, the base's `lost_end`). A run inside
+`[base next offset, lost_end)` is `lost_in_reform` and the rest of the jump
+is `skipped_by_reform`. A re-form planned before the control plane kept a
+committed next offset records no end, and its whole jump reads as
+`skipped_by_reform`, so a reader should still treat both re-form reasons as
+a possible loss.
 
 ## Event batch publisher
 
