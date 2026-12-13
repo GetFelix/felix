@@ -248,7 +248,7 @@ Replicate(i, j) ==
     /\ heard' = [heard EXCEPT ![j] = desig[i]]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ granted' = [granted EXCEPT ![j] = {}]
-    /\ stale' = stale \/ \E g \in grants : g.v = j /\ g.t > vote[i].term
+    /\ stale' = (stale \/ \E g \in grants : g.v = j /\ g.t > vote[i].term)
     /\ UNCHANGED <<jdur, jpend, hzd, hzp, desig, wrote, commitIdx, elected, committed, grants,
                    cutSet, cutTerm, used>>
 

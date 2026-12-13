@@ -301,7 +301,7 @@ Replicate(l, s) ==
     /\ heard' = [heard EXCEPT ![s] = desig[l]]
     /\ role' = [role EXCEPT ![s] = "follower"]
     /\ granted' = [granted EXCEPT ![s] = {}]
-    /\ stale' = stale \/ \E g \in grants : g.v = s /\ g.t > vote[l].term
+    /\ stale' = (stale \/ \E g \in grants : g.v = s /\ g.t > vote[l].term)
     /\ UNCHANGED <<jdur, jpend, desig, held, elected, committed, grants, adopted, used>>
 
 Commit(l) ==
@@ -345,7 +345,7 @@ Crash(s) ==
         IN /\ jdur' = [jdur EXCEPT ![s] = p]
            /\ jpend' = [jpend EXCEPT ![s] = p]
            /\ vote' = [vote EXCEPT ![s] = v]
-           /\ adopted' = adopted \/ v # ballot[s]
+           /\ adopted' = (adopted \/ v # ballot[s])
     /\ Forget(s)
     /\ used' = [used EXCEPT !.crashes = @ + 1]
     /\ UNCHANGED <<ballot, promise, log, elected, committed, grants, stale>>

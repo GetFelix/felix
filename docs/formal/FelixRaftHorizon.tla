@@ -192,7 +192,7 @@ Replicate(i, j) ==
           /\ log' = [log EXCEPT ![j] = new]
           /\ synced' = [synced EXCEPT ![j] = Min(@, p)]
           /\ hmode' = [hmode EXCEPT ![j] = @ /\ ~leave]
-          /\ left' = left \/ leave
+          /\ left' = (left \/ leave)
     /\ term' = [term EXCEPT ![j] = term[i]]
     /\ votedFor' = [votedFor EXCEPT ![j] = IF term[j] < term[i] THEN i ELSE @]
     /\ role' = [role EXCEPT ![j] = "follower"]
@@ -248,8 +248,8 @@ AdvanceCommit(i) ==
              IN /\ commitIdx' = [commitIdx EXCEPT ![i] = n]
                 /\ committed' = committed \cup
                      {[idx |-> k, term |-> log[i][k], by |-> term[i]] : k \in 1..n}
-                /\ staleCount' = staleCount \/
-                     \E j \in Wrote(i, n) \ {i} : LastIdx(j) < n \/ log[j][n] # log[i][n]
+                /\ staleCount' = (staleCount \/
+                     \E j \in Wrote(i, n) \ {i} : LastIdx(j) < n \/ log[j][n] # log[i][n])
     /\ UNCHANGED <<role, term, votedFor, granted, elected, log, synced, wrote, hz, hmode,
                    cutSet, cutTerm, hgrant, entered, left, used>>
 
@@ -263,7 +263,7 @@ LoseTail(s, check) ==
         IN /\ log' = [log EXCEPT ![s] = kept]
            /\ commitIdx' = [commitIdx EXCEPT ![s] = Min(@, n)]
            /\ hmode' = [hmode EXCEPT ![s] = short]
-           /\ entered' = entered \/ short
+           /\ entered' = (entered \/ short)
     /\ role' = [role EXCEPT ![s] = "follower"]
     /\ granted' = [granted EXCEPT ![s] = {}]
     /\ wrote' = [wrote EXCEPT ![s] = [t \in Servers |-> NoId]]
