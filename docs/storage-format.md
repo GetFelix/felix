@@ -1917,7 +1917,10 @@ end: offsets a leader reported committed that the base does not hold. The
 rest of the jump, up to the first offset, is padding nobody saw committed.
 A re-form takes the lost end from the highest next offset the control
 plane holds for the group, capped at the first offset, and leaves it out
-when no leader reported one. Bases are matched against the control plane's
+when no leader reported one. A lost end above the first offset does not
+decode. One below the base's end index does: an entry with no record takes
+no offset, so the base's next offset can sit below that index, and a copy
+reads the range from its own log. Bases are matched against the control plane's
 record by base and first index only: a copy started from a record below
 level 61 holds no offsets.
 

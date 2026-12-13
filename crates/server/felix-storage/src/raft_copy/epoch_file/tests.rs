@@ -96,7 +96,8 @@ fn a_short_file_of_either_version_does_not_decode() {
 }
 
 /// A version 2 base refuses an unknown flag, a value its flag leaves out,
-/// and a lost range that ends past the first offset.
+/// and a lost range that ends past the first offset. A lost range that ends
+/// below the base's end index decodes.
 #[test]
 fn a_version_2_base_that_breaks_its_rules_does_not_decode() {
     let rewrite = |bytes: &mut Vec<u8>| {
@@ -122,15 +123,12 @@ fn a_version_2_base_that_breaks_its_rules_does_not_decode() {
         .expect("encode");
     assert_eq!(EpochFile::decode(&past), None);
 
-    // The base ends at index 4, so offsets below 4 are not its lost range.
+    // The base ends at index 4, but an entry without a record takes no
+    // offset, so its next offset, and the lost range's end, can be below 4.
     let below = file(vec![base(9, Some(8), Some(3))])
         .encode()
         .expect("encode");
-    assert_eq!(EpochFile::decode(&below), None);
-    let at_end = file(vec![base(9, Some(8), Some(4))])
-        .encode()
-        .expect("encode");
-    assert!(EpochFile::decode(&at_end).is_some());
+    assert!(EpochFile::decode(&below).is_some());
 }
 
 /// A crash between writing the new file and its rename leaves the old one,

@@ -258,7 +258,10 @@ impl EpochFile {
                 || base.first_index < base.base_end()
                 || base
                     .lost_end
-                    .is_some_and(|end| end > base.first_offset() || end < base.base_end())
+                    // No lower bound: `base_end` is an index, and an entry
+                    // without a record takes no offset, so the base's next
+                    // offset can sit below it.
+                    .is_some_and(|end| end > base.first_offset())
             {
                 return None;
             }

@@ -454,3 +454,25 @@ async fn the_view_leaves_out_the_reported_leader() {
     assert!(json.get("raft_leader").is_none(), "{json}");
     assert!(json.get("leader").is_some(), "flattened: {json}");
 }
+
+/// A group of one's re-form plans from the floor the view carries, and the
+/// control plane refuses a plan below the floor it holds, so the view keeps
+/// it.
+#[tokio::test]
+async fn the_view_keeps_the_floor() {
+    let fixture = fixture().await;
+    fixture.assign("broker-x").await;
+    let mut item = fixture.store.list_shard_assignments().await.expect("list")[0].clone();
+    item.raft_floor = Some(crate::model::RaftFloor {
+        incarnation: item.incarnation,
+        offset_floor: 30,
+        epoch: 0,
+        index: 30,
+        term: 2,
+        next_offset: Some(31),
+    });
+    let view = super::routed(&Default::default(), item, Some(4));
+    let json = serde_json::to_value(&view).expect("json");
+    assert_eq!(json["raft_floor"]["offset_floor"], 30, "{json}");
+    assert_eq!(json["raft_floor"]["next_offset"], 31, "{json}");
+}

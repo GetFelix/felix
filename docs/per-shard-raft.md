@@ -7018,6 +7018,9 @@ Why it is safe:
   standalone broker, and the same refusal applies, with the offset floor
   the broker's assignment carries as one more index the line must clear.
   The control plane checks only that the first index is above the floor.
+  The broker's assignment carries the floor because the assignment view
+  sends it. A plan made without it is refused as `FloorRaised` while the
+  control plane holds one.
 - A directory restored from before an earlier re-form plans an epoch the
   record already holds, for another copy, so the broker neither asks nor
   stops it. A start from that record's seed would be refused anyway: the
