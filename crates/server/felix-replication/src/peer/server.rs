@@ -210,8 +210,8 @@ pub struct PeerServer {
     /// endpoint's driver; an auth check or quorum wait there stalls every
     /// peer's socket I/O.
     app: tokio::runtime::Handle,
-    /// The runtime Raft messages are answered on: `app` unless the listener
-    /// was bound on a transport runtime of its own.
+    /// The runtime Raft messages other than appends with entries are
+    /// answered on: `app` unless the listener was given one of its own.
     raft_runtime: tokio::runtime::Handle,
     /// What this broker offers peers, and where it notes what they offer.
     capabilities: PeerCapabilities,
@@ -250,29 +250,26 @@ impl PeerServer {
         Self::bind_on(node_id, config, handler, tls, None)
     }
 
-    /// [`Self::bind_with_tls`], with the endpoint's drivers and stream pumps,
-    /// and the answers to Raft messages, on `transport` when it is given.
-    /// Every other request is still handled on the calling runtime.
+    /// [`Self::bind_with_tls`], with Raft heartbeats, votes and every other
+    /// Raft message but an append with entries answered on `raft_control`
+    /// when it is given. Appends with entries and every other request are
+    /// still handled on the calling runtime, where the groups they feed run.
     pub fn bind_on(
         node_id: String,
         config: &PeerTransportConfig,
         handler: Arc<dyn PeerRequestHandler>,
         tls: Option<Arc<tls::PeerTls>>,
-        transport: Option<tokio::runtime::Handle>,
+        raft_control: Option<tokio::runtime::Handle>,
     ) -> Result<Self> {
         let app = tokio::runtime::Handle::try_current()
             .context("the internal listener must be bound from inside a tokio runtime")?;
-        let server = {
-            // The endpoint keeps the runtime it was bound on.
-            let _on = transport.as_ref().map(tokio::runtime::Handle::enter);
-            QuicServer::bind(
-                config.bind,
-                tls::server_config(tls.as_deref())?,
-                config.quic_transport(),
-            )
-            .context("bind internal QUIC listener")?
-        };
-        let raft_runtime = transport.unwrap_or_else(|| app.clone());
+        let server = QuicServer::bind(
+            config.bind,
+            tls::server_config(tls.as_deref())?,
+            config.quic_transport(),
+        )
+        .context("bind internal QUIC listener")?;
+        let raft_runtime = raft_control.unwrap_or_else(|| app.clone());
         Ok(Self {
             server,
             node_id,
@@ -890,7 +887,15 @@ async fn serve_connection(
                         // handler's task may start after a later one's.
                         let turn = raft.order_key(&call.body).map(|key| order.take(key));
                         let send = Arc::clone(&send);
-                        offered.raft_runtime.spawn(async move {
+                        // An append with entries stays beside the groups it
+                        // feeds; a hop to another runtime would slow every
+                        // write. Heartbeats and votes go where a busy broker
+                        // runtime cannot hold them up.
+                        let runtime = match call.body.get(1) == Some(&super::RAFT_APPEND_ENTRIES) {
+                            true => &app,
+                            false => &offered.raft_runtime,
+                        };
+                        runtime.spawn(async move {
                             let _running = running;
                             let correlation_id = call.correlation_id;
                             answer_out_of_order(&send, offered_by, async move {

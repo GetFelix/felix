@@ -48,40 +48,39 @@ pub(super) fn shard_state(config: &BrokerConfig) -> Option<ShardState> {
     })
 }
 
-/// The runtime the peer transport runs on, when it needs one of its own:
-/// the answers to peers' Raft messages, the timing and sending of heartbeat
-/// batches, and its QUIC endpoints' drivers and stream pumps unless the QUIC
-/// I/O runtime pool has them (the default on macOS). Forwarded publishes,
-/// which can release and fan out inline, and every other request stay on the
-/// broker runtime.
+/// The runtime Raft's control traffic runs on, when it needs one of its
+/// own: the timing and sending of heartbeat batches, and the answers to
+/// peers' heartbeats and votes. Appends with entries, forwarded publishes
+/// and every other request stay on the broker runtime, beside the groups
+/// and fanout they feed.
 ///
 /// Under eight cores stream groups get no group threads and their openraft
 /// tasks run on the broker runtime, while the cache group has a thread of
 /// its own from four cores up. Opening hundreds of shards at once kept the
 /// broker runtime's queue 100 to 400 ms long, and the cache group's
-/// heartbeats crossed it on the way out and on the way back in (#3808).
-/// `None` keeps the transport on the broker runtime: with group threads it
-/// is not busy, with no cache thread the cache group waits in that queue
-/// anyway, and a broker with no peers has no transport.
-pub(super) fn peer_runtime(
+/// heartbeats waited in it to be batched, sent and answered (#3808).
+/// `None` keeps them on the broker runtime: with group threads it is not
+/// busy, with no cache thread the cache group waits in that queue anyway,
+/// and a broker with no peers sends none.
+pub(super) fn raft_control_runtime(
     config: &BrokerConfig,
     settings: crate::config::RaftSettings,
 ) -> Option<tokio::runtime::Handle> {
-    static PEER_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+    static RAFT_CONTROL: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
         std::sync::OnceLock::new();
     let has_peers = config.peer_transport.is_some() && config.membership.is_some();
-    if !has_peers || !needs_peer_runtime(&timers(settings)) {
+    if !has_peers || !needs_raft_control_runtime(&timers(settings)) {
         return None;
     }
-    PEER_RUNTIME
+    RAFT_CONTROL
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(PEER_RUNTIME_THREADS)
-                .thread_name("felix-peer")
+                .worker_threads(RAFT_CONTROL_THREADS)
+                .thread_name("felix-raft-control")
                 .enable_all()
                 .build()
                 .inspect_err(|err| {
-                    tracing::warn!(error = %err, "could not start the peer transport's runtime, so it shares the broker runtime");
+                    tracing::warn!(error = %err, "could not start the runtime for Raft heartbeats, so they share the broker runtime");
                 })
                 .ok()
         })
@@ -89,13 +88,13 @@ pub(super) fn peer_runtime(
         .map(|runtime| runtime.handle().clone())
 }
 
-/// Threads of the peer transport's own runtime. It carries messages, not
-/// group work, so two keep up on a small host.
-const PEER_RUNTIME_THREADS: usize = 2;
+/// Its threads. They carry heartbeats and votes, not group work, so two
+/// keep up on a small host.
+const RAFT_CONTROL_THREADS: usize = 2;
 
-/// Whether the peer transport gets a runtime of its own: when stream groups
+/// Whether Raft heartbeats get a runtime of their own: when stream groups
 /// share the broker runtime and the cache group does not.
-fn needs_peer_runtime(timers: &replication::raft::RuntimeConfig) -> bool {
+fn needs_raft_control_runtime(timers: &replication::raft::RuntimeConfig) -> bool {
     timers.group_threads == 0 && timers.cache_threads > 0
 }
 
@@ -108,7 +107,6 @@ fn needs_peer_runtime(timers: &replication::raft::RuntimeConfig) -> bool {
 pub(super) fn connect_peers(
     config: &BrokerConfig,
     peer_shutdown: &CancellationToken,
-    transport: Option<tokio::runtime::Handle>,
 ) -> Result<Peers> {
     // One identity for both ends of the peer transport, so a rotation
     // reaches the listener and the dialler together. Loaded before either
@@ -128,7 +126,7 @@ pub(super) fn connect_peers(
     };
     let peers = match (&config.peer_transport, &config.membership) {
         (Some(peer_config), Some(membership_config)) => Some(
-            peer::PeerPool::new_on(
+            peer::PeerPool::new_with_tls(
                 membership_config.node_id.clone(),
                 peer::PeerTransportConfig {
                     forward_timeout: config.peer_forward_timeout(),
@@ -136,7 +134,6 @@ pub(super) fn connect_peers(
                 },
                 peer_shutdown.clone(),
                 peer_tls.clone(),
-                transport,
             )
             .context("bind peer transport")?,
         ),
@@ -689,7 +686,7 @@ pub(super) fn bind_peer_listener(
     serving: Option<&CancellationToken>,
     raft: Option<Arc<dyn peer::RaftHandler>>,
     peer_shutdown: &CancellationToken,
-    transport: Option<tokio::runtime::Handle>,
+    raft_control: Option<tokio::runtime::Handle>,
 ) -> Result<PeerListener> {
     Ok(
         match (&config.peer_transport, &config.membership, cluster) {
@@ -704,7 +701,7 @@ pub(super) fn bind_peer_listener(
                     peer_config,
                     Arc::new(handler),
                     peer_tls.clone(),
-                    transport,
+                    raft_control,
                 )
                 .context("bind broker-internal listener")?;
                 // Shared with the pool, so a leader knows what a replica that

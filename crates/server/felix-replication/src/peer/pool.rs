@@ -100,28 +100,12 @@ impl PeerPool {
         shutdown: CancellationToken,
         tls: Option<Arc<tls::PeerTls>>,
     ) -> Result<Arc<Self>> {
-        Self::new_on(local_node_id, config, shutdown, tls, None)
-    }
-
-    /// [`Self::new_with_tls`], with the endpoint's drivers and stream pumps
-    /// on `transport` when it is given.
-    pub fn new_on(
-        local_node_id: String,
-        config: PeerTransportConfig,
-        shutdown: CancellationToken,
-        tls: Option<Arc<tls::PeerTls>>,
-        transport: Option<tokio::runtime::Handle>,
-    ) -> Result<Arc<Self>> {
-        let client = {
-            // The endpoint keeps the runtime it was bound on.
-            let _on = transport.as_ref().map(tokio::runtime::Handle::enter);
-            QuicClient::bind(
-                "0.0.0.0:0".parse().expect("literal address"),
-                tls::client_config(tls.as_deref())?,
-                config.quic_transport(),
-            )
-            .context("bind peer QUIC endpoint")?
-        };
+        let client = QuicClient::bind(
+            "0.0.0.0:0".parse().expect("literal address"),
+            tls::client_config(tls.as_deref())?,
+            config.quic_transport(),
+        )
+        .context("bind peer QUIC endpoint")?;
         let authenticated = tls.is_some();
         let cert_expiry = tls
             .as_ref()

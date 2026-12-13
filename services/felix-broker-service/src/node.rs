@@ -291,11 +291,11 @@ where
     // client may connect.
     let client_endpoints = Arc::new(crate::cluster::client_endpoints::ClientEndpoints::new());
     let peer_shutdown = CancellationToken::new();
-    let peer_runtime = cluster::peer_runtime(&config, shard_raft);
+    let raft_control_runtime = cluster::raft_control_runtime(&config, shard_raft);
     let cluster::Peers {
         tls: peer_tls,
         pool: peers,
-    } = cluster::connect_peers(&config, &peer_shutdown, peer_runtime.clone())?;
+    } = cluster::connect_peers(&config, &peer_shutdown)?;
     let sync_shutdown = CancellationToken::new();
     let metrics_shutdown = CancellationToken::new();
     for token in [
@@ -505,7 +505,7 @@ where
             &broker,
             &engine,
             &fleet,
-            peer_runtime.clone(),
+            raft_control_runtime.clone(),
         )?
     } else {
         // A standalone broker without a disk: its in-memory streams run as
@@ -827,7 +827,7 @@ where
         gate_readiness_on_sync.then_some(&clients),
         raft_shards.handler,
         &peer_listener_shutdown,
-        peer_runtime,
+        raft_control_runtime,
     );
     // The last bind, with the client listeners, membership and the catalog
     // sync already running: they stop before storage closes.

@@ -595,13 +595,14 @@ impl PeerRequestHandler for HandledOn {
     }
 }
 
-/// **Bound on a transport runtime, the listener answers Raft messages there
-/// and every other request, forwarded publishes included, on the runtime
-/// that bound it.** A broker runtime kept busy by stream groups held a lease
-/// cache's heartbeats up (#3808); forwarded publishes do their fanout inline
-/// and stay where the broker's threads are.
+/// **Given a runtime for Raft's control traffic, the listener answers
+/// heartbeats and votes there, and appends with entries and every other
+/// request, forwarded publishes included, on the runtime that bound it.** A
+/// broker runtime kept busy by stream groups held a lease cache's heartbeats
+/// up (#3808); appends and forwarded publishes stay beside the groups and
+/// fanout they feed, which a hop between runtimes would slow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raft_messages_are_answered_on_the_transport_runtime() {
+async fn raft_control_messages_are_answered_on_their_own_runtime() {
     let transport = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -630,17 +631,24 @@ async fn raft_messages_are_answered_on_the_transport_runtime() {
         matches!(answer, InternalMessage::RaftAnswer(_)),
         "{answer:?}"
     );
+    let append = raft_call(raft_body(crate::peer::RAFT_APPEND_ENTRIES, 1_000, 1));
+    let answer = pool
+        .request(PEER, addr, append)
+        .await
+        .expect("append answer");
+    assert!(
+        matches!(answer, InternalMessage::RaftAnswer(_)),
+        "{answer:?}"
+    );
     let answer = pool.request(PEER, addr, forward()).await.expect("forward");
     assert!(
         matches!(answer, InternalMessage::ForwardPublishOk(_)),
         "{answer:?}"
     );
 
-    assert_eq!(*handled.raft.lock(), vec![transport.handle().id()]);
-    assert_eq!(
-        *handled.requests.lock(),
-        vec![tokio::runtime::Handle::current().id()]
-    );
+    let here = tokio::runtime::Handle::current().id();
+    assert_eq!(*handled.raft.lock(), vec![transport.handle().id(), here]);
+    assert_eq!(*handled.requests.lock(), vec![here]);
 
     pool.shutdown().await;
     stop.cancel();
