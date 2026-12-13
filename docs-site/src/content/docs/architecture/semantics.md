@@ -501,8 +501,8 @@ client
 - Reads treat an entry as absent the moment its TTL passes, so `cache_get` returns `null`
 - On a log-backed cache the shard's leader also writes a delete for each expired entry,
   once a second and at most 1024 per shard per pass, and every watch of the key receives it
-- On an in-memory cache expiry is lazy: an expired entry occupies memory until it is
-  accessed or evicted
+- On an in-memory cache (a broker without durable storage) the cache's memory group
+  deletes each value when it expires
 
 ### Cache Scoping
 
@@ -523,7 +523,7 @@ client.cache_put("tenant2", "prod", "sessions", "user123", data, None).await?;
 
 ### Eviction Policy
 
-**Today**: the in-memory cache evicts best-effort under pressure. The log-backed cache does not evict; it compacts, reclaiming superseded and expired records.
+**Today**: neither cache evicts. The in-memory cache holds every unexpired value until it is deleted or expires. The log-backed cache compacts, reclaiming superseded and expired records.
 
 - No guaranteed LRU or LFU policy
 - Eviction is opportunistic

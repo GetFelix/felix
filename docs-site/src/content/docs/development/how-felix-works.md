@@ -483,9 +483,11 @@ Counters go to a separate `CounterStore`.
   superseded and expired records in the background. Counters get their own
   `CounterStore` under `counters/`. Watches, resume by offset and replication
   need this log.
-- Without it, the cache is an `EphemeralCache` in memory, and counters are not
-  offered. TTL is checked lazily on read, and the broker builds it with no
-  entry limit.
+- Without it, each cache runs as a memory group: a single-voter Raft group
+  over a log in memory, holding the same cache state machine a cache group on
+  a disk folds. Counters are not offered. A read never returns an expired
+  value, the group deletes each value when it expires, and there is no entry
+  limit.
 
 ## 15. Core sharding and CPU ownership
 
