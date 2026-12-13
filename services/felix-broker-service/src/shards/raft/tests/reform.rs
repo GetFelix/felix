@@ -763,12 +763,10 @@ async fn a_three_copy_cache_group_re_forms_and_serves() {
     };
     assert_eq!(members[leader].name, "broker-a");
     let cache = |member: &Member, name: &'static str, request: CacheRequest| {
-        let broker = Arc::clone(&member.broker);
         let engine = Arc::clone(&member.engine);
         let ingress = ingress(&member.shards);
         async move {
             apply_cache_request(
-                &broker,
                 (&engine, Duration::from_secs(10)),
                 Some(&ingress),
                 None,
