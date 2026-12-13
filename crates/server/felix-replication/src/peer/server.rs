@@ -263,12 +263,15 @@ impl PeerServer {
     ) -> Result<Self> {
         let app = tokio::runtime::Handle::try_current()
             .context("the internal listener must be bound from inside a tokio runtime")?;
-        let server = QuicServer::bind(
-            config.bind,
-            tls::server_config(tls.as_deref())?,
-            config.quic_transport(),
-        )
-        .context("bind internal QUIC listener")?;
+        let server = {
+            let _on = raft_control.as_ref().map(tokio::runtime::Handle::enter);
+            QuicServer::bind(
+                config.bind,
+                tls::server_config(tls.as_deref())?,
+                config.quic_transport(),
+            )
+            .context("bind internal QUIC listener")?
+        };
         let raft_runtime = raft_control.unwrap_or_else(|| app.clone());
         Ok(Self {
             server,

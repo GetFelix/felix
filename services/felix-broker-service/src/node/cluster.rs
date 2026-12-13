@@ -107,6 +107,7 @@ fn needs_raft_control_runtime(timers: &replication::raft::RuntimeConfig) -> bool
 pub(super) fn connect_peers(
     config: &BrokerConfig,
     peer_shutdown: &CancellationToken,
+    transport: Option<tokio::runtime::Handle>,
 ) -> Result<Peers> {
     // One identity for both ends of the peer transport, so a rotation
     // reaches the listener and the dialler together. Loaded before either
@@ -126,7 +127,7 @@ pub(super) fn connect_peers(
     };
     let peers = match (&config.peer_transport, &config.membership) {
         (Some(peer_config), Some(membership_config)) => Some(
-            peer::PeerPool::new_with_tls(
+            peer::PeerPool::new_on(
                 membership_config.node_id.clone(),
                 peer::PeerTransportConfig {
                     forward_timeout: config.peer_forward_timeout(),
@@ -134,6 +135,7 @@ pub(super) fn connect_peers(
                 },
                 peer_shutdown.clone(),
                 peer_tls.clone(),
+                transport,
             )
             .context("bind peer transport")?,
         ),
