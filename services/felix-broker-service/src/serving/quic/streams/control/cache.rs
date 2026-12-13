@@ -703,6 +703,7 @@ pub(super) async fn cache_watch(
             from_offset,
             retained,
             subscription_id,
+            skips: session.peer_flags & felix_wire::FLAG_EVENT_BATCH_SKIPPED != 0,
         },
         session.peer_features,
         session.auth_ctx.as_ref(),

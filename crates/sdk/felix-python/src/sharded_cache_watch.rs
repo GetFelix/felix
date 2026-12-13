@@ -100,6 +100,8 @@ impl<'py> IntoPyObject<'py> for OwnedShardedWatchItem {
                         value: change.value.map(|bytes| PyBytes::new(py, &bytes).unbind()),
                         offset: change.offset,
                         expires_at_millis: change.expires_at_millis,
+                        skipped_before: change.skipped_before,
+                        skip_reason: change.skip_reason.as_str(),
                     },
                 )?;
                 Bound::new(

@@ -169,7 +169,7 @@ read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:340` `read_bound`,
 `serving/group_ops.rs:283` `confirm_read_leader` and `:437` `confirm_read_leader`, `serving/commit_ops.rs:475` `confirm_read_leader`,
-`serving/quic/handlers/cache_watch.rs:675` `confirm_read`.
+`serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
 
@@ -1328,7 +1328,7 @@ path takes its bound from it:
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
 - Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:340` `read_bound`).
-- Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:675` `confirm_read`).
+- Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
 - Group reads and atomic-commit state reads take a read-index round on a
   Raft shard (`serving/group_ops/raft.rs` `confirmed_end`,
   `serving/commit_ops.rs` `state_get_on_raft`). Only an in-memory shard

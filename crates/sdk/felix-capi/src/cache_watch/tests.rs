@@ -11,6 +11,8 @@ fn change(key: &str, value: Option<&'static [u8]>, offset: u64) -> CacheChange {
         value: value.map(Bytes::from_static),
         offset,
         expires_at_millis: 1234,
+        skipped_before: 0,
+        skip_reason: felix_client::SkipReason::Removed,
     }
 }
 
@@ -247,4 +249,21 @@ fn an_item_reaches_the_callback_and_a_failure_hands_none() {
         (FELIX_STATUS_OK, Some((FELIX_WATCH_CHANGE, "k".into())))
     );
     assert_eq!(rows[1], (FELIX_STATUS_TIMEOUT, None));
+}
+
+#[test]
+fn a_change_row_carries_the_skip_count_and_reason() {
+    let mut skipped = change("a", Some(b"v"), 7);
+    skipped.skipped_before = 5;
+    skipped.skip_reason = felix_client::SkipReason::LostInReform;
+    let row = Item::from_single(CacheWatchItem::Change(skipped)).row();
+    assert_eq!(
+        (row.skipped_before, row.skipped_reason),
+        (5, crate::event::FELIX_SKIP_LOST_IN_REFORM)
+    );
+    let row = Item::from_single(CacheWatchItem::Change(change("a", None, 8))).row();
+    assert_eq!(
+        (row.skipped_before, row.skipped_reason),
+        (0, crate::event::FELIX_SKIP_REMOVED)
+    );
 }

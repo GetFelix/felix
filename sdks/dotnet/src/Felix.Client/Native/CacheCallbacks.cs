@@ -127,5 +127,7 @@ internal static unsafe partial class Callbacks
             unchecked((long)item->Offset),
             item->ExpiresAtMillis != 0 ? unchecked((long)item->ExpiresAtMillis) : null,
             item->HasResumeFrom != 0 ? unchecked((long)item->ResumeFrom) : null,
-            NativeMethods.Utf8(message));
+            NativeMethods.Utf8(message),
+            unchecked((long)item->SkippedBefore),
+            (SkipReason)item->SkippedReason);
 }

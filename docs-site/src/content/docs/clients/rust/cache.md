@@ -180,6 +180,15 @@ while let Some(item) = watch.recv().await {
 }
 ```
 
+A change carries `skipped_before` and `skip_reason` for offsets the broker
+passed over because they hold nothing to deliver. Today `skipped_before` is
+always zero: the broker never passes over a hole in a cache watch, and a resume
+below what a member kept ends in a resnapshot or `cache_watch_lagged`. The
+fields are reserved for a later skip. `skip_reason` is
+`SkipReason::Removed` when `skipped_before` is zero, and `SkipReason::Unknown`
+is a reason a newer broker sent that this client does not name, so treat it as
+a possible loss.
+
 When `recv` returns `None` without either, the broker closed the
 stream or ended the watch with an error, and `watch.refusal()` holds that error
 as a `BrokerError`. A `revoked` code there means the credential the watch was
