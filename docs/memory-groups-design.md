@@ -640,8 +640,8 @@ feed's next pass, and a write to the new incarnation meanwhile would pass
 through the old group and be dropped when the pass closed it
 (`a_recreated_stream_keeps_what_it_acknowledged_before_the_next_pass`). The
 delete has already ended the old incarnation's subscribers; the new one
-starts empty at offset 0. A broker built
-without the `raft` feature has no groups and keeps the old in-memory path.
+starts empty at offset 0. Every broker build has memory groups: the service
+always builds the Raft engine.
 
 ## Cost
 
@@ -841,7 +841,8 @@ Counted at ebbd6ae31, tests included:
 | `shards/routing/` servable set | part of 3,540 in 5 files | Done (#3361) |
 | `shards/routing/` `dispatch_in` and the memory feed arm | part of 3,540 in 5 files | PR 6; the move hold and `settle` are gone (#3361) |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
-| Non-Raft branches of `publish/worker.rs`, `serving/cache_routing.rs`, `serving/commit_ops.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6 |
+| Non-Raft branches of `publish/worker.rs` and `serving/commit_ops.rs` | | Done (#3361) |
+| Non-Raft branches of `serving/cache_routing.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6; the cache branches wait on what replaces a cache without logs |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |
 
 The control plane loses nothing: `in_memory_step` and the generation stay.

@@ -2864,7 +2864,7 @@ flight.
 
 The runtime is built, in `crates/server/felix-replication/src/raft.rs`,
 behind the `raft` cargo feature of `felix-replication`, which the broker
-service turns on by default. A broker with a node id runs it, and refuses to start without
+service always turns on. A broker with a node id runs it, and refuses to start without
 the internal listener. Without durable storage it runs only memory groups, and
 the control plane gives it only in-memory stream shards (`docs/control-plane.md`,
 "Nodes without durable storage"). A standalone broker, with no node
