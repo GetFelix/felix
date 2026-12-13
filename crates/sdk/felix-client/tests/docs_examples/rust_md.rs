@@ -484,7 +484,7 @@ mod watch_1 {
     }
 }
 
-/// rust/cache.md line 217: "Retained Watch", block 1.
+/// rust/cache.md line 219: "Retained Watch", block 1.
 mod retained_watch_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -507,7 +507,7 @@ mod retained_watch_1 {
     }
 }
 
-/// rust/cache.md line 244: "Counters", block 1.
+/// rust/cache.md line 246: "Counters", block 1.
 mod counters_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -526,7 +526,7 @@ mod counters_1 {
     }
 }
 
-/// rust/cache.md line 265: "Concurrent Cache Operations", block 1.
+/// rust/cache.md line 267: "Concurrent Cache Operations", block 1.
 mod concurrent_cache_operations_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -556,7 +556,7 @@ mod concurrent_cache_operations_1 {
     }
 }
 
-/// rust/cache.md line 290: "Cache Namespacing", block 1.
+/// rust/cache.md line 292: "Cache Namespacing", block 1.
 mod cache_namespacing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
