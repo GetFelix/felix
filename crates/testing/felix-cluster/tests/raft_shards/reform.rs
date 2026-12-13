@@ -720,9 +720,39 @@ async fn a_subscriber_is_told_the_records_a_re_form_lost() {
     publish_before(&cluster, &leader, "lost", &mut lost).await;
     let lost_offsets: Vec<u64> = lost.acked.iter().map(|(offset, _)| *offset).collect();
     let highest_lost = *lost_offsets.iter().max().expect("records to lose");
-    // A leader reports its commit to the control plane about once a second;
-    // the re-form records the lost range up to the reported next offset.
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The re-form records the lost range up to the next offset the leader
+    // reported with its commit, so wait for that report to cover them.
+    let floor = || async {
+        cluster
+            .control_plane
+            .as_ref()
+            .expect("control plane running")
+            .store
+            .list_shard_assignments()
+            .await
+            .expect("assignments")
+            .into_iter()
+            .find(|a| a.key.stream == STREAM && a.key.shard == 0)
+            .expect("shard 0 is placed")
+            .raft_floor
+    };
+    let reported = felix_cluster::wait::until(
+        ELECTED_WITHIN,
+        "the floor's next offset to pass the lost records",
+        || async {
+            floor()
+                .await
+                .and_then(|floor| floor.next_offset)
+                .is_some_and(|end| end > highest_lost)
+        },
+    )
+    .await;
+    if let Err(err) = reported {
+        panic!(
+            "{err:#}; highest lost offset {highest_lost}, floor {:?}",
+            floor().await
+        );
+    }
 
     for node in [&leader, &wiped] {
         cluster.stop_node(node).await.expect("stop a broker");
