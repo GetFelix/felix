@@ -208,8 +208,9 @@ impl RaftShard {
     /// per call, and a retry after an error may apply it again.
     ///
     /// An error is an unknown outcome, so the write may still commit,
-    /// except [`CommitError::NotAppended`] and [`CommitError::TooLarge`]:
-    /// both are refused before the log took anything.
+    /// except [`CommitError::NotAppended`], [`CommitError::TooLarge`] and
+    /// [`CommitError::TooManyRecords`]: they are refused before the log took
+    /// anything.
     pub async fn write_cache(
         &self,
         op: CacheOp,

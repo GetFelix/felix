@@ -812,6 +812,38 @@ fn a_record_no_append_can_carry_is_refused_before_the_log() {
     ));
 }
 
+/// A batch of more records than the offset bucket holds is refused before
+/// it is queued: each record takes an offset, and a take past the capacity
+/// would leave the bucket deeper in debt than a new leader pays back. Empty
+/// records make such a batch small enough for one wire frame.
+#[test]
+fn a_batch_of_more_records_than_the_bucket_holds_is_refused() {
+    use super::super::offset_bucket::{CAPACITY, DEBT};
+    use super::super::propose::{MAX_BATCH_RECORDS, within_records};
+    assert_eq!(MAX_BATCH_RECORDS as u64, CAPACITY);
+    let empty = |count: usize| {
+        let mut batch = batch(&[], AckAt::Flushed);
+        batch.records = vec![
+            Record {
+                timestamp_micros: 1,
+                payload: Bytes::new(),
+                headers: None,
+            };
+            count
+        ];
+        batch
+    };
+    for count in [MAX_BATCH_RECORDS + 1, (CAPACITY + DEBT + 1) as usize] {
+        let refused = split(empty(count)).err();
+        assert!(
+            matches!(refused, Some(CommitError::TooManyRecords { records, max }) if records == count && max == MAX_BATCH_RECORDS),
+            "{count}: {refused:?}"
+        );
+    }
+    assert!(within_records(MAX_BATCH_RECORDS).is_ok());
+    assert!(split(empty(DRAIN_RECORDS + 1)).is_ok());
+}
+
 /// Takes as long as a message's records take on a 1 Gbit/s link.
 #[derive(Default)]
 struct Gigabit {

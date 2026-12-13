@@ -103,6 +103,9 @@ CONSTANTS
 
 ASSUME Rate >= 1 /\ TimeRate >= 0 /\ Gap \in Nat /\ Skew \in Nat
 ASSUME MaxBatch >= 1 /\ Capacity >= 1 /\ Step \in Nat /\ Apart \in Nat
+\* The code enforces MaxBatch <= Capacity: a batch of more records than the
+\* bucket holds is refused before it is queued (felix-replication
+\* raft/propose.rs, within_records).
 ASSUME Debt \in 1..MaxBatch /\ MaxBatch - Debt <= Capacity
 
 VARIABLES

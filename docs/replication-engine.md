@@ -117,7 +117,7 @@ up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:814` `check_acknowledgeable`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:816` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
 - Atomic commits: `serving/commit_ops.rs:429` `check_acknowledgeable`

@@ -686,6 +686,9 @@ Binary batches can achieve 30-40% higher throughput, especially with large paylo
 - tenant_id, namespace, stream limited to 65535 bytes each
 - count limited to 2^32 - 1 payloads per batch
 - Each payload limited to 2^32 - 1 bytes
+- A durable stream on a Raft shard takes at most 2,097,152 (2^21) payloads in
+  one batch. A batch with more is refused with `invalid_request` (`fatal`)
+  and nothing is written. Send them as several batches.
 
 ## Acked Binary PublishBatch
 

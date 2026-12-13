@@ -49,6 +49,13 @@ pub enum CommitError {
         "a record of {bytes} bytes is larger than a Raft shard takes ({max}); nothing was written"
     )]
     TooLarge { bytes: usize, max: usize },
+    /// A batch of more records than one Raft proposal takes, refused before
+    /// anything was proposed. Sending it again cannot succeed; sent as
+    /// smaller batches it can.
+    #[error(
+        "a batch of {records} records is more than a Raft shard takes in one write ({max}); nothing was written"
+    )]
+    TooManyRecords { records: usize, max: usize },
 }
 
 /// Why a read bound is unavailable for a `Quorum` shard.
