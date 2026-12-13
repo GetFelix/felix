@@ -45,6 +45,10 @@ pub struct HelloOk {
     /// after the incarnation, lowest then highest. Must be `None` without
     /// the bit.
     pub raft_layouts: Option<RaftLayouts>,
+    /// The port of the responder's listener for Raft heartbeats and votes,
+    /// when the capability bits include [`PeerCapabilities::RAFT_CONTROL_PORT`]:
+    /// two bytes after the layouts. Must be `None` without the bit.
+    pub raft_control_port: Option<u16>,
 }
 
 /// An inclusive range of Raft body layouts, as a peer states it in its

@@ -43,6 +43,8 @@ pub(super) struct PeerConnection {
     pub(super) raft_layouts: Mutex<Option<RaftLayouts>>,
     /// The peer's storage identity and incarnation from the handshake.
     pub(super) identity: Mutex<PeerIdentity>,
+    /// The port of the peer's Raft control listener, when it named one.
+    pub(super) raft_control_port: Mutex<Option<u16>>,
 }
 
 /// Consecutive timeouts on one stream after which it is replaced. One can be
@@ -228,6 +230,7 @@ impl PeerConnection {
             capabilities: Mutex::new(PeerCapabilities::NONE),
             raft_layouts: Mutex::new(None),
             identity: Mutex::new(PeerIdentity::default()),
+            raft_control_port: Mutex::new(None),
         });
 
         // One watcher fails every waiter the moment the connection drops, which
@@ -282,6 +285,7 @@ impl PeerConnection {
                 }
                 *self.capabilities.lock() = capabilities;
                 *self.raft_layouts.lock() = ok.raft_layouts;
+                *self.raft_control_port.lock() = ok.raft_control_port;
                 *self.identity.lock() = PeerIdentity {
                     storage: ok.identity.map(StorageId::from_bytes),
                     incarnation: Incarnation::from_handshake(
@@ -341,6 +345,11 @@ impl PeerConnection {
     /// The Raft layouts the peer gave in the handshake.
     pub(super) fn raft_layouts(&self) -> Option<RaftLayouts> {
         *self.raft_layouts.lock()
+    }
+
+    /// The port of the peer's Raft control listener, from the handshake.
+    pub(super) fn raft_control_port(&self) -> Option<u16> {
+        *self.raft_control_port.lock()
     }
 
     /// The peer's storage identity and incarnation from the handshake.

@@ -37,6 +37,9 @@ pub(super) struct Peer {
     /// other groups' leaders in place.
     pub(super) raft_entries_inflight: Arc<Semaphore>,
     pub(super) raft_control_inflight: Arc<Semaphore>,
+    /// Set while a background dial is queued, so a burst of heartbeats
+    /// queues one.
+    pub(super) dial_queued: std::sync::atomic::AtomicBool,
 }
 
 impl Peer {
@@ -51,7 +54,15 @@ impl Peer {
                 max_inflight.saturating_mul(super::super::RAFT_APPEND_WINDOW),
             )),
             raft_control_inflight: Arc::new(Semaphore::new(max_inflight)),
+            dial_queued: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// A live connection to this peer, without dialling.
+    pub(super) fn live(&self) -> Option<Arc<PeerConnection>> {
+        let mut state = self.state.lock();
+        state.drop_dead();
+        state.next(1)
     }
 
     /// A live connection to this peer, dialling if there is not one.

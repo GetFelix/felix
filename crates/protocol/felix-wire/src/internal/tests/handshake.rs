@@ -46,6 +46,7 @@ fn capabilities_travel_on_their_own_kind() {
         identity: None,
         incarnation: None,
         raft_layouts: None,
+        raft_control_port: None,
     });
     assert_eq!(answer.kind(), Kind::HelloCapableOk);
     let decoded = InternalMessage::decode(answer.encode().expect("encode")).expect("decode");
@@ -63,6 +64,7 @@ fn capable_ok(capabilities: PeerCapabilities, identity: Option<[u8; 16]>) -> Int
         identity,
         incarnation: None,
         raft_layouts: None,
+        raft_control_port: None,
     })
 }
 
@@ -139,6 +141,7 @@ fn incarnated_ok(identity: Option<[u8; 16]>, incarnation: Option<u64>) -> Intern
         identity,
         incarnation,
         raft_layouts: None,
+        raft_control_port: None,
     })
 }
 
@@ -222,6 +225,7 @@ fn a_malformed_incarnation_is_refused() {
             identity: None,
             incarnation: Some(1),
             raft_layouts: None,
+            raft_control_port: None,
         })
         .encode()
         .is_err(),
@@ -237,6 +241,7 @@ fn layouts_ok(raft_layouts: Option<RaftLayouts>) -> InternalMessage {
         identity: None,
         incarnation: None,
         raft_layouts,
+        raft_control_port: None,
     })
 }
 
@@ -323,4 +328,44 @@ fn an_unknown_capability_bit_is_ignored() {
     };
     assert!(capabilities.contains(PeerCapabilities::from_bits(1)));
     assert_eq!(decoded.encode().expect("encode"), frame);
+}
+
+/// **The Raft control port travels as two bytes after the layouts, and only
+/// with its bit.** A caller that did not ask reads the answer it always has.
+#[test]
+fn the_raft_control_port_travels_as_two_bytes_after_the_layouts() {
+    let bits = PeerCapabilities::RAFT
+        .union(PeerCapabilities::RAFT_LAYOUTS)
+        .union(PeerCapabilities::RAFT_CONTROL_PORT);
+    let answer = InternalMessage::HelloOk(HelloOk {
+        correlation_id: 42,
+        node_id: "broker-b".to_string(),
+        capabilities: Some(bits),
+        identity: None,
+        incarnation: None,
+        raft_layouts: RaftLayouts::new(6, 8),
+        raft_control_port: Some(0x1f90),
+    });
+    let encoded = answer.encode().expect("encode");
+    assert_eq!(encoded, capable_ok_frame(bits.bits(), &[6, 8, 0x1f, 0x90]));
+    assert_eq!(InternalMessage::decode(encoded).expect("decode"), answer);
+
+    assert!(
+        matches!(
+            InternalMessage::decode(capable_ok_frame(bits.bits(), &[6, 8, 0x1f])),
+            Err(Error::Incomplete)
+        ),
+        "half a port is not a port",
+    );
+    let InternalMessage::HelloOk(ok) = answer else {
+        unreachable!()
+    };
+    let without_bit = InternalMessage::HelloOk(HelloOk {
+        capabilities: Some(PeerCapabilities::RAFT.union(PeerCapabilities::RAFT_LAYOUTS)),
+        ..ok
+    });
+    assert!(
+        without_bit.encode().is_err(),
+        "a port without the bit would not read back"
+    );
 }

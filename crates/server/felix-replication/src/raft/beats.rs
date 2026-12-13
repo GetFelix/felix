@@ -29,10 +29,11 @@ pub(crate) struct Beats {
     /// How long the receiver waits for the rest once one has answered.
     wait: Duration,
     queued: Arc<parking_lot::Mutex<Queued>>,
-    /// Where a batch's timer and send run: the runtime the transport was
-    /// built on, never the group thread of whichever heartbeat opened the
-    /// batch. There a busy thread would hold up every other group's
-    /// heartbeat in the batch, a cache's behind a stream's (#3503).
+    /// Where a batch's timer and send run: the transport's runtime, never
+    /// the group thread of whichever heartbeat opened the batch. There a
+    /// busy thread would hold up every other group's heartbeat in the batch,
+    /// a cache's behind a stream's (#3503). Nor the broker runtime when the
+    /// transport has its own: stream groups can keep that one busy (#3808).
     home: Option<tokio::runtime::Handle>,
 }
 
@@ -53,10 +54,22 @@ impl Beats {
     /// `inner`, with heartbeats held for up to `window`, and the receiver
     /// told to wait up to `wait` for the rest once one has answered. A zero
     /// window sends each on its own, as `inner` does.
+    #[cfg(test)]
     pub(crate) fn wrap(
         inner: Arc<dyn RaftTransport>,
         window: Duration,
         wait: Duration,
+    ) -> Arc<dyn RaftTransport> {
+        Self::wrap_on(inner, window, wait, None)
+    }
+
+    /// [`Self::wrap`], with batches timed and sent on `home`, or on the
+    /// current runtime without one.
+    pub(crate) fn wrap_on(
+        inner: Arc<dyn RaftTransport>,
+        window: Duration,
+        wait: Duration,
+        home: Option<tokio::runtime::Handle>,
     ) -> Arc<dyn RaftTransport> {
         if window.is_zero() {
             return inner;
@@ -66,17 +79,18 @@ impl Beats {
             window,
             wait,
             queued: Arc::default(),
-            home: tokio::runtime::Handle::try_current().ok(),
+            home: home.or_else(|| tokio::runtime::Handle::try_current().ok()),
         })
     }
 
     /// `inner` wrapped as `config` says: its `beat_window`, and a wait of
-    /// [`straggler_wait`].
+    /// [`straggler_wait`], with batches sent from `home`.
     pub(crate) fn for_config(
         inner: Arc<dyn RaftTransport>,
         config: &RuntimeConfig,
+        home: Option<tokio::runtime::Handle>,
     ) -> Arc<dyn RaftTransport> {
-        Self::wrap(inner, config.beat_window, straggler_wait(config))
+        Self::wrap_on(inner, config.beat_window, straggler_wait(config), home)
     }
 }
 

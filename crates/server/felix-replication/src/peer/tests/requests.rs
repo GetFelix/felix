@@ -559,3 +559,115 @@ async fn appends_of_one_key_take_their_turns_in_the_order_read() {
     pool.shutdown().await;
     stop.cancel();
 }
+
+/// Notes the runtime each Raft message and each other request is handled on.
+#[derive(Default)]
+struct HandledOn {
+    raft: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
+    requests: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
+}
+
+#[async_trait::async_trait]
+impl crate::peer::RaftHandler for HandledOn {
+    async fn answer(&self, _from: Option<Arc<str>>, body: bytes::Bytes) -> bytes::Bytes {
+        self.raft
+            .lock()
+            .push(tokio::runtime::Handle::current().id());
+        body
+    }
+
+    fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+        felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerRequestHandler for HandledOn {
+    async fn handle(&self, request: InternalMessage) -> InternalMessage {
+        self.requests
+            .lock()
+            .push(tokio::runtime::Handle::current().id());
+        InternalMessage::ForwardPublishOk(ForwardPublishOk {
+            correlation_id: request.correlation_id(),
+            first_offset: 10,
+            last_offset: 10,
+        })
+    }
+}
+
+/// **With a control runtime on both ends, heartbeats and votes go over a
+/// second connection to the peer's control listener and are answered on its
+/// runtime, once that connection is up; appends with entries and forwards
+/// keep to the first connection and the runtime that bound the listener.**
+/// A broker runtime kept busy by stream groups held a lease cache's
+/// heartbeats up (#3808). Until the control connection is up, heartbeats go
+/// over the first, so none waits out a dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
+    let control = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("control runtime");
+    let handled = Arc::new(HandledOn::default());
+    let server = PeerServer::bind(
+        PEER.to_string(),
+        &config(),
+        Arc::clone(&handled) as Arc<dyn PeerRequestHandler>,
+    )
+    .expect("bind")
+    .with_raft(Arc::clone(&handled) as Arc<dyn crate::peer::RaftHandler>)
+    .with_control_listener(control.handle().clone())
+    .expect("control listener");
+    let addr = server.local_addr().expect("addr");
+    let control_addr = server.control_addr().expect("control").expect("addr");
+    assert_ne!(control_addr.port(), addr.port());
+    let stop = CancellationToken::new();
+    tokio::spawn(server.serve(stop.clone()));
+    let pool = PeerPool::new_with_control(
+        "broker-a".to_string(),
+        config(),
+        CancellationToken::new(),
+        None,
+        Some(control.handle().clone()),
+    )
+    .expect("pool");
+
+    let beat = || raft_call(raft_body(1, 1_000, 1));
+    let append = || raft_call(raft_body(crate::peer::RAFT_APPEND_ENTRIES, 1_000, 1));
+    // The first dials the first connection, whose handshake names the
+    // control port; the second goes over it too and queues a dial there.
+    for _ in 0..2 {
+        let answer = pool.request(PEER, addr, beat()).await.expect("beat");
+        assert!(
+            matches!(answer, InternalMessage::RaftAnswer(_)),
+            "{answer:?}"
+        );
+    }
+    let up = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !pool.control_connected(PEER) {
+        assert!(tokio::time::Instant::now() < up, "no control connection");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for message in [beat(), append(), beat()] {
+        let answer = pool.request(PEER, addr, message).await.expect("raft");
+        assert!(
+            matches!(answer, InternalMessage::RaftAnswer(_)),
+            "{answer:?}"
+        );
+    }
+    let answer = pool.request(PEER, addr, forward()).await.expect("forward");
+    assert!(
+        matches!(answer, InternalMessage::ForwardPublishOk(_)),
+        "{answer:?}"
+    );
+
+    let here = tokio::runtime::Handle::current().id();
+    let there = control.handle().id();
+    assert_eq!(*handled.raft.lock(), vec![here, here, there, here, there]);
+    assert_eq!(*handled.requests.lock(), vec![here]);
+
+    pool.shutdown().await;
+    stop.cancel();
+    control.shutdown_background();
+}

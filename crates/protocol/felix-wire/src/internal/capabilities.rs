@@ -102,6 +102,13 @@ impl PeerCapabilities {
     /// bounded chunks. Offered with `RAFT`; a learner pulls only from a
     /// voter that offers it, and with none stays a learner.
     pub const RAFT_BASE_PULL: Self = Self(1 << 30);
+    /// Answers a `HelloCapable` offering this bit with the port of a second
+    /// listener for Raft heartbeats and votes, when it has one
+    /// ([`HelloOk::raft_control_port`]). A caller may send those there, at
+    /// the address it dialled, and everything else on the first.
+    ///
+    /// [`HelloOk::raft_control_port`]: super::HelloOk::raft_control_port
+    pub const RAFT_CONTROL_PORT: Self = Self(1 << 31);
 
     /// What every 0.8 broker offers as a listener, whatever its
     /// configuration. A caller refuses a peer whose `HelloOk` lacks any of

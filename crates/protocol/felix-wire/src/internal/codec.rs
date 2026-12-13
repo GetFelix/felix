@@ -230,6 +230,14 @@ impl InternalMessage {
                     (false, None) => {}
                     _ => return Err(Error::Incomplete),
                 }
+                let carries_control_port = m
+                    .capabilities
+                    .is_some_and(|c| c.contains(PeerCapabilities::RAFT_CONTROL_PORT));
+                match (carries_control_port, m.raft_control_port) {
+                    (true, Some(port)) => body.put_u16(port),
+                    (false, None) => {}
+                    _ => return Err(Error::Incomplete),
+                }
             }
             Self::Ping(Ping { correlation_id }) | Self::Pong(Pong { correlation_id }) => {
                 body.put_u64(*correlation_id);
@@ -572,6 +580,12 @@ impl InternalMessage {
                     }
                     _ => None,
                 };
+                let raft_control_port = match capabilities {
+                    Some(c) if c.contains(PeerCapabilities::RAFT_CONTROL_PORT) => {
+                        Some(take_u16(&mut body)?)
+                    }
+                    _ => None,
+                };
                 let message = HelloOk {
                     correlation_id,
                     node_id,
@@ -579,6 +593,7 @@ impl InternalMessage {
                     identity,
                     incarnation,
                     raft_layouts,
+                    raft_control_port,
                 };
                 expect_empty(&body)?;
                 Ok(Self::HelloOk(message))
