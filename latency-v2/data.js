@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797144753525,
+  "lastUpdate": 1797172667729,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108438,6 +108438,72 @@ window.BENCHMARK_DATA = {
             "range": "891.59",
             "unit": "us",
             "extra": "trials: 5\nmedian: 2170.00\nmean: 1703.00\nstdev: 891.59\ncv: 52.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "11d2340059f19a5acd78bfdb867d4591822f9ce0",
+          "message": "broker: report offsets a re-form lost as lost_in_reform (#3359) (#3820)\n\n* broker: report offsets a re-form lost as lost_in_reform (#3359)\n\nA frame log's epoch start now carries the base's lost_end from\nraft-epoch. FrameLog::reform_skip reports a run inside\n[base next offset, lost_end) as lost, the rest of the jump as skipped,\nand StreamLog::skip_reason maps that to LostInReform or SkippedByReform.\nlost_end is clamped to the jump, and a run that covers both reports the\nloss. The broker logs the first lost run once per log.\n\nA cluster test wipes the two copies that committed records past the\nthird's log, re-forms from the third, and checks that a subscriber\ncrossing the epoch's start is told lost_in_reform for every lost offset.\n\nSpec-Unaffected: reads the lost range FelixRaftReform's LossReported\nalready models (each epoch's lostEnd); which offsets are given out or\nskipped is unchanged.\n\n* test: wait for the floor's next offset before wiping in the lost_in_reform test (#3359)\n\nThe re-form records the lost range up to the next offset the leader\nreported with its commit. Wait for the control plane's floor to carry an\noffset past the lost records instead of sleeping, and fail with the floor\nif it never does.\n\nSpec-Unaffected: cluster test only.\n\n* controlplane: keep the offset floor of a shard that started on Raft (#3359)\n\n`raise_raft_floor` refused every shard that had not switched from the old\nengine, so a shard born on Raft never kept a floor. Its re-form plans then\nhad no `next_offset` to record as `lost_end`, and a loss read as\n`skipped_by_reform`.\n\nFrom metadata level 62 a stream shard that started on Raft keeps its floor\ntoo. `RecordRaftFloors` carries `native_floor`, and the apply takes it from\nthe entry or the join floor, so every member decides the same. Below 62\nthe store proposes the entry without it and such a shard keeps no floor.\nA shard counts as started on Raft when it holds a trace only a Raft group\nleaves (copy ids, a target, the formed mark, the ordered list or a floor).\nCache shards still keep none.\n\nSpec-Unaffected: FelixRaftReform already keeps a floor for every group it\nmodels; this brings shards that started on Raft in line with it.\n\n* raft: send the floor to brokers and stop bounding a lost range by an index (#3359)\n\nKeeping floors for shards that started on Raft broke two re-form paths in\nthe cluster tests.\n\nThe assignment view stripped `raft_floor`, so a group of one planned its\nre-form with no floor and the control plane refused it as `FloorRaised`\non every pass. The broker already reads the floor for that plan; the view\nnow sends it.\n\nThe control plane and the `raft-epoch` decoder refused a lost range ending\nbelow the base's end index. That compares an offset with an index: an\nentry with no record takes no offset, so the base's next offset can sit\nbelow its end index, and the planner's lost end (the base's next offset at\nleast) was refused. Only the upper bound, the first offset, is checked\nnow. A copy already clamps the range to its own log.\n\nSpec-Unaffected: the model bounds the lost range by offsets only; these\nwere implementation checks in the wrong unit and a view that dropped a\nfield the broker reads.",
+          "timestamp": "2026-12-13T06:27:38-08:00",
+          "tree_id": "2d9c64919f62b062dfcd504e6b5f0ea85bbb00f4",
+          "url": "https://github.com/GetFelix/felix/commit/11d2340059f19a5acd78bfdb867d4591822f9ce0"
+        },
+        "date": 1797172621350,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 143,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 143.60\nstdev: 1.52\ncv: 1.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 199,
+            "range": "293.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 199.00\nmean: 332.60\nstdev: 293.92\ncv: 88.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 295,
+            "range": "1188.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 295.00\nmean: 890.80\nstdev: 1188.24\ncv: 133.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 182,
+            "range": "1.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 182.00\nmean: 182.00\nstdev: 1.22\ncv: 0.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 370,
+            "range": "6.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 370.00\nmean: 365.80\nstdev: 6.22\ncv: 1.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 507,
+            "range": "125.06",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 507.00\nmean: 553.20\nstdev: 125.06\ncv: 22.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
