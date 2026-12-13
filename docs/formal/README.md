@@ -1184,9 +1184,11 @@ the end of its lost range, and `LossReported` holds it to the floor.
 
 In `FelixRaftRestoreRepeated.tla`, `Batch` replaces the assumed rate with the
 propose-time token bucket: it fills at `Rate` per tick up to `Capacity`, a
-publish takes its count when the bucket is positive and may leave it in debt
-by up to one entry, and a new leader's bucket starts in debt by one maximum
-entry (`MaxBatch`). An entry is counted before it is synced, so an entry past
+publish takes its count when the bucket is positive and holds all of it past
+`Debt`, so it leaves the bucket at most `Debt` short, and a new leader's
+bucket starts `Debt` in debt. With `Debt = MaxBatch` a positive bucket is
+enough, as the design first stated the rule; the code's allowance is
+smaller than its largest entry. An entry is counted before it is synced, so an entry past
 the reservation waits for a raise that is synced first (`Raise`); the raise
 covers the entry and `Step` offsets past it, and a power cut re-forms the
 shard at the higher of its synced end and its reservation. `ReservedCovers`
@@ -1233,12 +1235,15 @@ checked.
 
 What the model shows about the restore time line:
 
-- **A new leader's bucket starts in debt.** A publish may leave the bucket in
-  debt by one entry. An empty bucket at every leader change forgives that
-  debt, so each leader change adds up to one entry to the burst:
-  `...BatchStartsEmpty.cfg` reuses an offset at a spacing that passes with
-  no leader change. Starting at minus one maximum entry, the leader changes
-  in `...Batch.cfg` add nothing.
+- **A new leader's bucket starts in debt.** A publish may leave the bucket
+  `Debt` short. An empty bucket at every leader change forgives that debt,
+  so each leader change adds it to the burst: `...BatchStartsEmpty.cfg`
+  reuses an offset at a spacing that passes with no leader change. Starting
+  at minus `Debt`, the leader changes in `...Batch.cfg` add nothing. With
+  entries of three and `Debt = 1`, an entry waits until the bucket covers
+  all of it past one (`...BatchSkewBucketDebt.cfg`); letting it go on any
+  positive bucket leaves more debt than a new leader pays back
+  (`...BatchSkewBucketDebtUnchecked.cfg` violates `BucketFloor`).
 - **The gap cancels between two epochs on the line.** Each restored epoch
   starts at the line plus the gap, so what covers the burst between two
   restores is their spacing. With the debt rule, batches need the same five
@@ -1284,7 +1289,7 @@ one record need an explicit reservation before they can use this bound.
 Once the fleet finalizes `raft_reform_offsets`, a re-form of more than one
 broker records its first offset instead (`OffsetsGate`): the highest of the
 floor's next offset, every reservation's, every earlier first offset and
-every copy's next index read as an offset, as `raft_copy/vouch.rs`
+every copy's next offset as its survey reports it, as `raft_copy/vouch.rs`
 `first_offset` takes them. The gap then takes no offset, so the epoch can
 start below the padded offset. A group of one keeps the padding. The carried
 trim floor and the restore line are not modelled here.
