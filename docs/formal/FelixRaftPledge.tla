@@ -392,12 +392,12 @@ OneLeaderPerTerm == \A x, y \in elected : x.term = y.term => x.who = y.who
 \* P1, history: no member grants two candidates in one term, across stops.
 OneVotePerTerm == \A g, h \in grants : g.v = h.v /\ g.t = h.t => g.c = h.c
 
-\* P1, durable: what is on disk names every grant the member gave, or a
-\* later term.
+\* P1, durable: what is on disk is at least every vote the member gave, in
+\* openraft's order. A leader's committed vote replaces a candidate's
+\* self-vote of the same term, and still blocks every other grant in it.
 GrantDurable ==
     \A g \in grants :
-        LET d == DurableVote(g.v)
-        IN d.term > g.t \/ (d.term = g.t /\ d.node = g.c)
+        VoteGE(DurableVote(g.v), [term |-> g.t, node |-> g.c, committed |-> FALSE])
 
 \* P2: no member took an append of a term below one it granted.
 NoStaleAppend == ~stale

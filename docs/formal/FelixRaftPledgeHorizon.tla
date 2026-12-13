@@ -334,10 +334,10 @@ TypeOK ==
 
 OneLeaderPerTerm == \A x, y \in elected : x.term = y.term => x.who = y.who
 OneVotePerTerm == \A g, h \in grants : g.v = h.v /\ g.t = h.t => g.c = h.c
+\* As in FelixRaftPledge.
 GrantDurable ==
     \A g \in grants :
-        LET d == DurableVote(g.v)
-        IN d.term > g.t \/ (d.term = g.t /\ d.node = g.c)
+        VoteGE(DurableVote(g.v), [term |-> g.t, node |-> g.c, committed |-> FALSE])
 NoStaleAppend == ~stale
 
 LeaderCompleteness ==

@@ -1886,6 +1886,10 @@ synced pledge names it. An unclean start takes the higher of the two, and the
 ballot wins a tie. The lease is FelixRaftElect's, made explicit: a member's
 promise to its leader, which the leader keeps counting after the member
 crashes.
+`GrantDurable` asks that the vote on disk be at least every vote the member
+gave, in openraft's order. A new leader's committed vote replaces a
+candidate's self-vote of the same term, and it still blocks every other grant
+in that term.
 
 `FelixRaftHorizon.tla` is FelixRaftWritten with written-majority commit and
 no rotation: a power cut takes part of a member's unsynced tail and the member
