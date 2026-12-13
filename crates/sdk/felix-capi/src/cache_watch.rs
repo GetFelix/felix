@@ -85,8 +85,9 @@ pub struct FelixWatchItem {
     pub has_resume_from: bool,
     pub resume_from: u64,
     /// For `FELIX_WATCH_CHANGE`: how many offsets directly below this change
-    /// the broker passed over because they hold nothing to deliver. Offsets
-    /// other keys consumed are not counted.
+    /// the broker passed over because they hold nothing to deliver. Reserved:
+    /// always 0 today, as the broker never passes over a hole in a cache
+    /// watch.
     pub skipped_before: u64,
     /// Why the `skipped_before` offsets hold nothing: a `FELIX_SKIP_*` code,
     /// `FELIX_SKIP_REMOVED` when nothing was skipped. Last, so the fields

@@ -296,8 +296,9 @@ typedef struct FelixWatchItem {
   bool has_resume_from;
   uint64_t resume_from;
   // For `FELIX_WATCH_CHANGE`: how many offsets directly below this change
-  // the broker passed over because they hold nothing to deliver. Offsets
-  // other keys consumed are not counted.
+  // the broker passed over because they hold nothing to deliver. Reserved:
+  // always 0 today, as the broker never passes over a hole in a cache
+  // watch.
   uint64_t skipped_before;
   // Why the `skipped_before` offsets hold nothing: a `FELIX_SKIP_*` code,
   // `FELIX_SKIP_REMOVED` when nothing was skipped. Last, so the fields

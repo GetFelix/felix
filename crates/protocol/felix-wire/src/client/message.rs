@@ -838,11 +838,12 @@ pub enum Message {
         #[serde(default)]
         expires_at_millis: u64,
         /// How many offsets the watch passed over directly below this change
-        /// because they hold nothing to deliver: trimmed, removed by
-        /// retention, or jumped by a re-form. Sent only to a client that
-        /// negotiated `FLAG_EVENT_BATCH_SKIPPED`, and left out when `0`, so
-        /// any other client gets the frame it always got. Offsets other keys
-        /// consumed are not counted.
+        /// because they hold nothing to deliver. Reserved: the broker never
+        /// passes over a hole in a cache watch today (a resume below what a
+        /// member kept, a re-form gap, a trim or a snapshot install ends in a
+        /// resnapshot or `cache_watch_lagged`), so it is always `0`. Sent only
+        /// to a client that negotiated `FLAG_EVENT_BATCH_SKIPPED`, and left
+        /// out when `0`, so any other client gets the frame it always got.
         #[serde(default, skip_serializing_if = "is_zero")]
         skipped_before: u64,
         /// Why the `skipped_before` offsets hold nothing. Sent whenever

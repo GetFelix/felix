@@ -50,7 +50,7 @@ public enum WatchItemKind
 /// On <see cref="WatchItemKind.ShardClosed"/>, why the shard could not be reopened on another broker in
 /// time, when that is why it ended.
 /// </param>
-/// <param name="SkippedBefore">On a change, how many offsets directly below it the broker passed over because they hold nothing to deliver. Offsets other keys consumed are not counted.</param>
+/// <param name="SkippedBefore">On a change, how many offsets directly below it the broker passed over because they hold nothing to deliver. Reserved: always 0 today, as the broker never passes over a hole in a cache watch.</param>
 /// <param name="SkippedReason">Why the <paramref name="SkippedBefore"/> offsets hold nothing; <see cref="SkipReason.Removed"/> when none were skipped.</param>
 public sealed record WatchItem(
     WatchItemKind Kind,

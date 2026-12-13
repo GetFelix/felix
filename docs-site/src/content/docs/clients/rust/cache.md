@@ -181,8 +181,10 @@ while let Some(item) = watch.recv().await {
 ```
 
 A change carries `skipped_before` and `skip_reason` for offsets the broker
-passed over because they hold nothing to deliver, such as ones a trim or a
-re-form removed. Offsets other keys consumed are not counted. `skip_reason` is
+passed over because they hold nothing to deliver. Today `skipped_before` is
+always zero: the broker never passes over a hole in a cache watch, and a resume
+below what a member kept ends in a resnapshot or `cache_watch_lagged`. The
+fields are reserved for a later skip. `skip_reason` is
 `SkipReason::Removed` when `skipped_before` is zero, and `SkipReason::Unknown`
 is a reason a newer broker sent that this client does not name, so treat it as
 a possible loss.

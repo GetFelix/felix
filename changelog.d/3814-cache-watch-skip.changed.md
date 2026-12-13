@@ -5,5 +5,6 @@
   clients get the frames they always did. The Rust client exposes
   `CacheChange::skipped_before` and `CacheChange::skip_reason`, the C API adds
   `skipped_before` and `skipped_reason` to `FelixWatchItem`, and the Python,
-  Node and .NET bindings expose the same fields. The broker sends no skip on a
-  cache watch yet: a resume below what a member kept is resnapshotted.
+  Node and .NET bindings expose the same fields. The fields are reserved: the
+  broker never passes over a hole in a cache watch today, so the count is 0
+  and neither is sent.

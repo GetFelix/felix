@@ -1045,17 +1045,14 @@ Offsets on a filtered watch are naturally sparse (other keys' changes consume
 them), so a gap between consecutive offsets is **not** a drop signal here, the
 way it is for a stream subscription. `cache_watch_lagged` is.
 
-`skipped_before` is how many offsets directly below this change the watch
-passed over because they hold nothing to deliver: trimmed, removed by
-retention, or jumped by a re-form. It does not count offsets other keys'
-changes consumed, which stay the sparse gap above. `skipped_reason` says why,
-as in [Skip reasons](#skip-reasons), and is sent whenever `skipped_before` is.
-Both are sent only to a client that offered `0x0800` in `client_flags` and left
-out when the count is `0`, so any other client gets the frame it always got.
-A broker sends neither today: a watch that resumes below what a member kept is
-resnapshotted (`resnapshot` on `cache_watch_started`) instead of replayed
-across a hole. The fields are part of the 0.8 format so a later release can
-report a skip on a change without a new flag.
+`skipped_before` and `skipped_reason` (see [Skip reasons](#skip-reasons)) are
+reserved for offsets the watch passes over. Today the broker never passes over
+a hole in a cache watch: a resume below what a member kept, a re-form gap, a
+trim or a snapshot install ends in a resnapshot (`resnapshot` on
+`cache_watch_started`) or `cache_watch_lagged`, so the count is `0` and both
+fields are left out. They are in the 0.8 format so a later release can report
+a skip without a new flag, and would go only to a client that offered `0x0800`
+in `client_flags`.
 
 ### CacheWatchLagged (server -> client)
 ```

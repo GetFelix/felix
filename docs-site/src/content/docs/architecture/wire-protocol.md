@@ -445,10 +445,10 @@ One cache change on a watch's event stream.
 - `offset` is the change's cache-log offset; checkpoint `offset + 1` to resume
 - Offsets are sparse on a filtered watch, so a gap between them is not a drop
   signal; `cache_watch_lagged` is
-- `skipped_before` counts offsets directly below the change that hold nothing
-  to deliver (trimmed, removed by retention, or jumped by a re-form), and
-  `skipped_reason` says why, as in Skip reasons. Both are sent only to a client
-  that offered `0x0800`, and left out when the count is 0
+- `skipped_before` and `skipped_reason` (as in Skip reasons) are reserved for
+  offsets the watch passes over. The broker never passes over a hole in a cache
+  watch today, so the count is 0 and both are left out. They would go only to a
+  client that offered `0x0800`
 
 #### CacheWatchLagged
 
