@@ -464,8 +464,8 @@ the readers that skip blanks.
 
 **What gets deleted.** Little, and on purpose. `CondPiece` stays: it guards
 a batch against a leader change that commits only its prefix, which has
-nothing to do with the condition, and it goes with #3359's step 8 once a
-batch is one entry. `blank_at` and the apply-time recheck stay as the
+nothing to do with the condition. #3359's step 8 deleted it once a batch
+was one entry. `blank_at` and the apply-time recheck stay as the
 backstop until #3359's step 4 replaces them with the derived-base decision.
 What goes are the documented costs: a refused conditional write takes no
 offset, entry, fsync or round.
