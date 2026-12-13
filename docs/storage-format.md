@@ -835,11 +835,21 @@ written. Damage to it is always an error.
 | 9 | piece | exactly 1 | 28 bytes: producer id, sequence, position (u32), length (u32), flags (u32, bit 0 conditional) |
 | 10 | offset rule | 0 | none; the body is the engine's |
 
-A piece frame holds one record of a batch the Raft path still stores as an
-entry per record: an idempotent producer's batch of more than one record,
-or a conditional batch. It keeps the record's place in its batch, so a
-reader still treats a conditional batch as data only once its last piece is
-in. It goes once a publish is one entry, before format v9 freezes. The tag
+A data frame of more than one record is a publish written as one entry,
+which a leader does once its fleet has finalized `raft_batch_entries`
+(`docs/per-shard-raft.md`, "Batch entries"). With bit 27 the tag names the
+producer and the batch's sequence, and every record in the frame is that
+batch's. Such a frame is written whole or not at all, so a reader never
+sees part of it. A publish of one record is always a data frame of one
+record, so a frame of several records comes only from a batch entry.
+
+A piece frame holds one record of a batch stored as an entry per record:
+an idempotent producer's batch of more than one record or a conditional
+batch written before the fleet finalized batch entries, the rest of such a
+batch a later leader finishes, and a Kafka producer's records. It keeps the
+record's place in its batch, so a reader still treats a conditional batch
+as data only once its last piece is in. It goes in a later step, before
+format v9 freezes. The tag
 has one encoding: a flag bit other than bit 0, a position outside the
 batch, a producer or sequence on a conditional piece, or a producer's batch
 of one record (which is a data frame) is refused when written and when

@@ -160,6 +160,7 @@ fn every_broker_readable_plans_an_unmarked_reform() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     assert_eq!(plans.view(&id, now).unwrap().state, "surveying");
@@ -194,6 +195,7 @@ fn a_lost_majority_is_marked_and_names_what_may_be_lost() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     survey(&plans, now, |node, probes| match node {
@@ -224,6 +226,7 @@ fn an_answer_for_another_round_or_broker_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         false,
         now,
     );
@@ -269,6 +272,7 @@ fn a_broker_that_never_answers_blocks_its_shard() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     for node in ["a", "b"] {
@@ -299,6 +303,7 @@ fn a_report_of_another_version_is_ignored() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     let survey = plans.surveys_for("a", now).remove(0);
@@ -318,6 +323,7 @@ fn another_member_has_no_plan() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         false,
         now,
     );
@@ -353,6 +359,7 @@ fn a_raft_cache_shard_is_planned_like_a_stream_shard() {
         &picked,
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     let asked = survey(&plans, now, |_, probes| {
@@ -380,6 +387,7 @@ fn a_plan_uses_offset_bounds_only_when_every_asked_answer_has_them() {
             &[shard()],
             &set(dead),
             finalized,
+            false,
             now,
         );
         for node in ["a", "b", "c"] {
@@ -405,4 +413,45 @@ fn a_plan_uses_offset_bounds_only_when_every_asked_answer_has_them() {
         "c's answer lacks raft_reform_offsets"
     );
     assert!(offsets(true, &["a", "b"], &["c"]), "c is declared dead");
+}
+
+/// **Once batch entries are finalized, a shard that cannot plan in offsets
+/// is blocked, not planned by index.** A broker rolled back after
+/// `raft_reform_offsets` was finalized would otherwise start the epoch's
+/// offsets at its first index, below offsets the base's batch entries gave
+/// out. With every answer in offsets the plan goes ahead.
+#[test]
+fn finalized_batch_entries_block_a_plan_that_is_not_in_offsets() {
+    let planned = |having: &[&str]| {
+        let plans = ReformPlans::default();
+        let now = Instant::now();
+        let id = plans.create(
+            ReformScope::Cluster,
+            None,
+            &[shard()],
+            &BTreeSet::new(),
+            true,
+            true,
+            now,
+        );
+        for _ in 0..MAX_ROUNDS {
+            for node in ["a", "b", "c"] {
+                for survey in plans.surveys_for(node, now) {
+                    let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+                    if having.contains(&node) {
+                        answer.features = set(&[OFFSETS]);
+                    }
+                    plans.record(node, vec![answer], now);
+                }
+            }
+        }
+        let view = plans.view(&id, now).expect("plan");
+        let shard = view.shards[0].clone();
+        (shard.state, shard.reason)
+    };
+    let (state, reason) = planned(&["a", "b"]);
+    assert_eq!(state, "blocked");
+    assert!(reason.expect("why").contains("raft_batch_entries"));
+    let (state, reason) = planned(&["a", "b", "c"]);
+    assert_eq!(state, "reform", "{reason:?}");
 }

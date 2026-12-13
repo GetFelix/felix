@@ -376,6 +376,64 @@ async fn a_batch_of_several_records_is_written_once() {
     led.cluster.stop().await;
 }
 
+/// **With batch entries finalized, an idempotent batch is one entry that
+/// every member holds whole for its producer.** The re-send is answered
+/// from it with the same offsets and writes nothing, and the next sequence
+/// lands after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_entry_is_held_whole_and_its_resend_answered() {
+    use felix_storage::disk_log::ProducerSequence;
+
+    let mut led = super::commit::led_batched().await;
+    let (broker, handle, _root) = broker_over(&led.cluster, &led.leader, &led.engine).await;
+    let producer = Producer {
+        engine: &led.engine,
+        broker: &broker,
+        handle: &handle,
+        term: led.term,
+    };
+    let log = &led.cluster.logs[&(led.leader.broker.to_string(), 0)];
+    // Past the offset-rule marker offsets trail indexes.
+    let (before, first) = log.next_position();
+
+    let sent = producer
+        .publish(0, &[b"a", b"b", b"c"])
+        .await
+        .expect("committed");
+    assert_eq!(
+        (offsets(&sent), sent.duplicate),
+        ((first, first + 2), false)
+    );
+    assert_eq!(log.next_position().0.get(), before.get() + 1, "one entry");
+    let again = producer
+        .publish(0, &[b"a", b"b", b"c"])
+        .await
+        .expect("answered");
+    assert_eq!(
+        (offsets(&again), again.duplicate),
+        ((first, first + 2), true)
+    );
+    let next = producer.publish(1, &[b"d"]).await.expect("committed");
+    assert_eq!(offsets(&next), (first + 3, first + 3));
+    assert_eq!(log_from(&broker, first).await, ["a", "b", "c", "d"]);
+    let (end, _) = log.next_position();
+    led.cluster.committed_everywhere(0, end.get() - 1).await;
+    for member in BROKERS {
+        let log = &led.cluster.logs[&(member.to_string(), 0)];
+        eventually(|| (log.next_position().0 >= end).then_some(())).await;
+        assert!(
+            matches!(
+                log.producer_sequence(PRODUCER, 0),
+                ProducerSequence::Held { first: f, last, .. } if (f, last) == (first, first + 2)
+            ),
+            "{member}: {:?}",
+            log.producer_sequence(PRODUCER, 0)
+        );
+        assert_eq!(log.producer_unfinished(PRODUCER, 0), None, "{member}");
+    }
+    led.cluster.stop().await;
+}
+
 /// **Every record of a batch is an entry that names the batch and its own
 /// place in it, and reads back out of the log as it went in.** A record
 /// that only says it continues the one before it is refused: entries of
@@ -444,6 +502,7 @@ async fn a_batch_cut_by_a_leader_change_is_finished_by_its_resend() {
     for (position, payload) in [b"b", b"c"].into_iter().enumerate() {
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {
@@ -637,6 +696,7 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
     for (sequence, payload) in [(2, b"b"), (3, b"c")] {
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {
@@ -714,6 +774,7 @@ async fn a_cut_batch_finished_with_headers_keeps_each_records_own() {
     for (position, payload) in [b"b", b"c"].into_iter().enumerate() {
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {
@@ -870,6 +931,7 @@ async fn a_member_installed_past_a_cut_batch_refuses_its_resend() {
     for (position, payload) in [b"a", b"b"].into_iter().enumerate() {
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {

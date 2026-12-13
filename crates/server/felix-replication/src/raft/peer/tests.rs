@@ -495,6 +495,7 @@ async fn a_snapshot_crosses_the_peer_transport_in_pieces() {
         };
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: sequence,
             payload: put.encode(),
             producer: None,

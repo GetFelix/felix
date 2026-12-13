@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use felix_storage::log::{AppendRecord, CondPiece, LogRecord, RecordMark};
+use felix_storage::log::{AppendRecord, CondPiece, EntryBatch, LogRecord, RecordMark};
 use felix_storage::raft_log::{EntryCodec, WrittenToken};
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +114,9 @@ impl EntryCodec<ShardTypes> for ShardCodec {
                 headers: None,
             });
         }
+        if data.packed > 0 {
+            return encode_batch(data);
+        }
         if data.trim.is_some() && data.producer.is_some() {
             return Err(invalid("a trim names a producer".into()));
         }
@@ -182,6 +185,9 @@ impl EntryCodec<ShardTypes> for ShardCodec {
                 "an offset-rule marker names a publisher or headers".into(),
             ));
         }
+        if let RecordMark::Batch(batch) = record.mark {
+            return decode_batch(batch, record);
+        }
         let trim = match record.mark {
             RecordMark::Trim { floor } => Some(floor),
             _ => None,
@@ -203,6 +209,7 @@ impl EntryCodec<ShardTypes> for ShardCodec {
             headers: record.headers,
             written: None,
             cond,
+            packed: 0,
         })
     }
 
@@ -254,6 +261,81 @@ impl EntryCodec<ShardTypes> for ShardCodec {
             .map_err(|_| invalid(format!("{leader:?} names no member")))?;
         Ok(MemberId::new(broker, copy))
     }
+}
+
+/// A batch entry as its record: the packed records under a batch mark that
+/// names the producer's whole batch, if any. Its shape is checked here and
+/// again where the frame is built, so a command no frame can hold is never
+/// handed to the log.
+fn encode_batch(data: &Command) -> io::Result<AppendRecord> {
+    let mark = batch_mark(data)?;
+    Ok(AppendRecord {
+        payload: data.payload.clone(),
+        timestamp_micros: data.timestamp_micros,
+        mark: RecordMark::Batch(mark),
+        publisher: None,
+        headers: None,
+    })
+}
+
+/// The batch mark of `data`, a batch entry, or why it is not one a leader
+/// proposes: fewer than two records, a publisher or headers outside its
+/// records, a kind of entry that holds one record, or a producer mark that
+/// is not the whole batch's.
+pub(crate) fn batch_mark(data: &Command) -> io::Result<EntryBatch> {
+    let shaped = data.packed >= 2
+        && data.publisher.is_none()
+        && data.headers.is_none()
+        && data.trim.is_none()
+        && !data.commit
+        && !data.group
+        && !data.offset_rule
+        && data.cond.is_none()
+        && !(data.producer.is_some() && data.expected.is_some())
+        && data
+            .producer
+            .is_none_or(|mark| mark.position == 0 && mark.len == data.packed);
+    if !shaped {
+        return Err(invalid(format!(
+            "a batch entry of {} records is not one a leader proposes",
+            data.packed
+        )));
+    }
+    Ok(EntryBatch {
+        count: data.packed,
+        sequenced: data.producer.is_some(),
+        producer_id: data.producer.map_or(0, |mark| mark.producer_id),
+        sequence: data.producer.map_or(0, |mark| mark.sequence),
+    })
+}
+
+/// The command a batch entry's record holds. Read back from the log it
+/// holds only the outcome, so no `expected`.
+fn decode_batch(batch: EntryBatch, record: LogRecord) -> io::Result<Command> {
+    if batch.count < 2 || record.publisher.is_some() || record.headers.is_some() {
+        return Err(invalid(format!("{batch:?} is not a batch entry's record")));
+    }
+    let producer = batch.sequenced.then_some(ProducerMark {
+        producer_id: batch.producer_id,
+        sequence: batch.sequence,
+        position: 0,
+        len: batch.count,
+    });
+    Ok(Command {
+        timestamp_micros: record.timestamp_micros,
+        payload: record.payload,
+        producer,
+        expected: None,
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: None,
+        cond: None,
+        offset_rule: false,
+        packed: batch.count,
+    })
 }
 
 pub(crate) fn invalid(message: String) -> io::Error {

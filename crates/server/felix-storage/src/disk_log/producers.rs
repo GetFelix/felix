@@ -488,6 +488,9 @@ impl ProducerState {
             | RecordMark::CounterCheckpoint
             | RecordMark::Group
             | RecordMark::OffsetRule => self.cut_open(),
+            // A frame log observes a batch entry record by record
+            // (`frames::FrameProducers::observe`); whole, it opens nothing.
+            RecordMark::Batch(_) => self.cut_open(),
         }
     }
 
@@ -1265,7 +1268,8 @@ pub(crate) fn marked_digest(mark: RecordMark, payload: &[u8]) -> u64 {
         | RecordMark::CounterDelta
         | RecordMark::CounterCheckpoint
         | RecordMark::Group
-        | RecordMark::OffsetRule => 0,
+        | RecordMark::OffsetRule
+        | RecordMark::Batch(_) => 0,
         RecordMark::Opens(_) | RecordMark::Continues | RecordMark::Piece(_) => {
             crate::log::record_digest(payload)
         }

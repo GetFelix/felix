@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 62;
+pub const METADATA_VERSION: u16 = 63;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -820,6 +820,14 @@ impl MetaCommand {
                 if feature == felix_common::fleet::RAFT_REFORM_OFFSETS.name() =>
             {
                 61
+            }
+            // Finalizing batch entries lets an offset sit far above its
+            // index; a member before level 63 would plan a re-form by index
+            // and give offsets out again.
+            Self::FinalizeFleetFeature { feature, .. }
+                if feature == felix_common::fleet::RAFT_BATCH_ENTRIES.name() =>
+            {
+                super::RAFT_BATCH_ENTRIES_LEVEL
             }
             Self::RegisterNodeInFleet { .. } | Self::FinalizeFleetFeature { .. } => 2,
             Self::CreateResources { .. } => 5,

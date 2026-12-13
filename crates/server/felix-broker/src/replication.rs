@@ -458,7 +458,8 @@ pub fn mark_to_wire(mark: RecordMark) -> Option<ProducerMark> {
         | RecordMark::CounterDelta
         | RecordMark::CounterCheckpoint
         | RecordMark::Group
-        | RecordMark::OffsetRule => {
+        | RecordMark::OffsetRule
+        | RecordMark::Batch(_) => {
             return None;
         }
     })

@@ -185,6 +185,7 @@ fn group_entries(
         .flat_map(|(index, write)| {
             let command = |payload, group| Command {
                 offset_rule: false,
+                packed: 0,
                 timestamp_micros: index,
                 payload,
                 producer: None,
@@ -324,6 +325,7 @@ async fn a_group_entry_that_does_not_decode_stops_the_apply() {
     damaged[0] = 9;
     let command = Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1,
         payload: damaged.into(),
         producer: None,

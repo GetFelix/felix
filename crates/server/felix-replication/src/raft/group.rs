@@ -152,6 +152,10 @@ pub(crate) struct Group {
     /// Whether the fleet finalized `raft_snapshot_offsets`, which lets this
     /// member, leading a stream shard, propose the offset-rule marker.
     rule_gate: Option<machine::CarryOffsets>,
+    /// Whether the fleet finalized `raft_batch_entries`, which lets this
+    /// member, leading a stream shard, propose a publish as one entry. Read
+    /// per publish; apply never reads it.
+    batch_gate: Option<machine::CarryOffsets>,
     /// The term this member last proposed the marker in, and when.
     rule_offered: parking_lot::Mutex<Option<(u64, u64)>>,
     #[cfg(test)]
@@ -762,6 +766,9 @@ pub(crate) struct Host {
     pub(crate) stands_after: Option<CancellationToken>,
     /// See [`machine::CarryOffsets`]. `None` never carries them.
     pub(crate) carry_offsets: Option<machine::CarryOffsets>,
+    /// See [`super::GroupRuntime::propose_batch_entries_when`]. `None` never
+    /// proposes them.
+    pub(crate) batch_entries: Option<machine::CarryOffsets>,
     /// The group thread its tasks run on. `None` runs them on the runtime
     /// the group is opened on.
     pub(crate) thread: Option<Placed>,
@@ -818,6 +825,7 @@ impl Group {
             cache_changes,
             stands_after,
             carry_offsets,
+            batch_entries,
             thread,
         } = host;
         // Leader restore makes a member lead without an election, which a
@@ -1014,6 +1022,7 @@ impl Group {
             incoming: Arc::default(),
             clock,
             rule_gate,
+            batch_gate: batch_entries,
             rule_offered: parking_lot::Mutex::default(),
             #[cfg(test)]
             gate: Arc::default(),
@@ -2161,9 +2170,10 @@ impl Group {
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
         #[cfg(any(test, feature = "testing"))]
         self.proposed.fetch_add(1, Ordering::Relaxed);
+        let whole = self.batch_gate.as_ref().is_some_and(|gate| gate());
         let split = match self.cache {
             Some(_) => Err(propose::not_a_stream()),
-            None => propose::split(batch).map(|(proposal, mut waiting)| {
+            None => propose::split(batch, whole).map(|(proposal, mut waiting)| {
                 waiting.heard = heard;
                 (proposal, waiting)
             }),
@@ -3713,7 +3723,7 @@ impl Group {
         &self,
         batch: Batch,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
-        self.queue(propose::split(batch))
+        self.queue(propose::split(batch, false))
     }
 
     #[cfg(test)]

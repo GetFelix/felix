@@ -18,6 +18,7 @@ use felix_storage::log::FsyncMode;
 use felix_storage::raft_log::{
     FrameStore, LogPoint, LogPositions, WrittenAt, WrittenPoint, WrittenToken,
 };
+use felix_storage::segment::frame::{FRAME_RECORD_HEADER_LEN, PackedRecords};
 use felix_storage::waiters::Waiters;
 use futures::Future;
 use openraft::error::{ClientWriteError, Fatal, ForwardReason, PreconditionFailed};
@@ -416,11 +417,18 @@ pub(crate) struct Proposal {
     /// [`Batch::term`].
     term: Option<u64>,
     bytes: usize,
+    /// The records the commands hold: a batch entry holds several.
+    records: usize,
     /// Where openraft applied the batch, or why it did not.
     answer: oneshot::Sender<Result<Span, Unacknowledged>>,
 }
 
 impl Proposal {
+    #[cfg(test)]
+    pub(super) fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
     /// The offset a conditional batch's first record must land at.
     fn expected(&self) -> Option<u64> {
         self.commands.first().and_then(|command| command.expected)
@@ -444,7 +452,15 @@ pub(crate) struct Waiting<W = WrittenAt> {
 /// twice: a second attempt could land beside the first. The first and the
 /// last record each carry one, because one record's index says nothing
 /// certain about another's.
-pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
+///
+/// With `whole`, a batch of several records goes as one entry
+/// ([`Command::packed`]): it commits or is cut whole, a conditional one is
+/// decided once at the entry's base offset, and an idempotent one is held
+/// or not as a unit. Only a leader whose fleet finalized
+/// `raft_batch_entries` passes it. A Kafka producer's records, each a batch
+/// of its own, and the rest of a producer's batch an earlier leader cut,
+/// still go as an entry per record.
+pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), CommitError> {
     let Batch {
         records,
         ack,
@@ -518,6 +534,31 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
             len,
         }),
     };
+    let packs = whole
+        && count > 1
+        && !per_record
+        && first.is_none_or(|first| first.position == 0 && expected.is_none())
+        && trim.is_none()
+        && !commit;
+    if packs {
+        let packed = pack(records, publisher.as_deref())?;
+        let command = Command {
+            offset_rule: false,
+            timestamp_micros: packed.timestamp_micros,
+            payload: packed.body,
+            producer: first,
+            expected,
+            trim: None,
+            commit: false,
+            group: false,
+            publisher: None,
+            headers: None,
+            written: None,
+            cond: None,
+            packed: packed.count,
+        };
+        return queued(vec![command], Vec::new(), term, packed.bytes, ack);
+    }
     let mut bytes = 0;
     // Each record stores the publisher; the last takes it, so a batch of
     // one copies nothing.
@@ -533,6 +574,7 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
             bytes += record.payload.len() + record.headers.as_ref().map_or(0, Bytes::len);
             Command {
                 offset_rule: false,
+                packed: 0,
                 timestamp_micros: record.timestamp_micros,
                 payload: record.payload,
                 producer: first.map(|first| match per_record {
@@ -562,6 +604,56 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
     queued(commands, Vec::new(), term, bytes, ack)
 }
 
+/// A batch's records packed for one entry, with what the proposer counts
+/// of them.
+struct Packed {
+    body: Bytes,
+    count: u32,
+    /// The first record's time, which the entry's own header carries.
+    timestamp_micros: u64,
+    /// The records' payload and headers bytes, as the drain counts them.
+    bytes: usize,
+}
+
+/// Pack `records`, each stored with `publisher`. One buffer for the whole
+/// batch: its bytes are copied once here and written from it as they are.
+/// A batch past what one entry may hold is refused before it takes an
+/// index.
+fn pack(records: Vec<Record>, publisher: Option<&[u8]>) -> Result<Packed, CommitError> {
+    let bytes: usize = records
+        .iter()
+        .map(|record| record.payload.len() + record.headers.as_ref().map_or(0, Bytes::len))
+        .sum();
+    // Each packed record is its frame record header, then its headers,
+    // payload and publisher, the publisher's length byte last.
+    let per_record = FRAME_RECORD_HEADER_LEN as usize + publisher.map_or(0, |p| p.len() + 1);
+    let encoded = bytes + records.len() * per_record;
+    if encoded > wire::MAX_RECORD_BYTES {
+        return Err(CommitError::TooLarge {
+            bytes: encoded,
+            max: wire::MAX_RECORD_BYTES,
+        });
+    }
+    let timestamp_micros = records.first().map_or(0, |record| record.timestamp_micros);
+    let headers = records.len() * FRAME_RECORD_HEADER_LEN as usize;
+    let mut packed = PackedRecords::with_capacity(records.len(), encoded - headers);
+    for record in &records {
+        packed.push(
+            record.timestamp_micros,
+            &record.payload,
+            record.headers.as_deref(),
+            publisher,
+        );
+    }
+    let (count, body) = packed.finish();
+    Ok(Packed {
+        body,
+        count,
+        timestamp_micros,
+        bytes,
+    })
+}
+
 /// The same for consumer-group writes: one entry each, its payload the
 /// encoded [`felix_broker::GroupEntry`], stored with the log's group mark.
 /// They are one write, so openraft appends all of them at consecutive
@@ -577,6 +669,7 @@ pub(crate) fn split_group(
         .into_iter()
         .map(|payload| Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros,
             payload,
             producer: None,
@@ -612,6 +705,7 @@ pub(crate) fn split_cache(writes: Vec<Unstamped>) -> Result<(Proposal, Waiting),
         .iter()
         .map(|_| Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 0,
             payload: Bytes::new(),
             producer: None,
@@ -639,7 +733,8 @@ fn queued(
     if count == 0 {
         return Err(lost(EMPTY));
     }
-    within_records(count)?;
+    let records = commands.iter().map(|c| c.records() as usize).sum::<usize>();
+    within_records(records)?;
     // Every write reaches the log through here. A record no append can
     // carry would be sent and refused forever, holding back every entry
     // after it, so it is refused before it takes an index.
@@ -669,6 +764,7 @@ fn queued(
             unstamped,
             term,
             bytes,
+            records,
             answer,
         },
         Waiting {
@@ -726,6 +822,7 @@ pub(super) fn drain(
     let expected = first.expected();
     let term = first.term;
     let mut bytes = first.bytes;
+    let mut records = first.records;
     let mut commands = first.commands;
     let mut unstamped = first.unstamped;
     let mut answers = vec![(commands.len(), first.answer)];
@@ -735,12 +832,13 @@ pub(super) fn drain(
         if next.expected().is_some()
             || next.term != term
             || bytes + next.bytes > DRAIN_BYTES
-            || commands.len() + next.commands.len() > DRAIN_RECORDS
+            || records + next.records > DRAIN_RECORDS
         {
             *held = Some(next);
             break;
         }
         bytes += next.bytes;
+        records += next.records;
         answers.push((next.commands.len(), next.answer));
         commands.extend(next.commands);
         unstamped.extend(next.unstamped);

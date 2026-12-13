@@ -329,6 +329,10 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftIdempotentRewrite.cfg` | the re-send of a cut batch written whole, over the pieces the next leader holds | violate `NoDuplicate`: the held piece is committed twice |
 | `FelixRaftIdempotentReachFinish.cfg` | witness: a batch of two records cut by a change of leader is finished by the re-send and acknowledged | violate `NeverFinishesACut` |
 | `FelixRaftIdempotentReachHeld.cfg` | witness: a re-send to the next leader is answered as held from the earlier leader's entries | violate `NeverHeldByLaterLeader` |
+| `FelixRaftIdempotentWhole.cfg` | `FelixRaftIdempotent.cfg` with every leader writing a new batch as one entry (`WholeFrom = 1`), as once the fleet finalized `raft_batch_entries` | pass `NoDuplicate`, `AckedWhole`, `InOrder`, `MembersAgree` |
+| `FelixRaftIdempotentWholeMixed.cfg` | batch entries finalized after the first term (`WholeFrom = 2`): the first leader writes pieces, later leaders write new batches whole and finish a cut one with pieces | pass the same |
+| `FelixRaftIdempotentWholeMemory.cfg` | `FelixRaftIdempotentWhole.cfg` with the table kept in the leader's memory | violate `NoDuplicate`: whole entries do not make a forgotten table safe |
+| `FelixRaftIdempotentWholeReachFinish.cfg` | witness: with `WholeFrom = 2`, a batch the first leader wrote as pieces and a change of leader cut is finished by a later leader and acknowledged | violate `NeverFinishesACut` |
 | `FelixRaftReads.cfg` | `FelixRaftReads.tla`: `FelixRaft.tla` with one `Quorum` read, three brokers, two terms, one write, one crash; the read takes the open term, a read-index round fixes its bound at max(the term's blank entry, the commit index), the broker applies the bound, then takes its value | pass `NoStaleRead`, `LeaderCompleteness`, `StateMachineSafety` (5.7M distinct states, 8 min) |
 | `FelixRaftReadsWritten.cfg` | the same with writes answered on a written majority before their commit, no crash, one term (two terms passed 83M distinct states without finishing); the read bound also covers the newest answered write | pass `NoStaleRead` (0.1M distinct states, 9 s) |
 | `FelixRaftReadsNoRound.cfg` | the round skipped | violate `NoStaleRead`: a deposed leader answers without its successor's write |
@@ -1227,7 +1231,11 @@ the design says a bug would hide:
 
 `FelixRaftBatch`, `FelixRaftIdempotent`, `FelixRaftCond`, `FelixRaftCache` and
 the read, trim and group models still have the offset equal to the index; the
-design's table says which code step changes each. `FelixRaftReform` with
+design's table says which code step changes each. `FelixRaftIdempotent` has
+batch entries for dedupe (`WholeFrom`, step 7) but counts positions, not
+offsets. `FelixRaftBatch` still models only pieces: snapshots, purges and
+installs over a batch entry, and a conditional batch as one entry, are not
+model-checked. `FelixRaftReform` with
 `Batch` is checked for a group of one with up to two power cuts and two
 re-forms, for three brokers with one term, one write, one late append, one
 power cut and one re-form (`FelixRaftReformBatchKept.cfg`), and for an

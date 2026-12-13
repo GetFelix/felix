@@ -4,6 +4,7 @@
 
 use felix_storage::log::Index;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use felix_storage::waiters::Queue;
 use futures::FutureExt;
@@ -105,11 +106,29 @@ pub(super) async fn led_switched() -> Led {
     led_switched_when(timers(), true).await
 }
 
+/// [`led_switched`] on a fleet that also finalized batch entries, so the
+/// leader proposes a publish of several records as one entry.
+pub(super) async fn led_batched() -> Led {
+    led_batched_when(Arc::new(AtomicBool::new(true))).await
+}
+
+/// [`led_batched`] with the batch-entry gate read from `batches`.
+pub(super) async fn led_batched_when(batches: Arc<AtomicBool>) -> Led {
+    led_gated(timers(), true, Some(batches)).await
+}
+
 async fn led_switched_when(timers: RuntimeConfig, switched: bool) -> Led {
+    led_gated(timers, switched, None).await
+}
+
+async fn led_gated(timers: RuntimeConfig, switched: bool, batches: Option<Arc<AtomicBool>>) -> Led {
     let (mut cluster, hosts) = hosted_with(timers);
-    if switched {
-        for runtime in cluster.runtimes() {
+    for runtime in cluster.runtimes() {
+        if switched {
             runtime.carry_snapshot_offsets_when(|| true);
+        }
+        if let Some(batches) = batches.clone() {
+            runtime.propose_batch_entries_when(move || batches.load(Ordering::Acquire));
         }
     }
     cluster.form(0).await;
@@ -780,6 +799,7 @@ fn resolved(from: u64, marks: &[Holds]) -> Vec<u64> {
                 }
                 Holds::Nothing => RecordMark::GenerationStart,
                 Holds::Marker => RecordMark::OffsetRule,
+                Holds::Records(_) => unreachable!("laid out one offset per entry"),
             },
             publisher: None,
             headers: None,
@@ -1857,6 +1877,7 @@ mod skipped_counts {
                 let entry = if records.contains(&index) {
                     let command = Command {
                         offset_rule: false,
+                        packed: 0,
                         timestamp_micros: index,
                         payload: bytes::Bytes::from_static(b"record"),
                         producer: None,
@@ -1967,30 +1988,46 @@ fn entries(
             let id = LogIdOf::<ShardTypes>::new(term.into(), index);
             let cond = match holds {
                 Holds::Piece { position, len } => Some(types::CondPlace { position, len }),
-                Holds::Record | Holds::Nothing | Holds::Marker => None,
+                Holds::Record | Holds::Records(_) | Holds::Nothing | Holds::Marker => None,
+            };
+            let (packed, payload) = match holds {
+                Holds::Records(count) => {
+                    let mut packed = felix_storage::segment::frame::PackedRecords::with_capacity(
+                        count as usize,
+                        8,
+                    );
+                    for _ in 0..count {
+                        packed.push(index, b"r", None, None);
+                    }
+                    packed.finish()
+                }
+                _ => (0, Bytes::from_static(b"r")),
             };
             let entry = match holds {
                 Holds::Nothing => EntryOf::<ShardTypes>::new_blank(id),
                 Holds::Marker => {
                     EntryOf::<ShardTypes>::new_normal(id, Command::offset_rule_marker())
                 }
-                Holds::Record | Holds::Piece { .. } => EntryOf::<ShardTypes>::new_normal(
-                    id,
-                    Command {
-                        offset_rule: false,
-                        timestamp_micros: index,
-                        payload: Bytes::from_static(b"r"),
-                        producer: None,
-                        expected: None,
-                        trim: None,
-                        commit: false,
-                        group: false,
-                        publisher: None,
-                        headers: None,
-                        written: None,
-                        cond,
-                    },
-                ),
+                Holds::Record | Holds::Records(_) | Holds::Piece { .. } => {
+                    EntryOf::<ShardTypes>::new_normal(
+                        id,
+                        Command {
+                            offset_rule: false,
+                            packed,
+                            timestamp_micros: index,
+                            payload,
+                            producer: None,
+                            expected: None,
+                            trim: None,
+                            commit: false,
+                            group: false,
+                            publisher: None,
+                            headers: None,
+                            written: None,
+                            cond,
+                        },
+                    )
+                }
             };
             Ok((entry, None))
         })

@@ -266,3 +266,117 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
         assert_eq!(got, want, "{mark:?} bare {bare}");
     }
 }
+
+/// Three records packed as a batch entry's payload, the second with headers
+/// and a publisher.
+fn packed_three() -> (u32, Bytes) {
+    let mut packed = crate::segment::frame::PackedRecords::with_capacity(3, 64);
+    packed.push(10, b"zero", None, None);
+    packed.push(11, b"one", Some(b"hdr"), Some(b"me"));
+    packed.push(12, b"two", None, None);
+    packed.finish()
+}
+
+fn batch_record(sequenced: bool) -> AppendRecord {
+    let (count, payload) = packed_three();
+    AppendRecord {
+        payload,
+        timestamp_micros: 10,
+        mark: RecordMark::Batch(EntryBatch {
+            count,
+            sequenced,
+            producer_id: if sequenced { 9 } else { 0 },
+            sequence: if sequenced { 4 } else { 0 },
+        }),
+        publisher: None,
+        headers: None,
+    }
+}
+
+/// **A batch entry is one data frame of all its records**, written from the
+/// packed payload as is, and read back as the same packed record. A read of
+/// the frame's records gives each at its own offset, a producer's batch as
+/// its opening record and its pieces.
+#[test]
+fn a_batch_entry_is_one_data_frame_of_its_records() {
+    use crate::segment::frame::{WriteFrame, encode_frame};
+
+    for sequenced in [false, true] {
+        let record = batch_record(sequenced);
+        let built = frame_from_record(record.clone(), 3, Index::new(11), 40, true).expect("frame");
+        let borrowed = frame_ref(&record, 3, Index::new(11), 40, true).expect("frame");
+        assert_eq!(borrowed.check(), Ok(()));
+        assert_eq!((built.count(), borrowed.count()), (3, 3));
+        assert_eq!(built.end_offset(), Some(43));
+        let producer = sequenced.then_some(ProducerTag {
+            producer_id: 9,
+            first_sequence: 4,
+        });
+        assert_eq!(built.kind, FrameKind::Data { producer });
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        encode_frame(&mut want, &built);
+        borrowed.encode(&mut got);
+        assert_eq!(got, want, "sequenced {sequenced}");
+
+        let back = record_from_frame(built.clone()).expect("record");
+        assert_eq!(
+            (back.offset, back.mark, &back.payload),
+            (40, record.mark, &record.payload)
+        );
+        let records = records_from_frame(built).expect("records");
+        let offsets: Vec<_> = records.iter().map(|record| record.offset).collect();
+        assert_eq!(offsets, [40, 41, 42]);
+        assert_eq!(records[1].payload, Bytes::from_static(b"one"));
+        assert_eq!(records[1].publisher, Some(Bytes::from_static(b"me")));
+        assert_eq!(
+            records[1].headers.as_deref(),
+            Some(&Bytes::from_static(b"hdr"))
+        );
+        let marks: Vec<_> = records.iter().map(|record| record.mark).collect();
+        if sequenced {
+            assert_eq!(
+                marks[0],
+                RecordMark::Opens(ProducerBatch {
+                    producer_id: 9,
+                    sequence: 4,
+                    len: 3
+                })
+            );
+            assert!(matches!(marks[2], RecordMark::Piece(piece) if piece.position == 2));
+        } else {
+            assert!(marks.iter().all(|mark| *mark == RecordMark::None));
+        }
+    }
+}
+
+/// A batch entry that does not hold what its mark says is refused before
+/// it is written: a frame of it would carry offsets no member agrees on.
+#[test]
+fn a_malformed_batch_entry_is_refused() {
+    use crate::segment::frame::WriteFrame;
+
+    let mut short = batch_record(true);
+    short.payload = short.payload.slice(..short.payload.len() - 1);
+    let mut miscounted = batch_record(false);
+    if let RecordMark::Batch(batch) = &mut miscounted.mark {
+        batch.count = 4;
+    }
+    for record in [short, miscounted] {
+        let borrowed = frame_ref(&record, 3, Index::new(11), 40, false).expect("frame");
+        borrowed.check().expect_err("does not unpack");
+        frame_from_record(record, 3, Index::new(11), 40, false).expect_err("does not unpack");
+    }
+    let mut one = batch_record(false);
+    if let RecordMark::Batch(batch) = &mut one.mark {
+        batch.count = 1;
+    }
+    frame_ref(&one, 3, Index::new(11), 40, false).expect_err("a batch of one is its record");
+    let mut named = batch_record(false);
+    named.publisher = Some(Bytes::from_static(b"me"));
+    frame_ref(&named, 3, Index::new(11), 40, false).expect_err("records carry their own");
+    let mut stray = batch_record(false);
+    if let RecordMark::Batch(batch) = &mut stray.mark {
+        batch.producer_id = 9;
+    }
+    frame_ref(&stray, 3, Index::new(11), 40, false).expect_err("no producer to name");
+}

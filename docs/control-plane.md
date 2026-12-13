@@ -307,6 +307,16 @@ Once it is finalized, no broker may be downgraded to a build without the
 reservation file, since that build would rotate or reclaim a copy without
 carrying it.
 
+`raft_batch_entries` lets a Raft stream shard's leader propose a publish
+of several records as one entry (`per-shard-raft.md`, "Batch entries").
+It needs `raft_snapshot_offsets` and `raft_reform_offsets` first, and
+metadata level 63, where a member blocks a re-form plan that cannot use
+offset bounds once it is finalized. It is not in the broker's baseline, so
+a broker leaves it off until the control plane says otherwise; every
+cluster finalizes it after registration, as it does the baseline. Once it
+is finalized, no broker may be downgraded to a build that does not report
+it: that build refuses the entries and stops replicating its copies.
+
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`, `joint_fence` and `replica_election` belonged to 0.7's replication protocol. In 0.8 they are always on, there is nothing to finalize, and their names are never reused for another meaning (`crates/server/felix-common/src/fleet.rs`). The same goes for the report markers `peer_election`, `start_holders`, `fences_every_change` and `non_voting`.
 
 **Finalizing is one-way.** From then on a broker that registers without the
@@ -326,8 +336,9 @@ of no return, and a rollback after it would fail.
 
 **Every 0.8 cluster runs the baseline.** The 0.8 baseline
 (`felix_common::fleet::BASELINE`) is every implemented feature but
-`publisher_principal`, which stays the operator's, and
-`raft_written_commit`, which relaxes durability. A broker that does not
+`publisher_principal`, which stays the operator's,
+`raft_written_commit`, which relaxes durability, and `raft_batch_entries`,
+which waits for the control plane. A broker that does not
 report all of it is refused at registration with 409 `below_baseline`, so
 no serving broker can lack it and there is no older build to roll back to.
 A broker of this build uses the baseline from its own start, without
@@ -336,9 +347,9 @@ waiting for its registration's answer.
 The control plane finalizes the baseline after each registration until all
 of it is enabled, and placement does the same before a pass
 (`settle_before_first_placement`), whether the store is new, restored from
-a backup, or held shards before. A new cluster also finalizes
-`raft_written_commit` (`cluster::fleet::NEW_CLUSTER` is the baseline and
-it). A cluster is new when no broker has served it yet and every node
+a backup, or held shards before, and `raft_batch_entries` after it. A new
+cluster also finalizes `raft_written_commit` (`cluster::fleet::NEW_CLUSTER`
+is the baseline and those two). A cluster is new when no broker has served it yet and every node
 record is at node incarnation 0, which a broker leaves when it registers
 again. No broker has served it when no stream or cache shard was ever
 placed (the assignment feed has never written anything), the store was

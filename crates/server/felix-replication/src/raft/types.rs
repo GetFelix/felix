@@ -232,6 +232,18 @@ pub(crate) struct Command {
     /// rule".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) offset_rule: bool,
+    /// Set on a publish of several records proposed as one entry: how many
+    /// records `payload` packs, in a frame's record layout
+    /// (`felix_storage::segment::frame::PackedRecords`), each with its own
+    /// time, headers and publisher. Zero for an entry of one record, which
+    /// is stored as it always was. A batch entry names no publisher or
+    /// headers of its own, and its producer mark is the whole batch's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) packed: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 /// A record's place in a conditional batch: see `log::conditional`.
@@ -258,6 +270,7 @@ impl PartialEq for Command {
             written: _,
             cond,
             offset_rule,
+            packed,
         } = self;
         *timestamp_micros == other.timestamp_micros
             && *payload == other.payload
@@ -270,6 +283,7 @@ impl PartialEq for Command {
             && *headers == other.headers
             && *cond == other.cond
             && *offset_rule == other.offset_rule
+            && *packed == other.packed
     }
 }
 
@@ -315,6 +329,12 @@ impl Command {
         self.trim.is_none() && !self.group && !self.offset_rule && !self.blank_at(offset)
     }
 
+    /// The records the command holds as an entry, when it holds any: the
+    /// packed count for a batch entry, one otherwise.
+    pub(crate) fn records(&self) -> u32 {
+        self.packed.max(1)
+    }
+
     /// The offset-rule marker a leader proposes once its fleet finalized
     /// `raft_snapshot_offsets`. Its frame stores no time, so it has none.
     pub(crate) fn offset_rule_marker() -> Self {
@@ -331,6 +351,7 @@ impl Command {
             written: None,
             cond: None,
             offset_rule: true,
+            packed: 0,
         }
     }
 
@@ -348,6 +369,7 @@ impl Command {
             && self.publisher.is_none()
             && self.headers.is_none()
             && self.cond.is_none()
+            && self.packed == 0
     }
 }
 
@@ -358,6 +380,12 @@ impl fmt::Display for Command {
             None if self.commit => write!(f, "commit of {} bytes", self.payload.len()),
             None if self.group => write!(f, "group write of {} bytes", self.payload.len()),
             None if self.offset_rule => write!(f, "offset-rule marker"),
+            None if self.packed > 0 => write!(
+                f,
+                "batch of {} records in {} bytes",
+                self.packed,
+                self.payload.len()
+            ),
             None => write!(f, "record of {} bytes", self.payload.len()),
         }
     }

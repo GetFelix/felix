@@ -40,6 +40,10 @@ const MAX_PLANS: usize = 16;
 /// The feature that lets a plan start an epoch at its offset bounds.
 const OFFSETS: &str = felix_common::fleet::RAFT_REFORM_OFFSETS.name();
 
+/// The feature that lets a leader put several records in one entry, after
+/// which an offset can be far above its entry's index.
+const BATCHES: &str = felix_common::fleet::RAFT_BATCH_ENTRIES.name();
+
 /// Most surveys or reports in one request.
 pub(crate) const MAX_BATCH: usize = 1024;
 
@@ -57,6 +61,9 @@ impl ReformPlans {
     /// Start a plan over `shards`, the Raft shards in scope. `offsets` says
     /// the fleet finalized `raft_reform_offsets`; a shard then plans in
     /// offsets only if every broker it asks answers that it has the feature.
+    /// `batches` says the fleet finalized `raft_batch_entries`; a shard that
+    /// cannot plan in offsets is then blocked rather than planned by index.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
         &self,
         scope: ReformScope,
@@ -64,6 +71,7 @@ impl ReformPlans {
         shards: &[ShardAssignment],
         dead: &BTreeSet<String>,
         offsets: bool,
+        batches: bool,
         now: Instant,
     ) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -77,7 +85,7 @@ impl ReformPlans {
         });
         let shards = shards
             .iter()
-            .map(|s| ShardSurvey::new(s, dead, restore.as_ref(), offsets, now))
+            .map(|s| ShardSurvey::new(s, dead, restore.as_ref(), offsets, batches, now))
             .collect();
         let mut plans = self.plans.lock();
         if plans.len() >= MAX_PLANS {
@@ -457,6 +465,9 @@ struct ShardSurvey {
     asked_brokers: BTreeSet<String>,
     /// The fleet finalized `raft_reform_offsets` when the plan was made.
     offsets_finalized: bool,
+    /// The fleet finalized `raft_batch_entries` when the plan was made, so
+    /// the shard's log may hold offsets far above their indexes.
+    batches_finalized: bool,
     /// Brokers whose answer this round says they have
     /// `raft_reform_offsets`.
     offsets_from: BTreeSet<String>,
@@ -474,6 +485,7 @@ impl ShardSurvey {
         dead: &BTreeSet<String>,
         restore: Option<&PlannedRestore>,
         offsets: bool,
+        batches: bool,
         now: Instant,
     ) -> Self {
         let asked_brokers: BTreeSet<String> = shard
@@ -510,6 +522,7 @@ impl ShardSurvey {
             record,
             asked_brokers,
             offsets_finalized: offsets,
+            batches_finalized: batches,
             offsets_from: BTreeSet::new(),
             round: 1,
             probes,
@@ -524,13 +537,29 @@ impl ShardSurvey {
     /// `raft_reform_offsets` and every asked broker answered, in `answered`,
     /// that its running build has it. Finalizing skips a broker that is
     /// down, and one rolled back to an older build after it can still
-    /// answer and would start the epoch from its first index.
+    /// answer and would start the epoch from its first index. `None` too
+    /// when batch entries are finalized and the record could not be in
+    /// offsets: see [`Self::index_plan_refused`].
     fn planned_record(&self, answered: &BTreeSet<String>) -> Option<GroupRecord<String>> {
         let record = self.record.as_ref()?;
+        let offsets = self.offsets_finalized && self.asked_brokers.is_subset(answered);
+        if self.batches_finalized && !offsets {
+            return None;
+        }
         Some(GroupRecord {
-            offsets: self.offsets_finalized && self.asked_brokers.is_subset(answered),
+            offsets,
             ..record.clone()
         })
+    }
+
+    /// Once a leader may put many records in one entry, an offset can sit
+    /// far above its index, so an epoch whose first offset is its first
+    /// index could give out offsets the base already did. Such a plan is
+    /// not made.
+    fn index_plan_refused(&self, answered: &BTreeSet<String>) -> bool {
+        self.record.is_some()
+            && self.batches_finalized
+            && !(self.offsets_finalized && self.asked_brokers.is_subset(answered))
     }
 
     /// Plan once every asked broker answered, or the round timed out.
@@ -547,6 +576,14 @@ impl ShardSurvey {
             .iter()
             .all(|b| self.reports.contains_key(b));
         if !all && now.duration_since(self.started) < ROUND_TIMEOUT {
+            return;
+        }
+        if self.index_plan_refused(&self.offsets_from) {
+            self.outcome = Some(SurveyStep::Blocked(
+                "the fleet finalized raft_batch_entries, and a broker asked did not answer \
+                 that it plans re-forms in offsets, so no first offset is safe to plan"
+                    .to_string(),
+            ));
             return;
         }
         let Some(record) = self.planned_record(&self.offsets_from) else {
@@ -668,9 +705,10 @@ pub(crate) async fn answer(
             // that checks it again never finds it withdrawn. Which brokers
             // have the feature comes from their answers
             // ([`ShardSurvey::planned_record`]).
-            let offsets = store.enabled_fleet_features().await?.contains(OFFSETS);
+            let enabled = store.enabled_fleet_features().await?;
+            let (offsets, batches) = (enabled.contains(OFFSETS), enabled.contains(BATCHES));
             ReformReply::Created {
-                plan_id: plans.create(scope, restore, &shards, &dead, offsets, now),
+                plan_id: plans.create(scope, restore, &shards, &dead, offsets, batches, now),
             }
         }
         ReformRequest::View { plan_id } => ReformReply::Plan {

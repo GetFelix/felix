@@ -35,6 +35,16 @@ broker logs the first such run once per log. A run that holds both a removal and
 serious reason; the split across two batches described below is not built. Cache watch
 changes carry no skip count to attach a reason to, so they gain none here: a
 watch's offsets are sparse by design, and a count on its changes is not built.
+Step 7 is built: once the fleet finalizes `raft_batch_entries` (metadata
+level 63, after `raft_snapshot_offsets` and `raft_reform_offsets`) a stream
+shard's leader proposes a plain, conditional or idempotent publish of
+several records as one entry, a data frame of those records on disk, and
+dedupe holds the batch whole. Apply takes both shapes whatever the gate
+says. A batch of one, a Kafka producer's records and the rest of a batch
+cut as pieces still go as an entry per record, so the piece machinery stays
+until step 8. Once the feature is finalized the control plane blocks a
+re-form plan that cannot use offset bounds. `FelixRaftIdempotent` has the
+whole-batch entry (`WholeFrom`); `FelixRaftBatch` still models pieces only.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
