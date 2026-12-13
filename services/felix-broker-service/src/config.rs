@@ -27,6 +27,7 @@ pub use limits::{LimitsConfig, TenantQuota};
 pub use membership::MembershipConfig;
 #[cfg(test)]
 pub(crate) use membership::cluster_features;
+pub(crate) use membership::reported_features;
 pub use mqtt::{MqttListenerConfig, MqttWsConfig};
 pub use subscriber::{SubStreamMode, SubscriberLaneShard};
 pub use tls::{ClientTlsConfig, ClientTlsFiles, ControlPlaneClientCert};

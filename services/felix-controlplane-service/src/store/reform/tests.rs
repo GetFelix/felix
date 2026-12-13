@@ -117,6 +117,7 @@ pub(crate) fn answer(survey: &ReformSurvey, current: WireCopy) -> ReformAnswer {
         round: survey.round,
         key: survey.key.clone(),
         report: report(current),
+        features: BTreeSet::new(),
     }
 }
 
@@ -156,7 +157,7 @@ fn every_broker_readable_plans_an_unmarked_reform() {
         None,
         &[shard()],
         &BTreeSet::new(),
-        None,
+        false,
         now,
     );
     assert_eq!(plans.view(&id, now).unwrap().state, "surveying");
@@ -190,7 +191,7 @@ fn a_lost_majority_is_marked_and_names_what_may_be_lost() {
         None,
         &[shard()],
         &BTreeSet::new(),
-        None,
+        false,
         now,
     );
     survey(&plans, now, |node, probes| match node {
@@ -221,7 +222,7 @@ fn an_answer_for_another_round_or_broker_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
-        None,
+        false,
         now,
     );
     let first = plans.surveys_for("a", now).remove(0);
@@ -265,7 +266,7 @@ fn a_broker_that_never_answers_blocks_its_shard() {
         None,
         &[shard()],
         &BTreeSet::new(),
-        None,
+        false,
         now,
     );
     for node in ["a", "b"] {
@@ -295,7 +296,7 @@ fn a_report_of_another_version_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
-        None,
+        false,
         now,
     );
     let survey = plans.surveys_for("a", now).remove(0);
@@ -315,7 +316,7 @@ fn another_member_has_no_plan() {
         None,
         &[shard()],
         &BTreeSet::new(),
-        None,
+        false,
         now,
     );
     let next = ReformPlans::default();
@@ -349,7 +350,7 @@ fn a_raft_cache_shard_is_planned_like_a_stream_shard() {
         None,
         &picked,
         &BTreeSet::new(),
-        None,
+        false,
         now,
     );
     let asked = survey(&plans, now, |_, probes| {
@@ -362,31 +363,44 @@ fn a_raft_cache_shard_is_planned_like_a_stream_shard() {
     assert_eq!(shard.plan.as_ref().unwrap().voters.len(), 3);
 }
 
-/// Finalizing skips a broker that is down, which may still run a build that
-/// starts an epoch from its first index. The plan takes its first offset
-/// from the offset bounds only when every broker it asks reports the
-/// feature; a broker declared dead is not asked.
+/// Finalizing skips a broker that is down, and one rolled back after it
+/// still answers surveys. A shard plans in offsets only when the fleet
+/// finalized `raft_reform_offsets` and every broker it asks answered that it
+/// has the feature; a broker declared dead is not asked.
 #[test]
-fn a_plan_uses_offset_bounds_only_when_every_asked_broker_reports_them() {
-    let offsets = |reporting: Option<&[&str]>, dead: &[&str]| {
+fn a_plan_uses_offset_bounds_only_when_every_asked_answer_has_them() {
+    let offsets = |finalized: bool, having: &[&str], dead: &[&str]| {
         let plans = ReformPlans::default();
-        let reporting = reporting.map(set);
+        let now = Instant::now();
         plans.create(
             ReformScope::Cluster,
             None,
             &[shard()],
             &set(dead),
-            reporting.as_ref(),
-            Instant::now(),
+            finalized,
+            now,
         );
+        for node in ["a", "b", "c"] {
+            for survey in plans.surveys_for(node, now) {
+                let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+                if having.contains(&node) {
+                    answer.features = set(&[OFFSETS]);
+                }
+                plans.record(node, vec![answer], now);
+            }
+        }
         let all = plans.plans.lock();
-        all[0].shards[0].record.as_ref().unwrap().offsets
+        let shard = &all[0].shards[0];
+        shard
+            .planned_record(&shard.offsets_from)
+            .expect("record")
+            .offsets
     };
-    assert!(!offsets(None, &[]), "not finalized");
-    assert!(offsets(Some(&["a", "b", "c"]), &[]));
+    assert!(!offsets(false, &["a", "b", "c"], &[]), "not finalized");
+    assert!(offsets(true, &["a", "b", "c"], &[]));
     assert!(
-        !offsets(Some(&["a", "b"]), &[]),
-        "c does not report raft_reform_offsets"
+        !offsets(true, &["a", "b"], &[]),
+        "c's answer lacks raft_reform_offsets"
     );
-    assert!(offsets(Some(&["a", "b"]), &["c"]), "c is declared dead");
+    assert!(offsets(true, &["a", "b"], &["c"]), "c is declared dead");
 }
