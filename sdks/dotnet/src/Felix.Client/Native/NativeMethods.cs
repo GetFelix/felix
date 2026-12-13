@@ -117,6 +117,8 @@ internal unsafe struct NativeWatchItem
     public ulong ExpiresAtMillis;
     public byte HasResumeFrom;
     public ulong ResumeFrom;
+    public ulong SkippedBefore;
+    public byte SkippedReason;
 }
 
 /// <summary><c>FelixCommitOp</c>; the pointers are owned by <see cref="NativeCommitOps"/>.</summary>

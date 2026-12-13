@@ -1189,7 +1189,7 @@ A `FelixWatchItem` is borrowed for the callback, and its `kind` says what it is:
 
 | Kind | Meaning |
 | --- | --- |
-| `FELIX_WATCH_CHANGE` | a put or delete; a deleted key has `has_value` false, and `expires_at_millis` is zero for never |
+| `FELIX_WATCH_CHANGE` | a put or delete; a deleted key has `has_value` false, and `expires_at_millis` is zero for never. `skipped_before` and `skipped_reason` (a `FELIX_SKIP_*` code) are reserved for offsets the broker passes over, and are 0 and `FELIX_SKIP_REMOVED` today |
 | `FELIX_WATCH_LAGGED` | the broker ended the watch; `resume_from` is where a new one continues |
 | `FELIX_WATCH_SHARD_MOVED` | the shard moved; followed automatically |
 | `FELIX_WATCH_STATE_COMPLETE` | every shard's stored state is delivered (sharded retained watch only) |

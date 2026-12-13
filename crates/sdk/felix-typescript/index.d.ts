@@ -120,6 +120,10 @@ export interface CacheChange {
   /** This change's cache-log offset. Re-watch from `offset + 1n` to resume. */
   offset: bigint;
   expiresAtMillis: bigint;
+  /** How many offsets directly below this change the broker passed over because they hold nothing. */
+  skippedBefore: bigint;
+  /** Why those offsets hold nothing, as for `Event.skipReason`. */
+  skipReason: SkipReason;
 }
 
 /**

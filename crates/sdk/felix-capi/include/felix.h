@@ -261,6 +261,11 @@ typedef void (*FelixCacheWatchCallback)(void *user_data,
 // What a watch read delivered.
 typedef int32_t FelixWatchItemKind;
 
+// Why offsets a reader passed over hold nothing it will be given: one of
+// the `FELIX_SKIP_*` codes. A `uint8_t` rather than a C enum, so a code a
+// later library adds cannot be undefined behaviour in a caller.
+typedef uint8_t FelixSkipReason;
+
 // One item of a watch.
 //
 // Everything in it is valid only while the callback runs. `key` is
@@ -290,6 +295,15 @@ typedef struct FelixWatchItem {
   // Whether `resume_from` holds an offset.
   bool has_resume_from;
   uint64_t resume_from;
+  // For `FELIX_WATCH_CHANGE`: how many offsets directly below this change
+  // the broker passed over because they hold nothing to deliver. Reserved:
+  // always 0 today, as the broker never passes over a hole in a cache
+  // watch.
+  uint64_t skipped_before;
+  // Why the `skipped_before` offsets hold nothing: a `FELIX_SKIP_*` code,
+  // `FELIX_SKIP_REMOVED` when nothing was skipped. Last, so the fields
+  // before it keep their offsets.
+  FelixSkipReason skipped_reason;
 } FelixWatchItem;
 
 // Called once when `felix_cache_watch_next` finishes. On `FELIX_STATUS_OK`,
@@ -565,11 +579,6 @@ typedef struct FelixCursorError {
   const uint8_t *trim_headers;
   size_t trim_headers_len;
 } FelixCursorError;
-
-// Why offsets a reader passed over hold nothing it will be given: one of
-// the `FELIX_SKIP_*` codes. A `uint8_t` rather than a C enum, so a code a
-// later library adds cannot be undefined behaviour in a caller.
-typedef uint8_t FelixSkipReason;
 
 // One record handed to a consumer by `felix_client_group_poll`.
 typedef struct FelixGroupRecord {

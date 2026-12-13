@@ -58,3 +58,17 @@ async fn a_watch_registered_after_its_shard_stopped_serving_is_let_go() {
 }
 
 mod raft;
+
+#[test]
+fn a_watch_skip_goes_only_to_a_client_that_offered_it() {
+    assert_eq!(
+        cache_skip(false, 5, SkipReason::Removed),
+        (0, None),
+        "a client without the flag gets the frame it always got"
+    );
+    assert_eq!(
+        cache_skip(true, 5, SkipReason::Removed),
+        (5, Some(SkipReason::Removed))
+    );
+    assert_eq!(cache_skip(true, 0, SkipReason::Removed), (0, None));
+}

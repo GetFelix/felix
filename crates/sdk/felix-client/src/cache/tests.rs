@@ -227,3 +227,34 @@ async fn cache_worker_keeps_its_stream_after_a_refusal() -> Result<()> {
     assert_eq!(server_task.await.context("server task join")??, 2);
     Ok(())
 }
+
+fn cache_event(skipped_before: u64, skipped_reason: Option<felix_wire::SkipReason>) -> Message {
+    Message::CacheEvent {
+        key: "k".into(),
+        value: None,
+        offset: 9,
+        expires_at_millis: 0,
+        skipped_before,
+        skipped_reason,
+    }
+}
+
+/// A change the broker marked as skipping offsets surfaces the count and the
+/// reason; one it did not reads as no skip.
+#[test]
+fn a_cache_change_carries_the_skip_the_broker_reported() {
+    use felix_wire::SkipReason;
+    let skipped = super::watch::change_of(cache_event(4, Some(SkipReason::LostInReform)));
+    assert_eq!(
+        (skipped.skipped_before, skipped.skip_reason),
+        (4, SkipReason::LostInReform)
+    );
+    // The frame an old broker sends has neither field.
+    let legacy = r#"{"type":"cache_event","key":"k","offset":9}"#;
+    let frame: Message = serde_json::from_str(legacy).expect("legacy frame");
+    let plain = super::watch::change_of(frame);
+    assert_eq!(
+        (plain.skipped_before, plain.skip_reason),
+        (0, SkipReason::Removed)
+    );
+}

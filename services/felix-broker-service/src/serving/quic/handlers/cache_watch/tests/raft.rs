@@ -216,6 +216,7 @@ async fn open_watch(
             from_offset,
             retained,
             subscription_id: Some(7),
+            skips: false,
         },
         peer_features,
         owner,

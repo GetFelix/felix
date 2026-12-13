@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use felix_broker::{Broker, CacheWatchFilter, CacheWatchSubscription};
-use felix_wire::Message;
+use felix_wire::{Message, SkipReason};
 use tokio::sync::mpsc;
 
 use super::publish::{Outgoing, PublishContext, send_outgoing_critical};
@@ -84,6 +84,8 @@ pub(crate) struct WatchRequest {
     pub(crate) from_offset: Option<u64>,
     pub(crate) retained: bool,
     pub(crate) subscription_id: Option<u64>,
+    /// The client offered `FLAG_EVENT_BATCH_SKIPPED`, so changes may carry a skip.
+    pub(crate) skips: bool,
 }
 
 /// Handle a `CacheWatch` from the control-stream loop.
@@ -99,6 +101,7 @@ pub(crate) async fn handle_cache_watch_message(
     peer_features: u32,
     owner: Option<&crate::serving::auth::AuthContext>,
 ) -> Result<bool> {
+    let skips = request.skips;
     // Exactly one of key/prefix. Refused rather than guessed at: "both" has
     // two defensible readings and a client relying on either would silently
     // get the other.
@@ -500,9 +503,9 @@ pub(crate) async fn handle_cache_watch_message(
         // A Raft shard replays its recent changes, or nothing when the
         // resume is at or past its edge.
         (CatchUp::Replay, _) => {
-            write_raft_changes(&mut event_send, replayed.unwrap_or_default()).await
+            write_raft_changes(&mut event_send, replayed.unwrap_or_default(), skips).await
         }
-        (CatchUp::Snapshot, Some(entries)) => write_snapshot(&mut event_send, entries).await,
+        (CatchUp::Snapshot, Some(entries)) => write_snapshot(&mut event_send, entries, skips).await,
         _ => Ok(()),
     };
     if let Err(err) = catch_up_result {
@@ -526,7 +529,16 @@ pub(crate) async fn handle_cache_watch_message(
         )
     });
     tokio::spawn(async move {
-        run_watch_delivery(watch, event_send, tail, subscriptions, shard_moved, revoked).await;
+        run_watch_delivery(
+            watch,
+            event_send,
+            tail,
+            subscriptions,
+            shard_moved,
+            revoked,
+            skips,
+        )
+        .await;
         if let Some((engine, key)) = raft_ended {
             raft_watch_ended(&engine, &key);
         }
@@ -591,6 +603,18 @@ async fn raft_replay(
     }
 }
 
+/// The skip a `cache_event` carries. Only a client that offered
+/// `FLAG_EVENT_BATCH_SKIPPED` gets one. The broker never passes over a hole in
+/// a watch today (a resume below what a member kept is resnapshotted), so every
+/// caller reports `0` and the fields stay off the frame.
+fn cache_skip(skips: bool, before: u64, reason: SkipReason) -> (u64, Option<SkipReason>) {
+    if skips && before > 0 {
+        (before, Some(reason))
+    } else {
+        (0, None)
+    }
+}
+
 /// Tell `key`'s Raft member here that a watch of it ended.
 fn raft_watch_ended(engine: &crate::shards::routing::StreamEngine, key: &crate::shards::ShardKey) {
     if let Some(raft) = engine.raft(key) {
@@ -611,8 +635,10 @@ struct RaftReplay {
 async fn write_raft_changes(
     event_send: &mut quinn::SendStream,
     changes: Vec<RaftChange>,
+    skips: bool,
 ) -> Result<()> {
     for change in changes {
+        let (skipped_before, skipped_reason) = cache_skip(skips, 0, SkipReason::Removed);
         write_message(
             event_send,
             Message::CacheEvent {
@@ -620,6 +646,8 @@ async fn write_raft_changes(
                 value: change.value,
                 offset: change.offset,
                 expires_at_millis: change.expires_at_millis,
+                skipped_before,
+                skipped_reason,
             },
         )
         .await?;
@@ -687,8 +715,10 @@ async fn raft_never_reaches(
 async fn write_snapshot(
     event_send: &mut quinn::SendStream,
     entries: Vec<felix_storage::CacheSnapshotEntry>,
+    skips: bool,
 ) -> Result<()> {
     for entry in entries {
+        let (skipped_before, skipped_reason) = cache_skip(skips, 0, SkipReason::Removed);
         write_message(
             event_send,
             Message::CacheEvent {
@@ -696,6 +726,8 @@ async fn write_snapshot(
                 value: Some(entry.value),
                 offset: entry.offset,
                 expires_at_millis: entry.expires_at_millis,
+                skipped_before,
+                skipped_reason,
             },
         )
         .await?;
@@ -715,6 +747,7 @@ async fn run_watch_delivery(
     // The credential the watch was opened with, and the last frame to send
     // when it is revoked.
     revoked: Option<(crate::serving::revocation::Revocable, Message)>,
+    skips: bool,
 ) {
     let (revocable, mut revoked_message) = revoked.unzip();
     let mut revocation = Box::pin(async move {
@@ -742,11 +775,14 @@ async fn run_watch_delivery(
                     // to detect.
                     continue;
                 }
+                let (skipped_before, skipped_reason) = cache_skip(skips, 0, SkipReason::Removed);
                 let message = Message::CacheEvent {
                     key: event.key,
                     value: event.value,
                     offset: event.offset,
                     expires_at_millis: event.expires_at_millis,
+                    skipped_before,
+                    skipped_reason,
                 };
                 if let Err(err) = write_message(&mut event_send, message).await {
                     tracing::debug!(error = %err, "cache watch client went away");

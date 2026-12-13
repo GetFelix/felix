@@ -6,6 +6,8 @@ fn change(value: Option<&[u8]>) -> CacheChange {
         value: value.map(bytes::Bytes::copy_from_slice),
         offset: 12,
         expires_at_millis: 0,
+        skipped_before: 0,
+        skip_reason: Default::default(),
     }
 }
 
