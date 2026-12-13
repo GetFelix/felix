@@ -798,6 +798,8 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
     // Whatever the rule, the skip count covers exactly the gap.
     let blanks = offset - last_record_tail;
     assert_eq!(event.skipped_before, blanks);
+    // The reason crossed the wire: generation starts are removals, not a loss.
+    assert_eq!(event.skip_reason, felix_client::SkipReason::Removed);
     let previous = latest.start_offset().expect("start") - 1;
     assert_eq!(
         offset - previous - 1 - event.skipped_before,

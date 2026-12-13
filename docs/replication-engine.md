@@ -168,7 +168,7 @@ reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:340` `read_bound`,
-`serving/group_ops.rs:282` `confirm_read_leader` and `:436` `confirm_read_leader`, `serving/commit_ops.rs:475` `confirm_read_leader`,
+`serving/group_ops.rs:283` `confirm_read_leader` and `:437` `confirm_read_leader`, `serving/commit_ops.rs:475` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:675` `confirm_read`.
 
 ## The interface
@@ -1152,7 +1152,7 @@ cannot be missed at one site. Set changes are rare, so the bytes and skipped
 offsets do not show in any A/B cell.
 
 Drop detection stays exact. A delivered batch's `skipped_before`
-(`crates/server/felix-broker/src/stream/delivery.rs:38` `skipped_before`) counts offsets that
+(`crates/server/felix-broker/src/stream/delivery.rs:46` `skipped_before`) counts offsets that
 hold no event. A membership record is one of those, so a client using event
 offsets still reads any other jump as a drop. A client without event offsets
 (`0x0800`) sees a gap there, as it already does at a generation-start record

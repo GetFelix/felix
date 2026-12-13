@@ -74,6 +74,19 @@ fn an_epoch_starts_past_its_base_and_reopens_the_same() {
     assert!(segment_files(dir.path()).contains(&1), "the base stays");
 }
 
+/// The offsets between the base's end and the epoch's first entry are the
+/// re-form's gap, and only those.
+#[test]
+fn a_run_crosses_the_reform_gap_only_where_it_overlaps_it() {
+    let dir = new_dir();
+    let log = started(dir.path());
+    assert!(log.crosses_reform_gap(BASE_END + 1..20));
+    assert!(log.crosses_reform_gap(5..BASE_END + 2));
+    assert!(log.crosses_reform_gap(19..21));
+    assert!(!log.crosses_reform_gap(0..BASE_END + 1));
+    assert!(!log.crosses_reform_gap(20..25));
+}
+
 #[test]
 fn a_jump_no_epoch_names_fails_the_open() {
     let dir = new_dir();

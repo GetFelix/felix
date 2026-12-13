@@ -32,14 +32,15 @@ public class GroupTests
         Assert.Equal(72, (int)Marshal.OffsetOf<NativeConnectOptions>(nameof(NativeConnectOptions.ClientCertFile)));
         Assert.Equal(80, (int)Marshal.OffsetOf<NativeConnectOptions>(nameof(NativeConnectOptions.ClientKeyFile)));
         Assert.Equal(88, (int)Marshal.OffsetOf<NativeConnectOptions>(nameof(NativeConnectOptions.DisableRecordHeaders)));
-        Assert.Equal(72, sizeof(NativeGroupRecord));
+        Assert.Equal(80, sizeof(NativeGroupRecord));
         Assert.Equal(8, (int)Marshal.OffsetOf<NativeGroupRecord>(nameof(NativeGroupRecord.Attempts)));
         Assert.Equal(16, (int)Marshal.OffsetOf<NativeGroupRecord>(nameof(NativeGroupRecord.SkippedBefore)));
         Assert.Equal(24, (int)Marshal.OffsetOf<NativeGroupRecord>(nameof(NativeGroupRecord.Payload)));
         Assert.Equal(40, (int)Marshal.OffsetOf<NativeGroupRecord>(nameof(NativeGroupRecord.Publisher)));
         Assert.Equal(56, (int)Marshal.OffsetOf<NativeGroupRecord>(nameof(NativeGroupRecord.HasTimestamp)));
         Assert.Equal(64, (int)Marshal.OffsetOf<NativeGroupRecord>(nameof(NativeGroupRecord.TimestampMicros)));
-        Assert.Equal(80, sizeof(NativeShardedGroupRecord));
+        Assert.Equal(72, (int)Marshal.OffsetOf<NativeGroupRecord>(nameof(NativeGroupRecord.SkippedReason)));
+        Assert.Equal(88, sizeof(NativeShardedGroupRecord));
         Assert.Equal(8, (int)Marshal.OffsetOf<NativeShardedGroupRecord>(nameof(NativeShardedGroupRecord.Record)));
         Assert.Equal(48, sizeof(NativeGroupInfo));
         Assert.Equal(8, (int)Marshal.OffsetOf<NativeGroupInfo>(nameof(NativeGroupInfo.Committed)));
@@ -65,6 +66,7 @@ public class GroupTests
                 PublisherLen = (nuint)publisher.Length,
                 HasTimestamp = 1,
                 TimestampMicros = 1_700_000_000_500_000,
+                SkippedReason = 2,
             };
             var record = Callbacks.CopyRecord(&native, 3);
             payload[0] = (byte)'X';
@@ -73,6 +75,7 @@ public class GroupTests
             Assert.Equal(41, record.Offset);
             Assert.Equal(2u, record.Attempts);
             Assert.Equal(3, record.SkippedBefore);
+            Assert.Equal(SkipReason.SkippedByReform, record.SkippedReason);
             Assert.Equal("job", Encoding.UTF8.GetString(record.Payload.Span));
             Assert.Equal("tenant/alice", record.Publisher);
             Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_500), record.Timestamp);
@@ -88,6 +91,7 @@ public class GroupTests
         Assert.Null(record.Publisher);
         Assert.Null(record.TimestampMicros);
         Assert.Null(record.Timestamp);
+        Assert.Equal(SkipReason.Removed, record.SkippedReason);
     }
 
     [Fact]

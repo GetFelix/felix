@@ -352,6 +352,8 @@ class Event:
     payload: bytes
     offset: int | None
     skipped_before: int
+    skip_reason: str
+    """Why the ``skipped_before`` offsets hold no event: ``"removed"``, ``"lost_in_reform"``, ``"skipped_by_reform"`` or ``"unknown"``."""
     publisher: str | None
     """Who published the record; needs ``publishers=True``."""
     timestamp_micros: int | None
@@ -400,6 +402,8 @@ class GroupRecord:
     attempts: int
     skipped_before: int
     """Offsets directly below this one settled without delivery; such a hole will not fill."""
+    skipped_reason: str
+    """Why those offsets hold nothing, as for ``Event.skip_reason``."""
     publisher: str | None
     """Who published the record; needs ``publishers=True``."""
     timestamp_micros: int | None

@@ -131,7 +131,8 @@ internal static unsafe partial class Callbacks
             unchecked((long)record->SkippedBefore),
             payload,
             publisher,
-            record->HasTimestamp != 0 ? unchecked((long)record->TimestampMicros) : null);
+            record->HasTimestamp != 0 ? unchecked((long)record->TimestampMicros) : null,
+            (SkipReason)record->SkippedReason);
     }
 
     private static GroupRecord[] CopyRecords(NativeGroupRecord* records, nuint count)

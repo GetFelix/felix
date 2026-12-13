@@ -404,6 +404,7 @@ impl GroupReader {
                             payload: record.payload,
                             attempts,
                             skipped_before,
+                            skipped_reason: log.skip_reason(offset - skipped_before..offset),
                             publisher: record.publisher,
                             timestamp_micros: record.timestamp_micros,
                             term: None,
@@ -1250,6 +1251,8 @@ pub struct Claimed {
     /// before the group reached them. A gap with this count is not a record
     /// still to come.
     pub skipped_before: u64,
+    /// Why those offsets were settled without being delivered.
+    pub skipped_reason: felix_wire::SkipReason,
     /// The principal that published the record, when the log stored one.
     pub publisher: Option<bytes::Bytes>,
     /// When the record was appended, in microseconds since the Unix epoch.

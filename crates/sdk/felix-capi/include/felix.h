@@ -566,6 +566,11 @@ typedef struct FelixCursorError {
   size_t trim_headers_len;
 } FelixCursorError;
 
+// Why offsets a reader passed over hold nothing it will be given: one of
+// the `FELIX_SKIP_*` codes. A `uint8_t` rather than a C enum, so a code a
+// later library adds cannot be undefined behaviour in a caller.
+typedef uint8_t FelixSkipReason;
+
 // One record handed to a consumer by `felix_client_group_poll`.
 typedef struct FelixGroupRecord {
   // The offset to pass to ack, nack, extend and the other settles.
@@ -593,6 +598,10 @@ typedef struct FelixGroupRecord {
   // When the broker appended the record, in microseconds since the Unix
   // epoch, by the clock of the broker that led the shard.
   uint64_t timestamp_micros;
+  // Why the `skipped_before` offsets hold nothing: a `FELIX_SKIP_*` code,
+  // `FELIX_SKIP_REMOVED` when nothing was skipped. Last, so the fields
+  // before it keep their offsets.
+  FelixSkipReason skipped_reason;
 } FelixGroupRecord;
 
 // Called once when `felix_client_group_poll` finishes.
@@ -1011,6 +1020,21 @@ typedef void (*FelixTrimCallback)(void *user_data,
 
 // Remove a key from the stream's state. Reads `stream` and `key`.
 #define FELIX_COMMIT_DELETE 3
+
+// Retention or a trim removed them, or they held records the broker never
+// delivers. Nothing a publisher was told is stored went missing.
+#define FELIX_SKIP_REMOVED 0
+
+// A re-form lost acknowledged records there.
+#define FELIX_SKIP_LOST_IN_REFORM 1
+
+// A re-form started past them. The broker cannot tell whether any held a
+// record, so they are not known to be empty.
+#define FELIX_SKIP_SKIPPED_BY_REFORM 2
+
+// A reason a newer broker sent that this library does not know. The gap is
+// real; only its cause is unnamed.
+#define FELIX_SKIP_UNKNOWN 255
 
 // Fire and forget: complete once the record is sent.
 #define FELIX_ACK_NONE 0
@@ -1937,6 +1961,14 @@ FelixStatus felix_event_offset(const struct FelixEvent *event,
 //
 // `event` is a live event, and `out_skipped` is writable.
 FelixStatus felix_event_skipped_before(const struct FelixEvent *event, uint64_t *out_skipped);
+
+// Why the `felix_event_skipped_before` offsets hold no event: a
+// `FELIX_SKIP_*` code. `FELIX_SKIP_REMOVED` when nothing was skipped.
+//
+// # Safety
+//
+// `event` is a live event, and `out_reason` is writable.
+FelixStatus felix_event_skip_reason(const struct FelixEvent *event, FelixSkipReason *out_reason);
 
 // The principal that published the record, as UTF-8 bytes that are not NUL
 // terminated.

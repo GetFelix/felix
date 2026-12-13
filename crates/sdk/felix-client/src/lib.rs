@@ -108,5 +108,5 @@ pub use felix_wire::{
     CursorErrorReason, ErrorCode, ErrorDetail, GroupClaims, GroupRecord, InspectedAssignment,
     InspectedFence, InspectedLease, InspectedRaft, InspectedReplica, InspectedSubscription,
     PublishRefusalReason, RecordHeaders, RetryClass, ShardInspection, ShardKind, ShardOwner,
-    StartPosition, StreamRecord, SubscriptionCursor, SubscriptionFilter,
+    SkipReason, StartPosition, StreamRecord, SubscriptionCursor, SubscriptionFilter,
 };

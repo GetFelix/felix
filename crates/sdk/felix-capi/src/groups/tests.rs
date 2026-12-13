@@ -40,6 +40,26 @@ fn a_claim_is_the_offset_and_the_attempt_count() {
     assert_eq!(record.skipped_before, 0);
 }
 
+/// A record's skip reason reaches C as its code, and a record that skipped
+/// nothing reads as removed.
+#[test]
+fn a_record_row_carries_its_skip_reason() {
+    let skipped = GroupRecord {
+        skipped_before: 4,
+        skipped_reason: Some(felix_client::SkipReason::LostInReform),
+        ..claim(9, 1)
+    };
+    let row = record_row(&skipped);
+    assert_eq!(
+        (row.skipped_before, row.skipped_reason),
+        (4, crate::event::FELIX_SKIP_LOST_IN_REFORM)
+    );
+    assert_eq!(
+        record_row(&claim(9, 1)).skipped_reason,
+        crate::event::FELIX_SKIP_REMOVED
+    );
+}
+
 #[test]
 fn durations_saturate_instead_of_wrapping() {
     assert_eq!(millis(Duration::from_millis(1500)), 1500);

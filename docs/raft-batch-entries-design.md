@@ -13,6 +13,19 @@ the highest one (`raft_floor.next_offset`, metadata level 60).
 `raft-reserved` and `raft-epoch` are at version 2 with their offsets, and a
 re-form records its base's first offset (still its first index) and lost
 range end (metadata level 61). No bound reads an offset yet.
+
+Step 6's wire is built: the `u8 skip_reason` in the 0.8 event batch layout
+and `skipped_reason` on group records, surfaced by every client. The broker
+reports a run that overlaps a re-form's gap (the frame log's
+`[base next offset, epoch first offset)`) as skipped by re-form, and every
+other run as removed. It never sends lost in re-form yet: a member knows its
+epochs' first offsets but not the control plane's `offset_floor`, so it
+cannot tell where the lost range ends. The epoch record now stores that end;
+once the broker reads it, it reports `[base next offset, lost range end)` as
+lost in re-form and the rest of the jump as skipped. A run that holds both a removal and a re-form gap carries the more
+serious reason; the split across two batches described below is not built. Cache watch
+changes carry no skip count to attach a reason to, so they gain none here: a
+watch's offsets are sparse by design, and a count on its changes is not built.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
