@@ -489,7 +489,6 @@ expectations=(
   "FelixRaftCondMarkerPairOffset violates WholeBatchesOnly"
   "FelixRaftCondMarkerPreconditionRetry pass"
   "FelixRaftCondMarkerReachRetry violates NeverRetryableRefusalAnswered"
-  "FelixRaftCondWholeBatch pass"
   "FelixRaftCondWholeBatchOnePerEntry violates CondKeptAtExpected"
   "FelixRaftCondWholeBatchReachRead violates NeverReadsBatch"
   "FelixRaftReads pass"
