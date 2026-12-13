@@ -21,6 +21,7 @@ fn copy(name: &str, terms: &[u64], committed: Option<u64>, vote: Option<u64>) ->
             term: *term,
             index: Index::new(terms.len() as u64 - 1),
         }),
+        next_offset: None,
         purged: None,
         committed,
         vote,
@@ -33,6 +34,7 @@ fn copy(name: &str, terms: &[u64], committed: Option<u64>, vote: Option<u64>) ->
             .enumerate()
             .map(|(index, term)| (index as u64, Some(*term)))
             .collect(),
+        ends: BTreeMap::new(),
     }
 }
 
@@ -1587,4 +1589,62 @@ fn the_first_offset_is_the_highest_offset_bound() {
     let planned = plan(&rec, vec![("a", report(a, vec![]))]);
     assert_eq!(planned.first_offset, 900, "the floor's next offset");
     assert_eq!(planned.lost_end, Some(900));
+}
+
+/// A copy past the offset-rule marker, whose blanks left its next offset
+/// at 60 by index 100, reports that offset with the survey.
+fn marked_copy() -> CopyRead {
+    let mut a = copy("a", &[1; 100], Some(99), Some(1));
+    a.next_offset = Some(60);
+    a.ends.insert(99, 60);
+    a
+}
+
+/// The copy's reported next offset bounds the first offset, not its next
+/// index, which runs ahead of it once blanks take no offset.
+#[test]
+fn a_copy_bounds_the_first_offset_by_its_reported_next_offset() {
+    let mut rec = record(&["a"], &[], &[], None);
+    rec.offsets = true;
+    let planned = plan(&rec, vec![("a", report(marked_copy(), vec![]))]);
+    assert_eq!(planned.base_end(), 100);
+    assert_eq!(planned.first_index, 100);
+    assert_eq!(planned.first_offset, 60);
+}
+
+/// The lost range starts at the base's next offset, read from the copy the
+/// base came from, not at its next index.
+#[test]
+fn the_lost_range_starts_at_the_base_s_next_offset() {
+    let mut rec = record(&["a"], &[], &[], None);
+    rec.offsets = true;
+    rec.next_offset = Some(70);
+    let planned = plan(&rec, vec![("a", report(marked_copy(), vec![]))]);
+    assert_eq!(planned.first_offset, 70);
+    assert_eq!(planned.lost_end, Some(70), "offsets 60..70 were committed");
+
+    // A floor behind the base loses nothing: the range is empty at 60.
+    rec.next_offset = Some(50);
+    let planned = plan(&rec, vec![("a", report(marked_copy(), vec![]))]);
+    assert_eq!(planned.first_offset, 60);
+    assert_eq!(planned.lost_end, Some(60));
+
+    // The base ends below the source copy's last entry, at its saved
+    // commit: `b`'s higher term cuts `a` there. Its next offset is the one
+    // `a` reported at that index.
+    let mut a = marked_copy();
+    a.committed = Some(49);
+    a.ends.insert(49, 30);
+    let b = copy("b", &[2; 40], None, Some(2));
+    let mut rec = record(&["a", "b"], &[], &[], None);
+    rec.offsets = true;
+    rec.next_offset = Some(40);
+    let planned = plan(
+        &rec,
+        vec![("a", report(a, vec![])), ("b", report(b, vec![]))],
+    );
+    assert_eq!(planned.source.0, "a");
+    assert_eq!(planned.base_end(), 50);
+    assert_eq!(planned.first_offset, 60);
+    assert_eq!(planned.lost_end, Some(40));
 }

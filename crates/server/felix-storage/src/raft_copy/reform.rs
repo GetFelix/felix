@@ -100,6 +100,9 @@ pub(crate) struct CopyRead {
     /// Its last log id as a term and an index: the last entry, or the purged
     /// id if that is higher. The epoch is derived by the plan.
     pub(crate) last: Option<LogPoint>,
+    /// The offset after `last`: no offset it holds reaches it. `None` from
+    /// a broker that predates it, which reads as `last`'s index plus one.
+    pub(crate) next_offset: Option<u64>,
     /// The index of its purged id: below it no term is read.
     pub(crate) purged: Option<u64>,
     /// Its saved commit's last index, cut as an open cuts it ([`KeptLog`]).
@@ -121,6 +124,10 @@ pub(crate) struct CopyRead {
     /// The term of the entry at each index the plan asked about, `None`
     /// where it holds none or the entry is purged.
     pub(crate) terms: BTreeMap<u64, Option<u64>>,
+    /// The offset after the entry at each asked index it holds a term for.
+    /// Missing from a broker that predates it, which reads as the index
+    /// plus one.
+    pub(crate) ends: BTreeMap<u64, u64>,
 }
 
 /// A broker's copies of one shard: the current one and every kept one.
@@ -166,6 +173,7 @@ pub(crate) fn read_copy(
             copy: None,
             epoch: None,
             last: None,
+            next_offset: None,
             purged: None,
             committed: None,
             vote: None,
@@ -174,6 +182,7 @@ pub(crate) fn read_copy(
             floor: None,
             rotated_by: None,
             terms: probes.iter().map(|index| (*index, None)).collect(),
+            ends: BTreeMap::new(),
         });
     }
     // A half-built log is not evidence of anything: the start is run again
@@ -188,6 +197,9 @@ pub(crate) fn read_copy(
     let epoch = epoch_file::load(path)?;
     let reservation = reserved::load_reservation(path)?;
     let mut purged = crate::raft_log::purged_point(path).map_err(named)?;
+    let purged_end = crate::raft_log::purged_end(path)
+        .map_err(named)?
+        .map(|(_, end)| end);
     let vote = crate::disk_log::saved_vote_generation(path)
         .map_err(io::Error::other)?
         .checked_sub(1);
@@ -200,6 +212,7 @@ pub(crate) fn read_copy(
             copy: None,
             epoch,
             last: None,
+            next_offset: None,
             purged: None,
             committed: None,
             vote,
@@ -208,6 +221,7 @@ pub(crate) fn read_copy(
             floor: None,
             rotated_by: None,
             terms: probes.iter().map(|index| (*index, None)).collect(),
+            ends: BTreeMap::new(),
         });
     }
     let mut last = match held.last_record {
@@ -261,7 +275,17 @@ pub(crate) fn read_copy(
         .into_iter()
         .flatten()
         .max_by_key(|floor| floor.floor);
+    // Where each held entry ends in offsets: from its frame, or for the
+    // purged id from `raft-purged`, which keeps the offset after it.
+    let end_at = |index: Index| -> io::Result<Option<u64>> {
+        match purged {
+            Some(purged) if index == purged.index => Ok(purged_end),
+            Some(purged) if index < purged.index => Ok(None),
+            _ => held::next_offset_at(path, &label, index_spacing_bytes, index),
+        }
+    };
     let mut terms = BTreeMap::new();
+    let mut ends = BTreeMap::new();
     for &probe in probes {
         let index = Index::new(probe);
         let term = match purged {
@@ -272,13 +296,30 @@ pub(crate) fn read_copy(
                 None => None,
             },
         };
+        if term.is_some()
+            && let Some(end) = end_at(index)?
+        {
+            ends.insert(probe, end);
+        }
         terms.insert(probe, term);
     }
+    let next_offset = match last {
+        Some(last)
+            if held
+                .last_record
+                .is_some_and(|(index, _)| index == last.index) =>
+        {
+            held.last_end
+        }
+        Some(last) => end_at(last.index)?,
+        None => None,
+    };
     Ok(CopyRead {
         path: path.to_path_buf(),
         copy: None,
         epoch,
         last,
+        next_offset,
         purged: purged.map(|purged| purged.index.get()),
         committed: kept.committed,
         vote,
@@ -287,6 +328,7 @@ pub(crate) fn read_copy(
         floor,
         rotated_by: None,
         terms,
+        ends,
     })
 }
 

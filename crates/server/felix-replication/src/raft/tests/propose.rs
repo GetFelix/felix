@@ -1781,3 +1781,23 @@ async fn an_applied_write_ends_where_the_machine_says() {
         })
     );
 }
+
+/// **A new leader's first publish waits on its offset bucket**, which
+/// starts in debt by what a predecessor may have left unpaid. Started
+/// empty, a leader change would forgive that debt and add it to the burst
+/// the restore time line has to cover.
+#[tokio::test]
+async fn a_new_leaders_first_publish_waits_on_its_offset_bucket() {
+    let (mut cluster, leader, engine, _) = led().await;
+    let member = cluster.runtime(&leader.broker).group(&shard(0));
+    let member = member.expect("group");
+    assert_eq!(member.offsets_paced(), 0);
+    let written = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"one"], AckAt::Flushed))
+        .await;
+    assert!(written.is_ok(), "{written:?}");
+    assert!(member.offsets_paced() >= 1);
+    cluster.stop().await;
+}

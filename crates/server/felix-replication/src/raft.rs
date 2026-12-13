@@ -44,6 +44,7 @@ mod machine;
 mod membership;
 mod memory_group;
 mod network;
+mod offset_bucket;
 mod offsets;
 mod peer;
 mod propose;

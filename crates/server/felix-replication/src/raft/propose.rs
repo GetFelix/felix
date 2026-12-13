@@ -32,6 +32,7 @@ use super::cache::{self, CacheCommand};
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
+use super::offset_bucket::{self, OffsetBucket};
 use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
@@ -802,6 +803,20 @@ pub(crate) async fn run(
             {
                 return;
             }
+            // The restore time line needs the offset rate capped here, at
+            // propose, and nowhere else: blanks, trims and membership take
+            // no offsets and never wait.
+            let count = offset_bucket::offsets_taken(&commands);
+            if count > 0
+                && until_stopped(
+                    Box::pin(rate_cap(&raft, &mut log.bucket, count, &pace)),
+                    &stop,
+                )
+                .await
+                .is_none()
+            {
+                return;
+            }
         }
         // The renewal and the write are boxed: inline they are most of this
         // future, which every group keeps for its life, idle or not. One
@@ -871,11 +886,30 @@ pub(crate) async fn run(
     }
 }
 
+/// Wait until the leader's offset bucket takes `count` offsets, and take
+/// them. The term is read from openraft, so a new term starts a new bucket.
+async fn rate_cap(
+    raft: &Raft<ShardTypes, Machine>,
+    bucket: &mut OffsetBucket,
+    count: u64,
+    #[cfg_attr(not(test), allow(unused_variables))] pace: &Pace,
+) {
+    use openraft::async_runtime::watch::WatchReceiver;
+    let term = raft.metrics().borrow_watched().current_term;
+    while let Some(wait) = bucket.wait(term, count, tokio::time::Instant::now()) {
+        #[cfg(test)]
+        pace.offsets_paced.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(wait).await;
+    }
+    bucket.take(count);
+}
+
 /// The shard's log as the propose task reads it. Boxed, so the task's
 /// future, which every group keeps, stays small.
 pub(crate) struct ProposeLog {
     pub(crate) store: FrameStore,
     pub(crate) positions: watch::Receiver<LogPositions>,
+    pub(crate) bucket: OffsetBucket,
 }
 
 impl ProposeLog {

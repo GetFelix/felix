@@ -192,14 +192,14 @@ pub(crate) struct ReformPlan<B> {
     pub(crate) first_index: u64,
     /// The epoch's first offset. With [`GroupRecord::offsets`], the highest
     /// of the offset bounds: the floor's next offset, every reservation's
-    /// next offset, every earlier epoch's first offset, every copy's end,
-    /// the carried trim floor and a restore's line. Without it, the first
+    /// next offset, every earlier epoch's first offset, every copy's next
+    /// offset, the carried trim floor and a restore's line. Without it, the first
     /// index, which bounds every offset while an offset is never above its
     /// index.
     pub(crate) first_offset: u64,
     /// Where the offsets the plan loses end: the record's committed next
-    /// offset, capped at the first offset. `None` when no leader reported
-    /// one.
+    /// offset, capped at the first offset and no lower than the base's next
+    /// offset. `None` when no leader reported one.
     pub(crate) lost_end: Option<u64>,
     /// The restore's gap, when the plan is one.
     pub(crate) offset_gap: Option<u64>,
@@ -282,7 +282,27 @@ struct Copy<'a, B> {
     /// `None` for a copy of another incarnation: it vouches for nothing.
     epoch: Option<u64>,
     end: u64,
+    /// The offset after its last entry, or `end` from a broker that does
+    /// not report it.
+    end_offset: u64,
     last: Option<Key>,
+}
+
+impl<B> Copy<'_, B> {
+    /// The offset after the entry at `index`, which the copy holds: as the
+    /// copy reported it, or the index plus one from a broker that does not
+    /// report it, never below the offset while an entry holds at most one
+    /// record.
+    fn end_offset_at(&self, index: u64) -> u64 {
+        if self.read.last.is_some_and(|last| last.index.get() == index) {
+            return self.end_offset;
+        }
+        self.read
+            .ends
+            .get(&index)
+            .copied()
+            .unwrap_or(index.saturating_add(1))
+    }
 }
 
 /// The indexes a plan may ask each copy's term at: one below every place a
@@ -653,9 +673,11 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
     } else {
         first_index
     };
+    // The base's next offset, from the copy it was taken from.
+    let base_next = base_last.map_or(0, |last| src.end_offset_at(last.index));
     let lost_end = record
         .next_offset
-        .map(|end| end.min(first_offset).max(base_end));
+        .map(|end| end.min(first_offset).max(base_next));
 
     Ok(ReformPlan {
         epoch: epoch + 1,
@@ -685,10 +707,9 @@ fn offsets_floor<B>(record: &GroupRecord<B>) -> Option<u64> {
 
 /// The epoch's first offset: the highest of the offset bounds, each the
 /// offset form of a first-index bound ("Re-form and restore start in both
-/// numbers" in `docs/raft-batch-entries-design.md`). A bound the survey
-/// does not report in offsets yet, the base's and each copy's next offset,
-/// is read as its index, never below the offset while an entry holds at
-/// most one record.
+/// numbers" in `docs/raft-batch-entries-design.md`). A copy's next offset
+/// from a broker that does not report it is read as its next index, never
+/// below the offset while an entry holds at most one record.
 fn first_offset<B>(
     record: &GroupRecord<B>,
     copies: &[Copy<'_, B>],
@@ -712,7 +733,7 @@ fn first_offset<B>(
     let held = copies
         .iter()
         .filter(|c| c.epoch.is_some())
-        .map(|c| c.end)
+        .map(|c| c.end_offset)
         .max();
     let earlier = record.bases.iter().map(EpochBase::first_offset).max();
     let carried = floor.map(|floor| floor.floor.max(floor.offset.saturating_add(1)));
@@ -919,8 +940,10 @@ impl<B: Clone> Rule<'_, B> {
             read,
             epoch,
             end: read.last.map_or(0, |last| last.index.next().get()),
+            end_offset: 0,
             last: None,
         };
+        copy.end_offset = read.next_offset.unwrap_or(copy.end);
         if epoch.is_some()
             && let Some(last) = read.last
         {

@@ -38,6 +38,7 @@ fn copy(path: &str, rotated_by: Option<RotatedBy>, floor: Option<CarriedFloor>) 
             term: 4,
             index: Index::new(1_200),
         }),
+        next_offset: None,
         purged: Some(900),
         committed: Some(1_150),
         vote: Some(4),
@@ -46,6 +47,7 @@ fn copy(path: &str, rotated_by: Option<RotatedBy>, floor: Option<CarriedFloor>) 
         floor,
         rotated_by,
         terms: BTreeMap::from([(40, Some(2)), (1_200, Some(4)), (2_000, None)]),
+        ends: BTreeMap::new(),
     }
 }
 
@@ -175,6 +177,25 @@ fn a_reservations_offset_is_carried_and_optional() {
     read.reserved_offset = Some(5_100);
     let with = serde_json::to_value(WireCopy::from(&read)).expect("json");
     assert_eq!(with["reserved_offset"], 5_100);
+    let back: WireCopy = serde_json::from_value(with).expect("report");
+    assert_eq!(CopyRead::from(back), read);
+}
+
+/// A copy's next offsets cross the wire, and a report without them is the
+/// same bytes as before they existed.
+#[test]
+fn a_copys_next_offsets_are_carried_and_optional() {
+    let mut read = copy("/data/a", None, None);
+    let without = serde_json::to_value(WireCopy::from(&read)).expect("json");
+    assert!(without.get("next_offset").is_none());
+    assert!(without.get("ends").is_none());
+    let back = CopyRead::from(serde_json::from_value::<WireCopy>(without).expect("old report"));
+    assert_eq!((back.next_offset, back.ends.len()), (None, 0));
+
+    read.next_offset = Some(1_100);
+    read.ends = BTreeMap::from([(40, 38), (1_200, 1_100)]);
+    let with = serde_json::to_value(WireCopy::from(&read)).expect("json");
+    assert_eq!(with["next_offset"], 1_100);
     let back: WireCopy = serde_json::from_value(with).expect("report");
     assert_eq!(CopyRead::from(back), read);
 }

@@ -250,9 +250,10 @@
 (*                      the offset bounds raft_copy/vouch.rs reads: the    *)
 (*                      floor's next offset, every reservation's, every    *)
 (*                      earlier first offset and every copy read's next    *)
-(*                      index, read as an offset. Its gap takes no offset, *)
-(*                      and one more gap entry takes the jump to the first *)
-(*                      offset, as above. A group of one pads as before.   *)
+(*                      offset, as its survey reports it. Its gap takes no *)
+(*                      offset, and one more gap entry takes the jump to   *)
+(*                      the first offset, as above. A group of one pads as *)
+(*                      before.                                            *)
 (*                      GateNoReserve removes a rule: the reservations are *)
 (*                      not among the bounds.                              *)
 (*                                                                         *)
@@ -1296,11 +1297,11 @@ ReformKept(p, src) ==
         \* Unmarked, and no vote a majority reached is above every entry read.
         tEntry == ~mk /\ Top(e, R, FALSE) = MaxKey({LastKey(c.log) : c \in R})
         \* The gate, and what vouch.rs's first_offset adds under it: each
-        \* copy's next index, which no offset in it reaches while an entry
-        \* holds at most one record. A group of one keeps the padding.
+        \* copy's next offset, as the survey reports it. A group of one
+        \* keeps the padding.
         gate == OffsetsGate /\ ~one
         resOffs == IF gate /\ GateNoReserve THEN {} ELSE {c.res.o : c \in R}
-        nexts == IF gate THEN {Len(c.log) + 1 : c \in R} ELSE {}
+        nexts == IF gate THEN {NextOffOf(c.log) : c \in R} ELSE {}
         held == IF tEntry \/ one
                 THEN {x \in acked \ lost : x.e <= e /\ \E c \in R : Has(c.log, x) /\ x.i <= Cap(c.e, e)}
                 ELSE {}

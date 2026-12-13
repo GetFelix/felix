@@ -10,7 +10,7 @@ use std::path::Path;
 
 use super::purged;
 use crate::disk_log::carried_floor::CarriedFloor;
-use crate::log::Index;
+use crate::log::{Index, Offset};
 
 mod frames;
 
@@ -31,6 +31,9 @@ pub(crate) struct Held {
     /// The last record and the generation stamped on it, None when it is
     /// unstamped. None for a directory with no record.
     pub(crate) last_record: Option<(Index, Option<u64>)>,
+    /// The offset after the last record, by the offset rule it was written
+    /// under. None for a directory with no record.
+    pub(crate) last_end: Option<Offset>,
 }
 
 /// What the directory `dir` holds, read off its segments and its purged id.
@@ -42,11 +45,15 @@ pub(crate) fn read(dir: &Path, label: &str, index_spacing_bytes: u64) -> io::Res
     let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
     let frames::Ends { lowest, last } = frames::ends(&segments)?;
     let purged = purged.map(|purged| purged.index);
+    let last_end = last
+        .map(|(index, _, end)| end.ok_or_else(|| past_offsets(label, index)))
+        .transpose()?;
     Ok(Held {
         lowest,
         purged,
-        last: last.map(|(index, _)| index).max(purged),
-        last_record: last.map(|(index, generation)| (index, Some(generation))),
+        last: last.map(|(index, _, _)| index).max(purged),
+        last_record: last.map(|(index, generation, _)| (index, Some(generation))),
+        last_end,
     })
 }
 
@@ -61,6 +68,29 @@ pub(crate) fn generation_at(
 ) -> io::Result<Option<Option<u64>>> {
     let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
     Ok(frames::generation_at(&segments, index)?.map(Some))
+}
+
+/// The offset after the record at `index` in `dir`, by the offset rule it
+/// was written under, read the way [`read`] reads: `None` when no segment
+/// holds that record up to its durable mark. Nothing is written.
+pub(crate) fn next_offset_at(
+    dir: &Path,
+    label: &str,
+    index_spacing_bytes: u64,
+    index: Index,
+) -> io::Result<Option<Offset>> {
+    let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
+    frames::next_offset_at(&segments, index)?
+        .map(|end| end.ok_or_else(|| past_offsets(label, index)))
+        .transpose()
+}
+
+/// A record whose offsets run past `u64::MAX`, which no write gives out.
+fn past_offsets(label: &str, index: Index) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{label}: the record at index {index} ends past the last offset"),
+    )
 }
 
 /// The highest floor set by a trim record in `dir` at or below `through`,

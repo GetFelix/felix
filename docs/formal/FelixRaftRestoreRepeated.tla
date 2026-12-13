@@ -34,12 +34,15 @@
 (* instead of assumed:                                                     *)
 (*                                                                         *)
 (*   IssueBatch -- one entry of 1 to MaxBatch offsets, proposed when the   *)
-(*                 leader's token bucket is positive. It takes its count   *)
-(*                 and may leave the bucket in debt by up to one entry.    *)
-(*                 The bucket fills at Rate per tick up to Capacity. A new *)
-(*                 leader's starts in debt by one maximum entry, MaxBatch  *)
-(*                 (the first leader's starts full, which only lets the    *)
-(*                 shard give out more).                                   *)
+(*                 leader's token bucket is positive and holds all of it   *)
+(*                 past Debt. It takes its count and may leave the bucket  *)
+(*                 in debt by up to Debt. The bucket fills at Rate per     *)
+(*                 tick up to Capacity. A new leader's starts in debt by   *)
+(*                 Debt (the first leader's starts full, which only lets   *)
+(*                 the shard give out more). With Debt = MaxBatch the      *)
+(*                 second condition always holds, as the design states     *)
+(*                 the rule; the code's Debt is smaller than its largest   *)
+(*                 entry, so a large entry waits.                          *)
 (*   Raise      -- the entry is counted before it is synced (relaxed       *)
 (*                 fsync), so an entry past the reservation waits for a    *)
 (*                 raise that is synced first: it covers the entry and     *)
@@ -59,15 +62,16 @@
 (*   ReservedCovers -- every offset given out is below the synced          *)
 (*                     reservation, so a power cut never gives it out      *)
 (*                     again.                                              *)
-(*   BucketFloor    -- the bucket is never more than one maximum entry in  *)
-(*                     debt, which is what a new leader's start pays back. *)
+(*   BucketFloor    -- the bucket is never more than Debt in debt, which   *)
+(*                     is what a new leader's start pays back.             *)
 (*                                                                         *)
 (* Each knob removes one rule: NoBucket caps entries per tick (Rate of     *)
 (* them) and not offsets; BucketStartsFull gives each new leader a full    *)
 (* bucket and BucketStartsEmpty an empty one, not one in debt;             *)
 (* RaiseFromNext raises the reservation Step past the entry's start        *)
 (* instead of its end; IssueBeforeRaise counts an entry before the raise   *)
-(* that covers it.                                                         *)
+(* that covers it; DebtUnchecked lets an entry go on a positive bucket     *)
+(* whatever debt it leaves.                                                *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -85,6 +89,7 @@ CONSTANTS
     Batch,        \* batch entries, a token bucket and relaxed fsync
     MaxBatch,     \* offsets in one entry at most
     Capacity,     \* the token bucket's capacity
+    Debt,         \* how far an entry may leave the bucket in debt
     Step,         \* how far past an entry's end a reservation raise goes
     MaxCuts,      \* power cuts at most
     MaxLeaders,   \* leader changes at most
@@ -93,10 +98,12 @@ CONSTANTS
     RaiseFromNext,
     BucketStartsEmpty,
     IssueBeforeRaise,
+    DebtUnchecked,
     Apart         \* how far above every earlier first index a restore starts (0: unchecked)
 
 ASSUME Rate >= 1 /\ TimeRate >= 0 /\ Gap \in Nat /\ Skew \in Nat
 ASSUME MaxBatch >= 1 /\ Capacity >= 1 /\ Step \in Nat /\ Apart \in Nat
+ASSUME Debt \in 1..MaxBatch /\ MaxBatch - Debt <= Capacity
 
 VARIABLES
     now,         \* true time
@@ -122,12 +129,12 @@ Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Min2(a, b) == IF a <= b THEN a ELSE b
 Max2(a, b) == IF a >= b THEN a ELSE b
 
-\* A new leader's bucket: in debt by one maximum entry, so that a leader
-\* change never adds to the burst the old leader's debt took.
+\* A new leader's bucket: in debt by Debt, so that a leader change never
+\* adds to the burst the old leader's debt took.
 FreshBucket ==
     CASE BucketStartsFull -> Capacity
       [] BucketStartsEmpty -> 0
-      [] OTHER -> -MaxBatch
+      [] OTHER -> -Debt
 
 Init ==
     /\ now = 0
@@ -155,12 +162,14 @@ Issue ==
     /\ burst' = burst + 1
     /\ UNCHANGED <<now, backups, restores, lastRestore, batchVars, topFirst>>
 
-CanPropose == IF NoBucket THEN burst < Rate ELSE bucket > 0
+CanPropose(n) ==
+    IF NoBucket THEN burst < Rate
+    ELSE bucket > 0 /\ (DebtUnchecked \/ bucket - n >= -Debt)
 
 \* The synced raise an entry of n offsets past the reservation waits for.
 Raise(n) ==
     /\ Batch
-    /\ CanPropose
+    /\ CanPropose(n)
     /\ raisedFor = 0
     /\ next + n > reserved
     /\ reserved' = (IF RaiseFromNext THEN next ELSE next + n) + Step
@@ -171,7 +180,7 @@ Raise(n) ==
 \* One entry of n offsets, counted once its reservation is synced.
 IssueBatch(n) ==
     /\ Batch
-    /\ CanPropose
+    /\ CanPropose(n)
     /\ next + n <= reserved \/ raisedFor = n \/ IssueBeforeRaise
     /\ burst' = IF NoBucket THEN burst + 1 ELSE burst
     /\ bucket' = IF NoBucket THEN bucket ELSE bucket - n
@@ -262,8 +271,8 @@ OffsetNeverReused == ~reused
 \* Not by construction: IssueBatch never raises the reservation itself.
 ReservedCovers == next <= reserved
 
-\* A publish needs a positive bucket and takes at most MaxBatch, so the
-\* lowest it leaves is 1 - MaxBatch, above a fresh leader's -MaxBatch.
-BucketFloor == bucket >= -MaxBatch
+\* A publish needs a positive bucket that holds all of it past Debt, so it
+\* never leaves the bucket below a fresh leader's -Debt.
+BucketFloor == bucket >= -Debt
 
 =============================================================================
