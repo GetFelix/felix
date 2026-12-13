@@ -554,9 +554,9 @@ impl CacheState {
         state
     }
 
-    /// This state judged by `bound` instead of the constant one, for tests
-    /// that cannot fill a gigabyte.
-    #[cfg(test)]
+    /// This state judged by `bound` instead of the constant one: for tests
+    /// that cannot fill a gigabyte, and for a memory group, which never
+    /// sends a snapshot.
     pub(crate) fn bounded(mut self, bound: Bound) -> Self {
         self.bound = bound;
         self

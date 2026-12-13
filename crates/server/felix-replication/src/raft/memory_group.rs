@@ -28,6 +28,7 @@
 //! The design is in `docs/memory-groups-design.md`.
 
 mod alone;
+mod cache;
 mod machine;
 
 use felix_storage::log::Index;
@@ -45,9 +46,10 @@ use openraft::storage::RaftLogStorage;
 use openraft::type_config::alias::PayloadOf;
 use openraft::{Config, Raft, ServerState, SnapshotPolicy};
 
-use super::propose::Record;
+use super::propose::{Clock, Record};
 use super::runtime::OpenError;
 use super::types::{Command, GroupId, MemberId, ShardTypes};
+use crate::ShardKind;
 use crate::engine::CommitError;
 use alone::{NoPeers, OneVoterLog};
 use machine::MemoryMachine;
@@ -100,6 +102,8 @@ pub(crate) struct MemoryGroup {
     /// Held by an ordered write from before its append until its fanout is
     /// done, so subscribers see the group's writes in log order.
     order: Arc<tokio::sync::Mutex<()>>,
+    /// A cache shard's state. `None` for a stream shard.
+    cache: Option<cache::MemoryCache>,
 }
 
 /// An ordered write that is in the group's log: committed and applied.
@@ -136,13 +140,15 @@ impl std::fmt::Debug for MemoryWrite {
 
 impl MemoryGroup {
     /// Form the group from `member` alone and wait until it leads. `keep`
-    /// bounds the applied entries its log holds.
+    /// bounds the applied entries its log holds. A cache shard's group
+    /// stamps its writes by `clock`.
     pub(crate) async fn open(
         id: GroupId,
         member: MemberId,
         generation: u64,
         keep: NonZeroUsize,
         lease: Arc<dyn BrokerLease>,
+        clock: Clock,
     ) -> Result<Self, OpenError> {
         let log = MemLog::new(keep);
         let machine = MemoryMachine::new(log.clone());
@@ -170,6 +176,7 @@ impl MemoryGroup {
             let _ = raft.shutdown().await;
             return Err(OpenError::Raft(err));
         }
+        let cache = (id.shard.kind == ShardKind::Cache).then(|| cache::MemoryCache::new(clock));
         Ok(Self {
             id,
             generation: AtomicU64::new(generation),
@@ -182,6 +189,7 @@ impl MemoryGroup {
             lease,
             stopped: AtomicBool::new(false),
             order: Arc::default(),
+            cache,
         })
     }
 
@@ -278,6 +286,9 @@ impl MemoryGroup {
     /// its answer.
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(cache) = &self.cache {
+            cache.stop();
+        }
     }
 
     /// [`Self::stop`], then stop openraft.
