@@ -1267,7 +1267,9 @@ fn raft_cache_code(
             ErrorCode::Unavailable
         }
         // Refused before the append, and answered as a direct write is.
-        NotServed::Commit(CommitError::TooLarge { .. }) => ErrorCode::TooLarge,
+        NotServed::Commit(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {
+            ErrorCode::TooLarge
+        }
         NotServed::Full(_) => ErrorCode::CacheFull,
         // A read changed nothing and is only not available here.
         _ if !writes => ErrorCode::Unavailable,

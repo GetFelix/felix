@@ -122,7 +122,9 @@ The whole batch lands or none of it does, so the publisher hears one answer.
 
 **A batch is at most one append.** The cap is `MAX_APPEND_BYTES`
 (32 MiB) less framing, as for one record now. A larger publish is refused
-with `TooLarge` before it takes an index. Splitting it into several entries
+with `TooLarge` before it takes an index. A batch is also at most 2^21
+records, the offset bucket's capacity, and one with more is refused with
+`TooManyRecords` (see "The restore time line moves to offsets"). Splitting it into several entries
 would bring back the cuts this design removes. The cap is decided for 0.8;
 seek cost inside a large frame and the replication delay a large entry puts
 on small ones are measured later and may lower it.
@@ -373,6 +375,16 @@ restated in offsets, and the rate is enforced instead of assumed:
   large but within the cap is never refused for its size: it waits for the
   bucket to cover it. The code is `felix-replication`
   `raft/offset_bucket.rs`.
+- **No proposal holds more records than the bucket.** Empty records cost
+  the wire 4 bytes each, so one 16 MiB frame can carry about 4.19 million
+  of them, twice the capacity. A take that large would leave the bucket
+  far deeper in debt than a new leader pays back. So a batch of more than
+  2^21 records (`MAX_BATCH_RECORDS`) is refused with `TooManyRecords`
+  before it is queued (`within_records` in `raft/propose.rs`), and the
+  publish worker stops merging publishes into one proposal at the same
+  count. The client gets `invalid_request` (`fatal`) and nothing is
+  written. That makes the model's `MaxBatch - Debt <= Capacity` a fact of
+  the code.
 - **Only at propose, never in the log append.** Blanks, membership changes,
   trims, group writes and the commits that ride on heartbeats take no
   offsets and never wait on the bucket, so the cap cannot stall a leader's

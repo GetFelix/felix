@@ -1190,7 +1190,10 @@ publish takes its count when the bucket is positive and holds all of it past
 `Debt`, so it leaves the bucket at most `Debt` short, and a new leader's
 bucket starts `Debt` in debt. With `Debt = MaxBatch` a positive bucket is
 enough, as the design first stated the rule; the code's allowance is
-smaller than its largest entry. An entry is counted before it is synced, so an entry past
+smaller than its largest entry. The spec assumes `MaxBatch - Debt <=
+Capacity`; the code holds it by refusing a batch of more records than the
+bucket's capacity before it is queued (`within_records` in
+`raft/propose.rs`). An entry is counted before it is synced, so an entry past
 the reservation waits for a raise that is synced first (`Raise`); the raise
 covers the entry and `Step` offsets past it, and a power cut re-forms the
 shard at the higher of its synced end and its reservation. `ReservedCovers`

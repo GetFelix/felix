@@ -1521,6 +1521,32 @@ mod on_raft {
             Ok(())
         }
 
+        /// **A merge stops at the record bound**: a publish joins only while
+        /// the proposal stays within the records one Raft proposal takes.
+        /// Past it the group refuses the whole proposal, and every publish
+        /// merged into it with the one that brought it there.
+        #[tokio::test]
+        async fn a_merge_stops_at_the_record_bound() -> Result<()> {
+            let at = Leading::new().await?;
+            let (next, _answer) = at.job_of(2);
+            let waiting = Waiting::default();
+            let joins = |records| {
+                joins_raft_proposal(
+                    &next,
+                    &at.handle,
+                    at.term,
+                    None,
+                    false,
+                    (0, records),
+                    &waiting,
+                )
+            };
+            assert!(joins(CLAIM_MAX_RECORDS - 2));
+            assert!(!joins(CLAIM_MAX_RECORDS - 1));
+            at.stop().await;
+            Ok(())
+        }
+
         /// **A publish refused alone does not refuse its neighbours**: one
         /// admitted at a term the group moved past and one with headers
         /// this broker does not take sit between good ones. They are

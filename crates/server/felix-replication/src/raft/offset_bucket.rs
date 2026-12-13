@@ -18,9 +18,8 @@ use super::types::Command;
 /// (`RESTORE_OFFSETS_PER_MILLI`, 2^14).
 pub(crate) const OFFSETS_PER_MILLI: u64 = 1 << 13;
 
-/// The most the bucket holds: 256 ms of the rate, and above the largest
-/// entry (32 MiB of 20-byte records), so a full bucket takes it without
-/// debt.
+/// The most the bucket holds: 256 ms of the rate, and the most records one
+/// proposal may hold, so a full bucket takes any proposal without debt.
 pub(crate) const CAPACITY: u64 = 1 << 21;
 
 /// How far a take may leave the bucket in debt, and where a new leader's
@@ -104,8 +103,9 @@ impl OffsetBucket {
 
 /// What the bucket must hold before a take of `count` goes: positive, and
 /// enough that the take leaves it at most [`DEBT`] short. Capped at
-/// [`CAPACITY`], which a take never needs more than: no entry is above
-/// 32 MiB, and a record takes at least 20 bytes.
+/// [`CAPACITY`], which a take never needs more than: a proposal of more
+/// records is refused before it is queued
+/// ([`super::propose::MAX_BATCH_RECORDS`]).
 fn needed(count: u64) -> u64 {
     count.saturating_sub(DEBT).clamp(1, CAPACITY)
 }
