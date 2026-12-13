@@ -5,12 +5,17 @@
 (* One producer numbers its batches and starts batch s + 1 once s is      *)
 (* written whole to some member's log, so two can be unanswered at once,  *)
 (* as the client pipelines. It re-sends any unacknowledged batch to       *)
-(* whichever member leads, as often as it likes, in any order. Before     *)
-(* term WholeFrom a batch of N records is N log entries, each a piece      *)
-(* carrying the sequence, its position and the batch length. From that     *)
-(* term on a leader writes a new batch as one entry holding every          *)
-(* position, as a leader does once its fleet finalized batch entries; the  *)
-(* rest of a batch an earlier leader cut is still written as pieces.       *)
+(* whichever member leads, as often as it likes, in any order. From term   *)
+(* WholeFrom on a leader writes a new batch as one entry holding every     *)
+(* position. Before it a batch of N records is N log entries, each a       *)
+(* piece carrying the sequence, its position and the batch length, and     *)
+(* the rest of a batch an earlier leader cut is written as pieces too.     *)
+(*                                                                         *)
+(* Pieces are what builds before batch entries wrote. Builds since write a *)
+(* batch as one entry and refuse to open a log holding a piece, so the     *)
+(* ASSUME requires WholeFrom = 1. The piece rules below stay in the model  *)
+(* but no configuration reaches them: no batch is cut, so FinishFromHeld   *)
+(* changes nothing and a send is never placed as finishing one.            *)
 (*                                                                         *)
 (* The leader places a send by its producer table: the highest sequence    *)
 (* with a piece, how many of its pieces are held and the batch length.     *)
@@ -48,7 +53,7 @@
 (*                           over the pieces already held.                 *)
 (*                                                                         *)
 (*   WholeFrom -- the first term whose leader writes a new batch as one    *)
-(*                entry. Above MaxTerm, every batch is pieces.             *)
+(*                entry. The ASSUME allows only 1.                         *)
 (*                                                                         *)
 (* With TableFromLog TRUE the table is read from the leader's whole stored *)
 (* log, uncommitted entries included, as the broker reads its own log.     *)
@@ -107,6 +112,9 @@ ASSUME
     /\ Lens # {} /\ \A n \in Lens : n \in Nat /\ n > 0
     /\ TableFromLog \in BOOLEAN /\ FinishFromHeld \in BOOLEAN
     /\ WholeFrom \in Nat
+    \* Builds since batch entries write a batch as one entry and refuse to
+    \* open a log holding a piece, so no configuration models pieces.
+    /\ WholeFrom = 1
     /\ Nobody \notin Servers
 
 VARIABLES

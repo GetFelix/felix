@@ -4818,10 +4818,8 @@ kept in a leader's memory alone.
 
 `FelixRaftIdempotent.tla` checks this over Raft elections, for a producer
 with two batches in flight: a re-send to any leader, after a change of
-leader and after a batch cut short by one, never commits a record twice,
-with batches written as pieces, as one entry each (`FelixRaftIdempotentWhole`),
-and with the switch between the two after the first term
-(`FelixRaftIdempotentWholeMixed`). Its twin `FelixRaftIdempotentMemory`, where a leader
+leader, never commits a record twice, with each batch written as one entry
+(`FelixRaftIdempotentWhole`). Its twin `FelixRaftIdempotentWholeMemory`, where a leader
 keeps the table in memory and starts it empty when it wins a term, writes a
 re-send to the next leader a second time.
 
