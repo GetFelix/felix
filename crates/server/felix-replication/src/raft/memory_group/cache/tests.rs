@@ -364,3 +364,36 @@ async fn a_memory_cache_follows_the_lease_and_the_generation() {
         Some(Bytes::from_static(b"v"))
     );
 }
+
+/// **The expiry task does not keep its group alive.** It holds the group
+/// only for each pass, so a group dropped while the task waits is freed
+/// rather than kept until its cache is stopped.
+#[tokio::test]
+async fn the_expiry_task_lets_a_dropped_group_go() {
+    let clock: crate::raft::propose::Clock = Arc::new(|| 0);
+    let group = super::MemoryGroup::open(
+        GroupId::new(shard(), 0),
+        crate::raft::types::MemberId::new("a", 1),
+        7,
+        NonZeroUsize::new(4).expect("nonzero"),
+        Arc::new(Lease(true.into())),
+        clock,
+    )
+    .await
+    .expect("open");
+    let group = Arc::new(group);
+    group.start_expiry();
+    // Let the task make its first pass and start waiting.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let weak = Arc::downgrade(&group);
+    drop(group);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while weak.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the expiry task kept the dropped group alive");
+}

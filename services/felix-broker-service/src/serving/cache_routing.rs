@@ -237,7 +237,8 @@ pub(crate) async fn apply_cache_request(
 ///
 /// What [`apply_cache_request`] does once routing says the key is local. The
 /// shard's group checks the lease and the term or generation; with no group
-/// open here the operation is refused as retryable.
+/// open here the operation is refused, as retryable unless the engine runs no
+/// groups at all.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_local(
     quorum: (&StreamEngine, std::time::Duration),
@@ -276,7 +277,7 @@ pub(crate) async fn apply_cache_local(
     };
     let on_group = raft::apply(engine, &written, generation, key, &request, quorum_timeout).await;
     let Some(answered) = on_group else {
-        return Err(raft::not_open(&written));
+        return Err(not_open(engine, &written));
     };
     let answered = answered.map_err(raft::NotServed::into_anyhow)?;
     let lease = lease.map(|mint| match answered.outcome {
@@ -346,7 +347,7 @@ pub(crate) async fn apply_counter_op(
                 quorum_timeout,
             );
             let Some(answered) = on_raft.await else {
-                return Err(raft::not_open(&shard_key));
+                return Err(not_open(engine, &shard_key));
             };
             Ok(answered.map_err(raft::NotServed::into_anyhow)?.sum)
         }
@@ -393,6 +394,29 @@ pub(crate) fn put_request(value: Bytes, ttl: Option<std::time::Duration>) -> Cac
 pub(crate) mod raft;
 #[cfg(test)]
 mod tests;
+
+/// Why no group answered for `shard`. On an engine that runs groups, the
+/// shard's has not opened yet, which a retry outlives. A bare engine runs
+/// none and never will: the node starts one for every broker that has a
+/// cache, so only a broker served without it lands here, and retrying would
+/// loop forever.
+fn not_open(engine: &StreamEngine, shard: &ShardKey) -> anyhow::Error {
+    if engine.runs_raft() {
+        return raft::not_open(shard);
+    }
+    tracing::error!(
+        tenant_id = %shard.tenant_id,
+        namespace = %shard.namespace,
+        cache = %shard.stream,
+        "a cache operation reached a broker that runs no shard groups"
+    );
+    ClientError::internal(
+        "this broker runs no shard groups, so it serves no caches or counters; \
+         serve it with the engine `node` starts",
+    )
+    .with_retry(felix_wire::RetryClass::Fatal)
+    .into()
+}
 
 fn refused(reason: &crate::shards::routing::Reason) -> anyhow::Error {
     ClientError::unavailable(reason, reason.to_string()).into()

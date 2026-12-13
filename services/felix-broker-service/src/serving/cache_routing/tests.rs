@@ -314,3 +314,62 @@ async fn a_forward_without_peers_is_a_retryable_refusal_naming_the_owner() {
         .expect_err("no peers"),
     );
 }
+
+/// **A broker that runs no shard groups refuses caches and counters as
+/// fatal.** No group will ever open on it, so a retryable refusal would have
+/// a client retry forever.
+#[tokio::test]
+async fn a_bare_engine_refuses_caches_and_counters_without_a_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let counters = felix_storage::CounterStore::open(
+        dir.path(),
+        felix_storage::log::LogConfig {
+            fsync_mode: felix_storage::log::FsyncMode::None,
+            preallocate_segments: false,
+            ..Default::default()
+        },
+    )
+    .expect("open counters");
+    let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into())
+        .with_counters(Arc::new(counters));
+    let engine = StreamEngine::default();
+    let quorum = (&engine, std::time::Duration::from_secs(1));
+    let credential = ForwardCredential::from("token");
+
+    let check = |err: anyhow::Error| {
+        let error = client_error(&err);
+        assert!(error.message().contains("no shard groups"), "{err:#}");
+        assert_eq!(error.retry(), felix_wire::RetryClass::Fatal, "{err:#}");
+    };
+    check(
+        apply_cache_op(
+            quorum,
+            None,
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            "k",
+            put_request(Bytes::from_static(b"v"), None),
+        )
+        .await
+        .expect_err("no groups"),
+    );
+    check(
+        apply_counter_op(
+            &broker,
+            quorum,
+            None,
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            "k",
+            CacheRequest::CounterAdd { delta: 1 },
+        )
+        .await
+        .expect_err("no groups"),
+    );
+}

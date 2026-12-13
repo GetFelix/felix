@@ -39,8 +39,17 @@ pub(super) struct MemoryCache {
     /// When the expiry task next wakes by itself, in the log's
     /// microseconds; `u64::MAX` for never.
     next_wake: AtomicU64,
-    wake: tokio::sync::Notify,
+    /// Shared with the expiry task, which waits on it without holding the
+    /// group.
+    wake: Arc<tokio::sync::Notify>,
     stop: CancellationToken,
+}
+
+/// A group dropped without being closed still ends its expiry task.
+impl Drop for MemoryCache {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 struct Held {
@@ -61,7 +70,7 @@ impl MemoryCache {
             clock,
             base,
             next_wake: AtomicU64::new(u64::MAX),
-            wake: tokio::sync::Notify::new(),
+            wake: Arc::new(tokio::sync::Notify::new()),
             stop: CancellationToken::new(),
         }
     }
@@ -296,17 +305,18 @@ impl MemoryGroup {
             return;
         };
         let stop = cache.stop.clone();
+        let wake = Arc::clone(&cache.wake);
         let group = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                let Some(group) = group.upgrade() else {
+                // Held only for this pass's work, so a group dropped while
+                // the task waits is freed, and its cache's drop ends the task.
+                let Some(wait) = group.upgrade().map(|group| group.expire_due()) else {
                     return;
                 };
-                let wait = group.expire_due();
-                let Some(cache) = &group.cache else {
-                    return;
-                };
-                let wake = cache.wake.notified();
+                // A put that brings the next expiry forward after the pass
+                // leaves a permit, so this wait does not miss it.
+                let wake = wake.notified();
                 let due = async {
                     match wait {
                         Some(wait) => tokio::time::sleep(wait).await,
