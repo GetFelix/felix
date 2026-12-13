@@ -47,7 +47,11 @@ says. A batch of one, a Kafka producer's records and the rest of a batch
 cut as pieces still go as an entry per record, so the piece machinery stays
 until step 8. Once the feature is finalized the control plane blocks a
 re-form plan that cannot use offset bounds. `FelixRaftIdempotent` has the
-whole-batch entry (`WholeFrom`); `FelixRaftBatch` still models pieces only.
+whole-batch entry (`WholeFrom`), with snapshots, installs and purges over it.
+`FelixRaftBatch` checks whole entries across snapshots, purges and installs,
+`FelixRaftCond` a conditional batch entry decided once at its base offset, and
+`FelixRaftReform` the reservation and a group of one's re-form bounds in
+offsets, each with a mutant that breaks when its rule is dropped.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
