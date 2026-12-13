@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797172672112,
+  "lastUpdate": 1797184370203,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85436,6 +85436,58 @@ window.BENCHMARK_DATA = {
             "range": "6958.93",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 844297.35\nmean: 844236.10\nstdev: 6958.93\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a5ad297de2f2efe9a2aca32a0a930941450a755c",
+          "message": "tla: record the long-config results from a 16-core box (#3697) (#3822)\n\nFelixRaftPlacementFull, FelixRaftGroupsLeaderClaims, FelixRaftReformTwoReformsOldRestore and FelixRaftCondMarkerBatchPrecondition pass. FelixRaftMarkerCrash did not finish in 3 h (188M distinct, 48M queued, no violation). Run on one c2d-highmem-16, 2026-12-12 and 13.",
+          "timestamp": "2026-12-13T17:13:33Z",
+          "tree_id": "0ff16f642acf410cecec77c47fa97ac0e2fd120d",
+          "url": "https://github.com/GetFelix/felix/commit/a5ad297de2f2efe9a2aca32a0a930941450a755c"
+        },
+        "date": 1797184369459,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 535069.12,
+            "range": "42719.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 535069.12\nmean: 535127.84\nstdev: 42719.58\ncv: 7.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 535069.12,
+            "range": "42719.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 535069.12\nmean: 535127.84\nstdev: 42719.58\ncv: 7.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129841.49,
+            "range": "1544.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129841.49\nmean: 130586.25\nstdev: 1544.11\ncv: 1.18%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1298414.9,
+            "range": "15441.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1298414.90\nmean: 1305862.51\nstdev: 15441.03\ncv: 1.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
