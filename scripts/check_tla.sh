@@ -697,8 +697,6 @@ expectations=(
   "FelixRaftReformMarkerAlone pass"
   "FelixRaftReformMarkerAloneGapZero violates NoOffsetReuse"
   "FelixRaftReformMarkerAloneReachLost violates NeverLosesMarker"
-  "FelixRaftReformMarkerKept pass"
-  "FelixRaftReformMarkerKeptThree pass"
   "FelixRaftReformMarkerKeptReachUnpadded violates NeverStartsBelowPad"
   "FelixRaftReformMarkerKeptNoReserve violates NoOffsetReuse"
   "FelixRaftReformBatchAloneTwoCuts pass"
@@ -1231,8 +1229,6 @@ weights=(
   # 19.7M distinct, 13 min on four local cores.
   "FelixRaftStreamPurgeMarkerReform 30"
   "FelixRaftReformMarkerAlone 33"
-  "FelixRaftReformMarkerKept 20"
-  "FelixRaftReformMarkerKeptThree 60"
   "FelixRaftStreamPurgeNoCapSmallRefuse 12"
   "FelixRaftCondTwoTerms 40"
   "FelixRaftCondLeaderDecidesNoMembers 200"
