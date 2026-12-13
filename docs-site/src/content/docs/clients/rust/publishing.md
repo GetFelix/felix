@@ -490,6 +490,12 @@ success. The codes and their classes are listed under
   a `BrokerError` to `downcast_ref`) with "gave up after N attempt(s) over T"
   around it. `Client::publish_resends` counts the re-sends.
 
+`Connection::publisher` and the publishers it makes never re-send, because a
+re-send would reorder the stream. A publish to an in-memory shard that is
+moving to another broker is refused as `shard_unavailable` with reason
+`moving` and nothing is written. Treat it as retryable: send it again, and the
+retry reaches the new owner once the routes name it.
+
 A broker without error codes gets the old handling: only a credential failure
 is final, and everything else is retried. The full table is under "Retries" in
 [the multi-node client guide](https://github.com/GetFelix/felix/blob/main/docs/multi-node-client.md#retries).

@@ -75,7 +75,7 @@ pub(crate) async fn resolve_cache_route(
         kind: ShardKind::Cache,
     };
 
-    let dispatched = router.dispatch_write(&shard_key).await;
+    let dispatched = router.dispatch_write(&shard_key);
     match dispatched {
         Dispatch::Local { generation } => CacheRoute::Local { shard, generation },
         Dispatch::Forward {

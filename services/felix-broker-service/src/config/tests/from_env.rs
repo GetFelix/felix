@@ -591,8 +591,6 @@ fn from_env_reads_the_admission_group_and_move_limits() {
         ("FELIX_MAX_SUBSCRIPTIONS_PER_CONN", "12"),
         ("FELIX_MAX_SUBSCRIPTIONS_PER_CONN_TOTAL", "40"),
         ("FELIX_PUBLISH_QUORUM_TIMEOUT_MS", "2500"),
-        ("FELIX_SHARD_MOVE_HOLD_MS", "0"),
-        ("FELIX_SHARD_MOVE_HOLD_MAX", "33"),
     ];
     for (key, value) in vars {
         unsafe {
@@ -619,8 +617,6 @@ fn from_env_reads_the_admission_group_and_move_limits() {
     assert_eq!(config.max_subscriptions_per_conn, 12);
     assert_eq!(config.max_subscriptions_per_conn_total, Some(40));
     assert_eq!(config.publish_quorum_timeout_ms, 2500);
-    assert_eq!(config.shard_move_hold_ms, 0);
-    assert_eq!(config.shard_move_hold_max, 33);
 }
 
 /// **A zero where zero would disable a limit falls back to the default**,

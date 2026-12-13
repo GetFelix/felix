@@ -15,7 +15,6 @@ use felix_storage::LogCache;
 use felix_storage::log::{FsyncMode, LogConfig};
 use tempfile::TempDir;
 
-use crate::shards::routing::hold::MoveHold;
 use crate::shards::routing::{EngineShards, IngressRouter, routing_table_from};
 use crate::shards::watch::ShardAssignment;
 use crate::shards::{ShardKey, ShardKind};
@@ -48,15 +47,10 @@ pub(crate) struct Leader {
 
 impl Leader {
     pub(crate) async fn start() -> Self {
-        Self::start_holding(MoveHold::disabled()).await
+        Self::start_serving(ServedEngine::in_memory([stream_key(EPHEMERAL)])).await
     }
 
-    /// [`Self::start`], holding writes to a moving shard under `hold`.
-    pub(crate) async fn start_holding(hold: MoveHold) -> Self {
-        Self::start_serving(hold, ServedEngine::in_memory([stream_key(EPHEMERAL)])).await
-    }
-
-    async fn start_serving(hold: MoveHold, engine: ServedEngine) -> Self {
+    async fn start_serving(engine: ServedEngine) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = LogConfig {
             fsync_mode: FsyncMode::None,
@@ -166,7 +160,7 @@ impl Leader {
         router.publish(routing_table_from(&assignments, &nodes), &nodes);
 
         let engine = Arc::new(engine);
-        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)).with_move_hold(hold));
+        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)));
         ingress.set_engine_shards(Arc::clone(&engine) as Arc<dyn EngineShards>);
 
         Self {

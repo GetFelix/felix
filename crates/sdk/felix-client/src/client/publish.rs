@@ -19,6 +19,12 @@ impl Connection {
     /// client's connections while every publish to one shard keeps one
     /// writer. A keyed publish learns the stream's width from the broker
     /// once, on the first keyed publish to it.
+    ///
+    /// A publisher never re-sends, because a resend would reorder the stream.
+    /// A publish to an in-memory shard that is moving to another broker is
+    /// refused as `shard_unavailable` with reason `moving`, and nothing is
+    /// written. That refusal is retryable: send the publish again, and it
+    /// reaches the new owner once the routes name it.
     pub async fn publisher(&self) -> Result<crate::publish::Publisher> {
         Ok(self.publisher_handle())
     }

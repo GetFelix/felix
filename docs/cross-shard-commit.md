@@ -298,8 +298,7 @@ a repeated ask gets the decision. A stale prepare is fenced as above.
 
 **Participant moved.** A planned move or a membership change keeps the group
 and its log, so the lock table moves with it. Home addresses the shard, not a
-broker, and follows `not_leader` redirects and the move hold as a forwarded
-publish does. Messages name the shard's incarnation, so a participant refuses
+broker, and follows `not_leader` redirects as a forwarded publish does. Messages name the shard's incarnation, so a participant refuses
 any for an incarnation it is not.
 
 **Participant or home re-formed.** A [re-form](per-shard-raft.md#re-forming-a-group)

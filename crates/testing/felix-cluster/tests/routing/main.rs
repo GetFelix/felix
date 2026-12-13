@@ -12,6 +12,7 @@ mod explicit_shard;
 mod forwarded_quorum;
 mod handover_window;
 mod in_memory;
+mod in_memory_move;
 mod internal;
 mod jump_hash;
 mod kafka_leaders;
