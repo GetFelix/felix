@@ -501,10 +501,11 @@ Decided: such a log is refused, never read.
   part as pieces) is refused when it is read, from a local file or an
   installed snapshot.
 
-Every member decides alike because the refusal reads only the bytes of the
-entry or snapshot, which members that hold the same entry share. A member
-that refuses stops; it does not apply anything in the piece's place, so the
-cost is availability, never a divergence. The operator path is the alpha
+A member either refuses and stops, or never reaches a piece: a copy whose
+purge passed a whole piece batch opens and serves, and whether a producer
+snapshot survived or a sealed segment's index is intact also decides it. None
+applies anything in a piece's place, so members can lose availability but
+never hold different state. The operator path is the alpha
 one: the cluster, or the shard's copies, start again on empty directories.
 A log that only ever held plain publishes, single records and batch entries
 opens as before.
@@ -756,8 +757,11 @@ Every step through 9 lands before v9 freezes. Steps 2, 3 and 5 change bytes
 on disk: the frame (with the reserved stream id), the snapshot's next offset,
 `raft-reserved`, the `raft-epoch` file and the control plane's floor and
 bases. Step 8 removes the piece codes, so the frozen format carries no dead
-codes: frame code 9 is known only to refuse a frame that uses it, and the
-record format's piece bits are unknown flags. Steps 4, 7 and 9 add no new fields but change what stored values mean:
+frame or record codes: frame code 9 is known only to refuse a frame that uses
+it, and the record format's piece bits are unknown flags. Producer snapshot
+v5, `producers.forgotten` and the stream snapshot keep tables and `pieces`
+fields that are always empty, kept so a file with cut state is refused
+(`HoldsCut`) rather than silently rebuilt. Steps 4, 7 and 9 add no new fields but change what stored values mean:
 whether a count-0 entry takes an offset, how many records a frame holds, and
 cache versions in snapshots. A log written before them would read
 differently after, which a frozen format cannot allow.

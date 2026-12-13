@@ -306,7 +306,7 @@ every copy of the log says whose it is:
 
 Bits 31 and 30 together, and bits 31 and 28 together, are not used. Builds
 before batch entries wrote batch pieces and conditional pieces there; a
-record with either is refused as an unknown kind.
+record with either fails the scan as corrupt record flags (`RecordFlags`).
 
 Marking every record rather than only the first is what lets a log tell a
 batch it holds all of from one whose leader stopped partway: a batch is held

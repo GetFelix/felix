@@ -4904,7 +4904,9 @@ one-record batch and are taken either way.
 
 A producer whose batches a purge removed altogether is not just dropped. Its
 newest sequence stays as a tombstone, so a re-send of its first batch is
-refused as expired instead of being written a second time.
+refused as expired instead of being written a second time. Kafka producers
+are the exception: they restart at sequence 0 under the same id after an
+epoch bump, so their re-send is written.
 
 A member that installs a snapshot holds no record below it, so it cannot
 read those tombstones from its log. They travel in the snapshot instead. A
@@ -4925,10 +4927,9 @@ with nothing forgotten.
 The list's first table held cut batches in builds before batch entries. It
 is always written empty, and a snapshot or `producers.forgotten` file where
 it is not is refused, so every member that reads it stops alike ("Logs
-that hold pieces" in `docs/raft-batch-entries-design.md`). Kafka producers are the exception: they
-restart at sequence 0 under the same id after an epoch bump, so their re-send
-is written. Up to 4096 are kept per shard, oldest out first;
-see "`producers`: the producer snapshot" in `docs/storage-format.md`.
+that hold pieces" in `docs/raft-batch-entries-design.md`). Up to 4096 are
+kept per shard, oldest out first; see "`producers`: the producer snapshot" in
+`docs/storage-format.md`.
 
 The sender reads its log from its base to build the list, a chunk at a
 time, so appends go on while it does. That read is as long as the log.

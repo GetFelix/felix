@@ -173,7 +173,8 @@ with no log are refused with `error` (`invalid_request`).
 On a stream shard that runs on Raft (`docs/per-shard-raft.md`, "Conditional
 publishes") two things differ. A batch of several records is taken once
 the cluster finalizes `raft_conditional_batches`, as every 0.8 cluster does, and
-refused with `error` (`invalid_request`) until then; it is written whole or
+refused with `error` (`invalid_request`) until then (it also needs
+`raft_batch_entries` finalized, as a batch is one entry); it is written whole or
 not at all, and readers never see part of it. And every answer waits for a
 commit, whatever the stream's consistency level: `publish_ok` for the
 record's own entry, `offset_mismatch` for the entry the shard's log ended at
@@ -1773,12 +1774,9 @@ own log. The batch is written exactly once.
 
 On Raft, once the cluster finalizes `raft_batch_entries`, a batch is one log
 entry: it is held whole or not at all, and a re-send is answered from it.
-Until then each record is a log entry of its own. A batch goes to the group as one
-write, so a lapsed lease refuses all of it or none. A leader that stops
-partway can leave only the start of a batch in the next leader's log; the
-re-send then writes just the missing records and is answered from the first
-record's original offset. Other records can lie between the two parts, so a
-reader sees the batch's records in order but not always as one run. See
+Until then a batch of several records is refused before anything is written,
+so a leader change cannot leave part of one in the log. A re-send that matches
+only part of a held batch is answered `sequence_expired`. See
 `docs/per-shard-raft.md`, "Idempotent publishes" and "Batch entries".
 
 A producer is known while any of its batches is in the log. One whose batches
