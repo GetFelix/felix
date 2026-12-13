@@ -754,6 +754,7 @@ fn commands() -> Vec<MetaCommand> {
                 leader: s("b"),
                 planned_at_millis: 1,
                 offset_gap: 1,
+                offsets: false,
             },
         },
         MetaCommand::RecordRaftFloors {

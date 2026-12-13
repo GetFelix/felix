@@ -88,6 +88,7 @@ async fn a_stopped_copy_reads_and_plans_as_it_did_before_the_stop() {
             ordered: Some(Vec::new()),
             restore: None,
             next_offset: None,
+            offsets: false,
         };
         plan_reform(&record, &reports)
     };
@@ -270,6 +271,7 @@ impl crate::raft_copy::GapFold for Given {
         _log: &'a crate::raft_log::FrameStore,
         _base: Option<crate::raft_log::LogPoint>,
         gap_end: crate::raft_log::LogPoint,
+        _first_offset: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = std::io::Result<crate::raft_log::StoredSnapshot>>

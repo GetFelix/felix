@@ -51,13 +51,16 @@ pub struct ReformPlans {
 }
 
 impl ReformPlans {
-    /// Start a plan over `shards`, the Raft shards in scope.
+    /// Start a plan over `shards`, the Raft shards in scope. `offsets` is
+    /// `None` until the fleet finalized `raft_reform_offsets`, then the
+    /// brokers that report it.
     pub(crate) fn create(
         &self,
         scope: ReformScope,
         restore: Option<ReformRestore>,
         shards: &[ShardAssignment],
         dead: &BTreeSet<String>,
+        offsets: Option<&BTreeSet<String>>,
         now: Instant,
     ) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -71,7 +74,7 @@ impl ReformPlans {
         });
         let shards = shards
             .iter()
-            .map(|s| ShardSurvey::new(s, dead, restore.as_ref(), now))
+            .map(|s| ShardSurvey::new(s, dead, restore.as_ref(), offsets, now))
             .collect();
         let mut plans = self.plans.lock();
         if plans.len() >= MAX_PLANS {
@@ -454,9 +457,22 @@ impl ShardSurvey {
         shard: &ShardAssignment,
         dead: &BTreeSet<String>,
         restore: Option<&PlannedRestore>,
+        offsets: Option<&BTreeSet<String>>,
         now: Instant,
     ) -> Self {
-        let record = shard.reform_record(dead).map_err(|err| err.to_string());
+        let asked_brokers: BTreeSet<String> = shard
+            .placed
+            .as_ref()
+            .map(|placed| placed.brokers.difference(dead).cloned().collect())
+            .unwrap_or_default();
+        // Finalizing skips a broker that is down, and one still running an
+        // older build can answer the survey and start the epoch from its
+        // first index. Every asked broker must report the feature.
+        let offsets = offsets.is_some_and(|reporting| asked_brokers.is_subset(reporting));
+        let record = shard
+            .reform_record(dead)
+            .map(|record| GroupRecord { offsets, ..record })
+            .map_err(|err| err.to_string());
         let record = match restore {
             None => record,
             Some(restore) => record.and_then(|mut record| {
@@ -464,11 +480,6 @@ impl ShardSurvey {
                 Ok(record)
             }),
         };
-        let asked_brokers = shard
-            .placed
-            .as_ref()
-            .map(|placed| placed.brokers.difference(dead).cloned().collect())
-            .unwrap_or_default();
         let (record, outcome, probes) = match record {
             Ok(record) => {
                 let probes = first_probes(&record);
@@ -619,8 +630,27 @@ pub(crate) async fn answer(
             }
             let shards = in_scope(store.list_shard_assignments().await?, &scope);
             let dead = store.dead_nodes().await?;
+            // Read once at creation: the post-stop compare re-plans with the
+            // same gate, and finalizing is one-way, so the write that checks
+            // it again never finds it withdrawn. A broker's features cannot
+            // drop below an enabled one either: registration refuses it.
+            let feature = felix_common::fleet::RAFT_REFORM_OFFSETS.name();
+            let offsets: Option<BTreeSet<String>> =
+                if store.enabled_fleet_features().await?.contains(feature) {
+                    Some(
+                        store
+                            .list_nodes()
+                            .await?
+                            .into_iter()
+                            .filter(|node| node.status.features.contains(feature))
+                            .map(|node| node.node_id)
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
             ReformReply::Created {
-                plan_id: plans.create(scope, restore, &shards, &dead, now),
+                plan_id: plans.create(scope, restore, &shards, &dead, offsets.as_ref(), now),
             }
         }
         ReformRequest::View { plan_id } => ReformReply::Plan {

@@ -46,6 +46,7 @@ fn planned(
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     answer_all(&plans, now, SurveyKind::Survey, read);
@@ -169,6 +170,7 @@ fn a_plan_still_surveying_or_unknown_is_not_applied() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     assert!(plans.apply(&id, &[], now).is_err());
@@ -270,6 +272,7 @@ fn restore_plan(now: Instant, restore: ReformRestore) -> (ReformPlans, String) {
         Some(restore),
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     answer_all(&plans, now, SurveyKind::Survey, whole);
@@ -316,6 +319,7 @@ fn an_older_plan_is_not_applied_after_a_newer_one_wrote() {
         Some(restore(5, 3, None)),
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     answer_all(&plans, now, SurveyKind::Survey, whole);

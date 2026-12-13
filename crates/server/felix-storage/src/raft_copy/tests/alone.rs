@@ -39,6 +39,7 @@ impl GapFold for Fold {
         _log: &'a crate::raft_log::FrameStore,
         _base: Option<LogPoint>,
         gap_end: LogPoint,
+        _first_offset: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = io::Result<crate::raft_log::StoredSnapshot>>
@@ -135,6 +136,8 @@ async fn reform(copies: &CopyRoot, dir: &Path) -> io::Result<Aloned> {
             member: &member,
             record: &LocalRecord,
             floor: None,
+            next_offset: None,
+            offsets: false,
         })
         .await
 }
@@ -171,6 +174,8 @@ async fn stop_if(
                 member: &member,
                 record: &LocalRecord,
                 floor: None,
+                next_offset: None,
+                offsets: false,
             },
             may_stop,
         )

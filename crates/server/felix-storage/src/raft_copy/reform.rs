@@ -106,8 +106,11 @@ pub(crate) struct CopyRead {
     pub(crate) committed: Option<u64>,
     /// The term of the vote it saved, `None` when it never voted.
     pub(crate) vote: Option<u64>,
-    /// Its `raft-reserved`.
+    /// Its `raft-reserved`: the index it reserves through.
     pub(crate) reserved: Option<u64>,
+    /// The next offset its `raft-reserved` reserves below. `None` from a
+    /// broker that predates the offset, which reads as `reserved + 1`.
+    pub(crate) reserved_offset: Option<u64>,
     /// The highest floor it holds, from its `raft-floor` or a trim record at
     /// or below its saved commit, with that trim's headers. A copy that
     /// installed a purge snapshot holds no trim record for its floor, so
@@ -167,6 +170,7 @@ pub(crate) fn read_copy(
             committed: None,
             vote: None,
             reserved: None,
+            reserved_offset: None,
             floor: None,
             rotated_by: None,
             terms: probes.iter().map(|index| (*index, None)).collect(),
@@ -182,6 +186,7 @@ pub(crate) fn read_copy(
     let kept = read_kept(path, index_spacing_bytes)?;
     let held = held::read(path, &label, index_spacing_bytes)?;
     let epoch = epoch_file::load(path)?;
+    let reservation = reserved::load_reservation(path)?;
     let mut purged = crate::raft_log::purged_point(path).map_err(named)?;
     let vote = crate::disk_log::saved_vote_generation(path)
         .map_err(io::Error::other)?
@@ -198,7 +203,8 @@ pub(crate) fn read_copy(
             purged: None,
             committed: None,
             vote,
-            reserved: reserved::load(path)?.map(Index::get),
+            reserved: reservation.map(|r| r.index.get()),
+            reserved_offset: reservation.map(|r| r.next_offset),
             floor: None,
             rotated_by: None,
             terms: probes.iter().map(|index| (*index, None)).collect(),
@@ -276,7 +282,8 @@ pub(crate) fn read_copy(
         purged: purged.map(|purged| purged.index.get()),
         committed: kept.committed,
         vote,
-        reserved: reserved::load(path)?.map(Index::get),
+        reserved: reservation.map(|r| r.index.get()),
+        reserved_offset: reservation.map(|r| r.next_offset),
         floor,
         rotated_by: None,
         terms,

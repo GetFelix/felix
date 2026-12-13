@@ -170,6 +170,7 @@ async fn replan(
             planned_at_millis: PLANNED_AT,
         }),
         next_offset: None,
+        offsets: false,
     };
     let mut asked = first_probes(&record);
     let mut reports = BTreeMap::new();

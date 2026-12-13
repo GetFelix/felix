@@ -419,9 +419,13 @@ async fn base_offsets_at_level(
 pub(crate) async fn abandon_raft_epoch(
     port: &dyn Propose,
     key: &ShardKey,
-    start: AbandonEpochStart,
+    mut start: AbandonEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
     require_members_at(port, ABANDON_EPOCH_LEVEL).await?;
+    start.offsets = port
+        .cluster_version_if_known()
+        .await
+        .is_some_and(|level| level >= RAFT_EPOCH_OFFSETS_LEVEL);
     assignment_of(
         port,
         MetaCommand::AbandonRaftEpoch {

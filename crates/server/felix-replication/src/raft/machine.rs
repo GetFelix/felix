@@ -590,7 +590,9 @@ pub(crate) fn base_snapshot(
 /// stored snapshot of the copy in `dir` with every entry after it through
 /// `base` applied, and `voters` as the membership, held at `gap_end`. The
 /// log must end at `base`. Every voter holds the same base, so every voter
-/// folds the same state whatever snapshot it starts from.
+/// folds the same state whatever snapshot it starts from. The gap's end
+/// comes with the epoch's first offset as its base records it, `None` to
+/// derive it from the base.
 ///
 /// A stored snapshot past `base` is refused: it holds entries the re-form
 /// drops. The one exception is this fold itself, stored by a start that
@@ -601,7 +603,7 @@ pub(crate) async fn gap_snapshot(
     kind: ShardKind,
     voters: &std::collections::BTreeSet<super::types::MemberId>,
     base: Option<LogPoint>,
-    gap_end: LogPoint,
+    (gap_end, first_offset): (LogPoint, Option<u64>),
     carry_offsets: bool,
 ) -> io::Result<StoredSnapshot> {
     let label = dir.display().to_string();
@@ -639,7 +641,16 @@ pub(crate) async fn gap_snapshot(
         None => 0,
     };
     let data = stored.map(|stored| stored.data).unwrap_or_default();
-    let data = fold_through(log, kind, data, from, base, gap_end, carry_offsets).await?;
+    let data = fold_through(
+        log,
+        kind,
+        data,
+        from,
+        base,
+        (gap_end, first_offset),
+        carry_offsets,
+    )
+    .await?;
     Ok(StoredSnapshot { last, meta, data })
 }
 
@@ -660,7 +671,16 @@ pub(crate) async fn gap_snapshot_in(
         felix_storage::raft_log::FrameStoreConfig::from(config),
     )
     .map_err(io::Error::other)?;
-    let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end, carry_offsets).await;
+    let folded = gap_snapshot(
+        dir,
+        &log,
+        kind,
+        voters,
+        base,
+        (gap_end, None),
+        carry_offsets,
+    )
+    .await;
     log.close().await.map_err(io::Error::other)?;
     folded
 }
@@ -673,7 +693,7 @@ async fn fold_through(
     data: Bytes,
     from: u64,
     base: Option<LogPoint>,
-    gap_end: LogPoint,
+    (gap_end, first_offset): (LogPoint, Option<u64>),
     carry_offsets: bool,
 ) -> io::Result<Bytes> {
     let applied = from > 0;
@@ -722,7 +742,7 @@ async fn fold_through(
     if let Some(mut cache) = cache {
         return cpu(move || cache.cut().snapshot()).await;
     }
-    let end = gap_end_offset(log, base, gap_end)?;
+    let end = gap_end_offset(log, base, gap_end, first_offset)?;
     // The gap carries the base's rule over, as the re-form's purged id does.
     let switched = log
         .epoch_switched(base.map(|base| base.index))
@@ -756,11 +776,17 @@ async fn fold_through(
 }
 
 /// The offset after a re-form's gap: where the epoch's first entry starts,
-/// as the frame log derives it from the base's end. A member that installs
-/// the gap snapshot and one that keeps the base must agree on it.
-fn gap_end_offset(log: &FrameStore, base: Option<LogPoint>, gap_end: LogPoint) -> io::Result<u64> {
+/// the first offset its base records or, without one, as the frame log
+/// derives it from the base's end. A member that installs the gap snapshot
+/// and one that keeps the base must agree on it.
+fn gap_end_offset(
+    log: &FrameStore,
+    base: Option<LogPoint>,
+    gap_end: LogPoint,
+    first_offset: Option<u64>,
+) -> io::Result<u64> {
     let base = base.map(|base| base.index);
-    log.epoch_first_offset(base, gap_end.index.next())
+    log.epoch_first_offset(base, gap_end.index.next(), first_offset)
         .map_err(io::Error::other)?
         .ok_or_else(|| {
             invalid(format!(

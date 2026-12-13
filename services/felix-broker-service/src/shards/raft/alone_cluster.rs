@@ -162,11 +162,18 @@ impl RaftShards {
         };
         let kind = key.kind;
         let local = self.local.as_str();
+        // A group of one starts its offsets at its first index: the broker
+        // cannot tell whether the control plane has finalized
+        // `raft_reform_offsets`, and a write before it refuses a base whose
+        // offsets start lower. The epoch's index bounds cover its offsets
+        // while an entry holds one record.
+        let offsets = false;
+        let carry = self.fleet.supports(fleet::RAFT_SNAPSHOT_OFFSETS);
         let fold = |copy: u64| {
-            Box::new(GapSnapshot::new(
-                kind,
-                BTreeSet::from([MemberId::new(local, copy)]),
-            )) as Box<dyn GapFold>
+            Box::new(
+                GapSnapshot::new(kind, BTreeSet::from([MemberId::new(local, copy)]))
+                    .carrying_offsets(carry),
+            ) as Box<dyn GapFold>
         };
         let member = |copy: u64| MemberId::new(local, copy).to_string();
         Ok(root
@@ -183,6 +190,8 @@ impl RaftShards {
                     member: &member,
                     record: &LocalRecord,
                     floor: offset_floor(assignment),
+                    next_offset: offsets_end(assignment),
+                    offsets,
                 },
                 may_stop,
             )
@@ -309,6 +318,18 @@ fn offset_floor(a: &ShardAssignment) -> Option<u64> {
         .map(|floor| floor.offset_floor.max(floor.index))
 }
 
+/// One past the highest offset the control plane holds as committed in
+/// any epoch of this incarnation: the offset column beside [`offset_floor`].
+fn offsets_end(a: &ShardAssignment) -> Option<u64> {
+    a.raft_floor
+        .filter(|floor| floor.incarnation == a.incarnation)
+        .map(|floor| {
+            floor
+                .next_offset
+                .unwrap_or_else(|| floor.offset_floor.max(floor.index).saturating_add(1))
+        })
+}
+
 /// The request body: the plan as the control plane's `ReformEpochStart`.
 fn request(
     key: &ShardKey,
@@ -327,8 +348,10 @@ fn request(
             lost_end: None,
         });
     let expected = plan.bases.len() as u64 - 1;
-    // Mirrors the control plane's bound: the epoch's reported index and the
-    // offset floor, whichever is higher.
+    // Mirrors the control plane's index bound: the epoch's reported index
+    // and the offset floor, whichever is higher. The offset column needs no
+    // stand-in: the write holds the base's first offset to the floor's next
+    // offset as it stands then.
     let planned_floor = assignment
         .raft_floor
         .filter(|floor| floor.incarnation == assignment.incarnation)

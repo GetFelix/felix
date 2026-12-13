@@ -809,6 +809,14 @@ impl MetaCommand {
             {
                 55
             }
+            // Finalizing re-form offsets lets a plan start an epoch's offsets
+            // below its first index, which members before level 61 would
+            // drop from the base and so start at the first index.
+            Self::FinalizeFleetFeature { feature, .. }
+                if feature == felix_common::fleet::RAFT_REFORM_OFFSETS.name() =>
+            {
+                61
+            }
             Self::RegisterNodeInFleet { .. } | Self::FinalizeFleetFeature { .. } => 2,
             Self::CreateResources { .. } => 5,
             Self::RevokePrincipals { .. } => 7,
@@ -842,6 +850,9 @@ impl MetaCommand {
             Self::StartAloneEpoch { .. } => 55,
             // A member before level 56 would refuse the entry and keep the
             // lost epoch where the others start the next one.
+            // One that records the base's offsets needs level 61, where a
+            // member keeps them.
+            Self::AbandonRaftEpoch { start, .. } if start.offsets => 61,
             Self::AbandonRaftEpoch { .. } => 56,
             // A member before level 57 would refuse the entry and keep a
             // fence the others ended.

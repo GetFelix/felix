@@ -17,7 +17,7 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 
 use super::RaftStore;
 use super::codec::record_from_entry;
-use super::frame_log::{LogStart, gap_end_offset};
+use super::frame_log::{LogStart, epoch_offset};
 use super::purged::Purged;
 use super::slow::WriteTimes;
 use super::{
@@ -377,7 +377,7 @@ where
                         // over records: no snapshot below the first index
                         // carries a stream's base, so that would drop it.
                         match reform_gap(shared.dir(), tail, first).await? {
-                            GapCheck::Gap => {
+                            GapCheck::Gap(planned) => {
                                 // The entries' conditionals were decided at
                                 // the purged id's end. A gap ending anywhere
                                 // else would put them at another offset than
@@ -387,7 +387,7 @@ where
                                     index: tail,
                                     offset: first_offset(log, tail)?,
                                 };
-                                let derived = gap_end_offset(after, first);
+                                let derived = epoch_offset(after, first, planned);
                                 if at != derived {
                                     return Err(invalid(format!(
                                         "{}: the purged id ends the re-form's gap at offset \
@@ -717,7 +717,7 @@ where
             && log.base_index() < tail
             && matches!(
                 reform_gap(shared.dir(), tail, index.saturating_next()).await?,
-                GapCheck::Gap
+                GapCheck::Gap(_)
             )
         {
             return shared.store_purged(purged).await;
@@ -791,8 +791,9 @@ impl Batch {
 /// What an append past the tail finds against the copy's latest re-form.
 enum GapCheck {
     /// `[tail, first)` is the gap the re-form left: the base ends at `tail`
-    /// and the epoch starts at `first`.
-    Gap,
+    /// and the epoch starts at `first`, at the first offset the base
+    /// records when it records one.
+    Gap(Option<Offset>),
     /// Anything else, with the latest base's first index when there is one.
     Other(Option<Index>),
 }
@@ -816,7 +817,7 @@ async fn reform_gap(dir: &std::path::Path, tail: Index, first: Index) -> io::Res
         .map_err(io::Error::other)??;
     Ok(match epoch.and_then(|epoch| epoch.bases.last().copied()) {
         Some(base) if base.base_end() == tail.get() && base.first_index == first.get() => {
-            GapCheck::Gap
+            GapCheck::Gap(base.first_offset)
         }
         base => GapCheck::Other(base.map(|base| Index::new(base.first_index))),
     })

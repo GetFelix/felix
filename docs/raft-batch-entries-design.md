@@ -11,8 +11,13 @@ plane's metadata log stays on the record log (#3567). Of step 5, a
 leader's floor report carries its next offset and the control plane keeps
 the highest one (`raft_floor.next_offset`, metadata level 60).
 `raft-reserved` and `raft-epoch` are at version 2 with their offsets, and a
-re-form records its base's first offset (still its first index) and lost
-range end (metadata level 61). No bound reads an offset yet.
+re-form records its base's first offset and lost range end (metadata level
+61). A copy starts a re-formed epoch at the first offset its base records,
+and once the fleet finalizes `raft_reform_offsets` a control-plane re-form
+takes that offset from the offset bounds (see "The fleet gate for offset
+bounds"). The base's and each copy's next offset are still read as their
+indexes, groups of one and abandons still start their offsets at the first
+index, and the restore line is still in indexes.
 
 Step 6's wire is built: the `u8 skip_reason` in the 0.8 event batch layout
 and `skipped_reason` on group records, surfaced by every client. The broker
@@ -282,8 +287,65 @@ epoch-0 death after the election. The broader
 `FelixRaftReformBatchKept{TwoReforms,OldKept}` configs and their NoEarlier
 twins stay unregistered: none finished in six hours.
 
-Three places outside `vouch.rs` fold the two numbers into one today and must
-split them: `offset_floor` and `request`'s planned floor in
+**The fleet gate for offset bounds.** An epoch's first offset is only
+safe below its first index if every member of the group starts the epoch
+there. A broker that predates it derives the start from the first index
+(the gap padding), and one on an older binary may drop the base's offsets
+and write a version 1 `raft-epoch`. Its members would then disagree on
+every offset of the epoch, and `BasesDiffer` would not notice, because it
+matches bases by log id. Metadata level 61 covers only the control plane's
+members.
+
+The gate is the fleet feature `raft_reform_offsets`. A broker reports it
+once it starts an epoch at its base's recorded first offset and reports its
+reservations' offsets in the survey. It is in the 0.8 baseline, so the
+control plane refuses a broker that lacks it, and finalizing it needs level
+61, so a finalized fleet has both. Until it is finalized:
+
+- a re-form plan sets its first offset to its first index, which every
+  broker derives by itself, so the old padding still decides;
+- the control plane refuses to write a base whose first offset differs
+  from its first index (`OffsetsNotFinalized`). It reads the gate from its
+  own replicated state in the same apply as the write, so every member
+  decides alike;
+- an abandon records its offsets only when every member is at level 61,
+  and its first offset is its first index (the time line) either way.
+
+Finalizing skips brokers that are down, and one of them can still be
+running an older build. If its network comes back it can answer a survey
+and start the epoch from its first index. So a plan uses the offset bounds
+only when every broker it asks, the placed ones not declared dead, reports
+the feature in its node record. Otherwise it keeps the first index.
+
+Once it is finalized and every asked broker reports it, the plan takes the
+highest of the offset column below, and the write checks that the first
+offset reaches the floor's next offset and every earlier epoch's first
+offset. Two bounds have no offset form in
+the survey yet: the base's next offset and each copy's next offset are read
+as the index after the entry. That is an upper bound while an entry holds
+at most one record, so step 7 needs the survey to report them first. A
+group of one re-formed by its broker, and a standalone broker, keep the
+first offset at the first index: the broker cannot tell whether the control
+plane has finalized the gate.
+
+`FelixRaftReform` checks this rule with the offset switch on (`OffsetsGate`,
+the `FelixRaftReformMarkerKept` configurations): the gap takes no offset,
+the epoch can start below where the padding would put it, and no offset is
+given out twice. Without the reservations among the bounds, TLC finds one
+that is. The model has no trims and no restore, so the carried trim floor
+and the restore line are not among its bounds; `FelixRaftRestoreRepeated`
+checks the line in offsets.
+
+The gap padding that remains (`gap_end_offset`) only applies to a base
+that records no first offset, so a base written before level 61 still
+opens.
+
+Three places outside `vouch.rs` folded the two numbers into one. The
+abandon bound now adds the floor's next offset and earlier first offsets
+when it records offsets. The alone-cluster plan carries the floor's next
+offset beside its index floor. The planned floor stays an index check, and
+the write holds the first offset to the floor's next offset itself. The
+three were `offset_floor` and `request`'s planned floor in
 `felix-broker-service` `shards/raft/alone_cluster.rs`, and the abandon bound
 (`floor.index.max(floor.offset_floor)`) in `felix-controlplane-service`
 `model/shard/raft_reform/abandon.rs`.

@@ -238,6 +238,7 @@ impl GapFold for Empty {
         _log: &'a crate::raft_log::FrameStore,
         base: Option<crate::raft_log::LogPoint>,
         gap_end: crate::raft_log::LogPoint,
+        _first_offset: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = std::io::Result<crate::raft_log::StoredSnapshot>>

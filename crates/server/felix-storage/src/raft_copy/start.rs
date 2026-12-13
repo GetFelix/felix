@@ -89,14 +89,17 @@ pub(crate) struct Start {
 /// voter's snapshot at the gap's end is a fold".
 pub trait GapFold: Send + Sync {
     /// The snapshot at `gap_end` for the copy in `dir`, whose log, `log`,
-    /// ends at `base` (`None`: it holds no entry). The start holds `dir`'s
-    /// lock through `log`, so the fold reads it and opens no other.
+    /// ends at `base` (`None`: it holds no entry). `first_offset` is the
+    /// epoch's first offset as its base records it, `None` to pad by index
+    /// ([`FrameStore::epoch_first_offset`]). The start holds `dir`'s lock
+    /// through `log`, so the fold reads it and opens no other.
     fn fold<'a>(
         &'a self,
         dir: &'a Path,
         log: &'a FrameStore,
         base: Option<LogPoint>,
         gap_end: LogPoint,
+        first_offset: Option<u64>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<StoredSnapshot>> + Send + 'a>>;
 }
 
@@ -535,11 +538,14 @@ pub(super) async fn start_with(
                 index: Index::new(last.index),
             });
             let log = open_under(dir, &label, config, lock)?;
-            let end =
-                log.epoch_first_offset(base_last.map(|last| last.index), Index::new(index + 1));
+            let end = log.epoch_first_offset(
+                base_last.map(|last| last.index),
+                Index::new(index + 1),
+                base.first_offset,
+            );
             let switched = log.epoch_switched(base_last.map(|last| last.index));
             let folded = match fold {
-                Some(fold) => Some(fold.fold(dir, &log, base_last, at).await),
+                Some(fold) => Some(fold.fold(dir, &log, base_last, at, base.first_offset).await),
                 None => None,
             };
             lock = close_keeping(&log, dir).await?;

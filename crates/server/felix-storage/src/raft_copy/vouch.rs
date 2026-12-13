@@ -57,6 +57,13 @@ pub struct GroupRecord<B> {
     pub ordered: Option<Vec<BTreeSet<VoterId<B>>>>,
     /// Set when the operator re-forms the group from a backup point.
     pub restore: Option<RestoreAt>,
+    /// Whether every broker that may start the epoch starts it at the first
+    /// offset the plan records: the fleet finalized `raft_reform_offsets`.
+    /// Only then does the plan take its first offset from the offset
+    /// bounds; otherwise the first offset is the first index, which an
+    /// older broker derives by itself. `docs/raft-batch-entries-design.md`,
+    /// "The fleet gate for offset bounds".
+    pub offsets: bool,
 }
 
 /// How far past the time line (`RESTORE_OFFSETS_PER_MILLI` times the
@@ -183,9 +190,12 @@ pub(crate) struct ReformPlan<B> {
     /// holds, and every floor a copy carries. For a restore, also at least
     /// the point plus the gap.
     pub(crate) first_index: u64,
-    /// The epoch's first offset. Its first index for now: while an offset
-    /// is never above its index, every bound on the first index also bounds
-    /// the offsets.
+    /// The epoch's first offset. With [`GroupRecord::offsets`], the highest
+    /// of the offset bounds: the floor's next offset, every reservation's
+    /// next offset, every earlier epoch's first offset, every copy's end,
+    /// the carried trim floor and a restore's line. Without it, the first
+    /// index, which bounds every offset while an offset is never above its
+    /// index.
     pub(crate) first_offset: u64,
     /// Where the offsets the plan loses end: the record's committed next
     /// offset, capped at the first offset. `None` when no leader reported
@@ -605,7 +615,7 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
     // Offsets acknowledged after the copy, by the lost cluster or by an
     // earlier restore from any backup, are in no restored file. All of
     // them are below the time line at the plan's time.
-    let first_index = match record.restore {
+    let line = match record.restore {
         Some(restore) => {
             let line = restore.first_index().ok_or(Refused::RestoreTooLate {
                 planned_at_millis: restore.planned_at_millis,
@@ -615,6 +625,15 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
                 .map(|floor| floor.index)
                 .max(record.offset_floor)
                 .max(earlier);
+            // In offsets too: an offset below the line's reach is reused
+            // whichever column it was counted in.
+            let given = if record.offsets {
+                given
+                    .max(offsets_floor(record).map(|end| end.saturating_sub(1)))
+                    .max(record.bases.iter().map(EpochBase::first_offset).max())
+            } else {
+                given
+            };
             if let Some(given) = given
                 && !restore_line_clears(line, restore.gap, given)
             {
@@ -624,11 +643,16 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
                     gap: restore.gap,
                 });
             }
-            first_index.max(line)
+            Some(line)
         }
-        None => first_index,
+        None => None,
     };
-    let first_offset = first_index;
+    let first_index = first_index.max(line.unwrap_or(0));
+    let first_offset = if record.offsets {
+        first_offset(record, &copies, floor.as_ref(), line)?
+    } else {
+        first_index
+    };
     let lost_end = record
         .next_offset
         .map(|end| end.min(first_offset).max(base_end));
@@ -648,6 +672,62 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
         cut_by_vote,
         floor,
     })
+}
+
+/// One past the highest offset the control plane holds as committed: the
+/// floor's next offset, or without one the offset floor plus one, which is
+/// never below it while an entry holds at most one record.
+fn offsets_floor<B>(record: &GroupRecord<B>) -> Option<u64> {
+    record
+        .next_offset
+        .or_else(|| record.offset_floor.map(|floor| floor.saturating_add(1)))
+}
+
+/// The epoch's first offset: the highest of the offset bounds, each the
+/// offset form of a first-index bound ("Re-form and restore start in both
+/// numbers" in `docs/raft-batch-entries-design.md`). A bound the survey
+/// does not report in offsets yet, the base's and each copy's next offset,
+/// is read as its index, never below the offset while an entry holds at
+/// most one record.
+fn first_offset<B>(
+    record: &GroupRecord<B>,
+    copies: &[Copy<'_, B>],
+    floor: Option<&CarriedFloor>,
+    line: Option<u64>,
+) -> Result<u64, Refused<B>> {
+    // Every offset a copy counted toward a commit is below its synced
+    // reservation, so this is what a relaxed crash can have acknowledged
+    // past what any disk still holds.
+    let reserved = copies
+        .iter()
+        .filter_map(|c| match (c.read.reserved_offset, c.read.reserved) {
+            (Some(offset), _) => Some(Ok(offset)),
+            (None, Some(index)) => Some(index.checked_add(1).ok_or(Refused::NoIndexLeft)),
+            (None, None) => None,
+        })
+        .collect::<Result<Vec<u64>, _>>()?
+        .into_iter()
+        .max();
+    // Covers the base too: the source copy holds it.
+    let held = copies
+        .iter()
+        .filter(|c| c.epoch.is_some())
+        .map(|c| c.end)
+        .max();
+    let earlier = record.bases.iter().map(EpochBase::first_offset).max();
+    let carried = floor.map(|floor| floor.floor.max(floor.offset.saturating_add(1)));
+    Ok([
+        offsets_floor(record),
+        reserved,
+        held,
+        earlier,
+        carried,
+        line,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0))
 }
 
 /// Whether a restore whose time line plus `gap` is `line` starts past every

@@ -89,6 +89,7 @@ pub(crate) fn copy(
         committed,
         vote,
         reserved: None,
+        reserved_offset: None,
         floor: None,
         rotated_by: None,
         terms: probes
@@ -155,6 +156,7 @@ fn every_broker_readable_plans_an_unmarked_reform() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     assert_eq!(plans.view(&id, now).unwrap().state, "surveying");
@@ -188,6 +190,7 @@ fn a_lost_majority_is_marked_and_names_what_may_be_lost() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     survey(&plans, now, |node, probes| match node {
@@ -218,6 +221,7 @@ fn an_answer_for_another_round_or_broker_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     let first = plans.surveys_for("a", now).remove(0);
@@ -261,6 +265,7 @@ fn a_broker_that_never_answers_blocks_its_shard() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     for node in ["a", "b"] {
@@ -290,6 +295,7 @@ fn a_report_of_another_version_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     let survey = plans.surveys_for("a", now).remove(0);
@@ -309,6 +315,7 @@ fn another_member_has_no_plan() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        None,
         now,
     );
     let next = ReformPlans::default();
@@ -337,7 +344,14 @@ fn a_raft_cache_shard_is_planned_like_a_stream_shard() {
 
     let plans = ReformPlans::default();
     let now = Instant::now();
-    let id = plans.create(ReformScope::Cluster, None, &picked, &BTreeSet::new(), now);
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &picked,
+        &BTreeSet::new(),
+        None,
+        now,
+    );
     let asked = survey(&plans, now, |_, probes| {
         copy(&LOG, Some(4), Some(2), probes)
     });
@@ -346,4 +360,33 @@ fn a_raft_cache_shard_is_planned_like_a_stream_shard() {
     let shard = &view.shards[0];
     assert_eq!(shard.state, "reform", "{shard:?}");
     assert_eq!(shard.plan.as_ref().unwrap().voters.len(), 3);
+}
+
+/// Finalizing skips a broker that is down, which may still run a build that
+/// starts an epoch from its first index. The plan takes its first offset
+/// from the offset bounds only when every broker it asks reports the
+/// feature; a broker declared dead is not asked.
+#[test]
+fn a_plan_uses_offset_bounds_only_when_every_asked_broker_reports_them() {
+    let offsets = |reporting: Option<&[&str]>, dead: &[&str]| {
+        let plans = ReformPlans::default();
+        let reporting = reporting.map(set);
+        plans.create(
+            ReformScope::Cluster,
+            None,
+            &[shard()],
+            &set(dead),
+            reporting.as_ref(),
+            Instant::now(),
+        );
+        let all = plans.plans.lock();
+        all[0].shards[0].record.as_ref().unwrap().offsets
+    };
+    assert!(!offsets(None, &[]), "not finalized");
+    assert!(offsets(Some(&["a", "b", "c"]), &[]));
+    assert!(
+        !offsets(Some(&["a", "b"]), &[]),
+        "c does not report raft_reform_offsets"
+    );
+    assert!(offsets(Some(&["a", "b"]), &["c"]), "c is declared dead");
 }

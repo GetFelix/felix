@@ -341,6 +341,9 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         | "raft_snapshot_offsets"
         // Off, a broker does not stand or re-send kept sets.
         | "replica_election" => Off::FailsClosed,
+        // Off, a re-form plan starts the epoch's offsets at its first index,
+        // which every broker derives the same way.
+        "raft_reform_offsets" => Off::FailsClosed,
         // Read by the control plane, which refuses an abandon until it is
         // finalized.
         "raft_abandon"
