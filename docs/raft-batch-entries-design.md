@@ -32,9 +32,12 @@ other run as removed. A run inside the epoch's lost range,
 `[base next offset, lost_end)` with `lost_end` read from the copy's
 `raft-epoch`, is lost in re-form instead (`FrameLog::reform_skip`), and the
 broker logs the first such run once per log. A run that holds both a removal and a re-form gap carries the more
-serious reason; the split across two batches described below is not built. Cache watch
-changes carry no skip count to attach a reason to, so they gain none here: a
-watch's offsets are sparse by design, and a count on its changes is not built.
+serious reason; the split across two batches described below is not built. A cache
+watch change carries `skipped_before` and `skipped_reason` too, only to a client
+that offered `0x0800`. A watch's offsets stay sparse by design and the count
+never includes offsets other keys consumed. The broker sends neither today:
+a watch that resumes below what a member kept is resnapshotted instead of
+replayed across a hole, so there is no skip to report yet.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk

@@ -125,6 +125,8 @@ impl CacheWatchHandle {
                     value: or_null(change.value.map(|v| v.to_vec().into())),
                     offset: BigInt::from(change.offset),
                     expires_at_millis: BigInt::from(change.expires_at_millis),
+                    skipped_before: BigInt::from(change.skipped_before),
+                    skip_reason: change.skip_reason.as_str().to_string(),
                 }),
                 lagged_resume_from: Either::B(Null),
                 shard_moved: Either::B(Null),

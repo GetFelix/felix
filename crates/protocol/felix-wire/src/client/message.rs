@@ -837,6 +837,18 @@ pub enum Message {
         /// `0` for a delete.
         #[serde(default)]
         expires_at_millis: u64,
+        /// How many offsets the watch passed over directly below this change
+        /// because they hold nothing to deliver: trimmed, removed by
+        /// retention, or jumped by a re-form. Sent only to a client that
+        /// negotiated `FLAG_EVENT_BATCH_SKIPPED`, and left out when `0`, so
+        /// any other client gets the frame it always got. Offsets other keys
+        /// consumed are not counted.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        skipped_before: u64,
+        /// Why the `skipped_before` offsets hold nothing. Sent whenever
+        /// `skipped_before` is, and absent with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skipped_reason: Option<SkipReason>,
     },
     /// The watch fell behind and its queue dropped changes; the broker ends the
     /// event stream after sending this. Filtering makes offsets sparse, so a

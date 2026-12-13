@@ -91,7 +91,7 @@ Field definitions:
   | `0x0100` | `BINARY_PUBLISH_IDEMPOTENT` | Modifier on `0x0008`: the batch carries an idempotent producer's id and sequence |
   | `0x0200` | `BINARY_PUBLISH_ACK_CODE` | Modifier on `0x0010`: a failed ack carries an error code and retry class |
   | `0x0400` | `BINARY_PUBLISH_ACK_DETAIL` | Modifier on `0x0200`: the code is followed by the error's `detail` (reason, suggested wait) |
-  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event, and a `skip_reason` |
+  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event, and a `skip_reason`. A cache watch's `cache_event` carries the same two fields only to a client that offered it |
   | `0x1000` | `BINARY_PUBLISH_ACK_OFFSET` | Modifier on `0x0010`: a successful ack ends with the offset of the batch's first record. Offered by a client, it also lets `publish_ok` carry `offset` |
   | `0x2000` | `EVENT_BATCH_PUBLISHER` | Modifier on `0x0002` or `0x0004`: the batch carries the principal that published its events. See [Event batch publisher](#event-batch-publisher) |
   | `0x4000` | `EVENT_BATCH_TIMESTAMPS` | Modifier on `0x0002` or `0x0004`: each event is preceded by its record's append time. See [Event batch timestamps](#event-batch-timestamps) |
@@ -1033,7 +1033,8 @@ the same state.
 ### CacheEvent (server -> client)
 ```
 { "type": "cache_event", "key": "<string>", "value": "<base64|absent>",
-  "offset": <u64>, "expires_at_millis": <u64|absent> }
+  "offset": <u64>, "expires_at_millis": <u64|absent>,
+  "skipped_before": <u64|absent>, "skipped_reason": "<reason>"|absent }
 ```
 
 One change on the watch's event stream. An absent `value` means the key was
@@ -1043,6 +1044,18 @@ deleted. `offset` is the change's cache-log offset, the resume anchor.
 Offsets on a filtered watch are naturally sparse (other keys' changes consume
 them), so a gap between consecutive offsets is **not** a drop signal here, the
 way it is for a stream subscription. `cache_watch_lagged` is.
+
+`skipped_before` is how many offsets directly below this change the watch
+passed over because they hold nothing to deliver: trimmed, removed by
+retention, or jumped by a re-form. It does not count offsets other keys'
+changes consumed, which stay the sparse gap above. `skipped_reason` says why,
+as in [Skip reasons](#skip-reasons), and is sent whenever `skipped_before` is.
+Both are sent only to a client that offered `0x0800` in `client_flags` and left
+out when the count is `0`, so any other client gets the frame it always got.
+A broker sends neither today: a watch that resumes below what a member kept is
+resnapshotted (`resnapshot` on `cache_watch_started`) instead of replayed
+across a hole. The fields are part of the 0.8 format so a later release can
+report a skip on a change without a new flag.
 
 ### CacheWatchLagged (server -> client)
 ```
@@ -2882,8 +2895,9 @@ A reader MUST accept a code it does not know and report it as `unknown`,
 never as `removed`, which would hide a loss. Refusing the frame would end
 every subscription when a later release adds a reason. A new code needs no
 new flag bit, because the byte is always there and the layout does not
-change. Group records carry the same reason by name, as
-`skipped_reason` (see [GroupRecords](#grouprecords-server---client)).
+change. Group records and cache watch changes carry the same reason by name, as
+`skipped_reason` (see [GroupRecords](#grouprecords-server---client) and
+[CacheEvent](#cacheevent-server---client)).
 
 When one count covers runs with two reasons, such as records retention
 removed just below a re-form's gap, the batch carries the more serious one:

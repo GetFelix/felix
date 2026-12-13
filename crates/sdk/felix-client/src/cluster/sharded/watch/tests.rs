@@ -29,6 +29,8 @@ fn change(offset: u64) -> ShardStep {
         value: None,
         offset,
         expires_at_millis: 0,
+        skipped_before: 0,
+        skip_reason: Default::default(),
     }))
 }
 

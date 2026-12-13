@@ -50,6 +50,8 @@ public enum WatchItemKind
 /// On <see cref="WatchItemKind.ShardClosed"/>, why the shard could not be reopened on another broker in
 /// time, when that is why it ended.
 /// </param>
+/// <param name="SkippedBefore">On a change, how many offsets directly below it the broker passed over because they hold nothing to deliver. Offsets other keys consumed are not counted.</param>
+/// <param name="SkippedReason">Why the <paramref name="SkippedBefore"/> offsets hold nothing; <see cref="SkipReason.Removed"/> when none were skipped.</param>
 public sealed record WatchItem(
     WatchItemKind Kind,
     uint? Shard,
@@ -58,7 +60,9 @@ public sealed record WatchItem(
     long Offset,
     long? ExpiresAtMillis,
     long? ResumeFrom,
-    string? Error = null)
+    string? Error = null,
+    long SkippedBefore = 0,
+    SkipReason SkippedReason = SkipReason.Removed)
 {
     /// <summary>Whether this is a change that removed its key.</summary>
     public bool IsDelete => Kind == WatchItemKind.Change && Value is null;

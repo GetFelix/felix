@@ -615,11 +615,15 @@ async fn write_raft_changes(
     for change in changes {
         write_message(
             event_send,
+            // No skip to report: a resume below what the member kept is
+            // resnapshotted, never replayed across a hole.
             Message::CacheEvent {
                 key: change.key,
                 value: change.value,
                 offset: change.offset,
                 expires_at_millis: change.expires_at_millis,
+                skipped_before: 0,
+                skipped_reason: None,
             },
         )
         .await?;
@@ -696,6 +700,8 @@ async fn write_snapshot(
                 value: Some(entry.value),
                 offset: entry.offset,
                 expires_at_millis: entry.expires_at_millis,
+                skipped_before: 0,
+                skipped_reason: None,
             },
         )
         .await?;
@@ -747,6 +753,8 @@ async fn run_watch_delivery(
                     value: event.value,
                     offset: event.offset,
                     expires_at_millis: event.expires_at_millis,
+                    skipped_before: 0,
+                    skipped_reason: None,
                 };
                 if let Err(err) = write_message(&mut event_send, message).await {
                     tracing::debug!(error = %err, "cache watch client went away");

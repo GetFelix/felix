@@ -677,7 +677,8 @@ await foreach (var item in watch)
 
 - A `WatchItem` is a copy. A deleted key has a null `Value`, which an empty value is not. `Shard` is
   null on a single watch. A filtered watch's offsets are sparse because other keys' changes consume
-  them, so a gap is not a drop; `Lagged` is.
+  them, so a gap is not a drop; `Lagged` is. `SkippedBefore` counts offsets just below a change that
+  hold nothing to deliver, and `SkippedReason` says why, as it does on a group record.
 - Enumerating yields every item, `Lagged` included, and ends when the feed does: after a lag on a single
   watch, and once every shard of a sharded watch has ended. A lag on a sharded watch ends only
   `Shard`; `ShardClosed` reports a shard whose feed ended, and `ShardMoved` that the watch is following

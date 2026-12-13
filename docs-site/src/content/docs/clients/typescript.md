@@ -1308,6 +1308,8 @@ Ordering is per key: a key lives on one shard, so its changes arrive in write or
 
 A `CacheWatchHandle` also exposes `resumeFrom`, the `fromOffset` that continues it without a gap, and `moves`, how often it followed its shard to a new owner; both can be read while a `recv()` is in flight.
 
+A `CacheChange` carries `skippedBefore`, the offsets just below it that hold nothing to deliver, and `skipReason` saying why, with the same values as `Event.skipReason`. It is `"removed"` when none were skipped. Offsets other keys consumed are not counted.
+
 Pass `true` as the last argument to retain: every matching key's current value arrives first, from every shard, and `stateComplete` marks the moment all of them have. `retainedCount` is the total to expect. A retained watch cannot also resume.
 
 ```ts
