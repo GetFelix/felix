@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797136191292,
+  "lastUpdate": 1797136562595,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108306,6 +108306,72 @@ window.BENCHMARK_DATA = {
             "range": "225.75",
             "unit": "us",
             "extra": "trials: 5\nmedian: 300.00\nmean: 413.00\nstdev: 225.75\ncv: 54.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ecc56fb4c7b15ddea9f0ebd9b75e7eafe79f65cf",
+          "message": "broker: drop the router's move hold now that in-memory writes go through their group (#3361) (#3809)\n\n* broker: delete the move hold (#3361 step 3)\n\nEvery shard in a cluster is now a Raft group or a memory group, so the hold\nonly ever waited for an in-memory shard's successor. A write to a released\nin-memory shard is refused as `moving` at once and the client retries; a\nforwarded write is no longer held at the owner until its routes catch up,\nand the ownership check answers it as it stands. `MoveHold`, `settle`, its\nconfig, env vars and metrics go.\n\nSpec-Unaffected: the move hold is not modelled; admission still goes through the memory group.\n\n* docs: plainer move wording; refresh citations that moved\n\nSpec-Unaffected: docs only.\n\n* mqtt: wait out a moving shard; cover the move with tests and client docs\n\nAn MQTT publish that meets a released in-memory shard is dispatched again\nwith bounded backoff (2 s) instead of answering not_owner. Connection\npublishers still do not retry; their docs and the protocol doc say moving is\nretryable. Adds the released-owner forward test and a cluster test that\npublishes through a planned move over QUIC and MQTT v5 QoS 1.\n\nSpec-Unaffected: front-end retry and tests only; no modelled behaviour changes\n\n* mqtt: retry a forward the owner refuses as moving; typed Moving code\n\nThe owner answers a forward that meets a released shard with a new\ninternal error code, Moving, which the forwarding broker maps to the\nmove retry. The retry is also bounded by the forward budget. A write\nrefused before any append is retried the same way. An owner without the\ncode still answers Unavailable and is not retried. The cluster test now\nreads the successor back from offset 0.\n\nSpec-Unaffected: front-end retry, error code and tests only; no modelled behaviour changes\n\n* forward: send Moving only to a caller that offers it; rework the in-memory move test\n\nSpec-Unaffected: wire capability gate and a test; no modelled behaviour changes\n\n* tests: the in-memory move test drops the MQTT leg (a non-durable stream cannot be mounted); re-bless client docs\n\nSpec-Unaffected: test and generated docs examples only\n\n* broker: drop the MQTT move retry and the internal Moving code\n\nReason::Moving arises only when no engine serves a shard (in-memory),\nand the control plane refuses to mount non-durable streams, so MQTT\nnever meets it. QUIC clients already retry shard_unavailable/moving.\nRemoves the MQTT retry loop, ErrorCode::Moving (16) and\nPeerCapabilities::MOVING_REFUSAL; the owner answers Unavailable again.\n\nSpec-Unaffected: an in-memory shard refusal path, outside the TLA models\n\n* test: settle two tests that raced Raft startup\n\nquic_subscribe_resumes_from_a_checkpointed_offset asserted that the\nrestarted term's blank entry takes an offset. Past the offset-rule\nmarker (#3359) it takes none, and the marker is proposed on the\nleader's tick, so a slower run (coverage) commits it before the restart.\nAssert only that the skip count equals the gap.\n\na_periodic_raft_member_named_by_engine_leaves_the_fsync_to_the_tick\npublished to placement's owner before its group elected a leader and\nwas refused as not ready. Publish through the serving leader.\n\nSpec-Unaffected: test-only changes",
+          "timestamp": "2026-12-13T04:24:19Z",
+          "tree_id": "f94faf002e8cd9474c8e68cb3b063bcdf8decd8c",
+          "url": "https://github.com/GetFelix/felix/commit/ecc56fb4c7b15ddea9f0ebd9b75e7eafe79f65cf"
+        },
+        "date": 1797136544231,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 92.20\nstdev: 0.45\ncv: 0.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 125,
+            "range": "1.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 125.00\nmean: 125.20\nstdev: 1.79\ncv: 1.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 179,
+            "range": "296.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 179.00\nmean: 310.40\nstdev: 296.74\ncv: 95.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 124.40\nstdev: 1.14\ncv: 0.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 254,
+            "range": "7.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 254.00\nmean: 252.40\nstdev: 7.83\ncv: 3.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 398,
+            "range": "41.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 398.00\nmean: 388.20\nstdev: 41.10\ncv: 10.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
