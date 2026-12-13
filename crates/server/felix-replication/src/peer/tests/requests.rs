@@ -559,3 +559,90 @@ async fn appends_of_one_key_take_their_turns_in_the_order_read() {
     pool.shutdown().await;
     stop.cancel();
 }
+
+/// Notes the runtime each Raft message and each other request is handled on.
+#[derive(Default)]
+struct HandledOn {
+    raft: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
+    requests: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
+}
+
+#[async_trait::async_trait]
+impl crate::peer::RaftHandler for HandledOn {
+    async fn answer(&self, _from: Option<Arc<str>>, body: bytes::Bytes) -> bytes::Bytes {
+        self.raft
+            .lock()
+            .push(tokio::runtime::Handle::current().id());
+        body
+    }
+
+    fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+        felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerRequestHandler for HandledOn {
+    async fn handle(&self, request: InternalMessage) -> InternalMessage {
+        self.requests
+            .lock()
+            .push(tokio::runtime::Handle::current().id());
+        InternalMessage::ForwardPublishOk(ForwardPublishOk {
+            correlation_id: request.correlation_id(),
+            first_offset: 10,
+            last_offset: 10,
+        })
+    }
+}
+
+/// **Bound on a transport runtime, the listener answers Raft messages there
+/// and every other request, forwarded publishes included, on the runtime
+/// that bound it.** A broker runtime kept busy by stream groups held a lease
+/// cache's heartbeats up (#3808); forwarded publishes do their fanout inline
+/// and stay where the broker's threads are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_messages_are_answered_on_the_transport_runtime() {
+    let transport = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("transport runtime");
+    let handled = Arc::new(HandledOn::default());
+    let server = PeerServer::bind_on(
+        PEER.to_string(),
+        &config(),
+        Arc::clone(&handled) as Arc<dyn PeerRequestHandler>,
+        None,
+        Some(transport.handle().clone()),
+    )
+    .expect("bind")
+    .with_raft(Arc::clone(&handled) as Arc<dyn crate::peer::RaftHandler>);
+    let addr = server.local_addr().expect("addr");
+    let stop = CancellationToken::new();
+    tokio::spawn(server.serve(stop.clone()));
+    let pool = pool(config());
+
+    let answer = pool
+        .request(PEER, addr, raft_call(raft_body(1, 1_000, 1)))
+        .await
+        .expect("raft answer");
+    assert!(
+        matches!(answer, InternalMessage::RaftAnswer(_)),
+        "{answer:?}"
+    );
+    let answer = pool.request(PEER, addr, forward()).await.expect("forward");
+    assert!(
+        matches!(answer, InternalMessage::ForwardPublishOk(_)),
+        "{answer:?}"
+    );
+
+    assert_eq!(*handled.raft.lock(), vec![transport.handle().id()]);
+    assert_eq!(
+        *handled.requests.lock(),
+        vec![tokio::runtime::Handle::current().id()]
+    );
+
+    pool.shutdown().await;
+    stop.cancel();
+    transport.shutdown_background();
+}

@@ -210,6 +210,9 @@ pub struct PeerServer {
     /// endpoint's driver; an auth check or quorum wait there stalls every
     /// peer's socket I/O.
     app: tokio::runtime::Handle,
+    /// The runtime Raft messages are answered on: `app` unless the listener
+    /// was bound on a transport runtime of its own.
+    raft_runtime: tokio::runtime::Handle,
     /// What this broker offers peers, and where it notes what they offer.
     capabilities: PeerCapabilities,
     known: KnownCapabilities,
@@ -244,14 +247,32 @@ impl PeerServer {
         handler: Arc<dyn PeerRequestHandler>,
         tls: Option<Arc<tls::PeerTls>>,
     ) -> Result<Self> {
+        Self::bind_on(node_id, config, handler, tls, None)
+    }
+
+    /// [`Self::bind_with_tls`], with the endpoint's drivers and stream pumps,
+    /// and the answers to Raft messages, on `transport` when it is given.
+    /// Every other request is still handled on the calling runtime.
+    pub fn bind_on(
+        node_id: String,
+        config: &PeerTransportConfig,
+        handler: Arc<dyn PeerRequestHandler>,
+        tls: Option<Arc<tls::PeerTls>>,
+        transport: Option<tokio::runtime::Handle>,
+    ) -> Result<Self> {
         let app = tokio::runtime::Handle::try_current()
             .context("the internal listener must be bound from inside a tokio runtime")?;
-        let server = QuicServer::bind(
-            config.bind,
-            tls::server_config(tls.as_deref())?,
-            config.quic_transport(),
-        )
-        .context("bind internal QUIC listener")?;
+        let server = {
+            // The endpoint keeps the runtime it was bound on.
+            let _on = transport.as_ref().map(tokio::runtime::Handle::enter);
+            QuicServer::bind(
+                config.bind,
+                tls::server_config(tls.as_deref())?,
+                config.quic_transport(),
+            )
+            .context("bind internal QUIC listener")?
+        };
+        let raft_runtime = transport.unwrap_or_else(|| app.clone());
         Ok(Self {
             server,
             node_id,
@@ -262,6 +283,7 @@ impl PeerServer {
             served_forwards: Arc::new(Semaphore::new(config.max_served_forwards.max(1))),
             tls,
             app,
+            raft_runtime,
             capabilities: config.capabilities(),
             known: KnownCapabilities::default(),
             identity: None,
@@ -421,6 +443,7 @@ impl PeerServer {
                 handler_timeout: self.handler_timeout,
                 served_forwards: Arc::clone(&self.served_forwards),
                 raft: self.raft.clone(),
+                raft_runtime: self.raft_runtime.clone(),
             };
             connection.spawn_pump(async move {
                 // The guard lives as long as the connection is served, and
@@ -447,6 +470,7 @@ struct Offered {
     /// Forwards being served across every connection.
     served_forwards: Arc<Semaphore>,
     raft: Option<Arc<dyn RaftHandler>>,
+    raft_runtime: tokio::runtime::Handle,
 }
 
 // The application close codes of an internal connection. A peer reads the
@@ -852,7 +876,7 @@ async fn serve_connection(
                                 reason: None,
                             });
                             let send = Arc::clone(&send);
-                            app.spawn(async move {
+                            offered.raft_runtime.spawn(async move {
                                 answer_out_of_order(&send, offered_by, async { refusal }).await;
                             });
                             continue;
@@ -866,7 +890,7 @@ async fn serve_connection(
                         // handler's task may start after a later one's.
                         let turn = raft.order_key(&call.body).map(|key| order.take(key));
                         let send = Arc::clone(&send);
-                        app.spawn(async move {
+                        offered.raft_runtime.spawn(async move {
                             let _running = running;
                             let correlation_id = call.correlation_id;
                             answer_out_of_order(&send, offered_by, async move {

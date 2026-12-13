@@ -360,37 +360,32 @@ async fn a_raft_root_under_an_unregistered_storage_id_stops_the_broker() {
     members.shutdown().await;
 }
 
-/// **Where stream groups have no group threads, the peer transport runs on a
-/// runtime of its own, and only there.** Stream groups opening in bulk keep
-/// the broker runtime's queue hundreds of milliseconds long, and a lease
-/// cache's heartbeats crossed it on every hop (#3808).
+/// **The peer transport gets a runtime of its own only where stream groups
+/// share the broker runtime and the cache group has a thread of its own, and
+/// only on a broker with peers.** Elsewhere the runtime would cost threads
+/// and help no read (#3808).
 #[test]
-fn the_peer_transport_gets_its_own_runtime_only_where_stream_groups_share_the_broker_runtime() {
-    let threaded = crate::config::RaftSettings {
-        group_threads: Some(4),
+fn the_peer_transport_gets_its_own_runtime_only_where_it_helps() {
+    let threads = |groups, caches| replication::raft::RuntimeConfig {
+        group_threads: groups,
+        cache_threads: caches,
         ..Default::default()
     };
-    assert!(peer_runtime(threaded).is_none());
+    assert!(needs_peer_runtime(&threads(0, 1)));
+    assert!(!needs_peer_runtime(&threads(0, 0)), "no cache thread");
+    assert!(!needs_peer_runtime(&threads(2, 1)), "stream group threads");
 
-    let shared = crate::config::RaftSettings {
-        group_threads: Some(0),
-        ..Default::default()
+    // The test setting sets both, so it never asks for one.
+    let set = |n| {
+        timers(crate::config::RaftSettings {
+            group_threads: Some(n),
+            ..Default::default()
+        })
     };
-    let peer = peer_runtime(shared).expect("a runtime for the peer transport");
-    // A broker runtime whose one worker is held: the peer runtime still runs
-    // what is spawned on it.
-    let broker = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("broker runtime");
-    broker.block_on(async {
-        assert_ne!(peer.id(), tokio::runtime::Handle::current().id());
-        let (tx, rx) = std::sync::mpsc::channel();
-        peer.spawn(async move {
-            let _ = tx.send(());
-        });
-        // Blocking, so nothing else on this runtime runs meanwhile.
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("the peer runtime ran its task while the broker runtime was held");
-    });
+    assert!(!needs_peer_runtime(&set(0)));
+    assert!(!needs_peer_runtime(&set(4)));
+
+    // A broker with no peers has no transport to move.
+    let standalone = crate::config::RaftSettings::default();
+    assert!(peer_runtime(&BrokerConfig::default(), standalone).is_none());
 }
