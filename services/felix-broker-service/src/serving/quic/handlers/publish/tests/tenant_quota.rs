@@ -158,15 +158,35 @@ async fn with_no_quota_every_publish_is_admitted() {
     }
 }
 
-/// A durable broker with stream `match` under tenants `t1` and `t2`.
-async fn durable_broker(dir: &std::path::Path) -> Arc<Broker> {
+/// A standalone durable broker with stream `match` under tenants `t1` and
+/// `t2`, each shard a Raft group of one, led before this returns. Its
+/// committed tail, the same for both, is where a conditional write lands next.
+async fn durable_broker(
+    dir: &std::path::Path,
+    stop: &tokio_util::sync::CancellationToken,
+) -> (Arc<Broker>, crate::node::StandaloneEngine, u64) {
     let config = felix_storage::log::LogConfig {
         fsync_mode: felix_storage::log::FsyncMode::None,
         preallocate_segments: false,
         ..Default::default()
     };
-    let broker = Broker::new(felix_storage::EphemeralCache::new().into())
-        .with_durable_storage(felix_broker::DurableStorage::open(dir, config).expect("storage"));
+    let broker = Arc::new(
+        Broker::new(Box::new(
+            felix_storage::LogCache::open(dir.join("caches"), config.clone()).expect("cache"),
+        ))
+        .with_durable_storage(
+            felix_broker::DurableStorage::open(dir.join("streams"), config).expect("storage"),
+        ),
+    );
+    let groups = crate::node::start_standalone_engine(
+        &broker,
+        None,
+        None,
+        stop,
+        &tokio_util::task::TaskTracker::new(),
+    )
+    .expect("standalone engine");
+    let mut tails = Vec::new();
     for tenant in ["t1", "t2"] {
         broker.register_tenant(tenant).await.expect("tenant");
         broker
@@ -180,13 +200,43 @@ async fn durable_broker(dir: &std::path::Path) -> Arc<Broker> {
                 "match",
                 felix_broker::StreamMetadata {
                     durable: true,
+                    replication_factor: Some(1),
                     ..Default::default()
                 },
             )
             .await
             .expect("stream");
+        tails.push(committed_tail(&groups.engine, tenant).await);
     }
-    Arc::new(broker)
+    assert_eq!(tails[0], tails[1], "two fresh groups start alike");
+    (broker, groups, tails[0])
+}
+
+/// `tenant`'s `match` shard once its group leads and has committed what its
+/// term opened with.
+async fn committed_tail(engine: &crate::shards::routing::StreamEngine, tenant: &str) -> u64 {
+    let key = crate::shards::ShardKey {
+        tenant_id: tenant.to_string(),
+        namespace: "ns".to_string(),
+        stream: "match".to_string(),
+        shard: 0,
+        kind: crate::shards::ShardKind::Stream,
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if engine.raft_term(&key).is_some()
+            && let felix_broker::ReadBound::Committed(tail) = engine.committed_bound(&key)
+        {
+            return tail;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{tenant}'s group never led: term {:?}, bound {:?}",
+            engine.raft_term(&key),
+            engine.committed_bound(&key),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn publish_if(
@@ -216,12 +266,14 @@ async fn publish_if(
 #[tokio::test]
 async fn a_conditional_publish_over_quota_is_refused_like_a_publish() {
     let dir = tempfile::tempdir().expect("dir");
-    let broker = durable_broker(dir.path()).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (broker, groups, tail) = durable_broker(dir.path(), &stop).await;
     let (mut ctx, _rx, _tx) = make_publish_context(8);
+    ctx.engine = Arc::clone(&groups.engine);
     one_per_second(&mut ctx);
 
     // The first takes the bucket to zero, the second into debt.
-    for expected in 0..2 {
+    for expected in tail..tail + 2 {
         assert_eq!(
             publish_if(&broker, &ctx, "t1", expected)
                 .await
@@ -229,7 +281,7 @@ async fn a_conditional_publish_over_quota_is_refused_like_a_publish() {
             expected
         );
     }
-    let refusal = match publish_if(&broker, &ctx, "t1", 2).await {
+    let refusal = match publish_if(&broker, &ctx, "t1", tail + 2).await {
         Err(crate::serving::commit_ops::NotWritten::Refused(refusal)) => refusal,
         other => panic!("expected a quota refusal, got {other:?}"),
     };
@@ -251,7 +303,7 @@ async fn a_conditional_publish_over_quota_is_refused_like_a_publish() {
         Some(TENANT_QUOTA_REASON)
     );
 
-    // Refused before the claim: offset 2 is still free.
+    // Refused before the claim: nothing past the two it took was proposed.
     let handle = broker
         .resolve_stream_handle("t1", "ns", "match", 0)
         .await
@@ -263,13 +315,15 @@ async fn a_conditional_publish_over_quota_is_refused_like_a_publish() {
             .tail_offset()
             .await
             .expect("tail"),
-        2
+        tail + 2
     );
 
     assert_eq!(
-        publish_if(&broker, &ctx, "t2", 0)
+        publish_if(&broker, &ctx, "t2", tail)
             .await
             .expect("t2 is not throttled by t1"),
-        0
+        tail
     );
+    stop.cancel();
+    groups.shutdown().await;
 }

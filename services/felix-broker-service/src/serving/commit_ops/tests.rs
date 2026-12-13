@@ -57,3 +57,58 @@ fn a_raft_trim_that_does_not_commit_in_time_is_the_hybrids_trim_timeout() {
     assert_eq!(raft.code(), &felix_wire::ErrorCode::Unacknowledged);
     assert_eq!(raft, hybrid, "the hybrid's answer");
 }
+
+/// **A durable shard with no Raft group here takes no conditional write,
+/// commit or trim**: routing names this broker, but nothing proposes it, so
+/// each is refused as not ready and nothing reaches the log.
+#[tokio::test]
+async fn a_durable_shard_without_a_raft_group_here_takes_no_write() {
+    let leader = Leader::start().await;
+    let publish_ctx = quorum_ctx(&leader);
+    let broker = &leader.broker;
+    let tail = leader.tail(leader::DURABLE).await;
+
+    let published = publish_at(
+        broker,
+        &publish_ctx,
+        leader::TENANT,
+        leader::NAMESPACE,
+        leader::DURABLE,
+        None,
+        Some(0),
+        vec![Bytes::from_static(b"tick")],
+        tail,
+        None,
+    )
+    .await;
+    let trimmed = trim_at(
+        broker,
+        &publish_ctx,
+        leader::TENANT,
+        leader::NAMESPACE,
+        leader::DURABLE,
+        0,
+        tail,
+        tail,
+        Bytes::new(),
+    )
+    .await;
+    for (what, refused) in [
+        ("conditional publish", published.map(|_| ())),
+        ("trim", trimmed.map(|_| ())),
+    ] {
+        let Err(NotWritten::Refused(refused)) = refused else {
+            panic!("the {what} was not refused: {refused:?}");
+        };
+        assert_eq!(
+            refused.code(),
+            &felix_wire::ErrorCode::ShardUnavailable,
+            "the {what}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        leader.tail(leader::DURABLE).await,
+        tail,
+        "a refused write reached the log"
+    );
+}

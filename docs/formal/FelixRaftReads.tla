@@ -8,7 +8,7 @@
 (*                                                                         *)
 (* The read, as the broker runs it on a Raft shard                         *)
 (* (`state_get_on_raft`, services/felix-broker-service/src/serving/        *)
-(* commit_ops.rs:492, and the group reads in `OnRaft::fresh`,              *)
+(* commit_ops.rs:386, and the group reads in `OnRaft::fresh`,              *)
 (* services/felix-broker-service/src/shards/raft/groups.rs:49):            *)
 (*                                                                         *)
 (*   1. take the open term (`open_term`, crates/server/felix-replication/  *)

@@ -567,16 +567,20 @@ or returns offsets. Today's documented behaviour is kept for each one:
 | Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:304-308` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
 | Atomic commit | Refused (`CommitNeedsDurableStream`) | `serving/commit_ops.rs` `commit_on_raft` | Refuse with the same error before dispatching |
-| Trim | Not available without a log | `serving/commit_ops.rs:300` `trim_at_on_raft` | Refuse |
+| Trim | Not available without a log | `serving/commit_ops.rs` `trim_at_on_raft` | Refuse with `TrimNeedsDurableStream` before dispatching |
 | Replay, bounded subscribe, `offset_for_time` | Refused: needs a durable stream (`docs/protocol.md`) | Raft log reads | Refuse |
 
 The engine gets one question for these, whether the shard has a durable log,
 asked before `on_raft`; `on_raft` keeps meaning "this engine runs it". A
 failing-first test, `a_memory_group_refuses_every_offset_bearing_request`,
-drives each row. A conditional publish or commit that takes the path
-for shards not on Raft (`serving/commit_ops.rs` `leader_write`) is refused
-before its dispatch, which on a standalone broker would open the stream's
-memory group (`a_conditional_write_to_an_in_memory_stream_never_reaches_its_group`).
+drives each row. A conditional publish, commit, trim or state read to an
+in-memory stream is refused before its dispatch (`serving/commit_ops.rs`
+`refuse_in_memory`), which on a standalone broker would open the stream's
+memory group
+(`an_offset_bearing_request_to_an_in_memory_stream_never_reaches_its_group`).
+One to a durable stream goes to the shard's Raft group, and a broker with no
+group for it answers from routing: `not_leader` naming the leader, or not
+ready.
 
 ## The control plane
 
