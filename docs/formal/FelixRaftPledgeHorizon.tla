@@ -364,6 +364,23 @@ VouchCovered ==
 
 HorizonNeverLeads == \A s \in Servers : role[s] = "leader" => ~hmode[s]
 
+\* The view the pass configurations and their twins check under. It leaves
+\* out what no step reads and none of their invariants does: the power-cut
+\* history, whether an election was free, how a grant was given and whether
+\* in horizon mode (only `free` reads those), `granted` outside a candidacy,
+\* and the designation and reports a member that no longer leads still
+\* holds. BecomeLeader clears those before they are read again; each report
+\* was covered when taken, and a synced horizon only grows, so VouchCovered
+\* still holds for it.
+PassView ==
+    <<role, vote, ballot, jdur, jpend, hzd, hzp, hmode, heard, log, synced, commitIdx,
+      committed, stale, used,
+      {[term |-> e.term, who |-> e.who] : e \in elected},
+      {[v |-> g.v, t |-> g.t, c |-> g.c] : g \in grants},
+      [s \in Servers |-> IF role[s] = "leader" THEN desig[s] ELSE Nobody],
+      [s \in Servers |-> IF role[s] = "leader" THEN wrote[s] ELSE [t \in Servers |-> NoId]],
+      [s \in Servers |-> IF role[s] = "candidate" THEN granted[s] ELSE {}]>>
+
 ----------------------------------------------------------------------------
 \* Witness: must be violated. After two members lost power, a leader of a
 \* later term wins on pledged grants alone, one of them from a member in
@@ -374,5 +391,13 @@ NeverPledgedRecovery ==
         /\ e.term > cutTerm
         /\ e.free
         /\ committed # {}
+
+\* Constraints that keep FelixRaftPledgeHorizonReach.cfg to the shape of its
+\* trace, so the search reaches it within the job limit: nothing is flushed,
+\* the power cuts come after a commit, and no member reaches the last term
+\* before both cuts. A trace found under them is still a behaviour of Spec.
+NoFlush == \A s \in Servers : synced[s] = 0
+CutsAfterCommit == used.cuts > 0 => committed # {}
+LastTermAfterCuts == \A s \in Servers : vote[s].term = MaxTerm => used.cuts = MaxPowerCuts
 
 =============================================================================

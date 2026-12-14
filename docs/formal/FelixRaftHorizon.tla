@@ -333,6 +333,17 @@ VouchCovered ==
 \* H3.
 HorizonNeverLeads == \A s \in Servers : role[s] = "leader" => ~hmode[s]
 
+\* The view the pass configurations and their twins check under. It leaves
+\* out what no step reads and none of their invariants does: votedFor, the
+\* witness history, `granted` outside a candidacy, and the reports a member
+\* that no longer leads still holds. BecomeLeader clears those reports
+\* before they are read again, and each was covered when taken: a horizon
+\* only grows, so VouchCovered still holds for it.
+PassView ==
+    <<role, term, elected, log, synced, commitIdx, committed, hz, hmode, used,
+      [s \in Servers |-> IF role[s] = "leader" THEN wrote[s] ELSE [t \in Servers |-> NoId]],
+      [s \in Servers |-> IF role[s] = "candidate" THEN granted[s] ELSE {}]>>
+
 ----------------------------------------------------------------------------
 \* Witnesses: each must be violated.
 
