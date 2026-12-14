@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797269808112,
+  "lastUpdate": 1797270893219,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -109230,6 +109230,72 @@ window.BENCHMARK_DATA = {
             "range": "214.79",
             "unit": "us",
             "extra": "trials: 5\nmedian: 336.00\nmean: 427.20\nstdev: 214.79\ncv: 50.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fc3ab677c4aa88ba377d602d0ca2bbe4f4654db2",
+          "message": "build(deps): bump serde-saphyr from 2.2.0 to 3.0.0 (#3843)\n\n* build(deps): bump serde-saphyr from 2.2.0 to 3.0.0\n\nBumps [serde-saphyr](https://github.com/bourumir-wyngs/serde-saphyr) from 2.2.0 to 3.0.0.\n- [Release notes](https://github.com/bourumir-wyngs/serde-saphyr/releases)\n- [Changelog](https://github.com/bourumir-wyngs/serde-saphyr/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/bourumir-wyngs/serde-saphyr/compare/2.2.0...3.0.0)\n\n---\nupdated-dependencies:\n- dependency-name: serde-saphyr\n  dependency-version: 3.0.0\n  dependency-type: direct:production\n  update-type: version-update:semver-major\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n\n* build(deps): re-lock every own-workspace crate for serde-saphyr 3.0\n\nThe demos and SDK bindings keep their own lockfiles (task lock:refresh),\nand the pin's comment named the 1.x range.\n\n---------\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\nCo-authored-by: Gabriel Loewen <gabrielloewen@outlook.com>",
+          "timestamp": "2026-12-14T09:23:12-08:00",
+          "tree_id": "0f8b8d349b205da1b31d0b7f9b6a80de4eef6897",
+          "url": "https://github.com/GetFelix/felix/commit/fc3ab677c4aa88ba377d602d0ca2bbe4f4654db2"
+        },
+        "date": 1797270864769,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 62.60\nstdev: 1.14\ncv: 1.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 91,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 91.00\nmean: 90.60\nstdev: 2.07\ncv: 2.29%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 121,
+            "range": "21.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 133.00\nstdev: 21.71\ncv: 16.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "1.41",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 80.00\nstdev: 1.41\ncv: 1.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 207,
+            "range": "29.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 207.00\nmean: 204.60\nstdev: 29.74\ncv: 14.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 426,
+            "range": "1278.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 426.00\nmean: 1185.20\nstdev: 1278.71\ncv: 107.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
