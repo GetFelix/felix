@@ -10,17 +10,15 @@ use felix_controlplane_service::auth::felix_token::{TenantSigningKeys, mint_toke
 use felix_controlplane_service::auth::keys::generate_signing_keys;
 use felix_controlplane_service::auth::oidc::UpstreamOidcValidator;
 use felix_controlplane_service::auth::rbac::policy_store::{GroupingRule, PolicyRule};
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneAuthStore, ControlPlaneStore, StoreConfig, memory::InMemoryStore,
-};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use tower::ServiceExt;
 
 use crate::common::json_request;
 use crate::common::read_json;
 use crate::common::{json_request_as, seed_credentials};
 
-fn build_state(store: Arc<InMemoryStore>) -> AppState {
-    let state_store: Arc<dyn ControlPlaneAuthStore + Send + Sync> = store;
+fn build_state(store: Arc<MetadataStore>) -> AppState {
+    let state_store: Arc<MetadataStore> = store;
     AppState {
         region: Region {
             region_id: "local".to_string(),
@@ -51,10 +49,10 @@ fn build_state(store: Arc<InMemoryStore>) -> AppState {
 
 pub(super) async fn setup() -> (
     axum::routing::RouterIntoService<Body, ()>,
-    Arc<InMemoryStore>,
+    Arc<MetadataStore>,
     TenantSigningKeys,
 ) {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(
             felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,

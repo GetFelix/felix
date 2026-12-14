@@ -63,7 +63,7 @@ pub(super) async fn put_shard_assignment(
 
 /// `fence`: `None` only for a Raft log entry written before placement
 /// writes were fenced, which must apply as it did then. `at_least`: see
-/// [`crate::store::ControlPlaneStore::put_shard_assignment_at_least`].
+/// [`crate::store::MetadataStore::put_shard_assignment_at_least`].
 /// `record_previous`: a write landing past the next generation records the
 /// one it replaced ([`ShardAssignment::previous_generation`]); false for a
 /// Raft entry proposed below the level that stores it. `start_placed`: a
@@ -558,7 +558,7 @@ impl InMemoryStore {
         .await
     }
 
-    /// [`ControlPlaneStore::put_shard_assignment`] from a Raft entry, which
+    /// [`MetadataStore::put_shard_assignment`] from a Raft entry, which
     /// says how a first assignment's generation is chosen.
     pub(crate) async fn apply_put_shard_assignment(
         &self,
@@ -570,7 +570,7 @@ impl InMemoryStore {
         put_shard_assignment(self, assignment, seq_generation, start_placed, hold).await
     }
 
-    /// [`ControlPlaneStore::put_shard_assignment_if`] from a Raft entry, as
+    /// [`MetadataStore::put_shard_assignment_if`] from a Raft entry, as
     /// [`Self::apply_put_shard_assignment`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn apply_put_shard_assignment_if(

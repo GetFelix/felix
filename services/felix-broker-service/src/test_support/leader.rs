@@ -65,18 +65,11 @@ impl Leader {
             felix_broker::DurableStorage::open(root.join("streams"), config.clone())
                 .expect("streams"),
         )
-        .with_consumer_groups(
-            Arc::new(
-                felix_broker::ConsumerGroups::open(root.join("groups"), config.clone())
-                    .expect("groups"),
-            ),
-            Arc::new(
-                felix_broker::DeadLetters::open(root.join("dead-letters"), config.clone())
-                    .expect("dead letters"),
-            ),
-            Duration::from_secs(30),
-            3,
-        )
+        .with_group_settings(felix_broker::GroupSettings {
+            visibility: Duration::from_secs(30),
+            max_attempts: 3,
+            max_in_flight: 10_000,
+        })
         .with_counters(Arc::new(
             felix_storage::CounterStore::open(root.join("counters"), config).expect("counters"),
         ));

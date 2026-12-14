@@ -122,8 +122,9 @@ listener and background task and owns the shutdown order. The rest groups into f
 
 `server.rs` is the entry point. `model/` is the vocabulary; the rules about an assignment or a node's lifecycle are
 stated on those types. `api/` is the REST layer and `auth/` token exchange and JWKS. `store/`
-is the `ControlPlaneStore` trait with two backends, in memory and embedded Raft
-(`raft/` is the consensus seam), held to one shared contract test. `cluster/` makes the
+is `MetadataStore`: applied-state reads behind a read gate, and writes through
+the `Propose` port, which has two adapters, in memory and embedded Raft
+(`raft/` is the consensus seam). One contract test runs against both. `cluster/` makes the
 timer-driven decisions: `membership` expires silent nodes, and `placement` decides which broker
 leads each shard.
 

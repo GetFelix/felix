@@ -263,10 +263,9 @@ fn entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
 }
 
 /// **A consumer-group seek or commit before the shard's member opens is
-/// refused as not ready**, and neither the broker's stream store nor the
-/// hybrid's group stores make a directory for it: what they wrote would be
-/// served by nothing, and the directory would keep the group from claiming
-/// the shard.
+/// refused as not ready**, and the broker's stream store makes no directory
+/// for it: what it wrote would be served by nothing, and the directory would
+/// keep the group from claiming the shard.
 #[tokio::test]
 async fn a_group_write_before_the_member_opens_is_refused() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -275,15 +274,12 @@ async fn a_group_write_before_the_member_opens_is_refused() {
         preallocate_segments: false,
         ..felix_storage::log::LogConfig::default()
     };
-    let groups =
-        felix_broker::ConsumerGroups::open(root.path().join("groups"), config()).expect("groups");
-    let dead = felix_broker::DeadLetters::open(root.path().join("dead-letters"), config())
-        .expect("dead letters");
-    let broker = Broker::new(felix_storage::EphemeralCache::new().into()).with_consumer_groups(
-        Arc::new(groups),
-        Arc::new(dead),
-        Duration::from_secs(30),
-        5,
+    let broker = Broker::new(felix_storage::EphemeralCache::new().into()).with_group_settings(
+        felix_broker::GroupSettings {
+            visibility: Duration::from_secs(30),
+            max_attempts: 5,
+            max_in_flight: 10_000,
+        },
     );
     let broker = super::super::super::tests::registered(
         broker,
@@ -307,11 +303,7 @@ async fn a_group_write_before_the_member_opens_is_refused() {
     let engine = Arc::new(StreamEngine::default());
     engine.set_raft(Arc::clone(&shards));
     let ctx = context(&broker, &engine);
-    let before = [
-        entries(root.path()),
-        entries(&root.path().join("groups")),
-        entries(&root.path().join("dead-letters")),
-    ];
+    let before = entries(root.path());
 
     let not_ready = |err: crate::serving::quic::client_error::ClientError, what: &str| {
         assert_eq!(
@@ -338,7 +330,7 @@ async fn a_group_write_before_the_member_opens_is_refused() {
         felix_broker::ClaimsSetting::Leader,
     )
     .await
-    .expect_err("a seek went to the hybrid's group store");
+    .expect_err("a seek was served before the member opened");
     not_ready(seek, "seek");
     let commit = group_ops::settle(
         &broker,
@@ -352,136 +344,12 @@ async fn a_group_write_before_the_member_opens_is_refused() {
         Settle::Ack,
     )
     .await
-    .expect_err("an ack went to the hybrid's group store");
+    .expect_err("an ack was served before the member opened");
     not_ready(commit, "ack");
 
-    let after = [
+    assert_eq!(
         entries(root.path()),
-        entries(&root.path().join("groups")),
-        entries(&root.path().join("dead-letters")),
-    ];
-    assert_eq!(after, before, "a store made a directory for the shard");
-}
-
-/// A stream shard's group logs, dead letters first.
-const GROUP_LOGS: [felix_broker::LogKind; 2] = [
-    felix_broker::LogKind::GroupDeadLetters,
-    felix_broker::LogKind::GroupCursors,
-];
-
-/// **An in-memory stream keeps its group state on a Raft broker**: no engine
-/// serves it, so the hybrid stores still open its group and dead-letter logs,
-/// while a durable stream's stay refused. Stores left to engines first, as a
-/// broker starts.
-#[tokio::test]
-async fn an_in_memory_streams_group_state_opens_beside_the_engine() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let config = || felix_storage::log::LogConfig {
-        fsync_mode: felix_storage::log::FsyncMode::None,
-        preallocate_segments: false,
-        ..felix_storage::log::LogConfig::default()
-    };
-    let groups = Arc::new(
-        felix_broker::ConsumerGroups::open(root.path().join("groups"), config()).expect("groups"),
-    );
-    let dead = Arc::new(
-        felix_broker::DeadLetters::open(root.path().join("dead-letters"), config())
-            .expect("dead letters"),
-    );
-    let storage =
-        felix_broker::DurableStorage::open(root.path().join("streams"), config()).expect("storage");
-    let broker = Arc::new(
-        Broker::new(felix_storage::EphemeralCache::new().into())
-            .with_consumer_groups(
-                Arc::clone(&groups),
-                Arc::clone(&dead),
-                Duration::from_secs(30),
-                5,
-            )
-            .with_durable_storage(storage),
-    );
-    broker.require_registered_streams();
-    crate::shards::routing::leave_stores_to_engines(&broker);
-    broker.register_tenant("t1").await.expect("tenant");
-    broker.register_namespace("t1", "ns").await.expect("ns");
-    let incarnation = super::super::super::tests::INCARNATION;
-    for (stream, durable) in [("presence", false), ("orders", true)] {
-        broker
-            .register_stream(
-                "t1",
-                "ns",
-                stream,
-                felix_broker::StreamMetadata {
-                    durable,
-                    incarnation,
-                    replication_factor: Some(1),
-                    ..felix_broker::StreamMetadata::default()
-                },
-            )
-            .await
-            .expect(stream);
-    }
-
-    for kind in GROUP_LOGS {
-        let log = broker
-            .try_shard_log_off_runtime(kind, "t1", "ns", "presence", 0, None, Some(incarnation))
-            .await
-            .unwrap_or_else(|err| panic!("{kind:?}: {err}"));
-        assert!(
-            log.is_some(),
-            "{kind:?} log of the in-memory stream refused"
-        );
-    }
-    let key = |stream: &str| felix_broker::GroupKey {
-        tenant_id: "t1".into(),
-        namespace: "ns".into(),
-        stream: stream.into(),
-        shard: 0,
-        group: "workers".into(),
-    };
-    assert_eq!(
-        groups
-            .commit("t1", "ns", "presence", 0, "workers", 3)
-            .await
-            .expect("commit"),
-        3
-    );
-    assert_eq!(
-        groups
-            .committed("t1", "ns", "presence", 0, "workers")
-            .await
-            .expect("committed"),
-        Some(3)
-    );
-    dead.record(&key("presence"), 1).await.expect("dead letter");
-    assert_eq!(dead.list(&key("presence")).await.expect("list"), vec![1]);
-
-    let before = [
-        entries(&root.path().join("groups")),
-        entries(&root.path().join("dead-letters")),
-    ];
-    groups
-        .commit("t1", "ns", "orders", 0, "workers", 3)
-        .await
-        .expect_err("the hybrid store took a durable stream's commit");
-    dead.record(&key("orders"), 1)
-        .await
-        .expect_err("the hybrid store took a durable stream's dead letter");
-    for kind in GROUP_LOGS {
-        let opened = broker
-            .try_shard_log_off_runtime(kind, "t1", "ns", "orders", 0, None, Some(incarnation))
-            .await;
-        assert!(
-            !matches!(opened, Ok(Some(_))),
-            "{kind:?} log of the durable stream opened"
-        );
-    }
-    let after = [
-        entries(&root.path().join("groups")),
-        entries(&root.path().join("dead-letters")),
-    ];
-    assert_eq!(
-        after, before,
-        "a store made a directory for the durable shard"
+        before,
+        "a store made a directory for the shard"
     );
 }

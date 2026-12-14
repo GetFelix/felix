@@ -1469,3 +1469,96 @@ async fn a_lost_connection_is_still_unreachable() {
     assert!(matches!(refused, Refused::Unreachable(_)), "{refused}");
     assert_eq!(requester.sent.load(Ordering::SeqCst), 1);
 }
+
+/// A requester whose peer offers Raft and batched heartbeats, and which
+/// notes whether each message was handed to `request_control`.
+#[derive(Default)]
+struct Routed(parking_lot::Mutex<Vec<bool>>);
+
+impl crate::peer::PeerRequester for Routed {
+    async fn request(
+        &self,
+        node_id: &str,
+        _addr: SocketAddr,
+        _message: InternalMessage,
+    ) -> Result<InternalMessage, PeerError> {
+        self.0.lock().push(false);
+        Err(PeerError::Disconnected {
+            node_id: node_id.into(),
+        })
+    }
+
+    async fn request_control(
+        &self,
+        node_id: &str,
+        _addr: SocketAddr,
+        _message: InternalMessage,
+    ) -> Result<InternalMessage, PeerError> {
+        self.0.lock().push(true);
+        Err(PeerError::Disconnected {
+            node_id: node_id.into(),
+        })
+    }
+
+    async fn raft_offer(
+        &self,
+        _node_id: &str,
+        _addr: SocketAddr,
+    ) -> Result<crate::peer::RaftOffer, PeerError> {
+        Ok(crate::peer::RaftOffer {
+            capabilities: PeerCapabilities::RAFT.union(PeerCapabilities::RAFT_BEATS),
+            layouts: Some(wire::LAYOUTS),
+        })
+    }
+}
+
+/// **Only a cache group's heartbeats, votes and read indexes may take a Raft
+/// control connection; a stream group's, and every append with entries, go
+/// as before.** Stream groups' tasks run on the broker runtime, so moving
+/// their messages off it only sends more of them through, faster (#3808).
+#[tokio::test]
+async fn only_a_cache_groups_control_messages_ask_for_the_control_connection() {
+    let book = Book::default();
+    book.lock()
+        .insert("b".into(), "127.0.0.1:1".parse().expect("addr"));
+    let requester = Arc::new(Routed::default());
+    let transport = PeerTransport::new(Arc::clone(&requester), self::book(&book));
+    let cache = GroupId::new(
+        ShardKey {
+            kind: ShardKind::Cache,
+            ..shard()
+        },
+        0,
+    );
+    let stream = GroupId::new(shard(), 0);
+    let to = || MemberId::new("b", 1);
+    let beat = |group: &GroupId| {
+        let mut beat = vote_for(group.clone(), to());
+        let Request::Vote(vote) = &beat.body else {
+            unreachable!()
+        };
+        beat.body = Request::Append(openraft::raft::AppendEntriesRequest {
+            vote: vote.vote.clone(),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        });
+        beat
+    };
+
+    let _ = transport.send(vote_for(cache.clone(), to())).await;
+    let _ = transport.send(vote_for(stream.clone(), to())).await;
+    let _ = transport.send(beat(&cache)).await;
+    let _ = transport.send(beat(&stream)).await;
+    let wait = Duration::from_millis(10);
+    let _ = transport
+        .send_beats(vec![beat(&cache), beat(&cache)], wait)
+        .await;
+    let _ = transport
+        .send_beats(vec![beat(&stream), beat(&stream)], wait)
+        .await;
+    assert_eq!(
+        *requester.0.lock(),
+        vec![true, false, true, false, true, false]
+    );
+}

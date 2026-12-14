@@ -68,11 +68,7 @@ pub fn api_conflict(code: &str, message: &str) -> ApiError {
 /// A member still catching up after a restart answers 503 too. So does a
 /// create refused until the group records its identity, as `not_ready`.
 pub fn api_internal(message: &str, err: &StoreError) -> ApiError {
-    if let StoreError::Unexpected(inner) = err
-        && inner
-            .chain()
-            .any(|cause| cause.is::<crate::raft::NoQuorum>())
-    {
+    if err.may_have_committed() {
         tracing::warn!(error = ?err, "controlplane write not committed in time");
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,

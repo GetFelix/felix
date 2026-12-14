@@ -2759,7 +2759,9 @@ async fn stored_set(cluster: &Cluster) -> (String, Vec<String>, Vec<String>) {
         .find(|a| a.key.stream == STREAM && a.key.shard == 0)
         .expect("shard 0 is placed");
     let voters = shard
-        .raft_voters
+        .raft
+        .voters()
+        .cloned()
         .map(|voters| voters.members.into_keys().collect())
         .unwrap_or_default();
     (shard.leader, shard.replicas, voters)
@@ -2788,7 +2790,8 @@ async fn voters_become(cluster: &Cluster, want: &[String], within: Duration) {
             .expect("shard 0 is placed");
         panic!(
             "voters never became {want:?}: {err:#}; stored raft_target {:?}, raft_voters {:?}",
-            shard.raft_target, shard.raft_voters
+            shard.raft.target(),
+            shard.raft.voters()
         );
     }
 }
@@ -3472,7 +3475,7 @@ async fn lead_both(cluster: &Cluster, to: &str, within: Duration) {
         assert_eq!(step, "raft_leader", "a move within the set names a leader");
     }
     let led = |a: &felix_controlplane_service::model::ShardAssignment| {
-        a.leader == to && a.raft_leader.as_ref().is_some_and(|led| led.node == to)
+        a.leader == to && a.raft.leader().is_some_and(|led| led.node == to)
     };
     let waited =
         felix_cluster::wait::until(within, "both groups to report the new leader", || async {
@@ -3488,7 +3491,7 @@ async fn lead_both(cluster: &Cluster, to: &str, within: Duration) {
         let mut now = Vec::new();
         for (_, key, name) in &shards {
             let a = assignment_of(cluster, key, name).await;
-            now.push((*name, a.leader, a.raft_leader.map(|led| led.node)));
+            now.push((*name, a.leader, a.raft.leader().map(|led| led.node.clone())));
         }
         panic!("the leaders never moved to {to}: {err:#}; placed and reported: {now:?}");
     }

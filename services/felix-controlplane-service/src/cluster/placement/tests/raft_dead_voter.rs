@@ -30,19 +30,19 @@ fn changed(
     let mut assignment = pinned("orders", 0, leader);
     assignment.replicas = followers.iter().map(|node| node.to_string()).collect();
     assignment.state = ShardState::Active;
-    assignment.raft_target = None;
-    assignment.raft_target_counter = 2;
-    assignment.raft_formed = Some(RaftFormed {
+    assignment.raft.set_target(None);
+    assignment.raft.set_target_counter(2);
+    assignment.raft.set_formed(Some(RaftFormed {
         incarnation: assignment.incarnation,
         epoch: 0,
-    });
-    assignment.raft_voters = Some(RaftVoters {
+    }));
+    assignment.raft.set_voters(Some(RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 1,
         members: copies(voters),
-    });
-    assignment.raft_copy_ids = copies(reported);
+    }));
+    assignment.raft.set_copy_ids(copies(reported));
     assignment
 }
 
@@ -90,7 +90,7 @@ fn the_vouch(plan: &Plan, node: &str) -> u64 {
 /// holding one the voters keep no majority of.
 fn report(existing: &ShardAssignment, node: &str, copy: u64) -> ShardAssignment {
     let mut stored = existing.clone();
-    stored.raft_copy_ids.insert(node.to_string(), copy);
+    stored.raft.copy_ids_mut().insert(node.to_string(), copy);
     stored.settle_raft_target(true).expect("counter");
     stored
 }
@@ -99,7 +99,7 @@ fn report(existing: &ShardAssignment, node: &str, copy: u64) -> ShardAssignment 
 /// target.
 fn voting(existing: &ShardAssignment, voters: &[(&str, u64)]) -> ShardAssignment {
     let mut next = existing.clone();
-    let held = next.raft_voters.as_mut().expect("voters");
+    let held = next.raft.voters_mut().as_mut().expect("voters");
     held.index += 1;
     held.members = copies(voters);
     next
@@ -107,8 +107,8 @@ fn voting(existing: &ShardAssignment, voters: &[(&str, u64)]) -> ShardAssignment
 
 fn target(existing: &ShardAssignment) -> Option<&BTreeMap<String, u64>> {
     existing
-        .raft_target
-        .as_ref()
+        .raft
+        .target()
         .map(|target: &RaftTarget| &target.members)
 }
 
@@ -195,7 +195,7 @@ fn a_voter_that_returns_with_a_rotated_copy_is_named_by_its_own_report() {
 
     // Reported before its heartbeat is seen: still down.
     let rotated = report(&settled, "broker-4", ROTATED_COPY);
-    assert_eq!(rotated.raft_copy_ids.get("broker-4"), Some(&ROTATED_COPY));
+    assert_eq!(rotated.raft.copy_ids().get("broker-4"), Some(&ROTATED_COPY));
     assert_eq!(target(&rotated), target(&settled));
     assert!(pass(&rotated, &down, 3).vouched.is_empty());
     let up = cluster(&["broker-2", "broker-4", "broker-5", "broker-6"], &[]);
@@ -283,7 +283,7 @@ fn a_dead_member_the_voters_do_not_name_is_not_reported_for() {
 #[test]
 fn no_voter_report_at_this_epoch_vouches_nothing() {
     let mut existing = after_drain();
-    existing.raft_voters = None;
+    existing.raft.set_voters(None);
     let nodes = cluster(&["broker-2", "broker-5", "broker-6"], &["broker-4"]);
     assert!(pass(&existing, &nodes, 3).vouched.is_empty());
 }
@@ -298,10 +298,10 @@ fn voters_of_an_earlier_epoch_do_not_vouch() {
         epoch: 1,
         brokers: existing.nodes().cloned().collect(),
     });
-    existing.raft_formed = Some(RaftFormed {
+    existing.raft.set_formed(Some(RaftFormed {
         incarnation: existing.incarnation,
         epoch: 1,
-    });
+    }));
     let nodes = cluster(&["broker-2", "broker-5", "broker-6"], &["broker-4"]);
     assert!(pass(&existing, &nodes, 3).vouched.is_empty());
 }

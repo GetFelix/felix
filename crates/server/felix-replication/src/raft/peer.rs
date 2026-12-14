@@ -126,6 +126,7 @@ where
         }
         wire::fit(&mut request);
         let body = wire::encode_request(&request).map_err(|err| unreachable(err.to_string()))?;
+        let control = is_cache(request.group()) && wire::for_control_listener(&body);
         let call = InternalMessage::Raft(RaftCall {
             correlation_id: 0,
             body,
@@ -139,7 +140,11 @@ where
                 to: request.to().clone(),
             })
         };
-        match self.requester.request(&broker, addr, call).await {
+        let answered = match control {
+            true => self.requester.request_control(&broker, addr, call).await,
+            false => self.requester.request(&broker, addr, call).await,
+        };
+        match answered {
             Ok(InternalMessage::RaftAnswer(answer)) => wire::decode_reply(answer.body)
                 .map_err(|err| unreachable(format!("its answer does not read: {err}")))?,
             Ok(InternalMessage::ReplicateError(refusal))
@@ -183,6 +188,7 @@ where
         if !offered.contains(PeerCapabilities::RAFT_BEATS) {
             return send_each(self, beats).await;
         }
+        let cache = beats.iter().all(|beat| is_cache(beat.group()));
         let body = match wire::encode_beats(&beats, wait) {
             Ok(body) => body,
             Err(err) => return all(err.to_string()),
@@ -191,7 +197,11 @@ where
             correlation_id: 0,
             body,
         });
-        match self.requester.request(&broker, addr, call).await {
+        let answered = match cache {
+            true => self.requester.request_control(&broker, addr, call).await,
+            false => self.requester.request(&broker, addr, call).await,
+        };
+        match answered {
             Ok(InternalMessage::RaftAnswer(answer)) => {
                 match wire::decode_beats_reply(answer.body, count) {
                     Ok(answers) => answers,
@@ -202,6 +212,15 @@ where
             Err(err) => all(err.to_string()),
         }
     }
+}
+
+/// Whether `group` is a cache shard's. Its Raft tasks run on a thread of
+/// their own, so its heartbeats, votes and read indexes may take a Raft
+/// control connection and skip the broker runtime entirely (#3808). A
+/// stream group's tasks run on the broker runtime, where moving its
+/// messages off only sends more of them through faster, adding work there.
+fn is_cache(group: &super::GroupId) -> bool {
+    group.shard.kind == crate::ShardKind::Cache
 }
 
 #[async_trait]

@@ -57,7 +57,9 @@ async fn acknowledged(cluster: &Cluster, node: &str, payload: &str) -> bool {
 async fn raft_voters(cluster: &Cluster) -> BTreeMap<String, u64> {
     assignment(cluster)
         .await
-        .raft_voters
+        .raft
+        .voters()
+        .cloned()
         .map(|voters| voters.members)
         .unwrap_or_default()
 }

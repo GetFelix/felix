@@ -110,6 +110,39 @@ impl GroupRuntime {
             })
     }
 
+    /// Apply consumer-group `entries` to `shard`'s memory group, routed at
+    /// `generation` (zero takes any). Returns the generation they were
+    /// applied at and the last one's index. A `NotAppended` refusal applied
+    /// nothing; any other error is an unknown outcome.
+    pub fn write_memory_groups(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        entries: &[felix_broker::GroupEntry],
+    ) -> Result<(u64, u64), CommitError> {
+        let Some(group) = self.inner.registry.memory(shard) else {
+            return Err(CommitError::NotAppended {
+                what: "group write",
+                detail: "this broker holds no memory group for the shard",
+            });
+        };
+        group.groups_write(generation, entries)
+    }
+
+    /// The generation `shard`'s memory group serves its consumer groups at,
+    /// and their table. Refused, with the lease as the reason when it is
+    /// one, unless the group would take a new reader.
+    pub fn memory_groups(
+        &self,
+        shard: &ShardKey,
+    ) -> Result<(u64, Arc<parking_lot::RwLock<felix_broker::ShardGroups>>), MemoryRefusal> {
+        self.inner
+            .registry
+            .memory(shard)
+            .ok_or(MemoryRefusal::NoGroup)?
+            .groups_read()
+    }
+
     /// Write `records` to `shard`'s memory group, routed at `generation`
     /// (zero takes any). Answered once they are in the group's log, and
     /// only if the broker's lease held both when the write was admitted and

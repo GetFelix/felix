@@ -1,11 +1,17 @@
-//! Consumer groups on a Raft stream shard. See `docs/per-shard-raft.md`,
-//! "Consumer groups".
+//! Consumer groups on a shard a Raft group runs here. See
+//! `docs/per-shard-raft.md`, "Consumer groups".
 //!
 //! Every operation first finds this broker leading the shard (routing),
 //! then the reader confirms the term by a read index before it reads the
 //! group table, and proposes each group write at that term, answering only
-//! once it is applied. A cluster serves groups on Raft only once it
-//! finalizes `raft_consumer_groups`: an older member refuses the entry.
+//! once it is applied. A cluster serves groups on a durable shard's Raft
+//! group only once it finalizes `raft_consumer_groups`: an older member
+//! refuses the entry.
+//!
+//! An in-memory stream shard's groups are kept by its memory group, which
+//! replicates nothing, so no fleet feature gates them. Its stream keeps no
+//! records for a group: a poll hands out nothing, and every offset a group
+//! sees is 0.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,22 +23,24 @@ use super::{Settle, group_key, storage};
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;
 use crate::shards::raft::RaftGroups;
-use crate::shards::routing::{Dispatch, dispatch, dispatch_write};
+use crate::shards::routing::{Dispatch, Reason, dispatch, dispatch_write};
 use crate::shards::{ShardKey, ShardKind};
 
 /// A group operation on a shard a Raft group runs here.
-pub(super) struct OnRaft {
+pub(super) struct Served {
     groups: Arc<RaftGroups>,
     key: GroupKey,
-    log: felix_broker::StreamLog,
+    /// `None` for an in-memory shard: it has none, and opening one here
+    /// would leave the stream served as durable by whoever found it (#3136).
+    log: Option<felix_broker::StreamLog>,
     shard: ShardKey,
     timeout: Duration,
 }
 
-/// `Ok(None)` when the hybrid runs the shard here. Refused before the fleet
-/// finalizes `raft_consumer_groups`, and by whoever leads it otherwise.
+/// The shard's groups, refused unless this broker serves them. A durable
+/// shard's are refused before the fleet finalizes `raft_consumer_groups`.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn on_raft(
+pub(super) async fn served(
     broker: &Broker,
     publish_ctx: &PublishContext,
     tenant_id: &str,
@@ -41,7 +49,7 @@ pub(super) async fn on_raft(
     shard: u32,
     group: &str,
     writes: bool,
-) -> Result<Option<OnRaft>, ClientError> {
+) -> Result<Served, ClientError> {
     let key = ShardKey {
         tenant_id: tenant_id.to_string(),
         namespace: namespace.to_string(),
@@ -49,29 +57,23 @@ pub(super) async fn on_raft(
         shard,
         kind: ShardKind::Stream,
     };
-    let Some(groups) = publish_ctx.engine.raft_groups(&key) else {
-        // A durable stream on a Raft broker lives only on its group. Before
-        // the member opens, the hybrid path would open a stream log and group
-        // state of its own that nothing serves.
-        if publish_ctx.engine.runs_raft()
-            && broker
-                .stream_metadata(tenant_id, namespace, stream)
-                .await
-                .is_some_and(|metadata| metadata.durable)
-        {
-            return Err(ClientError::unavailable(
-                &crate::shards::routing::Reason::NotReady,
-                format!(
-                    "the Raft group of {tenant_id}/{namespace}/{stream} shard {shard} is not open on this broker yet; retry"
-                ),
-            ));
-        }
-        return Ok(None);
-    };
-    if publish_ctx.ingress.is_some()
-        && !publish_ctx
-            .engine
-            .fleet_supports(felix_common::fleet::RAFT_CONSUMER_GROUPS)
+    let engine = &publish_ctx.engine;
+    let here = engine.raft_groups(&key);
+    let on_disk = here.as_ref().is_some_and(|here| !here.in_memory);
+    // A durable stream on a Raft broker lives only on its group. Before the
+    // member opens there is no group state here to serve.
+    if here.is_none()
+        && engine.runs_raft()
+        && broker
+            .stream_metadata(tenant_id, namespace, stream)
+            .await
+            .is_some_and(|metadata| metadata.durable)
+    {
+        return Err(not_open(&key));
+    }
+    if on_disk
+        && publish_ctx.ingress.is_some()
+        && !engine.fleet_supports(felix_common::fleet::RAFT_CONSUMER_GROUPS)
     {
         return Err(ClientError::new(
             felix_wire::ErrorCode::InvalidRequest,
@@ -79,12 +81,15 @@ pub(super) async fn on_raft(
         )
         .with_retry(felix_wire::RetryClass::Fatal));
     }
-    // A write is routed as a publish is, at the term it would be proposed
-    // at; the reader then proposes only at a term a read index confirmed.
-    let dispatched = if writes {
-        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key).await
+    // A write to a durable shard is routed as a publish is, at the term it
+    // would be proposed at; the reader then proposes only at a term a read
+    // index confirmed. A standalone broker routes every operation as a
+    // write, which opens an in-memory shard's group on first use.
+    let ingress = publish_ctx.ingress.as_deref();
+    let dispatched = if ingress.is_none() || (writes && on_disk) {
+        dispatch_write(ingress, engine, &key).await
     } else {
-        dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key)
+        dispatch(ingress, engine, &key)
     };
     match dispatched {
         Dispatch::Local { .. } => {}
@@ -98,24 +103,51 @@ pub(super) async fn on_raft(
             return Err(ClientError::unavailable(&reason, reason.to_string()));
         }
     }
-    // The member's own log, which the stream's handle reads.
-    let log = broker
-        .resolve_stream_handle(tenant_id, namespace, stream, shard)
-        .await
-        .map_err(|err| ClientError::from_broker(&err, "consumer group not served"))?
-        .log()
-        .cloned()
-        .ok_or_else(|| super::no_storage("this stream is not durable"))?;
-    Ok(Some(OnRaft {
-        groups: Arc::clone(groups),
+    // Routing may have opened an in-memory shard's group just now.
+    let here = here.or_else(|| engine.raft_groups(&key));
+    // Configuration, checked once routing says the shard is ours. A broker
+    // with no durable storage serves no groups, a memory group's included.
+    if broker.group_settings().is_none() && here.as_ref().is_none_or(|here| here.in_memory) {
+        return Err(super::no_storage(
+            "this broker has no durable storage, so it serves no consumer groups",
+        ));
+    }
+    let Some(here) = here else {
+        return Err(not_open(&key));
+    };
+    let log = match here.in_memory {
+        true => None,
+        // The member's own log, which the stream's handle reads.
+        false => Some(
+            broker
+                .resolve_stream_handle(tenant_id, namespace, stream, shard)
+                .await
+                .map_err(|err| ClientError::from_broker(&err, "consumer group not served"))?
+                .log()
+                .cloned()
+                .ok_or_else(|| super::no_storage("this stream is not durable"))?,
+        ),
+    };
+    Ok(Served {
+        groups: Arc::clone(here.groups),
         key: group_key(tenant_id, namespace, stream, shard, group),
         log,
         shard: key,
         timeout: publish_ctx.quorum_timeout,
-    }))
+    })
 }
 
-impl OnRaft {
+fn not_open(key: &ShardKey) -> ClientError {
+    ClientError::unavailable(
+        &Reason::NotReady,
+        format!(
+            "the Raft group of {}/{}/{} shard {} is not open on this broker yet; retry",
+            key.tenant_id, key.namespace, key.stream, key.shard
+        ),
+    )
+}
+
+impl Served {
     fn deadline(&self) -> Instant {
         Instant::now() + self.timeout
     }
@@ -135,9 +167,24 @@ impl OnRaft {
     /// index ([`Self::confirmed_end`] or a group read), or a publish
     /// acknowledged before the call can be above it.
     async fn read_end(&self, publish_ctx: &PublishContext) -> Result<u64, ClientError> {
+        let Some(log) = &self.log else {
+            return Ok(0);
+        };
         let committed = self.committed(publish_ctx)?;
-        let tail = self.log.tail_offset().await.map_err(storage)?;
+        let tail = log.tail_offset().await.map_err(storage)?;
         Ok(tail.min(committed))
+    }
+
+    /// The log's tail, 0 for a shard with no log.
+    async fn tail(&self) -> Result<u64, ClientError> {
+        match &self.log {
+            Some(log) => log.tail_offset().await.map_err(storage),
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn has_log(&self) -> bool {
+        self.log.is_some()
     }
 
     /// [`Self::read_end`] after a read index, so it covers every publish
@@ -163,6 +210,9 @@ impl OnRaft {
         visibility: Option<Duration>,
         new_claims: felix_broker::ClaimsSetting,
     ) -> Result<Vec<GroupRecord>, ClientError> {
+        let Some(log) = &self.log else {
+            return self.wait_out(wait, recheck).await;
+        };
         let until = Instant::now() + wait;
         let mut first = true;
         loop {
@@ -183,7 +233,7 @@ impl OnRaft {
                 self.groups
                     .poll_below(
                         &self.key,
-                        &self.log,
+                        log,
                         committed,
                         max_records,
                         Instant::now(),
@@ -222,6 +272,36 @@ impl OnRaft {
         }
     }
 
+    /// A poll of a shard with no log: nothing to hand out, so it waits out
+    /// `wait` and answers empty, without making the group. It answers early
+    /// once the shard stops serving here, as a poll that waited does.
+    async fn wait_out(
+        &self,
+        wait: Duration,
+        recheck: Duration,
+    ) -> Result<Vec<GroupRecord>, ClientError> {
+        self.groups
+            .confirm(&self.key, self.deadline())
+            .await
+            .map_err(broker)?;
+        let until = Instant::now() + wait;
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                return Ok(Vec::new());
+            }
+            tokio::time::sleep_until(until.min(now + recheck).into()).await;
+            if self
+                .groups
+                .confirm(&self.key, self.deadline())
+                .await
+                .is_err()
+            {
+                return Ok(Vec::new());
+            }
+        }
+    }
+
     pub(super) async fn settle(
         &self,
         offset: u64,
@@ -230,7 +310,9 @@ impl OnRaft {
     ) -> Result<(), ClientError> {
         let deadline = self.deadline();
         let claimed = self.inherit(offset, deadline).await?;
-        super::refuse_non_record(Some(&self.log), offset, claimed).await?;
+        if let Some(log) = &self.log {
+            super::refuse_non_record(log, offset, claimed).await?;
+        }
         let settled = match action {
             Settle::Ack => self
                 .groups
@@ -264,7 +346,9 @@ impl OnRaft {
         by: Duration,
     ) -> Result<(), ClientError> {
         let claimed = self.inherit(offset, self.deadline()).await?;
-        super::refuse_non_record(Some(&self.log), offset, claimed).await?;
+        if let Some(log) = &self.log {
+            super::refuse_non_record(log, offset, claimed).await?;
+        }
         let extended = self
             .groups
             .extend(
@@ -283,7 +367,7 @@ impl OnRaft {
     /// settle, as on the hybrid. Returns whether `offset` is a claim the
     /// group holds.
     async fn inherit(&self, offset: u64, deadline: Instant) -> Result<bool, ClientError> {
-        let tail = self.log.tail_offset().await.map_err(storage)?;
+        let tail = self.tail().await?;
         self.groups
             .inherit_below(&self.key, tail, offset, deadline)
             .await
@@ -297,7 +381,7 @@ impl OnRaft {
             return Ok(());
         };
         if let BrokerError::GroupOffsetNotHandedOut { offset, .. } = err
-            && offset < self.log.tail_offset().await.map_err(storage)?
+            && offset < self.tail().await?
         {
             return Err(ClientError::new(
                 felix_wire::ErrorCode::StaleClaim,
@@ -335,12 +419,17 @@ impl OnRaft {
         if_new: bool,
         new_claims: felix_broker::ClaimsSetting,
     ) -> Result<felix_broker::Seek, ClientError> {
-        let earliest = self.log.readable_base();
+        let earliest = self.log.as_ref().map_or(0, |log| log.readable_base());
         // The tail a client sees is the records' end (see `describe`); the
         // group entries past it hold no record, so latest stops there too.
         let end = self.confirmed_end(publish_ctx).await?;
         let latest = publish_ctx.engine.records_end(&self.shard, end);
         let offset = super::seek_offset(start, earliest, latest, self.key.shard)?;
+        // A group kept in memory takes no claims setting (see `configure`).
+        let new_claims = match self.log {
+            Some(_) => new_claims,
+            None => felix_broker::ClaimsSetting::Leader,
+        };
         self.groups
             .seek(&self.key, offset, if_new, new_claims, self.deadline())
             .await
@@ -381,6 +470,15 @@ impl OnRaft {
         &self,
         claims: felix_broker::ClaimsSetting,
     ) -> Result<felix_broker::ClaimsSetting, ClientError> {
+        // Claims on an in-memory shard are its memory group's alone, and go
+        // with it, so there is no setting to keep.
+        if self.log.is_none() {
+            return Err(ClientError::invalid(format!(
+                "shard {} of {} is kept in memory, so its groups hold claims in memory and take no claims setting",
+                self.key.shard, self.key.stream
+            ))
+            .with_retry(felix_wire::RetryClass::Fatal));
+        }
         self.groups
             .configure(&self.key, claims, self.deadline())
             .await

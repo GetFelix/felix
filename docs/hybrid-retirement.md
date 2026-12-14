@@ -248,7 +248,8 @@ writes the new pages.
 | `FelixShardWalkElectStaleSetReplay.tla`, `FelixShardWalkSparesSeatEarlyReplay.tla` | 966 | 2 | Deleted (done). `.github/workflows/tla-walk.yml` stays for the Raft walks and nightly checks and lost its hybrid jobs |
 | `FelixShardReads.tla`, `FelixShardSessions.tla` | 304 | 8 | Re-based on `FelixRaft` as `FelixRaftReads.tla` and `FelixRaftSessions.tla`; the old files are deleted (done; Gaps, 1) |
 | `FelixHeadTrim.tla`, `FelixPlacementPacing.tla` | 614 | 16 | Kept. Their fence and promotion steps are restated (Gaps, 3) |
-| `FelixGroups.tla`, `FelixAtomicCommit.tla` | 450 | 10 | Kept unchanged |
+| `FelixGroups.tla` | 282 | 7 | Deleted (done). Its two logs per replica went with `GroupReader` (#3833). `FelixRaftGroups` models the group table that replaced them |
+| `FelixAtomicCommit.tla` | 168 | 3 | Kept unchanged |
 
 Also changed: the `expectations` list in `scripts/check_tla.sh` (348
 entries), the modelled paths in `scripts/check_spec_pairing.py`, the TLA

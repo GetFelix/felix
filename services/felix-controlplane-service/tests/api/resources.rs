@@ -2,7 +2,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use felix_controlplane_service::model::{CacheKey, StreamKey};
-use felix_controlplane_service::store::ControlPlaneStore;
 use tower::ServiceExt;
 
 use crate::common::{json_request_as, read_json};

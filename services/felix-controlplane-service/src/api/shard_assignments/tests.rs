@@ -1,4 +1,5 @@
 //! The changes feed's long-poll.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,13 +11,12 @@ use super::MAX_CHANGES_WAIT_MS;
 use crate::api::build_router;
 use crate::api::types::RoutedShardAssignment;
 use crate::model::{ShardAssignment, ShardState};
-use crate::store::ControlPlaneStore;
-use crate::store::memory::InMemoryStore;
+
 use crate::test_support::{app_state_ready, one_shard_cluster, shard_zero, token};
 
 struct Fixture {
     app: axum::Router,
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     state: crate::api::AppState,
     bearer: String,
 }
@@ -83,16 +83,7 @@ fn assignment(leader: &str) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     }
 }
 
@@ -189,12 +180,16 @@ async fn an_import_wakes_the_wait() {
         .put_shard_assignment(assignment("broker-x"))
         .await
         .expect("assign");
-    let exported = other.export_state().await;
+    let exported = other.applied_state().export_state().await;
 
     let started = tokio::time::Instant::now();
     let (body, ()) = tokio::join!(fx.changes(format!("since={since}&wait_ms=20000")), async {
         tokio::time::sleep(Duration::from_millis(10)).await;
-        fx.store.import_state(exported).await.expect("import");
+        fx.store
+            .applied_state()
+            .import_state(exported)
+            .await
+            .expect("import");
     });
 
     assert_eq!(
@@ -305,11 +300,9 @@ async fn the_snapshot_marks_only_a_first_assignment() {
 async fn the_feed_leaves_a_target_out_until_every_broker_acknowledged() {
     let fixture = fixture().await;
     fixture.assign("broker-x").await;
-    let state = crate::store::export::export_state_from(
-        fixture.store.as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
-    )
-    .await
-    .expect("export");
+    let state = crate::store::export::export_state_from(fixture.store.as_ref() as &MetadataStore)
+        .await
+        .expect("export");
     // Written into the record directly: the store writes one only on a
     // switched shard, and the feed is what is under test.
     let mut state = serde_json::to_value(state).expect("json");
@@ -319,7 +312,12 @@ async fn the_feed_leaves_a_target_out_until_every_broker_acknowledged() {
         entry[1]["raft_formed"] = serde_json::json!({"incarnation": 0, "epoch": 0});
     }
     let state = serde_json::from_value(state).expect("state");
-    fixture.store.import_state(state).await.expect("import");
+    fixture
+        .store
+        .applied_state()
+        .import_state(state)
+        .await
+        .expect("import");
 
     let snapshot = || async {
         let request = Request::builder()
@@ -443,12 +441,12 @@ async fn the_view_leaves_out_the_reported_leader() {
     let fixture = fixture().await;
     fixture.assign("broker-x").await;
     let mut item = fixture.store.list_shard_assignments().await.expect("list")[0].clone();
-    item.raft_leader = Some(crate::model::RaftLeader {
+    item.raft.set_leader(Some(crate::model::RaftLeader {
         incarnation: item.incarnation,
         epoch: 0,
         term: 3,
         node: "broker-x".to_string(),
-    });
+    }));
     let view = super::routed(&Default::default(), item, Some(4));
     let json = serde_json::to_value(&view).expect("json");
     assert!(json.get("raft_leader").is_none(), "{json}");
@@ -463,14 +461,14 @@ async fn the_view_keeps_the_floor() {
     let fixture = fixture().await;
     fixture.assign("broker-x").await;
     let mut item = fixture.store.list_shard_assignments().await.expect("list")[0].clone();
-    item.raft_floor = Some(crate::model::RaftFloor {
+    item.raft.set_floor(Some(crate::model::RaftFloor {
         incarnation: item.incarnation,
         offset_floor: 30,
         epoch: 0,
         index: 30,
         term: 2,
         next_offset: Some(31),
-    });
+    }));
     let view = super::routed(&Default::default(), item, Some(4));
     let json = serde_json::to_value(&view).expect("json");
     assert_eq!(json["raft_floor"]["offset_floor"], 30, "{json}");

@@ -25,10 +25,14 @@
 //! appends from then on, so an index is never taken twice, and it keeps
 //! the committed and applied marks openraft reads when it starts, so an
 //! openraft started over the log carries on at the next index.
+//! A cache shard's writes and a stream shard's consumer-group writes are the
+//! exception: they are applied to the group's state and never appended,
+//! since nothing reads them back (`cache.rs`, `groups.rs`).
 //! The design is in `docs/memory-groups-design.md`.
 
 mod alone;
 mod cache;
+mod groups;
 mod machine;
 
 use felix_storage::log::Index;
@@ -107,6 +111,8 @@ pub(crate) struct MemoryGroup {
     order: Arc<tokio::sync::Mutex<()>>,
     /// A cache shard's state. `None` for a stream shard.
     cache: Option<cache::MemoryCache>,
+    /// A stream shard's consumer groups. `None` for a cache shard.
+    groups: Option<super::machine::Groups>,
 }
 
 /// An ordered write that is in the group's log: committed and applied.
@@ -180,6 +186,7 @@ impl MemoryGroup {
             return Err(OpenError::Raft(err));
         }
         let cache = (id.shard.kind == ShardKind::Cache).then(|| cache::MemoryCache::new(clock));
+        let groups = (id.shard.kind == ShardKind::Stream).then(super::machine::Groups::default);
         Ok(Self {
             id,
             generation: AtomicU64::new(generation),
@@ -194,6 +201,7 @@ impl MemoryGroup {
             stopped: AtomicBool::new(false),
             order: Arc::default(),
             cache,
+            groups,
         })
     }
 

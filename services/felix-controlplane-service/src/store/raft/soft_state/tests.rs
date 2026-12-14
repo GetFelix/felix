@@ -1,13 +1,15 @@
 //! The leader's soft state on a single-member group, which leads at once.
+use crate::store::MetadataStore;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::model::{Node, NodeLifecycle};
-use crate::store::ControlPlaneStore;
+
 use crate::store::contract::nodes::node;
 use crate::store::raft::tests::single_node_store;
 
-fn applied(store: &crate::store::raft::RaftStore) -> Option<u64> {
-    store.handle.status().last_applied_index
+fn applied(store: &MetadataStore) -> Option<u64> {
+    store.member().handle.status().last_applied_index
 }
 
 fn registered(node_id: &str, port: u16) -> Node {
@@ -268,9 +270,9 @@ impl crate::raft::AppStateMachine for HeldApplies {
 async fn a_restarted_leader_does_not_judge_before_its_blank_entry_applies() {
     use crate::raft::{AppStateMachine, RaftHandle, RaftSettings};
     use crate::store::StoreConfig;
+    use crate::store::raft::InMemoryStore;
     use crate::store::raft::command::{MetaCommand, encode_command};
     use crate::store::raft::state_machine::MetadataStateMachine;
-    use crate::store::raft::{InMemoryStore, RaftStore};
 
     let dir = tempfile::tempdir().expect("tempdir");
     crate::raft::seed_unsaved_commands(
@@ -313,7 +315,7 @@ async fn a_restarted_leader_does_not_judge_before_its_blank_entry_applies() {
         assert!(std::time::Instant::now() < deadline, "never led a new term");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let store = std::sync::Arc::new(RaftStore::new(handle, machine));
+    let store = std::sync::Arc::new(MetadataStore::raft(handle, machine));
 
     let asker = std::sync::Arc::clone(&store);
     let asked =
@@ -331,6 +333,7 @@ async fn a_restarted_leader_does_not_judge_before_its_blank_entry_applies() {
     );
     assert_eq!(
         store
+            .member()
             .local()
             .expect("caught up")
             .placement_holder()
@@ -338,7 +341,7 @@ async fn a_restarted_leader_does_not_judge_before_its_blank_entry_applies() {
             .as_deref(),
         Some("instance-a")
     );
-    store.handle.shutdown().await.expect("shutdown");
+    store.member().handle.shutdown().await.expect("shutdown");
 }
 
 /// A take decided in one term is not written in the next, even by the same
@@ -349,8 +352,8 @@ async fn a_lease_decided_in_one_term_is_not_taken_in_the_next() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store = single_node_store(dir.path()).await;
-    let soft = std::sync::Arc::clone(&store.soft);
-    let term = store.handle.current_term();
+    let soft = std::sync::Arc::clone(&store.member().soft);
+    let term = store.member().handle.current_term();
     // Through the blank barrier first, so the ask below stops only at the
     // judging slot.
     soft.dispatch(LeaderRequest::ReleasePlacementLease {
@@ -378,11 +381,11 @@ async fn a_lease_decided_in_one_term_is_not_taken_in_the_next() {
 
     // No member 1000 exists.
     assert!(
-        store.handle.give_up_term(1_000).await,
+        store.member().handle.give_up_term(1_000).await,
         "the transfer vote was refused"
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !store.handle.is_leader() || store.handle.current_term() <= term {
+    while !store.member().handle.is_leader() || store.member().handle.current_term() <= term {
         assert!(std::time::Instant::now() < deadline, "never led a new term");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -394,7 +397,12 @@ async fn a_lease_decided_in_one_term_is_not_taken_in_the_next() {
         "a take decided in term {term} was answered after the term moved: {answer:?}"
     );
     assert_eq!(
-        store.local().expect("caught up").placement_holder().await,
+        store
+            .member()
+            .local()
+            .expect("caught up")
+            .placement_holder()
+            .await,
         None,
         "the take was written in a term it was not decided in"
     );
@@ -409,11 +417,16 @@ async fn a_lease_decided_in_one_term_is_not_taken_in_the_next() {
         .await;
     assert!(late.is_err(), "appended in a later term: {late:?}");
     assert_eq!(
-        store.local().expect("caught up").placement_holder().await,
+        store
+            .member()
+            .local()
+            .expect("caught up")
+            .placement_holder()
+            .await,
         None,
         "the take was written in a term it was not decided in"
     );
-    store.handle.shutdown().await.expect("shutdown");
+    store.member().handle.shutdown().await.expect("shutdown");
 }
 
 /// A heartbeat that waited out a term change records nothing: the view it
@@ -428,8 +441,8 @@ async fn a_heartbeat_that_waited_out_a_term_records_nothing() {
         .register_node(registered("broker-b", 7002))
         .await
         .expect("register");
-    let soft = std::sync::Arc::clone(&store.soft);
-    let term = store.handle.current_term();
+    let soft = std::sync::Arc::clone(&store.member().soft);
+    let term = store.member().handle.current_term();
     soft.dispatch(LeaderRequest::ReleasePlacementLease {
         holder: "nobody".to_string(),
     })
@@ -455,11 +468,11 @@ async fn a_heartbeat_that_waited_out_a_term_records_nothing() {
 
     // No member 1000 exists.
     assert!(
-        store.handle.give_up_term(1_000).await,
+        store.member().handle.give_up_term(1_000).await,
         "the transfer vote was refused"
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !store.handle.is_leader() || store.handle.current_term() <= term {
+    while !store.member().handle.is_leader() || store.member().handle.current_term() <= term {
         assert!(std::time::Instant::now() < deadline, "never led a new term");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -473,24 +486,30 @@ async fn a_heartbeat_that_waited_out_a_term_records_nothing() {
             .and_then(|view| view.beats.get("broker-b").map(|_| view.term))
     };
     assert_eq!(beat, None, "a heartbeat judged in term {term} was recorded");
-    store.handle.shutdown().await.expect("shutdown");
+    store.member().handle.shutdown().await.expect("shutdown");
 }
 
 struct Member {
-    store: std::sync::Arc<crate::store::raft::RaftStore>,
+    store: std::sync::Arc<MetadataStore>,
     server: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
 }
 
 /// A formed two-member group over real peer listeners.
 async fn two_member_group() -> Vec<Member> {
+    member_group(2).await
+}
+
+/// A formed group of `size` members over real peer listeners, numbered from
+/// 1 in order.
+async fn member_group(size: u64) -> Vec<Member> {
     use crate::raft::{AppStateMachine, RaftHandle, RaftSettings};
     use crate::store::StoreConfig;
     use crate::store::raft::InMemoryStore;
     use crate::store::raft::state_machine::MetadataStateMachine;
     use std::collections::BTreeMap;
     let mut started = Vec::new();
-    for id in 1..=2 {
+    for id in 1..=size {
         let dir = tempfile::tempdir().expect("tempdir");
         let machine = std::sync::Arc::new(MetadataStateMachine::new(std::sync::Arc::new(
             InMemoryStore::new(StoreConfig {
@@ -538,17 +557,17 @@ async fn two_member_group() -> Vec<Member> {
     let members: Vec<Member> = started
         .into_iter()
         .map(|(_, _, handle, machine, server, dir)| Member {
-            store: std::sync::Arc::new(crate::store::raft::RaftStore::new(handle, machine)),
+            store: std::sync::Arc::new(crate::store::MetadataStore::raft(handle, machine)),
             server,
             _dir: dir,
         })
         .collect();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let leader = loop {
-        let first = members[0].store.handle.status().leader;
+        let first = members[0].store.member().handle.status().leader;
         let agreed = first.is_some()
             && members.iter().all(|member| {
-                let status = member.store.handle.status();
+                let status = member.store.member().handle.status();
                 status.leader == first && status.last_applied_index.is_some()
             });
         if agreed {
@@ -559,11 +578,12 @@ async fn two_member_group() -> Vec<Member> {
     };
     let leader = members
         .iter()
-        .find(|member| member.store.handle.status().id == leader)
+        .find(|member| member.store.member().handle.status().id == leader)
         .expect("leader is a member");
     assert!(
         leader
             .store
+            .member()
             .handle
             .confirm_leadership_within(Duration::from_secs(2))
             .await,
@@ -579,35 +599,38 @@ async fn a_deposed_leaders_take_is_not_forwarded_to_its_successor() {
     let members = two_member_group().await;
     let leader = members
         .iter()
-        .position(|member| member.store.handle.is_leader())
+        .position(|member| member.store.member().handle.is_leader())
         .expect("a leader");
     let (old, new) = (&members[leader], &members[1 - leader]);
     // Members are numbered from 1 in order.
     let new_id = (2 - leader) as u64;
-    let term = old.store.handle.current_term();
+    let term = old.store.member().handle.current_term();
 
     let moved = || {
-        new.store.handle.is_leader()
-            && !old.store.handle.is_leader()
-            && old.store.handle.status().leader == Some(new_id)
+        new.store.member().handle.is_leader()
+            && !old.store.member().handle.is_leader()
+            && old.store.member().handle.status().leader == Some(new_id)
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !moved() {
         assert!(
             std::time::Instant::now() < deadline,
             "leadership never moved: old {:?} new {:?}",
-            old.store.handle.status(),
-            new.store.handle.status()
+            old.store.member().handle.status(),
+            new.store.member().handle.status()
         );
         // Again if the old leader's own election timer won the term back.
-        if old.store.handle.is_leader() && old.store.handle.give_up_term(new_id).await {
-            new.store.handle.campaign().await;
+        if old.store.member().handle.is_leader()
+            && old.store.member().handle.give_up_term(new_id).await
+        {
+            new.store.member().handle.campaign().await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     let taken = old
         .store
+        .member()
         .soft
         .propose(
             term,
@@ -624,6 +647,7 @@ async fn a_deposed_leaders_take_is_not_forwarded_to_its_successor() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         new.store
+            .member()
             .local()
             .expect("caught up")
             .placement_holder()
@@ -632,7 +656,13 @@ async fn a_deposed_leaders_take_is_not_forwarded_to_its_successor() {
         "the old leader's take committed through its successor"
     );
     for member in members {
-        member.store.handle.shutdown().await.expect("shutdown");
+        member
+            .store
+            .member()
+            .handle
+            .shutdown()
+            .await
+            .expect("shutdown");
         member.server.abort();
     }
 }
@@ -646,14 +676,14 @@ async fn a_reform_plan_asked_through_a_follower_is_the_leaders() {
     let members = two_member_group().await;
     let leader = members
         .iter()
-        .position(|member| member.store.handle.is_leader())
+        .position(|member| member.store.member().handle.is_leader())
         .expect("a leader");
     let (leader, follower) = (&members[leader].store, &members[1 - leader].store);
     // Only the leader's applied state holds the shard, so a plan with it
     // in was made there.
-    let local = leader.machine.store();
+    let local = &MetadataStore::standalone(Arc::clone(leader.member().machine.store()));
     let mut shard = shard();
-    catalog(local.as_ref(), &shard.key).await;
+    catalog(local, &shard.key).await;
     for (id, port) in [("a", 7001), ("b", 7002), ("c", 7003)] {
         local.register_node(node(id, port)).await.expect("register");
     }
@@ -663,8 +693,8 @@ async fn a_reform_plan_asked_through_a_follower_is_the_leaders() {
         .expect("streams")[0]
         .incarnation;
     shard.incarnation = incarnation;
-    shard.raft_seed.as_mut().unwrap().incarnation = incarnation;
-    shard.raft_ordered.as_mut().unwrap().incarnation = incarnation;
+    shard.raft.seed_mut().as_mut().unwrap().incarnation = incarnation;
+    shard.raft.ordered_mut().as_mut().unwrap().incarnation = incarnation;
     local.put_shard_assignment(shard).await.expect("put");
 
     let ReformReply::Created { plan_id } = follower
@@ -723,7 +753,221 @@ async fn a_reform_plan_asked_through_a_follower_is_the_leaders() {
         plan.shards[0]
     );
     for member in &members {
-        member.store.handle.shutdown().await.expect("shutdown");
+        member
+            .store
+            .member()
+            .handle
+            .shutdown()
+            .await
+            .expect("shutdown");
+        member.server.abort();
+    }
+}
+
+/// A re-form's epoch write is a metadata write like any other: it goes
+/// through the log, so a follower applies it and a leader change keeps it
+/// (#3838).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reform_epoch_reaches_followers_and_survives_a_leader_change() {
+    use crate::store::reform::tests::{LOG, answer, copy, shard};
+    use crate::store::reform::{ReformReply, ReformRequest, ReformScope, SurveyKind};
+    let members = member_group(3).await;
+    let leader = members
+        .iter()
+        .position(|member| member.store.member().handle.is_leader())
+        .expect("a leader");
+    let store = &members[leader].store;
+    let follower = &members[(leader + 1) % 3].store;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store
+        .member()
+        .handle
+        .cluster_version_if_known()
+        .await
+        .is_none_or(|level| level < crate::store::raft::REFORM_EPOCH_LEVEL)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "members' levels never known"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // On each applied state, as `single_node_store` does: the catalog below
+    // goes through the log and needs it.
+    let identity = crate::store::identity::ClusterIdentity::generate("raft");
+    for member in &members {
+        member
+            .store
+            .member()
+            .machine
+            .store()
+            .apply_record_identity(identity.clone())
+            .await;
+    }
+    let mut shard = shard();
+    let key = shard.key.clone();
+    catalog(store, &key).await;
+    for (id, port) in [("a", 7001), ("b", 7002), ("c", 7003)] {
+        store.register_node(node(id, port)).await.expect("register");
+    }
+    let incarnation = store
+        .list_streams(&key.tenant_id, &key.namespace)
+        .await
+        .expect("streams")[0]
+        .incarnation;
+    shard.incarnation = incarnation;
+    shard.raft.seed_mut().as_mut().unwrap().incarnation = incarnation;
+    shard.raft.ordered_mut().as_mut().unwrap().incarnation = incarnation;
+    // The Raft record comes from brokers' reports, which a put does not
+    // carry, so it is set on each applied state alike, once each has the
+    // catalog.
+    for member in &members {
+        let state = member.store.member().machine.store();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.get_node("c").await.is_err() {
+            assert!(std::time::Instant::now() < deadline, "catalog not applied");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        MetadataStore::standalone(Arc::clone(member.store.member().machine.store()))
+            .put_shard_assignment(shard.clone())
+            .await
+            .expect("put");
+    }
+
+    // Every broker answers each survey of `kind` it is asked, through the
+    // follower, until none is left.
+    let answer_all = |kind: SurveyKind| async move {
+        for _ in 0..8 {
+            let mut any = false;
+            for node in ["a", "b", "c"] {
+                let ReformReply::Surveys { surveys } = follower
+                    .reform(ReformRequest::Surveys {
+                        node_id: node.to_string(),
+                    })
+                    .await
+                    .expect("poll")
+                else {
+                    panic!("not a surveys reply");
+                };
+                for survey in surveys.into_iter().filter(|s| s.kind == kind) {
+                    any = true;
+                    let mut read = copy(&LOG, Some(4), Some(2), &survey.probes);
+                    read.epoch = Some((incarnation, Vec::new()));
+                    follower
+                        .reform(ReformRequest::Reports {
+                            node_id: node.to_string(),
+                            answers: vec![answer(&survey, read)],
+                        })
+                        .await
+                        .expect("answer");
+                }
+            }
+            if !any {
+                return;
+            }
+        }
+        panic!("surveys never ended");
+    };
+    let ReformReply::Created { plan_id } = follower
+        .reform(ReformRequest::Create {
+            scope: ReformScope::Cluster,
+            restore: None,
+        })
+        .await
+        .expect("create")
+    else {
+        panic!("not a create reply");
+    };
+    answer_all(SurveyKind::Survey).await;
+    let applied = follower
+        .reform(ReformRequest::Apply {
+            plan_id: plan_id.clone(),
+            // Marked: the record set up here names no first voters.
+            accept_loss: vec![key.clone()],
+        })
+        .await
+        .expect("apply");
+    assert!(
+        matches!(applied, ReformReply::Applied { applying: 1 }),
+        "{applied:?}"
+    );
+    // The answer that ends the stop round writes the epoch.
+    answer_all(SurveyKind::Stop).await;
+    let ReformReply::Plan { plan: Some(plan) } = follower
+        .reform(ReformRequest::View { plan_id })
+        .await
+        .expect("view")
+    else {
+        panic!("the leader holds no such plan");
+    };
+    let line = plan.shards[0].apply.clone().expect("applied");
+    assert_eq!(
+        (line.state.as_str(), line.epoch),
+        ("starting", Some(1)),
+        "the epoch was not written: {line:?}"
+    );
+
+    // Answered as written, so committed: every member applies it.
+    let epoch_on = |member: &Member| {
+        let key = key.clone();
+        let store = Arc::clone(&member.store);
+        async move {
+            store
+                .get_shard_assignment(&key)
+                .await
+                .expect("shard")
+                .group_epoch()
+        }
+    };
+    for member in &members {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while epoch_on(member).await != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "member {} never applied the re-formed epoch",
+                member.store.member().handle.status().id
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // And the next leader holds it.
+    let (old, new) = (&members[leader], &members[(leader + 1) % 3]);
+    let new_id = new.store.member().handle.status().id;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !(new.store.member().handle.is_leader() && !old.store.member().handle.is_leader()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leadership never moved"
+        );
+        if old.store.member().handle.is_leader()
+            && old.store.member().handle.give_up_term(new_id).await
+        {
+            new.store.member().handle.campaign().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        new.store
+            .member()
+            .handle
+            .confirm_leadership_within(Duration::from_secs(2))
+            .await,
+        "new leader confirms"
+    );
+    assert_eq!(
+        epoch_on(new).await,
+        1,
+        "the re-formed epoch was lost with the leader that wrote it"
+    );
+    for member in &members {
+        member
+            .store
+            .member()
+            .handle
+            .shutdown()
+            .await
+            .expect("shutdown");
         member.server.abort();
     }
 }
@@ -742,7 +986,7 @@ async fn a_follower_strips_nothing_on_its_own_lagging_floor() {
     let members = two_member_group().await;
     let leader = members
         .iter()
-        .position(|member| member.store.handle.is_leader())
+        .position(|member| member.store.member().handle.is_leader())
         .expect("a leader");
     let (leader, follower) = (&members[leader].store, &members[1 - leader].store);
     let key = ShardKey {
@@ -756,8 +1000,8 @@ async fn a_follower_strips_nothing_on_its_own_lagging_floor() {
     // re-form test does: a create entry would raise the join floor past
     // every level put_shard_assignment strips at.
     for member in &members {
-        let local = member.store.machine.store();
-        catalog(local.as_ref(), &key).await;
+        let local = &MetadataStore::standalone(Arc::clone(member.store.member().machine.store()));
+        catalog(local, &key).await;
         for (id, port) in [("broker-x", 7101), ("broker-y", 7102)] {
             local.register_node(node(id, port)).await.expect("register");
         }
@@ -766,12 +1010,13 @@ async fn a_follower_strips_nothing_on_its_own_lagging_floor() {
     let version = std::sync::Arc::new(AtomicU16::new(METADATA_VERSION));
     let addr = stub_member(std::sync::Arc::clone(&version)).await;
     leader
+        .member()
         .handle
         .add_learner_without_waiting(3, addr)
         .await
         .expect("add member");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while leader.handle.cluster_version_if_known().await != Some(METADATA_VERSION) {
+    while leader.member().handle.cluster_version_if_known().await != Some(METADATA_VERSION) {
         assert!(
             std::time::Instant::now() < deadline,
             "the leader never heard"
@@ -779,16 +1024,27 @@ async fn a_follower_strips_nothing_on_its_own_lagging_floor() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     version.store(SILENT, Ordering::SeqCst);
-    while follower.handle.cluster_version_if_known().await.is_some() {
+    while follower
+        .member()
+        .handle
+        .cluster_version_if_known()
+        .await
+        .is_some()
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "the follower never counted the member"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let floor = follower.machine.join_floor();
+    let floor = follower.member().machine.join_floor();
     assert!(
-        follower.handle.cluster_version_with_unknown_at(floor).await < super::super::LEARNER_LEVEL,
+        follower
+            .member()
+            .handle
+            .cluster_version_with_unknown_at(floor)
+            .await
+            < super::super::LEARNER_LEVEL,
         "the follower's own floor {floor} would not strip learners"
     );
 
@@ -811,16 +1067,7 @@ async fn a_follower_strips_nothing_on_its_own_lagging_floor() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let written = follower
         .put_shard_assignment(assignment.clone())
@@ -830,13 +1077,19 @@ async fn a_follower_strips_nothing_on_its_own_lagging_floor() {
     assert_eq!(written.member_storage_ids, assignment.member_storage_ids);
     assert_eq!(written.learners, assignment.learners);
     for member in &members {
-        member.store.handle.shutdown().await.expect("shutdown");
+        member
+            .store
+            .member()
+            .handle
+            .shutdown()
+            .await
+            .expect("shutdown");
         member.server.abort();
     }
 }
 
 /// The tenant, namespace and three-replica stream `key` names.
-async fn catalog(store: &dyn ControlPlaneStore, key: &crate::model::ShardKey) {
+async fn catalog(store: &MetadataStore, key: &crate::model::ShardKey) {
     use crate::model::*;
     store
         .create_tenant(Tenant {

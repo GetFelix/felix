@@ -88,17 +88,28 @@ fn a_hybrid_data_root_is_refused_on_raft() {
     assert!(!text.contains("FELIX_SHARD_ENGINE"), "{text}");
 }
 
-/// **Hybrid data in any of the other stores' roots is refused too**: a
-/// counter, consumer-group or dead-letter log 0.7 wrote is as unservable on
-/// Raft as a stream's.
+/// **Hybrid data in the cache and counter roots is refused too**: a log 0.7
+/// wrote there is as unservable on Raft as a stream's.
 #[test]
-fn hybrid_data_in_any_store_is_refused_on_raft() {
-    for store in ["caches", "counters", "groups", "dead-letters"] {
+fn hybrid_data_in_the_cache_and_counter_roots_is_refused_on_raft() {
+    for store in ["caches", "counters"] {
         let root = tempfile::tempdir().expect("tempdir");
         hybrid_shard_dir(&root.path().join(store));
         let err = refuse_hybrid_data(root.path()).expect_err(store);
         assert!(err.to_string().contains(store), "{store}: {err}");
     }
+}
+
+/// **A root with logs under `groups/` and `dead-letters/` starts**: nothing
+/// opens them, and on a Raft root they hold only in-memory streams' group
+/// state, which a restart does not serve.
+#[test]
+fn group_store_logs_do_not_refuse_a_start() {
+    let root = tempfile::tempdir().expect("tempdir");
+    for store in ["groups", "dead-letters"] {
+        hybrid_shard_dir(&root.path().join(store));
+    }
+    refuse_hybrid_data(root.path()).expect("a root with group store logs");
 }
 
 /// **An empty or missing root starts on Raft.**

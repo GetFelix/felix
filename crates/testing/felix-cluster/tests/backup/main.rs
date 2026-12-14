@@ -123,10 +123,6 @@ fn is_zero(value: &u64) -> bool {
 struct PointLogs {
     records: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    group_cursors: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    group_dead_letters: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     counters: Option<u64>,
 }
 

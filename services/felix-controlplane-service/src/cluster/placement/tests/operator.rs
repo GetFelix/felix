@@ -1,7 +1,7 @@
 //! What an operator can do to moves: pause placement's own, and start or
 //! cancel one.
 use super::*;
-use crate::store::ControlPlaneStore;
+use crate::store::MetadataStore;
 
 fn shard(stream: &str, leader: &str, replicas: &[&str]) -> ShardAssignment {
     let mut assignment = pinned(stream, 0, leader);
@@ -135,7 +135,7 @@ fn unsettled() -> MovePolicy {
 }
 
 /// Register every node of `store` again with a storage identity of its own.
-async fn register_storage_ids(store: &crate::store::memory::InMemoryStore) {
+async fn register_storage_ids(store: &MetadataStore) {
     for mut node in store.list_nodes().await.expect("nodes") {
         node.status.storage_id = Some(storage_of(&node.node_id));
         store.register_node(node).await.expect("register");

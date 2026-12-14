@@ -4,7 +4,7 @@ use crate::model::{
     CacheChange, CacheChangeOp, Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey,
     ShardKind, StreamChange, StreamChangeOp,
 };
-use crate::store::{ChangeSet, ControlPlaneStore, Snapshot, StoreError, StoreResult};
+use crate::store::{ChangeSet, Snapshot, StoreError, StoreResult};
 
 pub(super) async fn list_namespaces(
     store: &InMemoryStore,

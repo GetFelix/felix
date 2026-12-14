@@ -8,8 +8,9 @@ use crate::model::{
     Cache, ConsistencyLevel, DeliveryGuarantee, Namespace, NamespaceKey, RetentionPolicy, Stream,
     StreamKey, StreamKind, Tenant,
 };
+use crate::store::MetadataStore;
+use crate::store::StoreError;
 use crate::store::export::{ExportedState, export_state_from};
-use crate::store::{ControlPlaneAuthStore, StoreError};
 
 const TENANT: &str = "parity-tenant";
 const NAMESPACE: &str = "parity-ns";
@@ -51,7 +52,7 @@ fn cache(name: &str) -> Cache {
 
 /// Writes through the tenant, namespace, stream, cache, node and auth
 /// families, including a refused write, and returns each answer's outcome.
-pub(crate) async fn run_write_sequence(store: &dyn ControlPlaneAuthStore) -> Vec<String> {
+pub(crate) async fn run_write_sequence(store: &MetadataStore) -> Vec<String> {
     let mut outcomes = Vec::new();
     let mut note = |what: &str, result: Result<String, StoreError>| {
         outcomes.push(match result {
@@ -166,7 +167,7 @@ pub(crate) async fn run_write_sequence(store: &dyn ControlPlaneAuthStore) -> Vec
 
 /// The exported state with what differs by design between runs left out: the
 /// clock readings and the incarnations a create is stamped with.
-pub(crate) async fn comparable_state(store: &dyn ControlPlaneAuthStore) -> serde_json::Value {
+pub(crate) async fn comparable_state(store: &MetadataStore) -> serde_json::Value {
     let state: ExportedState = export_state_from(store).await.expect("export");
     let mut value = serde_json::to_value(state).expect("serialize");
     scrub(&mut value);

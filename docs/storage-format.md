@@ -119,8 +119,7 @@ incarnation, a number the control plane gives each creation of a name and that
 only increases for the name. Its shard directories end in `-` and the
 incarnation as 16 hex digits, so a stream deleted and created again under the
 same name never opens the old one's directories. A stream from before the
-finalize is incarnation 0 and keeps the name above. The same naming applies
-under `groups/` and `dead-letters/`, which belong to a stream shard. A cache
+finalize is incarnation 0 and keeps the name above. A cache
 created once the fleet finalized `cache_incarnations` has one too, and its
 shard directories under `caches/` and `counters/` are named the same way; a
 cache from before keeps incarnation 0 and its directory names. The cache
@@ -1542,11 +1541,12 @@ line `raft`. Only Raft writes it.
 - Any other content is refused: a newer build wrote it.
 
 0.8 does not migrate a hybrid directory. A broker with durable storage
-refuses to start, before storage opens, when the root or its `caches`,
-`counters`, `groups` or `dead-letters` store holds a directory with segments
-and no Raft copy file (`refuse_hybrid_data` in
-`services/felix-broker-service/src/node/startup.rs`, which asks
-`felix_storage::raft_copy::hybrid_log_under`). The message tells the operator
+refuses to start, before storage opens, when the root or its `caches` or
+`counters` store holds a directory with segments and no Raft copy file
+(`refuse_hybrid_data` in `services/felix-broker-service/src/node/startup.rs`,
+which asks `felix_storage::raft_copy::hybrid_data_under`). The `groups` and
+`dead-letters` stores are not checked: on a Raft root they can hold only
+in-memory streams' group state, which is not served after a restart. The message tells the operator
 to point `FELIX_DURABLE_STORAGE_DIR` at an empty directory.
 
 A marker may carry a second line, `base <G> <N>`, which the in-place switch
@@ -3031,10 +3031,10 @@ witness". An older release neither reads nor writes either file.
 
 ## Consumer-group cursor values
 
-A consumer group's cursor is a cache-log entry on its own root: the key is
-the group's name, the value one of two layouts, told apart by length. This
-is the value inside a record, not the segment format, so `FORMAT_VERSION`
-does not cover it; the first byte versions the newer layout.
+No 0.8 build writes or reads this layout. It is the cursor value 0.7's
+hybrid kept as a cache-log entry on its own root (key: the group's name),
+documented so older data is recognised. The two layouts are told apart by
+length; the first byte versions the newer one.
 
 ```text
 Legacy, 8 bytes:
@@ -3045,32 +3045,17 @@ Dependent, 33 bytes:
  1   8  offset        u64 BE  where the group resumes
  9   8  dlq_end       u64 BE  the shard's dead-letter log end at the commit
 17   8  dlq_gen       u64 BE  the generation that wrote the entry just below
-                              dlq_end (from the dead-letter log's `epochs`),
-                              0 when dlq_end is 0
+                              dlq_end, 0 when dlq_end is 0
 25   8  origin        u64 BE  the last position the group was put at needing
                               no dead letter
 ```
 
-A cursor stands while the shard's dead-letter log reaches `dlq_end` and the
-generation at that end is still `dlq_gen`; `dlq_end` 0 needs nothing. A
-legacy value carries no dependency and is read as needing nothing, with its
-offset as its origin: it was written by a build that made no such promise,
-so there is nothing to check it against. Any other length, or a 33-byte
-value whose first byte is not 2, is refused rather than read as an offset.
-
-A build before the dependent layout refuses a 33-byte value, so a cluster
-writes it only once the fleet finalizes `group_cursor_dependencies`; a lone
-broker writes it from the start. Until then cursors are legacy values, and
-a crash that keeps a cursor's tail and loses the dead letter it passed a
-record on is not caught.
-
 A Raft stream shard keeps group state as entries in the shard's own log (see
-[Group records](#group-records)), not in cursor values. This layout is the
-one 0.7's hybrid wrote.
+[Group records](#group-records)), and an in-memory stream keeps it in memory.
 
 ## Dead-letter entries
 
-0.7 kept a shard's dead letters as cache-log entries in its `dead-letters/`
+No 0.8 build writes or reads these entries. 0.7 kept a shard's dead letters as cache-log entries in its `dead-letters/`
 log, keyed by group name, the byte 0x1f, and a suffix:
 
 ```text
@@ -3092,11 +3077,8 @@ ignores the entry and has moved past it, since that cursor may stand above
 the dead letters. A dropped clear deletes nothing: the dead letters stay
 listed and redrivable.
 
-The clear, and a rebuilt group settling dead letters at or above its
-cursor, apply only once the fleet has finalized `group_cursor_dependencies`.
-Before that a seek keeps every dead letter and writes no `clear` entry, and a
-dead letter recorded just before a leader change is delivered again
-(at-least-once).
+0.7 applied the clear, and a rebuilt group settling dead letters at or above
+its cursor, only once the fleet had finalized `group_cursor_dependencies`.
 
 A build before the `clear` entry skips it when it lists dead letters, since
 its suffix is not a number, and deletes it with the group. Reading a log

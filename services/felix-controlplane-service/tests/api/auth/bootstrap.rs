@@ -8,22 +8,20 @@ use felix_controlplane_service::api::{
     AppState, build_bootstrap_router, build_bootstrap_router_with_dev_tokens,
 };
 use felix_controlplane_service::auth::oidc::UpstreamOidcValidator;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneAuthStore, ControlPlaneStore, StoreConfig, memory::InMemoryStore,
-};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use serde_json::json;
 use tower::ServiceExt;
 
 use crate::common::read_json;
 
-fn bootstrap_state(enabled: bool, tokens: Vec<String>) -> (Arc<InMemoryStore>, AppState) {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+fn bootstrap_state(enabled: bool, tokens: Vec<String>) -> (Arc<MetadataStore>, AppState) {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(
             felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,
         ),
     }));
-    let state_store: Arc<dyn ControlPlaneAuthStore + Send + Sync> = store.clone();
+    let state_store: Arc<MetadataStore> = store.clone();
     let state = AppState {
         region: Region {
             region_id: "local".to_string(),
@@ -844,7 +842,7 @@ fn as_operator() -> Option<(&'static str, &'static str)> {
 }
 
 /// Bootstrap state whose operator routes take `OPERATOR_TOKEN`.
-fn operator_state() -> (Arc<InMemoryStore>, AppState) {
+fn operator_state() -> (Arc<MetadataStore>, AppState) {
     use sha2::{Digest, Sha256};
     let (store, mut state) = bootstrap_state(true, vec!["secret".to_string()]);
     state.operator_token_digests = vec![Sha256::digest(OPERATOR_TOKEN.as_bytes()).into()];
@@ -857,7 +855,12 @@ fn operator_state() -> (Arc<InMemoryStore>, AppState) {
 #[tokio::test]
 async fn the_bootstrap_token_alone_cannot_import_or_waive() {
     let (seed, _) = bootstrap_state(true, Vec::new());
-    let export = serde_json::to_value(seed.export_state().await).expect("export");
+    let export = serde_json::to_value(
+        felix_controlplane_service::store::export::export_state_from(&seed)
+            .await
+            .expect("export"),
+    )
+    .expect("export");
     let body = |path: &str| {
         if path.ends_with("import-state") {
             json!({ "state": export, "overwrite": true })
@@ -908,7 +911,7 @@ async fn the_bootstrap_token_alone_cannot_import_or_waive() {
 /// refused over a store that holds state unless it says `overwrite`.
 #[tokio::test]
 async fn the_operator_imports_through_the_bootstrap_listener() {
-    let seed = InMemoryStore::new(StoreConfig {
+    let seed = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
@@ -918,7 +921,12 @@ async fn the_operator_imports_through_the_bootstrap_listener() {
     })
     .await
     .expect("tenant");
-    let export = serde_json::to_value(seed.export_state().await).expect("export");
+    let export = serde_json::to_value(
+        felix_controlplane_service::store::export::export_state_from(&seed)
+            .await
+            .expect("export"),
+    )
+    .expect("export");
     let (store, state) = operator_state();
     let app = build_bootstrap_router(state);
     let path = "/internal/bootstrap/import-state";

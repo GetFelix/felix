@@ -1,13 +1,13 @@
+use crate::store::MetadataStore;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
-use crate::store::ControlPlaneStore;
 use crate::store::contract::nodes::{node, with_features};
 use crate::test_support::{app_state_ready, one_shard_cluster, token};
 
 async fn finalize(
-    store: std::sync::Arc<crate::store::memory::InMemoryStore>,
+    store: std::sync::Arc<MetadataStore>,
     keys: &crate::auth::felix_token::TenantSigningKeys,
     feature: &str,
     dry_run: bool,

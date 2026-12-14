@@ -1,9 +1,10 @@
 //! Node store behaviour every backend must satisfy.
+use crate::store::MetadataStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::model::{Node, NodeCapacity, NodeLifecycle, NodePatchRequest, NodeSpec, NodeStatus};
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
 pub(crate) fn node(node_id: &str, port: u16) -> Node {
     Node {
@@ -43,8 +44,8 @@ fn names(features: &[&str]) -> std::collections::BTreeSet<String> {
 /// Run every node contract case against `store`.
 ///
 /// Takes a store the caller has already emptied of nodes.
-pub(crate) async fn run_node_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_node_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     register_is_readable(store).await;
     optional_addresses_survive_a_round_trip(store).await;
     the_storage_id_belongs_to_the_registration_that_sent_it(store).await;
@@ -72,8 +73,8 @@ pub(crate) async fn run_node_contract(store: Arc<dyn ControlPlaneStore>) {
 
 /// Run the fleet feature cases. Last on a store, because a finalized feature
 /// stays enabled and refuses any later node that lacks it.
-pub(crate) async fn run_fleet_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_fleet_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     supported_counts_only_serving_nodes(store).await;
     finalize_is_refused_while_a_serving_node_lacks_the_feature(store).await;
     a_rollback_before_finalize_is_admitted(store).await;
@@ -83,7 +84,7 @@ pub(crate) async fn run_fleet_contract(store: Arc<dyn ControlPlaneStore>) {
 /// Run the cases that need to share the store across tasks.
 ///
 /// Separate from [`run_node_contract`] only because these need an owned handle.
-pub(crate) async fn run_node_concurrency_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_node_concurrency_contract(store: Arc<MetadataStore>) {
     a_snapshot_taken_under_concurrent_writes_loses_nothing(Arc::clone(&store)).await;
     concurrent_sweeps_expire_a_node_exactly_once(store).await;
 }
@@ -91,7 +92,7 @@ pub(crate) async fn run_node_concurrency_contract(store: Arc<dyn ControlPlaneSto
 /// The multi-instance case for real: several sweeps racing on one store, as
 /// several control-plane replicas would. Exactly one may claim each node, and
 /// the changefeed must show one event per node, not one per sweep.
-async fn concurrent_sweeps_expire_a_node_exactly_once(store: Arc<dyn ControlPlaneStore>) {
+async fn concurrent_sweeps_expire_a_node_exactly_once(store: Arc<MetadataStore>) {
     const NODES: u16 = 12;
     const SWEEPERS: usize = 6;
 
@@ -143,7 +144,7 @@ async fn concurrent_sweeps_expire_a_node_exactly_once(store: Arc<dyn ControlPlan
 /// snapshot taken while writer 4 is still in flight and writer 5 has committed
 /// reads `next_seq = 6` and never sees 4. Reconstructing from that snapshot
 /// then comes up short, which is what this asserts cannot happen.
-async fn a_snapshot_taken_under_concurrent_writes_loses_nothing(store: Arc<dyn ControlPlaneStore>) {
+async fn a_snapshot_taken_under_concurrent_writes_loses_nothing(store: Arc<MetadataStore>) {
     const WRITERS: u16 = 24;
 
     clear(store.as_ref()).await;
@@ -210,17 +211,17 @@ async fn a_snapshot_taken_under_concurrent_writes_loses_nothing(store: Arc<dyn C
 /// Not just past the stored heartbeats. The Raft leader counts the moment it
 /// began leading as a heartbeat from every node, so a cutoff that only clears
 /// the fixture's timestamps would expire nothing there.
-async fn past_every_window(store: &dyn ControlPlaneStore) -> u64 {
+async fn past_every_window(store: &MetadataStore) -> u64 {
     store.now_millis().await.expect("store clock") + 60_000
 }
 
-async fn clear(store: &dyn ControlPlaneStore) {
+async fn clear(store: &MetadataStore) {
     for node in store.list_nodes().await.expect("list") {
         store.delete_node(&node.node_id).await.expect("delete");
     }
 }
 
-async fn register_is_readable(store: &dyn ControlPlaneStore) {
+async fn register_is_readable(store: &MetadataStore) {
     clear(store).await;
     let stored = store
         .register_node(node("broker-a", 7001))
@@ -236,7 +237,7 @@ async fn register_is_readable(store: &dyn ControlPlaneStore) {
 
 /// The optional listener addresses and zone are separate fields, so every
 /// backend has to be shown to keep them.
-async fn optional_addresses_survive_a_round_trip(store: &dyn ControlPlaneStore) {
+async fn optional_addresses_survive_a_round_trip(store: &MetadataStore) {
     clear(store).await;
     let mut with_addrs = node("broker-a", 7001);
     with_addrs.spec.client_addr = Some("10.0.0.4:5001".to_string());
@@ -265,7 +266,7 @@ async fn optional_addresses_survive_a_round_trip(store: &dyn ControlPlaneStore) 
 /// **The storage identity is the current registration's.** Placement checks
 /// a report against it, so a restart that sends none must not leave the
 /// previous process's identity behind to match on.
-async fn the_storage_id_belongs_to_the_registration_that_sent_it(store: &dyn ControlPlaneStore) {
+async fn the_storage_id_belongs_to_the_registration_that_sent_it(store: &MetadataStore) {
     clear(store).await;
     let with_id = |id: &str| {
         let mut node = node("broker-a", 7001);
@@ -294,7 +295,7 @@ async fn the_storage_id_belongs_to_the_registration_that_sent_it(store: &dyn Con
     assert_eq!(listed[0].status.storage_id, None);
 }
 
-async fn register_rejects_an_address_another_node_holds(store: &dyn ControlPlaneStore) {
+async fn register_rejects_an_address_another_node_holds(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -313,7 +314,7 @@ async fn register_rejects_an_address_another_node_holds(store: &dyn ControlPlane
     assert!(store.get_node("broker-b").await.is_err());
 }
 
-async fn reregistering_preserves_identity_and_bumps_incarnation(store: &dyn ControlPlaneStore) {
+async fn reregistering_preserves_identity_and_bumps_incarnation(store: &MetadataStore) {
     clear(store).await;
     let first = store
         .register_node(node("broker-a", 7001))
@@ -335,7 +336,7 @@ async fn reregistering_preserves_identity_and_bumps_incarnation(store: &dyn Cont
     assert_eq!(second.spec.region, "eu-central-1");
 }
 
-async fn an_invalid_node_is_rejected(store: &dyn ControlPlaneStore) {
+async fn an_invalid_node_is_rejected(store: &MetadataStore) {
     clear(store).await;
     let mut bad = node("broker-a", 7001);
     bad.spec.advertise_addr = "not-an-address".to_string();
@@ -346,7 +347,7 @@ async fn an_invalid_node_is_rejected(store: &dyn ControlPlaneStore) {
 
 /// The role is cleared only by an explicit operator patch: not by a label
 /// edit, and not by the broker registering again without it.
-async fn the_internal_role_survives_label_edits_and_reregistration(store: &dyn ControlPlaneStore) {
+async fn the_internal_role_survives_label_edits_and_reregistration(store: &MetadataStore) {
     clear(store).await;
     let mut internal = node("core-a", 7001);
     internal.spec.labels.insert(
@@ -404,7 +405,7 @@ async fn the_internal_role_survives_label_edits_and_reregistration(store: &dyn C
         .expect("an ordinary node may register again");
 }
 
-async fn patch_updates_the_spec_and_leaves_observed_status_alone(store: &dyn ControlPlaneStore) {
+async fn patch_updates_the_spec_and_leaves_observed_status_alone(store: &MetadataStore) {
     clear(store).await;
     let before = store
         .register_node(node("broker-a", 7001))
@@ -426,7 +427,7 @@ async fn patch_updates_the_spec_and_leaves_observed_status_alone(store: &dyn Con
     assert_eq!(after.status, before.status);
 }
 
-async fn patch_rejects_an_unsupported_transition(store: &dyn ControlPlaneStore) {
+async fn patch_rejects_an_unsupported_transition(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -453,7 +454,7 @@ async fn patch_rejects_an_unsupported_transition(store: &dyn ControlPlaneStore) 
     assert_eq!(unchanged.status.lifecycle, NodeLifecycle::Down);
 }
 
-async fn a_heartbeat_never_moves_backwards(store: &dyn ControlPlaneStore) {
+async fn a_heartbeat_never_moves_backwards(store: &MetadataStore) {
     clear(store).await;
     let registered = store
         .register_node(node("broker-a", 7001))
@@ -480,7 +481,7 @@ async fn a_heartbeat_never_moves_backwards(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn a_heartbeat_publishes_no_change(store: &dyn ControlPlaneStore) {
+async fn a_heartbeat_publishes_no_change(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -500,7 +501,7 @@ async fn a_heartbeat_publishes_no_change(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn set_lifecycle_is_idempotent(store: &dyn ControlPlaneStore) {
+async fn set_lifecycle_is_idempotent(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -525,7 +526,7 @@ async fn set_lifecycle_is_idempotent(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn missing_nodes_report_not_found(store: &dyn ControlPlaneStore) {
+async fn missing_nodes_report_not_found(store: &MetadataStore) {
     clear(store).await;
     assert!(matches!(
         store.get_node("absent").await.expect_err("get"),
@@ -558,7 +559,7 @@ async fn missing_nodes_report_not_found(store: &dyn ControlPlaneStore) {
     ));
 }
 
-async fn delete_removes_and_publishes(store: &dyn ControlPlaneStore) {
+async fn delete_removes_and_publishes(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -580,7 +581,7 @@ async fn delete_removes_and_publishes(store: &dyn ControlPlaneStore) {
 
 /// The bootstrap contract: take a snapshot, poll from its `next_seq`, and the
 /// two together describe every node exactly once.
-async fn a_snapshot_and_the_changes_after_it_lose_nothing(store: &dyn ControlPlaneStore) {
+async fn a_snapshot_and_the_changes_after_it_lose_nothing(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -638,7 +639,7 @@ async fn a_snapshot_and_the_changes_after_it_lose_nothing(store: &dyn ControlPla
     assert_eq!(reconstructed, actual);
 }
 
-async fn changes_are_ordered_and_monotonic(store: &dyn ControlPlaneStore) {
+async fn changes_are_ordered_and_monotonic(store: &MetadataStore) {
     clear(store).await;
     let since = store.node_snapshot().await.expect("snapshot").next_seq;
 
@@ -667,7 +668,7 @@ async fn changes_are_ordered_and_monotonic(store: &dyn ControlPlaneStore) {
 
 /// A heartbeat delayed past a restart belongs to a process the broker has
 /// already replaced. Counting it would report a dead incarnation as live.
-async fn a_heartbeat_from_a_superseded_incarnation_is_rejected(store: &dyn ControlPlaneStore) {
+async fn a_heartbeat_from_a_superseded_incarnation_is_rejected(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -700,7 +701,7 @@ async fn a_heartbeat_from_a_superseded_incarnation_is_rejected(store: &dyn Contr
 /// A heartbeat proves a process is running, not that it still owns the
 /// identity. Reviving here would let a broker the cluster already replaced keep
 /// receiving placement.
-async fn a_heartbeat_does_not_revive_a_down_node(store: &dyn ControlPlaneStore) {
+async fn a_heartbeat_does_not_revive_a_down_node(store: &MetadataStore) {
     clear(store).await;
     let registered = store
         .register_node(node("broker-a", 7001))
@@ -726,7 +727,7 @@ async fn a_heartbeat_does_not_revive_a_down_node(store: &dyn ControlPlaneStore) 
 /// heartbeat stays where it was when it left: placement waits out the lease
 /// from there, and a deregistered broker that keeps heartbeating must not
 /// hold its shards for as long as it runs.
-async fn a_heartbeat_does_not_extend_a_departed_node(store: &dyn ControlPlaneStore) {
+async fn a_heartbeat_does_not_extend_a_departed_node(store: &MetadataStore) {
     clear(store).await;
     store
         .register_node(node("broker-a", 7001))
@@ -755,7 +756,7 @@ async fn a_heartbeat_does_not_extend_a_departed_node(store: &dyn ControlPlaneSto
     );
 }
 
-async fn expiry_moves_only_stale_serving_nodes(store: &dyn ControlPlaneStore) {
+async fn expiry_moves_only_stale_serving_nodes(store: &MetadataStore) {
     clear(store).await;
     // Real time on both sides of the cutoff: the Raft leader judges by when
     // it heard from a node, not by the stamp a fixture writes.
@@ -811,7 +812,7 @@ async fn expiry_moves_only_stale_serving_nodes(store: &dyn ControlPlaneStore) {
 /// leader's monotonic clock instead, and only lists such a stamp as its own
 /// now), but one it moves lands on `now` and is counted, and a stamp already
 /// behind `now` never moves.
-async fn a_clamp_only_ever_pulls_future_stamps_back_to_now(store: &dyn ControlPlaneStore) {
+async fn a_clamp_only_ever_pulls_future_stamps_back_to_now(store: &MetadataStore) {
     clear(store).await;
     let now = store.now_millis().await.expect("store clock");
     let mut ahead = node("broker-ahead", 7310);
@@ -851,7 +852,7 @@ async fn a_clamp_only_ever_pulls_future_stamps_back_to_now(store: &dyn ControlPl
 
 /// Several control-plane instances run this sweep against one database. A node
 /// must be claimed by exactly one of them, and published once.
-async fn expiry_is_idempotent_across_instances(store: &dyn ControlPlaneStore) {
+async fn expiry_is_idempotent_across_instances(store: &MetadataStore) {
     clear(store).await;
     let registered = store
         .register_node(node("broker-a", 7001))
@@ -899,7 +900,7 @@ async fn expiry_is_idempotent_across_instances(store: &dyn ControlPlaneStore) {
 /// database, a backend answering from each process's own `SystemTime` would
 /// make safety rest on their wall clocks agreeing rather than on a bound on
 /// drift rate.
-async fn a_heartbeat_and_the_sweep_read_one_clock(store: &dyn ControlPlaneStore) {
+async fn a_heartbeat_and_the_sweep_read_one_clock(store: &MetadataStore) {
     let _ = store.register_node(node("clock-node", 7400)).await;
 
     let before = store.now_millis().await.expect("store clock");
@@ -929,7 +930,7 @@ async fn a_heartbeat_and_the_sweep_read_one_clock(store: &dyn ControlPlaneStore)
 
 /// Only live and draining nodes count: a node that is down or has left no
 /// longer holds a feature back. Support alone enables nothing.
-async fn supported_counts_only_serving_nodes(store: &dyn ControlPlaneStore) {
+async fn supported_counts_only_serving_nodes(store: &MetadataStore) {
     clear(store).await;
     assert!(
         store
@@ -988,7 +989,7 @@ async fn supported_counts_only_serving_nodes(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn finalize_is_refused_while_a_serving_node_lacks_the_feature(store: &dyn ControlPlaneStore) {
+async fn finalize_is_refused_while_a_serving_node_lacks_the_feature(store: &MetadataStore) {
     clear(store).await;
     let refused = store.finalize_fleet_feature("x").await;
     assert!(
@@ -1020,7 +1021,7 @@ async fn finalize_is_refused_while_a_serving_node_lacks_the_feature(store: &dyn 
 
 /// Before a finalize, a broker that reported a feature may come back without
 /// it, which is what rolling one broker back looks like.
-async fn a_rollback_before_finalize_is_admitted(store: &dyn ControlPlaneStore) {
+async fn a_rollback_before_finalize_is_admitted(store: &MetadataStore) {
     clear(store).await;
     for (id, port) in [("broker-a", 7001), ("broker-b", 7002)] {
         store
@@ -1049,7 +1050,7 @@ async fn a_rollback_before_finalize_is_admitted(store: &dyn ControlPlaneStore) {
 
 /// After a finalize, a node without the feature cannot join or come back,
 /// even once every node that has it is gone: enabling is one-way.
-async fn after_finalize_a_node_without_the_feature_is_refused(store: &dyn ControlPlaneStore) {
+async fn after_finalize_a_node_without_the_feature_is_refused(store: &MetadataStore) {
     clear(store).await;
     for (id, port) in [("broker-a", 7001), ("broker-b", 7002)] {
         store

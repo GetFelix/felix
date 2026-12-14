@@ -78,6 +78,7 @@ impl OldBroker {
                     identity: None,
                     incarnation: None,
                     raft_layouts: None,
+                    raft_control: None,
                 })
             }
             _ => InternalMessage::ForwardPublishOk(ForwardPublishOk {
@@ -252,6 +253,7 @@ async fn a_caller_without_the_bit_gets_neither_the_bit_nor_the_identity() {
         identity: None,
         incarnation: None,
         raft_layouts: None,
+        raft_control: None,
     });
     assert_eq!(frame, today.encode().expect("encode"));
 
@@ -337,6 +339,7 @@ async fn raft_layouts_travel_only_to_a_caller_that_offered_them() {
         identity: None,
         incarnation: None,
         raft_layouts: None,
+        raft_control: None,
     });
     assert_eq!(frame, before.encode().expect("encode"));
     connection.close(0u32.into(), b"done");
@@ -421,6 +424,7 @@ async fn the_incarnation_travels_only_to_a_caller_that_offered_it() {
         identity: Some(storage_id().to_bytes()),
         incarnation: None,
         raft_layouts: None,
+        raft_control: None,
     });
     assert_eq!(frame, today.encode().expect("encode"));
 
@@ -648,4 +652,89 @@ async fn a_retired_kind_is_refused_as_before_and_the_stream_reads_on() {
 
     connection.close(0u32.into(), b"done");
     listener.stop().await;
+}
+
+/// **A listener with a Raft control listener names it only to a caller that
+/// offered `RAFT_CONTROL_PORT`.** A caller from before the bit gets the
+/// answer it always had, byte for byte (#3808).
+#[tokio::test]
+async fn the_control_port_travels_only_to_a_caller_that_offered_it() {
+    let control = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("control runtime");
+    let server = Listener::bind_with_retry(PEER, Arc::new(CountingHandler::default()), &config())
+        .await
+        .with_raft(Arc::new(Layouts))
+        .with_control_listener(control.handle().clone())
+        .expect("control listener");
+    let addr = server.local_addr().expect("addr");
+    let control_port = server
+        .control_addr()
+        .expect("control")
+        .expect("addr")
+        .port();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.serve(shutdown.clone()));
+    let listener = Listener {
+        addr,
+        shutdown,
+        task,
+    };
+    let raft = config()
+        .capabilities()
+        .union(PeerCapabilities::RAFT)
+        .union(PeerCapabilities::RAFT_BEATS)
+        .union(PeerCapabilities::RAFT_BASE_PULL);
+
+    let client = QuicClient::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        crate::peer::tls::client_config(None).expect("client config"),
+        TransportConfig::default(),
+    )
+    .expect("bind");
+    for (correlation_id, asks) in [(5, false), (6, true)] {
+        let connection = client
+            .connect(listener.addr, crate::peer::tls::INTERNAL_SERVER_NAME)
+            .await
+            .expect("connect");
+        let (mut send, mut recv) = connection.open_bi().await.expect("open");
+        let offered = match asks {
+            true => config()
+                .capabilities()
+                .union(PeerCapabilities::RAFT_CONTROL_PORT),
+            false => config().capabilities(),
+        };
+        write_frame(
+            &mut send,
+            &InternalMessage::Hello(Hello {
+                correlation_id,
+                node_id: "broker-a".to_string(),
+                capabilities: Some(offered),
+            }),
+        )
+        .await
+        .expect("write");
+        let (_, frame) = read_raw(&mut recv).await.expect("an answer");
+        let expected = InternalMessage::HelloOk(HelloOk {
+            correlation_id,
+            node_id: PEER.to_string(),
+            capabilities: Some(match asks {
+                true => raft.union(PeerCapabilities::RAFT_CONTROL_PORT),
+                false => raft,
+            }),
+            identity: None,
+            incarnation: None,
+            raft_layouts: None,
+            raft_control: asks.then_some(felix_wire::internal::RaftControl {
+                listener: addr.port(),
+                port: control_port,
+            }),
+        });
+        assert_eq!(frame, expected.encode().expect("encode"), "asks {asks}");
+        connection.close(0u32.into(), b"done");
+    }
+    listener.stop().await;
+    control.shutdown_background();
 }

@@ -2,6 +2,7 @@
 //! the counter rises only when the target's members change, and no target
 //! is written while a registered broker has not acknowledged the placement
 //! incarnation (`docs/per-shard-raft.md`, "Where a target comes from").
+use crate::store::MetadataStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -13,10 +14,10 @@ use crate::model::{
     Cache, CacheKey, ConsistencyLevel, NodeLifecycle, PlacementAck, ShardAssignment, ShardKind,
     ShardState,
 };
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
-pub(crate) async fn run_raft_target_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_raft_target_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     on_streams_of_its_own(store, async {
         copy_ids_write_the_target_and_only_a_change_moves_it(store).await;
         only_a_broker_in_a_raft_shards_set_reports(store).await;
@@ -32,8 +33,8 @@ pub(crate) async fn run_raft_target_contract(store: Arc<dyn ControlPlaneStore>) 
 
 /// On a store whose cluster runs durable streams on Raft: a shard that
 /// started on Raft gets its target from the copy ids its brokers report.
-pub(crate) async fn run_raft_native_target_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_raft_native_target_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     on_streams_of_its_own(store, async {
         a_shard_started_on_raft_gets_its_target(store).await;
         a_native_report_names_the_streams_incarnation(store).await;
@@ -48,7 +49,7 @@ pub(crate) async fn run_raft_native_target_contract(store: Arc<dyn ControlPlaneS
 /// A report for a shard that started on Raft, from the process `node` is
 /// registered as now.
 pub(crate) async fn try_native_report(
-    store: &dyn ControlPlaneStore,
+    store: &MetadataStore,
     a: &ShardAssignment,
     node: &str,
     id: u64,
@@ -71,7 +72,7 @@ pub(crate) async fn try_native_report(
 /// An active shard that started on Raft, on {broker-x, broker-y} with its
 /// first target stored and no leader reported yet, so its set is held.
 /// Registers broker-z, outside the set, which the caller deregisters.
-pub(crate) async fn held_set(store: &dyn ControlPlaneStore) -> ShardAssignment {
+pub(crate) async fn held_set(store: &MetadataStore) -> ShardAssignment {
     let shard = active(store, 0).await;
     let at = Some(shard.incarnation);
     store
@@ -100,7 +101,7 @@ pub(crate) async fn held_set(store: &dyn ControlPlaneStore) -> ShardAssignment {
 /// A shard that started on Raft keeps its floor and the next offset a
 /// leader reports, which a re-form plan reads as the end of the range it
 /// lost (#3359).
-async fn a_shard_started_on_raft_keeps_its_floor(store: &dyn ControlPlaneStore) {
+async fn a_shard_started_on_raft_keeps_its_floor(store: &MetadataStore) {
     let shard = held_set(store).await;
     let report = crate::model::RaftFloorReport {
         next_offset: Some(12),
@@ -111,7 +112,12 @@ async fn a_shard_started_on_raft_keeps_its_floor(store: &dyn ControlPlaneStore) 
         .await
         .expect("floor");
     assert_eq!(raised, 1);
-    let floor = read(store, &shard.key).await.raft_floor.expect("kept");
+    let floor = read(store, &shard.key)
+        .await
+        .raft
+        .floor()
+        .cloned()
+        .expect("kept");
     assert_eq!((floor.index, floor.next_offset), (10, Some(12)));
     clear(store).await;
     store.delete_node("broker-z").await.expect("deregister");
@@ -121,12 +127,12 @@ async fn a_shard_started_on_raft_keeps_its_floor(store: &dyn ControlPlaneStore) 
 /// it read. A second set with its own target would let another broker form
 /// a second group beside it (#2794), so the set holds until a leader the
 /// target names reports, and only then moves.
-async fn a_set_holds_until_its_group_forms(store: &dyn ControlPlaneStore) {
+async fn a_set_holds_until_its_group_forms(store: &MetadataStore) {
     // What the cut-off broker-x will keep reading.
     let stale = held_set(store).await;
     let shard = stale.clone();
     let at = Some(shard.incarnation);
-    let first = stale.raft_target.clone().expect("first target");
+    let first = stale.raft.target().cloned().expect("first target");
 
     let mut moved = stale.clone();
     moved.replicas = vec!["broker-z".to_string()];
@@ -152,7 +158,7 @@ async fn a_set_holds_until_its_group_forms(store: &dyn ControlPlaneStore) {
     assert!(store.put_shard_assignment(moved.clone()).await.is_err());
     let held = read(store, &shard.key).await;
     assert_eq!(
-        held.raft_target.as_ref(),
+        held.raft.target(),
         Some(&first),
         "every view names one target"
     );
@@ -183,7 +189,12 @@ async fn a_set_holds_until_its_group_forms(store: &dyn ControlPlaneStore) {
         .record_raft_floors("broker-y", vec![removed])
         .await
         .expect("floors");
-    let after = read(store, &shard.key).await.raft_voters.expect("voters");
+    let after = read(store, &shard.key)
+        .await
+        .raft
+        .voters()
+        .cloned()
+        .expect("voters");
     assert_eq!(after.index, 1, "a removed broker's voters");
     // The move cleared the target; a voter already kept still reports.
     let mut lagging = super::raft_floors::entry(&shard, 1, 1);
@@ -192,14 +203,24 @@ async fn a_set_holds_until_its_group_forms(store: &dyn ControlPlaneStore) {
         .record_raft_floors("broker-x", vec![lagging])
         .await
         .expect("floors");
-    let kept = read(store, &shard.key).await.raft_voters.expect("voters");
+    let kept = read(store, &shard.key)
+        .await
+        .raft
+        .voters()
+        .cloned()
+        .expect("voters");
     assert_eq!(kept.members.keys().collect::<Vec<_>>(), ["broker-x"]);
     for (node, id) in [("broker-x", 41), ("broker-z", 43)] {
         try_native_report(store, &shard, node, id, at)
             .await
             .expect(node);
     }
-    let target = read(store, &shard.key).await.raft_target.expect("retarget");
+    let target = read(store, &shard.key)
+        .await
+        .raft
+        .target()
+        .cloned()
+        .expect("retarget");
     assert_eq!(
         target.members.keys().collect::<Vec<_>>(),
         ["broker-x", "broker-z"]
@@ -264,7 +285,7 @@ async fn a_set_holds_until_its_group_forms(store: &dyn ControlPlaneStore) {
     store.delete_node("broker-z").await.expect("deregister");
 }
 
-async fn a_shard_started_on_raft_gets_its_target(store: &dyn ControlPlaneStore) {
+async fn a_shard_started_on_raft_gets_its_target(store: &MetadataStore) {
     let shard = active(store, 0).await;
     let at = Some(shard.incarnation);
     assert!(
@@ -286,7 +307,7 @@ async fn a_shard_started_on_raft_gets_its_target(store: &dyn ControlPlaneStore) 
     assert_eq!(counter(&stored), Some(1));
     let members = BTreeMap::from([("broker-x".to_string(), 21), ("broker-y".to_string(), 22)]);
     assert_eq!(
-        stored.raft_target.as_ref().expect("target").members,
+        stored.raft.target().cloned().expect("target").members,
         members
     );
     // Epoch 0's list started with the first copy id, so it holds the first target a re-form counts.
@@ -299,7 +320,7 @@ async fn a_shard_started_on_raft_gets_its_target(store: &dyn ControlPlaneStore) 
 /// A report that does not name the stream incarnation is one from before
 /// level 41, which a shard that started on Raft never took; one naming
 /// another incarnation is for a group that is gone.
-async fn a_native_report_names_the_streams_incarnation(store: &dyn ControlPlaneStore) {
+async fn a_native_report_names_the_streams_incarnation(store: &MetadataStore) {
     let shard = active(store, 0).await;
     for at in [None, Some(shard.incarnation + 1)] {
         let err = try_native_report(store, &shard, "broker-x", 31, at)
@@ -310,14 +331,14 @@ async fn a_native_report_names_the_streams_incarnation(store: &dyn ControlPlaneS
             "{at:?}: got {err:?}"
         );
     }
-    assert!(read(store, &shard.key).await.raft_copy_ids.is_empty());
+    assert!(read(store, &shard.key).await.raft.copy_ids().is_empty());
     clear(store).await;
 }
 
 /// The control plane checks the set against the stream's replica count
 /// itself: a broker's view of placement may be stale. Once placement writes
 /// the set in full, the members' copy ids store a target.
-async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &dyn ControlPlaneStore) {
+async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &MetadataStore) {
     next_stream();
     seed_with_replicas(store, 3).await;
     let shard = active(store, 0).await;
@@ -326,8 +347,8 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &dyn Co
         .expect_err("two brokers for three replicas");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
     let stored = read(store, &shard.key).await;
-    assert!(stored.raft_copy_ids.is_empty());
-    assert!(stored.raft_ordered.is_none(), "no list starts either");
+    assert!(stored.raft.copy_ids().is_empty());
+    assert!(stored.raft.ordered().is_none(), "no list starts either");
 
     // Placement's fill (#3331): the full set in one write, here without
     // broker-x, as when the lone placed leader is down. broker-x is in no
@@ -364,10 +385,7 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &dyn Co
     }
     let settled = read(store, &shard.key).await;
     assert_eq!(
-        settled
-            .raft_target
-            .as_ref()
-            .map(|target| target.members.clone()),
+        settled.raft.target().map(|target| target.members.clone()),
         Some(BTreeMap::from([
             ("broker-w".to_string(), 65),
             ("broker-y".to_string(), 63),
@@ -387,7 +405,7 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &dyn Co
 /// shard: its group forms only on a stored target, so without one it never
 /// forms. The control plane checks the cache's incarnation and replica
 /// count as it does a stream's.
-async fn a_cache_shard_started_on_raft_gets_its_target(store: &dyn ControlPlaneStore) {
+async fn a_cache_shard_started_on_raft_gets_its_target(store: &MetadataStore) {
     // Two names: a deleted cache name is not created again before the
     // fleet finalizes `cache_incarnations`.
     let placed = async |name: &str, replication_factor| {
@@ -460,7 +478,7 @@ async fn a_cache_shard_started_on_raft_gets_its_target(store: &dyn ControlPlaneS
     assert_eq!(counter(&stored), Some(1));
     let members = BTreeMap::from([("broker-x".to_string(), 72), ("broker-y".to_string(), 73)]);
     assert_eq!(
-        stored.raft_target.as_ref().expect("target").members,
+        stored.raft.target().cloned().expect("target").members,
         members
     );
     assert_eq!(stored.generation, shard.generation, "written in place");
@@ -469,18 +487,18 @@ async fn a_cache_shard_started_on_raft_gets_its_target(store: &dyn ControlPlaneS
 
 /// On a hybrid cluster a shard that never switched is not on Raft, whatever
 /// the report carries.
-async fn a_shard_not_on_raft_takes_no_copy_id(store: &dyn ControlPlaneStore) {
+async fn a_shard_not_on_raft_takes_no_copy_id(store: &MetadataStore) {
     let shard = active(store, 0).await;
     let err = try_native_report(store, &shard, "broker-x", 41, Some(shard.incarnation))
         .await
         .expect_err("a hybrid shard");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
-    assert!(read(store, &shard.key).await.raft_copy_ids.is_empty());
+    assert!(read(store, &shard.key).await.raft.copy_ids().is_empty());
     clear(store).await;
 }
 
 /// A shard switched to Raft, led by broker-x with broker-y as its replica.
-pub(crate) async fn switched(store: &dyn ControlPlaneStore) -> ShardAssignment {
+pub(crate) async fn switched(store: &MetadataStore) -> ShardAssignment {
     let order = sealed(store, 0).await;
     written(
         store
@@ -490,13 +508,13 @@ pub(crate) async fn switched(store: &dyn ControlPlaneStore) -> ShardAssignment {
     )
 }
 
-async fn report(store: &dyn ControlPlaneStore, a: &ShardAssignment, node: &str, id: u64) -> bool {
+async fn report(store: &MetadataStore, a: &ShardAssignment, node: &str, id: u64) -> bool {
     try_report(store, a, node, id).await.expect("copy id")
 }
 
 /// A report from the process `node` is registered as now.
 async fn try_report(
-    store: &dyn ControlPlaneStore,
+    store: &MetadataStore,
     a: &ShardAssignment,
     node: &str,
     id: u64,
@@ -516,10 +534,10 @@ async fn try_report(
 }
 
 fn counter(a: &ShardAssignment) -> Option<u64> {
-    a.raft_target.as_ref().map(|target| target.counter)
+    a.raft.target().map(|target| target.counter)
 }
 
-async fn copy_ids_write_the_target_and_only_a_change_moves_it(store: &dyn ControlPlaneStore) {
+async fn copy_ids_write_the_target_and_only_a_change_moves_it(store: &MetadataStore) {
     let shard = switched(store).await;
     assert!(report(store, &shard, "broker-x", 11).await);
     let half = read(store, &shard.key).await;
@@ -530,7 +548,7 @@ async fn copy_ids_write_the_target_and_only_a_change_moves_it(store: &dyn Contro
     let first = read(store, &shard.key).await;
     assert_eq!(counter(&first), Some(1));
     assert_eq!(
-        first.raft_target.as_ref().expect("target").members,
+        first.raft.target().cloned().expect("target").members,
         BTreeMap::from([("broker-x".to_string(), 11), ("broker-y".to_string(), 12)])
     );
 
@@ -546,7 +564,7 @@ async fn copy_ids_write_the_target_and_only_a_change_moves_it(store: &dyn Contro
     clear(store).await;
 }
 
-async fn only_a_broker_in_a_raft_shards_set_reports(store: &dyn ControlPlaneStore) {
+async fn only_a_broker_in_a_raft_shards_set_reports(store: &MetadataStore) {
     let shard = switched(store).await;
     let err = store
         .record_raft_copy_id(&shard.key, "broker-z", 1, 1, 1, None, None)
@@ -559,13 +577,13 @@ async fn only_a_broker_in_a_raft_shards_set_reports(store: &dyn ControlPlaneStor
         .await
         .expect_err("not switched");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
-    assert!(read(store, &hybrid.key).await.raft_copy_ids.is_empty());
+    assert!(read(store, &hybrid.key).await.raft.copy_ids().is_empty());
     clear(store).await;
 }
 
 /// A wiped copy's old id, retried late by the process before the wipe,
 /// must not replace the id its successor reported.
-async fn a_report_from_an_earlier_process_is_refused(store: &dyn ControlPlaneStore) {
+async fn a_report_from_an_earlier_process_is_refused(store: &MetadataStore) {
     let shard = switched(store).await;
     let before = store.get_node("broker-y").await.expect("node").status;
     store
@@ -594,7 +612,11 @@ async fn a_report_from_an_earlier_process_is_refused(store: &dyn ControlPlaneSto
         .expect_err("an earlier process");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
     assert_eq!(
-        read(store, &shard.key).await.raft_copy_ids.get("broker-y"),
+        read(store, &shard.key)
+            .await
+            .raft
+            .copy_ids()
+            .get("broker-y"),
         Some(&42)
     );
     clear(store).await;
@@ -603,7 +625,7 @@ async fn a_report_from_an_earlier_process_is_refused(store: &dyn ControlPlaneSto
 /// A node deleted and registered again restarts at incarnation 0, so a
 /// report from the process before the delete matches on incarnation alone.
 /// Its registration time does not.
-async fn a_report_from_before_a_delete_is_refused(store: &dyn ControlPlaneStore) {
+async fn a_report_from_before_a_delete_is_refused(store: &MetadataStore) {
     let register_fresh = |at: u64| async move {
         clear(store).await;
         store.delete_node("broker-y").await.expect("delete");
@@ -633,14 +655,18 @@ async fn a_report_from_before_a_delete_is_refused(store: &dyn ControlPlaneStore)
         .expect_err("a process from before the delete");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
     assert_eq!(
-        read(store, &shard.key).await.raft_copy_ids.get("broker-y"),
+        read(store, &shard.key)
+            .await
+            .raft
+            .copy_ids()
+            .get("broker-y"),
         Some(&52)
     );
     clear(store).await;
 }
 
 /// A seal report sent again leaves the target as it is.
-async fn a_seal_report_sent_again_keeps_the_counter(store: &dyn ControlPlaneStore) {
+async fn a_seal_report_sent_again_keeps_the_counter(store: &MetadataStore) {
     let shard = switched(store).await;
     report(store, &shard, "broker-x", 21).await;
     report(store, &shard, "broker-y", 22).await;
@@ -656,7 +682,7 @@ async fn a_seal_report_sent_again_keeps_the_counter(store: &dyn ControlPlaneStor
 /// FelixRaftPlacement's AllAcked over every registered broker, serving or
 /// not. A broker that never acknowledges blocks the write until it is
 /// deregistered.
-async fn the_target_waits_for_every_registered_broker(store: &dyn ControlPlaneStore) {
+async fn the_target_waits_for_every_registered_broker(store: &MetadataStore) {
     let shard = switched(store).await;
     let process = |node: &'static str| async move {
         store.get_node(node).await.expect("node").status.incarnation
@@ -709,7 +735,7 @@ async fn the_target_waits_for_every_registered_broker(store: &dyn ControlPlaneSt
 
 /// Brokers read a target only from the stored record, so a target listed in
 /// the same write is on the epoch's list before any leader is asked for it.
-async fn each_target_is_listed_in_the_write_that_stores_it(store: &dyn ControlPlaneStore) {
+async fn each_target_is_listed_in_the_write_that_stores_it(store: &MetadataStore) {
     let shard = switched(store).await;
     assert_eq!(
         shard.ordered_voter_sets(),
@@ -719,9 +745,15 @@ async fn each_target_is_listed_in_the_write_that_stores_it(store: &dyn ControlPl
     for (node, id) in [("broker-x", 31), ("broker-y", 32), ("broker-y", 33)] {
         report(store, &shard, node, id).await;
         let record = read(store, &shard.key).await;
-        let listed = record.raft_ordered.as_ref().expect("list").targets.clone();
-        match &record.raft_target {
-            Some(target) => assert_eq!(listed.last(), Some(target)),
+        let listed = record
+            .raft
+            .ordered()
+            .cloned()
+            .expect("list")
+            .targets
+            .clone();
+        match &record.raft.target() {
+            Some(target) => assert_eq!(listed.last(), Some(*target)),
             None => assert!(listed.is_empty()),
         }
     }

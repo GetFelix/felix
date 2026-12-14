@@ -49,7 +49,7 @@ pub(crate) async fn report_health(
     require_node_manage(&state, &headers, &node_id).await?;
     // The *store's* clock, not this instance's. Expiry is judged against the
     // same one, and with several instances over one database those are
-    // different processes — see `ControlPlaneStore::now_millis`. Still not the
+    // different processes (see `MetadataStore::now_millis`). Still not the
     // caller's, which would let a broker postpone its own timeout.
     let now = state
         .store

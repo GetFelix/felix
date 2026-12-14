@@ -684,8 +684,8 @@ offset 0, as with any new group.
 
 `group_seek` and `group_delete` need `group.manage`; `group_describe` needs
 `group.consume`, like the dead-letter list. Both writes are made under the
-shard's write fence and acknowledged under the same rule as a group ack, and the
-cursor and dead-letter logs they write ship with the shard.
+shard's write fence and acknowledged under the same rule as a group ack. Both
+are entries in the shard's log, so they replicate with it.
 
 `group_describe` and `group_dead_letters` are reads of the leader's state and
 are checked like a `state_get`: refused with `shard_unavailable` when this

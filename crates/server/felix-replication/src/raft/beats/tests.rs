@@ -281,7 +281,7 @@ async fn members_a_little_behind_the_first_answer_are_not_refused() {
     let inner = Arc::new(Answering {
         delays: vec![ms(300), ms(305), ms(345)],
     });
-    let beats = Beats::for_config(inner, &RuntimeConfig::default());
+    let beats = Beats::for_config(inner, &RuntimeConfig::default(), None);
     let answers = futures::future::join_all((0..3).map(|n| beats.send(beat(n, "b")))).await;
     for (n, answer) in answers.iter().enumerate() {
         assert_eq!(named(answer), Some(n as u64), "{:?}", answer.as_ref().err());
@@ -434,4 +434,69 @@ async fn a_batch_goes_while_the_thread_that_opened_it_is_busy() {
     assert_eq!(*inner.batches.lock(), vec![vec![0, 1]]);
     drop(stop);
     runner.join().expect("runner");
+}
+
+/// A transport that notes which runtime each batch was sent from.
+#[derive(Default)]
+struct SentFrom(parking_lot::Mutex<Vec<tokio::runtime::Id>>);
+
+#[async_trait]
+impl RaftTransport for SentFrom {
+    async fn send(&self, request: RaftRequest) -> Answer {
+        answer_for(request.group.shard.shard)
+    }
+
+    async fn send_beats(&self, beats: Vec<RaftRequest>, _wait: Duration) -> Vec<Answer> {
+        self.0.lock().push(tokio::runtime::Handle::current().id());
+        beats
+            .iter()
+            .map(|beat| answer_for(beat.group.shard.shard))
+            .collect()
+    }
+}
+
+/// **A cache group's heartbeats are batched apart and timed and sent on the
+/// transport's control runtime when it has one; a stream group's stay on the
+/// runtime the groups started from.** There a broker runtime kept busy by
+/// stream groups held a cache's heartbeats up for hundreds of milliseconds,
+/// and stream groups gain nothing from leaving it (#3808).
+#[test]
+fn cache_batches_go_from_the_control_runtime_and_stream_batches_stay() {
+    let control = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("control runtime");
+    let broker = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("broker runtime");
+    let inner = Arc::new(SentFrom::default());
+    let beats = broker.block_on(async {
+        Beats::wrap_on(
+            Arc::clone(&inner) as Arc<dyn RaftTransport>,
+            WINDOW,
+            WINDOW,
+            Some(control.handle().clone()),
+        )
+    });
+    let cache_beat = |n| {
+        let mut beat = beat(n, "b");
+        let mut shard = (*beat.group.shard).clone();
+        shard.kind = ShardKind::Cache;
+        beat.group = GroupId::new(shard, 0);
+        beat
+    };
+    let answers = broker.block_on(futures::future::join_all(
+        (0..2).map(|n| beats.send(cache_beat(n))),
+    ));
+    assert!(answers.iter().all(|answer| named(answer).is_some()));
+    let answers = broker.block_on(futures::future::join_all(
+        (0..2).map(|n| beats.send(beat(n, "b"))),
+    ));
+    assert!(answers.iter().all(|answer| named(answer).is_some()));
+    assert_eq!(
+        *inner.0.lock(),
+        vec![control.handle().id(), broker.handle().id()]
+    );
 }
