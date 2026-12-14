@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797265347740,
+  "lastUpdate": 1797269808112,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -109164,6 +109164,72 @@ window.BENCHMARK_DATA = {
             "range": "681.51",
             "unit": "us",
             "extra": "trials: 5\nmedian: 277.00\nmean: 561.40\nstdev: 681.51\ncv: 121.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f863ab94be7bad7e2924e0cf67a14e7b67e7e1b",
+          "message": "build(deps): bump metrics to 0.25.1 and metrics-exporter-prometheus to 0.19.0 (#3842)\n\n* build(deps): bump metrics-exporter-prometheus from 0.18.3 to 0.19.0\n\nBumps [metrics-exporter-prometheus](https://github.com/metrics-rs/metrics) from 0.18.3 to 0.19.0.\n- [Changelog](https://github.com/metrics-rs/metrics/blob/main/release.toml)\n- [Commits](https://github.com/metrics-rs/metrics/compare/metrics-exporter-prometheus-v0.18.3...metrics-exporter-prometheus-v0.19.0)\n\n---\nupdated-dependencies:\n- dependency-name: metrics-exporter-prometheus\n  dependency-version: 0.19.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n\n* build(deps): bump metrics to 0.25 with the exporter, and re-lock every own-workspace crate\n\nmetrics-exporter-prometheus 0.19 implements metrics 0.25's Recorder, so\nthe two bumps only build together. felix-common pins metrics itself, and\nthe demos and SDK bindings keep their own lockfiles (task lock:refresh).\n\n---------\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\nCo-authored-by: Gabriel Loewen <gabrielloewen@outlook.com>",
+          "timestamp": "2026-12-14T09:22:57-08:00",
+          "tree_id": "1d5c464d1db00ac1c849f5bc4d1929b295df90e8",
+          "url": "https://github.com/GetFelix/felix/commit/6f863ab94be7bad7e2924e0cf67a14e7b67e7e1b"
+        },
+        "date": 1797269782754,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 60.40\nstdev: 0.55\ncv: 0.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 108,
+            "range": "4.04",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 108.00\nmean: 109.40\nstdev: 4.04\ncv: 3.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 274,
+            "range": "279.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 274.00\nmean: 364.60\nstdev: 279.25\ncv: 76.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 77,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 77.00\nmean: 76.80\nstdev: 0.84\ncv: 1.09%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 168,
+            "range": "3.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 168.00\nmean: 166.40\nstdev: 3.21\ncv: 1.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 336,
+            "range": "214.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 336.00\nmean: 427.20\nstdev: 214.79\ncv: 50.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
