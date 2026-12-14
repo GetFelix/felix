@@ -19,6 +19,17 @@ paths:
 
 Both share one journal: one record per changed group, one fsync per batch.
 
+What CI checks. The registered horizon configurations run with leaders'
+blank entries only and no client write, so no log holds two entries of one
+term and no power cut takes part of a term. The configurations with a client
+write run past the 60 minute job limit without a violation and are not
+registered. Rules 2 and 6 go wrong only at three terms with a client write, and their
+pass twins (`FelixRaftHorizonSlackLong.cfg`, `FelixRaftHorizonLong.cfg`) have
+not finished: no violation in 60 minutes at 165M and 172M distinct states.
+Until they do, CI checks those two rules correct only at two terms with no
+write. `docs/formal/README.md` has the scope notes and
+`scripts/tla_unregistered.txt` the measured runs.
+
 ## Pledged votes: the rules
 
 1. Designate. The leader names a caught-up voter S(g) as its successor

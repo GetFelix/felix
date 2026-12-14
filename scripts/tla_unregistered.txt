@@ -70,4 +70,5 @@ FelixRaftHorizonClean  runs past the 60 min job limit (85M distinct at depth 20,
 FelixRaftHorizonMixed  runs past the 60 min job limit (56M distinct at depth 20, no violation, dispatch 49165144454); FelixRaftHorizonMixedSmall is its twin with no client write
 FelixRaftHorizonSlack  runs past the 60 min job limit (76M distinct at depth 18, no violation, dispatch 49165144454); FelixRaftHorizonSlackSmall is its twin with no client write
 FelixRaftPledgeHorizon  runs past the 60 min job limit (47M distinct at depth 17, no violation, dispatch 49175278331); FelixRaftPledgeHorizonSmall is its bounded twin
-FelixRaftHorizonLong  three terms of FelixRaftHorizon; measuring in its first dispatch
+FelixRaftHorizonLong  three terms of FelixRaftHorizon; no violation in 60 min at 172M distinct, depth 21, unfinished (dispatch 49387248722)
+FelixRaftHorizonSlackLong  pass twin of IndexOnly (K=1, three terms, one write, PassView); no violation in 60 min at 165M distinct, depth 19, unfinished (dispatch 49387248722)
