@@ -3297,8 +3297,9 @@ with no entries, waits up to `beat_window` (1 ms by default) for others to the
 same broker, and then all of them go as one message, answered with one result
 per heartbeat in order. openraft sends heartbeats through a client of their
 own (`new_heartbeat_client`), and only that client's appends wait. An append
-with no entries from the replication client carries a commit, not a
-heartbeat, and is not held, even when it is the only append of its stream
+with no entries from the replication client carries a commit or probes where
+the follower's log matches, after a refusal or an error. It is not a
+heartbeat and is not held, even when it is the only append of its stream
 (`raft/network/client.rs`, and "A commit goes on the next append" below). This is the pattern openraft points to in
 openraft#2390 (`examples/multi-raft-kv`). Since the node ticker checks every
 group on the same tick, the heartbeats of all the groups due on a tick land in

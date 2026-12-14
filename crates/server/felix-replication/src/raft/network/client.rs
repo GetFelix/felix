@@ -64,7 +64,8 @@ pub(crate) struct Client {
     /// The longest an append with no entries waits for the next one.
     pub(super) hold: Duration,
     /// openraft's heartbeat client: its appends with no entries are
-    /// heartbeats. Every other client's carry a commit.
+    /// heartbeats. Every other client's are commits or probes of where the
+    /// follower's log matches, and go alone.
     pub(super) heartbeats: bool,
 }
 

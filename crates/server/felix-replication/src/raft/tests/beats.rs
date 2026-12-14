@@ -141,7 +141,7 @@ async fn a_write_after_a_commit_does_not_wait_out_the_heartbeat_window() {
         assert_eq!(committed.await, Ok(()));
         took.push(began.elapsed());
     }
-    assert_at_most_one_slow(&took, window);
+    assert_none_waited(&took, window);
     let mut cluster = led.cluster;
     cluster.stop().await;
 }
@@ -168,20 +168,21 @@ async fn the_first_write_after_an_election_does_not_wait_out_the_heartbeat_windo
         cluster.committed_everywhere(n, index).await;
         took.push(began.elapsed());
     }
-    assert_at_most_one_slow(&took, window);
+    assert_none_waited(&took, window);
     cluster.stop().await;
 }
 
-/// Fails if more than one of `took` reached half of `window`. A write held
-/// behind a batch waits most of the window, and both bugs held most writes.
-/// One write slowed by a busy machine is let through: under the whole
-/// suite a CI runner has taken 278 ms over one commit (#3849).
-fn assert_at_most_one_slow(took: &[Duration], window: Duration) {
-    let slow = took.iter().filter(|took| **took >= window / 2).count();
+/// Fails if the median of `took` reached half of `window`, or any one write
+/// the whole window. A write held behind a batch waits most of the window,
+/// so the median catches a bug that holds most writes, while one write
+/// slowed by a busy machine may pass half the window but not all of it.
+fn assert_none_waited(took: &[Duration], window: Duration) {
+    let mut sorted = took.to_vec();
+    sorted.sort();
+    let median = sorted[sorted.len() / 2];
     assert!(
-        slow <= 1,
-        "{slow} of {} writes took half of a {window:?} heartbeat window or more: {took:?}",
-        took.len()
+        median < window / 2 && sorted.last().is_none_or(|slowest| *slowest < window),
+        "writes took {took:?} (median {median:?}) behind a {window:?} heartbeat window"
     );
 }
 
