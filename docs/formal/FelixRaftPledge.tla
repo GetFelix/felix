@@ -200,12 +200,14 @@ SyncJournal(v) ==
     /\ UNCHANGED <<role, vote, ballot, jpend, desig, heard, promise, held, granted, log, match,
                    elected, committed, grants, stale, adopted, used>>
 
-\* The pledge a grant to c at term t may rest on without an fsync.
+\* The pledge a grant to c at term t may rest on without an fsync. Without
+\* PledgeNeedsDurable the grant reads the newest written pledge, so the
+\* settled check has nothing newer to wait for.
 PledgeFor(v, t, c) ==
     LET p == [term |-> t, cand |-> c]
-    IN /\ \/ jdur[v] = p
-          \/ ~PledgeNeedsDurable /\ jpend[v] = p
-       /\ PledgeNeedsSettled => jpend[v] = jdur[v]
+    IN IF PledgeNeedsDurable
+       THEN jdur[v] = p /\ (PledgeNeedsSettled => jpend[v] = jdur[v])
+       ELSE jpend[v] = p
 
 ----------------------------------------------------------------------------
 \* Elections.
