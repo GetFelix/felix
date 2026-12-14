@@ -956,7 +956,9 @@ land twice: the second one finds the group one epoch on, which the control
 plane reads as written when the record holds this plan's base and voters.
 So a request dropped while its write is in flight leaves nothing stuck: the
 write goes back to due and the next request writes it again or finds it
-written.
+written. A write that timed out goes back to due too, since it may still
+commit. Below metadata level 61 the record holds the base without its
+offsets, and is read as written all the same.
 
 **What a start needs.** A broker cannot plan on its own: the plan reads
 every broker's copy. So the epoch write records each broker's part of the

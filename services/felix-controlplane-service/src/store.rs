@@ -166,6 +166,15 @@ pub enum StoreError {
     Unexpected(#[from] anyhow::Error),
 }
 
+impl StoreError {
+    /// A Raft write that ran out its budget: the outcome is unknown, and the
+    /// entry may still commit.
+    pub(crate) fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unexpected(inner)
+            if inner.chain().any(|cause| cause.is::<crate::raft::NoQuorum>()))
+    }
+}
+
 /// The refusal of a create reusing a name deleted before `feature`, the
 /// name's incarnations, was finalized. The same words from every store.
 pub(crate) fn reused_name(

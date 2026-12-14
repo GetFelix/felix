@@ -401,18 +401,22 @@ pub(crate) async fn start_alone_epoch(
 /// them, where a member would refuse the entry. The base then reads as
 /// starting its offsets at its first index, which is what every re-form
 /// does until the bounds move to offsets.
-async fn base_offsets_at_level(
-    port: &dyn Propose,
-    mut start: ReformEpochStart,
-) -> ReformEpochStart {
+async fn base_offsets_at_level(port: &dyn Propose, start: ReformEpochStart) -> ReformEpochStart {
     if port
         .cluster_version_if_known()
         .await
         .is_none_or(|level| level < RAFT_EPOCH_OFFSETS_LEVEL)
     {
-        start.base.first_offset = None;
-        start.base.lost_end = None;
+        return without_base_offsets(start);
     }
+    start
+}
+
+/// `start` as [`start_reformed_epoch`] writes it below the level that keeps
+/// a base's offsets.
+pub(crate) fn without_base_offsets(mut start: ReformEpochStart) -> ReformEpochStart {
+    start.base.first_offset = None;
+    start.base.lost_end = None;
     start
 }
 
