@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797270897963,
+  "lastUpdate": 1797286845150,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86060,6 +86060,58 @@ window.BENCHMARK_DATA = {
             "range": "10655.58",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1630326.18\nmean: 1628178.98\nstdev: 10655.58\ncv: 0.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "856a3e845c78f272a6d0a4a26556b85f8885ed39",
+          "message": "raft: propose a publish as one entry (#3359 step 7) (#3826)\n\n* raft: propose a publish as one entry once the fleet finalizes batch entries (#3359)\n\nStep 7 of the batch-entries design. A Raft stream shard's leader proposes a\nplain, conditional or idempotent publish of several records as one entry\n(Command::packed, wire tag 12, a multi-record data frame on disk) once the\nfleet finalizes the new raft_batch_entries feature. The entry takes one\noffset per record, commits or is cut whole, and the producer table holds\nan idempotent batch whole. Every member applies both shapes whatever the\ngate says; only the leader's split reads it. A batch of one, Kafka\nper-record batches and the rest of a batch cut as pieces stay an entry per\nrecord.\n\nraft_batch_entries is not baseline. It needs raft_snapshot_offsets,\nraft_reform_offsets and metadata level 63, where the control plane blocks a\nre-form plan that cannot use offset bounds, so a rolled-back broker cannot\nmake an epoch reuse offsets.\n\nFelixRaftIdempotent gains WholeFrom with three new configurations and a\nwitness; FelixRaftBatch is unchanged.\n\n* tla: batch entries through snapshots, installs, trims, conditionals and re-form bounds (#3359)\n\n* raft: keep batch entries' offsets out of every re-form plan (#3359)\n\nReview fixes for step 7.\n\n- raft-reserved covers a batch entry's offsets: a raise goes STEP offsets\n  past the entry's end as well as STEP indexes past it, and an open raises\n  a reservation that covers the log by index but not in offsets. Same file\n  format (version 2), only the value grows.\n- A group of one, clustered or standalone, plans its first offset as the\n  higher of its first index and its copy's offset bounds, so a copy that\n  held batch entries never starts an epoch below their offsets. A\n  clustered broker that knows the fleet finalized raft_batch_entries plans\n  fully in offsets.\n- Every re-form request reads the batch-entry gate again, so a plan made\n  just before it was finalized blocks instead of settling by index.\n- A decoded frame of several records keeps the bytes they were cut from,\n  so a batch entry reads back without being packed again, and the\n  producer digests of a batch entry walk its records without allocating.\n- Tests for each, plus a read from inside a batch entry, a follower with\n  the gate shut, a conditional and an idempotent batch entry cut by a\n  leader change, and a snapshot install that ends at a batch entry.\n\nSpec-Unaffected: the models already bound re-forms by reservations and copies in offsets; this brings the reservation and the lone-broker plan in line with them.\n\n* raft: refuse an index re-form plan on evidence of batch entries (#3359)\n\nA control plane leader that has not applied the batch finalize plans with\nthe gate off. A report whose next offset or entry end sits above its index\nonly exists with batch entries, so settle and the post-stop compare now\nrefuse a plan not in offsets on that evidence. Tests cover the settle,\ncompare and request paths, and a restored group of one with batch entries.\n\nSpec-Unaffected: control plane planning guard and tests; no TLA action or guard changes\n\n* tla: document the batch entry configs and weigh the snapshot ones (#3359)\n\n* perf: refresh the IPM baseline for batch entries (b64 -30%)\n\nOne entry per publish cuts b64 from about 11,000 to 7,750 instructions per\nmessage on both architectures; b1 is unchanged within its spread.\n\nSpec-Unaffected: perf baseline only\n\n* tla: CondWholeBatch outruns a CI job; list it as unregistered (#3359)\n\n* docs: the step 7 models in the design's status\n\nSpec-Unaffected: documentation of the models merged here\n\n* formal: cite evidence for the batch-entry configurations\n\nSpec-Unaffected: cfg comments only\n\n* tla: weigh IdempotentWhole and ReformMarkerAloneBatch at their PR run times (#3359)\n\n* storage: copy and extend offset runs by what an append adds (#3359)\n\nA batch entry takes several offsets, so the entry after it starts a new\noffset run, and a stream shard's log is never purged. The runs grew by\nabout one per batch entry, and every append walked them (`retain` in\n`starts`) and copied them whole into the frame store's positions\n(`copy_from` under its lock). Each append got slower than the last: on\nthe RF 3 OnCommit perf cell, batch 1 p50 rose from 1,437 to 1,548 us,\nsince the broker's lane packs queued single-record publishes into one\nbatch entry.\n\nAn append past the last run now truncates nothing and walks nothing, and\na copy of the same lineage takes only the runs pushed since. A cut, a\npurge or a reset gives the runs a new lineage, so the next copy is whole.\n\nSpec-Unaffected: an in-memory index of offsets is copied incrementally; no\nmodelled state or transition changes.\n\n* tla: weigh FelixRaftCondMarkerPreconditionRetry at its measured time (#3359)\n\n1 h 22 min in dispatch run 49156029661, so it gets a job of its own.\nIt ran past the 60 min PR shard limit in run 49278384766.\n\n* tla: keep FelixRaftCond's offset lookups cheap when CondWhole is off (#3359)\n\nCondWhole made NextOff a recursive sum and HoldsOff/PosAt call Off up to\nthree times. Off rebuilds the log's prefix and runs inside the invariants\non every state, so CondMarkerBatch, whose behaviour CondWhole does not\ntouch, fell from about 240k to 57k states a minute and ran past six hours\non CI (172 minutes on main). Without CondWhole each entry takes one\noffset, so the old expressions give the same values.\n\nTLC, 4 minutes on 2 workers: main 240k states/min, before 57k, after 214k.\nAll 21 quick FelixRaftCond configs, single worker: same verdict and same\ndistinct state count before and after, CondWhole ones included.\n\n* storage: size a frame log read's steps by the entries it reads (#3359)\n\nread_records and read_entries took 64 entries per step whatever their size.\n64 batch entries of 64 KiB is 4 MiB, so a client page of 1 MiB read,\ndecoded and dropped about three quarters of what it fetched, then read it\nagain for the next page. A step now starts at 8 entries and then takes as\nmany as the rest of the budget holds, still at most 64.\n\nThree-member in-process cluster, 64 x 1 KiB publishes, full read of the\nlog: batch entries 0.52-0.84M records/s before, 1.35-2.30M after; one\nentry per record unchanged at about 0.9-1.1M.",
+          "timestamp": "2026-12-14T22:10:56Z",
+          "tree_id": "47c60008cd491dd02e4e1eba968af64facda0191",
+          "url": "https://github.com/GetFelix/felix/commit/856a3e845c78f272a6d0a4a26556b85f8885ed39"
+        },
+        "date": 1797286844392,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 348305.25,
+            "range": "23670.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 348305.25\nmean: 352351.80\nstdev: 23670.11\ncv: 6.72%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 348305.25,
+            "range": "23670.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 348305.25\nmean: 352351.80\nstdev: 23670.11\ncv: 6.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84297.69,
+            "range": "2426.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84297.69\nmean: 83320.53\nstdev: 2426.08\ncv: 2.91%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 842976.9,
+            "range": "24260.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 842976.90\nmean: 833205.31\nstdev: 24260.82\ncv: 2.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
