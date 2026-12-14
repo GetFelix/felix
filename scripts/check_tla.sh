@@ -1271,7 +1271,7 @@ weights=(
   "FelixRaftCondBatchPreconditionThreeTerms 20"
   "FelixRaftCondMarkerBatch 172"
   "FelixRaftIdempotent 20"
-  "FelixRaftIdempotentWhole 20"
+  "FelixRaftIdempotentWhole 30"
   "FelixRaftIdempotentWholeMixed 20"
   "FelixRaftIdempotentWholeSnapshot 8"
   "FelixRaftIdempotentWholeMixedSnapshot 11"
@@ -1339,6 +1339,8 @@ weights=(
   # Unmeasured: each ran past its PR job limit (run 48101010173), so it
   # gets a job of its own up to the runner's six hours.
   "FelixRaftMarker 172"
+  # Unmeasured: still running after 30 min in a PR shard (run 49165163377).
+  "FelixRaftReformMarkerAloneBatch 172"
   "FelixRaftMarkerTwoWrites 10"
   # Bounded to the bug's shape: 2.7M distinct, 2.5 min on four local cores.
   "FelixRaftMarkerSnapNextIsLast 7"
