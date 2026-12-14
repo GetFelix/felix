@@ -129,18 +129,18 @@ pub struct ExportedState {
     /// while empty, as for `moves_paused`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(super) unplaced: std::collections::BTreeSet<crate::model::ShardOwner>,
-    /// Each node's highest root sequence (`ControlPlaneStore::root_sequence`).
+    /// Each node's highest root sequence (`MetadataStore::root_sequence`).
     /// Absent from older snapshots and left out while empty, as for
     /// `moves_paused`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) root_sequences: Vec<(String, crate::model::RootSequence)>,
-    /// `ControlPlaneStore::placement_incarnation`. Absent from older
+    /// `MetadataStore::placement_incarnation`. Absent from older
     /// snapshots and left out while 0, so a group that never restored
     /// exports what it did before.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) placement_incarnation: u64,
     /// Each node's placement acknowledgement
-    /// (`ControlPlaneStore::placement_acks`). Left out while empty.
+    /// (`MetadataStore::placement_acks`). Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) placement_acks: Vec<(String, crate::model::PlacementAck)>,
 }

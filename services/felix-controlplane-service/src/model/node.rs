@@ -341,7 +341,7 @@ pub struct DeclaredDead {
 ///
 /// After a restore raises the control plane's placement incarnation, no
 /// Raft target or copy delete goes out until every broker holds one at the
-/// new incarnation ([`crate::store::ControlPlaneStore::placement_acked_by`]).
+/// new incarnation ([`crate::store::MetadataStore::placement_acked_by`]).
 /// See `docs/per-shard-raft.md`, "The restore incarnation".
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, Copy, PartialEq, Eq)]
 pub struct PlacementAck {

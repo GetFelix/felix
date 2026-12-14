@@ -552,7 +552,7 @@ pub fn abandons_on_raft(catalog: &Catalog<'_>, key: &ShardKey) -> bool {
     super::raft_leaders::on_raft(existing, durable)
 }
 
-/// [`abandon_log`] for a shard on Raft: the command that gives up its
+/// `abandon_shard_log` for a shard on Raft: the command that gives up its
 /// group's log and starts the next epoch empty, above every offset the lost
 /// group can have given out (`docs/per-shard-raft.md`, "Abandoning a lost
 /// group").

@@ -121,7 +121,7 @@ impl MetadataStore {
 
     /// The nodes whose registered storage id was declared dead, and those
     /// declared dead and since deleted: the dead set a re-form plans with
-    /// ([`ShardAssignment::reform_record`]). A node that registered again
+    /// ([`crate::model::ShardAssignment::reform_record`]). A node that registered again
     /// under a new storage id is not in it.
     pub async fn dead_nodes(&self) -> StoreResult<std::collections::BTreeSet<String>> {
         self.applied()?.dead_nodes().await

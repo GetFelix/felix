@@ -240,7 +240,7 @@ impl MetadataStore {
 
     /// Keep `copy_id` as the Raft copy `node_id` holds for the shard at
     /// `key`, and write the shard's next target if that completes or
-    /// changes it ([`crate::model::ShardAssignment::raft_target`]). Returns
+    /// changes it (`ShardAssignment::settle_raft_target`). Returns
     /// whether anything changed; the id already held is a no-op.
     ///
     /// `shard_incarnation` is the stream incarnation of the copy's group.
@@ -262,7 +262,7 @@ impl MetadataStore {
     /// report whose epoch (0 when absent) is not the shard's
     /// `PlacedInEpoch::epoch` is a [`StoreError::Conflict`] (#2882), and the
     /// epoch's first target is kept as its seed
-    /// ([`crate::model::ShardAssignment::raft_seed`]). Level 47 with
+    /// (`ShardAssignment` raft seed). Level 47 with
     /// `group_epoch`.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_raft_copy_id(
@@ -289,7 +289,7 @@ impl MetadataStore {
     }
 
     /// Raise each reported shard's offset floor
-    /// ([`crate::model::ShardAssignment::raft_floor`]) where the report is
+    /// (`ShardAssignment` raft floor) where the report is
     /// above it, and return how many moved. Decided per entry against the
     /// record it lands on ([`crate::model::ShardAssignment::raise_raft_floor`]):
     /// an entry for a missing shard, a shard not on Raft, another stream

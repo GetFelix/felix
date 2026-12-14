@@ -286,7 +286,7 @@ pub enum MetaCommand {
         seq_generation: bool,
     },
     /// `PutShardAssignmentIf`, also only at placement token `fence`
-    /// (`ControlPlaneStore::put_shard_assignment_if`). Its own variant for the
+    /// (`MetadataStore::put_shard_assignment_if`). Its own variant for the
     /// same reason: a follower that predates the token must refuse it rather
     /// than apply it unfenced. The older variant stays so a log written
     /// before it replays as it applied.
@@ -299,7 +299,7 @@ pub enum MetaCommand {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         seq_generation: bool,
         /// Level 28: written at this generation when it is above the next
-        /// (`ControlPlaneStore::put_shard_assignment_at_least`). 0, and
+        /// (`MetadataStore::put_shard_assignment_at_least`). 0, and
         /// omitted, for the next.
         #[serde(default, skip_serializing_if = "is_zero")]
         at_least: u64,
@@ -556,7 +556,7 @@ pub enum MetaCommand {
     },
     /// Keep a broker's Raft copy id for a shard on Raft, and write the
     /// shard's next target if that moves it
-    /// ([`crate::store::ControlPlaneStore::record_raft_copy_id`]). Level 36.
+    /// ([`crate::store::MetadataStore::record_raft_copy_id`]). Level 36.
     RecordRaftCopyId {
         key: ShardKey,
         node_id: String,
@@ -593,7 +593,7 @@ pub enum MetaCommand {
     },
     /// Raise the offset floor of each shard a leader reports, where the
     /// report is above it; the others are skipped one by one
-    /// ([`crate::store::ControlPlaneStore::record_raft_floors`]). Level 38.
+    /// ([`crate::store::MetadataStore::record_raft_floors`]). Level 38.
     RecordRaftFloors {
         node_id: String,
         floors: Vec<crate::model::RaftFloorReport>,
@@ -617,7 +617,7 @@ pub enum MetaCommand {
     },
     /// Declare a node's data directory dead under the storage id its record
     /// holds as this applies
-    /// ([`crate::store::ControlPlaneStore::declare_node_dead`]). Level 42.
+    /// ([`crate::store::MetadataStore::declare_node_dead`]). Level 42.
     DeclareNodeDead {
         node_id: String,
     },
@@ -628,14 +628,14 @@ pub enum MetaCommand {
     },
     /// Start the next epoch of a Raft shard's group from a re-form plan,
     /// by compare and swap on its epoch
-    /// ([`crate::store::ControlPlaneStore::start_reformed_epoch`]). Level 51.
+    /// ([`crate::store::MetadataStore::start_reformed_epoch`]). Level 51.
     StartReformedEpoch {
         key: ShardKey,
         start: crate::model::ReformEpochStart,
     },
     /// Start the next epoch of a group of one on its broker's word, after
     /// the apply checks the group is alone on `node_id`
-    /// ([`crate::store::ControlPlaneStore::start_alone_epoch`]). Level 55.
+    /// ([`crate::store::MetadataStore::start_alone_epoch`]). Level 55.
     StartAloneEpoch {
         key: ShardKey,
         node_id: String,
@@ -644,7 +644,7 @@ pub enum MetaCommand {
     /// A broker's word that it holds no member of `incarnation` of `key`, a
     /// stream or cache, and
     /// opens none again
-    /// ([`crate::store::ControlPlaneStore::record_stream_stopped`]). Level 57.
+    /// ([`crate::store::MetadataStore::record_stream_stopped`]). Level 57.
     RecordStreamStopped {
         node_id: String,
         /// `Stream` or `Cache`; a cache's name is `key.stream`.
@@ -653,19 +653,19 @@ pub enum MetaCommand {
         incarnation: u64,
     },
     /// Give up a lost Raft group's log and start its next epoch empty
-    /// ([`crate::store::ControlPlaneStore::abandon_raft_epoch`]). Level 56.
+    /// ([`crate::store::MetadataStore::abandon_raft_epoch`]). Level 56.
     AbandonRaftEpoch {
         key: ShardKey,
         start: crate::model::AbandonEpochStart,
     },
     /// Order the seal that starts a shard's switch to Raft
-    /// ([`crate::store::ControlPlaneStore::seal_shard`]). Level 34.
+    /// ([`crate::store::MetadataStore::seal_shard`]). Level 34.
     SealShard {
         key: ShardKey,
         expected_generation: u64,
     },
     /// Record a seal report as the shard's switch, if its seal still stands
-    /// ([`crate::store::ControlPlaneStore::accept_seal_report`]). Level 34.
+    /// ([`crate::store::MetadataStore::accept_seal_report`]). Level 34.
     AcceptSealReport {
         key: ShardKey,
         report: crate::model::SealReport,
@@ -677,7 +677,7 @@ pub enum MetaCommand {
         keep_ordered: bool,
     },
     /// Give up the seal standing at `generation`
-    /// ([`crate::store::ControlPlaneStore::give_up_seal`]). Level 34.
+    /// ([`crate::store::MetadataStore::give_up_seal`]). Level 34.
     GiveUpSeal {
         key: ShardKey,
         generation: u64,
@@ -694,7 +694,7 @@ pub enum MetaCommand {
         next: RefreshToken,
     },
     /// Record a single-use upstream token's `jti`
-    /// ([`crate::store::AuthStore::claim_jti`]). Level 58. The first claim
+    /// ([`crate::store::MetadataStore::claim_jti`]). Level 58. The first claim
     /// of a `jti` to apply wins; every later one is refused on every member.
     ClaimJti {
         issuer: String,

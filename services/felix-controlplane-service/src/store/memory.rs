@@ -1,7 +1,7 @@
 //! In-memory implementation of the control-plane store.
 //!
-//! This store implements the `ControlPlaneStore` trait entirely in memory using `HashMap`s guarded
-//! by `tokio::sync::RwLock`. It exists for:
+//! This is the applied state behind [`MetadataStore`](super::MetadataStore), held
+//! in memory in `HashMap`s guarded by `tokio::sync::RwLock`. It exists for:
 //! - local development and tests (no external dependencies)
 //! - deployments where durability is not required
 //! - the state machine under the Raft backend, which replicates it
@@ -157,7 +157,7 @@ pub struct InMemoryStore {
     /// step. Held across the whole operation; nothing else
     /// acquires it, so it cannot deadlock against the field locks above.
     bootstrap_serial: Arc<tokio::sync::Mutex<()>>,
-    /// Upstream `jti` values already accepted; see `AuthStore::claim_jti`.
+    /// Upstream `jti` values already accepted; see `MetadataStore::claim_jti`.
     used_jtis: Arc<RwLock<crate::auth::jti::UsedJtis>>,
     /// When this store was created, in seconds. Only the store serving
     /// alone reads it; a Raft apply never does.
@@ -170,17 +170,17 @@ pub struct InMemoryStore {
     /// concurrent refreshes can both spend.
     refresh_tokens: Arc<RwLock<HashMap<(String, String), RefreshToken>>>,
     /// Whether placement starts moves of its own; see
-    /// `ControlPlaneStore::moves_paused`.
+    /// `MetadataStore::moves_paused`.
     moves_paused: Arc<RwLock<bool>>,
-    /// Principal revocations; see `AuthStore::revoke_principals`.
+    /// Principal revocations; see `MetadataStore::revoke_principals`.
     revocations: Arc<RwLock<revocations::Revocations>>,
     /// The group's recorded identity; see `store::identity`.
     identity: Arc<RwLock<Option<crate::store::identity::ClusterIdentity>>>,
     /// Each node's highest root sequence; see
-    /// `ControlPlaneStore::root_sequence`.
+    /// `MetadataStore::root_sequence`.
     root_sequences: Arc<RwLock<std::collections::BTreeMap<String, crate::model::RootSequence>>>,
     /// The placement incarnation and each node's acknowledgement of one;
-    /// see `ControlPlaneStore::placement_incarnation`.
+    /// see `MetadataStore::placement_incarnation`.
     placement: Arc<RwLock<PlacementIncarnation>>,
     /// The engine this instance is configured for, reported where no group
     /// records one.
@@ -333,12 +333,12 @@ impl InMemoryStore {
         shards.records_targets = on;
     }
 
-    /// [`ControlPlaneStore::create_tenant`] as applied.
+    /// [`MetadataStore::create_tenant`] as applied.
     pub(crate) async fn apply_create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
         tenants::create_tenant(self, tenant).await
     }
 
-    /// [`ControlPlaneStore::create_namespace`] as applied.
+    /// [`MetadataStore::create_namespace`] as applied.
     pub(crate) async fn apply_create_namespace(
         &self,
         namespace: Namespace,
@@ -346,7 +346,7 @@ impl InMemoryStore {
         namespaces::create_namespace(self, namespace).await
     }
 
-    /// [`ControlPlaneStore::delete_tenant`], taking `cleanup` of its shards.
+    /// [`MetadataStore::delete_tenant`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_tenant(
         &self,
         tenant_id: &str,
@@ -357,7 +357,7 @@ impl InMemoryStore {
         tenants::delete_tenant(self, tenant_id, cleanup, decide, fence).await
     }
 
-    /// [`ControlPlaneStore::delete_namespace`], taking `cleanup` of its shards.
+    /// [`MetadataStore::delete_namespace`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_namespace(
         &self,
         key: &NamespaceKey,
@@ -368,7 +368,7 @@ impl InMemoryStore {
         namespaces::delete_namespace(self, key, cleanup, decide, fence).await
     }
 
-    /// [`ControlPlaneStore::create_stream`], with incarnations decided by `decide`.
+    /// [`MetadataStore::create_stream`], with incarnations decided by `decide`.
     pub(crate) async fn apply_create_stream(
         &self,
         stream: Stream,
@@ -377,7 +377,7 @@ impl InMemoryStore {
         streams::create_stream(self, stream, decide).await
     }
 
-    /// [`ControlPlaneStore::patch_stream`]. `fence`: a change of consistency
+    /// [`MetadataStore::patch_stream`]. `fence`: a change of consistency
     /// or durability advances the placement token, as every backend does
     /// once a Raft group can apply it.
     pub(crate) async fn apply_patch_stream(
@@ -389,7 +389,7 @@ impl InMemoryStore {
         streams::patch_stream(self, key, patch, fence).await
     }
 
-    /// [`ControlPlaneStore::create_cache`], with incarnations decided by `decide`.
+    /// [`MetadataStore::create_cache`], with incarnations decided by `decide`.
     pub(crate) async fn apply_create_cache(
         &self,
         cache: Cache,
@@ -398,7 +398,7 @@ impl InMemoryStore {
         caches::create_cache(self, cache, decide).await
     }
 
-    /// [`ControlPlaneStore::create_resources`], with incarnations decided by
+    /// [`MetadataStore::create_resources`], with incarnations decided by
     /// `decide`.
     pub(crate) async fn apply_create_resources(
         &self,
@@ -409,7 +409,7 @@ impl InMemoryStore {
         resources::create_resources(self, streams, caches, decide).await
     }
 
-    /// [`ControlPlaneStore::delete_stream`], taking `cleanup` of its shards.
+    /// [`MetadataStore::delete_stream`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_stream(
         &self,
         key: &StreamKey,
@@ -420,7 +420,7 @@ impl InMemoryStore {
         streams::delete_stream(self, key, cleanup, decide, fence).await
     }
 
-    /// [`ControlPlaneStore::record_stream_stopped`], as a Raft entry applies it.
+    /// [`MetadataStore::record_stream_stopped`], as a Raft entry applies it.
     pub(crate) async fn apply_record_stream_stopped(
         &self,
         node_id: &str,
@@ -431,7 +431,7 @@ impl InMemoryStore {
         delete_fences::stopped(self, node_id, kind, key, incarnation).await
     }
 
-    /// [`ControlPlaneStore::patch_cache`] as applied.
+    /// [`MetadataStore::patch_cache`] as applied.
     pub(crate) async fn apply_patch_cache(
         &self,
         key: &CacheKey,
@@ -440,7 +440,7 @@ impl InMemoryStore {
         caches::patch_cache(self, key, patch).await
     }
 
-    /// [`ControlPlaneStore::delete_cache`], taking `cleanup` of its shards.
+    /// [`MetadataStore::delete_cache`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_cache(
         &self,
         key: &CacheKey,
@@ -451,7 +451,7 @@ impl InMemoryStore {
         caches::delete_cache(self, key, cleanup, decide, fence).await
     }
 
-    /// [`ControlPlaneStore::register_node`], with the fleet check optional
+    /// [`MetadataStore::register_node`], with the fleet check optional
     /// for the Raft apply of entries that predate it.
     pub(crate) async fn apply_register_node(
         &self,
@@ -462,7 +462,7 @@ impl InMemoryStore {
     }
 
     /// `RecordAudit`: append, on every member alike.
-    /// The deterministic half of `AuthStore::claim_jti`, which a Raft apply
+    /// The deterministic half of `MetadataStore::claim_jti`, which a Raft apply
     /// calls: it reads only its arguments and the record.
     pub(crate) async fn apply_claim_jti(
         &self,
@@ -1456,7 +1456,7 @@ struct NodeState {
 
 impl NodeState {
     /// The nodes whose registered data directory is declared dead, and those
-    /// declared dead and not registered: `ControlPlaneStore::dead_nodes`.
+    /// declared dead and not registered: `MetadataStore::dead_nodes`.
     fn dead_node_ids(&self) -> std::collections::BTreeSet<String> {
         self.dead
             .iter()
@@ -1505,7 +1505,7 @@ struct ShardState {
     records_targets: bool,
 }
 
-/// The placement lease and token (`ControlPlaneStore::acquire_placement_lease`).
+/// The placement lease and token (`MetadataStore::acquire_placement_lease`).
 #[derive(Debug, Default)]
 struct PlacementState {
     token: u64,

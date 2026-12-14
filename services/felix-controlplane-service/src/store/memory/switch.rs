@@ -10,7 +10,7 @@ use super::shards::{SwitchWrite, get_shard_assignment, write_shard_assignment};
 use crate::model::{SealReport, ShardAssignmentChangeOp, ShardKey, ShardKind};
 use crate::store::{AssignmentWrite, StoreError, StoreResult};
 
-/// [`crate::store::ControlPlaneStore::seal_shard`].
+/// [`crate::store::MetadataStore::seal_shard`].
 pub(super) async fn seal_shard(
     store: &InMemoryStore,
     key: &ShardKey,
@@ -19,7 +19,7 @@ pub(super) async fn seal_shard(
     rewrite(store, key, expected_generation, SwitchWrite::Order).await
 }
 
-/// [`crate::store::ControlPlaneStore::give_up_seal`].
+/// [`crate::store::MetadataStore::give_up_seal`].
 pub(super) async fn give_up_seal(
     store: &InMemoryStore,
     key: &ShardKey,
@@ -60,7 +60,7 @@ async fn rewrite(
     .await
 }
 
-/// [`crate::store::ControlPlaneStore::accept_seal_report`]. Deterministic,
+/// [`crate::store::MetadataStore::accept_seal_report`]. Deterministic,
 /// as a Raft apply must be: decided from the assignment this store holds.
 pub(super) async fn accept_seal_report(
     store: &InMemoryStore,
@@ -139,7 +139,7 @@ pub(super) struct NativeShard {
     raft_streams: bool,
 }
 
-/// [`crate::store::ControlPlaneStore::record_raft_copy_id`]. Deterministic,
+/// [`crate::store::MetadataStore::record_raft_copy_id`]. Deterministic,
 /// as a Raft apply must be: decided from the record and acknowledgements
 /// this store holds.
 #[allow(clippy::too_many_arguments)]
@@ -296,7 +296,7 @@ pub(super) async fn record_raft_copy_id(
     Ok(true)
 }
 
-/// [`crate::store::ControlPlaneStore::record_raft_floors`]. Deterministic:
+/// [`crate::store::MetadataStore::record_raft_floors`]. Deterministic:
 /// each entry is decided from the record it lands on alone.
 ///
 /// A raise is written in place and records no change: leaders report every
@@ -417,7 +417,7 @@ pub(super) async fn record_raft_floors(
     raised
 }
 
-/// [`crate::store::ControlPlaneStore::start_reformed_epoch`]. Decided from
+/// [`crate::store::MetadataStore::start_reformed_epoch`]. Decided from
 /// the record and the command alone, so every member writes the same epoch.
 pub(super) async fn start_reformed_epoch(
     store: &InMemoryStore,
@@ -442,7 +442,7 @@ pub(super) async fn start_reformed_epoch(
     Ok(stored)
 }
 
-/// [`crate::store::ControlPlaneStore::start_alone_epoch`]. The aloneness
+/// [`crate::store::MetadataStore::start_alone_epoch`]. The aloneness
 /// checks and the epoch compare and swap are one decision under the shard
 /// lock, so a placement write cannot land between them. A request already
 /// written answers the record without a second write.
@@ -499,7 +499,7 @@ pub(super) async fn start_alone_epoch(
     Ok(stored)
 }
 
-/// [`crate::store::ControlPlaneStore::abandon_raft_epoch`]. Decided from the
+/// [`crate::store::MetadataStore::abandon_raft_epoch`]. Decided from the
 /// store's records and the command alone, so every member writes the same
 /// epoch.
 pub(super) async fn abandon_raft_epoch(

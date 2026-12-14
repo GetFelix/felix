@@ -341,7 +341,7 @@ fn remove_all<T: PartialEq>(entries: Option<&mut Vec<T>>, rule: &T, what: &str) 
     Ok(())
 }
 
-/// The change half of [`crate::store::AuthStore::change_auth`].
+/// The change half of [`crate::store::MetadataStore::change_auth`].
 pub(super) async fn change_auth(
     store: &InMemoryStore,
     tenant_id: &str,

@@ -99,7 +99,7 @@ pub(crate) const PLACED_LEVEL: u16 = 31;
 pub(crate) const IDENTITY_LEVEL: u16 = 32;
 
 /// The metadata level whose members keep each broker's root sequence
-/// (`ControlPlaneStore::root_sequence`).
+/// (`MetadataStore::root_sequence`).
 pub(crate) const ROOT_SEQUENCE_LEVEL: u16 = 33;
 
 /// The metadata level whose members record a shard's switch to Raft
@@ -109,7 +109,7 @@ pub(crate) const SWITCH_LEVEL: u16 = 34;
 
 /// The metadata level whose members keep the placement incarnation, raise it
 /// on every import, and keep each broker's acknowledgement of it
-/// (`ControlPlaneStore::placement_incarnation`).
+/// (`MetadataStore::placement_incarnation`).
 pub(crate) const PLACEMENT_INCARNATION_LEVEL: u16 = 35;
 
 /// The metadata level whose members keep each broker's Raft copy id on a
