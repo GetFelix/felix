@@ -938,7 +938,10 @@ control plane still never calls a broker:
    `placed` record, appends the base to `raft_bases`, sets the voters as
    the epoch's seed with each broker's part of the plan (`raft_seed.starts`)
    and starts an empty ordered list, in one write the shard feed carries to
-   every broker. The command is level 51, so no member
+   every broker. The metadata leader holds the plans and proposes this
+   write through the metadata log like any other, so it counts as written
+   only once it has committed, and every member and the next leader hold
+   it. The command is level 51, so no member
    that cannot apply it is ever asked to: a member below that level would
    refuse the entry and keep the old epoch while the others start the next.
 4. **Start.** Each listed broker sees the new epoch in its shard feed and,

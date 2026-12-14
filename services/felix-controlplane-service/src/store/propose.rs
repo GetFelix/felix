@@ -1,9 +1,7 @@
 //! The write seam: every mutation is a [`MetaCommand`] handed to a
 //! [`Propose`] port. A group proposes it to the Raft log, a standalone store
 //! applies it in place, and both run the one apply function in
-//! `store::apply`, so they cannot answer differently. The in-memory port is
-//! also reached from inside the Raft group at `reform/apply.rs`, which skips
-//! the Raft log (#3838).
+//! `store::apply`, so they cannot answer differently.
 use async_trait::async_trait;
 
 use crate::model::{Node, RaftGroupRecord, ShardAssignment};

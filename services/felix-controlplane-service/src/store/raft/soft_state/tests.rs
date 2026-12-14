@@ -497,13 +497,19 @@ struct Member {
 
 /// A formed two-member group over real peer listeners.
 async fn two_member_group() -> Vec<Member> {
+    member_group(2).await
+}
+
+/// A formed group of `size` members over real peer listeners, numbered from
+/// 1 in order.
+async fn member_group(size: u64) -> Vec<Member> {
     use crate::raft::{AppStateMachine, RaftHandle, RaftSettings};
     use crate::store::StoreConfig;
     use crate::store::raft::InMemoryStore;
     use crate::store::raft::state_machine::MetadataStateMachine;
     use std::collections::BTreeMap;
     let mut started = Vec::new();
-    for id in 1..=2 {
+    for id in 1..=size {
         let dir = tempfile::tempdir().expect("tempdir");
         let machine = std::sync::Arc::new(MetadataStateMachine::new(std::sync::Arc::new(
             InMemoryStore::new(StoreConfig {
@@ -745,6 +751,214 @@ async fn a_reform_plan_asked_through_a_follower_is_the_leaders() {
         !plan.shards[0].waiting_on.contains(&"a".to_string()),
         "the answer given through the follower did not reach the plan: {:?}",
         plan.shards[0]
+    );
+    for member in &members {
+        member
+            .store
+            .member()
+            .handle
+            .shutdown()
+            .await
+            .expect("shutdown");
+        member.server.abort();
+    }
+}
+
+/// A re-form's epoch write is a metadata write like any other: it goes
+/// through the log, so a follower applies it and a leader change keeps it
+/// (#3838).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reform_epoch_reaches_followers_and_survives_a_leader_change() {
+    use crate::store::reform::tests::{LOG, answer, copy, shard};
+    use crate::store::reform::{ReformReply, ReformRequest, ReformScope, SurveyKind};
+    let members = member_group(3).await;
+    let leader = members
+        .iter()
+        .position(|member| member.store.member().handle.is_leader())
+        .expect("a leader");
+    let store = &members[leader].store;
+    let follower = &members[(leader + 1) % 3].store;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store
+        .member()
+        .handle
+        .cluster_version_if_known()
+        .await
+        .is_none_or(|level| level < crate::store::raft::REFORM_EPOCH_LEVEL)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "members' levels never known"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // On each applied state, as `single_node_store` does: the catalog below
+    // goes through the log and needs it.
+    let identity = crate::store::identity::ClusterIdentity::generate("raft");
+    for member in &members {
+        member
+            .store
+            .member()
+            .machine
+            .store()
+            .apply_record_identity(identity.clone())
+            .await;
+    }
+    let mut shard = shard();
+    let key = shard.key.clone();
+    catalog(store, &key).await;
+    for (id, port) in [("a", 7001), ("b", 7002), ("c", 7003)] {
+        store.register_node(node(id, port)).await.expect("register");
+    }
+    let incarnation = store
+        .list_streams(&key.tenant_id, &key.namespace)
+        .await
+        .expect("streams")[0]
+        .incarnation;
+    shard.incarnation = incarnation;
+    shard.raft.seed_mut().as_mut().unwrap().incarnation = incarnation;
+    shard.raft.ordered_mut().as_mut().unwrap().incarnation = incarnation;
+    // The Raft record comes from brokers' reports, which a put does not
+    // carry, so it is set on each applied state alike, once each has the
+    // catalog.
+    for member in &members {
+        let state = member.store.member().machine.store();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.get_node("c").await.is_err() {
+            assert!(std::time::Instant::now() < deadline, "catalog not applied");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        MetadataStore::standalone(Arc::clone(member.store.member().machine.store()))
+            .put_shard_assignment(shard.clone())
+            .await
+            .expect("put");
+    }
+
+    // Every broker answers each survey of `kind` it is asked, through the
+    // follower, until none is left.
+    let answer_all = |kind: SurveyKind| async move {
+        for _ in 0..8 {
+            let mut any = false;
+            for node in ["a", "b", "c"] {
+                let ReformReply::Surveys { surveys } = follower
+                    .reform(ReformRequest::Surveys {
+                        node_id: node.to_string(),
+                    })
+                    .await
+                    .expect("poll")
+                else {
+                    panic!("not a surveys reply");
+                };
+                for survey in surveys.into_iter().filter(|s| s.kind == kind) {
+                    any = true;
+                    let mut read = copy(&LOG, Some(4), Some(2), &survey.probes);
+                    read.epoch = Some((incarnation, Vec::new()));
+                    follower
+                        .reform(ReformRequest::Reports {
+                            node_id: node.to_string(),
+                            answers: vec![answer(&survey, read)],
+                        })
+                        .await
+                        .expect("answer");
+                }
+            }
+            if !any {
+                return;
+            }
+        }
+        panic!("surveys never ended");
+    };
+    let ReformReply::Created { plan_id } = follower
+        .reform(ReformRequest::Create {
+            scope: ReformScope::Cluster,
+            restore: None,
+        })
+        .await
+        .expect("create")
+    else {
+        panic!("not a create reply");
+    };
+    answer_all(SurveyKind::Survey).await;
+    let applied = follower
+        .reform(ReformRequest::Apply {
+            plan_id: plan_id.clone(),
+            // Marked: the record set up here names no first voters.
+            accept_loss: vec![key.clone()],
+        })
+        .await
+        .expect("apply");
+    assert!(
+        matches!(applied, ReformReply::Applied { applying: 1 }),
+        "{applied:?}"
+    );
+    // The answer that ends the stop round writes the epoch.
+    answer_all(SurveyKind::Stop).await;
+    let ReformReply::Plan { plan: Some(plan) } = follower
+        .reform(ReformRequest::View { plan_id })
+        .await
+        .expect("view")
+    else {
+        panic!("the leader holds no such plan");
+    };
+    let line = plan.shards[0].apply.clone().expect("applied");
+    assert_eq!(
+        (line.state.as_str(), line.epoch),
+        ("starting", Some(1)),
+        "the epoch was not written: {line:?}"
+    );
+
+    // Answered as written, so committed: every member applies it.
+    let epoch_on = |member: &Member| {
+        let key = key.clone();
+        let store = Arc::clone(&member.store);
+        async move {
+            store
+                .get_shard_assignment(&key)
+                .await
+                .expect("shard")
+                .group_epoch()
+        }
+    };
+    for member in &members {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while epoch_on(member).await != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "member {} never applied the re-formed epoch",
+                member.store.member().handle.status().id
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // And the next leader holds it.
+    let (old, new) = (&members[leader], &members[(leader + 1) % 3]);
+    let new_id = new.store.member().handle.status().id;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !(new.store.member().handle.is_leader() && !old.store.member().handle.is_leader()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leadership never moved"
+        );
+        if old.store.member().handle.is_leader()
+            && old.store.member().handle.give_up_term(new_id).await
+        {
+            new.store.member().handle.campaign().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        new.store
+            .member()
+            .handle
+            .confirm_leadership_within(Duration::from_secs(2))
+            .await,
+        "new leader confirms"
+    );
+    assert_eq!(
+        epoch_on(new).await,
+        1,
+        "the re-formed epoch was lost with the leader that wrote it"
     );
     for member in &members {
         member

@@ -105,7 +105,8 @@ impl Propose for InMemoryStore {
                 Some(MetaResponse::Unit)
             }
             LeaderRequest::Reform { request } => Some(MetaResponse::Reform {
-                reply: crate::store::reform::answer(&self.reform_plans, self, request).await?,
+                reply: crate::store::reform::answer(&self.reform_plans, self, self, request)
+                    .await?,
             }),
             // Nothing a leader knows that this copy does not.
             LeaderRequest::Heartbeat { .. }

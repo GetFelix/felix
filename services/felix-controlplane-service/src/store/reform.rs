@@ -25,6 +25,7 @@ use crate::model::{ShardAssignment, ShardKey};
 
 use crate::store::StoreResult;
 use crate::store::memory::InMemoryStore;
+use crate::store::propose::Propose;
 pub use apply::ReformApplyView;
 
 /// How long a round waits for every broker before planning without the
@@ -651,10 +652,12 @@ fn restore_at(planned: &PlannedRestore, shard: &ShardAssignment) -> Result<Resto
 }
 
 /// Answer `request` from `plans`, reading shards and dead nodes from
-/// `store`. Nothing is written to `store`.
+/// `store`. The only write is a due epoch start, proposed through `port`, so
+/// on a group it is in the log before any request reads it as written.
 pub(crate) async fn answer(
     plans: &ReformPlans,
     store: &InMemoryStore,
+    port: &dyn Propose,
     request: ReformRequest,
 ) -> StoreResult<ReformReply> {
     let now = Instant::now();
@@ -694,7 +697,7 @@ pub(crate) async fn answer(
     };
     // Any request can be the one that finished a stop round, so each
     // writes the epochs it made due.
-    apply::write_due(plans, store).await;
+    apply::write_due(plans, store, port).await;
     Ok(reply)
 }
 
