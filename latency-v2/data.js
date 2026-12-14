@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797240239625,
+  "lastUpdate": 1797244051631,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108966,6 +108966,72 @@ window.BENCHMARK_DATA = {
             "range": "116.66",
             "unit": "us",
             "extra": "trials: 5\nmedian: 475.00\nmean: 439.00\nstdev: 116.66\ncv: 26.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7ef0bacc4ec3821317d490a8b6463ec1e6af3825",
+          "message": "controlplane: a re-form's epoch write goes through the metadata Raft log (#3838) (#3845)\n\n* controlplane: a re-form's epoch write goes through the metadata Raft log (#3838)\n\nOn the metadata leader, a re-form request was answered with the state\nmachine's applied store as the write port, so StartReformedEpoch applied\nin place on the leader and never reached the log. Followers kept the old\nepoch, a leader change lost an epoch the broker had been told was\nwritten, and a snapshot from that leader carried state the log did not.\nThe level check also read the in-memory port's newest level instead of\nthe group's.\n\nreform::answer and write_due now take a Propose port for the write and\nread from the applied state. The leader's soft state hands in its own\nRaftGroup, so the write is proposed like any other and answered once it\ncommits and applies. The request is served by the leader service, not\nfrom inside apply, so proposing there cannot wait on itself; the\nheartbeat and lease arms already propose from the same place. The other\nLeaderRequest arms either propose through write_as_leader_of or only\nread. The standalone store still passes itself.\n\nNew test: a_reform_epoch_reaches_followers_and_survives_a_leader_change\nruns a full re-form against a three-member metadata group (the existing\ntwo-member fixture now takes a size), then reads the epoch on every\nmember and on the next leader. With the fix reverted it fails with\n\"member 2 never applied the re-formed epoch\", and with the follower\ncheck skipped it fails on the next leader with epoch 0 instead of 1.\nRestored, it passes.\n\nFelixRaftReform models the epoch write as one durable compare-and-swap\nin the control plane. The code now matches that: the write is in the\nmetadata log before the broker reads it as written.\n\n* controlplane: a re-form's epoch retry reads its own write and outlives a timeout (#3838)\n\nBelow metadata level 61 the store leaves a start's base offsets out, but\nthe compare always builds them, so a retried write that lost the compare\nand swap to its own earlier commit was compared against a start that was\nnever written and ended the shard \"failed\". write_due now also accepts\nthe record the start writes without its offsets.\n\nA write that ran out its budget (NoQuorum, including a discarded entry)\nmay still commit, so it no longer fails the shard. It goes back to due,\nas a dropped request does, and the next request writes it or finds it\nwritten. StoreError::may_have_committed names that check, and\napi_internal uses it too.\n\nTests: a_retried_write_below_the_offsets_level_reads_as_written fails\nwithout the first fix (\"failed: the epoch write was refused: conflict:\nthe group is at epoch 1, not 0\"). a_write_with_an_unknown_outcome_is_due_again\nfails without the second (\"failed: ... raft write: not committed within\n1s\"). Both pass with the fixes restored.",
+          "timestamp": "2026-12-14T10:21:17Z",
+          "tree_id": "28ef7aaf706743ddce388d614416bd0f1b850772",
+          "url": "https://github.com/GetFelix/felix/commit/7ef0bacc4ec3821317d490a8b6463ec1e6af3825"
+        },
+        "date": 1797244036024,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 68,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 68.00\nmean: 67.40\nstdev: 0.89\ncv: 1.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 119,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 119.00\nmean: 119.80\nstdev: 1.30\ncv: 1.09%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 141,
+            "range": "46.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 141.00\nmean: 161.00\nstdev: 46.97\ncv: 29.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 82.20\nstdev: 1.30\ncv: 1.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 169,
+            "range": "17.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 169.00\nmean: 180.80\nstdev: 17.70\ncv: 9.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 286,
+            "range": "315.26",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 286.00\nmean: 465.80\nstdev: 315.26\ncv: 67.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
