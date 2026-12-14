@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797244055809,
+  "lastUpdate": 1797259307505,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85852,6 +85852,58 @@ window.BENCHMARK_DATA = {
             "range": "101561.55",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1264702.89\nmean: 1222417.07\nstdev: 101561.55\ncv: 8.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "751d622dfb2e3defde607fbe8ec116aa3e24dfd6",
+          "message": "ci(deps): bump dtolnay/rust-toolchain (#3844)\n\nBumps [dtolnay/rust-toolchain](https://github.com/dtolnay/rust-toolchain) from 683b588c487a69d01f6c6ddf40f036ff682cc2c8 to d915a31d3cb64096b97269d1c7dd6373c82e7d31.\n- [Release notes](https://github.com/dtolnay/rust-toolchain/releases)\n- [Commits](https://github.com/dtolnay/rust-toolchain/compare/683b588c487a69d01f6c6ddf40f036ff682cc2c8...d915a31d3cb64096b97269d1c7dd6373c82e7d31)\n\n---\nupdated-dependencies:\n- dependency-name: dtolnay/rust-toolchain\n  dependency-version: d915a31d3cb64096b97269d1c7dd6373c82e7d31\n  dependency-type: direct:production\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-14T06:35:18-08:00",
+          "tree_id": "2964a2c59a69dfa4b81dfee7a4557ff6e1ae995b",
+          "url": "https://github.com/GetFelix/felix/commit/751d622dfb2e3defde607fbe8ec116aa3e24dfd6"
+        },
+        "date": 1797259306895,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 512960.5,
+            "range": "28648.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 512960.50\nmean: 513287.52\nstdev: 28648.56\ncv: 5.58%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 512960.5,
+            "range": "28648.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 512960.50\nmean: 513287.52\nstdev: 28648.56\ncv: 5.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124948.64,
+            "range": "11388.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124948.64\nmean: 120861.30\nstdev: 11388.63\ncv: 9.42%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1249486.42,
+            "range": "113886.36",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1249486.42\nmean: 1208613.05\nstdev: 113886.36\ncv: 9.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
