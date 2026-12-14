@@ -334,3 +334,59 @@ async fn pages_over_batch_entries_return_every_record_once() {
     }
     assert_eq!(read, (0..next).collect::<Vec<_>>());
 }
+
+/// **An entry older than the offsets memory keeps resolves from its frame.**
+/// Each batch entry starts an offset run and only the newest are kept
+/// (#3846), so the first entries' offsets, and a read from inside one,
+/// come from the log.
+#[tokio::test]
+async fn offsets_older_than_memory_keeps_are_read_from_frames() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 1).await;
+    let entries = 2 * crate::log::position::KEEP_RUNS as u64 + 10;
+    for entry in 0..entries {
+        let records = (0..3u8)
+            .map(|at| AppendRecord {
+                payload: bytes::Bytes::from(vec![at; 4]),
+                timestamp_micros: entry,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            })
+            .collect();
+        store
+            .append_batch_for_tests(Index::new(1 + entry), records, 1)
+            .await
+            .expect("batch");
+    }
+    assert!(
+        store.inner.positions.known_from() > Index::new(2),
+        "the oldest runs were dropped"
+    );
+    // Entry 2 is the second batch entry: offsets 4 to 6.
+    assert_eq!(
+        store.next_offset_after(Index::new(2)).expect("offset"),
+        Some(7)
+    );
+    assert_eq!(
+        store
+            .next_offset_after(Index::new(entries))
+            .expect("offset"),
+        Some(1 + 3 * entries)
+    );
+    store
+        .save_committed(Index::new(entries), 1)
+        .await
+        .expect("commit");
+    let page = AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: 5,
+            max_bytes: 8,
+        },
+    )
+    .await
+    .expect("read");
+    assert_eq!(offsets(&page.records), [5, 6]);
+}
