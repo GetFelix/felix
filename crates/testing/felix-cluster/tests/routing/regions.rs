@@ -159,7 +159,8 @@ async fn raft_sets(cluster: &Cluster) -> Vec<ShardAssignment> {
 
 fn voters_of(record: &ShardAssignment) -> BTreeSet<String> {
     record
-        .raft_voters
+        .raft
+        .voters()
         .as_ref()
         .map(|voters| voters.members.keys().cloned().collect())
         .unwrap_or_default()

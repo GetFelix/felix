@@ -31,7 +31,7 @@ async fn raft_voters(cluster: &Cluster) -> Vec<String> {
         .expect("assignments")
         .into_iter()
         .find(|assignment| assignment.key.stream == STREAM)
-        .and_then(|assignment| assignment.raft_voters)
+        .and_then(|assignment| assignment.raft.voters().cloned())
         .map(|voters| voters.members.into_keys().collect())
         .unwrap_or_default()
 }

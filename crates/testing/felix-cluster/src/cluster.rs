@@ -185,7 +185,7 @@ impl Cluster {
             .control_plane()
             .shard_record(&self.shard_key(kind, name, shard))
             .await?;
-        Ok(record.raft_target.map(|target| target.members))
+        Ok(record.raft.target().map(|target| target.members.clone()))
     }
 
     /// Whether `stream`'s shard `shard` can change its Raft set: the control
@@ -211,7 +211,7 @@ impl Cluster {
             .control_plane()
             .shard_record(&self.shard_key(kind, name, shard))
             .await?;
-        let targeted = record.raft_target.as_ref().is_some_and(|target| {
+        let targeted = record.raft.target().is_some_and(|target| {
             target
                 .members
                 .keys()

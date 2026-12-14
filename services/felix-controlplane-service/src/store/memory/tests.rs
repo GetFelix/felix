@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::RaftGroupRecord;
 use crate::model::{
     Cache, CacheChangeOp, ConsistencyLevel, DeliveryGuarantee, Namespace, NamespaceChangeOp,
     RetentionPolicy, Stream, StreamChangeOp, StreamKind, Tenant, TenantChangeOp,
@@ -584,16 +585,7 @@ async fn a_shard_write_holds_its_cache_until_it_lands() {
                     readmitted: Default::default(),
                     placed: None,
                     switch: None,
-                    raft_copy_ids: Default::default(),
-                    raft_target_counter: 0,
-                    raft_target: None,
-                    raft_floor: None,
-                    raft_formed: None,
-                    raft_voters: None,
-                    raft_seed: None,
-                    raft_bases: None,
-                    raft_leader: None,
-                    raft_ordered: None,
+                    raft: Default::default(),
                 })
                 .await
                 .expect("assign")
@@ -687,8 +679,8 @@ async fn a_leader_only_write_keeps_the_raft_target() {
     {
         let mut shards = store.applied_state().shards.write().await;
         let record = shards.records.get_mut(&key(0)).expect("record");
-        record.raft_copy_ids = ids.clone();
-        record.raft_target = Some(target.clone());
+        record.raft.set_copy_ids(ids.clone());
+        record.raft.set_target(Some(target.clone()));
     }
 
     let mut moved = set.clone();
@@ -698,18 +690,15 @@ async fn a_leader_only_write_keeps_the_raft_target() {
     let read = store.get_shard_assignment(&key(0)).await.expect("get");
     assert_eq!(read.leader, "broker-y");
     assert_eq!(
-        read.raft_target,
-        Some(target),
+        read.raft.target(),
+        Some(&target),
         "the target and its counter stay"
     );
-    assert_eq!(read.raft_copy_ids, ids);
+    assert_eq!(read.raft.copy_ids(), &ids);
 
     // A leader of the group reports, so its set may change (#2794).
     let mut report = crate::store::contract::raft_floors::entry(&read, 1, 1);
-    report.voters = read
-        .raft_target
-        .as_ref()
-        .map(|target| target.members.clone());
+    report.voters = read.raft.target().map(|target| target.members.clone());
     store
         .record_raft_floors("broker-y", vec![report])
         .await
@@ -718,8 +707,8 @@ async fn a_leader_only_write_keeps_the_raft_target() {
     shrunk.replicas.clear();
     store.put_shard_assignment(shrunk).await.expect("shrink");
     let read = store.get_shard_assignment(&key(0)).await.expect("get");
-    assert_eq!(read.raft_target, None, "a set change drops the target");
-    assert!(read.raft_copy_ids.is_empty());
+    assert_eq!(read.raft.target(), None, "a set change drops the target");
+    assert!(read.raft.copy_ids().is_empty());
 }
 
 /// A reader that sees an import's restored shard records sees its
@@ -812,7 +801,8 @@ async fn a_placement_write_keeps_the_floor_at_its_incarnation() {
         .records
         .get_mut(&first.key)
         .expect("record")
-        .raft_floor = Some(held.clone());
+        .raft
+        .set_floor(Some(held.clone()));
 
     let passed = crate::model::RaftFloor {
         index: 99,
@@ -820,19 +810,20 @@ async fn a_placement_write_keeps_the_floor_at_its_incarnation() {
     };
     let next = store
         .put_shard_assignment(ShardAssignment {
-            raft_floor: Some(passed),
+            raft: RaftGroupRecord::default().with_floor(Some(passed)),
             ..assignment(0, "broker-y")
         })
         .await
         .expect("move");
-    assert_eq!(next.raft_floor, Some(held.clone()));
+    assert_eq!(next.raft.floor(), Some(&held));
     assert_eq!(
         store
             .get_shard_assignment(&first.key)
             .await
             .expect("read")
-            .raft_floor,
-        Some(held)
+            .raft
+            .floor(),
+        Some(&held)
     );
 }
 
@@ -851,10 +842,10 @@ async fn a_placement_write_keeps_the_ordered_targets() {
         .expect("assign");
     let mut held = first.clone();
     held.start_raft_ordered();
-    held.raft_copy_ids = [("broker-x".to_string(), 1)].into();
+    held.raft.set_copy_ids([("broker-x".to_string(), 1)].into());
     assert_eq!(held.settle_raft_target(true), Ok(true));
     held.order_raft_target(true);
-    let held = held.raft_ordered.expect("list");
+    let held = held.raft.ordered().expect("list");
     store
         .applied_state()
         .shards
@@ -863,7 +854,8 @@ async fn a_placement_write_keeps_the_ordered_targets() {
         .records
         .get_mut(&first.key)
         .expect("record")
-        .raft_ordered = Some(held.clone());
+        .raft
+        .set_ordered(Some(held.clone()));
 
     let passed = crate::model::RaftOrdered {
         targets: Vec::new(),
@@ -871,19 +863,20 @@ async fn a_placement_write_keeps_the_ordered_targets() {
     };
     let next = store
         .put_shard_assignment(ShardAssignment {
-            raft_ordered: Some(passed),
+            raft: RaftGroupRecord::default().with_ordered(Some(passed)),
             ..assignment(0, "broker-y")
         })
         .await
         .expect("move");
-    assert_eq!(next.raft_target, None, "a set change drops the target");
-    assert_eq!(next.raft_ordered, Some(held.clone()));
+    assert_eq!(next.raft.target(), None, "a set change drops the target");
+    assert_eq!(next.raft.ordered(), Some(held));
     assert_eq!(
         store
             .get_shard_assignment(&first.key)
             .await
             .expect("read")
-            .raft_ordered,
+            .raft
+            .ordered(),
         Some(held)
     );
 }
@@ -1106,14 +1099,14 @@ async fn a_re_form_plans_offsets_from_the_answers_not_the_node_records() {
             // The leader reported offsets up to 900 committed, far past the
             // index, so offset bounds move the first offset.
             let mut shard = shard();
-            shard.raft_floor = Some(RaftFloor {
+            shard.raft.set_floor(Some(RaftFloor {
                 incarnation: 3,
                 offset_floor: 4,
                 epoch: 0,
                 index: 4,
                 term: 2,
                 next_offset: Some(900),
-            });
+            }));
             store
                 .applied_state()
                 .shards

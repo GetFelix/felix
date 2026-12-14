@@ -44,7 +44,8 @@ async fn raise(store: &MetadataStore, floors: Vec<RaftFloorReport>) -> u32 {
 async fn floor(store: &MetadataStore, key: &ShardKey) -> Option<(u64, u64)> {
     read(store, key)
         .await
-        .raft_floor
+        .raft
+        .floor()
         .map(|floor| (floor.index, floor.term))
 }
 
@@ -67,7 +68,7 @@ async fn the_floor_only_rises(store: &MetadataStore) {
     }
     // Each report carries voters from a target member. The floor does not
     // decide whose voters count, since any broker raises it (#2909).
-    let copy = read(store, &shard.key).await.raft_copy_ids["broker-x"];
+    let copy = read(store, &shard.key).await.raft.copy_ids()["broker-x"];
     let entry = |index: u64, term: u64| RaftFloorReport {
         voters: Some([("broker-x".to_string(), copy)].into()),
         ..entry(&shard, index, term)
@@ -87,12 +88,12 @@ async fn the_floor_only_rises(store: &MetadataStore) {
         );
     }
     let after = read(store, &shard.key).await;
-    assert_eq!(after.raft_floor, held.raft_floor);
-    assert_eq!(after.raft_voters.map(|voters| voters.index), Some(12));
+    assert_eq!(after.raft.floor(), held.raft.floor());
+    assert_eq!(after.raft.voters().map(|voters| voters.index), Some(12));
 
     assert_eq!(raise(store, vec![entry(15, 3)]).await, 1);
     assert_eq!(floor(store, &shard.key).await, Some((15, 3)));
-    let voters = read(store, &shard.key).await.raft_voters;
+    let voters = read(store, &shard.key).await.raft.voters().cloned();
     assert_eq!(voters.map(|voters| voters.index), Some(15));
     clear(store).await;
 }
@@ -130,7 +131,7 @@ async fn a_bad_entry_skips_only_itself(store: &MetadataStore) {
     ];
     assert_eq!(raise(store, batch).await, 1);
     assert_eq!(floor(store, &shard.key).await, Some((5, 1)));
-    assert_eq!(read(store, &hybrid.key).await.raft_floor, None);
+    assert_eq!(read(store, &hybrid.key).await.raft.floor(), None);
     assert!(store.get_shard_assignment(&missing).await.is_err());
     clear(store).await;
 }
@@ -185,8 +186,9 @@ async fn a_report_names_the_elected_broker(store: &MetadataStore) {
     let leader = || async {
         read(store, &shard.key)
             .await
-            .raft_leader
-            .map(|l| (l.node, l.term))
+            .raft
+            .leader()
+            .map(|l| (l.node.clone(), l.term))
     };
 
     report(first, 10, 2).await;

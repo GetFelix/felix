@@ -149,7 +149,8 @@ impl ControlPlane {
             .get_shard_assignment(key)
             .await
             .expect("assignment")
-            .raft_floor
+            .raft
+            .floor()
             .map(|floor| (floor.incarnation, floor.index, floor.term))
     }
 }
@@ -261,16 +262,7 @@ async fn switched(store: &MetadataStore) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target: None,
-        raft_target_counter: 0,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_ordered: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
+        raft: Default::default(),
     };
     store
         .put_shard_assignment(wanted.clone())
@@ -384,7 +376,9 @@ async fn a_refresh_marks_an_idle_group_formed() {
             .get_shard_assignment(&shard.key)
             .await
             .expect("assignment")
-            .raft_formed
+            .raft
+            .formed()
+            .copied()
     };
     assert_eq!(
         formed().await,
@@ -435,7 +429,9 @@ async fn a_floor_report_names_its_sender_the_elected_leader() {
         .get_shard_assignment(&shard.key)
         .await
         .expect("assignment")
-        .raft_leader
+        .raft
+        .leader()
+        .cloned()
         .expect("noted");
     assert_eq!((held.node.as_str(), held.term), ("broker-x", 3));
 }

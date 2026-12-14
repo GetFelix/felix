@@ -78,9 +78,9 @@ async fn a_reform_starts_the_next_epoch_once(store: &MetadataStore) {
     let held = read(store, &shard.key).await;
     assert_eq!(held, written);
     assert_eq!(held.generation, shard.generation, "written in place");
-    let bases = held.raft_bases.as_ref().expect("bases");
+    let bases = held.raft.bases().expect("bases");
     assert_eq!(bases.bases, vec![plan.base]);
-    let seed = held.raft_seed.as_ref().expect("seed");
+    let seed = held.raft.seed().expect("seed");
     assert_eq!((seed.epoch, &seed.members), (1, &plan.voters));
     // In the committed record, so a broker finds its start after a
     // metadata leader change drops the leader's plans.
@@ -175,7 +175,7 @@ async fn a_group_of_one_starts_its_next_epoch_alone_once(store: &MetadataStore) 
     let held = read(store, &shard.key).await;
     assert_eq!(held, written);
     assert!(held.started_by(&plan));
-    let seed = held.raft_seed.as_ref().expect("seed");
+    let seed = held.raft.seed().expect("seed");
     assert_eq!(
         (seed.epoch, &seed.members, &seed.starts),
         (1, &plan.voters, &plan.starts)
