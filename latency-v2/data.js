@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797207027497,
+  "lastUpdate": 1797221544554,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108702,6 +108702,72 @@ window.BENCHMARK_DATA = {
             "range": "823.93",
             "unit": "us",
             "extra": "trials: 5\nmedian: 737.00\nmean: 975.80\nstdev: 823.93\ncv: 84.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e5876e89b0db876ea495e5573a75047c1dc5a948",
+          "message": "broker: a diskless broker's caches run as memory groups (#3361) (#3828)\n\n* broker: offset-bearing requests go only through Raft (#3361)\n\nA conditional publish, commit, head trim or state read to an in-memory\nstream is refused with its \"needs a durable stream\" error before it is\ndispatched. Every other one goes to the shard's Raft group, and a broker\nwith no group for it answers from routing (not_leader, or not ready).\nThe paths for shards not on Raft (leader_write, and the non-Raft tails of\ntrim_at and state_get) are deleted: on a Raft broker nothing reached them\nbut an in-memory stream, which they refused late, and a trim on a\nstandalone broker opened the stream's memory group on the way.\n\nThe conditional-publish quota test now runs on a standalone Raft engine.\n\nSpec-Unaffected: refusal order for requests memory groups never take; Raft write and read paths unchanged.\n\n* docs: refresh what is left of the hybrid's in-memory path (#3361)\n\nThe router-less round check, the move hold and the groupless publish\nbranch are gone, and the service always builds the Raft engine, so the\n\"Hybrid code left\" cells and the feature notes said otherwise. The design's\ndeletion table now separates the done branches from the cache ones that\nwait on the logless-cache decision.\n\nSpec-Unaffected: docs only.\n\n* broker: refuse in-memory offset requests only where the shard is served (#3361)\n\nReview fixes on the offset-bearing requests change. The in-memory refusal\nis now final only on the broker that serves the shard; a cluster member\nthat does not answers not_leader from routing, because its registration\nmay predate the stream being recreated as durable. A state read on a\ndurable shard with no Raft group here is shard_unavailable (not ready),\nnot leadership_lost with an unknown outcome.\n\nTests: a durable shard with no group here refuses a state read and a\ncommit (fleet finalized) as well as the conditional publish and trim; an\nin-memory stream led elsewhere answers not_leader for all four. The\nstandalone test drops its state-read row, which passed before the change\ntoo. Each new assertion fails on the pre-change commit_ops.rs.\n\nThe changelog no longer claims the refusal comes at whichever broker gets\nthe request: the QUIC handlers redirect first.\n\nSpec-Unaffected: refusal codes for requests outside the modelled read and write paths; FelixRaftReads.tla gets a line-number fix only.\n\n* replication: a memory group can run a cache shard (#3361)\n\nA memory group opened for a cache shard keeps a CacheState beside its\nlog. Each write is stamped, appended with append_direct and applied\nunder the state's lock, so the log's order is the state's order, and it\nis admitted and answered under the lease and generation as every memory\ngroup write is. Reads check the lease and write the expire first when\nonly the clock says a value lapsed. A task expires values when they are\ndue, from next_expiry. Versions are the entry's index plus the open\ntime in microseconds, so a version from before a restart or from a\nclosed group names nothing written here.\n\nThe state is unbounded: it is never sent as a snapshot.\n\nSpec-Unaffected: a memory group has one voter and its log never leaves the process; the cache state machine and its entry encoding are unchanged\n\n* broker: run a diskless broker's caches as memory groups (#3361)\n\nA standalone broker without durable storage now serves each cache as a\nmemory group of one, fed from standalone_memory_assignments and opened\non demand by the first operation on a new cache. Deleting or replacing a\ncache closes its group at once (EngineLogs::close_cache_through), so no\nwrite to a new incarnation lands in the old group.\n\nDeleted, with what serves each now:\n- the store branches of apply_cache_local and apply_counter_op: the\n  cache's group, or a retryable not-open refusal when none is open;\n- refuse_read_on_lapse: the memory group checks the lease on every read;\n- node/cache_expiry.rs: the memory group's expiry task, and a Raft cache\n  group's leader as before;\n- EphemeralCache in node/storage.rs: MemoryGroupCaches, a store that\n  holds nothing and refuses any operation that reaches it.\n\nCounters stay refused (Fatal) on a broker without a disk: a sum any\nrestart resets is worse than none. Cache watches stay unadvertised there,\nas before. apply_cache_op and apply_cache_request lose the broker\nargument they no longer read.\n\nSpec-Unaffected: no Raft entry, apply or durability rule changes; the logless cache moves onto the existing single-voter memory group\n\n* docs: a diskless broker's caches are memory groups (#3361)\n\nper-shard-raft gains \"A cache without a disk\". The retirement and\nmemory-group design tables, the semantics, cache, how-felix-works and\nenvironment pages stop describing a separate in-memory cache store:\nexpiry deletes a value when it is due, versions come from the group's\nlog, and there is no eviction. Stale line citations re-pointed.\n\nSpec-Unaffected: documentation only\n\n* perf: cache put and get cells on a standalone broker without storage\n\nscripts/ci/standalone-cache-trial.sh starts a control plane in memory and one\nbroker with no node id and no storage directory, runs felix-loadgen's cache\nscenario, and fails unless the broker logged that its caches have no storage\nbehind them (and, for memory groups, opened one for the measured cache).\n\nperf-pr.yml runs it every round on both sides, merge-base against head, as\ntwo more rows of the comparison. gate-perf.yml takes it as the named cells\ncache-put-1k and cache-get-1k.\n\nSpec-Unaffected: CI perf harness and docs only; no broker or protocol code changes.\n\n* broker: refuse caches and counters loudly where no shard groups run (#3361)\n\nA broker served through `quic::serve` with a cache log or counters kept\nthe bare engine, so every cache and counter operation was refused as\nretryable and a client retried forever. Production cannot reach this:\ndurable storage always selects Raft in `node`, and a broker without it\nhas neither a cache log nor counters. `serve` now refuses such a broker\nup front, and an operation that reaches an engine running no groups is\nrefused as fatal. The counter tests run on a standalone Raft engine, as\nthe binary does.\n\nThe memory cache's expiry task no longer holds its group across the wait,\nand the cache's drop ends the task.\n\nSpec-Unaffected: routing refusals and a test fixture; no protocol or replication state change\n\n* replication: a memory cache's writes skip the log and walk the map once (#3361)\n\nA diskless standalone broker's cache put held the state's lock through an\nencode of the value, a MemLog append and an apply that walked the cache's\nBTreeMap four times. With 8 writers that serialized enough to lift the\nput p99 by 16% over the in-memory store.\n\n- A cache's memory group no longer appends its writes to the MemLog.\n  Nothing reads them back: no follower, snapshot, watch or restart. The\n  write's index is a counter beside the state, so versions are unchanged.\n- CacheState's put and remove look the key up once and take the old\n  value's size from the insert or remove, so a put walks the map twice,\n  not four times. A producer's floor drops answers in place instead of\n  splitting the map, which allocated a node per write.\n- A memory group keeps its metrics receiver instead of cloning it at\n  each admission.\n\nSpec-Unaffected: the cache state machine answers the same; a memory cache's writes were never read from its log.\n\n* replication: a cache put walks the map once, and a memory cache reads its clock before the lock (#3361)\n\n- An unlayered put far under the bound checks its condition and writes\n  through one BTreeMap entry, so it walks the map once. Near the bound,\n  or layered under a snapshot cut, it takes the general path, which\n  answers the same.\n- A memory cache's write reads the clock before taking the state's lock\n  and commits one command without building a Vec. The stamp is still\n  held up to the state's time, so stamps never go back.\n\nSpec-Unaffected: the cache state machine answers the same; only how many times it looks a key up changes.\n\n* replication: a memory cache spreads its keys over 16 locked states (#3361)\n\nWith one lock for the whole cache, concurrent puts queued behind each\nother's apply, which is what lifted the put p99 over the in-memory store.\nA memory cache now holds 16 CacheStates, picked by a hash of the key, each\nunder its own lock. A key's operations all go to one state; indexes come\nfrom one counter, taken under the state's lock, so each state applies its\nown in order and versions stay unique and rising per key.\n\nThe expiry task walks every state, and a put that expires sooner lowers\nthe wake time with an atomic min, so puts in different states cannot\nraise it again. A test puts values in many states behind a long-lived one\nand checks they all expire; it fails if the task reads one state only or\na put does not wake it.\n\nSpec-Unaffected: a memory cache has one member and no log; a key's answers are those of one CacheState as before.",
+          "timestamp": "2026-12-14T04:04:21Z",
+          "tree_id": "786cd8016772263e0dfa61047e53f7cccdd59db9",
+          "url": "https://github.com/GetFelix/felix/commit/e5876e89b0db876ea495e5573a75047c1dc5a948"
+        },
+        "date": 1797221525412,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 92.20\nstdev: 0.45\ncv: 0.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 129,
+            "range": "2.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 129.00\nmean: 128.20\nstdev: 2.59\ncv: 2.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 464,
+            "range": "218.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 464.00\nmean: 393.60\nstdev: 218.84\ncv: 55.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 124.20\nstdev: 0.45\ncv: 0.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 256,
+            "range": "6.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 256.00\nmean: 257.00\nstdev: 6.52\ncv: 2.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 448,
+            "range": "963.81",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 448.00\nmean: 856.20\nstdev: 963.81\ncv: 112.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
