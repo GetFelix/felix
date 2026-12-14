@@ -1,6 +1,7 @@
 //! The group's identity through the apply loop: first record wins, and it
 //! rides snapshots, restores and imports.
 use super::*;
+use crate::store::MetadataStore;
 use crate::store::identity::ClusterIdentity;
 
 fn record(group_id: &str, shard_engine: &str) -> MetaCommand {
@@ -134,13 +135,17 @@ async fn an_exported_state_carries_the_identity() {
     let machine = machine();
     answer(&machine, record("g-1", "raft")).await;
     let exported = machine.store().export_state().await;
-    let restored = InMemoryStore::new(StoreConfig {
+    let restored = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
-    restored.import_state(exported).await.expect("import");
+    restored
+        .applied_state()
+        .import_state(exported)
+        .await
+        .expect("import");
     assert_eq!(
-        restored.recorded_identity().await,
+        restored.applied_state().recorded_identity().await,
         Some(identity("g-1", "raft"))
     );
 }

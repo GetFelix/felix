@@ -1,16 +1,17 @@
 //! Batch creates every backend must satisfy: all of a batch, or none of it.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::model::{
     Cache, CacheKey, ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, Stream,
     StreamKey, StreamKind, Tenant,
 };
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
 const TENANT: &str = "batch-t";
 const NAMESPACE: &str = "room";
 
-pub(crate) async fn run_resources_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_resources_contract(store: Arc<MetadataStore>) {
     store
         .create_tenant(Tenant {
             tenant_id: TENANT.to_string(),
@@ -34,7 +35,7 @@ pub(crate) async fn run_resources_contract(store: Arc<dyn ControlPlaneStore>) {
 
 /// A batch racing single creates of one of its names: whichever wins, the
 /// batch's other items exist together or not at all.
-pub(crate) async fn run_resources_race_contract(store: Arc<dyn ControlPlaneStore>, rounds: usize) {
+pub(crate) async fn run_resources_race_contract(store: Arc<MetadataStore>, rounds: usize) {
     for round in 0..rounds {
         let names = [
             format!("race{round}a"),
@@ -76,7 +77,7 @@ pub(crate) async fn run_resources_race_contract(store: Arc<dyn ControlPlaneStore
     }
 }
 
-async fn creates_every_item_with_a_change_each(store: &dyn ControlPlaneStore) {
+async fn creates_every_item_with_a_change_each(store: &MetadataStore) {
     let streams_before = store.stream_snapshot().await.unwrap().next_seq;
     let caches_before = store.cache_snapshot().await.unwrap().next_seq;
     store
@@ -121,7 +122,7 @@ async fn creates_every_item_with_a_change_each(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn an_existing_item_fails_the_whole_batch(store: &dyn ControlPlaneStore) {
+async fn an_existing_item_fails_the_whole_batch(store: &MetadataStore) {
     store.create_cache(cache("taken")).await.expect("cache");
     let err = store
         .create_resources(
@@ -142,7 +143,7 @@ async fn an_existing_item_fails_the_whole_batch(store: &dyn ControlPlaneStore) {
     assert!(!exists(store, "left-out-3").await);
 }
 
-async fn a_name_given_twice_fails_the_whole_batch(store: &dyn ControlPlaneStore) {
+async fn a_name_given_twice_fails_the_whole_batch(store: &MetadataStore) {
     let err = store
         .create_resources(
             vec![stream("twice"), stream("once"), stream("twice")],
@@ -155,7 +156,7 @@ async fn a_name_given_twice_fails_the_whole_batch(store: &dyn ControlPlaneStore)
     assert!(!exists(store, "once").await);
 }
 
-async fn a_missing_namespace_fails_the_whole_batch(store: &dyn ControlPlaneStore) {
+async fn a_missing_namespace_fails_the_whole_batch(store: &MetadataStore) {
     let mut elsewhere = cache("orphan");
     elsewhere.namespace = "missing".to_string();
     let err = store
@@ -166,7 +167,7 @@ async fn a_missing_namespace_fails_the_whole_batch(store: &dyn ControlPlaneStore
     assert!(!exists(store, "homed").await);
 }
 
-async fn exists(store: &dyn ControlPlaneStore, name: &str) -> bool {
+async fn exists(store: &MetadataStore, name: &str) -> bool {
     store.get_stream(&stream_key(name)).await.is_ok()
 }
 

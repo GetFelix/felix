@@ -1,6 +1,7 @@
 //! An abandon's epoch write, as every backend must keep it: one compare and
 //! swap that checks the store's own dead set (`docs/per-shard-raft.md`,
 //! "Abandoning a lost group").
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use felix_storage::raft_copy::DEFAULT_OFFSET_GAP;
@@ -9,10 +10,10 @@ use super::nodes::node;
 use super::shards::{assignment, clear, key, on_streams_of_its_own};
 use super::switch::read;
 use crate::model::{AbandonEpochStart, NodeLifecycle, ShardState};
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
-pub(crate) async fn run_abandon_epoch_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_abandon_epoch_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     on_streams_of_its_own(store, async {
         an_abandon_waits_for_the_stores_own_dead_set(store).await;
     })
@@ -21,7 +22,7 @@ pub(crate) async fn run_abandon_epoch_contract(store: Arc<dyn ControlPlaneStore>
 
 /// The write is refused while the store holds the placed broker as not
 /// dead, whatever the operator read before asking, and lands once it does.
-async fn an_abandon_waits_for_the_stores_own_dead_set(store: &dyn ControlPlaneStore) {
+async fn an_abandon_waits_for_the_stores_own_dead_set(store: &MetadataStore) {
     clear(store).await;
     let mut lost = node("abandon-a", 7611);
     lost.status.storage_id = Some("a".repeat(32));

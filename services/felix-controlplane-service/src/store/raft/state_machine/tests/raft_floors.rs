@@ -1,6 +1,7 @@
 //! A Raft shard's offset floor through the log: a member built from a
 //! snapshot, and a restore from an export, hold the same floor.
 use super::*;
+use crate::store::MetadataStore;
 use crate::store::contract::raft_floors::entry;
 use crate::store::contract::raft_targets::switched;
 use crate::store::contract::shards::on_streams_of_its_own;
@@ -29,7 +30,7 @@ fn raise(shard: &crate::model::ShardAssignment, index: u64) -> MetaCommand {
 #[tokio::test]
 async fn a_snapshot_carries_the_floor() {
     let original = machine();
-    let store: &dyn ControlPlaneStore = original.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(original.store()));
     on_streams_of_its_own(store, async {
         let shard = switched(store).await;
         original.dispatch(raise(&shard, 7)).await.expect("floor");
@@ -48,15 +49,15 @@ async fn a_snapshot_carries_the_floor() {
 #[tokio::test]
 async fn an_export_and_import_carry_the_floor() {
     let machine = machine();
-    let store: &dyn ControlPlaneStore = machine.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(machine.store()));
     on_streams_of_its_own(store, async {
         let shard = switched(store).await;
         machine.dispatch(raise(&shard, 9)).await.expect("floor");
-        let backup =
-            crate::store::export::export_state_from(machine.store().as_ref()
-                as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync))
-            .await
-            .expect("export");
+        let backup = crate::store::export::export_state_from(&MetadataStore::standalone(
+            Arc::clone(machine.store()),
+        ))
+        .await
+        .expect("export");
         // Through JSON, as an export file goes.
         let backup =
             serde_json::from_slice(&serde_json::to_vec(&backup).expect("encode")).expect("decode");

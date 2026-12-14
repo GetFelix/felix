@@ -1,5 +1,6 @@
 //! The seal routes: who may order, report and give up a seal, and what each
 //! answers.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -7,8 +8,7 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 use crate::model::{ShardAssignment, ShardState};
-use crate::store::ControlPlaneStore;
-use crate::store::memory::InMemoryStore;
+
 use crate::test_support::{app_state_ready, one_shard_cluster, shard_zero, token};
 
 const COPY_X: &str = "000102030405060708090a0b0c0d0e0f";
@@ -16,7 +16,7 @@ const COPY_Y: &str = "101112131415161718191a1b1c1d1e1f";
 const SEAL: &str = "/v1/placement/seal/t1/ns/orders/0";
 
 /// `t1/ns/orders` shard 0, active on broker-x with broker-y as its replica.
-async fn active(store: &InMemoryStore) -> ShardAssignment {
+async fn active(store: &MetadataStore) -> ShardAssignment {
     let mut assignment = ShardAssignment {
         key: shard_zero(),
         leader: "broker-x".to_string(),
@@ -59,7 +59,7 @@ async fn active(store: &InMemoryStore) -> ShardAssignment {
 }
 
 /// Every broker reports the Raft engine and the fleet finalizes it.
-async fn finalize_shard_raft(store: &InMemoryStore) {
+async fn finalize_shard_raft(store: &MetadataStore) {
     let feature = felix_common::fleet::SHARD_RAFT.name();
     for mut node in store.list_nodes().await.expect("nodes") {
         node.status.features.insert(feature.to_string());
@@ -72,7 +72,7 @@ async fn finalize_shard_raft(store: &InMemoryStore) {
 }
 
 async fn post(
-    store: &Arc<InMemoryStore>,
+    store: &Arc<MetadataStore>,
     keys: &crate::auth::felix_token::TenantSigningKeys,
     uri: &str,
     body: serde_json::Value,
@@ -114,7 +114,7 @@ fn report(generation: u64) -> serde_json::Value {
     })
 }
 
-async fn read(store: &InMemoryStore) -> ShardAssignment {
+async fn read(store: &MetadataStore) -> ShardAssignment {
     store
         .get_shard_assignment(&shard_zero())
         .await
@@ -123,7 +123,7 @@ async fn read(store: &InMemoryStore) -> ShardAssignment {
 
 /// Ordered through the route, so the test also covers what it answers.
 async fn sealed(
-    store: &Arc<InMemoryStore>,
+    store: &Arc<MetadataStore>,
     keys: &crate::auth::felix_token::TenantSigningKeys,
 ) -> u64 {
     active(store).await;

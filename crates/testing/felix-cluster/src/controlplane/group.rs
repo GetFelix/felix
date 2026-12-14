@@ -23,12 +23,10 @@ use felix_controlplane_service::model::Tenant;
 use felix_controlplane_service::raft::{
     AppStateMachine, LeadershipGate, NodeId, PeerSecurity, RaftHandle, RaftSettings,
 };
+use felix_controlplane_service::store::MetadataStore;
 use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::raft::RaftStore;
 use felix_controlplane_service::store::raft::state_machine::MetadataStateMachine;
-use felix_controlplane_service::store::{
-    ControlPlaneAuthStore, ControlPlaneStore, StoreConfig, StoreError,
-};
+use felix_controlplane_service::store::{StoreConfig, StoreError};
 use tokio_util::sync::CancellationToken;
 
 use crate::ports;
@@ -38,7 +36,18 @@ pub(crate) const MEMBERS: usize = 3;
 
 /// The live members, by member: API address, the token that cuts its
 /// connections, its store and its Raft handle.
-type Live = Arc<Mutex<Vec<Option<(SocketAddr, CancellationToken, Arc<RaftStore>, RaftHandle)>>>>;
+type Live = Arc<
+    Mutex<
+        Vec<
+            Option<(
+                SocketAddr,
+                CancellationToken,
+                Arc<MetadataStore>,
+                RaftHandle,
+            )>,
+        >,
+    >,
+>;
 
 /// A forwarded address that can be cut: while closed it takes no traffic,
 /// and closing it drops the connections already through.
@@ -124,7 +133,7 @@ async fn bind(
 
 struct Running {
     handle: RaftHandle,
-    store: Arc<RaftStore>,
+    store: Arc<MetadataStore>,
     /// Cancelled when the member is killed: cuts the connections the front
     /// forwards to it and stops its background loops.
     stop: CancellationToken,
@@ -313,7 +322,7 @@ impl Group {
     /// the leader's when one is up, because a follower's copy can lag. It
     /// changes as members are killed and restarted, so a caller asks again
     /// each time rather than holding one.
-    pub(super) fn live_store(&self) -> Option<Arc<RaftStore>> {
+    pub(super) fn live_store(&self) -> Option<Arc<MetadataStore>> {
         // A cut-off member still believes it leads until it notices, and its
         // reads are stale and its writes cannot commit.
         let isolated = *self.isolated.lock().expect("isolated lock");
@@ -387,10 +396,15 @@ impl Group {
                         Err(err) => return Err(err),
                     }
                 };
-                let store = Arc::new(RaftStore::new(handle.clone(), machine));
+                let store = Arc::new(MetadataStore::raft(handle.clone(), machine));
                 let stop = CancellationToken::new();
                 let mut tasks = Vec::new();
-                tasks.push(store.spawn_identity_recorder(setup.engine.clone(), stop.clone()));
+                tasks.push(
+                    store
+                        .group()
+                        .expect("a member store")
+                        .spawn_identity_recorder(setup.engine.clone(), stop.clone()),
+                );
 
                 let peers = bind(peer, held_peer).await.context("bind peer listener")?;
                 let router = handle.rpc_router();
@@ -409,7 +423,7 @@ impl Group {
                         tiered_storage: false,
                         bridges: false,
                     },
-                    store: Arc::clone(&store) as Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+                    store: Arc::clone(&store),
                     oidc_validator:
                         felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
                     bootstrap_enabled: false,
@@ -436,7 +450,7 @@ impl Group {
                 let gate = LeadershipGate::Leader(handle.clone());
                 tasks.push(
                     felix_controlplane_service::cluster::membership::spawn_expiry_sweep(
-                        Arc::clone(&store) as Arc<dyn ControlPlaneStore + Send + Sync>,
+                        Arc::clone(&store),
                         setup.liveness.clone(),
                         gate.clone(),
                         stop.clone(),
@@ -768,7 +782,7 @@ struct State {
 }
 
 impl State {
-    async fn read(store: &RaftStore) -> Result<Self> {
+    async fn read(store: &MetadataStore) -> Result<Self> {
         fn line(kind: &str, item: &impl serde::Serialize) -> String {
             format!(
                 "{kind} {}",
@@ -828,14 +842,14 @@ impl State {
 
 fn spawn_placement(
     setup: &Setup,
-    store: &Arc<RaftStore>,
+    store: &Arc<MetadataStore>,
     gate: LeadershipGate,
     interval: Duration,
     stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let _enter = setup.runtime.enter();
     felix_controlplane_service::cluster::placement::spawn_reconciler(
-        Arc::clone(store) as Arc<dyn ControlPlaneStore + Send + Sync>,
+        Arc::clone(store),
         setup.liveness.clone(),
         felix_controlplane_service::cluster::placement::MovePolicy {
             settle_millis: None,

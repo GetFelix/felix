@@ -5,6 +5,7 @@
 //! against what this suite created. Only the suite's own names are compared
 //! in order: the order of arbitrary names is the backend's business, but
 //! plain lowercase ones sort alike everywhere.
+use crate::store::MetadataStore;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use crate::model::{
     Cache, ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, ShardAssignment,
     ShardKey, ShardKind, ShardState, Stream, StreamKind, Tenant,
 };
-use crate::store::{ControlPlaneAuthStore, Page, PageRequest, StoreResult};
+use crate::store::{Page, PageRequest, StoreResult};
 
 const TENANT: &str = "pagetenant";
 const NAMESPACE: &str = "pagens";
@@ -29,7 +30,7 @@ const NODES: [&str; 5] = [
 /// between two keys that differ only in kind.
 const SHARED_NAME: &str = "pageshared";
 
-pub(crate) async fn run_pagination_contract(store: Arc<dyn ControlPlaneAuthStore>) {
+pub(crate) async fn run_pagination_contract(store: Arc<MetadataStore>) {
     let store = store.as_ref();
     seed(store).await;
 
@@ -151,7 +152,7 @@ fn assignment(kind: ShardKind, shard: u32, leader: &str) -> ShardAssignment {
     }
 }
 
-async fn seed(store: &dyn ControlPlaneAuthStore) {
+async fn seed(store: &MetadataStore) {
     store
         .create_tenant(Tenant {
             tenant_id: TENANT.to_string(),
@@ -207,7 +208,7 @@ async fn seed(store: &dyn ControlPlaneAuthStore) {
     }
 }
 
-async fn tenants_page_to_the_same_set(store: &dyn ControlPlaneAuthStore) {
+async fn tenants_page_to_the_same_set(store: &MetadataStore) {
     let expected: BTreeSet<String> = store
         .list_tenants()
         .await
@@ -227,7 +228,7 @@ async fn tenants_page_to_the_same_set(store: &dyn ControlPlaneAuthStore) {
     }
 }
 
-async fn namespaces_page_in_order_and_end_on_a_full_page(store: &dyn ControlPlaneAuthStore) {
+async fn namespaces_page_in_order_and_end_on_a_full_page(store: &MetadataStore) {
     // Four namespaces at two per page: the second page is full and last, and
     // must say so rather than send the caller to an empty third.
     let first = store
@@ -264,9 +265,7 @@ async fn namespaces_page_in_order_and_end_on_a_full_page(store: &dyn ControlPlan
 
 /// The reason for keyset over offset: a create that sorts before the cursor
 /// does not shift the rest of the listing under the caller.
-async fn a_write_behind_the_cursor_is_neither_repeated_nor_returned(
-    store: &dyn ControlPlaneAuthStore,
-) {
+async fn a_write_behind_the_cursor_is_neither_repeated_nor_returned(store: &MetadataStore) {
     let first = store
         .list_streams_page(TENANT, NAMESPACE, PageRequest::first(2))
         .await
@@ -292,7 +291,7 @@ async fn a_write_behind_the_cursor_is_neither_repeated_nor_returned(
     assert_eq!(rest, ["pagesd", "pagese", "pagesf", SHARED_NAME]);
 }
 
-async fn caches_page_in_order(store: &dyn ControlPlaneAuthStore) {
+async fn caches_page_in_order(store: &MetadataStore) {
     let paged = drain(
         3,
         |c: &Cache| c.cache.clone(),
@@ -303,7 +302,7 @@ async fn caches_page_in_order(store: &dyn ControlPlaneAuthStore) {
     assert_eq!(names, ["pagecb", "pagecc", "pagecd", SHARED_NAME]);
 }
 
-async fn nodes_page_to_the_same_set(store: &dyn ControlPlaneAuthStore) {
+async fn nodes_page_to_the_same_set(store: &MetadataStore) {
     let expected: BTreeSet<String> = store
         .list_nodes()
         .await
@@ -322,7 +321,7 @@ async fn nodes_page_to_the_same_set(store: &dyn ControlPlaneAuthStore) {
     assert_eq!(no_repeats(&keys), expected);
 }
 
-async fn shard_assignments_page_to_the_same_set(store: &dyn ControlPlaneAuthStore) {
+async fn shard_assignments_page_to_the_same_set(store: &MetadataStore) {
     let expected: BTreeSet<_> = store
         .list_shard_assignments()
         .await
@@ -363,7 +362,7 @@ async fn shard_assignments_page_to_the_same_set(store: &dyn ControlPlaneAuthStor
     assert_eq!(no_repeats(&keys), expected);
 }
 
-async fn rbac_rules_page_to_the_same_set(store: &dyn ControlPlaneAuthStore) {
+async fn rbac_rules_page_to_the_same_set(store: &MetadataStore) {
     for (subject, object, action) in [
         ("role:a", "stream:pagetenant/pagens/x", "stream.publish"),
         ("role:a", "stream:pagetenant/pagens/x", "stream.subscribe"),
@@ -428,7 +427,7 @@ async fn rbac_rules_page_to_the_same_set(store: &dyn ControlPlaneAuthStore) {
 }
 
 /// Leave the global listings as they were, for whichever contract runs next.
-async fn cleanup(store: &dyn ControlPlaneAuthStore) {
+async fn cleanup(store: &MetadataStore) {
     for assignment in store.list_shard_assignments().await.unwrap() {
         if assignment.key.tenant_id == TENANT {
             store

@@ -38,7 +38,7 @@ use felix_controlplane_service::config::{DEFAULT_CHANGES_LIMIT, DEFAULT_CHANGE_R
 use felix_controlplane_service::model::{
     ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, StreamKind,
 };
-use felix_controlplane_service::store::{memory::InMemoryStore, ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use felix_storage::EphemeralCache;
 use felix_transport::{QuicServer, TransportConfig};
 use felix_wire::AckMode;
@@ -338,15 +338,15 @@ struct IdpState {
     issuer: String,
 }
 
-fn open_store() -> Arc<InMemoryStore> {
-    Arc::new(InMemoryStore::new(StoreConfig {
+fn open_store() -> Arc<MetadataStore> {
+    Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(DEFAULT_CHANGE_RETENTION_MAX_ROWS),
     }))
 }
 
 /// Starts the control plane HTTP server on a random local port.
-async fn spawn_controlplane(store: Arc<InMemoryStore>) -> Result<(SocketAddr, JoinHandle<()>)> {
+async fn spawn_controlplane(store: Arc<MetadataStore>) -> Result<(SocketAddr, JoinHandle<()>)> {
     let state = AppState {
         region: felix_controlplane_service::api::types::Region {
             region_id: "local".to_string(),

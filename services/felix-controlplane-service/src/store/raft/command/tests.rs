@@ -329,10 +329,11 @@ async fn an_import_raises_the_incarnation_from_level_35() {
     assert!(settled(restored - 1).get("lose_ordered").is_none());
     assert_eq!(settled(restored)["lose_ordered"], true);
 
-    let mut state = crate::store::memory::InMemoryStore::new(crate::store::StoreConfig {
+    let mut state = crate::store::MetadataStore::in_memory(crate::store::StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     })
+    .applied_state()
     .export_state()
     .await;
     state.placement_incarnation = 3;

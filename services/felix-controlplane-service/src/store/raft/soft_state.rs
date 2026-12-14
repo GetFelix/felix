@@ -19,6 +19,7 @@
 //!
 //! The design is in `docs/metadata-raft-design.md` ("Liveness is leader
 //! soft state").
+use crate::store::memory::InMemoryStore;
 use felix_common::random::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -33,7 +34,6 @@ use crate::store::raft::command::{
     decode_result, encode_command, encode_result,
 };
 use crate::store::raft::state_machine::MetadataStateMachine;
-use crate::store::{AuthStore, ControlPlaneStore};
 
 /// How long a heartbeat waits for a quorum to confirm this member still
 /// leads. Short: a broker retries, and one stuck here holds nothing.
@@ -307,7 +307,7 @@ impl SoftState {
             }
             LeaderRequest::Reform { request } => {
                 let plans = self.reform_plans(term);
-                let store: &dyn ControlPlaneStore = self.machine.store().as_ref();
+                let store: &InMemoryStore = self.machine.store().as_ref();
                 let reply = crate::store::reform::answer(&plans, store, request).await;
                 // Answered from a term that has ended: let the asker find
                 // the leader whose plans these are not.

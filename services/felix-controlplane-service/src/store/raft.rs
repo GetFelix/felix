@@ -1,27 +1,25 @@
-//! The Raft-backed store: writes are proposed to the metadata group, reads
-//! come from the applied state.
+//! The Raft adapter for the write seam: commands are proposed to the metadata
+//! group, and reads come from the applied state.
 //!
-//! Reads are served straight from the local applied state — the same
-//! `InMemoryStore` the state machine applies into — because the broker
-//! contract (pull-based snapshots and change feeds, resnapshot signals) is
-//! eventually consistent by design; a follower's answer is at worst one
-//! poll stale, which is the normal case brokers already handle. Writes are
-//! proposed through the Raft seam: encoded as commands, committed on a
-//! majority, applied everywhere, with the response decoded back into the
-//! store vocabulary. A write sent to a follower forwards to the leader
-//! inside the seam; callers cannot tell which instance they hit — the same
-//! promise the HTTP API makes behind a load balancer.
+//! The applied state is the `InMemoryStore` the state machine applies into.
+//! The broker contract (pull-based snapshots and change feeds, resnapshot
+//! signals) is eventually consistent by design, so a follower's answer is at
+//! worst one poll stale, which brokers already handle. Writes are encoded as
+//! commands, committed on a majority, applied everywhere, and the response is
+//! decoded back into the store vocabulary. A write sent to a follower forwards
+//! to the leader inside the seam; callers cannot tell which instance they hit,
+//! the same promise the HTTP API makes behind a load balancer.
 //!
 //! Heartbeats, expiry and the placement lease are the exception: they are
 //! the leader's soft state (`soft_state`), asked of the leader rather than
 //! proposed, and only their consequences reach the log.
 //!
 //! Nothing in this file interprets a command. It is a typed shim between
-//! two vocabularies that must not drift: the store traits on one side, the
+//! two vocabularies that must not drift: the store on one side, the
 //! versioned command set on the other.
 pub mod command;
 mod identity;
-mod soft_state;
+pub(crate) mod soft_state;
 pub mod state_machine;
 mod target_history;
 
@@ -29,15 +27,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
-use crate::auth::idp_registry::IdpIssuerConfig;
-use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
-use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
-use crate::model::{
-    Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodeLifecycle, NodePatchRequest, ShardAssignment, ShardAssignmentChange,
-    ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
-};
+use crate::model::Node;
 use crate::raft::{AskLeaderError, RaftHandle};
 
 /// The metadata level whose members store a stream's incarnation.
@@ -215,50 +205,31 @@ use crate::store::raft::command::{
 };
 use crate::store::raft::soft_state::{LeaderRequest, SoftState};
 use crate::store::raft::state_machine::MetadataStateMachine;
-use crate::store::writes;
-use crate::store::{
-    AssignmentWrite, AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, PlacementLease,
-    Snapshot, StoreError, StoreResult, TenantAuthSeed,
-};
+use crate::store::{ImportOutcome, StoreError, StoreResult};
 
-pub struct RaftStore {
+/// The metadata group as a [`Propose`] port: this member's handle to it, and
+/// the applied state it serves reads from.
+pub struct RaftGroup {
     handle: RaftHandle,
     machine: Arc<MetadataStateMachine>,
     soft: Arc<SoftState>,
-    /// Heartbeats carry a root sequence every time, so a group that keeps
-    /// none is logged once per level.
-    root_sequence_unkept: OncePerLevel,
-}
-
-/// Whether a condition seen on every request has already been logged at
-/// this metadata level.
-#[derive(Debug, Default)]
-struct OncePerLevel(std::sync::atomic::AtomicU32);
-
-impl OncePerLevel {
-    /// True the first time it is called at `level`, and again after a call
-    /// at another level.
-    fn first_at(&self, level: u16) -> bool {
-        let marked = u32::from(level) + 1;
-        self.0.swap(marked, std::sync::atomic::Ordering::Relaxed) != marked
-    }
 }
 
 #[async_trait]
-impl Propose for RaftStore {
+impl Propose for RaftGroup {
     async fn group_level(&self) -> StoreResult<u16> {
-        RaftStore::group_level(self).await
+        RaftGroup::group_level(self).await
     }
     async fn propose(&self, command: MetaCommand) -> StoreResult<MetaResponse> {
-        RaftStore::propose(self, command).await
+        RaftGroup::propose(self, command).await
     }
     async fn propose_at(&self, level: u16, command: MetaCommand) -> StoreResult<MetaResponse> {
-        RaftStore::propose_at(self, level, command).await
+        RaftGroup::propose_at(self, level, command).await
     }
     async fn needs_identity(&self, level: u16) -> StoreResult<bool> {
-        RaftStore::needs_identity(self, level).await
+        RaftGroup::needs_identity(self, level).await
     }
-    fn stamps_incarnations(&self) -> bool {
+    fn in_group(&self) -> bool {
         true
     }
     async fn cluster_version(&self) -> u16 {
@@ -268,11 +239,86 @@ impl Propose for RaftStore {
         self.handle.cluster_version_if_known().await
     }
     async fn joint_fence(&self) -> StoreResult<bool> {
-        RaftStore::joint_fence(self).await
+        RaftGroup::joint_fence(self).await
+    }
+    async fn ask_leader(&self, request: LeaderRequest) -> StoreResult<Option<MetaResponse>> {
+        RaftGroup::ask_leader(self, request).await
+    }
+    fn overlay(&self, node: Node) -> Node {
+        self.soft.overlay(node)
+    }
+    /// Ready when this member can serve: a leader is known, this member is
+    /// applying what its log holds, and a leader answers only while a quorum
+    /// has recently acknowledged it. All from local metrics; a probe must
+    /// never cost a consensus round trip.
+    async fn health(&self) -> StoreResult<()> {
+        self.handle
+            .readiness()
+            .map_err(|reason| StoreError::Unexpected(anyhow::anyhow!(reason)))
+    }
+    fn is_durable(&self) -> bool {
+        true
+    }
+    fn backend_name(&self) -> &'static str {
+        "raft"
+    }
+    async fn group_identity(&self) -> StoreResult<crate::store::identity::GroupIdentity> {
+        self.identity().await
+    }
+    /// Written as leader of the term this member leads when asked, or not at
+    /// all. Never forwarded: the peer `propose` route refuses an import, so
+    /// no member relays one. A leader change mid-import answers 503: the next
+    /// leader may still commit the entry, so read before retrying.
+    async fn import_state(
+        &self,
+        state: crate::store::export::ExportedState,
+        overwrite: bool,
+    ) -> StoreResult<ImportOutcome> {
+        let not_leader = || ImportOutcome::NotLeader {
+            leader: self.handle.known_leader().0,
+        };
+        let term = self.handle.current_term();
+        if !self.handle.is_leader() {
+            return Ok(not_leader());
+        }
+        // The level fields are settled on the leader as it appends
+        // (`settle_for_level`), whatever is sent here.
+        let command = MetaCommand::ImportState {
+            state: Box::new(state),
+            overwrite,
+            mark_unplaced: false,
+            raise_incarnation: false,
+            lose_ordered: false,
+        };
+        match self
+            .handle
+            .write_as_leader_of(term, encode_command(&command))
+            .await
+            .map_err(StoreError::Unexpected)?
+        {
+            None => Ok(not_leader()),
+            Some(bytes) => {
+                let result = decode_result(&bytes).map_err(StoreError::from)?;
+                result.map_err(StoreError::from)?;
+                Ok(ImportOutcome::Imported)
+            }
+        }
+    }
+    async fn waive_lost(
+        &self,
+        members: std::collections::BTreeSet<u64>,
+        reason: String,
+    ) -> StoreResult<()> {
+        self.handle
+            .waive_lost(members, reason)
+            .map_err(StoreError::Conflict)
+    }
+    fn jti_floor(&self) -> i64 {
+        i64::MIN
     }
 }
 
-impl RaftStore {
+impl RaftGroup {
     /// Also registers this member's leader service with `handle`, so build
     /// one store per handle.
     pub fn new(handle: RaftHandle, machine: Arc<MetadataStateMachine>) -> Self {
@@ -281,17 +327,26 @@ impl RaftStore {
             handle,
             machine,
             soft,
-            root_sequence_unkept: OncePerLevel::default(),
         }
     }
 
-    /// The applied state, once this member has caught up after a restart
+    /// Whether this member has caught up after a restart
     /// ([`RaftHandle::caught_up`]): unavailable beats stale.
-    fn local(&self) -> StoreResult<&InMemoryStore> {
+    pub(crate) fn caught_up(&self) -> StoreResult<()> {
         self.handle
             .caught_up()
-            .map_err(|reason| StoreError::Unexpected(crate::raft::Replaying(reason).into()))?;
+            .map_err(|reason| StoreError::Unexpected(crate::raft::Replaying(reason).into()))
+    }
+
+    /// The applied state, once this member has caught up.
+    fn local(&self) -> StoreResult<&InMemoryStore> {
+        self.caught_up()?;
         Ok(self.machine.store())
+    }
+
+    /// The state machine this member applies into.
+    pub(crate) fn machine(&self) -> Arc<MetadataStateMachine> {
+        Arc::clone(&self.machine)
     }
 
     /// The metadata level the group can apply, for gating what is proposed.
@@ -427,1159 +482,6 @@ impl RaftStore {
             },
             Err(AskLeaderError::Unsupported) => Ok(None),
             Err(AskLeaderError::Failed(err)) => Err(StoreError::Unexpected(err)),
-        }
-    }
-}
-
-/// The fences a leader answered with. A leader that predates the request
-/// leads a group below level 57, whose deletes were proposed without a fence,
-/// so there is none. At 57 or above no answer is refused: read locally, a
-/// lagging member would answer a delete it has not applied as done.
-fn fences_from(
-    answer: Option<MetaResponse>,
-    level: u16,
-) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
-    match answer {
-        Some(MetaResponse::DeleteFences { fences }) => Ok(fences),
-        Some(_) => Err(unexpected_shape("delete fences")),
-        None if level < STREAM_FENCE_LEVEL => Ok(Vec::new()),
-        None => Err(StoreError::Unexpected(anyhow::anyhow!(
-            "the metadata leader did not read the delete fences"
-        ))),
-    }
-}
-
-#[async_trait]
-impl ControlPlaneStore for RaftStore {
-    async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
-        self.local()?.list_tenants().await
-    }
-
-    async fn list_tenants_page(&self, page: PageRequest<String>) -> StoreResult<Page<Tenant>> {
-        self.local()?.list_tenants_page(page).await
-    }
-
-    async fn create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
-        writes::create_tenant(self, tenant).await
-    }
-
-    async fn delete_tenant(&self, tenant_id: &str) -> StoreResult<()> {
-        writes::delete_tenant(self, tenant_id).await
-    }
-
-    async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
-        self.local()?.tenant_snapshot().await
-    }
-
-    async fn tenant_changes(&self, since: u64) -> StoreResult<ChangeSet<TenantChange>> {
-        self.local()?.tenant_changes(since).await
-    }
-
-    async fn list_namespaces(&self, tenant_id: &str) -> StoreResult<Vec<Namespace>> {
-        self.local()?.list_namespaces(tenant_id).await
-    }
-
-    async fn list_namespaces_page(
-        &self,
-        tenant_id: &str,
-        page: PageRequest<String>,
-    ) -> StoreResult<Page<Namespace>> {
-        self.local()?.list_namespaces_page(tenant_id, page).await
-    }
-
-    async fn create_namespace(&self, namespace: Namespace) -> StoreResult<Namespace> {
-        writes::create_namespace(self, namespace).await
-    }
-
-    async fn delete_namespace(&self, key: &NamespaceKey) -> StoreResult<()> {
-        writes::delete_namespace(self, key).await
-    }
-
-    async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {
-        self.local()?.namespace_snapshot().await
-    }
-
-    async fn namespace_changes(&self, since: u64) -> StoreResult<ChangeSet<NamespaceChange>> {
-        self.local()?.namespace_changes(since).await
-    }
-
-    async fn list_streams(&self, tenant_id: &str, namespace: &str) -> StoreResult<Vec<Stream>> {
-        self.local()?.list_streams(tenant_id, namespace).await
-    }
-
-    async fn list_streams_page(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        page: PageRequest<String>,
-    ) -> StoreResult<Page<Stream>> {
-        self.local()?
-            .list_streams_page(tenant_id, namespace, page)
-            .await
-    }
-
-    async fn get_stream(&self, key: &StreamKey) -> StoreResult<Stream> {
-        self.local()?.get_stream(key).await
-    }
-
-    async fn create_stream(&self, stream: Stream) -> StoreResult<Stream> {
-        writes::create_stream(self, stream).await
-    }
-
-    async fn patch_stream(
-        &self,
-        key: &StreamKey,
-        patch: StreamPatchRequest,
-    ) -> StoreResult<Stream> {
-        writes::patch_stream(self, key, patch).await
-    }
-
-    async fn delete_stream(&self, key: &StreamKey) -> StoreResult<()> {
-        writes::delete_stream(self, key).await
-    }
-
-    async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
-        self.local()?.stream_snapshot().await
-    }
-
-    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
-        self.local()?.stream_delete_fences().await
-    }
-
-    async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
-        let answer = self.ask_leader(LeaderRequest::DeleteFences).await?;
-        let level = match answer {
-            None => self.group_level().await?,
-            Some(_) => STREAM_FENCE_LEVEL,
-        };
-        fences_from(answer, level)
-    }
-
-    async fn record_stream_stopped(
-        &self,
-        node_id: &str,
-        kind: crate::model::ShardKind,
-        key: &StreamKey,
-        incarnation: u64,
-    ) -> StoreResult<bool> {
-        writes::record_stream_stopped(self, node_id, kind, key, incarnation).await
-    }
-
-    async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>> {
-        self.local()?.stream_tombstones().await
-    }
-
-    async fn stream_changes(&self, since: u64) -> StoreResult<ChangeSet<StreamChange>> {
-        self.local()?.stream_changes(since).await
-    }
-
-    async fn list_caches(&self, tenant_id: &str, namespace: &str) -> StoreResult<Vec<Cache>> {
-        self.local()?.list_caches(tenant_id, namespace).await
-    }
-
-    async fn list_caches_page(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        page: PageRequest<String>,
-    ) -> StoreResult<Page<Cache>> {
-        self.local()?
-            .list_caches_page(tenant_id, namespace, page)
-            .await
-    }
-
-    async fn get_cache(&self, key: &CacheKey) -> StoreResult<Cache> {
-        self.local()?.get_cache(key).await
-    }
-
-    async fn create_cache(&self, cache: Cache) -> StoreResult<Cache> {
-        writes::create_cache(self, cache).await
-    }
-
-    async fn patch_cache(&self, key: &CacheKey, patch: CachePatchRequest) -> StoreResult<Cache> {
-        writes::patch_cache(self, key, patch).await
-    }
-
-    async fn delete_cache(&self, key: &CacheKey) -> StoreResult<()> {
-        writes::delete_cache(self, key).await
-    }
-
-    async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
-        self.local()?.cache_snapshot().await
-    }
-
-    async fn cache_tombstones(&self) -> StoreResult<Vec<crate::model::CacheTombstone>> {
-        self.local()?.cache_tombstones().await
-    }
-
-    async fn deleted_stream_names(&self) -> StoreResult<Vec<StreamKey>> {
-        self.local()?.deleted_stream_names().await
-    }
-
-    async fn deleted_cache_names(&self) -> StoreResult<Vec<CacheKey>> {
-        self.local()?.deleted_cache_names().await
-    }
-
-    async fn cache_changes(&self, since: u64) -> StoreResult<ChangeSet<CacheChange>> {
-        self.local()?.cache_changes(since).await
-    }
-
-    async fn create_resources(
-        &self,
-        streams: Vec<Stream>,
-        caches: Vec<Cache>,
-    ) -> StoreResult<(Vec<Stream>, Vec<Cache>)> {
-        writes::create_resources(self, streams, caches).await
-    }
-
-    async fn takes_incarnation_proposals(&self) -> bool {
-        self.handle.cluster_version().await >= INCARNATION_LEVEL
-    }
-
-    async fn takes_cache_incarnation_proposals(&self) -> bool {
-        self.handle.cluster_version().await >= CACHE_INCARNATION_LEVEL
-    }
-
-    /// An unknown member counts at 0, so one that never answered holds this
-    /// at no.
-    async fn every_member_current(&self) -> bool {
-        self.handle.cluster_version().await >= command::METADATA_VERSION
-    }
-
-    async fn create_resources_ready(&self) -> StoreResult<bool> {
-        let needs = MetaCommand::CreateResources {
-            streams: Vec::new(),
-            caches: Vec::new(),
-            incarnations: false,
-            names: false,
-            needs_identity: false,
-        }
-        .version();
-        Ok(self.group_level().await? >= needs)
-    }
-
-    async fn register_node(&self, node: Node) -> StoreResult<Node> {
-        self.register_node_in_fleet(node)
-            .await
-            .map(|(node, _)| node)
-    }
-
-    /// Answered from the entry's own apply, so the enabled set is current
-    /// even when this member's copy lags.
-    ///
-    /// Until every member can apply `RegisterNodeInFleet` the node is
-    /// registered without its features or zone, as an older member would
-    /// store it.
-    /// Nothing can be enabled before then either, since finalizing is the
-    /// same level. It reports them again when it next registers.
-    async fn register_node_in_fleet(
-        &self,
-        node: Node,
-    ) -> StoreResult<(Node, std::collections::BTreeSet<String>)> {
-        writes::register_node_in_fleet(self, node).await
-    }
-
-    async fn enabled_fleet_features(&self) -> StoreResult<std::collections::BTreeSet<String>> {
-        self.local()?.enabled_fleet_features().await
-    }
-
-    async fn declare_node_dead(&self, node_id: &str) -> StoreResult<crate::model::DeclaredDead> {
-        writes::declare_node_dead(self, node_id).await
-    }
-
-    async fn declared_dead(&self) -> StoreResult<Vec<crate::model::DeclaredDead>> {
-        self.local()?.declared_dead().await
-    }
-
-    async fn start_reformed_epoch(
-        &self,
-        key: &ShardKey,
-        start: crate::model::ReformEpochStart,
-    ) -> StoreResult<ShardAssignment> {
-        writes::start_reformed_epoch(self, key, start).await
-    }
-
-    async fn start_alone_epoch(
-        &self,
-        key: &ShardKey,
-        node_id: &str,
-        start: crate::model::ReformEpochStart,
-    ) -> StoreResult<ShardAssignment> {
-        writes::start_alone_epoch(self, key, node_id, start).await
-    }
-
-    async fn abandon_raft_epoch(
-        &self,
-        key: &ShardKey,
-        start: crate::model::AbandonEpochStart,
-    ) -> StoreResult<ShardAssignment> {
-        writes::abandon_raft_epoch(self, key, start).await
-    }
-
-    async fn record_audit(&self, entries: Vec<crate::audit::AuditEntry>) -> StoreResult<bool> {
-        writes::record_audit(self, entries).await
-    }
-
-    async fn audit_records(
-        &self,
-        after: u64,
-        limit: usize,
-    ) -> StoreResult<crate::audit::AuditPage> {
-        self.local()?.audit_records(after, limit).await
-    }
-
-    async fn reform(
-        &self,
-        request: crate::store::reform::ReformRequest,
-    ) -> StoreResult<crate::store::reform::ReformReply> {
-        // Plans live on the leader, so every member's brokers reach them.
-        // A leader without this request has no plans to read: say so rather
-        // than plan on a member the brokers may never poll.
-        match self.ask_leader(LeaderRequest::Reform { request }).await? {
-            Some(MetaResponse::Reform { reply }) => Ok(reply),
-            Some(_) => Err(unexpected_shape("re-form reply")),
-            None => Err(StoreError::Conflict(
-                "the metadata Raft leader does not serve re-form plans yet".to_string(),
-            )),
-        }
-    }
-
-    async fn finalize_fleet_feature(
-        &self,
-        feature: &str,
-    ) -> StoreResult<std::collections::BTreeSet<String>> {
-        writes::finalize_fleet_feature(self, feature).await
-    }
-
-    /// On the leader, with the latest heartbeat it has seen; elsewhere, as
-    /// last checkpointed into the log.
-    async fn get_node(&self, node_id: &str) -> StoreResult<Node> {
-        self.local()?
-            .get_node(node_id)
-            .await
-            .map(|node| self.soft.overlay(node))
-    }
-
-    async fn list_nodes(&self) -> StoreResult<Vec<Node>> {
-        Ok(self
-            .local()?
-            .list_nodes()
-            .await?
-            .into_iter()
-            .map(|node| self.soft.overlay(node))
-            .collect())
-    }
-
-    /// With the leader's latest heartbeats, as [`Self::list_nodes`].
-    async fn list_nodes_page(&self, page: PageRequest<String>) -> StoreResult<Page<Node>> {
-        let page = self.local()?.list_nodes_page(page).await?;
-        Ok(Page {
-            items: page
-                .items
-                .into_iter()
-                .map(|node| self.soft.overlay(node))
-                .collect(),
-            more: page.more,
-        })
-    }
-
-    async fn patch_node(&self, node_id: &str, patch: NodePatchRequest) -> StoreResult<Node> {
-        writes::patch_node(self, node_id, patch).await
-    }
-
-    async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
-        writes::delete_node(self, node_id).await
-    }
-
-    /// Soft state on the leader, not a log entry; `at_millis` is ignored in
-    /// favour of the leader's clock.
-    async fn record_node_heartbeat(
-        &self,
-        node_id: &str,
-        incarnation: u64,
-        at_millis: u64,
-    ) -> StoreResult<Node> {
-        match self
-            .ask_leader(LeaderRequest::Heartbeat {
-                node_id: node_id.to_string(),
-                incarnation,
-            })
-            .await?
-        {
-            Some(MetaResponse::Node { node }) => return Ok(node),
-            Some(_) => return Err(unexpected_shape("node")),
-            None => {}
-        }
-        writes::record_node_heartbeat(self, node_id, incarnation, at_millis).await
-    }
-
-    /// Nothing to do: the leader ages heartbeats on its monotonic clock and
-    /// does not trust a stamp that lies in the future (see `soft_state`), and
-    /// rewriting the log's copies would cost an entry for a display value.
-    async fn clamp_future_heartbeats(&self, _now_millis: u64) -> StoreResult<u64> {
-        Ok(0)
-    }
-
-    /// Judged by the leader from what it has heard since it began leading;
-    /// see `soft_state`.
-    async fn expire_stale_nodes(&self, expiry_before_millis: u64) -> StoreResult<Vec<Node>> {
-        match self
-            .ask_leader(LeaderRequest::ExpireStaleNodes {
-                expiry_before_millis,
-            })
-            .await?
-        {
-            Some(MetaResponse::Nodes { nodes }) => return Ok(nodes),
-            Some(_) => return Err(unexpected_shape("nodes")),
-            None => {}
-        }
-        writes::expire_stale_nodes(self, expiry_before_millis).await
-    }
-
-    async fn set_node_lifecycle(
-        &self,
-        node_id: &str,
-        lifecycle: NodeLifecycle,
-    ) -> StoreResult<Option<Node>> {
-        writes::set_node_lifecycle(self, node_id, lifecycle).await
-    }
-
-    async fn node_snapshot(&self) -> StoreResult<Snapshot<Node>> {
-        self.local()?.node_snapshot().await
-    }
-
-    async fn node_changes(&self, since: u64) -> StoreResult<ChangeSet<NodeChange>> {
-        self.local()?.node_changes(since).await
-    }
-
-    async fn put_shard_assignment(
-        &self,
-        assignment: ShardAssignment,
-    ) -> StoreResult<ShardAssignment> {
-        writes::put_shard_assignment(self, assignment).await
-    }
-
-    async fn put_shard_assignment_at_least(
-        &self,
-        assignment: ShardAssignment,
-        expected_generation: Option<u64>,
-        fence: u64,
-        at_least: u64,
-    ) -> StoreResult<AssignmentWrite> {
-        writes::put_shard_assignment_at_least(
-            self,
-            assignment,
-            expected_generation,
-            fence,
-            at_least,
-        )
-        .await
-    }
-
-    async fn seal_shard(
-        &self,
-        key: &ShardKey,
-        expected_generation: u64,
-    ) -> StoreResult<AssignmentWrite> {
-        writes::seal_shard(self, key, expected_generation).await
-    }
-
-    async fn accept_seal_report(
-        &self,
-        key: &ShardKey,
-        report: crate::model::SealReport,
-        sealer: &str,
-    ) -> StoreResult<AssignmentWrite> {
-        writes::accept_seal_report(self, key, report, sealer).await
-    }
-
-    /// `propose` already refuses the entry below the group's level. This
-    /// also refuses it while some member's level is unknown, rather than
-    /// counting it at the join floor. The apply decides the rest against
-    /// the record it lands on.
-    async fn record_raft_copy_id(
-        &self,
-        key: &ShardKey,
-        node_id: &str,
-        node_registered_at_millis: u64,
-        node_incarnation: u64,
-        copy_id: u64,
-        shard_incarnation: Option<u64>,
-        group_epoch: Option<u64>,
-    ) -> StoreResult<bool> {
-        writes::record_raft_copy_id(
-            self,
-            key,
-            node_id,
-            node_registered_at_millis,
-            node_incarnation,
-            copy_id,
-            shard_incarnation,
-            group_epoch,
-        )
-        .await
-    }
-
-    /// Refused, like a copy id, while any member's level is unknown or
-    /// below 38. The apply decides each entry against its record.
-    async fn record_raft_floors(
-        &self,
-        node_id: &str,
-        floors: Vec<crate::model::RaftFloorReport>,
-    ) -> StoreResult<u32> {
-        writes::record_raft_floors(self, node_id, floors).await
-    }
-
-    async fn give_up_seal(
-        &self,
-        key: &ShardKey,
-        generation: u64,
-        sealer: &str,
-    ) -> StoreResult<AssignmentWrite> {
-        writes::give_up_seal(self, key, generation, sealer).await
-    }
-
-    async fn get_shard_assignment(&self, key: &ShardKey) -> StoreResult<ShardAssignment> {
-        self.local()?.get_shard_assignment(key).await
-    }
-
-    async fn confirmed_shard_assignment_head(&self) -> StoreResult<Option<u64>> {
-        match self.ask_leader(LeaderRequest::ShardAssignmentHead).await? {
-            Some(MetaResponse::AssignmentHead { next_seq }) => Ok(Some(next_seq)),
-            Some(_) => Err(unexpected_shape("assignment head")),
-            None => Ok(None),
-        }
-    }
-
-    async fn list_shard_assignments(&self) -> StoreResult<Vec<ShardAssignment>> {
-        self.local()?.list_shard_assignments().await
-    }
-
-    async fn list_shard_assignments_page(
-        &self,
-        leader: Option<&str>,
-        page: PageRequest<ShardKey>,
-    ) -> StoreResult<Page<ShardAssignment>> {
-        self.local()?
-            .list_shard_assignments_page(leader, page)
-            .await
-    }
-
-    async fn list_shard_assignments_for_node(
-        &self,
-        node_id: &str,
-    ) -> StoreResult<Vec<ShardAssignment>> {
-        self.local()?.list_shard_assignments_for_node(node_id).await
-    }
-
-    async fn delete_shard_assignment(&self, key: &ShardKey) -> StoreResult<()> {
-        writes::delete_shard_assignment(self, key).await
-    }
-
-    async fn shard_assignment_snapshot(&self) -> StoreResult<Snapshot<ShardAssignment>> {
-        self.local()?.shard_assignment_snapshot().await
-    }
-
-    async fn first_shard_assignments(&self) -> StoreResult<Vec<(ShardKey, u64, u64)>> {
-        self.local()?.first_shard_assignments().await
-    }
-
-    async fn previous_shard_assignments(&self) -> StoreResult<Vec<ShardAssignment>> {
-        self.local()?.previous_shard_assignments().await
-    }
-
-    async fn shard_assignment_changes(
-        &self,
-        since: u64,
-    ) -> StoreResult<ChangeSet<ShardAssignmentChange>> {
-        self.local()?.shard_assignment_changes(since).await
-    }
-
-    async fn watch_shard_assignment_changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        // Not `local()`: a member still replaying wakes its waiters as it
-        // catches up, and their reads then answer.
-        self.machine.store().watch_shard_assignment_changes().await
-    }
-
-    async fn group_identity(&self) -> StoreResult<crate::store::identity::GroupIdentity> {
-        self.identity().await
-    }
-
-    /// Written as leader of the term this member leads when asked, or not at
-    /// all. Never forwarded: the peer `propose` route refuses an import, so
-    /// no member relays one. A leader change mid-import answers 503: the next
-    /// leader may still commit the entry, so read before retrying.
-    async fn import_state(
-        &self,
-        state: crate::store::export::ExportedState,
-        overwrite: bool,
-    ) -> StoreResult<crate::store::ImportOutcome> {
-        let not_leader = || crate::store::ImportOutcome::NotLeader {
-            leader: self.handle.known_leader().0,
-        };
-        let term = self.handle.current_term();
-        if !self.handle.is_leader() {
-            return Ok(not_leader());
-        }
-        // The level fields are settled on the leader as it appends
-        // (`settle_for_level`), whatever is sent here.
-        let command = MetaCommand::ImportState {
-            state: Box::new(state),
-            overwrite,
-            mark_unplaced: false,
-            raise_incarnation: false,
-            lose_ordered: false,
-        };
-        match self
-            .handle
-            .write_as_leader_of(term, encode_command(&command))
-            .await
-            .map_err(StoreError::Unexpected)?
-        {
-            None => Ok(not_leader()),
-            Some(bytes) => {
-                let result = decode_result(&bytes).map_err(StoreError::from)?;
-                result.map_err(StoreError::from)?;
-                Ok(crate::store::ImportOutcome::Imported)
-            }
-        }
-    }
-
-    async fn waive_lost(
-        &self,
-        members: std::collections::BTreeSet<u64>,
-        reason: String,
-    ) -> StoreResult<()> {
-        self.handle
-            .waive_lost(members, reason)
-            .map_err(StoreError::Conflict)
-    }
-
-    async fn root_sequence(
-        &self,
-        node_id: &str,
-    ) -> StoreResult<Option<crate::model::RootSequence>> {
-        self.local()?.root_sequence(node_id).await
-    }
-
-    /// One entry per heartbeat in which the sequence moved: what the local
-    /// copy already holds is not proposed again. Below level 33 nothing is
-    /// kept, and the broker's gate then has no control-plane copy, which
-    /// holds rather than passes a root nothing else vouches for.
-    async fn record_root_sequence(
-        &self,
-        node_id: &str,
-        heard: crate::model::RootSequence,
-    ) -> StoreResult<bool> {
-        let held = self.local()?.root_sequence(node_id).await?;
-        if !crate::model::RootSequence::moved_by(held.as_ref(), &heard) {
-            return Ok(false);
-        }
-        let level = self.group_level().await?;
-        if level < ROOT_SEQUENCE_LEVEL {
-            if self.root_sequence_unkept.first_at(level) {
-                tracing::warn!(
-                    level,
-                    needed = ROOT_SEQUENCE_LEVEL,
-                    "the metadata group is below the level that keeps brokers' root \
-                     sequences, so none is kept; a broker restarted with a Raft data root \
-                     and no run witness holds its Raft members until the group is upgraded",
-                );
-            }
-            return Ok(false);
-        }
-        match self
-            .propose(MetaCommand::RecordRootSequence {
-                node_id: node_id.to_string(),
-                heard,
-            })
-            .await?
-        {
-            MetaResponse::Unit => Ok(true),
-            _ => Err(unexpected_shape("unit")),
-        }
-    }
-
-    async fn root_sequences(&self) -> StoreResult<Vec<(String, crate::model::RootSequence)>> {
-        self.local()?.root_sequences().await
-    }
-
-    async fn placement_incarnation(&self) -> StoreResult<u64> {
-        self.local()?.placement_incarnation().await
-    }
-
-    /// As `record_root_sequence`: proposed only when the local copy would
-    /// keep it, and kept from level 35 on. The apply decides again against
-    /// the record it lands on.
-    async fn record_placement_ack(
-        &self,
-        node_id: &str,
-        heard: crate::model::PlacementAck,
-    ) -> StoreResult<bool> {
-        let local = self.local()?;
-        let current_process = match local.get_node(node_id).await {
-            Ok(node) => Some(node.status.incarnation),
-            Err(StoreError::NotFound(_)) => None,
-            Err(err) => return Err(err),
-        };
-        let current = local.placement_incarnation().await?;
-        if !crate::store::memory::placement_ack_heard(node_id, current_process, current, &heard) {
-            return Ok(false);
-        }
-        let held = local
-            .placement_acks()
-            .await?
-            .into_iter()
-            .find_map(|(node, ack)| (node == node_id).then_some(ack));
-        if !crate::model::PlacementAck::moved_by(held.as_ref(), &heard) {
-            return Ok(false);
-        }
-        if self.group_level().await? < PLACEMENT_INCARNATION_LEVEL {
-            return Ok(false);
-        }
-        match self
-            .propose(MetaCommand::RecordPlacementAck {
-                node_id: node_id.to_string(),
-                heard,
-            })
-            .await?
-        {
-            MetaResponse::Unit => Ok(true),
-            _ => Err(unexpected_shape("unit")),
-        }
-    }
-
-    async fn placement_acks(&self) -> StoreResult<Vec<(String, crate::model::PlacementAck)>> {
-        self.local()?.placement_acks().await
-    }
-
-    /// Also false until every member is known to be at level 35: below it
-    /// a restore does not raise the incarnation, so an acknowledgement says
-    /// nothing about what a broker would take as current.
-    async fn placement_acked_by(&self, brokers: &[String]) -> StoreResult<bool> {
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < PLACEMENT_INCARNATION_LEVEL)
-        {
-            return Ok(false);
-        }
-        self.local()?.placement_acked_by(brokers).await
-    }
-
-    /// As [`Self::placement_acked_by`]: false until every member is known
-    /// to be at level 35. That level is enough: the acks and incarnation
-    /// read here are level-35 records every such member holds alike, and a
-    /// level-36 write that acts on the answer carries its own level gate.
-    async fn placement_acked_by_all(&self) -> StoreResult<bool> {
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < PLACEMENT_INCARNATION_LEVEL)
-        {
-            return Ok(false);
-        }
-        self.local()?.placement_acked_by_all().await
-    }
-
-    async fn moves_paused(&self) -> StoreResult<bool> {
-        self.local()?.moves_paused().await
-    }
-
-    async fn set_moves_paused(&self, paused: bool) -> StoreResult<()> {
-        writes::set_moves_paused(self, paused).await
-    }
-
-    async fn placement_token(&self) -> StoreResult<u64> {
-        self.local()?.placement_token().await
-    }
-
-    /// Expires like the other backends' lease, by the leader's clock, but a
-    /// renewal is leader soft state: only a change of holder is proposed. A
-    /// new leader counts a lease it has not seen renewed as renewed when it
-    /// took over.
-    async fn acquire_placement_lease(
-        &self,
-        holder: &str,
-        ttl_millis: u64,
-    ) -> StoreResult<Option<PlacementLease>> {
-        match self
-            .ask_leader(LeaderRequest::AcquirePlacementLease {
-                holder: holder.to_string(),
-                ttl_millis,
-            })
-            .await?
-        {
-            Some(MetaResponse::PlacementLease { token, taken }) => {
-                Ok(Some(PlacementLease { token, taken }))
-            }
-            Some(MetaResponse::NoPlacementLease) => Ok(None),
-            Some(_) => Err(unexpected_shape("placement lease")),
-            // Only the leader can judge expiry: the log holds no renewals, so
-            // a take proposed from here could make a second holder.
-            None => Err(StoreError::Unexpected(anyhow::anyhow!(
-                "the raft leader does not judge the placement lease"
-            ))),
-        }
-    }
-
-    async fn release_placement_lease(&self, holder: &str) -> StoreResult<()> {
-        self.ask_leader(LeaderRequest::ReleasePlacementLease {
-            holder: holder.to_string(),
-        })
-        .await
-        .map(|_| ())
-    }
-
-    async fn tenant_exists(&self, tenant_id: &str) -> StoreResult<bool> {
-        self.local()?.tenant_exists(tenant_id).await
-    }
-
-    async fn namespace_exists(&self, key: &NamespaceKey) -> StoreResult<bool> {
-        self.local()?.namespace_exists(key).await
-    }
-
-    /// Ready when this member can serve — the question readiness asks,
-    /// answered from consensus state: a leader is
-    /// known, this member is applying what its log holds, and a leader
-    /// answers only while a quorum has recently acknowledged it. All from
-    /// local metrics; a probe must never cost a consensus round trip.
-    async fn health_check(&self) -> StoreResult<()> {
-        self.handle
-            .readiness()
-            .map_err(|reason| StoreError::Unexpected(anyhow::anyhow!(reason)))
-    }
-
-    fn is_durable(&self) -> bool {
-        true
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "raft"
-    }
-}
-
-#[async_trait]
-impl AuthStore for RaftStore {
-    async fn list_idp_issuers(&self, tenant_id: &str) -> StoreResult<Vec<IdpIssuerConfig>> {
-        self.local()?.list_idp_issuers(tenant_id).await
-    }
-
-    async fn upsert_idp_issuer(&self, tenant_id: &str, issuer: IdpIssuerConfig) -> StoreResult<()> {
-        writes::upsert_idp_issuer(self, tenant_id, issuer).await
-    }
-
-    async fn delete_idp_issuer(&self, tenant_id: &str, issuer: &str) -> StoreResult<()> {
-        writes::delete_idp_issuer(self, tenant_id, issuer).await
-    }
-
-    async fn list_rbac_policies(&self, tenant_id: &str) -> StoreResult<Vec<PolicyRule>> {
-        self.local()?.list_rbac_policies(tenant_id).await
-    }
-
-    async fn list_rbac_groupings(&self, tenant_id: &str) -> StoreResult<Vec<GroupingRule>> {
-        self.local()?.list_rbac_groupings(tenant_id).await
-    }
-
-    async fn list_rbac_policies_page(
-        &self,
-        tenant_id: &str,
-        page: PageRequest<PolicyRule>,
-    ) -> StoreResult<Page<PolicyRule>> {
-        self.local()?.list_rbac_policies_page(tenant_id, page).await
-    }
-
-    async fn list_rbac_groupings_page(
-        &self,
-        tenant_id: &str,
-        page: PageRequest<GroupingRule>,
-    ) -> StoreResult<Page<GroupingRule>> {
-        self.local()?
-            .list_rbac_groupings_page(tenant_id, page)
-            .await
-    }
-
-    async fn add_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        writes::add_rbac_policy(self, tenant_id, policy).await
-    }
-
-    async fn add_rbac_grouping(&self, tenant_id: &str, grouping: GroupingRule) -> StoreResult<()> {
-        writes::add_rbac_grouping(self, tenant_id, grouping).await
-    }
-
-    async fn remove_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        writes::remove_rbac_policy(self, tenant_id, policy).await
-    }
-
-    async fn remove_rbac_grouping(
-        &self,
-        tenant_id: &str,
-        grouping: GroupingRule,
-    ) -> StoreResult<()> {
-        writes::remove_rbac_grouping(self, tenant_id, grouping).await
-    }
-
-    async fn change_auth(
-        &self,
-        tenant_id: &str,
-        change: crate::store::AuthChange,
-        revocation: Option<crate::store::Revocation>,
-    ) -> StoreResult<()> {
-        writes::change_auth(self, tenant_id, change, revocation).await
-    }
-
-    async fn get_tenant_signing_keys(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
-        self.local()?.get_tenant_signing_keys(tenant_id).await
-    }
-
-    async fn stage_signing_key(
-        &self,
-        tenant_id: &str,
-        key: SigningKey,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::stage_signing_key(self, tenant_id, key).await
-    }
-
-    async fn activate_signing_key(
-        &self,
-        tenant_id: &str,
-        kid: &str,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::activate_signing_key(self, tenant_id, kid).await
-    }
-
-    async fn retire_signing_key(
-        &self,
-        tenant_id: &str,
-        kid: &str,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::retire_signing_key(self, tenant_id, kid).await
-    }
-
-    async fn set_tenant_signing_keys(
-        &self,
-        tenant_id: &str,
-        keys: TenantSigningKeys,
-    ) -> StoreResult<()> {
-        writes::set_tenant_signing_keys(self, tenant_id, keys).await
-    }
-
-    async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {
-        self.local()?.tenant_auth_is_bootstrapped(tenant_id).await
-    }
-
-    async fn set_tenant_auth_bootstrapped(
-        &self,
-        tenant_id: &str,
-        bootstrapped: bool,
-    ) -> StoreResult<()> {
-        writes::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
-    }
-
-    /// Generation happens here — the propose side — and the candidate rides
-    /// an install-if-absent command, exactly like the bootstrap path: apply
-    /// stays deterministic, and a candidate proposed off a stale local read
-    /// cannot clobber keys that committed in between.
-    async fn ensure_signing_key_current(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
-        if let Ok(existing) = self.local()?.get_tenant_signing_keys(tenant_id).await {
-            return Ok(existing);
-        }
-        let candidate = crate::auth::keys::generate_signing_keys()?;
-        writes::ensure_signing_keys(self, tenant_id, candidate).await
-    }
-
-    async fn seed_rbac_policies_and_groupings(
-        &self,
-        tenant_id: &str,
-        policies: Vec<PolicyRule>,
-        groupings: Vec<GroupingRule>,
-    ) -> StoreResult<()> {
-        writes::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
-    }
-
-    async fn bootstrap_tenant_auth(
-        &self,
-        tenant_id: &str,
-        seed: TenantAuthSeed,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::bootstrap_tenant_auth(self, tenant_id, seed).await
-    }
-
-    async fn insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
-        writes::insert_refresh_token(self, token).await
-    }
-
-    async fn take_refresh_token(
-        &self,
-        tenant_id: &str,
-        token_id: &str,
-        now_secs: i64,
-    ) -> StoreResult<RefreshTokenTake> {
-        writes::take_refresh_token(self, tenant_id, token_id, now_secs).await
-    }
-
-    async fn peek_refresh_token(
-        &self,
-        tenant_id: &str,
-        token_id: &str,
-    ) -> StoreResult<Option<RefreshToken>> {
-        // On the leader: a token minted through another member a moment ago
-        // may not be applied here yet.
-        match self
-            .ask_leader(LeaderRequest::PeekRefreshToken {
-                tenant_id: tenant_id.to_string(),
-                token_id: token_id.to_string(),
-            })
-            .await?
-        {
-            Some(MetaResponse::RefreshToken { token }) => Ok(token),
-            Some(_) => Err(unexpected_shape("refresh token")),
-            None => self.local()?.peek_refresh_token(tenant_id, token_id).await,
-        }
-    }
-
-    async fn rotate_refresh_token(
-        &self,
-        tenant_id: &str,
-        token_id: &str,
-        now_secs: i64,
-        next: RefreshToken,
-    ) -> StoreResult<RefreshTokenTake> {
-        writes::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
-    }
-
-    async fn revoke_refresh_family(&self, tenant_id: &str, family_id: &str) -> StoreResult<u64> {
-        writes::revoke_refresh_family(self, tenant_id, family_id).await
-    }
-
-    async fn revoke_refresh_tokens_for_principal(
-        &self,
-        tenant_id: &str,
-        principal_id: &str,
-    ) -> StoreResult<u64> {
-        writes::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
-    }
-
-    async fn claim_jti(
-        &self,
-        issuer: &str,
-        jti: &str,
-        _issued_at: i64,
-        until: i64,
-        now_secs: i64,
-    ) -> StoreResult<crate::auth::jti::JtiClaim> {
-        writes::claim_jti(self, issuer, jti, until, now_secs).await
-    }
-
-    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
-        // Read locally, like every other export read: an export runs against
-        // a store whose writes are frozen.
-        self.local()?.used_jtis().await
-    }
-
-    async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
-        writes::purge_expired_refresh_tokens(self, before_secs).await
-    }
-
-    async fn revoke_principals(
-        &self,
-        tenant_id: &str,
-        principal_ids: Vec<String>,
-        revoked_at: i64,
-    ) -> StoreResult<()> {
-        writes::revoke_principals(self, tenant_id, principal_ids, revoked_at).await
-    }
-
-    async fn revoke_principals_explicitly(
-        &self,
-        tenant_id: &str,
-        principal_ids: Vec<String>,
-        revoked_at: i64,
-    ) -> StoreResult<()> {
-        writes::revoke_principals_explicitly(self, tenant_id, principal_ids, revoked_at).await
-    }
-
-    /// Read on the leader like [`AuthStore::principals_revoked_at`]. A leader
-    /// that predates assertion cutoffs leads a group below their level,
-    /// where none is written, so its answer counts as none.
-    async fn principal_cutoffs(
-        &self,
-        tenant_id: &str,
-        principal_id: &str,
-    ) -> StoreResult<crate::store::PrincipalCutoffs> {
-        match self
-            .ask_leader(LeaderRequest::RevocationCutoffs {
-                tenant_id: tenant_id.to_string(),
-                principal_ids: vec![principal_id.to_string()],
-                assertions: true,
-            })
-            .await?
-        {
-            Some(MetaResponse::RevokedAt {
-                cutoffs,
-                assertion_cutoffs,
-            }) if cutoffs.len() == 1 => Ok(crate::store::PrincipalCutoffs {
-                tokens: cutoffs[0],
-                assertions: assertion_cutoffs
-                    .and_then(|cutoffs| cutoffs.first().copied().flatten()),
-            }),
-            Some(_) => Err(unexpected_shape("revocation cutoffs")),
-            None => {
-                self.local()?
-                    .principal_cutoffs(tenant_id, principal_id)
-                    .await
-            }
-        }
-    }
-
-    async fn principal_revocations(
-        &self,
-        since: u64,
-    ) -> StoreResult<ChangeSet<crate::auth::revocation::PrincipalRevocation>> {
-        self.local()?.principal_revocations(since).await
-    }
-
-    async fn principal_revoked_at(
-        &self,
-        tenant_id: &str,
-        principal_id: &str,
-    ) -> StoreResult<Option<i64>> {
-        Ok(self
-            .principals_revoked_at(tenant_id, &[principal_id.to_string()])
-            .await?
-            .pop()
-            .flatten())
-    }
-
-    /// Read on the leader, so the answer includes every revocation already
-    /// acknowledged, not only those this member has applied. Falls back to
-    /// the local state while the leader predates the request.
-    async fn principals_revoked_at(
-        &self,
-        tenant_id: &str,
-        principal_ids: &[String],
-    ) -> StoreResult<Vec<Option<i64>>> {
-        match self
-            .ask_leader(LeaderRequest::RevocationCutoffs {
-                tenant_id: tenant_id.to_string(),
-                principal_ids: principal_ids.to_vec(),
-                assertions: false,
-            })
-            .await?
-        {
-            Some(MetaResponse::RevokedAt { cutoffs, .. })
-                if cutoffs.len() == principal_ids.len() =>
-            {
-                Ok(cutoffs)
-            }
-            Some(_) => Err(unexpected_shape("revocation cutoffs")),
-            None => {
-                self.local()?
-                    .principals_revoked_at(tenant_id, principal_ids)
-                    .await
-            }
         }
     }
 }

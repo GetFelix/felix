@@ -17,12 +17,12 @@ use crate::model::{
     Cache, ConsistencyLevel, DeliveryGuarantee, Namespace, NamespaceKey, Node, NodeCapacity,
     NodeLifecycle, NodeSpec, NodeStatus, RetentionPolicy, Stream, StreamKey, StreamKind, Tenant,
 };
+use crate::store::StoreConfig;
 use crate::store::memory::InMemoryStore;
 use crate::store::raft::command::{
     COMMAND_VERSION, MetaCommand, MetaError, MetaResponse, decode_command, decode_result,
     encode_command,
 };
-use crate::store::{ControlPlaneStore, StoreConfig};
 
 fn machine() -> MetadataStateMachine {
     machine_with(StoreConfig {

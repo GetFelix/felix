@@ -9,10 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use felix_controlplane_service::model::{Node, NodeCapacity, NodeLifecycle, NodeSpec, NodeStatus};
 use felix_controlplane_service::raft::{AppStateMachine, NodeId, RaftHandle, RaftSettings};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::raft::RaftStore;
 use felix_controlplane_service::store::raft::state_machine::MetadataStateMachine;
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
 use tokio_util::sync::CancellationToken;
 
 const STEP_MS: i64 = 60_000;
@@ -20,7 +20,7 @@ const WINDOW: Duration = Duration::from_millis(1_000);
 
 struct Member {
     handle: RaftHandle,
-    store: Arc<RaftStore>,
+    store: Arc<MetadataStore>,
     addr: std::net::SocketAddr,
     server: tokio::task::JoinHandle<()>,
 }
@@ -63,7 +63,7 @@ async fn start_member(id: NodeId, dir: &Path) -> Member {
         let _ = axum::serve(listener, router).await;
     });
     Member {
-        store: Arc::new(RaftStore::new(handle.clone(), machine)),
+        store: Arc::new(MetadataStore::raft(handle.clone(), machine)),
         handle,
         addr,
         server,
@@ -146,7 +146,7 @@ impl Task {
 ///
 /// `per_try` bounds each attempt so a stopped member cannot hold up the
 /// others. Unbounded, a finished task leaves no heartbeat in flight.
-fn heartbeat(stores: Vec<Arc<RaftStore>>, id: &'static str, per_try: Option<Duration>) -> Task {
+fn heartbeat(stores: Vec<Arc<MetadataStore>>, id: &'static str, per_try: Option<Duration>) -> Task {
     let stop = CancellationToken::new();
     let token = stop.clone();
     let handle = tokio::spawn(async move {
@@ -170,7 +170,7 @@ fn heartbeat(stores: Vec<Arc<RaftStore>>, id: &'static str, per_try: Option<Dura
 }
 
 /// The expiry sweep, every 50 ms, through whichever of `stores` answers.
-fn sweep(stores: Vec<Arc<RaftStore>>) -> Task {
+fn sweep(stores: Vec<Arc<MetadataStore>>) -> Task {
     let stop = CancellationToken::new();
     let token = stop.clone();
     let handle = tokio::spawn(async move {
@@ -203,7 +203,8 @@ struct Load {
 
 impl Load {
     fn start(members: &[Member]) -> Self {
-        let stores: Vec<Arc<RaftStore>> = members.iter().map(|m| Arc::clone(&m.store)).collect();
+        let stores: Vec<Arc<MetadataStore>> =
+            members.iter().map(|m| Arc::clone(&m.store)).collect();
         Self {
             alive: heartbeat(stores.clone(), "alive", Some(Duration::from_millis(300))),
             dies: heartbeat(stores.clone(), "dies", None),
@@ -212,7 +213,7 @@ impl Load {
     }
 }
 
-async fn lifecycle(store: &RaftStore, node_id: &str) -> NodeLifecycle {
+async fn lifecycle(store: &MetadataStore, node_id: &str) -> NodeLifecycle {
     store.get_node(node_id).await.expect("get").status.lifecycle
 }
 

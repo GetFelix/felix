@@ -28,8 +28,8 @@ production backend.
 **The broker contract is frozen.** Brokers consume snapshots + change feeds,
 send heartbeats, and receive leases. None of that may change shape: a broker
 must not know or care which backend the control plane runs. The whole design
-is behind `ControlPlaneStore`/`AuthStore`, exactly where the
-backend split already lives.
+is behind `MetadataStore`, whose write port (`Propose`) is exactly where the
+backend split lives.
 
 **Acknowledged metadata writes survive losing a minority.** A rolled-back shard-assignment
 `generation` can be reused for a different owner, and brokers de-duplicate
@@ -95,8 +95,8 @@ sketched since the beginning.
 
 ### The state machine is the in-memory store
 
-`InMemoryStore` already implements every store trait and holds the entire
-metadata state. The Raft state machine is that store plus an `apply(command)`
+`InMemoryStore` already holds the entire metadata state and applies every
+command. The Raft state machine is that store plus an `apply(command)`
 entry point: commands mutate it, snapshots serialize it, and reads are served
 from it directly on whichever instance received them. Reusing the store this way is the
 design's main simplification. The state machine does
@@ -199,7 +199,7 @@ reuses the level it confirmed while the term lasts, so it pays one read-index.
 
 If a write's read-index cannot pass within one attempt (2 s), the attempt is
 forwarded and retried inside the write budget, like any refused proposal, but
-only for callers of `RaftHandle::write` directly. Every `RaftStore` write on a
+only for callers of `RaftHandle::write` directly. Every Raft write on a
 leader that has not confirmed answers a retryable 503 `unavailable`: its
 proposal reads the level through `leader_level`, and the other path goes
 through `group_level`.
@@ -2122,7 +2122,7 @@ is the umbrella.
 | --- | --- | --- |
 | Raft core: seam, log/vote/snapshot store (redb until 0.8), HTTP transport, group lifecycle | [#337](https://github.com/GetFelix/felix/issues/337) | **Landed**: `services/felix-controlplane-service/src/raft/`. The store passes openraft's own storage conformance suite; group tests cover election, replication, restart-as-rejoin, wiped-volume rebuild by snapshot, and learner-first growth. Nothing serves metadata from it yet. |
 | Metadata state machine | [#338](https://github.com/GetFelix/felix/issues/338) | **Landed**: `store/raft/command.rs` (the versioned, API-shaped command set) and `store/raft/state_machine.rs` (`MetadataStateMachine`, the in-memory store behind the seam). The determinism harness applies a full-coverage script to two machines and requires byte-identical snapshots; a real three-node group settles eight concurrent bootstraps by log order alone with byte-identical replicas. Landing it surfaced and fixed real iteration-order leaks: multi-node expiry and cascading deletes published change events in HashMap order. Nothing serves API traffic from it yet. |
-| Store backend, forwarding, read semantics | [#339](https://github.com/GetFelix/felix/issues/339) | **Landed**: `store/raft.rs` (`RaftStore`), the Raft backend behind the store traits: reads from local applied state, writes proposed through the seam with follower→leader forwarding inside it, sweep and placement gated to the leader by a linearizable read-index check, and `StorageBackend::Raft` selectable via `FELIX_RAFT_NODE_ID` / `FELIX_RAFT_DATA_DIR` / `FELIX_RAFT_PEERS`. Passes the same node/shard contract suites as memory; a binary-level test serves the HTTP API with no database and keeps its metadata across a restart. Finding recorded below. Probes are minimal (leader-known) until #341. |
+| Store backend, forwarding, read semantics | [#339](https://github.com/GetFelix/felix/issues/339) | **Landed**: `store/raft.rs` (`RaftGroup`), the Raft adapter behind the store's write port: reads from local applied state, writes proposed through the seam with follower→leader forwarding inside it, sweep and placement gated to the leader by a linearizable read-index check, and `StorageBackend::Raft` selectable via `FELIX_RAFT_NODE_ID` / `FELIX_RAFT_DATA_DIR` / `FELIX_RAFT_PEERS`. Passes the same node/shard contract suites as memory; a binary-level test serves the HTTP API with no database and keeps its metadata across a restart. Finding recorded below. Probes are minimal (leader-known) until #341. |
 | Postgres migration | [#340](https://github.com/GetFelix/felix/issues/340) | **Removed**: the Postgres backend and its export are gone, and Raft is the only production backend. The `ImportState` command (used-store guard, `overwrite`) is the restore path, taken through `POST /internal/bootstrap/import-state` under the operator token. |
 | Probes, packaging, configuration | [#341](https://github.com/GetFelix/felix/issues/341) | **Landed**: readiness answers from consensus state (leader known, apply-lag bounded, and a leader counts only while a quorum has acknowledged it within 5s; a quorumless leader leaves rotation, proven by test); liveness stays process-local. Timings are tunable (`FELIX_RAFT_HEARTBEAT_MS`, `FELIX_RAFT_ELECTION_TIMEOUT_MIN/MAX_MS`, snapshot/write knobs) with unworkable combinations refused at startup. Consensus position ships as `felix_meta_raft_*` gauges plus forwarded-proposal and write-timeout counters. Kubernetes shape documented on the docs-site page. Known fact below. |
 | The segment store, then the only store | [#2230](https://github.com/GetFelix/felix/issues/2230), [#2236](https://github.com/GetFelix/felix/issues/2236) | **Landed in 0.8**: the group runs on `felix-storage`'s metadata store (`raft/store.rs`) with the standard leader id, snapshots streamed in one request to a file with a size cap and one install at a time ([#2364](https://github.com/GetFelix/felix/issues/2364)), and every peer route under `/internal/raft/v2`. It passes openraft's storage suite, the contract suites, `raft_core`, `raft_runtime` and `raft_chaos`. redb, its chunked snapshots and the 0.9 wire forms are gone; a `raft.redb` in the data directory is refused (`tests/raft_runtime.rs` starts this build on a directory v0.7.1 wrote). `scripts/check-openraft-containment.sh` keeps openraft out of `felix-broker`. No conversion tool ([#2234](https://github.com/GetFelix/felix/issues/2234)). |

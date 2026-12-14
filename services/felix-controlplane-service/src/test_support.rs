@@ -2,18 +2,15 @@
 //! field is added in one place.
 #![cfg(test)]
 
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::api::AppState;
 use crate::api::readiness::{AlwaysReady, HealthProbe, Readiness};
 use crate::api::types::{FeatureFlags, Region};
-use crate::store::ControlPlaneAuthStore;
 
 /// An `AppState` over `store`, ready unless `probe` says otherwise.
-pub(crate) fn app_state(
-    store: Arc<dyn ControlPlaneAuthStore + Send + Sync>,
-    probe: Arc<dyn HealthProbe>,
-) -> AppState {
+pub(crate) fn app_state(store: Arc<MetadataStore>, probe: Arc<dyn HealthProbe>) -> AppState {
     AppState {
         region: Region {
             region_id: "local".to_string(),
@@ -42,7 +39,7 @@ pub(crate) fn app_state(
 
 /// [`app_state`] with a store that always answers ready -- what every
 /// existing caller wanted before one of them needed to say otherwise.
-pub(crate) fn app_state_ready(store: Arc<dyn ControlPlaneAuthStore + Send + Sync>) -> AppState {
+pub(crate) fn app_state_ready(store: Arc<MetadataStore>) -> AppState {
     app_state(store, Arc::new(AlwaysReady))
 }
 
@@ -50,7 +47,7 @@ pub(crate) fn app_state_ready(store: Arc<dyn ControlPlaneAuthStore + Send + Sync
 /// replicated twice, and live brokers `broker-x` and `broker-y`. Nothing is
 /// placed.
 pub(crate) async fn one_shard_cluster() -> (
-    Arc<crate::store::memory::InMemoryStore>,
+    Arc<MetadataStore>,
     crate::auth::felix_token::TenantSigningKeys,
 ) {
     one_shard_cluster_on("hybrid").await
@@ -60,22 +57,23 @@ pub(crate) async fn one_shard_cluster() -> (
 pub(crate) async fn one_shard_cluster_on(
     shard_engine: &str,
 ) -> (
-    Arc<crate::store::memory::InMemoryStore>,
+    Arc<MetadataStore>,
     crate::auth::felix_token::TenantSigningKeys,
 ) {
     use crate::model::{
         ConsistencyLevel, DeliveryGuarantee, Namespace, Node, NodeCapacity, NodeLifecycle,
         NodeSpec, NodeStatus, RetentionPolicy, Stream, StreamKind, Tenant,
     };
-    use crate::store::{AuthStore, ControlPlaneStore, StoreConfig};
+    use crate::store::StoreConfig;
+    use crate::store::memory::InMemoryStore;
 
-    let store = Arc::new(
-        crate::store::memory::InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::standalone(
+        InMemoryStore::new(StoreConfig {
             changes_limit: 1000,
             change_retention_max_rows: Some(1000),
         })
         .with_shard_engine(shard_engine),
-    );
+    ));
     store
         .create_tenant(Tenant {
             tenant_id: "t1".to_string(),

@@ -17,10 +17,7 @@ use felix_controlplane_service::model::{
     NodeLifecycle, NodeSpec, NodeStatus, RetentionPolicy, SealReport, SealedSideLog,
     ShardAssignment, ShardState, Stream, StreamKind, Tenant,
 };
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{
-    AssignmentWrite, AuthStore, ControlPlaneStore, StoreConfig,
-};
+use felix_controlplane_service::store::{AssignmentWrite, MetadataStore, StoreConfig};
 use felix_replication::controlplane_link::HttpControlPlaneLink;
 
 use super::{at, key};
@@ -32,7 +29,7 @@ const COPY_X: &str = "000102030405060708090a0b0c0d0e0f";
 const COPY_Y: &str = "101112131415161718191a1b1c1d1e1f";
 
 struct ControlPlane {
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     link: HttpControlPlaneLink,
     token: String,
     /// While set, POST .../raft-floors answers 409.
@@ -43,7 +40,7 @@ struct ControlPlane {
 
 impl ControlPlane {
     async fn start() -> Self {
-        let store = Arc::new(InMemoryStore::new(StoreConfig {
+        let store = Arc::new(MetadataStore::in_memory(StoreConfig {
             changes_limit: 1000,
             change_retention_max_rows: Some(1000),
         }));
@@ -72,8 +69,7 @@ impl ControlPlane {
                 tiered_storage: false,
                 bridges: false,
             },
-            store: Arc::clone(&store)
-                as Arc<dyn felix_controlplane_service::store::ControlPlaneAuthStore + Send + Sync>,
+            store: Arc::clone(&store),
             oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(
             ),
             bootstrap_enabled: false,
@@ -194,7 +190,7 @@ fn written(write: AssignmentWrite) -> ShardAssignment {
 /// Stream shard 0 of "a", led by broker-x with broker-y as its replica, sealed
 /// and switched to Raft with both copies voting. As the CP's own switch
 /// contract builds it.
-async fn switched(store: &InMemoryStore) -> ShardAssignment {
+async fn switched(store: &MetadataStore) -> ShardAssignment {
     store
         .create_tenant(Tenant {
             tenant_id: TENANT.to_string(),

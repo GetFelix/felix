@@ -3,7 +3,8 @@
 //! the record it lands on, as it does a broker's own report.
 use super::super::plan::VouchedCopy;
 use super::*;
-use crate::store::ControlPlaneStore;
+use crate::store::MetadataStore;
+
 use crate::store::contract::raft_floors::entry;
 use crate::store::contract::raft_targets::{held_set, try_native_report};
 use crate::store::contract::shards::{clear, on_streams_of_its_own};
@@ -14,18 +15,20 @@ const COPY_X: u64 = 41;
 const VOTED_Z: u64 = 43;
 const ROTATED_Z: u64 = 44;
 
-fn raft_store() -> InMemoryStore {
-    InMemoryStore::new(StoreConfig {
-        changes_limit: 1000,
-        change_retention_max_rows: Some(1000),
-    })
-    .with_shard_engine("raft")
+fn raft_store() -> MetadataStore {
+    MetadataStore::standalone(
+        InMemoryStore::new(StoreConfig {
+            changes_limit: 1000,
+            change_retention_max_rows: Some(1000),
+        })
+        .with_shard_engine("raft"),
+    )
 }
 
 /// `{x, y}` formed with voters `{x, y, z}`, then moved to `{x, z}`: the move
 /// dropped the copy ids, `x` reported again, and `z` has not, though the
 /// voters name it under `VOTED_Z`.
-async fn z_unreported(store: &InMemoryStore) -> ShardAssignment {
+async fn z_unreported(store: &MetadataStore) -> ShardAssignment {
     let held = held_set(store).await;
     let mut formed = entry(&held, 1, 1);
     let mut voters = held.raft_target.clone().expect("target").members;
@@ -50,7 +53,7 @@ async fn z_unreported(store: &InMemoryStore) -> ShardAssignment {
 
 /// What placement plans for `shard`'s unreported `broker-z`, from the
 /// registration as it is now.
-async fn vouch(store: &InMemoryStore, shard: &ShardAssignment, copy_id: u64) -> VouchedCopy {
+async fn vouch(store: &MetadataStore, shard: &ShardAssignment, copy_id: u64) -> VouchedCopy {
     let process = store.get_node("broker-z").await.expect("node").status;
     VouchedCopy {
         key: shard.key.clone(),
@@ -63,7 +66,7 @@ async fn vouch(store: &InMemoryStore, shard: &ShardAssignment, copy_id: u64) -> 
     }
 }
 
-async fn write(store: &InMemoryStore, vouched: &VouchedCopy) -> Result<bool, StoreError> {
+async fn write(store: &MetadataStore, vouched: &VouchedCopy) -> Result<bool, StoreError> {
     store
         .record_raft_copy_id(
             &vouched.key,
@@ -77,7 +80,7 @@ async fn write(store: &InMemoryStore, vouched: &VouchedCopy) -> Result<bool, Sto
         .await
 }
 
-async fn stored(store: &InMemoryStore, shard: &ShardAssignment) -> ShardAssignment {
+async fn stored(store: &MetadataStore, shard: &ShardAssignment) -> ShardAssignment {
     store.get_shard_assignment(&shard.key).await.expect("shard")
 }
 

@@ -1,6 +1,7 @@
 //! A re-form's epoch write, as every backend must keep it: one compare and
 //! swap on the group epoch that the shard feed carries to the brokers
 //! (`docs/per-shard-raft.md`, "Re-forming a group").
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use super::raft_targets::{held_set, try_native_report};
@@ -9,10 +10,10 @@ use super::switch::read;
 use crate::model::{
     PlacementAck, RaftEpochBase, RaftLogId, ReformEpochStart, ShardAssignment, ShardState,
 };
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
-pub(crate) async fn run_reform_epoch_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_reform_epoch_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     on_streams_of_its_own(store, async {
         a_reform_starts_the_next_epoch_once(store).await;
         a_group_of_one_starts_its_next_epoch_alone_once(store).await;
@@ -59,7 +60,7 @@ pub(crate) fn start(
 /// base and voters, the feed carries it, and the same plan sent again (a
 /// retried `apply`, or a second operator) is refused instead of starting a
 /// third epoch from the same base.
-async fn a_reform_starts_the_next_epoch_once(store: &dyn ControlPlaneStore) {
+async fn a_reform_starts_the_next_epoch_once(store: &MetadataStore) {
     let shard = held_set(store).await;
     store.delete_node("broker-z").await.expect("deregister");
     let before = store
@@ -124,7 +125,7 @@ async fn a_reform_starts_the_next_epoch_once(store: &dyn ControlPlaneStore) {
 /// An active shard of a replication factor 1 stream that started on Raft,
 /// alone on broker-x, with its first target stored from broker-x's copy id
 /// (41) and so its seed and ordered list.
-pub(crate) async fn alone_shard(store: &dyn ControlPlaneStore) -> ShardAssignment {
+pub(crate) async fn alone_shard(store: &MetadataStore) -> ShardAssignment {
     clear(store).await;
     let mut wanted = assignment(0, "broker-x");
     store
@@ -153,7 +154,7 @@ pub(crate) async fn alone_shard(store: &dyn ControlPlaneStore) -> ShardAssignmen
 /// another broker's request for the shard is refused, the same request sent
 /// again answers the record with no second epoch and no second feed entry,
 /// and a different plan from the old epoch is refused.
-async fn a_group_of_one_starts_its_next_epoch_alone_once(store: &dyn ControlPlaneStore) {
+async fn a_group_of_one_starts_its_next_epoch_alone_once(store: &MetadataStore) {
     let shard = alone_shard(store).await;
     let plan = start(&shard, 0, 10);
 

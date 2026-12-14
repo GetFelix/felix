@@ -4,22 +4,17 @@
 //! `store::apply`, so they cannot answer differently.
 use async_trait::async_trait;
 
-use crate::model::ShardAssignment;
-use crate::store::apply::{Standalone, apply};
-use crate::store::memory::InMemoryStore;
-use crate::store::raft::command::{
-    MetaCommand, MetaResponse, decode_command_with_level, encode_command, settle_for_level,
-};
+use crate::model::{Node, ShardAssignment};
+use crate::store::export::ExportedState;
+use crate::store::identity::GroupIdentity;
+use crate::store::raft::command::{MetaCommand, MetaResponse};
+use crate::store::raft::soft_state::LeaderRequest;
 use crate::store::raft::{
     CACHE_INCARNATION_LEVEL, DELETED_NAMES_LEVEL, FENCE_STORAGE_LEVEL, LEARNER_LEVEL,
     MEMBER_STORAGE_LEVEL, MOUNT_LEVEL, PREVIOUS_GENERATION_LEVEL, REFUSED_BALLOT_LEVEL,
     SHARD_RENEWAL_LEVEL, STREAM_FENCE_LEVEL,
 };
-use crate::store::{StoreError, StoreResult};
-
-/// The level a store with no group writes at: the newest, since no member
-/// can lag it.
-pub(crate) const NEWEST_METADATA: u16 = u16::MAX;
+use crate::store::{ImportOutcome, StoreError, StoreResult};
 
 #[async_trait]
 pub(crate) trait Propose: Send + Sync {
@@ -40,63 +35,46 @@ pub(crate) trait Propose: Send + Sync {
     async fn cluster_version_if_known(&self) -> Option<u16>;
     /// Whether the fleet has finalized `joint_fence`.
     async fn joint_fence(&self) -> StoreResult<bool>;
-    /// Whether creates carry the incarnation they propose. A store with no
-    /// log settles it at apply.
-    fn stamps_incarnations(&self) -> bool;
-}
-
-#[async_trait]
-impl Propose for InMemoryStore {
-    async fn group_level(&self) -> StoreResult<u16> {
-        Ok(NEWEST_METADATA)
-    }
-
-    async fn propose(&self, command: MetaCommand) -> StoreResult<MetaResponse> {
-        self.propose_at(NEWEST_METADATA, command).await
-    }
-
-    async fn propose_at(&self, _level: u16, command: MetaCommand) -> StoreResult<MetaResponse> {
-        // Settled as a leader settles an entry as it appends, so the flags
-        // that depend on the level are what a group at this level sends.
-        let settled = match settle_for_level(&encode_command(&command), NEWEST_METADATA) {
-            Ok(Some(bytes)) => decode_command_with_level(&bytes)
-                .map(|(command, _)| command)
-                .map_err(StoreError::from)?,
-            Ok(None) => command,
-            Err(refused) => {
-                return crate::store::raft::command::decode_result(&refused)
-                    .map_err(StoreError::from)?
-                    .map_err(StoreError::from);
-            }
-        };
-        apply(self, &Standalone, settled)
-            .await
-            .map_err(StoreError::from)
-    }
-
-    async fn needs_identity(&self, _level: u16) -> StoreResult<bool> {
-        Ok(false)
-    }
-
-    fn stamps_incarnations(&self) -> bool {
-        false
-    }
-
-    async fn cluster_version(&self) -> u16 {
-        NEWEST_METADATA
-    }
-
-    async fn cluster_version_if_known(&self) -> Option<u16> {
-        Some(NEWEST_METADATA)
-    }
-
-    async fn joint_fence(&self) -> StoreResult<bool> {
-        Ok(
-            crate::store::ControlPlaneStore::enabled_fleet_features(self)
-                .await?
-                .contains(felix_common::fleet::JOINT_FENCE.name()),
-        )
-    }
+    /// Whether a replicated group sits behind this port. A store with no
+    /// log settles incarnations at apply and has no leader's clock to defer
+    /// to.
+    fn in_group(&self) -> bool;
+    /// A request only the metadata leader can answer, `None` when there is
+    /// nothing to ask: a heartbeat, an expiry sweep and the reads that must
+    /// not trail an acknowledged write fall back to this member's own copy.
+    /// A leader that predates the request also answers `None`. A store with
+    /// no group is its own leader.
+    async fn ask_leader(&self, request: LeaderRequest) -> StoreResult<Option<MetaResponse>>;
+    /// `node` with the last heartbeat this member saw as leader, if newer
+    /// than the log holds. Unchanged without a group.
+    fn overlay(&self, node: Node) -> Node;
+    /// Whether this member can serve: the question readiness asks. Never
+    /// costs a consensus round trip.
+    async fn health(&self) -> StoreResult<()>;
+    /// Whether state survives a restart.
+    fn is_durable(&self) -> bool;
+    /// A name for logs and metrics.
+    fn backend_name(&self) -> &'static str;
+    /// The identity the metadata group recorded at formation.
+    async fn group_identity(&self) -> StoreResult<GroupIdentity>;
+    /// Replace the whole store with `state`. A group writes it on its leader
+    /// alone and never forwards it, so no member relays a whole-store
+    /// replacement for another.
+    async fn import_state(
+        &self,
+        state: ExportedState,
+        overwrite: bool,
+    ) -> StoreResult<ImportOutcome>;
+    /// Accept `members` as lost for this member's Raft floor block.
+    async fn waive_lost(
+        &self,
+        members: std::collections::BTreeSet<u64>,
+        reason: String,
+    ) -> StoreResult<()>;
+    /// A single-use token issued before this instant counts as already used.
+    /// A store with no group loses its record of used tokens at restart, so
+    /// it answers its start; a group keeps the record in its log.
+    fn jti_floor(&self) -> i64;
 }
 
 /// What a delete entry says about how it applies, by the level it is built

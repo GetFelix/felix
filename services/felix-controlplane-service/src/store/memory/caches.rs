@@ -3,7 +3,7 @@ use super::{Decide, InMemoryStore, ShardCleanup};
 use crate::model::{
     Cache, CacheChange, CacheChangeOp, CacheKey, CachePatchRequest, NamespaceKey, ShardKind,
 };
-use crate::store::{ChangeSet, ControlPlaneStore, Snapshot, StoreError, StoreResult};
+use crate::store::{ChangeSet, Snapshot, StoreError, StoreResult};
 
 pub(super) async fn list_caches(
     store: &InMemoryStore,

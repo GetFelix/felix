@@ -23,11 +23,11 @@
 //!
 //! # Keeping
 //!
-//! [`store::ControlPlaneStore`] has two implementations: in memory (for tests
-//! and development), and over an embedded Raft group ([`store::raft`], built on
-//! the consensus seam in [`raft`]). Both are held to one shared contract
-//! test, because a rule that holds only in memory is a rule the deployed
-//! system does not have.
+//! [`store::MetadataStore`] reads the applied state and writes through a
+//! `Propose` port with two adapters: in memory (for tests and development),
+//! and an embedded Raft group ([`store::raft`], built on the consensus seam in
+//! [`raft`]). Both are held to one shared contract test, because a rule that
+//! holds only in memory is a rule the deployed system does not have.
 //!
 //! # Deciding
 //!

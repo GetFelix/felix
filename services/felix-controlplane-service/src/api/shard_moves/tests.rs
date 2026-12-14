@@ -1,4 +1,5 @@
 //! The operator's move controls over HTTP.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -8,13 +9,12 @@ use tower::ServiceExt;
 
 use crate::api::build_router;
 use crate::model::{ShardAssignment, ShardState};
-use crate::store::ControlPlaneStore;
-use crate::store::memory::InMemoryStore;
+
 use crate::test_support::{app_state_ready, one_shard_cluster, shard_zero, token};
 
 struct Fixture {
     app: axum::Router,
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     viewer: String,
     operator: String,
 }

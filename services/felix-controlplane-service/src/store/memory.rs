@@ -31,6 +31,7 @@
 //! This store updates a small set of gauges/counters to keep observability behavior consistent with
 //! durable backends.
 mod auth;
+pub(crate) use auth::install_signing_keys_if_absent;
 mod caches;
 mod change_log;
 mod delete_fences;
@@ -38,6 +39,7 @@ mod export;
 mod namespaces;
 mod nodes;
 mod pages;
+mod port;
 mod refresh_tokens;
 mod resources;
 mod revocations;
@@ -53,12 +55,9 @@ pub(crate) use nodes::FleetRule;
 use felix_common::random::HashMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use tokio::sync::RwLock;
 
-use super::{
-    AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, Snapshot, StoreConfig, StoreResult,
-};
+use super::{ChangeSet, Page, PageRequest, Snapshot, StoreConfig, StoreResult};
 use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
 use crate::auth::idp_registry::IdpIssuerConfig;
 use crate::auth::jti::JtiClaim;
@@ -70,7 +69,6 @@ use crate::model::{
     ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, Stream, StreamChange,
     StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
-use crate::store::writes;
 use change_log::ChangeLog;
 
 /// In-memory control-plane store.
@@ -695,37 +693,31 @@ impl InMemoryStore {
     }
 }
 
-#[async_trait]
-impl ControlPlaneStore for InMemoryStore {
-    async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
+impl InMemoryStore {
+    pub(crate) async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
         tenants::list_tenants(self).await
     }
 
-    async fn list_tenants_page(&self, page: PageRequest<String>) -> StoreResult<Page<Tenant>> {
+    pub(crate) async fn list_tenants_page(
+        &self,
+        page: PageRequest<String>,
+    ) -> StoreResult<Page<Tenant>> {
         pages::tenants(self, page).await
     }
 
-    async fn create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
-        writes::create_tenant(self, tenant).await
-    }
-
-    async fn delete_tenant(&self, tenant_id: &str) -> StoreResult<()> {
-        writes::delete_tenant(self, tenant_id).await
-    }
-
-    async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
+    pub(crate) async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
         tenants::tenant_snapshot(self).await
     }
 
-    async fn tenant_changes(&self, since: u64) -> StoreResult<ChangeSet<TenantChange>> {
+    pub(crate) async fn tenant_changes(&self, since: u64) -> StoreResult<ChangeSet<TenantChange>> {
         tenants::tenant_changes(self, since).await
     }
 
-    async fn list_namespaces(&self, tenant_id: &str) -> StoreResult<Vec<Namespace>> {
+    pub(crate) async fn list_namespaces(&self, tenant_id: &str) -> StoreResult<Vec<Namespace>> {
         namespaces::list_namespaces(self, tenant_id).await
     }
 
-    async fn list_namespaces_page(
+    pub(crate) async fn list_namespaces_page(
         &self,
         tenant_id: &str,
         page: PageRequest<String>,
@@ -733,27 +725,26 @@ impl ControlPlaneStore for InMemoryStore {
         pages::namespaces(self, tenant_id, page).await
     }
 
-    async fn create_namespace(&self, namespace: Namespace) -> StoreResult<Namespace> {
-        writes::create_namespace(self, namespace).await
-    }
-
-    async fn delete_namespace(&self, key: &NamespaceKey) -> StoreResult<()> {
-        writes::delete_namespace(self, key).await
-    }
-
-    async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {
+    pub(crate) async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {
         namespaces::namespace_snapshot(self).await
     }
 
-    async fn namespace_changes(&self, since: u64) -> StoreResult<ChangeSet<NamespaceChange>> {
+    pub(crate) async fn namespace_changes(
+        &self,
+        since: u64,
+    ) -> StoreResult<ChangeSet<NamespaceChange>> {
         namespaces::namespace_changes(self, since).await
     }
 
-    async fn list_streams(&self, tenant_id: &str, namespace: &str) -> StoreResult<Vec<Stream>> {
+    pub(crate) async fn list_streams(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+    ) -> StoreResult<Vec<Stream>> {
         streams::list_streams(self, tenant_id, namespace).await
     }
 
-    async fn list_streams_page(
+    pub(crate) async fn list_streams_page(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -762,57 +753,39 @@ impl ControlPlaneStore for InMemoryStore {
         pages::streams(self, tenant_id, namespace, page).await
     }
 
-    async fn get_stream(&self, key: &StreamKey) -> StoreResult<Stream> {
+    pub(crate) async fn get_stream(&self, key: &StreamKey) -> StoreResult<Stream> {
         streams::get_stream(self, key).await
     }
 
-    async fn create_stream(&self, stream: Stream) -> StoreResult<Stream> {
-        writes::create_stream(self, stream).await
-    }
-
-    async fn patch_stream(
+    pub(crate) async fn stream_delete_fences(
         &self,
-        key: &StreamKey,
-        patch: StreamPatchRequest,
-    ) -> StoreResult<Stream> {
-        writes::patch_stream(self, key, patch).await
-    }
-
-    async fn delete_stream(&self, key: &StreamKey) -> StoreResult<()> {
-        writes::delete_stream(self, key).await
-    }
-
-    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+    ) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
         Ok(delete_fences::all(self).await)
     }
 
-    async fn record_stream_stopped(
-        &self,
-        node_id: &str,
-        kind: ShardKind,
-        key: &StreamKey,
-        incarnation: u64,
-    ) -> StoreResult<bool> {
-        writes::record_stream_stopped(self, node_id, kind, key, incarnation).await
-    }
-
-    async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
+    pub(crate) async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
         streams::stream_snapshot(self).await
     }
 
-    async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>> {
+    pub(crate) async fn stream_tombstones(
+        &self,
+    ) -> StoreResult<Vec<crate::model::StreamTombstone>> {
         Ok(streams::stream_tombstones(self).await)
     }
 
-    async fn stream_changes(&self, since: u64) -> StoreResult<ChangeSet<StreamChange>> {
+    pub(crate) async fn stream_changes(&self, since: u64) -> StoreResult<ChangeSet<StreamChange>> {
         streams::stream_changes(self, since).await
     }
 
-    async fn list_caches(&self, tenant_id: &str, namespace: &str) -> StoreResult<Vec<Cache>> {
+    pub(crate) async fn list_caches(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+    ) -> StoreResult<Vec<Cache>> {
         caches::list_caches(self, tenant_id, namespace).await
     }
 
-    async fn list_caches_page(
+    pub(crate) async fn list_caches_page(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -821,98 +794,41 @@ impl ControlPlaneStore for InMemoryStore {
         pages::caches(self, tenant_id, namespace, page).await
     }
 
-    async fn get_cache(&self, key: &CacheKey) -> StoreResult<Cache> {
+    pub(crate) async fn get_cache(&self, key: &CacheKey) -> StoreResult<Cache> {
         caches::get_cache(self, key).await
     }
 
-    async fn create_cache(&self, cache: Cache) -> StoreResult<Cache> {
-        writes::create_cache(self, cache).await
-    }
-
-    async fn patch_cache(&self, key: &CacheKey, patch: CachePatchRequest) -> StoreResult<Cache> {
-        writes::patch_cache(self, key, patch).await
-    }
-
-    async fn delete_cache(&self, key: &CacheKey) -> StoreResult<()> {
-        writes::delete_cache(self, key).await
-    }
-
-    async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
+    pub(crate) async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
         caches::cache_snapshot(self).await
     }
 
-    async fn cache_tombstones(&self) -> StoreResult<Vec<crate::model::CacheTombstone>> {
+    pub(crate) async fn cache_tombstones(&self) -> StoreResult<Vec<crate::model::CacheTombstone>> {
         Ok(caches::cache_tombstones(self).await)
     }
 
-    async fn deleted_stream_names(&self) -> StoreResult<Vec<StreamKey>> {
+    pub(crate) async fn deleted_stream_names(&self) -> StoreResult<Vec<StreamKey>> {
         Ok(streams::deleted_stream_names(self).await)
     }
 
-    async fn deleted_cache_names(&self) -> StoreResult<Vec<CacheKey>> {
+    pub(crate) async fn deleted_cache_names(&self) -> StoreResult<Vec<CacheKey>> {
         Ok(caches::deleted_cache_names(self).await)
     }
 
-    async fn cache_changes(&self, since: u64) -> StoreResult<ChangeSet<CacheChange>> {
+    pub(crate) async fn cache_changes(&self, since: u64) -> StoreResult<ChangeSet<CacheChange>> {
         caches::cache_changes(self, since).await
     }
 
-    async fn create_resources(
+    pub(crate) async fn enabled_fleet_features(
         &self,
-        streams: Vec<Stream>,
-        caches: Vec<Cache>,
-    ) -> StoreResult<(Vec<Stream>, Vec<Cache>)> {
-        writes::create_resources(self, streams, caches).await
-    }
-
-    async fn register_node(&self, node: Node) -> StoreResult<Node> {
-        writes::register_node_in_fleet(self, node)
-            .await
-            .map(|(node, _)| node)
-    }
-
-    async fn enabled_fleet_features(&self) -> StoreResult<std::collections::BTreeSet<String>> {
+    ) -> StoreResult<std::collections::BTreeSet<String>> {
         Ok(self.nodes.read().await.fleet_enabled.clone())
     }
 
-    async fn declare_node_dead(&self, node_id: &str) -> StoreResult<crate::model::DeclaredDead> {
-        writes::declare_node_dead(self, node_id).await
-    }
-
-    async fn declared_dead(&self) -> StoreResult<Vec<crate::model::DeclaredDead>> {
+    pub(crate) async fn declared_dead(&self) -> StoreResult<Vec<crate::model::DeclaredDead>> {
         Ok(self.nodes.read().await.dead.iter().cloned().collect())
     }
 
-    async fn start_reformed_epoch(
-        &self,
-        key: &ShardKey,
-        start: crate::model::ReformEpochStart,
-    ) -> StoreResult<ShardAssignment> {
-        writes::start_reformed_epoch(self, key, start).await
-    }
-
-    async fn start_alone_epoch(
-        &self,
-        key: &ShardKey,
-        node_id: &str,
-        start: crate::model::ReformEpochStart,
-    ) -> StoreResult<ShardAssignment> {
-        writes::start_alone_epoch(self, key, node_id, start).await
-    }
-
-    async fn abandon_raft_epoch(
-        &self,
-        key: &ShardKey,
-        start: crate::model::AbandonEpochStart,
-    ) -> StoreResult<ShardAssignment> {
-        writes::abandon_raft_epoch(self, key, start).await
-    }
-
-    async fn record_audit(&self, entries: Vec<crate::audit::AuditEntry>) -> StoreResult<bool> {
-        writes::record_audit(self, entries).await
-    }
-
-    async fn audit_records(
+    pub(crate) async fn audit_records(
         &self,
         after: u64,
         limit: usize,
@@ -920,179 +836,51 @@ impl ControlPlaneStore for InMemoryStore {
         Ok(self.audit.read().await.page(after, limit))
     }
 
-    async fn reform(
-        &self,
-        request: crate::store::reform::ReformRequest,
-    ) -> StoreResult<crate::store::reform::ReformReply> {
-        crate::store::reform::answer(&self.reform_plans, self, request).await
-    }
-
-    async fn finalize_fleet_feature(
-        &self,
-        feature: &str,
-    ) -> StoreResult<std::collections::BTreeSet<String>> {
-        writes::finalize_fleet_feature(self, feature).await
-    }
-
-    async fn every_member_current(&self) -> bool {
-        #[cfg(test)]
-        return !self
-            .faults
-            .member_behind
-            .load(std::sync::atomic::Ordering::SeqCst);
-        #[cfg(not(test))]
-        true
-    }
-
-    async fn get_node(&self, node_id: &str) -> StoreResult<Node> {
+    pub(crate) async fn get_node(&self, node_id: &str) -> StoreResult<Node> {
         nodes::get_node(self, node_id).await
     }
 
-    async fn list_nodes(&self) -> StoreResult<Vec<Node>> {
+    pub(crate) async fn list_nodes(&self) -> StoreResult<Vec<Node>> {
         nodes::list_nodes(self).await
     }
 
-    async fn list_nodes_page(&self, page: PageRequest<String>) -> StoreResult<Page<Node>> {
+    pub(crate) async fn list_nodes_page(
+        &self,
+        page: PageRequest<String>,
+    ) -> StoreResult<Page<Node>> {
         pages::nodes(self, page).await
     }
 
-    async fn patch_node(&self, node_id: &str, patch: NodePatchRequest) -> StoreResult<Node> {
-        writes::patch_node(self, node_id, patch).await
-    }
-
-    async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
-        writes::delete_node(self, node_id).await
-    }
-
-    async fn record_node_heartbeat(
-        &self,
-        node_id: &str,
-        incarnation: u64,
-        at_millis: u64,
-    ) -> StoreResult<Node> {
-        writes::record_node_heartbeat(self, node_id, incarnation, at_millis).await
-    }
-
-    async fn expire_stale_nodes(&self, expiry_before_millis: u64) -> StoreResult<Vec<Node>> {
-        writes::expire_stale_nodes(self, expiry_before_millis).await
-    }
-
-    async fn clamp_future_heartbeats(&self, now_millis: u64) -> StoreResult<u64> {
+    pub(crate) async fn clamp_future_heartbeats(&self, now_millis: u64) -> StoreResult<u64> {
         nodes::clamp_future_heartbeats(self, now_millis).await
     }
 
-    async fn set_node_lifecycle(
-        &self,
-        node_id: &str,
-        lifecycle: NodeLifecycle,
-    ) -> StoreResult<Option<Node>> {
-        writes::set_node_lifecycle(self, node_id, lifecycle).await
-    }
-
-    async fn node_snapshot(&self) -> StoreResult<Snapshot<Node>> {
+    pub(crate) async fn node_snapshot(&self) -> StoreResult<Snapshot<Node>> {
         nodes::node_snapshot(self).await
     }
 
-    async fn node_changes(&self, since: u64) -> StoreResult<ChangeSet<NodeChange>> {
+    pub(crate) async fn node_changes(&self, since: u64) -> StoreResult<ChangeSet<NodeChange>> {
         nodes::node_changes(self, since).await
     }
 
-    async fn put_shard_assignment(
+    pub(crate) async fn get_shard_assignment(
         &self,
-        assignment: ShardAssignment,
+        key: &ShardKey,
     ) -> StoreResult<ShardAssignment> {
-        writes::put_shard_assignment(self, assignment).await
-    }
-
-    async fn put_shard_assignment_at_least(
-        &self,
-        assignment: ShardAssignment,
-        expected_generation: Option<u64>,
-        fence: u64,
-        at_least: u64,
-    ) -> StoreResult<crate::store::AssignmentWrite> {
-        writes::put_shard_assignment_at_least(
-            self,
-            assignment,
-            expected_generation,
-            fence,
-            at_least,
-        )
-        .await
-    }
-
-    async fn seal_shard(
-        &self,
-        key: &ShardKey,
-        expected_generation: u64,
-    ) -> StoreResult<crate::store::AssignmentWrite> {
-        writes::seal_shard(self, key, expected_generation).await
-    }
-
-    async fn accept_seal_report(
-        &self,
-        key: &ShardKey,
-        report: crate::model::SealReport,
-        sealer: &str,
-    ) -> StoreResult<crate::store::AssignmentWrite> {
-        writes::accept_seal_report(self, key, report, sealer).await
-    }
-
-    async fn record_raft_copy_id(
-        &self,
-        key: &ShardKey,
-        node_id: &str,
-        node_registered_at_millis: u64,
-        node_incarnation: u64,
-        copy_id: u64,
-        shard_incarnation: Option<u64>,
-        group_epoch: Option<u64>,
-    ) -> StoreResult<bool> {
-        writes::record_raft_copy_id(
-            self,
-            key,
-            node_id,
-            node_registered_at_millis,
-            node_incarnation,
-            copy_id,
-            shard_incarnation,
-            group_epoch,
-        )
-        .await
-    }
-
-    async fn record_raft_floors(
-        &self,
-        node_id: &str,
-        floors: Vec<crate::model::RaftFloorReport>,
-    ) -> StoreResult<u32> {
-        writes::record_raft_floors(self, node_id, floors).await
-    }
-
-    async fn give_up_seal(
-        &self,
-        key: &ShardKey,
-        generation: u64,
-        sealer: &str,
-    ) -> StoreResult<crate::store::AssignmentWrite> {
-        writes::give_up_seal(self, key, generation, sealer).await
-    }
-
-    async fn get_shard_assignment(&self, key: &ShardKey) -> StoreResult<ShardAssignment> {
         #[cfg(test)]
         Faults::take(&self.faults.shard_reads)?;
         shards::get_shard_assignment(self, key).await
     }
 
-    async fn confirmed_shard_assignment_head(&self) -> StoreResult<Option<u64>> {
+    pub(crate) async fn confirmed_shard_assignment_head(&self) -> StoreResult<Option<u64>> {
         Ok(Some(self.shards.read().await.changes.next_seq))
     }
 
-    async fn list_shard_assignments(&self) -> StoreResult<Vec<ShardAssignment>> {
+    pub(crate) async fn list_shard_assignments(&self) -> StoreResult<Vec<ShardAssignment>> {
         shards::list_shard_assignments(self).await
     }
 
-    async fn list_shard_assignments_page(
+    pub(crate) async fn list_shard_assignments_page(
         &self,
         leader: Option<&str>,
         page: PageRequest<ShardKey>,
@@ -1100,48 +888,44 @@ impl ControlPlaneStore for InMemoryStore {
         pages::shard_assignments(self, leader, page).await
     }
 
-    async fn list_shard_assignments_for_node(
+    pub(crate) async fn list_shard_assignments_for_node(
         &self,
         node_id: &str,
     ) -> StoreResult<Vec<ShardAssignment>> {
         shards::list_shard_assignments_for_node(self, node_id).await
     }
 
-    async fn delete_shard_assignment(&self, key: &ShardKey) -> StoreResult<()> {
-        writes::delete_shard_assignment(self, key).await
-    }
-
-    async fn shard_assignment_snapshot(&self) -> StoreResult<Snapshot<ShardAssignment>> {
+    pub(crate) async fn shard_assignment_snapshot(&self) -> StoreResult<Snapshot<ShardAssignment>> {
         shards::shard_assignment_snapshot(self).await
     }
 
-    async fn first_shard_assignments(&self) -> StoreResult<Vec<(ShardKey, u64, u64)>> {
+    pub(crate) async fn first_shard_assignments(&self) -> StoreResult<Vec<(ShardKey, u64, u64)>> {
         shards::first_shard_assignments(self).await
     }
 
-    async fn previous_shard_assignments(&self) -> StoreResult<Vec<ShardAssignment>> {
+    pub(crate) async fn previous_shard_assignments(&self) -> StoreResult<Vec<ShardAssignment>> {
         shards::previous_shard_assignments(self).await
     }
 
-    async fn shard_assignment_changes(
+    pub(crate) async fn shard_assignment_changes(
         &self,
         since: u64,
     ) -> StoreResult<ChangeSet<ShardAssignmentChange>> {
         shards::shard_assignment_changes(self, since).await
     }
 
-    async fn watch_shard_assignment_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(crate) async fn watch_shard_assignment_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shards.read().await.written.subscribe()
     }
 
-    async fn root_sequence(
+    pub(crate) async fn root_sequence(
         &self,
         node_id: &str,
     ) -> StoreResult<Option<crate::model::RootSequence>> {
         Ok(self.root_sequences.read().await.get(node_id).cloned())
     }
 
-    async fn record_root_sequence(
+    pub(crate) async fn record_root_sequence(
         &self,
         node_id: &str,
         heard: crate::model::RootSequence,
@@ -1154,7 +938,9 @@ impl ControlPlaneStore for InMemoryStore {
         Ok(true)
     }
 
-    async fn root_sequences(&self) -> StoreResult<Vec<(String, crate::model::RootSequence)>> {
+    pub(crate) async fn root_sequences(
+        &self,
+    ) -> StoreResult<Vec<(String, crate::model::RootSequence)>> {
         Ok(self
             .root_sequences
             .read()
@@ -1164,11 +950,11 @@ impl ControlPlaneStore for InMemoryStore {
             .collect())
     }
 
-    async fn placement_incarnation(&self) -> StoreResult<u64> {
+    pub(crate) async fn placement_incarnation(&self) -> StoreResult<u64> {
         Ok(self.placement.read().await.current)
     }
 
-    async fn record_placement_ack(
+    pub(crate) async fn record_placement_ack(
         &self,
         node_id: &str,
         heard: crate::model::PlacementAck,
@@ -1203,15 +989,73 @@ impl ControlPlaneStore for InMemoryStore {
         Ok(true)
     }
 
+    /// Whether every broker in `brokers` has acknowledged the current
+    /// placement incarnation. A Raft target write, its delivery and a copy
+    /// delete go out only while this holds: a broker still on an older
+    /// incarnation could take a target or delete issued before the restore
+    /// as current. Only an acknowledgement from the process the node record
+    /// holds counts, so a broker that registered again (its root perhaps
+    /// wiped) is not counted at its predecessor's. A broker with none counts
+    /// as 0, which is only enough before the first restore. An
+    /// acknowledgement above the incarnation does not count; recording one
+    /// raises the incarnation past it. The answer is this copy's own: callers
+    /// act on it only where that copy is current, as on the Raft leader
+    /// after a confirmed read.
+    pub(crate) async fn placement_acked_by(&self, brokers: &[String]) -> StoreResult<bool> {
+        let incarnation = self.placement_incarnation().await?;
+        let processes: std::collections::BTreeMap<String, u64> = self
+            .list_nodes()
+            .await?
+            .into_iter()
+            .map(|node| (node.node_id, node.status.incarnation))
+            .collect();
+        let acked = self
+            .placement_acks()
+            .await?
+            .into_iter()
+            .filter(|(node, ack)| processes.get(node) == Some(&ack.node_incarnation))
+            .map(|(node, ack)| (node, ack.incarnation))
+            .collect();
+        Ok(felix_storage::raft_copy::all_acked_placement_incarnation(
+            incarnation,
+            brokers,
+            &acked,
+        ))
+    }
+
+    /// The nodes whose registered storage id was declared dead, and those
+    /// declared dead and since deleted: the dead set a re-form plans with
+    /// ([`ShardAssignment::reform_record`]). A node that registered again
+    /// under a new storage id is not in it.
+    pub(crate) async fn dead_nodes(&self) -> StoreResult<std::collections::BTreeSet<String>> {
+        let declared = self.declared_dead().await?;
+        let registered: std::collections::HashMap<String, Option<String>> = self
+            .list_nodes()
+            .await?
+            .into_iter()
+            .map(|node| (node.node_id, node.status.storage_id))
+            .collect();
+        Ok(declared
+            .into_iter()
+            .filter(|dead| match registered.get(&dead.node_id) {
+                None => true,
+                Some(storage_id) => storage_id.as_ref() == Some(&dead.storage_id),
+            })
+            .map(|dead| dead.node_id)
+            .collect())
+    }
+
     /// From one view of the nodes and acknowledgements, so a registration
     /// or a restore cannot land between the two reads.
-    async fn placement_acked_by_all(&self) -> StoreResult<bool> {
+    pub(crate) async fn placement_acked_by_all(&self) -> StoreResult<bool> {
         let nodes = self.nodes.read().await;
         let placement = self.placement.read().await;
         Ok(all_registered_acked(&nodes, &placement))
     }
 
-    async fn placement_acks(&self) -> StoreResult<Vec<(String, crate::model::PlacementAck)>> {
+    pub(crate) async fn placement_acks(
+        &self,
+    ) -> StoreResult<Vec<(String, crate::model::PlacementAck)>> {
         Ok(self
             .placement
             .read()
@@ -1222,94 +1066,20 @@ impl ControlPlaneStore for InMemoryStore {
             .collect())
     }
 
-    async fn group_identity(&self) -> StoreResult<crate::store::identity::GroupIdentity> {
-        Ok(crate::store::identity::GroupIdentity::NoGroup {
-            shard_engine: self.shard_engine.clone(),
-        })
-    }
-
-    async fn import_state(
-        &self,
-        state: crate::store::export::ExportedState,
-        overwrite: bool,
-    ) -> StoreResult<crate::store::ImportOutcome> {
-        if !overwrite && !self.is_unused().await {
-            return Err(crate::store::StoreError::Conflict(
-                "store already holds state; import requires overwrite".to_string(),
-            ));
-        }
-        // An operator's import replaces the store, never its record of who
-        // did what (the Raft apply keeps the group's the same way).
-        let mut state = state;
-        state.audit = self.audit_log().await;
-        // Above both the store's and the backup's, as the Raft import raises
-        // it: brokers may hold placements this backup does not name, and a
-        // restored store must not read as a new cluster (#1774).
-        state.placement_incarnation = felix_storage::raft_copy::restored_placement_incarnation(
-            self.placement_incarnation().await?,
-            state.placement_incarnation,
-        )
-        .ok_or_else(|| {
-            crate::store::StoreError::Conflict(
-                "the placement incarnation is at its limit; this backup cannot be restored"
-                    .to_string(),
-            )
-        })?;
-        InMemoryStore::import_state(self, state).await?;
-        Ok(crate::store::ImportOutcome::Imported)
-    }
-
-    async fn moves_paused(&self) -> StoreResult<bool> {
+    pub(crate) async fn moves_paused(&self) -> StoreResult<bool> {
         Ok(*self.moves_paused.read().await)
     }
 
-    async fn set_moves_paused(&self, paused: bool) -> StoreResult<()> {
-        writes::set_moves_paused(self, paused).await
-    }
-
-    async fn placement_token(&self) -> StoreResult<u64> {
+    pub(crate) async fn placement_token(&self) -> StoreResult<u64> {
         Ok(self.shards.read().await.placement.token)
     }
 
-    async fn acquire_placement_lease(
-        &self,
-        holder: &str,
-        ttl_millis: u64,
-    ) -> StoreResult<Option<crate::store::PlacementLease>> {
-        let now = self.now_millis().await?;
-        Ok(shards::acquire_placement_lease(self, holder, ttl_millis, now).await)
-    }
-
-    async fn release_placement_lease(&self, holder: &str) -> StoreResult<()> {
-        let now = self.now_millis().await?;
-        shards::release_placement_lease(self, holder, now).await;
-        Ok(())
-    }
-
-    async fn tenant_exists(&self, tenant_id: &str) -> StoreResult<bool> {
+    pub(crate) async fn tenant_exists(&self, tenant_id: &str) -> StoreResult<bool> {
         tenants::tenant_exists(self, tenant_id).await
     }
 
-    async fn namespace_exists(&self, key: &NamespaceKey) -> StoreResult<bool> {
+    pub(crate) async fn namespace_exists(&self, key: &NamespaceKey) -> StoreResult<bool> {
         namespaces::namespace_exists(self, key).await
-    }
-
-    async fn health_check(&self) -> StoreResult<()> {
-        // In-memory backend is always "healthy" if the process is running.
-        // Durable backends should probe connectivity (e.g., a simple SELECT).
-        Ok(())
-    }
-
-    /// Whether this backend provides persistence across restarts.
-    ///
-    /// In-memory store does not persist state and is therefore not durable.
-    fn is_durable(&self) -> bool {
-        false
-    }
-
-    /// Human-readable backend identifier used in logs/metrics/diagnostics.
-    fn backend_name(&self) -> &'static str {
-        "memory"
     }
 }
 
@@ -1517,31 +1287,28 @@ impl InMemoryStore {
     }
 }
 
-#[async_trait]
-impl AuthStore for InMemoryStore {
-    async fn list_idp_issuers(&self, tenant_id: &str) -> StoreResult<Vec<IdpIssuerConfig>> {
+impl InMemoryStore {
+    pub(crate) async fn list_idp_issuers(
+        &self,
+        tenant_id: &str,
+    ) -> StoreResult<Vec<IdpIssuerConfig>> {
         auth::list_idp_issuers(self, tenant_id).await
     }
 
-    async fn upsert_idp_issuer(&self, tenant_id: &str, issuer: IdpIssuerConfig) -> StoreResult<()> {
-        writes::upsert_idp_issuer(self, tenant_id, issuer).await
-    }
-
-    async fn delete_idp_issuer(&self, tenant_id: &str, issuer: &str) -> StoreResult<()> {
-        writes::delete_idp_issuer(self, tenant_id, issuer).await
-    }
-
-    async fn list_rbac_policies(&self, tenant_id: &str) -> StoreResult<Vec<PolicyRule>> {
+    pub(crate) async fn list_rbac_policies(&self, tenant_id: &str) -> StoreResult<Vec<PolicyRule>> {
         #[cfg(test)]
         Faults::take(&self.faults.rbac_reads)?;
         auth::list_rbac_policies(self, tenant_id).await
     }
 
-    async fn list_rbac_groupings(&self, tenant_id: &str) -> StoreResult<Vec<GroupingRule>> {
+    pub(crate) async fn list_rbac_groupings(
+        &self,
+        tenant_id: &str,
+    ) -> StoreResult<Vec<GroupingRule>> {
         auth::list_rbac_groupings(self, tenant_id).await
     }
 
-    async fn list_rbac_policies_page(
+    pub(crate) async fn list_rbac_policies_page(
         &self,
         tenant_id: &str,
         page: PageRequest<PolicyRule>,
@@ -1549,7 +1316,7 @@ impl AuthStore for InMemoryStore {
         pages::rbac_policies(self, tenant_id, page).await
     }
 
-    async fn list_rbac_groupings_page(
+    pub(crate) async fn list_rbac_groupings_page(
         &self,
         tenant_id: &str,
         page: PageRequest<GroupingRule>,
@@ -1557,118 +1324,18 @@ impl AuthStore for InMemoryStore {
         pages::rbac_groupings(self, tenant_id, page).await
     }
 
-    async fn add_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        writes::add_rbac_policy(self, tenant_id, policy).await
-    }
-
-    async fn add_rbac_grouping(&self, tenant_id: &str, grouping: GroupingRule) -> StoreResult<()> {
-        writes::add_rbac_grouping(self, tenant_id, grouping).await
-    }
-
-    async fn remove_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        writes::remove_rbac_policy(self, tenant_id, policy).await
-    }
-
-    async fn remove_rbac_grouping(
+    pub(crate) async fn get_tenant_signing_keys(
         &self,
         tenant_id: &str,
-        grouping: GroupingRule,
-    ) -> StoreResult<()> {
-        writes::remove_rbac_grouping(self, tenant_id, grouping).await
-    }
-
-    async fn change_auth(
-        &self,
-        tenant_id: &str,
-        change: crate::store::AuthChange,
-        revocation: Option<crate::store::Revocation>,
-    ) -> StoreResult<()> {
-        writes::change_auth(self, tenant_id, change, revocation).await
-    }
-
-    async fn get_tenant_signing_keys(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
+    ) -> StoreResult<TenantSigningKeys> {
         auth::get_tenant_signing_keys(self, tenant_id).await
     }
 
-    async fn stage_signing_key(
-        &self,
-        tenant_id: &str,
-        key: SigningKey,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::stage_signing_key(self, tenant_id, key).await
-    }
-
-    async fn activate_signing_key(
-        &self,
-        tenant_id: &str,
-        kid: &str,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::activate_signing_key(self, tenant_id, kid).await
-    }
-
-    async fn retire_signing_key(
-        &self,
-        tenant_id: &str,
-        kid: &str,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::retire_signing_key(self, tenant_id, kid).await
-    }
-
-    async fn set_tenant_signing_keys(
-        &self,
-        tenant_id: &str,
-        keys: TenantSigningKeys,
-    ) -> StoreResult<()> {
-        writes::set_tenant_signing_keys(self, tenant_id, keys).await
-    }
-
-    async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {
+    pub(crate) async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {
         auth::tenant_auth_is_bootstrapped(self, tenant_id).await
     }
 
-    async fn set_tenant_auth_bootstrapped(
-        &self,
-        tenant_id: &str,
-        bootstrapped: bool,
-    ) -> StoreResult<()> {
-        writes::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
-    }
-
-    async fn ensure_signing_key_current(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
-        auth::ensure_signing_key_current(self, tenant_id).await
-    }
-
-    async fn seed_rbac_policies_and_groupings(
-        &self,
-        tenant_id: &str,
-        policies: Vec<PolicyRule>,
-        groupings: Vec<GroupingRule>,
-    ) -> StoreResult<()> {
-        writes::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
-    }
-
-    async fn bootstrap_tenant_auth(
-        &self,
-        tenant_id: &str,
-        seed: crate::store::TenantAuthSeed,
-    ) -> StoreResult<TenantSigningKeys> {
-        writes::bootstrap_tenant_auth(self, tenant_id, seed).await
-    }
-
-    async fn insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
-        writes::insert_refresh_token(self, token).await
-    }
-
-    async fn take_refresh_token(
-        &self,
-        tenant_id: &str,
-        token_id: &str,
-        now_secs: i64,
-    ) -> StoreResult<RefreshTokenTake> {
-        writes::take_refresh_token(self, tenant_id, token_id, now_secs).await
-    }
-
-    async fn peek_refresh_token(
+    pub(crate) async fn peek_refresh_token(
         &self,
         tenant_id: &str,
         token_id: &str,
@@ -1676,71 +1343,11 @@ impl AuthStore for InMemoryStore {
         refresh_tokens::peek_refresh_token(self, tenant_id, token_id).await
     }
 
-    async fn rotate_refresh_token(
-        &self,
-        tenant_id: &str,
-        token_id: &str,
-        now_secs: i64,
-        next: RefreshToken,
-    ) -> StoreResult<RefreshTokenTake> {
-        writes::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
-    }
-
-    async fn revoke_refresh_family(&self, tenant_id: &str, family_id: &str) -> StoreResult<u64> {
-        writes::revoke_refresh_family(self, tenant_id, family_id).await
-    }
-
-    async fn revoke_refresh_tokens_for_principal(
-        &self,
-        tenant_id: &str,
-        principal_id: &str,
-    ) -> StoreResult<u64> {
-        writes::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
-    }
-
-    async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
-        writes::purge_expired_refresh_tokens(self, before_secs).await
-    }
-
-    async fn claim_jti(
-        &self,
-        issuer: &str,
-        jti: &str,
-        issued_at: i64,
-        until: i64,
-        now_secs: i64,
-    ) -> StoreResult<JtiClaim> {
-        // Serving alone, the record is lost on restart, so a token issued
-        // before this store existed may already have been used.
-        if issued_at < self.started_at {
-            return Ok(JtiClaim::Replayed);
-        }
-        writes::claim_jti(self, issuer, jti, until, now_secs).await
-    }
-
-    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
+    pub(crate) async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
         Ok(self.used_jtis.read().await.export())
     }
 
-    async fn revoke_principals(
-        &self,
-        tenant_id: &str,
-        principal_ids: Vec<String>,
-        revoked_at: i64,
-    ) -> StoreResult<()> {
-        writes::revoke_principals(self, tenant_id, principal_ids, revoked_at).await
-    }
-
-    async fn revoke_principals_explicitly(
-        &self,
-        tenant_id: &str,
-        principal_ids: Vec<String>,
-        revoked_at: i64,
-    ) -> StoreResult<()> {
-        writes::revoke_principals_explicitly(self, tenant_id, principal_ids, revoked_at).await
-    }
-
-    async fn principal_cutoffs(
+    pub(crate) async fn principal_cutoffs(
         &self,
         tenant_id: &str,
         principal_id: &str,
@@ -1752,26 +1359,14 @@ impl AuthStore for InMemoryStore {
         revocations::principal_cutoffs(self, tenant_id, principal_id).await
     }
 
-    async fn principal_revocations(
+    pub(crate) async fn principal_revocations(
         &self,
         since: u64,
     ) -> StoreResult<ChangeSet<crate::auth::revocation::PrincipalRevocation>> {
         revocations::principal_revocations(self, since).await
     }
 
-    async fn principal_revoked_at(
-        &self,
-        tenant_id: &str,
-        principal_id: &str,
-    ) -> StoreResult<Option<i64>> {
-        #[cfg(test)]
-        self.faults
-            .cutoff_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        revocations::principal_revoked_at(self, tenant_id, principal_id).await
-    }
-
-    async fn principals_revoked_at(
+    pub(crate) async fn principals_revoked_at(
         &self,
         tenant_id: &str,
         principal_ids: &[String],
@@ -1992,6 +1587,12 @@ impl ShardState {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Faults {
+    /// Every applied read, every write and the health probe fail, except the
+    /// reads a request's credential and scope checks make
+    /// (`MetadataStore::gated`), so a test reaches the handler's own call.
+    pub(crate) unavailable: std::sync::atomic::AtomicBool,
+    /// A stream or cache create answers that its namespace is gone.
+    pub(crate) creates_not_found: std::sync::atomic::AtomicBool,
     pub(crate) rbac_reads: std::sync::atomic::AtomicU32,
     pub(crate) revocation_writes: std::sync::atomic::AtomicU32,
     pub(crate) refresh_writes: std::sync::atomic::AtomicU32,
@@ -1999,8 +1600,6 @@ pub(crate) struct Faults {
     /// Counts reads of revocation cutoffs, not a failure.
     pub(crate) cutoff_reads: std::sync::atomic::AtomicU32,
     pub(crate) fleet_finalizes: std::sync::atomic::AtomicU32,
-    /// Answer as a Raft group with a member below this build would.
-    pub(crate) member_behind: std::sync::atomic::AtomicBool,
     /// Once set, the next shard write says it has read its stream or cache,
     /// then waits to be resumed (or 300 ms) before it writes.
     pub(crate) shard_write_pause: std::sync::Mutex<Option<ShardWritePause>>,
@@ -2018,6 +1617,42 @@ pub(crate) struct ShardWritePause {
 
 #[cfg(test)]
 impl Faults {
+    fn failure() -> crate::store::StoreError {
+        crate::store::StoreError::Unexpected(anyhow::anyhow!("fail"))
+    }
+
+    pub(crate) fn refuse_reads(&self) -> StoreResult<()> {
+        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Self::failure());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refuse_health(&self) -> StoreResult<()> {
+        self.refuse_reads()
+    }
+
+    pub(crate) fn refuse_creates(
+        &self,
+        command: &crate::store::raft::command::MetaCommand,
+    ) -> StoreResult<()> {
+        use crate::store::raft::command::MetaCommand;
+        use std::sync::atomic::Ordering;
+        if self.creates_not_found.load(Ordering::SeqCst)
+            && matches!(
+                command,
+                MetaCommand::CreateStream { .. }
+                    | MetaCommand::CreateCache { .. }
+                    | MetaCommand::CreateResources { .. }
+            )
+        {
+            return Err(crate::store::StoreError::NotFound(
+                "namespace not found".to_string(),
+            ));
+        }
+        self.refuse_reads()
+    }
+
     async fn pause_shard_write(&self) {
         Self::pause(&self.shard_write_pause).await;
     }

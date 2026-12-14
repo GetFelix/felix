@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use felix_cluster::{Cluster, ClusterConfig, Endpoint, Fault, StreamSpec};
-use felix_controlplane_service::store::ControlPlaneAuthStore;
 use serial_test::serial;
 
 const STREAM: &str = "orders";
@@ -24,8 +23,8 @@ const STREAM: &str = "orders";
 /// split round's backoff.
 const ELECTED_WITHIN: Duration = Duration::from_secs(20);
 
-fn store(cluster: &Cluster) -> &(dyn ControlPlaneAuthStore + Send + Sync) {
-    &*cluster
+fn store(cluster: &Cluster) -> &felix_controlplane_service::store::MetadataStore {
+    &cluster
         .control_plane
         .as_ref()
         .expect("control plane running")

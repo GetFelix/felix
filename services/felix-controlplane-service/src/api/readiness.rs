@@ -9,6 +9,7 @@
 //!
 //! So liveness here is process-local and never touches the database, and
 //! readiness is the one that can fail.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,12 +42,12 @@ impl HealthProbe for AlwaysReady {
 }
 
 /// The real store, seen through that one method.
-pub struct StoreProbe(pub Arc<dyn crate::store::ControlPlaneAuthStore + Send + Sync>);
+pub struct StoreProbe(pub Arc<MetadataStore>);
 
 #[async_trait::async_trait]
 impl HealthProbe for StoreProbe {
     async fn health_check(&self) -> StoreResult<()> {
-        crate::store::ControlPlaneStore::health_check(self.0.as_ref()).await
+        self.0.health_check().await
     }
 }
 

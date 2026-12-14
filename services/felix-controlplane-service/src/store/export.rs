@@ -10,6 +10,7 @@ use crate::model::{
     ShardAssignment, ShardAssignmentChange, ShardKey, Stream, StreamChange, StreamKey, Tenant,
     TenantChange,
 };
+use crate::store::MetadataStore;
 use crate::store::{StoreError, StoreResult};
 
 /// The exported snapshot format version. Bump on shape changes; an import
@@ -243,9 +244,7 @@ pub struct ExportedLog<T> {
 ///
 /// Consistency is the caller's job: run this only against a store whose
 /// writes are frozen, because the reads span many calls.
-pub async fn export_state_from(
-    store: &(dyn crate::store::ControlPlaneAuthStore + Send + Sync),
-) -> StoreResult<ExportedState> {
+pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedState> {
     let tenant_snapshot = store.tenant_snapshot().await?;
     let namespace_snapshot = store.namespace_snapshot().await?;
     let stream_snapshot = store.stream_snapshot().await?;
@@ -441,7 +440,7 @@ pub async fn export_state_from(
 /// Every revocation, paged through the feed and ordered as the in-memory
 /// store exports them.
 async fn all_principal_revocations(
-    store: &(dyn crate::store::ControlPlaneAuthStore + Send + Sync),
+    store: &MetadataStore,
 ) -> StoreResult<Vec<crate::auth::revocation::PrincipalRevocation>> {
     let mut rows = Vec::new();
     let mut since = 0;

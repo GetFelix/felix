@@ -3,7 +3,7 @@ use super::InMemoryStore;
 use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
 use crate::auth::idp_registry::IdpIssuerConfig;
 use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
-use crate::store::{AuthStore, StoreError, StoreResult};
+use crate::store::{StoreError, StoreResult};
 
 pub(super) async fn list_idp_issuers(
     store: &InMemoryStore,
@@ -241,14 +241,6 @@ pub(super) async fn set_tenant_auth_bootstrapped(
     Ok(())
 }
 
-pub(super) async fn ensure_signing_key_current(
-    store: &InMemoryStore,
-    tenant_id: &str,
-) -> StoreResult<TenantSigningKeys> {
-    let candidate = crate::auth::keys::generate_signing_keys().map_err(StoreError::Unexpected)?;
-    Ok(install_signing_keys_if_absent(store, tenant_id, candidate).await)
-}
-
 pub(super) async fn seed_rbac_policies_and_groupings(
     store: &InMemoryStore,
     tenant_id: &str,
@@ -302,10 +294,10 @@ pub(super) async fn bootstrap_tenant_auth(
     // replayed or raced bootstrap cannot rotate a tenant's keys.
     let keys = install_signing_keys_if_absent(store, tenant_id, seed.signing_keys).await;
     for issuer in seed.issuers {
-        store.upsert_idp_issuer(tenant_id, issuer).await?;
+        store.apply_upsert_idp_issuer(tenant_id, issuer).await?;
     }
     store
-        .seed_rbac_policies_and_groupings(tenant_id, seed.policies, seed.groupings)
+        .apply_seed_rbac_policies_and_groupings(tenant_id, seed.policies, seed.groupings)
         .await?;
     // Last, so a failure above leaves the tenant retryable rather than
     // half-initialized and claimed.
@@ -320,7 +312,7 @@ pub(super) async fn bootstrap_tenant_auth(
 /// Store `candidate` unless the tenant already has keys, and return whichever
 /// set is stored. Check and insert share one write lock, or racing callers
 /// each insert their own and all but the last hand out keys that are gone.
-async fn install_signing_keys_if_absent(
+pub(crate) async fn install_signing_keys_if_absent(
     store: &InMemoryStore,
     tenant_id: &str,
     candidate: TenantSigningKeys,

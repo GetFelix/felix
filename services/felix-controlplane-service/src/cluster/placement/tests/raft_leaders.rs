@@ -5,7 +5,6 @@
 use super::super::raft_leaders::{RAFT_REPLACEMENTS_PER_PASS, single_move_undone};
 use super::*;
 use crate::model::RaftTarget;
-use crate::store::ControlPlaneStore;
 
 pub(super) const ABC: [&str; 3] = ["broker-a", "broker-b", "broker-c"];
 
