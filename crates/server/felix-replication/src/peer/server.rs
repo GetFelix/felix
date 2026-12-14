@@ -402,16 +402,20 @@ impl PeerServer {
                 raft_control,
             },
         };
+        // One count across both listeners, so a second listener does not
+        // double what a peer may hold open.
+        let counts: Arc<parking_lot::Mutex<Admitted>> = Arc::default();
         let control = self.control.map(|control| {
             let accepting = accept(
                 control.server,
                 listening.clone(),
+                Arc::clone(&counts),
                 control.runtime.clone(),
                 shutdown.clone(),
             );
             control.runtime.spawn(accepting)
         });
-        accept(self.server, listening, self.app, shutdown).await;
+        accept(self.server, listening, counts, self.app, shutdown).await;
         if let Some(control) = control {
             let _ = control.await;
         }
@@ -430,14 +434,13 @@ struct Listening {
 }
 
 /// Accept connections on `server` until cancelled, with handlers on `app`.
-/// Each listener counts its own connections toward the inbound limits.
 async fn accept(
     server: QuicServer,
     listening: Listening,
+    counts: Arc<parking_lot::Mutex<Admitted>>,
     app: tokio::runtime::Handle,
     shutdown: CancellationToken,
 ) {
-    let counts: Arc<parking_lot::Mutex<Admitted>> = Arc::default();
     loop {
         let connection = tokio::select! {
             _ = shutdown.cancelled() => break,

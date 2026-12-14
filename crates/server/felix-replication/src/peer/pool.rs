@@ -337,15 +337,24 @@ impl PeerPool {
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         if let Some(control) = &self.control
             && is_raft_control(&message)
-            && let Some(at) = self.control_addr(node_id, addr)
         {
             // Only over a connection already up: a heartbeat must not wait
             // out a dial to a port it cannot reach. Until one is, and
-            // whenever one is lost, the first connection carries them.
+            // whenever one is lost, the first connection carries them. Its
+            // address is not looked up again: with heartbeats gone from it,
+            // the first connection may close as idle.
             if control.has_live(node_id) {
-                return control.request_inner(node_id, at, message, false).await;
+                match control
+                    .request_inner(node_id, addr, message.clone(), false)
+                    .await
+                {
+                    // Lost since the check; nothing was sent.
+                    Err(PeerError::Unavailable { .. }) if !control.has_live(node_id) => {}
+                    answered => return answered,
+                }
+            } else if let Some(at) = self.control_addr(node_id, addr) {
+                control.dial_soon(node_id, at);
             }
-            control.dial_soon(node_id, at);
         }
         self.request_inner(node_id, addr, message, true).await
     }
