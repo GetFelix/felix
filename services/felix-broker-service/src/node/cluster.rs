@@ -709,8 +709,8 @@ pub(super) fn bind_peer_listener(
                     Some(runtime) => server.with_control_listener(runtime)?,
                     None => server,
                 };
-                if let Some(addr) = server.control_addr() {
-                    tracing::info!(addr = %addr?, "Raft control listener started");
+                if let Some(Ok(addr)) = server.control_addr() {
+                    tracing::info!(%addr, "Raft control listener started");
                 }
                 // Shared with the pool, so a leader knows what a replica that
                 // only ever dialled it can do.

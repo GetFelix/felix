@@ -310,8 +310,8 @@ do not, so stream groups opening in bulk keep the shared runtime busy. On
 those brokers Raft heartbeats, votes and read indexes go over a second
 peer listener and connections that run on a 2-thread runtime of their own,
 so a lease read does not wait behind the opens. Appends with entries
-stay on the shared runtime, because moving them cost about 5% of
-single-message latency.
+stay on the shared runtime: in the measurements on #3808, moving them
+cost about 5% of single-message latency.
 
 ## Putting it together: what a "saturated" system looks like
 

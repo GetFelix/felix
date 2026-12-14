@@ -277,8 +277,10 @@ bound on that runtime. Appends that carry entries, written reports,
 snapshots, base pulls and every forward stay on the first listener, beside
 the groups and fanout they feed. It uses the control connection only once
 it is up: the first such message to a peer goes over the first listener and
-queues a dial in the background, and whenever the control connection is
-down they go over the first listener again. A caller that dialled a port
+queues a dial in the background. Whenever the control connection or the
+first one is down they go over the first listener again, so a peer that
+cannot get appends through also stops getting heartbeats and elects a new
+leader. A caller that dialled a port
 other than the listener port the answer names went through a proxy or a
 port mapping, which would not carry the second port, so it keeps to the
 first listener.

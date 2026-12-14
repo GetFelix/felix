@@ -291,7 +291,9 @@ where
     // client may connect.
     let client_endpoints = Arc::new(crate::cluster::client_endpoints::ClientEndpoints::new());
     let peer_shutdown = CancellationToken::new();
-    let raft_control_runtime = cluster::raft_control_runtime(&config, shard_raft);
+    let raft_control_runtime = (shard_engine == crate::config::ShardEngine::Raft)
+        .then(|| cluster::raft_control_runtime(&config, shard_raft))
+        .flatten();
     let cluster::Peers {
         tls: peer_tls,
         pool: peers,

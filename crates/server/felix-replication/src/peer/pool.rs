@@ -340,10 +340,11 @@ impl PeerPool {
         {
             // Only over a connection already up: a heartbeat must not wait
             // out a dial to a port it cannot reach. Until one is, and
-            // whenever one is lost, the first connection carries them. Its
-            // address is not looked up again: with heartbeats gone from it,
-            // the first connection may close as idle.
-            if control.has_live(node_id) {
+            // whenever either is lost, the first connection carries them, so
+            // a peer whose appends cannot get through stops hearing
+            // heartbeats too and elects. A first connection closed as idle
+            // is dialled again the same way.
+            if control.has_live(node_id) && self.has_live(node_id) {
                 match control
                     .request_inner(node_id, addr, message.clone(), false)
                     .await
@@ -385,9 +386,10 @@ impl PeerPool {
     /// queued or the peer is in its backoff.
     fn dial_soon(self: &Arc<Self>, node_id: &str, addr: SocketAddr) {
         let peer = self.peer(node_id);
-        if peer
-            .dial_queued
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        if peer.state.lock().in_backoff()
+            || peer
+                .dial_queued
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return;
         }
