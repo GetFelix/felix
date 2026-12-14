@@ -256,7 +256,7 @@ does (four to seven cores), a broker binds a second internal listener on the
 same address and a free port, with its endpoint and handlers on a runtime of
 their own (`node/cluster.rs`, `raft_control_runtime`). It serves what the
 first listener serves, to the same peers, under the same mTLS and `Hello`
-rules. It travels on `HelloCapableOk` after the layouts, and only when the
+rules. Its port travels on `HelloCapableOk` after the layouts, and only when the
 bits include `RAFT_CONTROL_PORT`: the port the first listener bound, then
 the control listener's port.
 
@@ -283,12 +283,16 @@ other than the listener port the answer names went through a proxy or a
 port mapping, which would not carry the second port, so it keeps to the
 first listener.
 
-This changes nothing Raft relies on. Heartbeats and votes already went on a
-stream of their own, apart from appends, and were answered as they finished,
-so their order relative to appends was never kept. A heartbeat that
+Raft never relied on heartbeats and appends arriving in order: heartbeats
+and votes already went on a stream of their own and were answered as they
+finished, so a second connection reorders nothing that was ordered. A heartbeat that
 arrives before an append sent ahead of it cannot commit that append's
 entries early: openraft commits on a follower only up to the log it has
 accepted from the current leader (`calculate_local_committed`).
+A late heartbeat or vote from an earlier term is refused on its term, as
+it would be on any stream. A leader's lease and read rounds count from when
+a heartbeat was sent, not when its answer came back, so a slow answer never
+stretches a lease.
 
 ### Versioning
 

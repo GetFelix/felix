@@ -3251,7 +3251,12 @@ that thread's queue, and one wake-up runs every ready task of every group.
 - Work all groups share never runs on, or waits for, one group's thread,
   or a stream group busy opening in bulk would hold up a cache group (#3503).
   Heartbeat batches' timers and sends and the data root's mark writes run on
-  the broker runtime. Once a peer has its full set of connections, a send
+  the broker runtime, except where stream groups have no threads and the
+  cache group has one. There the broker runtime is the busy one when shards
+  open in bulk, so heartbeat batches, votes and read indexes go through a
+  2-thread Raft control runtime with a peer listener and connections of
+  their own (#3808; `docs/internal-protocol.md`, "Raft control listener").
+  Once a peer has its full set of connections, a send
   takes no lock held across an await (one waits only while the pool dials up
   to its size). Quinn drivers and stream pumps run on the QUIC I/O runtime,
   or else the runtime the peer endpoint was bound on.
