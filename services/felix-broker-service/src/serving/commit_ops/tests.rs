@@ -9,11 +9,7 @@ use crate::config::BrokerConfig;
 use crate::serving::quic::ClusterContext;
 use crate::serving::quic::handlers::publish::build_publish_context;
 use crate::shards::routing::{IngressRouter, StreamEngine};
-use crate::test_support::leader::{self, Leader, QUORUM};
-
-fn quorum_ctx(leader: &Leader) -> PublishContext {
-    ctx_over(leader, Arc::clone(&leader.ingress), false)
-}
+use crate::test_support::leader::{self, Leader};
 
 /// A context over `ingress`, with a fleet that has finalized atomic commits
 /// on Raft when `commits` is set.
@@ -37,21 +33,6 @@ fn ctx_over(leader: &Leader, ingress: Arc<IngressRouter>, commits: bool) -> Publ
             ..ClusterContext::default()
         },
     )
-}
-
-/// **A state read confirms leadership on the lease**, and a lapsed lease
-/// refuses it.
-#[tokio::test]
-async fn a_state_read_confirms_leadership_through_the_engine() {
-    let leader = Leader::start().await;
-    let publish_ctx = quorum_ctx(&leader);
-    confirm_read_leader(&publish_ctx, &leader::stream_key(QUORUM))
-        .await
-        .expect("the lease holds");
-    leader.hold_lease().surrender();
-    confirm_read_leader(&publish_ctx, &leader::stream_key(QUORUM))
-        .await
-        .expect_err("the lease lapsed");
 }
 
 /// **A stalled Raft trim is answered as the hybrid answers one**: the

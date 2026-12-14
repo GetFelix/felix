@@ -317,7 +317,7 @@ impl RaftShards {
         let leading = Arc::new(Leading {
             broker: Arc::clone(&broker),
             groups: Arc::new(groups::Groups::new(
-                groups::OnRaft::new(RaftEngine::new(runtime.clone()), Arc::clone(&terms)),
+                groups::OnRaft::new(runtime.clone(), Arc::clone(&terms)),
                 visibility,
                 max_attempts,
             )),
@@ -339,7 +339,12 @@ impl RaftShards {
         runtime.carry_snapshot_offsets_when(move || {
             offsets.supports(felix_common::fleet::RAFT_SNAPSHOT_OFFSETS)
         });
-        let memory = memory::EngineMemory::new(local.clone(), Arc::clone(&broker), runtime.clone());
+        let memory = memory::EngineMemory::new(
+            local.clone(),
+            Arc::clone(&broker),
+            runtime.clone(),
+            Arc::clone(&leading.groups),
+        );
         let shards = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             memory,

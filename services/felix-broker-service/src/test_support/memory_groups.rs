@@ -47,6 +47,16 @@ pub(crate) async fn engine_served() -> EngineServed {
 
 /// [`engine_served`] for the broker named `local`.
 pub(crate) async fn engine_served_as(local: &str) -> EngineServed {
+    engine_served_on(local, false).await
+}
+
+/// [`engine_served`] on a broker configured to serve consumer groups, as a
+/// broker with durable storage is.
+pub(crate) async fn engine_served_with_groups() -> EngineServed {
+    engine_served_on(LOCAL, true).await
+}
+
+async fn engine_served_on(local: &str, groups: bool) -> EngineServed {
     use crate::shards::routing::EngineShards;
 
     let root = tempfile::tempdir().expect("tempdir");
@@ -55,9 +65,27 @@ pub(crate) async fn engine_served_as(local: &str) -> EngineServed {
         preallocate_segments: false,
         ..Default::default()
     };
-    let storage = felix_broker::DurableStorage::open(root.path(), config).expect("storage");
-    let broker =
+    let streams = match groups {
+        true => root.path().join("streams"),
+        false => root.path().to_path_buf(),
+    };
+    let storage = felix_broker::DurableStorage::open(&streams, config.clone()).expect("storage");
+    let mut broker =
         Broker::new(felix_storage::EphemeralCache::new().into()).with_durable_storage(storage);
+    if groups {
+        broker = broker.with_consumer_groups(
+            Arc::new(
+                felix_broker::ConsumerGroups::open(root.path().join("groups"), config.clone())
+                    .expect("groups"),
+            ),
+            Arc::new(
+                felix_broker::DeadLetters::open(root.path().join("dead-letters"), config)
+                    .expect("dead letters"),
+            ),
+            std::time::Duration::from_secs(30),
+            3,
+        );
+    }
     broker.register_tenant("t1").await.expect("tenant");
     broker.register_namespace("t1", "ns").await.expect("ns");
     broker

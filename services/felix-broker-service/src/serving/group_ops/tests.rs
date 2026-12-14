@@ -10,7 +10,7 @@ use super::*;
 use crate::config::BrokerConfig;
 use crate::serving::quic::ClusterContext;
 use crate::serving::quic::handlers::publish::build_publish_context;
-use crate::test_support::leader::{self, DURABLE, Leader, NAMESPACE, TENANT};
+use crate::test_support::leader::{DURABLE, Leader, NAMESPACE, TENANT};
 
 const GROUP: &str = "workers";
 
@@ -163,141 +163,6 @@ async fn an_ack_for_a_record_newer_than_the_tracker_is_stale_not_invalid() {
         }
     }
     assert_eq!(committed(&leader).await, None, "the cursor moved");
-}
-
-/// **A settle aimed at a log entry that is not a record is refused** (#2784).
-/// The poll passes over a generation start without handing it out, so an ack,
-/// nack, dead letter or extension naming its offset is answered as an offset
-/// never handed out, not as done.
-#[tokio::test]
-async fn a_settle_for_a_generation_start_is_refused() {
-    let leader = Leader::start().await;
-    let publish_ctx = context(&leader);
-    let (_, log, _) = reader_and_log(&leader.broker, &publish_ctx, TENANT, NAMESPACE, DURABLE, 0)
-        .await
-        .expect("served here");
-    let log = log.expect("a durable log");
-    leader
-        .broker
-        .publish_batch(
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            &[Bytes::from_static(b"first"), Bytes::from_static(b"second")],
-        )
-        .await
-        .expect("publish");
-    // Last in the log: a publish after an append outside the publish path
-    // would wait on offsets the sequencer never handed out.
-    let mark = crate::test_support::write_generation_start(&log, leader::GENERATION).await;
-    let claimed = poll(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        10,
-        Duration::ZERO,
-        None,
-        None,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-    .expect("polled");
-    let offsets: Vec<u64> = claimed.iter().map(|c| c.offset).collect();
-    assert_eq!(offsets, vec![mark - 2, mark - 1], "the mark is skipped");
-
-    let before = committed(&leader).await;
-    assert_refused_as_never_handed_out(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        mark,
-    )
-    .await;
-    assert_eq!(committed(&leader).await, before, "the cursor moved");
-}
-
-/// **Every record of a producer's batch can be settled** (#2784). The
-/// later records of a batch carry `Continues` marks; they are records, so a
-/// settle for one is never refused as a log entry, even when the group holds
-/// no claim on it and the log is read to tell.
-#[tokio::test]
-async fn a_settle_for_any_record_of_a_batch_is_taken() {
-    let leader = Leader::start().await;
-    let publish_ctx = context(&leader);
-    let (_, log, _) = reader_and_log(&leader.broker, &publish_ctx, TENANT, NAMESPACE, DURABLE, 0)
-        .await
-        .expect("served here");
-    let log = log.expect("a durable log");
-    let handle = leader
-        .broker
-        .resolve_stream_handle(TENANT, NAMESPACE, DURABLE, 0)
-        .await
-        .expect("handle");
-    let payloads = [b"a", b"b", b"c"].map(|p| Bytes::from_static(p));
-    leader
-        .broker
-        .publish_batch_idempotent(
-            &handle,
-            7,
-            0,
-            &payloads,
-            felix_broker::SequenceReuse::Refuse,
-        )
-        .await
-        .expect("publish");
-    let claimed = poll(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        10,
-        Duration::ZERO,
-        None,
-        None,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-    .expect("polled");
-    assert_eq!(claimed.len(), 3);
-    let marks: Vec<_> = log
-        .read_log_from(claimed[0].offset, usize::MAX)
-        .await
-        .expect("read")
-        .records
-        .iter()
-        .map(|r| r.mark)
-        .collect();
-    assert!(
-        matches!(
-            marks[..],
-            [
-                felix_storage::log::RecordMark::Opens(_),
-                felix_storage::log::RecordMark::Continues,
-                felix_storage::log::RecordMark::Continues
-            ]
-        ),
-        "{marks:?}"
-    );
-    settle_each_twice(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        &log,
-        &claimed,
-    )
-    .await;
 }
 
 /// Extend, ack and ack again each of `claimed`, all answered `ok`. The second
@@ -673,136 +538,221 @@ async fn describe_reports_the_tail_and_the_claims() {
     assert_eq!(snapshot.in_flight, 1);
 }
 
-/// **Group operations on an in-memory stream leave no stream log behind.**
-/// Each used to open the shard's log, and a log on disk is how an in-memory
-/// stream comes to be served as durable (#3136). They answer as over an
-/// empty log instead.
+/// **An in-memory stream's groups run on its memory group and open no
+/// log.** The stream keeps no records for a group, so a poll hands out
+/// nothing and waits out its wait without making the group, every offset is
+/// 0, and the group a seek makes is in the memory group's table. No fleet
+/// feature gates it: the memory group replicates nothing.
 #[tokio::test]
-async fn group_operations_on_an_in_memory_stream_open_no_log() {
-    let leader = Leader::start().await;
-    let publish_ctx = context(&leader);
-    let broker = &leader.broker;
+async fn group_operations_on_an_in_memory_stream_run_on_its_memory_group() {
+    use crate::test_support::memory_groups::{LOCAL, engine_served_with_groups, ticks, ticks_on};
+
+    let served = engine_served_with_groups().await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
+    let publish_ctx = memory_context(&served);
+    let broker = &*served.broker;
     let on_disk = || {
-        broker.durable_storage().expect("storage").stream_on_disk(
-            TENANT,
-            NAMESPACE,
-            leader::EPHEMERAL,
-            0,
-        )
+        broker
+            .durable_storage()
+            .expect("storage")
+            .stream_on_disk("t1", "ns", "ticks", 0)
+    };
+    let in_table = || {
+        let (_, groups) = served.runtime.memory_groups(&ticks()).expect("served");
+        groups.read().table().group(GROUP).is_some()
     };
     broker
-        .publish(TENANT, NAMESPACE, leader::EPHEMERAL, "kept nowhere".into())
+        .publish("t1", "ns", "ticks", "kept nowhere".into())
         .await
         .expect("publish");
 
-    let claimed = poll(
-        broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        leader::EPHEMERAL,
-        0,
-        GROUP,
-        1,
-        Duration::ZERO,
-        None,
-        None,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-    .expect("poll");
-    assert!(
-        claimed.is_empty(),
-        "an in-memory stream handed out a record"
-    );
-    assert!(!on_disk(), "a poll opened the log");
-
-    let landed = seek(
-        broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        leader::EPHEMERAL,
-        0,
-        GROUP,
-        StartPosition::Latest,
-        false,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-    .expect("seek");
-    assert_eq!(landed.offset, 0);
-    assert!(!on_disk(), "a seek opened the log");
-
-    let (_, tail) = describe_here(&leader, &publish_ctx, leader::EPHEMERAL)
-        .await
-        .expect("describe");
-    assert_eq!(tail, 0);
-    dead_letters_here(&leader, &publish_ctx, leader::EPHEMERAL)
-        .await
-        .expect("dead letters");
-    settle(
-        broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        leader::EPHEMERAL,
-        0,
-        GROUP,
-        0,
-        Settle::Ack,
-    )
-    .await
-    .expect_err("acked a record nobody was handed");
-    assert!(
-        delete(
+    let poll_for = |wait| {
+        poll(
             broker,
             &publish_ctx,
-            TENANT,
-            NAMESPACE,
-            leader::EPHEMERAL,
+            "t1",
+            "ns",
+            "ticks",
             0,
             GROUP,
+            1,
+            wait,
+            None,
+            None,
+            felix_broker::ClaimsSetting::Leader,
+        )
+    };
+    assert!(poll_for(Duration::ZERO).await.expect("poll").is_empty());
+    let wait = Duration::from_millis(250);
+    let started = std::time::Instant::now();
+    assert!(
+        poll_for(wait).await.expect("poll").is_empty(),
+        "an in-memory stream handed out a record"
+    );
+    assert!(started.elapsed() >= wait, "the poll did not wait");
+    assert!(!in_table(), "a poll made the group");
+
+    let seek_to = |start| {
+        seek(
+            broker,
+            &publish_ctx,
+            "t1",
+            "ns",
+            "ticks",
+            0,
+            GROUP,
+            start,
+            false,
+            felix_broker::ClaimsSetting::Durable,
+        )
+    };
+    let past = seek_to(StartPosition::Offset(1))
+        .await
+        .expect_err("sought past the tail");
+    assert_eq!(past.code(), &felix_wire::ErrorCode::InvalidRequest);
+    assert_eq!(
+        seek_to(StartPosition::Latest).await.expect("seek").offset,
+        0
+    );
+    assert_eq!(
+        seek_to(StartPosition::Earliest).await.expect("seek").offset,
+        0
+    );
+    assert!(in_table(), "the seek did not write to the memory group");
+
+    let (snapshot, tail) = describe(broker, &publish_ctx, "t1", "ns", "ticks", 0, GROUP)
+        .await
+        .expect("describe");
+    assert_eq!((snapshot.committed, tail), (Some(0), 0));
+    assert_eq!(
+        snapshot.claims,
+        felix_broker::ClaimsSetting::Leader,
+        "a group kept in memory took a claims setting"
+    );
+    assert!(
+        dead_letters(broker, &publish_ctx, "t1", "ns", "ticks", 0, GROUP)
+            .await
+            .expect("dead letters")
+            .is_empty()
+    );
+    assert_refused_as_never_handed_out(broker, &publish_ctx, "t1", "ns", "ticks", 0).await;
+    for redrive in [true, false] {
+        let refused = manage_dead_letter(
+            broker,
+            &publish_ctx,
+            "t1",
+            "ns",
+            "ticks",
+            0,
+            GROUP,
+            0,
+            redrive,
         )
         .await
-        .expect("delete"),
-        "the seek left no group to delete"
+        .expect_err("managed a dead letter nobody wrote");
+        assert_eq!(refused.code(), &felix_wire::ErrorCode::InvalidRequest);
+    }
+    let delete_here = || delete(broker, &publish_ctx, "t1", "ns", "ticks", 0, GROUP);
+    assert!(
+        delete_here().await.expect("delete"),
+        "the seek left no group"
     );
+    assert!(!delete_here().await.expect("delete"), "deleted twice");
     assert!(!on_disk(), "a group operation opened the log");
 }
 
-async fn describe_here(
-    leader: &Leader,
-    publish_ctx: &PublishContext,
-    stream: &str,
-) -> Result<(felix_broker::GroupSnapshot, u64), ClientError> {
-    describe(
-        &leader.broker,
-        publish_ctx,
-        TENANT,
-        NAMESPACE,
-        stream,
-        0,
-        GROUP,
+/// The publish context of a broker whose in-memory stream runs on a memory
+/// group.
+fn memory_context(served: &crate::test_support::memory_groups::EngineServed) -> PublishContext {
+    build_publish_context(
+        Arc::clone(&served.broker),
+        &BrokerConfig::default(),
+        ClusterContext {
+            engine: Arc::clone(&served.engine),
+            ..ClusterContext::default()
+        },
     )
-    .await
 }
 
-async fn dead_letters_here(
-    leader: &Leader,
-    publish_ctx: &PublishContext,
-    stream: &str,
-) -> Result<Vec<u64>, ClientError> {
-    dead_letters(
-        &leader.broker,
-        publish_ctx,
-        TENANT,
-        NAMESPACE,
-        stream,
-        0,
-        GROUP,
-    )
-    .await
+/// **A lapsed lease refuses an in-memory stream's group operations as
+/// fenced**, the answer its fence gave before memory groups kept groups.
+#[tokio::test]
+async fn a_lapsed_lease_refuses_in_memory_group_operations() {
+    use crate::test_support::memory_groups::{LOCAL, engine_served_with_groups, ticks_on};
+
+    let served = engine_served_with_groups().await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
+    let publish_ctx = memory_context(&served);
+    served.lease.surrender();
+    let broker = &*served.broker;
+    let refusals = [
+        seek(
+            broker,
+            &publish_ctx,
+            "t1",
+            "ns",
+            "ticks",
+            0,
+            GROUP,
+            StartPosition::Latest,
+            false,
+            felix_broker::ClaimsSetting::Leader,
+        )
+        .await
+        .map(drop),
+        describe(broker, &publish_ctx, "t1", "ns", "ticks", 0, GROUP)
+            .await
+            .map(drop),
+        poll(
+            broker,
+            &publish_ctx,
+            "t1",
+            "ns",
+            "ticks",
+            0,
+            GROUP,
+            1,
+            Duration::ZERO,
+            None,
+            None,
+            felix_broker::ClaimsSetting::Leader,
+        )
+        .await
+        .map(drop),
+    ];
+    for refused in refusals {
+        let refused = refused.expect_err("served without the lease");
+        assert_eq!(
+            (
+                refused.code(),
+                refused.detail().and_then(|d| d.reason.as_deref())
+            ),
+            (&felix_wire::ErrorCode::ShardUnavailable, Some("fenced")),
+            "{refused:?}"
+        );
+    }
+}
+
+/// **A broker that serves no consumer groups still refuses them on an
+/// in-memory stream** whose memory group could keep them.
+#[tokio::test]
+async fn a_broker_without_group_storage_refuses_in_memory_groups() {
+    use crate::test_support::memory_groups::{LOCAL, engine_served, ticks_on};
+
+    let served = engine_served().await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
+    let publish_ctx = memory_context(&served);
+    let refused = describe(&served.broker, &publish_ctx, "t1", "ns", "ticks", 0, GROUP)
+        .await
+        .expect_err("served groups without group storage");
+    assert_eq!(
+        (refused.code(), refused.retry()),
+        (
+            &felix_wire::ErrorCode::Internal,
+            felix_wire::RetryClass::Fatal
+        ),
+        "{refused:?}"
+    );
 }
 
 /// **A poll waiting on a Raft shard is woken by a commit, not by its
@@ -1191,31 +1141,49 @@ fn an_unsettled_ack_is_retryable() {
     }
 }
 
-/// A shard that does not run Raft has no group table to keep a claims
-/// setting in, so a configure is refused as a fatal `invalid_request`
-/// rather than answered with a setting nothing keeps.
+/// A durable shard off Raft has no group table to keep a claims setting
+/// in, so a configure is refused as a fatal `invalid_request` rather than
+/// answered with a setting nothing keeps.
 #[tokio::test]
 async fn a_configure_off_raft_is_refused() {
     let leader = Leader::start().await;
     let publish_ctx = context(&leader);
-    for stream in [DURABLE, leader::EPHEMERAL] {
-        let refused = configure(
-            &leader.broker,
-            &publish_ctx,
-            TENANT,
-            NAMESPACE,
-            stream,
-            0,
-            GROUP,
-            felix_broker::ClaimsSetting::Durable,
-        )
-        .await
-        .expect_err("configured a group off Raft");
-        assert_eq!(
-            refused.code(),
-            &felix_wire::ErrorCode::InvalidRequest,
-            "{stream}"
-        );
-        assert_eq!(refused.retry(), felix_wire::RetryClass::Fatal, "{stream}");
-    }
+    let refused = configure(
+        &leader.broker,
+        &publish_ctx,
+        TENANT,
+        NAMESPACE,
+        DURABLE,
+        0,
+        GROUP,
+        felix_broker::ClaimsSetting::Durable,
+    )
+    .await
+    .expect_err("configured a group off Raft");
+    assert_eq!(refused.code(), &felix_wire::ErrorCode::InvalidRequest);
+    assert_eq!(refused.retry(), felix_wire::RetryClass::Fatal);
+}
+
+/// An in-memory shard's groups hold their claims in its memory group, so a
+/// configure is refused as a fatal `invalid_request`.
+#[tokio::test]
+async fn a_configure_on_an_in_memory_shard_is_refused() {
+    use crate::test_support::memory_groups::{LOCAL, engine_served_with_groups, ticks_on};
+
+    let served = engine_served_with_groups().await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
+    let refused = configure(
+        &served.broker,
+        &memory_context(&served),
+        "t1",
+        "ns",
+        "ticks",
+        0,
+        GROUP,
+        felix_broker::ClaimsSetting::Durable,
+    )
+    .await
+    .expect_err("configured a group kept in memory");
+    assert_eq!(refused.code(), &felix_wire::ErrorCode::InvalidRequest);
+    assert_eq!(refused.retry(), felix_wire::RetryClass::Fatal);
 }

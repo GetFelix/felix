@@ -162,11 +162,23 @@ impl StreamEngine {
         }
     }
 
-    /// The consumer groups of `shard`, when a Raft group runs it here.
-    pub(crate) fn raft_groups(&self, shard: &ShardKey) -> Option<&Arc<super::raft::RaftGroups>> {
+    /// The consumer groups of `shard`, when a Raft member or a memory group
+    /// runs it here.
+    pub(crate) fn raft_groups(&self, shard: &ShardKey) -> Option<GroupsHere<'_>> {
         let raft = self.raft.get()?;
-        raft.holds(shard).then(|| raft.groups())
+        let in_memory = raft.memory().serves(shard);
+        (in_memory || raft.holds(shard)).then(|| GroupsHere {
+            groups: raft.groups(),
+            in_memory,
+        })
     }
+}
+
+/// A shard's consumer groups on this broker, from [`StreamEngine::raft_groups`].
+pub(crate) struct GroupsHere<'a> {
+    pub(crate) groups: &'a Arc<super::raft::RaftGroups>,
+    /// Kept by the shard's memory group: no log, and lost with the group.
+    pub(crate) in_memory: bool,
 }
 
 impl StreamEngine {
@@ -190,10 +202,10 @@ impl StreamEngine {
 /// group's log, so neither the broker nor any hybrid store may open a log for
 /// one by itself: what it wrote would be served by nothing, and its directory
 /// would keep the group from claiming the shard. Call it before the first
-/// stream or cache is registered. An in-memory stream still runs on the
-/// hybrid lifecycle: registration keeps its group and dead-letter state open
-/// in the hybrid stores (`Broker::settle_incarnation`), and a group op checks
-/// for the member itself (`group_ops::raft::on_raft`).
+/// stream or cache is registered. An in-memory stream's registration still
+/// opens group and dead-letter state in the hybrid stores
+/// (`Broker::settle_incarnation`), though its groups are served from its
+/// memory group.
 pub(crate) fn leave_stores_to_engines(broker: &felix_broker::Broker) {
     broker.leave_durable_streams_to_engines();
     if let Some(groups) = broker.consumer_groups() {
