@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797236089298,
+  "lastUpdate": 1797240244063,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85748,6 +85748,58 @@ window.BENCHMARK_DATA = {
             "range": "84863.88",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1663890.26\nmean: 1639696.37\nstdev: 84863.88\ncv: 5.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cebe36b0d47eb17254c2c695e5994869f12d69a2",
+          "message": "broker: RaftGroups is the only consumer-group module (#3833) (#3837)\n\n* broker: memory groups serve consumer groups; group_ops takes one path (#3833)\n\n* broker: delete GroupReader and the hybrid group stores (#3833)\n\n* changelog: a move already lost an in-memory stream's group state (#3833)\n\n* formal: retire FelixGroups with GroupReader (#3833)\n\nFelixGroups modelled the dead-letter and cursor logs each replica flushed\nand shipped on its own. This change deletes them with GroupReader, so the\nmodel, its seven configurations and its five evidence tests go together.\nFelixRaftGroups models the group table that replaced them.\n\nAn in-memory stream's group table applies entries through the same fold\nFelixRaftGroups models, with one member, applied as admitted, and no change\nof leader inside a generation: a subset of that model's behaviours.\n\n* groups: clear the last proposed entry on step down; fix stale group docs (#3833)",
+          "timestamp": "2026-12-14T09:15:53Z",
+          "tree_id": "8d2b7a5e5f74490584bcd22c7ba4656d87abcbd9",
+          "url": "https://github.com/GetFelix/felix/commit/cebe36b0d47eb17254c2c695e5994869f12d69a2"
+        },
+        "date": 1797240243258,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 680423.47,
+            "range": "92034.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 680423.47\nmean: 657998.11\nstdev: 92034.44\ncv: 13.99%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 680423.47,
+            "range": "92034.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 680423.47\nmean: 657998.11\nstdev: 92034.44\ncv: 13.99%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 162929.89,
+            "range": "1612.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 162929.89\nmean: 162519.39\nstdev: 1612.98\ncv: 0.99%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1629298.94,
+            "range": "16129.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1629298.94\nmean: 1625193.92\nstdev: 16129.80\ncv: 0.99%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
