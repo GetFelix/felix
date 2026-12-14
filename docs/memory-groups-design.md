@@ -567,16 +567,25 @@ or returns offsets. Today's documented behaviour is kept for each one:
 | Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:304-308` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
 | Atomic commit | Refused (`CommitNeedsDurableStream`) | `serving/commit_ops.rs` `commit_on_raft` | Refuse with the same error before dispatching |
-| Trim | Not available without a log | `serving/commit_ops.rs:300` `trim_at_on_raft` | Refuse |
+| Trim | Not available without a log | `serving/commit_ops.rs` `trim_at_on_raft` | Refuse with `TrimNeedsDurableStream` before dispatching |
 | Replay, bounded subscribe, `offset_for_time` | Refused: needs a durable stream (`docs/protocol.md`) | Raft log reads | Refuse |
 
 The engine gets one question for these, whether the shard has a durable log,
 asked before `on_raft`; `on_raft` keeps meaning "this engine runs it". A
 failing-first test, `a_memory_group_refuses_every_offset_bearing_request`,
-drives each row. A conditional publish or commit that takes the path
-for shards not on Raft (`serving/commit_ops.rs` `leader_write`) is refused
-before its dispatch, which on a standalone broker would open the stream's
-memory group (`a_conditional_write_to_an_in_memory_stream_never_reaches_its_group`).
+drives each row. A conditional publish, commit, trim or state read to an
+in-memory stream is refused before its write dispatch (`serving/commit_ops.rs`
+`refuse_in_memory`), which on a standalone broker would open the stream's
+memory group
+(`an_offset_bearing_request_to_an_in_memory_stream_never_reaches_its_group`).
+The refusal is final only on the broker that serves the shard. Any other
+cluster member answers from routing, because its registration of the stream
+may be stale: `not_leader` naming the owner, or `shard_unavailable` while the
+owner is unknown or unreachable
+(`an_in_memory_stream_led_elsewhere_answers_not_leader`). One to a durable
+stream goes to the shard's Raft group, and a broker with no group for it
+answers from routing: `not_leader` naming the leader, or not ready
+(`a_durable_shard_without_a_raft_group_here_takes_no_write`).
 
 ## The control plane
 
@@ -636,8 +645,8 @@ feed's next pass, and a write to the new incarnation meanwhile would pass
 through the old group and be dropped when the pass closed it
 (`a_recreated_stream_keeps_what_it_acknowledged_before_the_next_pass`). The
 delete has already ended the old incarnation's subscribers; the new one
-starts empty at offset 0. A broker built
-without the `raft` feature has no groups and keeps the old in-memory path.
+starts empty at offset 0. Every broker build has memory groups: the service
+always builds the Raft engine.
 
 ## Cost
 
@@ -837,7 +846,8 @@ Counted at ebbd6ae31, tests included:
 | `shards/routing/` servable set | part of 3,540 in 5 files | Done (#3361) |
 | `shards/routing/` `dispatch_in` and the memory feed arm | part of 3,540 in 5 files | PR 6; the move hold and `settle` are gone (#3361) |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
-| Non-Raft branches of `publish/worker.rs`, `serving/cache_routing.rs`, `serving/commit_ops.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6 |
+| Non-Raft branches of `publish/worker.rs` and `serving/commit_ops.rs` | | Done (#3361) |
+| Non-Raft branches of `serving/cache_routing.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6; the cache branches wait on what replaces a cache without logs |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |
 
 The control plane loses nothing: `in_memory_step` and the generation stay.
