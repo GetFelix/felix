@@ -35,6 +35,10 @@ on:
         description: "Rounds; each runs every cell once per side"
         type: string
         default: "6"
+      capture:
+        description: "Scrape every broker's /metrics each second of each trial and print, per side, the mean of each histogram and the rate of each counter, ordered by how far head moves from base"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -123,6 +127,7 @@ jobs:
         env:
           SECONDS_PER_TRIAL: ${{ inputs.seconds || '10' }}
           ROUNDS: ${{ inputs.rounds || '2' }}
+          CAPTURE_DIR: ${{ inputs.capture && '/tmp/felix-raft-pr/capture' || '' }}
         run: |
           set -euo pipefail
           results=/tmp/felix-raft-pr/results.jsonl
@@ -175,6 +180,89 @@ jobs:
             echo
             cat "$out/table.md"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Artifacts are not always reachable from where a run is read, so the
+      # capture's answer goes in the log and the summary as well.
+      - name: Summarize the capture
+        if: always() && inputs.capture
+        run: |
+          set -uo pipefail
+          python3 - /tmp/felix-raft-pr/capture <<'PY' | tee /tmp/felix-raft-pr/capture-summary.md
+          import math, pathlib, re, sys
+          from collections import defaultdict
+          root = pathlib.Path(sys.argv[1])
+          line = re.compile(r"^(felix_[a-z0-9_]+?)(_sum|_count|_total)?(\{[^}]*\})? (\S+)$")
+          # side, cell -> series -> [sum delta, count delta]; counters -> [delta, seconds]
+          hist = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
+          ctr = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
+          for trial in sorted(p for p in root.iterdir() if p.is_dir()):
+              side, rest = trial.name.split("-", 1)
+              cell = rest.rsplit("-r", 1)[0]
+              for metrics in trial.glob("metrics-*.txt"):
+                  scrapes, cur = [], None
+                  for raw in metrics.read_text(errors="replace").splitlines():
+                      if raw.startswith("# t_ms="):
+                          cur = (int(raw.split("=")[1].split()[0]), {})
+                          scrapes.append(cur)
+                          continue
+                      m = line.match(raw)
+                      if m and cur is not None:
+                          try:
+                              cur[1][(m.group(1), m.group(2) or "", m.group(3) or "")] = float(m.group(4))
+                          except ValueError:
+                              pass
+                  scrapes = [s for s in scrapes if s[1]]
+                  if len(scrapes) < 2:
+                      continue
+                  (t0, a), (t1, b) = scrapes[0], scrapes[-1]
+                  secs = max((t1 - t0) / 1000, 1e-9)
+                  for (name, kind, labels), v in b.items():
+                      d = v - a.get((name, kind, labels), 0.0)
+                      if kind == "_sum":
+                          hist[(side, cell)][name + labels][0] += d
+                      elif kind == "_count":
+                          hist[(side, cell)][name + labels][1] += d
+                      elif kind == "_total":
+                          c = ctr[(side, cell)][name + "_total" + labels]
+                          c[0] += d
+                          c[1] += secs
+          cells = sorted({cell for _, cell in hist} | {cell for _, cell in ctr})
+          print("### Stall capture: head against base, per stage")
+          for cell in cells:
+              rows = []
+              for kind, table in (("mean", hist), ("rate/s", ctr)):
+                  base, head = table.get(("baseline", cell), {}), table.get(("head", cell), {})
+                  for key in sorted(set(base) & set(head)):
+                      if kind == "mean":
+                          (bs, bc), (hs, hc) = base[key], head[key]
+                          if bc <= 0 or hc <= 0:
+                              continue
+                          bv, hv = bs / bc, hs / hc
+                      else:
+                          (bd, bt), (hd, ht) = base[key], head[key]
+                          bv, hv = bd / bt, hd / ht
+                      if bv <= 0 or hv <= 0:
+                          continue
+                      rows.append((abs(math.log(hv / bv)), key, kind, bv, hv))
+              rows.sort(reverse=True)
+              print()
+              print(f"#### {cell}")
+              print()
+              print("| series | kind | base | head | head/base |")
+              print("|---|---|---:|---:|---:|")
+              for _, key, kind, bv, hv in rows[:40]:
+                  print(f"| `{key}` | {kind} | {bv:.6g} | {hv:.6g} | {hv / bv:.3f} |")
+          PY
+          cat /tmp/felix-raft-pr/capture-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the capture
+        if: always() && inputs.capture
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-raft-pr-capture
+          path: /tmp/felix-raft-pr/capture
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload
         if: always()
