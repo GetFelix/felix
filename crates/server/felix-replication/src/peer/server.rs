@@ -21,7 +21,7 @@ use felix_storage::StorageId;
 use felix_transport::{QuicConnection, QuicServer};
 use felix_wire::internal::{
     ErrorCode, ForwardCacheError, ForwardPublishError, HelloOk, InternalMessage, PeerCapabilities,
-    Pong, RaftAnswer, ReplicateError,
+    Pong, RaftAnswer, RaftControl, ReplicateError,
 };
 use futures::FutureExt;
 use tokio::sync::Semaphore;
@@ -139,7 +139,10 @@ impl PeerRequestHandler for UnavailableHandler {
 #[derive(Debug, Default)]
 struct Admitted {
     total: usize,
-    per_source: felix_common::random::HashMap<std::net::IpAddr, usize>,
+    /// Keyed by address and whether it is the control listener. Counted
+    /// apart so a control connection never takes the place a source needs
+    /// to redial its first connection, which its control path waits on.
+    per_source: felix_common::random::HashMap<(std::net::IpAddr, bool), usize>,
 }
 
 /// Holds a connection's place in the count, and gives it back on drop.
@@ -150,7 +153,7 @@ struct Admitted {
 /// uptime nobody can correlate with anything.
 struct Admission {
     counts: Arc<parking_lot::Mutex<Admitted>>,
-    source: std::net::IpAddr,
+    source: (std::net::IpAddr, bool),
 }
 
 impl Drop for Admission {
@@ -172,7 +175,7 @@ impl Admitted {
     /// Take a place for `source`, or say which limit refused it.
     fn admit(
         counts: &Arc<parking_lot::Mutex<Self>>,
-        source: std::net::IpAddr,
+        source: (std::net::IpAddr, bool),
         max_total: usize,
         max_per_source: usize,
     ) -> Result<Admission, &'static str> {
@@ -220,6 +223,20 @@ pub struct PeerServer {
     /// Cancelled once this broker serves clients. `None` serves from the start.
     serving: Option<CancellationToken>,
     raft: Option<Arc<dyn RaftHandler>>,
+    /// Where the listener bound, and its QUIC settings, for a second one.
+    bind: std::net::SocketAddr,
+    quic: felix_transport::TransportConfig,
+    control: Option<ControlListener>,
+}
+
+/// A second listener for Raft heartbeats and votes, with its endpoint and
+/// handlers on a runtime of their own. Appends and forwards keep to the
+/// first, beside the groups they feed, so moving these costs a write
+/// nothing; a broker runtime kept busy by stream groups would otherwise
+/// hold up the heartbeats a lease read waits on (#3808).
+struct ControlListener {
+    server: QuicServer,
+    runtime: tokio::runtime::Handle,
 }
 
 impl PeerServer {
@@ -246,10 +263,11 @@ impl PeerServer {
     ) -> Result<Self> {
         let app = tokio::runtime::Handle::try_current()
             .context("the internal listener must be bound from inside a tokio runtime")?;
+        let quic = config.quic_transport();
         let server = QuicServer::bind(
             config.bind,
             tls::server_config(tls.as_deref())?,
-            config.quic_transport(),
+            quic.clone(),
         )
         .context("bind internal QUIC listener")?;
         Ok(Self {
@@ -268,7 +286,37 @@ impl PeerServer {
             incarnation: None,
             serving: None,
             raft: None,
+            bind: config.bind,
+            quic,
+            control: None,
         })
+    }
+
+    /// Bind a second listener, on the same address and any free port, whose
+    /// endpoint and handlers run on `runtime`, and tell callers that offer
+    /// [`PeerCapabilities::RAFT_CONTROL_PORT`] its port. It serves what the
+    /// first does, to the same peers; the pool sends it only cache groups'
+    /// Raft heartbeats, votes and read indexes.
+    pub fn with_control_listener(mut self, runtime: tokio::runtime::Handle) -> Result<Self> {
+        // Its drivers and pumps stay on `runtime`, also with the QUIC I/O
+        // runtime pool on, where it would share a client listener's thread
+        // and take a place the pool was not sized for.
+        let _on = runtime.enter();
+        let server = QuicServer::bind_on_current_runtime(
+            std::net::SocketAddr::new(self.bind.ip(), 0),
+            tls::server_config(self.tls.as_deref())?,
+            self.quic.clone(),
+        )
+        .context("bind internal Raft control listener")?;
+        self.control = Some(ControlListener { server, runtime });
+        Ok(self)
+    }
+
+    /// The control listener's address, when there is one.
+    pub fn control_addr(&self) -> Option<Result<std::net::SocketAddr>> {
+        self.control
+            .as_ref()
+            .map(|control| control.server.local_addr())
     }
 
     /// Note what each inbound peer offers in `known`, which the broker's
@@ -332,103 +380,159 @@ impl PeerServer {
 
     /// Accept peer connections until cancelled.
     pub async fn serve(self, shutdown: CancellationToken) {
+        let raft_control = self
+            .control
+            .as_ref()
+            .and_then(|control| control.server.local_addr().ok())
+            .zip(self.server.local_addr().ok())
+            .map(|(control, listener)| RaftControl {
+                listener: listener.port(),
+                port: control.port(),
+            });
+        let listening = Listening {
+            node_id: self.node_id,
+            handler: self.handler,
+            max_inbound_connections: self.max_inbound_connections,
+            max_inbound_per_source: self.max_inbound_per_source,
+            tls: self.tls,
+            offered: Offered {
+                capabilities: self.capabilities,
+                known: self.known,
+                identity: self.identity,
+                incarnation: self.incarnation,
+                serving: self.serving,
+                handler_timeout: self.handler_timeout,
+                served_forwards: self.served_forwards,
+                raft: self.raft,
+                raft_control,
+            },
+        };
+        // One total across both listeners. Each counts its own per source
+        // (see `Admitted`), so a caller holds at most one control
+        // connection beside its first ones in the normal course.
         let counts: Arc<parking_lot::Mutex<Admitted>> = Arc::default();
-        loop {
-            let connection = tokio::select! {
-                _ = shutdown.cancelled() => break,
-                accepted = self.server.accept() => match accepted {
-                    Ok(connection) => connection,
-                    Err(err) => {
-                        // An accept failure is per-connection; the endpoint is
-                        // still bound, so stopping the loop would silently take
-                        // this broker out of the cluster.
-                        tracing::debug!(error = %err, "internal accept failed");
-                        metrics::record_inbound_rejected("handshake");
-                        continue;
-                    }
-                },
-            };
+        let control = self.control.map(|control| {
+            let accepting = accept(
+                control.server,
+                listening.clone(),
+                (Arc::clone(&counts), true),
+                control.runtime.clone(),
+                shutdown.clone(),
+            );
+            control.runtime.spawn(accepting)
+        });
+        accept(self.server, listening, (counts, false), self.app, shutdown).await;
+        if let Some(control) = control {
+            let _ = control.await;
+        }
+    }
+}
 
-            // Admission before anything else is spawned for it. A connection
-            // refused here has cost one handshake; one accepted can cost a
-            // thousand streams of buffered frames, and the point is to decide
-            // before that.
-            //
-            // Refused rather than queued: a peer told no can back off, where
-            // one left waiting cannot tell a busy broker from a stuck one.
-            let source = connection.info().peer_addr.ip();
-            let admission = match Admitted::admit(
-                &counts,
-                source,
-                self.max_inbound_connections,
-                self.max_inbound_per_source,
-            ) {
-                Ok(admission) => admission,
-                Err(limit) => {
-                    tracing::warn!(
-                        peer = %connection.info().peer_addr,
-                        limit,
-                        "refusing an internal connection: at the inbound limit",
-                    );
-                    metrics::record_inbound_rejected(limit);
-                    connection.close(
-                        CONNECTION_LIMIT_CLOSE_CODE.into(),
-                        b"internal connection limit reached",
-                    );
+/// What both listeners serve with.
+#[derive(Clone)]
+struct Listening {
+    node_id: String,
+    handler: Arc<dyn PeerRequestHandler>,
+    max_inbound_connections: usize,
+    max_inbound_per_source: usize,
+    tls: Option<Arc<tls::PeerTls>>,
+    offered: Offered,
+}
+
+/// Accept connections on `server` until cancelled, with handlers on `app`.
+async fn accept(
+    server: QuicServer,
+    listening: Listening,
+    (counts, control): (Arc<parking_lot::Mutex<Admitted>>, bool),
+    app: tokio::runtime::Handle,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let connection = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = server.accept() => match accepted {
+                Ok(connection) => connection,
+                Err(err) => {
+                    // An accept failure is per-connection; the endpoint is
+                    // still bound, so stopping the loop would silently take
+                    // this broker out of the cluster.
+                    tracing::debug!(error = %err, "internal accept failed");
+                    metrics::record_inbound_rejected("handshake");
                     continue;
                 }
-            };
+            },
+        };
 
-            // A backstop, not the enforcement: TLS has already refused any
-            // connection that did not negotiate the internal ALPN, so this only
-            // fires if that ever stops being true.
-            if connection.negotiated_protocol().as_deref() != Some(INTERNAL_ALPN) {
+        // Admission before anything else is spawned for it. A connection
+        // refused here has cost one handshake; one accepted can cost a
+        // thousand streams of buffered frames, and the point is to decide
+        // before that.
+        //
+        // Refused rather than queued: a peer told no can back off, where
+        // one left waiting cannot tell a busy broker from a stuck one.
+        let source = (connection.info().peer_addr.ip(), control);
+        let admission = match Admitted::admit(
+            &counts,
+            source,
+            listening.max_inbound_connections,
+            listening.max_inbound_per_source,
+        ) {
+            Ok(admission) => admission,
+            Err(limit) => {
                 tracing::warn!(
                     peer = %connection.info().peer_addr,
-                    "refusing connection on the internal listener: not an internal peer",
+                    limit,
+                    "refusing an internal connection: at the inbound limit",
                 );
-                metrics::record_inbound_rejected("alpn");
+                metrics::record_inbound_rejected(limit);
                 connection.close(
-                    NOT_INTERNAL_CLOSE_CODE.into(),
-                    b"internal listener requires felix-internal/1",
+                    CONNECTION_LIMIT_CLOSE_CODE.into(),
+                    b"internal connection limit reached",
                 );
                 continue;
             }
+        };
 
-            // Close this connection when the broker shuts down, from a task of
-            // its own. Cancellation alone is not enough: a handler already
-            // running is not interruptible, so a peer would otherwise wait out
-            // its request timeout to learn this broker had gone.
-            let closer = connection.clone();
-            let closing = shutdown.clone();
-            connection.spawn_pump(async move {
-                closing.cancelled().await;
-                closer.close(NO_ERROR_CLOSE_CODE.into(), b"broker shutting down");
-            });
-
-            let node_id = self.node_id.clone();
-            let handler = Arc::clone(&self.handler);
-            let shutdown = shutdown.clone();
-            let served = connection.clone();
-            let tls = self.tls.clone();
-            let app = self.app.clone();
-            let offered = Offered {
-                capabilities: self.capabilities,
-                known: self.known.clone(),
-                identity: self.identity,
-                incarnation: self.incarnation.clone(),
-                serving: self.serving.clone(),
-                handler_timeout: self.handler_timeout,
-                served_forwards: Arc::clone(&self.served_forwards),
-                raft: self.raft.clone(),
-            };
-            connection.spawn_pump(async move {
-                // The guard lives as long as the connection is served, and
-                // gives its place back however that ends.
-                let _admission = admission;
-                serve_connection(served, node_id, handler, tls, offered, app, shutdown).await;
-            });
+        // A backstop, not the enforcement: TLS has already refused any
+        // connection that did not negotiate the internal ALPN, so this only
+        // fires if that ever stops being true.
+        if connection.negotiated_protocol().as_deref() != Some(INTERNAL_ALPN) {
+            tracing::warn!(
+                peer = %connection.info().peer_addr,
+                "refusing connection on the internal listener: not an internal peer",
+            );
+            metrics::record_inbound_rejected("alpn");
+            connection.close(
+                NOT_INTERNAL_CLOSE_CODE.into(),
+                b"internal listener requires felix-internal/1",
+            );
+            continue;
         }
+
+        // Close this connection when the broker shuts down, from a task of
+        // its own. Cancellation alone is not enough: a handler already
+        // running is not interruptible, so a peer would otherwise wait out
+        // its request timeout to learn this broker had gone.
+        let closer = connection.clone();
+        let closing = shutdown.clone();
+        connection.spawn_pump(async move {
+            closing.cancelled().await;
+            closer.close(NO_ERROR_CLOSE_CODE.into(), b"broker shutting down");
+        });
+
+        let node_id = listening.node_id.clone();
+        let handler = Arc::clone(&listening.handler);
+        let shutdown = shutdown.clone();
+        let served = connection.clone();
+        let tls = listening.tls.clone();
+        let app = app.clone();
+        let offered = listening.offered.clone();
+        connection.spawn_pump(async move {
+            // The guard lives as long as the connection is served, and
+            // gives its place back however that ends.
+            let _admission = admission;
+            serve_connection(served, node_id, handler, tls, offered, app, shutdown).await;
+        });
     }
 }
 
@@ -447,6 +551,8 @@ struct Offered {
     /// Forwards being served across every connection.
     served_forwards: Arc<Semaphore>,
     raft: Option<Arc<dyn RaftHandler>>,
+    /// The control listener, told to a caller that asks for it.
+    raft_control: Option<RaftControl>,
 }
 
 // The application close codes of an internal connection. A peer reads the
@@ -747,7 +853,13 @@ async fn serve_connection(
                             .as_ref()
                             .map(|raft| raft.layouts())
                             .filter(|_| asked(PeerCapabilities::RAFT_LAYOUTS));
+                        let raft_control = offered
+                            .raft_control
+                            .filter(|_| asked(PeerCapabilities::RAFT_CONTROL_PORT));
                         let mut answered = offered.capabilities;
+                        if raft_control.is_some() {
+                            answered = answered.union(PeerCapabilities::RAFT_CONTROL_PORT);
+                        }
                         if identity.is_some() {
                             answered = answered.union(PeerCapabilities::STORAGE_IDENTITY);
                         }
@@ -784,6 +896,7 @@ async fn serve_connection(
                             identity: identity.map(|id| id.to_bytes()),
                             incarnation: at,
                             raft_layouts,
+                            raft_control,
                         })
                     }
                     // A kind that needs a capability this broker never offered
@@ -1103,3 +1216,6 @@ fn overloaded(request: &InternalMessage) -> InternalMessage {
         }),
     }
 }
+
+#[cfg(test)]
+mod tests;

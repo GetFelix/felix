@@ -167,6 +167,7 @@ never have dialled the one that shipped to it.
 | `1 << 27` | `CLIENT_CERTS` | reads a forward wrapped in `ClientCertified` and checks the client's certificate chain against its own client CA (see "Client certificates across a forward"). Offered only by a broker with `FELIX_TLS_CLIENT_CERT_BIND_SUBJECT=true`; a forward goes in the envelope only to a peer that offered it |
 | `1 << 30` | `RAFT_BASE_PULL` | answers a base pull (message 11 under "Raft messages"): the learner of a re-formed stream group asks a voter for the base entries below the gap, which the gap snapshot does not carry. Offered with `RAFT`; a learner asks only a voter that offers it. A start past the base, or a copy with no base, is refused as unreachable |
 | `1 << 29` | `RAFT_LAYOUTS` | answers a `HelloCapable` that offers this bit with the Raft body layouts it reads, when it offers `RAFT` (see "Raft layouts" below). Every current broker offers the bit when it dials |
+| `1 << 31` | `RAFT_CONTROL_PORT` | answers a `HelloCapable` that offers this bit with the port of its Raft control listener, when it has one (see "Raft control listener" below). Offered by a broker that would send heartbeats and votes there |
 
 The bits the hybrid engine used are retired and never offered again. They
 are listed under "Retired numbers".
@@ -247,6 +248,102 @@ lets a later build that reads two layouts pick one its peer reads. A peer
 that offered `RAFT` without `RAFT_LAYOUTS` predates this field and is read
 as reading layout 6 only. That reading is frozen. If it is wrong, the peer
 still refuses the body at its first byte, so nothing is misread.
+
+#### Raft control listener
+
+Where stream groups have no group threads of their own but the cache group
+does (four to seven cores), a broker binds a second internal listener on the
+same address and a free port, with its endpoint and handlers on a runtime of
+their own (`node/cluster.rs`, `raft_control_runtime`). The QUIC I/O runtime
+pool does not take it, even when the pool is on, and it is not counted in
+the pool's size. It serves what the
+first listener serves, to the same peers, under the same mTLS and `Hello`
+rules. Its port travels on `HelloCapableOk` after the layouts, and only when the
+bits include `RAFT_CONTROL_PORT`: the port the first listener bound, then
+the control listener's port.
+
+```text
+u64 correlation_id | str node_id | u64 bits | [16 bytes identity, if bits has 1 << 10]
+  | [u8 registered | u64 incarnation if registered = 1, if bits has 1 << 11]
+  | [u8 lowest | u8 highest, if bits has 1 << 29]
+  | [u16 listener port | u16 control port, if bits has 1 << 31]
+```
+
+A responder sets the bit only when the caller offered it and it has the
+listener. A decoder refuses a body where the bit and the bytes disagree.
+
+A caller with a control runtime of its own sends its cache groups' Raft
+heartbeats (single or batched apart from stream groups'), votes, pre-votes,
+leadership transfers and read indexes to the control port, at the address it
+dialled, over a connection whose endpoint is bound on that runtime. Stream
+groups' messages, appends that carry entries, written reports, snapshots,
+base pulls and every forward stay on the first listener, beside the groups
+and fanout they feed. A stream group's tasks run on the broker runtime
+anyway, and in the lease canary (#3808) moving its heartbeats as well
+slowed appends and cache writes. It uses the control connection only once
+it is up: the first such message to a peer goes over the first listener and
+queues a dial in the background.
+
+It also uses it only while two things hold. Otherwise these messages go
+over the first connection too.
+
+- The broker runtime runs. A task on it stamps the time every 100 ms, and
+  the latest stamp must be no older than the peer deadline (`peer_deadline`,
+  800 ms by default). A runtime 100 to 400 ms behind under load, as in
+  #3808, still passes.
+- The data path to that peer is not stuck. A request to it that is not one
+  of these control messages (an append, a forward) must not have waited
+  longer than the request timeout (`FELIX_INTERNAL_REQUEST_TIMEOUT_MS`, 5 s
+  by default) with no answer from the peer in that time. A peer with
+  nothing outstanding passes, so a broker that sends a peer only
+  heartbeats keeps them on the control connection. A failed request does
+  not count as an answer.
+
+The windows differ on purpose. A stalled broker runtime shows in the stamp,
+so that check is tight. A request owed for longer than the peer deadline is
+normal under load: lag at both ends, a forward waiting on the owner's
+quorum, a snapshot piece, a base pull. Using the peer deadline for the data
+path as well sent heartbeats back to the busy runtime under the #3808 load.
+A cut data path is rare, so it may be noticed later.
+
+A leader whose broker runtime stalls stops sending appends, and on Linux
+the first connection's drivers stall with it without the connection ever
+closing. A data path cut while the control port still answers (a firewall
+that drops only the first port) stops appends the same way. In both cases
+its heartbeats then stall too, and its followers elect a new leader. A
+stalled runtime does so at most one peer deadline later than without a
+control listener, a cut data path at most one request timeout later.
+
+While control messages go around the first connection, the pool keeps that
+connection from being closed as idle. Otherwise a peer that gets only
+heartbeats would lose it after the idle timeout, and the next heartbeat
+would wait for a redial through the broker runtime.
+
+The handshake names the port the first listener bound. A caller that
+dialled a different port went through a proxy or a port mapping, which
+would not carry the second port, so it keeps to the first listener. A
+mapping that keeps the port number (Docker's `-p 7000:7000`, or a
+Kubernetes Service whose `port` equals its `targetPort`) is not detected.
+The caller then dials the control port at the address it dialled. If that
+port is not forwarded, the dial fails, the peer goes into its reconnect
+backoff, and control messages keep to the first listener throughout, so
+nothing is lost beyond a failed dial per backoff period.
+
+The listener's admission counts connections from a source separately on
+each listener, against the same `FELIX_INTERNAL_MAX_INBOUND_PER_SOURCE`, so a
+control connection never takes the place the first connection needs to
+redial. The total limit covers both listeners together.
+
+Raft never relied on heartbeats and appends arriving in order: heartbeats
+and votes already went on a stream of their own and were answered as they
+finished, so a second connection reorders nothing that was ordered. A heartbeat that
+arrives before an append sent ahead of it cannot commit that append's
+entries early: openraft commits on a follower only up to the log it has
+accepted from the current leader (`calculate_local_committed`).
+A late heartbeat or vote from an earlier term is refused on its term, as
+it would be on any stream. A leader's lease and read rounds count from when
+a heartbeat was sent, not when its answer came back, so a slow answer never
+stretches a lease.
 
 ### Versioning
 

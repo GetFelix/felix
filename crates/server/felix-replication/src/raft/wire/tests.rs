@@ -1601,3 +1601,18 @@ fn an_offset_rule_marker_is_its_own_tag_and_carries_nothing_else() {
         "{refused}"
     );
 }
+
+/// **A control listener carries what keeps leaders and leases in place, and
+/// nothing a write waits on or that moves bulk.** A written report sent
+/// there would add a hop between runtimes to every `Quorum` write.
+#[test]
+fn the_control_listener_carries_heartbeats_and_votes_only() {
+    let body = |tag| [LAYOUT, tag, 0, 0, 0, 0];
+    for tag in [APPEND, VOTE, PRE_VOTE, TRANSFER_LEADER, READ_INDEX, BEATS] {
+        assert!(for_control_listener(&body(tag)), "tag {tag}");
+    }
+    for tag in [APPEND_ENTRIES, SNAPSHOT, WRITTEN, WATCHED, BASE_PULL] {
+        assert!(!for_control_listener(&body(tag)), "tag {tag}");
+    }
+    assert!(!for_control_listener(&[LAYOUT]));
+}

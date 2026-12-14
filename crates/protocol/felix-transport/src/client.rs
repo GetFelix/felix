@@ -9,7 +9,7 @@ use quinn::{ClientConfig, Endpoint};
 use crate::config::TransportConfig;
 use crate::connection::PumpRuntimes;
 use crate::connection::QuicConnection;
-use crate::io_runtime::{EndpointRole, EndpointRuntime, quinn_runtime};
+use crate::io_runtime::{EndpointRole, EndpointRuntime, current_runtime, quinn_runtime};
 use crate::socket::{effective_udp_buffer_bytes, warn_if_udp_buffers_were_clamped};
 
 /// QUIC client endpoint wrapper.
@@ -45,8 +45,33 @@ impl QuicClient {
     /// `client_config`.
     pub fn bind(
         addr: SocketAddr,
+        client_config: ClientConfig,
+        transport: TransportConfig,
+    ) -> Result<Self> {
+        Self::bind_on(
+            addr,
+            client_config,
+            transport,
+            quinn_runtime(EndpointRole::Client),
+        )
+    }
+
+    /// [`Self::bind`], with the endpoint's drivers and pumps on the runtime
+    /// current here even when the QUIC I/O runtime pool is on. See
+    /// [`crate::QuicServer::bind_on_current_runtime`].
+    pub fn bind_on_current_runtime(
+        addr: SocketAddr,
+        client_config: ClientConfig,
+        transport: TransportConfig,
+    ) -> Result<Self> {
+        Self::bind_on(addr, client_config, transport, current_runtime())
+    }
+
+    fn bind_on(
+        addr: SocketAddr,
         mut client_config: ClientConfig,
         transport: TransportConfig,
+        runtime: EndpointRuntime,
     ) -> Result<Self> {
         // Apply transport defaults before binding the endpoint. The socket is
         // bound first: the loopback MTU guarantee depends on the buffer sizes
@@ -74,7 +99,7 @@ impl QuicClient {
             quinn: runtime,
             io,
             app,
-        } = quinn_runtime(EndpointRole::Client);
+        } = runtime;
         let mut endpoint = Endpoint::new(transport.quinn_endpoint_config(), None, socket, runtime)
             .context("bind QUIC client")?;
         endpoint.set_default_client_config(client_config);

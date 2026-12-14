@@ -92,6 +92,8 @@ axum = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 tempfile = { workspace = true }
 libc = { workspace = true }
+# Socket buffers big enough for a test relay to carry loopback-sized QUIC datagrams.
+socket2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 

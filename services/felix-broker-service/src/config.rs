@@ -422,6 +422,8 @@ impl BrokerConfig {
     ///
     /// The internal listener carries replication, so it is a driver like any
     /// other and needs its own runtime rather than sharing a client listener's.
+    /// The Raft control listener is not counted: it runs on its own runtime,
+    /// never the I/O pool.
     pub fn server_endpoints(&self) -> usize {
         self.quic_listeners + usize::from(self.peer_transport.is_some())
     }

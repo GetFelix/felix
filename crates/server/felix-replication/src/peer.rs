@@ -34,7 +34,7 @@ pub(crate) use order::Order;
 pub use order::Turn;
 #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
 pub(crate) use partition::PartitionInjector;
-pub use pool::{PeerError, PeerPool, PeerRequester, RaftOffer};
+pub use pool::{ControlEndpoint, PeerError, PeerPool, PeerRequester, RaftOffer};
 pub use server::{PeerRequestHandler, PeerServer, RaftHandler, UnavailableHandler};
 
 /// The second byte of a Raft body for an append that carries entries (see
