@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797269812378,
+  "lastUpdate": 1797270897963,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86008,6 +86008,58 @@ window.BENCHMARK_DATA = {
             "range": "9927.88",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1325992.61\nmean: 1327135.15\nstdev: 9927.88\ncv: 0.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fc3ab677c4aa88ba377d602d0ca2bbe4f4654db2",
+          "message": "build(deps): bump serde-saphyr from 2.2.0 to 3.0.0 (#3843)\n\n* build(deps): bump serde-saphyr from 2.2.0 to 3.0.0\n\nBumps [serde-saphyr](https://github.com/bourumir-wyngs/serde-saphyr) from 2.2.0 to 3.0.0.\n- [Release notes](https://github.com/bourumir-wyngs/serde-saphyr/releases)\n- [Changelog](https://github.com/bourumir-wyngs/serde-saphyr/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/bourumir-wyngs/serde-saphyr/compare/2.2.0...3.0.0)\n\n---\nupdated-dependencies:\n- dependency-name: serde-saphyr\n  dependency-version: 3.0.0\n  dependency-type: direct:production\n  update-type: version-update:semver-major\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n\n* build(deps): re-lock every own-workspace crate for serde-saphyr 3.0\n\nThe demos and SDK bindings keep their own lockfiles (task lock:refresh),\nand the pin's comment named the 1.x range.\n\n---------\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\nCo-authored-by: Gabriel Loewen <gabrielloewen@outlook.com>",
+          "timestamp": "2026-12-14T09:23:12-08:00",
+          "tree_id": "0f8b8d349b205da1b31d0b7f9b6a80de4eef6897",
+          "url": "https://github.com/GetFelix/felix/commit/fc3ab677c4aa88ba377d602d0ca2bbe4f4654db2"
+        },
+        "date": 1797270897048,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 667995.08,
+            "range": "50536.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 667995.08\nmean: 667493.23\nstdev: 50536.80\ncv: 7.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 667995.08,
+            "range": "50536.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 667995.08\nmean: 667493.23\nstdev: 50536.80\ncv: 7.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 163032.62,
+            "range": "1065.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 163032.62\nmean: 162817.90\nstdev: 1065.56\ncv: 0.65%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1630326.18,
+            "range": "10655.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1630326.18\nmean: 1628178.98\nstdev: 10655.58\ncv: 0.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
