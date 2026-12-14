@@ -173,7 +173,7 @@ libc = "0.2"
 # through IORING_OP_FSYNC rather than a blocking thread (#548).
 io-uring = "0.7"
 metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics-exporter-prometheus = "0.19"
 # Tiered storage offload. Only the local filesystem backend so far; cloud
 # backends are features added when they are wired up.
 object_store = { version = "0.14", default-features = false, features = ["fs"] }
