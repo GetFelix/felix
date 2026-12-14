@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797221544554,
+  "lastUpdate": 1797235667539,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108768,6 +108768,72 @@ window.BENCHMARK_DATA = {
             "range": "963.81",
             "unit": "us",
             "extra": "trials: 5\nmedian: 448.00\nmean: 856.20\nstdev: 963.81\ncv: 112.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1649fb5dbb4a0c439a343ceed7fcbf4e18e8af9e",
+          "message": "controlplane: one metadata store over the Propose port (#3831, #3834) (#3836)\n\n* controlplane: one metadata store over the Propose port (#3831)\n\nControlPlaneStore and its auth sub-traits had two implementors, and\nRaftStore was mostly read and write forwarders. MetadataStore is now the\none concrete store: reads come from the applied state behind a gate that\nkeeps a replicated member unavailable until it has caught up, and writes\ngo through the Propose port, which the in-memory and Raft adapters\nimplement. Both run the same apply. The traits and the forwarders are\ndeleted.\n\nThe five FailingStore API tests move in-crate and inject failures through\nthe store's test faults, since there is no trait to implement any more.\n\n* controlplane: a RaftGroupRecord only the store's apply fills in (#3834)\n\nShardAssignment carried ten pub raft_* fields that placement must not\nwrite, and the write path cleared them from two hand-kept lists (one of\nwhich had already drifted: it left raft_seed and raft_bases out). They now\nlive in RaftGroupRecord, whose fields are private to the shard model.\nCode outside it can read a record but not fill one in, so a placement\nwrite clears it with one assignment and the broker view drops its parts in\none method next to the type.\n\nThe JSON is unchanged: the record is flattened, and a test pins the bytes\nagainst the output captured before the change.\n\n* Revert \"controlplane: a RaftGroupRecord only the store's apply fills in (#3834)\"\n\nThis reverts commit ff53453d7ef4cfd316fed9eb8ddca78e417522f3.\n\n* Reapply \"controlplane: a RaftGroupRecord only the store's apply fills in (#3834)\"\n\nThis reverts commit 7f3698154517a3f4c07e08337c3f80cd7ed33d41.\n\n* controlplane: note that the metadata store refactor leaves the spec alone\n\nSpec-Unaffected: a refactor of the store's types; the commands, their apply and the replicated entries are unchanged.\n\n* docs: memory-groups citations after the metadata store move (#3831)\n\n* docs: name the metadata store in comments that named the old traits (#3831)",
+          "timestamp": "2026-12-14T07:56:57Z",
+          "tree_id": "46ef2a7682103e3eeb4e6b9c4f7b82c3ee2cd7be",
+          "url": "https://github.com/GetFelix/felix/commit/1649fb5dbb4a0c439a343ceed7fcbf4e18e8af9e"
+        },
+        "date": 1797235625882,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 145,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 145.00\nmean: 144.20\nstdev: 1.64\ncv: 1.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 199,
+            "range": "1.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 199.00\nmean: 199.00\nstdev: 1.87\ncv: 0.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 254,
+            "range": "159.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 254.00\nmean: 323.20\nstdev: 159.85\ncv: 49.46%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 187,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 186.80\nstdev: 1.30\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 389,
+            "range": "12.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 389.00\nmean: 386.40\nstdev: 12.60\ncv: 3.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 783,
+            "range": "705.08",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 783.00\nmean: 1134.00\nstdev: 705.08\ncv: 62.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
