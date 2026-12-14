@@ -691,8 +691,8 @@ applies the read index, and only then takes its value, so a leader cut off
 from its replicas refuses the read (`leadership_lost`, retryable) and one cut
 off only from the control plane keeps serving. No clock is involved. A cache
 watch that resumes from an offset past the log's end takes the same round
-before it decides the offset was never given out. A shard with no Raft group,
-an in-memory cache, still checks the broker's control-plane lease on a read
+before it decides the offset was never given out. An in-memory shard, a
+memory group's, checks the broker's control-plane lease on a read instead,
 and ends its subscriptions and watches when the lease lapses.
 
 > `crates/testing/felix-cluster/tests/failures/lease_free_reads.rs::a_cut_off_leader_cannot_serve_a_quorum_read_once_a_new_leader_took_writes`,

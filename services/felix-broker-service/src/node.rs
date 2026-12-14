@@ -20,7 +20,6 @@
 //! submodule. Their order is load-bearing, and the comments at each step say
 //! why.
 
-pub(crate) mod cache_expiry;
 mod cluster;
 mod from_view;
 mod handoff;
@@ -727,12 +726,6 @@ where
         ));
     }
 
-    run.writers().spawn(cache_expiry::run(
-        Arc::clone(&broker),
-        ingress_router.clone(),
-        cache_expiry::INTERVAL,
-        sync_shutdown.clone(),
-    ));
     // Set at each registration. The peer listener's handshake must tell "not
     // registered yet" from incarnation 0 and learn when it changes.
     let (registered, registered_watch) = tokio::sync::watch::channel(None);

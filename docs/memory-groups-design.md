@@ -71,13 +71,13 @@ that goes to the old shard lifecycle.
 `shards/raft/memory.rs`) served a shard when the assignment names this broker
 as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
-(`shards/raft/memory.rs:314` `in_memory_at`). It opened the shard's write
+(`shards/raft/memory.rs:312` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:431` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:448` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
-owner if one is known (`shards/raft/memory.rs:360` `close`,
-`shards/raft/memory.rs:446` `handoff`). A new owner starts empty.
+owner if one is known (`shards/raft/memory.rs:375` `close`,
+`shards/raft/memory.rs:463` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -118,7 +118,7 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/routing.rs:210` `require_lease`). The lease is bound to the
-ingress router at startup (`felix-broker-service/src/node.rs:283` `bind_lease`),
+ingress router at startup (`felix-broker-service/src/node.rs:282` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
@@ -350,10 +350,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:431` `continues_to`),
+(`shards/raft/memory.rs:448` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does (`shards/raft/memory.rs:150` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:151` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -744,6 +744,15 @@ trial: the harness prints the stream it created, and a broker logs
 side with no such line, or a baseline with one, fails the trial. No ratio
 from two different runs is quoted anywhere in this work.
 
+Two more named cells, `cache-put-1k` and `cache-get-1k`, measure the caches of
+a standalone broker without storage: a control plane, one broker with no node
+id and no storage directory, and `felix-loadgen --scenario cache` with 1 KiB
+values (`scripts/ci/standalone-cache-trial.sh`). A trial counts only if the
+broker logged that its caches have no storage behind them and, where it runs
+them as memory groups, logged `memory_group=true` for the measured cache.
+`perf-pr.yml` runs the same trial on every pull request, merge-base against
+head.
+
 ## RF above 1
 
 An in-memory stream created with a replication factor above 1 gets one copy
@@ -847,7 +856,8 @@ Counted at ebbd6ae31, tests included:
 | `shards/routing/` `dispatch_in` and the memory feed arm | part of 3,540 in 5 files | PR 6; the move hold and `settle` are gone (#3361) |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
 | Non-Raft branches of `publish/worker.rs` and `serving/commit_ops.rs` | | Done (#3361) |
-| Non-Raft branches of `serving/cache_routing.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6; the cache branches wait on what replaces a cache without logs |
+| Non-Raft branches of `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs` | to count in PR 6 | PR 6 |
+| Non-Raft branches of `serving/cache_routing.rs`, `node/cache_expiry.rs` | | Done (#3361): a cache without logs runs as a memory group |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |
 
 The control plane loses nothing: `in_memory_step` and the generation stay.

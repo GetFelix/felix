@@ -478,6 +478,10 @@ impl Broker {
     /// data.
     async fn close_cache_incarnation(&self, key: &CacheKey, incarnation: u64) -> Result<()> {
         let (tenant_id, namespace, cache) = (&key.tenant_id, &key.namespace, &key.cache);
+        if let Some(logs) = self.engine_logs.get() {
+            logs.close_cache_through(tenant_id, namespace, cache, incarnation)
+                .await;
+        }
         if let Some(store) = self.log_cache() {
             store
                 .close_incarnation(tenant_id, namespace, cache, incarnation)

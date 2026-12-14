@@ -10,6 +10,7 @@ use felix_storage::raft_log::LogPoint;
 use super::{GroupRuntime, OpenError, Slot};
 use crate::ShardKey;
 use crate::engine::CommitError;
+use crate::raft::engine::{CacheOp, CacheReply};
 use crate::raft::memory_group::{BrokerLease, MemoryGroup, MemoryRefusal, MemoryWrite};
 use crate::raft::propose::Record;
 use crate::raft::types::{GroupId, MemberId};
@@ -34,7 +35,9 @@ impl GroupRuntime {
             self.inner.broker.clone(),
             felix_storage::raft_copy::random_copy_id(),
         );
-        let opened = MemoryGroup::open(group, member.clone(), generation, keep, lease).await?;
+        let clock = Arc::clone(&self.inner.clock.read());
+        let opened =
+            MemoryGroup::open(group, member.clone(), generation, keep, lease, clock).await?;
         let opened = Arc::new(opened);
         let registry = &self.inner.registry;
         let placed = {
@@ -51,7 +54,60 @@ impl GroupRuntime {
             opened.shutdown().await;
             return Err(OpenError::Closed);
         }
+        opened.start_expiry();
         Ok(member)
+    }
+
+    /// Apply a cache or counter write to `shard`'s memory group, routed at
+    /// `generation` (zero takes any), and answer what it did.
+    pub fn write_memory_cache(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        op: CacheOp,
+    ) -> Result<CacheReply, CommitError> {
+        self.memory_cache(shard)?.cache_write(generation, op)
+    }
+
+    /// Remove `key` from `shard`'s memory group and answer the value it
+    /// had, if it had an unexpired one.
+    pub fn take_memory_cache(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        key: &str,
+    ) -> Result<Option<bytes::Bytes>, CommitError> {
+        self.memory_cache(shard)?.cache_take(generation, key)
+    }
+
+    /// `key`'s unexpired value and version in `shard`'s memory group. Read
+    /// only while the broker's lease holds.
+    pub fn read_memory_cache(
+        &self,
+        shard: &ShardKey,
+        key: &str,
+    ) -> Result<Option<(bytes::Bytes, u64)>, CommitError> {
+        self.memory_cache(shard)?.cache_read(key)
+    }
+
+    /// The counter `key`'s sum in `shard`'s memory group. Read only while
+    /// the broker's lease holds.
+    pub fn read_memory_counter(
+        &self,
+        shard: &ShardKey,
+        key: &str,
+    ) -> Result<Option<i64>, CommitError> {
+        self.memory_cache(shard)?.counter_read(key)
+    }
+
+    fn memory_cache(&self, shard: &ShardKey) -> Result<Arc<MemoryGroup>, CommitError> {
+        self.inner
+            .registry
+            .memory(shard)
+            .ok_or(CommitError::NotAppended {
+                what: "cache operation",
+                detail: "this broker holds no memory group for the shard",
+            })
     }
 
     /// Write `records` to `shard`'s memory group, routed at `generation`

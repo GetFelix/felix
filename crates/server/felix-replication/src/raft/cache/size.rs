@@ -32,6 +32,10 @@ pub(super) fn counter(key: &str) -> u64 {
 pub(crate) struct Bound(pub(super) u64);
 
 impl Bound {
+    /// No bound, for a state that is never sent as a snapshot: a memory
+    /// group's, which has no other member.
+    pub(crate) const UNBOUNDED: Self = Self(u64::MAX);
+
     /// The bound under a snapshot cap of `cap`. Kept answers and floors
     /// are not counted against it: the sixteenth of the cap left over
     /// holds them, and the header.

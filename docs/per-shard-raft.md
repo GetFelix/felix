@@ -2883,7 +2883,8 @@ synced offset reservation: the log fsyncs on the broker's `Periodic`
 schedule, and once a second under `None`. Otherwise it fsyncs on every
 commit ("Proposal: commit on a written majority on relaxed brokers"). A standalone broker serves each in-memory stream shard as a memory group
 of one (`docs/memory-groups-design.md`), and one with no durable storage
-runs only those, on a runtime that opens no group on a disk. `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
+runs only those and its caches, on a runtime that opens no group on a disk
+("A cache without a disk"). `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
 `None` fsync each group re-forms itself from its own copy ("A standalone
 broker re-forms itself"). A standalone data directory written by 0.7 is refused at startup; 0.8 does not migrate it.
 The cluster test suites run on Raft only (see
@@ -7215,6 +7216,45 @@ no more of them than are in flight. A write that fails or whose caller gives
 up stops holding the floor. Such a write has no retry guarantee: a client that
 sends it again after an unknown outcome may apply it twice.
 
+### A cache without a disk
+
+Only a standalone broker without durable storage has a cache with no log:
+in a cluster every cache shard is placed on brokers with storage. Such a
+broker runs each cache as a memory group of one
+(`raft/memory_group/cache.rs`), fed beside its in-memory streams and opened
+on demand by the first operation on a new cache.
+
+- **The same state machine.** The group spreads its keys over 16
+  `CacheState`s by a hash of the key, each under its own lock, so puts to
+  different keys rarely wait on each other. All of a key's operations go
+  to one of them. A write is stamped by the leader's rule, given the next
+  index from one counter for the group and applied, all under its state's
+  lock, and is answered from its own apply. A plain delete reads the value
+  and deletes that version in the same step, so it needs no rounds.
+- **No entries in the log.** Nothing reads a cache's writes back: the
+  group has no follower, builds no snapshot, serves no watch and is lost
+  on restart. So they are not appended to its `MemLog`, which would only
+  copy each value under the lock. The group's log holds just the entries
+  that formed it.
+- **Admitted like any memory group.** A write checks the lease, the
+  generation and the close at admission and the lease again at its answer.
+  A read checks the lease. On a standalone broker the lease always holds.
+- **Expiry.** A read that finds a value only the clock says has lapsed
+  writes the expire first, as a leader does. A task deletes each value
+  when `next_expiry` says it is due, and a put that expires sooner wakes it.
+- **Versions** are the write's index plus the group's open time in
+  microseconds. A version from before a restart, or from the group of a
+  deleted cache, names nothing written here unless the old group averaged
+  more than a write a microsecond.
+- **Unbounded.** The state is never sent as a snapshot, so it has no
+  `cache_full` bound.
+- **No counters or watches.** Counters are refused (Fatal): a sum any
+  restart resets is worse than none. Watches are not advertised.
+
+Deleting or replacing the cache closes its group at once
+(`EngineLogs::close_cache_through`), so no write to the new incarnation
+lands in the old group.
+
 ### How big a cache group gets
 
 A member that is behind its leader's purge, or a new member, catches up
@@ -7317,8 +7357,9 @@ A broker that runs Raft shards also runs every
 cache shard it is placed on as a Raft group, when it has durable storage
 and the cache is registered here. The group's replica count is the cache's
 `replication_factor` from the control plane; a cache whose control plane
-does not send one is never formed, like a stream. An in-memory cache stays
-in memory, with one owner and no group.
+does not send one is never formed, like a stream. A broker without durable
+storage runs each cache as a memory group instead ("A cache without a
+disk").
 
 - **Where the log lives.** The member's directory is the cache shard's
   own, under the cache store's root (`<data>/caches/<incarnation dir>`), never

@@ -323,12 +323,14 @@ to re-run the harness by hand:
 - `.github/workflows/perf-pr.yml` runs on PRs that touch hot-path code: `crates/server`,
   `crates/protocol`, `crates/sdk/felix-client`, the `felix-cluster` and
   `felix-loadgen` crates, `services/felix-broker-service`, `scripts/perf/`,
+  `scripts/ci/standalone-cache-trial.sh`,
   `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and
   the workflow file. The instructions-per-message gate uses the same filter.
   `felix-cluster`'s dependency on the control plane is deliberately not in it. It builds both the PR's
   merge-base and the PR head, then benchmarks them on the same runner
   instance (a small fast subset, not the full matrix below, plus one
-  64 KiB-payload cell that reaches the subscriber byte bound), then posts a
+  64 KiB-payload cell that reaches the subscriber byte bound, and 1 KiB cache
+  puts and gets on a standalone broker with no durable storage), then posts a
   PR comment comparing them via a Welch's t-test
   (`scripts/perf/compare_benchmarks.py`). Running both sides on the same
   runner controls for GitHub Actions' shared/virtualized runner noise far

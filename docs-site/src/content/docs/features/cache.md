@@ -435,12 +435,12 @@ A refusal is an answer, not an error: `applied` is false and `version` is the
 key's current version (`None` when it has none). An expired entry counts as
 absent. A key's version is the log offset of the put that wrote it. It only
 grows and is never reused, and it survives compaction and restarts. The
-in-memory cache has no log, so its versions come from a counter that starts
-each run at the wall-clock time in microseconds; a version read before a
+in-memory cache keeps its log only in memory, so its versions are the log's
+index plus the wall-clock time in microseconds when the cache's group opened; a version read before a
 restart is refused after it rather than matching a new value. That holds
 unless the clock steps back across the restart, or the last run averaged more
 than one write per microsecond: with no data directory there is nowhere to
-record where its counter stopped. The
+record where its versions stopped. The
 answer waits on the same durability and replication as a plain put. Negotiated
 as `FEATURE_CACHE_CONDITIONAL`; both cache backends support it.
 
