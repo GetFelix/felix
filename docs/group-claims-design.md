@@ -41,7 +41,7 @@ a one-record `Claim` the same way (`queue/raft.rs:559` `GroupOp::Claim`).
 The table keeps every standing claim until the cursor passes it, a dead letter
 replaces it, or a seek voids it (`queue/table.rs:42` `claims`, `:148` `claims`). Nacks are not
 written, so their records stay in the table as claims. A new leader rebuilds every table claim as held for its full
-visibility from the moment it hydrates (`queue/raft.rs:2013` `visibility_ms`), with its attempt
+visibility from the moment it hydrates (`queue/raft.rs:2017` `visibility_ms`), with its attempt
 count, on connection 0 so a named member's `reclaim` takes it back
 (`queue/tracker.rs:554` `restore_claim`). The snapshot carries the claims, acks, counts and settings (table version 4,
 `queue/table.rs:294` `TABLE_VERSION`).
@@ -490,8 +490,8 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `ShardGroups::reset`, `raft/machine.rs:173` `reset`, `:1569` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
 | `ShardGroups::end_term`, `queue/table.rs:627` `end_term` | `deposed`, through `RaftGroups::step_down` | Safe: it forgets the trackers of the deposed term and earlier ones only, so a later term's, from leading again since, stay. An entry the deposed leader proposed can still commit under its successor. Once it applies, the table's token decides the answer (`queue/raft.rs:1553` `kept`), so a write that took effect is answered OK. A lapsed answer would tell the consumer the record comes back, and a settled record never does. A retried ack with nothing to write falls back to the table only after waiting for its term's last entry: if the term moved on before that wait, the first ack's entry may have been cut, and the retry is answered lapsed. |
 | `step_down` from `deposed`, `shards/raft.rs:2780` `step_down` | term over | Safe. |
-| `saw_term`, `queue/raft.rs:1869` `saw_term` | trackers of an older term | Safe. |
-| `evict_idle`, `queue/raft.rs:1847` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
+| `saw_term`, `queue/raft.rs:1873` `saw_term` | trackers of an older term | Safe. |
+| `evict_idle`, `queue/raft.rs:1851` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
 **The fold untracks on seek and delete.** `locked` keeps a tracker while its
 term is the one served and the registry holds its token, and the registry is cleared only when the fold
@@ -517,7 +517,7 @@ that term's trackers (`ShardGroups::end_term`). `evict_idle` also keeps a `leade
 group's tracker while it counts a delivery of an unsettled record, since a
 first delivery's count exists only there.
 
-`release` (`queue/raft.rs:1904` `release`) drops only a slot whose tracker is already
+`release` (`queue/raft.rs:1908` `release`) drops only a slot whose tracker is already
 gone. The snapshot-build fold at `raft/machine.rs:1037` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.

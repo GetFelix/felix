@@ -1836,6 +1836,10 @@ impl<C: GroupConsensus> RaftGroups<C> {
             groups.write().end_term(term);
         }
         let id = shard_id(shard);
+        // The shard may be served again as another incarnation whose log
+        // reuses these indexes under an earlier term; a stale entry would
+        // make `own_applied` wait on one that never commits.
+        self.last_proposed.lock().remove(&id);
         self.evict(|key, _, _| shard_id(key) == id);
     }
 

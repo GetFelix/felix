@@ -127,8 +127,7 @@ felixctl stream create jobs --shards 8 --replication 3 --consistency quorum
 Shards set how many workers can make progress in parallel. A worker can
 extend its hold on a record that takes longer than the visibility timeout.
 
-**Fleet features.** As for the production default. `group_cursor_dependencies`
-is the one that matters most here; a new cluster finalizes it by itself.
+**Fleet features.** As for the production default.
 
 **Trade-off.** Delivery is at least once. A record is redelivered when its
 worker does not acknowledge it in time, and an acknowledgement can be lost on

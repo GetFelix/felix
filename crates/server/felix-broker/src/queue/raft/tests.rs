@@ -626,7 +626,7 @@ async fn an_unanswered_write_is_awaited_before_hydrate() {
     );
     // The tracker that owes the record is gone; the next one comes from the
     // table, and only the wait for the last proposal applies the redrive.
-    fx.groups.step_down(&key(G), fx.fake().state.lock().term());
+    fx.groups.evict(|_, _, _| true);
     assert_eq!(fx.groups.tracked(), 0);
     fx.set(|s| s.stalled = false);
     assert_eq!(
@@ -2836,6 +2836,23 @@ async fn a_step_down_forgets_the_terms_trackers() {
     fx.fake().new_term();
     fx.groups.step_down(&key(G), term);
     assert_eq!(fx.fake().groups.read().tracker(G), None);
+}
+
+/// A step down forgets the shard's last proposed entry: a shard served
+/// again from a fresh log must not wait on an entry of the old one.
+#[tokio::test]
+async fn a_step_down_forgets_the_last_proposed_entry() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    fx.durable(G).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    assert!(
+        !fx.groups.last_proposed.lock().is_empty(),
+        "a group entry was proposed"
+    );
+    let term = fx.fake().state.lock().term();
+    fx.groups.step_down(&key(G), term);
+    assert!(fx.groups.last_proposed.lock().is_empty());
 }
 
 /// #3620: a retried ack that writes nothing waits for the first ack's

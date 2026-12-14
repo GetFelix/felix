@@ -27,8 +27,8 @@ use crate::serving::quic::handlers::publish::PublishContext;
 
 /// Longest a waiting poll goes without looking again unprompted.
 ///
-/// New records, settled claims and lapsing claims each wake a poll directly.
-/// This covers what does not signal, such as the shard moving away mid-wait.
+/// Only a commit wakes a poll. This is how it notices a hand-back, a claim
+/// lapsing, or the shard moving away mid-wait.
 const WAIT_RECHECK: Duration = Duration::from_millis(100);
 
 /// The claims setting a group created by this client is given: `leader` only
