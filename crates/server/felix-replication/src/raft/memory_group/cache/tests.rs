@@ -328,6 +328,39 @@ async fn the_expiry_task_deletes_a_value_when_it_expires() {
     }
 }
 
+/// Keys spread over the cache's stripes all expire, and a put that
+/// expires sooner wakes the task sleeping toward a later value in another
+/// stripe.
+#[tokio::test]
+async fn the_expiry_task_deletes_values_in_every_stripe() {
+    let (runtime, _lease) = open().await;
+    let later = put(
+        "later",
+        "v",
+        Some(Duration::from_secs(3600)),
+        CacheCondition::None,
+    );
+    runtime.write_memory_cache(&shard(), 7, later).expect("put");
+    let group = runtime.memory_group(&shard()).expect("group");
+    // Let the task go to sleep toward the hour-long value.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let hour = group.cache_next_expiry().expect("one value expires");
+    for key in 0..32 {
+        let soon = put(
+            &format!("k{key}"),
+            "v",
+            Some(Duration::from_millis(30)),
+            CacheCondition::None,
+        );
+        runtime.write_memory_cache(&shard(), 7, soon).expect("put");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while group.cache_next_expiry() != Some(hour) {
+        assert!(tokio::time::Instant::now() < deadline, "never expired");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_memory_cache_follows_the_lease_and_the_generation() {
     let (runtime, lease) = open().await;

@@ -7224,11 +7224,13 @@ broker runs each cache as a memory group of one
 (`raft/memory_group/cache.rs`), fed beside its in-memory streams and opened
 on demand by the first operation on a new cache.
 
-- **The same state machine.** The group holds a `CacheState`. A write is
-  stamped by the leader's rule, given the next index and applied, all
-  under the state's lock, and is answered from its own apply. A plain
-  delete reads the value and deletes that version in the same step, so it
-  needs no rounds.
+- **The same state machine.** The group spreads its keys over 16
+  `CacheState`s by a hash of the key, each under its own lock, so puts to
+  different keys rarely wait on each other. All of a key's operations go
+  to one of them. A write is stamped by the leader's rule, given the next
+  index from one counter for the group and applied, all under its state's
+  lock, and is answered from its own apply. A plain delete reads the value
+  and deletes that version in the same step, so it needs no rounds.
 - **No entries in the log.** Nothing reads a cache's writes back: the
   group has no follower, builds no snapshot, serves no watch and is lost
   on restart. So they are not appended to its `MemLog`, which would only

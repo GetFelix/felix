@@ -1,11 +1,15 @@
 //! A memory group that runs a cache shard: the logless cache of a broker
 //! without a disk. Each write is stamped, given the next index and applied
-//! to a [`CacheState`] in one step under the state's lock, and is answered
+//! to a [`CacheState`] in one step under that state's lock, and is answered
 //! from its own apply. Nothing reads a cache's entries back (no follower,
 //! snapshot, watch or restart), so they are not kept in the group's log:
-//! the index and the state are the whole record. Versions and expiry follow
-//! the same rules as a cache group on a disk (`docs/per-shard-raft.md`,
-//! "A cache without a disk").
+//! the index and the state are the whole record.
+//!
+//! The keys are spread over [`STRIPES`] states by a hash of the key, each
+//! under its own lock, so writes to different keys rarely wait on each
+//! other. A key's reads and writes all go to one state. Versions and expiry
+//! follow the same rules as a cache group on a disk
+//! (`docs/per-shard-raft.md`, "A cache without a disk").
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +32,17 @@ const EXPIRE_AT_ONCE: usize = 1024;
 /// refused its write.
 const EXPIRE_RETRY: Duration = Duration::from_secs(1);
 
+/// How many states a memory cache spreads its keys over. One lock for the
+/// whole cache made concurrent puts queue behind each other's apply.
+const STRIPES: usize = 16;
+
 pub(super) struct MemoryCache {
-    held: parking_lot::RwLock<Held>,
+    stripes: Box<[parking_lot::RwLock<Held>]>,
+    /// Picks a key's stripe. Fixed for the group's life.
+    hasher: ahash::RandomState,
+    /// The last index a write took, expiries included. Taken under the
+    /// stripe's lock, so each state applies its indexes in order.
+    index: AtomicU64,
     clock: Clock,
     /// Added to each write's index to give the version a put writes. Taken
     /// from the wall clock at open, so a version handed out before a
@@ -54,22 +67,26 @@ impl Drop for MemoryCache {
 
 struct Held {
     state: CacheState,
-    /// The last sequence a write took. Each write's floor is its own
-    /// sequence, so the state keeps one answer in all.
+    /// The last sequence a write to this state took. Each write's floor is
+    /// its own sequence, so the state keeps one answer in all.
     sequence: u64,
-    /// The last index a write took, expiries included.
-    index: u64,
 }
 
 impl MemoryCache {
     pub(super) fn new(clock: Clock) -> Self {
         let base = clock();
+        let stripes = (0..STRIPES)
+            .map(|_| {
+                parking_lot::RwLock::new(Held {
+                    state: CacheState::default().bounded(Bound::UNBOUNDED),
+                    sequence: 0,
+                })
+            })
+            .collect();
         Self {
-            held: parking_lot::RwLock::new(Held {
-                state: CacheState::default().bounded(Bound::UNBOUNDED),
-                sequence: 0,
-                index: 0,
-            }),
+            stripes,
+            hasher: ahash::RandomState::new(),
+            index: AtomicU64::new(0),
             clock,
             base,
             next_wake: AtomicU64::new(u64::MAX),
@@ -82,6 +99,11 @@ impl MemoryCache {
         self.stop.cancel();
     }
 
+    /// The state `key` lives in.
+    fn stripe(&self, key: &str) -> &parking_lot::RwLock<Held> {
+        &self.stripes[self.hasher.hash_one(key) as usize % STRIPES]
+    }
+
     /// Stamp `command` from `now`, give it the next index and apply it,
     /// under the caller's hold of the lock. `now` may be read before the
     /// lock is taken: the stamp is held up to the state's time, so stamps
@@ -91,13 +113,12 @@ impl MemoryCache {
         let command = command.stamped(at);
         if let CacheCommand::Put { expires_at, .. } = &command
             && *expires_at != 0
-            && *expires_at < self.next_wake.load(Ordering::Acquire)
+            && *expires_at < self.next_wake.fetch_min(*expires_at, Ordering::AcqRel)
         {
-            self.next_wake.store(*expires_at, Ordering::Release);
             self.wake.notify_one();
         }
-        held.index += 1;
-        held.state.apply(self.base + held.index, at, &command)
+        let index = self.index.fetch_add(1, Ordering::Relaxed) + 1;
+        held.state.apply(self.base + index, at, &command)
     }
 }
 
@@ -121,7 +142,12 @@ impl MemoryGroup {
         // Read before the lock, which every writer of the cache waits on.
         let now = (cache.clock)();
         let answer = {
-            let mut held = cache.held.write();
+            let key = match &op {
+                CacheOp::Put { key, .. }
+                | CacheOp::Delete { key, .. }
+                | CacheOp::Add { key, .. } => key,
+            };
+            let mut held = cache.stripe(key).write();
             held.sequence += 1;
             let request = Request {
                 producer: ANONYMOUS,
@@ -146,7 +172,7 @@ impl MemoryGroup {
         let cache = self.cache()?;
         self.admit(generation)?;
         let taken = {
-            let mut held = cache.held.write();
+            let mut held = cache.stripe(key).write();
             let now = (cache.clock)();
             match held.state.read(key, now) {
                 Read::Absent => None,
@@ -192,12 +218,13 @@ impl MemoryGroup {
     pub(crate) fn cache_read(&self, key: &str) -> Result<Option<(Bytes, u64)>, CommitError> {
         let cache = self.cache()?;
         self.admit_read()?;
-        let read = cache.held.read().state.read(key, (cache.clock)());
+        let stripe = cache.stripe(key);
+        let read = stripe.read().state.read(key, (cache.clock)());
         match read {
             Read::Value { value, version } => Ok(Some((value, version))),
             Read::Absent => Ok(None),
             Read::Expire { version } => {
-                let mut held = cache.held.write();
+                let mut held = stripe.write();
                 let expire = CacheCommand::Expire {
                     key: key.to_owned(),
                     version,
@@ -219,7 +246,7 @@ impl MemoryGroup {
     pub(crate) fn counter_read(&self, key: &str) -> Result<Option<i64>, CommitError> {
         let cache = self.cache()?;
         self.admit_read()?;
-        Ok(cache.held.read().state.sum(key))
+        Ok(cache.stripe(key).read().state.sum(key))
     }
 
     /// A read is served only while the group would take a new reader.
@@ -242,7 +269,12 @@ impl MemoryGroup {
     /// When the first value expires, if any does.
     #[cfg(test)]
     pub(crate) fn cache_next_expiry(&self) -> Option<u64> {
-        self.cache.as_ref()?.held.read().state.next_expiry()
+        let cache = self.cache.as_ref()?;
+        cache
+            .stripes
+            .iter()
+            .filter_map(|stripe| stripe.read().state.next_expiry())
+            .min()
     }
 
     /// Delete what has expired, and say how long until the next value
@@ -252,18 +284,27 @@ impl MemoryGroup {
         if self.admit(0).is_err() {
             return Some(EXPIRE_RETRY);
         }
-        let mut held = cache.held.write();
+        // Cleared first: a put into a stripe already passed lowers it again
+        // and wakes the task, so the next pass sees that put.
+        cache.next_wake.store(u64::MAX, Ordering::Release);
         let now = (cache.clock)();
-        for (key, version) in held.state.due(now, EXPIRE_AT_ONCE) {
-            let command = CacheCommand::Expire { key, version };
-            cache.commit(&mut held, now, Unstamped { command, ttl: 0 });
+        let mut next: Option<u64> = None;
+        let mut time = now;
+        for stripe in &cache.stripes {
+            let mut held = stripe.write();
+            for (key, version) in held.state.due(now, EXPIRE_AT_ONCE) {
+                let command = CacheCommand::Expire { key, version };
+                cache.commit(&mut held, now, Unstamped { command, ttl: 0 });
+            }
+            if let Some(first) = held.state.next_expiry() {
+                next = Some(next.map_or(first, |next| next.min(first)));
+            }
+            time = time.max(held.state.time());
         }
-        let next = held.state.next_expiry();
         cache
             .next_wake
-            .store(next.unwrap_or(u64::MAX), Ordering::Release);
-        let now = (cache.clock)().max(held.state.time());
-        next.map(|next| Duration::from_micros(next.saturating_sub(now)))
+            .fetch_min(next.unwrap_or(u64::MAX), Ordering::AcqRel);
+        next.map(|next| Duration::from_micros(next.saturating_sub(time)))
     }
 
     /// Start the cache's expiry task: it deletes each value when it
