@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797236085570,
+  "lastUpdate": 1797240239625,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108900,6 +108900,72 @@ window.BENCHMARK_DATA = {
             "range": "271.61",
             "unit": "us",
             "extra": "trials: 5\nmedian: 351.00\nmean: 475.80\nstdev: 271.61\ncv: 57.09%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cebe36b0d47eb17254c2c695e5994869f12d69a2",
+          "message": "broker: RaftGroups is the only consumer-group module (#3833) (#3837)\n\n* broker: memory groups serve consumer groups; group_ops takes one path (#3833)\n\n* broker: delete GroupReader and the hybrid group stores (#3833)\n\n* changelog: a move already lost an in-memory stream's group state (#3833)\n\n* formal: retire FelixGroups with GroupReader (#3833)\n\nFelixGroups modelled the dead-letter and cursor logs each replica flushed\nand shipped on its own. This change deletes them with GroupReader, so the\nmodel, its seven configurations and its five evidence tests go together.\nFelixRaftGroups models the group table that replaced them.\n\nAn in-memory stream's group table applies entries through the same fold\nFelixRaftGroups models, with one member, applied as admitted, and no change\nof leader inside a generation: a subset of that model's behaviours.\n\n* groups: clear the last proposed entry on step down; fix stale group docs (#3833)",
+          "timestamp": "2026-12-14T09:15:53Z",
+          "tree_id": "8d2b7a5e5f74490584bcd22c7ba4656d87abcbd9",
+          "url": "https://github.com/GetFelix/felix/commit/cebe36b0d47eb17254c2c695e5994869f12d69a2"
+        },
+        "date": 1797240210641,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.20\nstdev: 0.45\ncv: 0.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 88,
+            "range": "4.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 90.20\nstdev: 4.71\ncv: 5.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 122,
+            "range": "397.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 405.40\nstdev: 397.12\ncv: 97.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "1.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 81.00\nstdev: 1.22\ncv: 1.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 180,
+            "range": "4.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 180.00\nmean: 178.20\nstdev: 4.76\ncv: 2.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 475,
+            "range": "116.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 475.00\nmean: 439.00\nstdev: 116.66\ncv: 26.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
