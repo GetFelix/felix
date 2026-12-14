@@ -40,7 +40,7 @@ const OVERHEAD: usize = std::mem::size_of::<Change>() + 16;
 /// One applied change to a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Change {
-    /// The index of the entry that made it.
+    /// The offset of the write that made it.
     pub(crate) offset: u64,
     pub(crate) key: String,
     /// The value written, or `None` for a removal.
@@ -121,13 +121,13 @@ impl Recent {
         }
     }
 
-    /// Forget every change: the state was replaced by one as of `index`,
+    /// Forget every change: the state was replaced by one as of `offset`,
     /// so nothing at or below it can be replayed.
-    pub(crate) fn restart(&mut self, index: u64) {
+    pub(crate) fn restart(&mut self, offset: u64) {
         self.changes.clear();
         self.bytes = 0;
-        // Index 0 is before any entry, so nothing was missed below 1.
-        self.floor = if index == 0 { 0 } else { index + 1 };
+        // Offset 0 is before any write, so nothing was missed below 1.
+        self.floor = if offset == 0 { 0 } else { offset + 1 };
     }
 
     /// Every kept change at or past `from` that `keep` takes, in offset

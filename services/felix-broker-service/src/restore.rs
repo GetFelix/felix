@@ -118,10 +118,13 @@ pub(crate) async fn restore(
             let term = matches!(cut.kind, LogKind::Stream | LogKind::Cache)
                 .then_some(shard.end_term)
                 .flatten();
-            // Only a stream group's snapshot carries the offset after it.
-            let ends = matches!(shard.kind, PointKind::Stream)
-                .then_some(felix_replication::raft::stream_snapshot_end as SnapshotEnd);
-            restore_copy(&dir, &shard.label(), cut.offset, term, config, ends)
+            // Each kind's snapshot carries the offset after it in its own
+            // layout.
+            let ends = match shard.kind {
+                PointKind::Stream => felix_replication::raft::stream_snapshot_end as SnapshotEnd,
+                PointKind::Cache => felix_replication::raft::cache_snapshot_end,
+            };
+            restore_copy(&dir, &shard.label(), cut.offset, term, config, Some(ends))
                 .await
                 .with_context(|| format!("restore the Raft copy of {}", shard.label()))?;
             println!("{} {:?} (raft): -> {}", shard.label(), cut.kind, cut.offset);

@@ -10,7 +10,7 @@ use super::recent::{Change, MARK_MICROS, Recent, WINDOW_MICROS};
 use super::size::{self, Bound};
 use super::{CacheCommand, Condition, Request};
 
-/// A key's value. Its version is the index of the put that wrote it.
+/// A key's value. Its version is the offset of the put that wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) value: Bytes,
@@ -96,7 +96,7 @@ pub(crate) enum Read {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Watched {
     pub(crate) value: Bytes,
-    /// The index of the put that wrote it.
+    /// The offset of the put that wrote it.
     pub(crate) version: u64,
     /// In the log's microseconds; zero is never.
     pub(crate) expires_at: u64,
@@ -117,9 +117,9 @@ impl Watched {
 pub(crate) struct CacheState {
     /// The log's time: the stamp of the last stamped entry applied.
     pub(super) time: u64,
-    /// The index of the last entry folded in, or the last a restored
-    /// snapshot covers. Not in a snapshot: a cache watch reads it as its
-    /// live edge, under the lock apply holds.
+    /// The offset of the last write folded in, or the one below a restored
+    /// snapshot's end. Not in a snapshot: a cache watch reads one past it
+    /// as its live edge, under the lock apply holds.
     applied: u64,
     /// The maps, unless `layered` holds them.
     tables: Tables,
@@ -170,12 +170,14 @@ pub(crate) struct Cut {
 }
 
 impl Cut {
-    pub(crate) fn snapshot(&self) -> Bytes {
+    /// The snapshot's bytes, carrying `end`, the offset after its last
+    /// entry, when that is not one past the entry's index.
+    pub(crate) fn snapshot(&self, end: Option<u64>) -> Bytes {
         let maps = Layers {
             base: &self.base,
             delta: self.delta.as_deref(),
         };
-        super::snapshot::encode(self.time, self.marked_until, maps)
+        super::snapshot::encode(end, self.time, self.marked_until, maps)
     }
 }
 
@@ -210,8 +212,8 @@ impl CacheState {
         self.time
     }
 
-    /// Apply the entry at `index`, stamped `stamp`. Returns what a write
-    /// answered, the first time or on a retry.
+    /// Apply the write at `index`, its offset, stamped `stamp`. Returns
+    /// what a write answered, the first time or on a retry.
     pub(crate) fn apply(
         &mut self,
         index: u64,
@@ -720,7 +722,7 @@ impl CacheState {
         self.applied
     }
 
-    /// The state restored from a snapshot whose last entry is `index`.
+    /// The state restored from a snapshot whose last offset is `index`.
     /// Inside a mark's life it records from past `index`: nothing at or
     /// below it can be replayed, everything above it is applied here.
     pub(crate) fn restored_through(&mut self, index: u64) {

@@ -494,7 +494,11 @@ fn a_drain_stops_at_its_bounds() {
             waiting.push(wait);
         }
         let (mut held, mut drains) = (None, Vec::new());
-        while let Some(first) = held.take().or_else(|| queued.try_recv().ok()) {
+        while let Some(first) = held
+            .take()
+            .map(|first: Box<_>| *first)
+            .or_else(|| queued.try_recv().ok())
+        {
             drains.push(drain(first, &mut queued, &mut held).answers.len());
         }
         drains
@@ -805,9 +809,19 @@ fn a_record_no_append_can_carry_is_refused_before_the_log() {
             ttl: 0,
         }]
     };
-    assert!(split_cache(expire(MAX_RECORD_BYTES)).is_ok());
+    assert!(split_cache(expire(MAX_RECORD_BYTES), false).is_ok());
     assert!(matches!(
-        split_cache(expire(MAX_RECORD_BYTES + 1)).err(),
+        split_cache(expire(MAX_RECORD_BYTES + 1), false).err(),
+        Some(CommitError::TooLarge { .. })
+    ));
+    // Writes that share one entry are bounded together: alone each fits,
+    // two of them would not.
+    let half = MAX_RECORD_BYTES / 2;
+    let two = || [expire(half), expire(half)].concat();
+    assert!(split_cache(two(), false).is_ok());
+    assert!(split_cache(expire(half), true).is_ok());
+    assert!(matches!(
+        split_cache(two(), true).err(),
         Some(CommitError::TooLarge { .. })
     ));
 }
@@ -1307,7 +1321,11 @@ fn a_drain_takes_batches_admitted_at_one_term() {
         waiting.push(wait);
     }
     let (mut held, mut drains) = (None, Vec::new());
-    while let Some(first) = held.take().or_else(|| queued.try_recv().ok()) {
+    while let Some(first) = held
+        .take()
+        .map(|first: Box<_>| *first)
+        .or_else(|| queued.try_recv().ok())
+    {
         let drain = drain(first, &mut queued, &mut held);
         drains.push((drain.term, drain.answers.len()));
     }
@@ -1396,7 +1414,11 @@ fn a_conditional_batch_is_drained_alone() {
         waiting.push(wait);
     }
     let (mut held, mut drains) = (None, Vec::new());
-    while let Some(first) = held.take().or_else(|| queued.try_recv().ok()) {
+    while let Some(first) = held
+        .take()
+        .map(|first: Box<_>| *first)
+        .or_else(|| queued.try_recv().ok())
+    {
         let drain = drain(first, &mut queued, &mut held);
         drains.push((drain.expected, drain.answers.len()));
     }

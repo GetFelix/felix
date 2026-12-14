@@ -12,6 +12,7 @@
 //! snapshot's last entry.
 
 use felix_storage::log::Index;
+use felix_storage::log::position::one_per_entry;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
@@ -33,11 +34,11 @@ use openraft::{EntryPayload, OptionalSend};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 
-use super::cache::{CacheCommand, CacheState, CacheWatch, Cut};
+use super::cache::{CacheState, CacheWatch, Cut, Writes, cache_snapshot_end};
 use super::codec::{ShardCodec, StoredMembership, invalid};
 use super::commit::{self, Commits, Holds, Skips};
 use super::stream_snapshot::StreamSnapshot;
-use super::types::ShardTypes;
+use super::types::{Command, ShardTypes};
 use crate::ShardKind;
 
 /// A cache group's projection, shared by its state machine, which writes
@@ -157,7 +158,7 @@ impl Machine {
             None => State::default(),
         };
         let data = stored.map(|stored| stored.data).unwrap_or_default();
-        let mut snapshot_end = None;
+        let snapshot_end;
         let mut snapshot_rule = false;
         let (cache, groups) = match kind {
             // The table as of the snapshot's last entry; openraft applies
@@ -174,8 +175,11 @@ impl Machine {
                 (None, Some(Arc::new(parking_lot::RwLock::new(groups))))
             }
             ShardKind::Cache => {
+                snapshot_end = state
+                    .last_applied
+                    .map(|id| snapshot_end_of(&data, id.index + 1));
                 let mut restored = restore(data, state.last_applied.is_some()).await?;
-                restored.restored_through(state.last_applied.map_or(0, |id| id.index));
+                restored.restored_through(snapshot_end.map_or(0, |end| end.saturating_sub(1)));
                 (Some(Arc::new(parking_lot::RwLock::new(restored))), None)
             }
         };
@@ -271,6 +275,59 @@ pub(super) fn applied_end(
             "a stream applied through entry {} has no end in its log or snapshot",
             at.index
         ))),
+    }
+}
+
+/// The offset after a cache snapshot whose last entry is `index` - 1, `from`
+/// being the entry after it: what its data carries, else one past that
+/// index.
+fn snapshot_end_of(data: &[u8], from: u64) -> u64 {
+    cache_snapshot_end(data).map_or(from, |carried| carried.end)
+}
+
+/// The end a cache snapshot at the entry `index` ending at `end` carries:
+/// none when it is one past the index, as every cache log's was before
+/// batches of writes, so such a snapshot reads the same to any build.
+fn carried_cache_end(index: Option<u64>, end: u64) -> Option<u64> {
+    let implied = index.map_or(0, |index| commit::end_without_marker(Index::new(index)));
+    (end != implied).then_some(end)
+}
+
+/// A cache log's offsets, counted entry by entry as [`Commits`] counts
+/// them. A cache log never holds the offset-rule marker, so an entry takes
+/// one offset per write and one if it holds none.
+struct CacheOffsets {
+    next: u64,
+    /// Set once an entry or a snapshot set where offsets start.
+    started: bool,
+}
+
+impl CacheOffsets {
+    /// Counting from a snapshot that ends at `end`, or from the log's first
+    /// entry.
+    fn after(end: Option<u64>) -> Self {
+        Self {
+            next: end.unwrap_or(0),
+            started: end.is_some(),
+        }
+    }
+
+    /// The base offset of the entry at `index`, which holds `command` or
+    /// is a blank or a membership change, and count past it.
+    fn take(&mut self, index: u64, command: Option<&Command>) -> u64 {
+        let base = match self.started {
+            true => self.next,
+            false => self.next.max(one_per_entry::offset_at(Index::new(index))),
+        };
+        let taken = command.map_or(1, |command| u64::from(command.records()));
+        self.started = true;
+        self.next = base + taken;
+        base
+    }
+
+    /// The offset after the last entry counted.
+    fn end(&self) -> u64 {
+        self.next
     }
 }
 
@@ -641,6 +698,7 @@ async fn fold_through(
     let applied = from > 0;
     let mut groups = ShardGroups::default();
     let mut cache = None;
+    let mut offsets = CacheOffsets::after(applied.then(|| snapshot_end_of(&data, from)));
     match kind {
         ShardKind::Stream => groups.reset(StreamSnapshot::decode(&data)?.groups),
         ShardKind::Cache => cache = Some(restore(data, applied).await?),
@@ -664,13 +722,19 @@ async fn fold_through(
                 )));
             }
             for entry in entries {
-                let EntryPayload::Normal(command) = &entry.payload else {
+                let command = match &entry.payload {
+                    EntryPayload::Normal(command) => Some(command),
+                    _ => None,
+                };
+                let base = offsets.take(entry.log_id.index, command);
+                let Some(command) = command else {
                     continue;
                 };
-                let index = entry.log_id.index;
                 if let Some(cache) = &mut cache {
-                    let decoded = CacheCommand::decode(&command.payload)?;
-                    cache.apply(index, command.timestamp_micros, &decoded);
+                    let writes = Writes::of(command)?;
+                    for (offset, (stamp, write)) in (base..).zip(writes.as_slice()) {
+                        cache.apply(offset, *stamp, write);
+                    }
                 } else if command.group {
                     let decoded = GroupEntry::decode(&command.payload)
                         .map_err(|err| invalid(format!("a group entry does not decode: {err}")))?;
@@ -681,10 +745,11 @@ async fn fold_through(
             next = end + 1;
         }
     }
-    if let Some(mut cache) = cache {
-        return cpu(move || cache.cut().snapshot()).await;
-    }
     let end = gap_end_offset(log, base, gap_end, first_offset)?;
+    if let Some(mut cache) = cache {
+        let end = carried_cache_end(Some(gap_end.index.get()), end);
+        return cpu(move || cache.cut().snapshot(end)).await;
+    }
     // The gap carries the base's rule over, as the re-form's purged id does.
     let switched = log
         .epoch_switched(base.map(|base| base.index))
@@ -741,8 +806,10 @@ fn gap_end_offset(
 /// Every change in `[from, tail)` that `keep` takes, in offset order, made
 /// by folding the log above the stored snapshot into a copy of its state.
 /// Apply is deterministic, so the copy makes the changes the live state
-/// made. `tail` is one past the live state's applied index, read after the
-/// watch registered, so only applied and so committed entries are read.
+/// made. `tail` is the live state's edge, one past the last offset it
+/// applied, read after the watch registered, so only applied and so
+/// committed entries are folded: an entry is folded only when it starts
+/// below `tail`.
 ///
 /// `None` when the snapshot already covers `from`, or the log no longer
 /// holds every entry above it: those changes are compacted away, as a
@@ -757,18 +824,14 @@ pub(crate) async fn replay_from_log(
     // A purge after the snapshot was read leaves the log short of it, and
     // the snapshot that let the purge happen is read on the next try.
     'fold: for _ in 0..3 {
-        // The covered index is kept in memory: a resume the snapshot covers
+        // The covered end is kept in memory: a resume the snapshot covers
         // is answered without reading the file.
-        if snapshots
-            .covers()
-            .is_some_and(|id| id.index >= Index::new(from))
-        {
+        if snapshots.covered_end().is_some_and(|(_, end)| end > from) {
             return Ok(None);
         }
         let (start, data) = match snapshots.open_current().await? {
             Some(reader) => {
                 let start = match reader.last() {
-                    Some(id) if id.index >= Index::new(from) => return Ok(None),
                     Some(id) => id.index.next().get(),
                     None => 0,
                 };
@@ -776,10 +839,15 @@ pub(crate) async fn replay_from_log(
             }
             None => (0, Bytes::new()),
         };
-        let mut state = restore(data, start > 0).await?;
-        if let Some(index) = start.checked_sub(1) {
-            state.restored_through(index);
+        let restored_end = (start > 0).then(|| snapshot_end_of(&data, start));
+        if restored_end.is_some_and(|end| end > from) {
+            return Ok(None);
         }
+        let mut state = restore(data, start > 0).await?;
+        if let Some(end) = restored_end {
+            state.restored_through(end.saturating_sub(1));
+        }
+        let mut offsets = CacheOffsets::after(restored_end);
         let changes = parking_lot::Mutex::new(Vec::new());
         let report = |change: &super::cache::Change| {
             if change.offset >= from && keep(&change.key) {
@@ -787,8 +855,11 @@ pub(crate) async fn replay_from_log(
             }
             false
         };
+        // Every entry takes at least one offset, so the entry that starts
+        // at an offset is at or below that index: reading up to `tail` by
+        // index reads every entry below it.
         let mut next = start;
-        while next < tail {
+        'read: while next < tail {
             let end = tail.min(next.saturating_add(FOLD_READ));
             let Ok(entries) = reader.try_get_log_entries(next..end).await else {
                 continue 'fold;
@@ -797,17 +868,22 @@ pub(crate) async fn replay_from_log(
                 if entry.log_id.index != next {
                     continue 'fold;
                 }
+                if offsets.end() >= tail {
+                    break 'read;
+                }
                 next += 1;
-                let EntryPayload::Normal(command) = &entry.payload else {
+                let command = match &entry.payload {
+                    EntryPayload::Normal(command) => Some(command),
+                    _ => None,
+                };
+                let base = offsets.take(entry.log_id.index, command);
+                let Some(command) = command else {
                     continue;
                 };
-                let decoded = CacheCommand::decode(&command.payload)?;
-                state.apply_reporting(
-                    entry.log_id.index,
-                    command.timestamp_micros,
-                    &decoded,
-                    Some(&report),
-                );
+                let writes = Writes::of(command)?;
+                for (offset, (stamp, write)) in (base..).zip(writes.as_slice()) {
+                    state.apply_reporting(offset, *stamp, write, Some(&report));
+                }
             }
             if next < end {
                 break;
@@ -897,7 +973,11 @@ impl Builder {
         // in `install_snapshot` and stops: without the refusals it would
         // write a cut batch again.
         let data = match (self.cut.take(), &self.log) {
-            (Some(cut), _) => cpu(move || cut.snapshot()).await?,
+            (Some(cut), _) => {
+                let index = self.state.last_applied.map(|id| id.index);
+                let end = carried_cache_end(index, self.applied_end);
+                cpu(move || cut.snapshot(end)).await?
+            }
             (None, Some(log)) => {
                 let groups = self.groups.take().unwrap_or_default();
                 let index = self.state.last_applied.map(|id| id.index);
@@ -1257,11 +1337,14 @@ impl Machine {
                     break;
                 }
             };
+            // Decided at the entry's base offset, which every member counts
+            // the same from the entries below it.
+            let base = self.commits.base_of(entry.log_id.index);
             if let (Some(cache), EntryPayload::Normal(command)) = (&self.cache, &entry.payload) {
                 // An entry this build cannot read stops the member. Skipping
                 // it would leave this member's state unlike the others'.
-                let command = match CacheCommand::decode(&command.payload) {
-                    Ok(decoded) => (command.timestamp_micros, decoded),
+                let writes = match Writes::of(command) {
+                    Ok(writes) => writes,
                     Err(err) => {
                         applied = Err(err);
                         break;
@@ -1270,22 +1353,15 @@ impl Machine {
                 // Before the commit table moves, so a write that waits on
                 // its commit finds its answer.
                 let mut state = cache.write();
-                match &self.watch {
-                    Some(watch) if watch.watching() => {
-                        let report = |change: &_| watch.report(change);
-                        state.apply_reporting(
-                            entry.log_id.index,
-                            command.0,
-                            &command.1,
-                            Some(&report),
-                        );
-                    }
-                    _ => {
-                        state.apply_reporting(entry.log_id.index, command.0, &command.1, None);
-                    }
+                let watch = self.watch.as_ref().filter(|watch| watch.watching());
+                let report =
+                    |change: &super::cache::Change| watch.is_some_and(|watch| watch.report(change));
+                let report = watch.map(|_| &report as &dyn Fn(&super::cache::Change) -> bool);
+                for (offset, (stamp, write)) in (base..).zip(writes.as_slice()) {
+                    state.apply_reporting(offset, *stamp, write, report);
                 }
                 drop(state);
-                written += 1;
+                written += writes.as_slice().len();
             }
             if let (Some(groups), EntryPayload::Normal(command)) = (&self.groups, &entry.payload)
                 && command.group
@@ -1307,9 +1383,6 @@ impl Machine {
             // openraft applies entries read back from the log, where a
             // conditional publish off its offset is already a blank. Checked
             // again in case one ever reaches apply as the command.
-            // Decided at the entry's base offset, which every member counts
-            // the same from the entries below it.
-            let base = self.commits.base_of(entry.log_id.index);
             let holds = match &entry.payload {
                 EntryPayload::Normal(command) if command.offset_rule => Holds::Marker,
                 EntryPayload::Normal(command) if command.holds_record_at(base) => {
@@ -1495,9 +1568,14 @@ impl Machine {
             }
             _ => None,
         };
+        if self.cache.is_some() {
+            installed_end = meta
+                .last_log_id
+                .map(|id| snapshot_end_of(&data, id.index + 1));
+        }
         store(&self.snapshots, meta, data).await?;
         if let (Some(cache), Some(mut restored)) = (&self.cache, restored) {
-            restored.restored_through(meta.last_log_id.map_or(0, |id| id.index));
+            restored.restored_through(installed_end.map_or(0, |end| end.saturating_sub(1)));
             let mut state = cache.write();
             // Under the lock, so no watch reads the new state as its own.
             if let Some(watch) = &self.watch {
@@ -1517,13 +1595,12 @@ impl Machine {
         self.report_applied();
         // Only the snapshot's last entry is known by term now.
         let applied = meta.last_log_id.as_ref().map(point);
-        // A stream snapshot's end is the one it carries, as the forgotten
-        // producers' base above is. A cache shard's offsets are its indexes.
+        // A snapshot's end is the one it carries, as the forgotten
+        // producers' base above is, else one past its index.
         let end = match (installed_end, applied) {
             (Some(end), _) => end,
             (None, None) => 0,
-            // Only a cache shard gets here, and its offsets are its indexes:
-            // past the marker that no longer holds.
+            // One past the index holds only below the marker.
             (None, Some(at)) if self.commits.switched() => {
                 return Err(invalid(format!(
                     "a snapshot through entry {} is past the offset-rule marker and carries no end",

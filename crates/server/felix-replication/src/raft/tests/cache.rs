@@ -2222,6 +2222,7 @@ async fn a_resume_at_or_below_a_re_forms_gap_end_is_resnapshotted() {
     }
 }
 
+mod batch;
 mod watch;
 
 /// A cache group does not share a thread with stream groups: with every

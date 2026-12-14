@@ -682,7 +682,7 @@ fn layered_like_plain(before: &[CacheCommand], during: &[CacheCommand]) -> Cache
         assert_eq!(seen(&layered), seen(&plain), "after {command:?}");
         assert!(layered == plain);
     }
-    assert_eq!(cut.snapshot(), at_cut, "the cut holds later writes");
+    assert_eq!(cut.snapshot(None), at_cut, "the cut holds later writes");
     assert!(
         !layered.fold(usize::MAX),
         "folded while a cut holds the base"
@@ -855,13 +855,13 @@ fn a_second_cut_is_exact_while_the_first_is_held_or_folding() {
     for index in 13..=16 {
         apply(&mut layered, &mut plain, index);
     }
-    assert_eq!(first.snapshot(), at_first);
+    assert_eq!(first.snapshot(None), at_first);
     drop(first);
     assert!(
         !layered.fold(usize::MAX),
         "folded while the second cut holds the base"
     );
-    assert_eq!(second.snapshot(), at_second);
+    assert_eq!(second.snapshot(None), at_second);
     drop(second);
     assert!(layered.fold(1), "a fold of one should leave more");
     let third = layered.cut();
@@ -869,7 +869,7 @@ fn a_second_cut_is_exact_while_the_first_is_held_or_folding() {
     for index in 17..=20 {
         apply(&mut layered, &mut plain, index);
     }
-    assert_eq!(third.snapshot(), at_third);
+    assert_eq!(third.snapshot(None), at_third);
     drop(third);
     while layered.fold(1) {}
     assert!(!layered.layered());
@@ -900,7 +900,7 @@ fn a_member_building_snapshots_answers_like_one_that_does_not() {
                 0 if cuts.len() < 2 => cuts.push((layered.cut(), plain.snapshot())),
                 1 if !cuts.is_empty() => {
                     let (cut, at): (super::Cut, Bytes) = cuts.remove(0);
-                    assert_eq!(cut.snapshot(), at, "run {run} index {index}");
+                    assert_eq!(cut.snapshot(None), at, "run {run} index {index}");
                 }
                 2 => {
                     layered.fold(1 + next(&mut seed) as usize % 3);
@@ -910,7 +910,7 @@ fn a_member_building_snapshots_answers_like_one_that_does_not() {
             assert_eq!(seen(&layered), seen(&plain), "run {run} index {index}");
         }
         for (cut, at) in cuts {
-            assert_eq!(cut.snapshot(), at, "run {run}");
+            assert_eq!(cut.snapshot(None), at, "run {run}");
         }
         while layered.fold(2) {}
         assert!(!layered.layered(), "run {run}");
@@ -1151,4 +1151,51 @@ fn members_agree_on_full_answers_under_random_writes() {
         assert_eq!(plain.snapshot(), layered.snapshot(), "run {run}");
         assert_eq!(plain.snapshot(), installed.snapshot(), "run {run}");
     }
+}
+
+/// A snapshot past a batch of writes carries the offset after its last
+/// entry where the store reads it, and holds the same state as one that
+/// does not. One that carries none reads as before batches.
+#[test]
+fn a_snapshot_carries_its_end_beside_the_same_state() {
+    let mut state = CacheState::default();
+    state.apply(1, 10, &put("k", "v", request(1, 1)));
+    state.apply(2, 10, &add("n", 2, request(1, 2)));
+    let plain = state.cut().snapshot(None);
+    let carried = state.cut().snapshot(Some(42));
+    assert_eq!(super::cache_snapshot_end(&plain), None);
+    let end = super::cache_snapshot_end(&carried).map(|end| (end.end, end.switched));
+    assert_eq!(end, Some((42, false)));
+    let plain = CacheState::restore(&plain, true).unwrap();
+    let carried = CacheState::restore(&carried, true).unwrap();
+    assert_eq!(plain.snapshot(), carried.snapshot());
+    assert_eq!(carried.sum("n"), Some(2));
+}
+
+/// VersionNamesItsWrite. A batch's writes take consecutive offsets
+/// whether they apply or are refused, so a put after a refused one is two
+/// past the put before it, and each version names the write at it.
+#[test]
+fn a_refused_write_keeps_its_offset_in_a_batch() {
+    let batch = [
+        put("k", "one", request(1, 1)),
+        put_with("k", "two", 0, Condition::Absent, request(1, 2)),
+        put("k", "three", request(1, 3)),
+    ];
+    let mut state = CacheState::default();
+    let base = 5;
+    let answers: Vec<_> = (base..)
+        .zip(&batch)
+        .map(|(offset, write)| state.apply(offset, 10, write))
+        .collect();
+    assert_eq!(
+        answers,
+        vec![
+            Some(Answer::Written { version: 5 }),
+            Some(Answer::Refused { version: Some(5) }),
+            Some(Answer::Written { version: 7 }),
+        ]
+    );
+    assert_eq!(value(&state, "k", 10), Some(("three".into(), 7)));
+    assert_eq!(state.applied(), 7);
 }

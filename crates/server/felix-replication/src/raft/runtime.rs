@@ -870,12 +870,12 @@ impl GroupRuntime {
         let _ = self.inner.carry_offsets.set(Arc::new(gate));
     }
 
-    /// Stream shard members opened from here on, leading, propose a publish
-    /// of several records as one entry whenever `gate` says so: once the
-    /// fleet has finalized `raft_batch_entries`, which a member that
-    /// predates it would refuse. Until then a publish is an entry per
-    /// record. Every member applies both, whatever `gate` says. Only the
-    /// first call counts.
+    /// Members opened from here on, leading, propose a publish of several
+    /// records as one entry, and a cache shard's writes drained together
+    /// as one entry, whenever `gate` says so: once the fleet has finalized
+    /// `raft_batch_entries`, which a member that predates it would refuse.
+    /// Until then each record or write is an entry. Every member applies
+    /// both, whatever `gate` says. Only the first call counts.
     pub fn propose_batch_entries_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.inner.batch_entries.set(Arc::new(gate));
     }

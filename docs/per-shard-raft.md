@@ -7124,6 +7124,15 @@ A cache shard's group has one log holding puts, deletes and counter deltas
 
 - **One wait.** A cache or counter write waits on `await_commit` at its
   position in the one log.
+- **Writes share entries.** Once the fleet finalizes `raft_batch_entries`,
+  the cache writes that queue while the leader appends go as one entry,
+  each stamped on its own and packed in a frame's record layout. Write `p`
+  takes the entry's base offset plus `p` as its offset and version, whether
+  it applies or is refused, and is answered from what apply recorded for
+  its request. Before the fleet finalizes, each write is an entry. A cache
+  shard's log never holds the offset-rule marker, so a blank or membership
+  entry still takes one offset. `docs/raft-batch-entries-design.md`,
+  "Consumer groups and cache shards".
 - **The state machine is the projection.** The cache index and the counter
   sums are rebuilt from a snapshot plus the log, as the cache index is
   today.
@@ -7138,8 +7147,10 @@ A cache shard's group has one log holding puts, deletes and counter deltas
   expiries, the counter sums, the
   log's time (the stamp of the last stamped entry applied), when the last
   watched entry's life ends and, per producer, its floor and the answers
-  it still keeps. The format is versioned; this build writes version 2 and
-  still reads version 1, which has no watched entry's end.
+  it still keeps. The format is versioned; this build writes version 3
+  when the offset after the snapshot's last entry is not one past its
+  index, version 2 otherwise, and still reads version 1, which has no
+  watched entry's end.
 - **Apply never reads a clock.** The leader stamps each entry, no earlier
   than the last stamped entry in its log (the uncommitted tail it inherited
   included, blank and membership entries skipped), or the snapshot's time
@@ -7337,9 +7348,19 @@ An answer tag is 0 written, 1 removed, 2 absent, 3 refused with no
 version, 4 refused with a version, 5 a sum, 6 forgotten and 7 full. A build
 that predates tag 7 refuses a snapshot holding one.
 
-Version 1 is the same without the watched entry's end. This build still
-reads it, as a snapshot with no live watched entry, and writes only
-version 2.
+Version 3 is version 2 with the offset after the snapshot's last entry
+(8) right after the version byte, where the snapshot store reads it to
+restart a purged log there. It is written only once a log holds an entry
+of several writes, which puts its offsets past its indexes; until then the
+offset is one past the index and the snapshot is version 2, so it reads
+the same to a build that predates version 3.
+
+Version 1 is the same as 2 without the watched entry's end. This build
+still reads it, as a snapshot with no live watched entry.
+
+A cache entry of several writes is a frame of records, as a publish of
+several records is: each record is one write's bytes above, with its own
+stamp, and the entry takes one offset per write.
 
 ### Serving a cache shard from its group
 
@@ -8292,7 +8313,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:107` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:917` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:997` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

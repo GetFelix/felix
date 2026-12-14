@@ -788,6 +788,9 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftCacheFullNotRecorded.cfg` | a "full" answer is not kept | violate `FullFinal`: a retry after the delete applies the add its first commit refused |
 | `FelixRaftCacheFullSnapshotRawSize.cfg` | the bound counts an expired record no expiry delete removed yet | violate `MembersAgree`: the member that replayed the log answers "full", the one that restored the snapshot applies the add |
 | `FelixRaftCacheFullReachFull.cfg` | witness: a write is answered "full" | violate `NeverFull` |
+| `FelixRaftCacheBatch.cfg` | entries of up to two writes: a put-if-absent, a put and a conditional put, three proposals with retries, one leader change, one crash, one snapshot, one read | pass `VersionNamesItsWrite`, `AppliesWholeEntries`, `CondExact`, `AnswersKept` |
+| `FelixRaftCacheBatchRefusedNoOffset.cfg` | a write that changes nothing gives its offset to the next write | violate `VersionNamesItsWrite`: a put after a refused put-if-absent takes the refused write's offset |
+| `FelixRaftCacheBatchShareVersion.cfg` | every write of an entry takes the entry's first offset | violate `VersionNamesItsWrite`: two writes of one batch share a version |
 | `FelixRaftReplace.cfg` | `FelixRaftReplace.tla`: one in-memory shard on two brokers, drains, operator moves and undrains (two moves), no drift, lease 2 against an expiry of 2, one registration after a down, one write, two messages in flight, four assignment writes; the release, the report by generation, the lease, and the answer check for both the close and the lease | pass `AtMostOneAdmitting`, `GenerationsRise` (186.7M distinct states, depth 45, 1 h 10 min on a CI runner); runs nightly and when the spec changes |
 | `FelixRaftReplaceDrift.cfg` | `FelixRaftReplace.cfg` with clocks gaining 1 or 2 a tick, lease 2 against an expiry of 4, one suspend | not registered: no violation by the six-hour limit (710M distinct, 264M queued) |
 | `FelixRaftReplaceNoReport.cfg` | the successor is placed in the same write that moves a live owner, as before #3526 | violate `AtMostOneAdmitting`: the drain overlap, at depth 5 |
@@ -2927,6 +2930,13 @@ The rules and their checks:
 - A put or a delete may name a version. It applies only to that version, unexpired
   (`CondExact`).
 - Purge goes up to the member's snapshot and no further (`LiveReadable`).
+- An entry holds one or more writes (`MaxBatch`), and a write's version is its offset: the
+  entry's base offset plus its place, whether the write applies or is refused. A blank
+  still takes one offset, since a cache shard's log never holds the offset-rule marker.
+  Members apply and snapshot whole entries (`AppliesWholeEntries`), and the version a key
+  holds names the put that wrote it (`VersionNamesItsWrite`), so a watch resuming there or
+  a conditional write naming it means that write. Giving a refused write's offset to the
+  next one, or one version to a whole batch, breaks it.
 - The table of applied ids is trimmed by entries, never by a member on its own. Each write
   carries its producer's floor, the lowest sequence the producer has no answer for, and
   applying it drops the answers below that floor. A retry below the floor answers

@@ -52,6 +52,14 @@ per record, and a conditional or idempotent one of several is refused with
 nothing written. A log or snapshot that holds a piece does not open (see
 "Logs that hold pieces"). `FelixRaftCond` stays, without its piece
 configurations (see "The TLA models").
+Step 9 is built: once the fleet finalizes `raft_batch_entries` the cache
+writes a shard's leader drains together go as one entry, and write `p`
+takes the entry's base offset plus `p`, applied or refused. Cache shards
+never took the offset-rule marker, so their versions were still entry
+indexes until this step; a blank or membership entry in a cache log still
+takes one offset. A cache snapshot whose end is not one past its index
+carries the end (snapshot version 3). `FelixRaftCache` models entries of
+several writes (`VersionNamesItsWrite`, `AppliesWholeEntries`).
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -740,8 +748,9 @@ its index, so index bounds still cover offsets.
    frame kind with it, and the piece configurations of `FelixRaftCond`,
    `FelixRaftBatch` and `FelixRaftIdempotent`. A log that holds a piece is
    refused (see "Logs that hold pieces").
-9. **Cache shards batch writes per entry.** Versions are already offsets
-   from step 4.
+9. **Cache shards batch writes per entry.** Built. Cache shards never took
+   the offset-rule marker, so this step is where their versions stop being
+   entry indexes.
 10. **Docs and status**: `docs/durable-storage.md`, `docs/per-shard-raft.md`
    and the docs-site status tables.
 
