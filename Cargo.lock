@@ -953,7 +953,7 @@ dependencies = [
  "felix-storage",
  "felix-wire",
  "hashbrown 0.17.2",
- "metrics",
+ "metrics 0.25.1",
  "parking_lot 0.13.0",
  "serial_test",
  "tempfile",
@@ -994,7 +994,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "libmimalloc-sys",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mimalloc",
  "opentelemetry",
@@ -1050,7 +1050,7 @@ dependencies = [
  "felix-transport",
  "felix-wire",
  "hashbrown 0.17.2",
- "metrics",
+ "metrics 0.25.1",
  "quinn",
  "rcgen",
  "reqwest",
@@ -1110,7 +1110,7 @@ dependencies = [
  "ahash",
  "arc-swap",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "rcgen",
  "rustls",
  "rustls-webpki",
@@ -1177,7 +1177,7 @@ dependencies = [
  "hex",
  "hyper-util",
  "jsonwebtoken",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "openraft",
  "opentelemetry",
@@ -1223,7 +1223,7 @@ dependencies = [
  "futures",
  "kafka-protocol",
  "lz4",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "snap",
  "tempfile",
@@ -1258,7 +1258,7 @@ dependencies = [
  "felix-common",
  "felix-mqtt-wire",
  "felix-wire",
- "metrics",
+ "metrics 0.25.1",
  "sha1",
  "tokio",
  "tokio-util",
@@ -1294,7 +1294,7 @@ dependencies = [
  "felix-wire",
  "futures",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "openraft",
  "openraft-multi",
@@ -1359,7 +1359,7 @@ dependencies = [
  "futures-util",
  "io-uring",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "object_store",
  "openraft",
  "parking_lot 0.13.0",
@@ -2310,6 +2310,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2323,7 +2333,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "rustls",
@@ -2341,7 +2351,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.5",
  "rand_xoshiro",
