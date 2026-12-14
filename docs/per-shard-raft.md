@@ -6850,7 +6850,7 @@ either:
   storage id from a node that has any directory declared dead. The broker
   comes back only with a new data directory (a wiped disk, or
   `rotate-storage-id`), so a copy the plan left out never votes as itself.
-- The dead set a plan takes (`ControlPlaneStore::dead_nodes`) is the nodes
+- The dead set a plan takes (`MetadataStore::dead_nodes`) is the nodes
   whose registered storage id was declared dead, plus those declared and
   since deleted. A broker that registered again under a new storage id is
   live again and must answer like any placed broker. Returning never

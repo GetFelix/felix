@@ -3,6 +3,7 @@
 //! refuse an incarnation below one they hold, so a backend that gave a name a
 //! lower incarnation, created one at 0 after the finalize, or lost a
 //! tombstone would cost data or leave it behind for good.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use super::nodes::{node, with_features};
@@ -10,14 +11,13 @@ use crate::model::{
     ConsistencyLevel, DeliveryGuarantee, Namespace, NamespaceKey, RetentionPolicy, Stream,
     StreamChange, StreamChangeOp, StreamKey, StreamKind, StreamTombstone,
 };
-use crate::store::ControlPlaneStore;
 
 const TENANT: &str = "shard-t";
 const NAMESPACE: &str = "shard-ns";
 
 /// Run on a store of its own: it finalizes `stream_incarnations`, which
 /// changes how every later stream is created.
-pub(crate) async fn run_incarnation_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_incarnation_contract(store: Arc<MetadataStore>) {
     super::shards::seed(store.as_ref()).await;
     let s = store.as_ref();
     before_the_finalize_a_stream_is_at_0_and_its_delete_names_nothing(s).await;
@@ -38,9 +38,7 @@ pub(crate) async fn run_incarnation_contract(store: Arc<dyn ControlPlaneStore>) 
 /// Before the finalize a create gets 0 whatever it proposed, and a delete
 /// leaves no tombstone: a stream created again at 0 then reopens the deleted
 /// one's logs, so its data has to stay.
-async fn before_the_finalize_a_stream_is_at_0_and_its_delete_names_nothing(
-    store: &dyn ControlPlaneStore,
-) {
+async fn before_the_finalize_a_stream_is_at_0_and_its_delete_names_nothing(store: &MetadataStore) {
     let created = store
         .create_stream(stream(NAMESPACE, "early", 7))
         .await
@@ -61,7 +59,7 @@ async fn before_the_finalize_a_stream_is_at_0_and_its_delete_names_nothing(
         .expect("create");
 }
 
-async fn finalize(store: &dyn ControlPlaneStore) {
+async fn finalize(store: &MetadataStore) {
     let feature = felix_common::fleet::STREAM_INCARNATIONS.name();
     for (i, id) in ["broker-x", "broker-y"].iter().enumerate() {
         store
@@ -87,7 +85,7 @@ async fn finalize(store: &dyn ControlPlaneStore) {
 // Through the store's API this still holds: Raft's proposer fills in a proposal
 // for a level-14 entry, and only an older proposer's entry proposing 0 stays 0
 // (`stream_entries_from_a_level_8_proposer_store_what_level_8_stores`).
-async fn a_create_proposing_nothing_still_gets_an_incarnation(store: &dyn ControlPlaneStore) {
+async fn a_create_proposing_nothing_still_gets_an_incarnation(store: &MetadataStore) {
     let created = store
         .create_stream(stream(NAMESPACE, "racer", 0))
         .await
@@ -120,7 +118,7 @@ async fn a_create_proposing_nothing_still_gets_an_incarnation(store: &dyn Contro
 /// change and in the name's tombstone.
 /// A batch create answers with the streams as stored. A proposal below the
 /// name's tombstone is raised, and the caller must see the raised one.
-async fn a_batch_create_answers_the_incarnation_it_stored(store: &dyn ControlPlaneStore) {
+async fn a_batch_create_answers_the_incarnation_it_stored(store: &MetadataStore) {
     let high = 1 << 60;
     store
         .create_stream(stream(NAMESPACE, "batched", high))
@@ -146,7 +144,7 @@ async fn a_batch_create_answers_the_incarnation_it_stored(store: &dyn ControlPla
     );
 }
 
-async fn a_names_incarnations_only_increase(store: &dyn ControlPlaneStore) {
+async fn a_names_incarnations_only_increase(store: &MetadataStore) {
     const NAME: &str = "again";
     let mut last = 0;
     for (round, proposed) in [1_000u64, 5, 1].into_iter().enumerate() {
@@ -199,7 +197,7 @@ async fn a_names_incarnations_only_increase(store: &dyn ControlPlaneStore) {
 /// A stream created before the finalize and deleted after it is deleted
 /// through incarnation 0: nothing can be created at 0 any more, so its data
 /// can go.
-async fn a_stream_from_before_the_finalize_is_deleted_through_0(store: &dyn ControlPlaneStore) {
+async fn a_stream_from_before_the_finalize_is_deleted_through_0(store: &MetadataStore) {
     let since = next_seq(store).await;
     store
         .delete_stream(&key(NAMESPACE, "legacy"))
@@ -220,7 +218,7 @@ async fn a_stream_from_before_the_finalize_is_deleted_through_0(store: &dyn Cont
 }
 
 /// Deleting a namespace deletes its streams, and each gets its tombstone.
-async fn a_cascading_delete_writes_tombstones(store: &dyn ControlPlaneStore) {
+async fn a_cascading_delete_writes_tombstones(store: &MetadataStore) {
     const DOOMED: &str = "doomed";
     store
         .create_namespace(Namespace {
@@ -257,16 +255,11 @@ async fn a_cascading_delete_writes_tombstones(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn next_seq(store: &dyn ControlPlaneStore) -> u64 {
+async fn next_seq(store: &MetadataStore) -> u64 {
     store.stream_snapshot().await.expect("snapshot").next_seq
 }
 
-async fn change(
-    store: &dyn ControlPlaneStore,
-    since: u64,
-    name: &str,
-    op: StreamChangeOp,
-) -> StreamChange {
+async fn change(store: &MetadataStore, since: u64, name: &str, op: StreamChangeOp) -> StreamChange {
     store
         .stream_changes(since)
         .await
@@ -280,7 +273,7 @@ async fn change(
         .unwrap_or_else(|| panic!("no {op:?} change for {name}"))
 }
 
-async fn tombstones(store: &dyn ControlPlaneStore) -> Vec<StreamTombstone> {
+async fn tombstones(store: &MetadataStore) -> Vec<StreamTombstone> {
     store.stream_tombstones().await.expect("tombstones")
 }
 
@@ -326,7 +319,7 @@ fn stream(namespace: &str, name: &str, proposed: u64) -> Stream {
 /// Before the finalize a name deleted once is not created again, alone, in a
 /// batch, or after a cascade took it: at incarnation 0 the new stream would
 /// open the deleted one's logs on every broker (#1447).
-async fn before_the_finalize_a_deleted_name_is_not_created_again(store: &dyn ControlPlaneStore) {
+async fn before_the_finalize_a_deleted_name_is_not_created_again(store: &MetadataStore) {
     let refused = |result: &Result<Stream, crate::store::StoreError>| {
         matches!(
             result,
@@ -381,7 +374,7 @@ async fn before_the_finalize_a_deleted_name_is_not_created_again(store: &dyn Con
 
 /// Once finalized, the deleted name is created again, at an incarnation of
 /// its own, so it opens directories of its own.
-async fn after_the_finalize_a_deleted_name_is_created_again(store: &dyn ControlPlaneStore) {
+async fn after_the_finalize_a_deleted_name_is_created_again(store: &MetadataStore) {
     let again = store
         .create_stream(stream(NAMESPACE, "early", 0))
         .await
@@ -414,7 +407,7 @@ async fn after_the_finalize_a_deleted_name_is_created_again(store: &dyn ControlP
 /// **A shard's first assignment is listed with the incarnation and
 /// generation it was written at, and a later write of the shard is not**
 /// (#1872). A snapshot marks the item from this list.
-async fn a_first_assignment_is_listed_and_a_later_write_is_not(store: &dyn ControlPlaneStore) {
+async fn a_first_assignment_is_listed_and_a_later_write_is_not(store: &MetadataStore) {
     let created = store
         .create_stream(stream(NAMESPACE, "firsts", 0))
         .await
@@ -445,16 +438,7 @@ async fn a_first_assignment_is_listed_and_a_later_write_is_not(store: &dyn Contr
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let first = store
         .put_shard_assignment(assigned.clone())

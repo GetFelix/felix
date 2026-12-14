@@ -15,6 +15,7 @@
 //! successor named owner ([`place_released`]). Placed in one write, the old
 //! and new owner would both take writes until the old one's feed caught up.
 //! `docs/control-plane.md`, "In-memory shards".
+use crate::store::MetadataStore;
 use felix_common::random::HashMap;
 
 use super::leadership::{Leadership, Owner, Shares};
@@ -157,7 +158,7 @@ pub(super) fn is_release(existing: &ShardAssignment) -> bool {
 /// left for the next beat, which reports the release again while it stands.
 /// Returns how many successors were named.
 pub async fn place_released(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     node_id: &str,
     released: &[crate::api::types::ReleasedShard],
 ) -> crate::store::StoreResult<usize> {

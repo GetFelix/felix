@@ -1,4 +1,5 @@
 //! Applying a plan to the store, on a timer or when woken.
+use crate::store::MetadataStore;
 use felix_common::random::{HashMap, HashSet};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -179,7 +180,7 @@ impl PlannedPass {
 /// the shard is still at the generation this pass read. One that is not is
 /// counted and left to the next pass.
 pub async fn reconcile_once(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
 ) -> ReconcileOutcome {
@@ -205,7 +206,7 @@ pub struct PlacementMemory {
 /// One pass of the running loop ([`spawn_reconciler`]): [`reconcile_once`]
 /// that keeps what it saw in `memory`, so a move is timed across passes.
 pub async fn reconcile_remembering(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
     memory: &mut PlacementMemory,
@@ -249,7 +250,7 @@ impl PlacementRead {
     /// first: a placement write that lands between the two reads is then
     /// either in the catalog or something the reader's writes are fenced by.
     pub async fn load_fenced(
-        store: &dyn crate::store::ControlPlaneStore,
+        store: &MetadataStore,
         liveness: &crate::config::NodeLivenessConfig,
     ) -> crate::store::StoreResult<(u64, Self)> {
         let fence = store.placement_token().await?;
@@ -258,7 +259,7 @@ impl PlacementRead {
 
     /// Read the catalog, the store's clock and the pause switch.
     pub async fn load(
-        store: &dyn crate::store::ControlPlaneStore,
+        store: &MetadataStore,
         liveness: &crate::config::NodeLivenessConfig,
     ) -> crate::store::StoreResult<Self> {
         let (streams, caches, nodes, existing) = load(store).await?;
@@ -324,7 +325,7 @@ pub(super) fn registered_storage(nodes: &[Node]) -> BTreeMap<String, String> {
 
 /// Read the catalog and plan against it. `None` when it could not be read.
 pub(super) async fn plan_pass(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
 ) -> Option<PlannedPass> {
@@ -380,7 +381,7 @@ pub(super) async fn plan_pass(
 /// last placement write. The first that finds another writer got in ends the
 /// pass, since everything after it was planned from the same read.
 pub(super) async fn apply_pass(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     pass: &PlannedPass,
     clock: &mut HeldLog,
 ) -> ReconcileOutcome {
@@ -690,7 +691,7 @@ fn warn_if_unspread(plan: &Plan, key: &ShardKey, written: &ShardAssignment) {
 /// it, however many arrived.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_reconciler(
-    store: std::sync::Arc<dyn crate::store::ControlPlaneStore + Send + Sync>,
+    store: std::sync::Arc<MetadataStore>,
     liveness: crate::config::NodeLivenessConfig,
     policy: MovePolicy,
     interval: std::time::Duration,
@@ -786,7 +787,7 @@ fn hold(holder: &str, held: bool, lease: Option<crate::store::PlacementLease>) -
 }
 
 async fn load(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
 ) -> crate::store::StoreResult<(Vec<Stream>, Vec<Cache>, Vec<Node>, Vec<ShardAssignment>)> {
     let streams = store.stream_snapshot().await?.items;
     let caches = store.cache_snapshot().await?.items;

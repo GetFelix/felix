@@ -45,13 +45,13 @@ impl ShardAssignment {
         {
             return false;
         }
-        let newer = self.raft_leader.as_ref().is_none_or(|held| {
+        let newer = self.raft.leader.as_ref().is_none_or(|held| {
             held.incarnation != incarnation || held.epoch != epoch || report.term > held.term
         });
         if !newer {
             return false;
         }
-        self.raft_leader = Some(RaftLeader {
+        self.raft.leader = Some(RaftLeader {
             incarnation,
             epoch,
             term: report.term,
@@ -63,7 +63,8 @@ impl ShardAssignment {
     /// The broker the group last reported electing, in the group this
     /// record runs. `None` before any report from it.
     pub(crate) fn reported_leader(&self) -> Option<&str> {
-        self.raft_leader
+        self.raft
+            .leader
             .as_ref()
             .filter(|held| held.incarnation == self.incarnation && held.epoch == self.group_epoch())
             .map(|held| held.node.as_str())
@@ -72,8 +73,8 @@ impl ShardAssignment {
     /// Keep `previous`'s reported leader when this write is at the same
     /// stream incarnation: a placement write must never drop it.
     pub(crate) fn carry_raft_leader(&mut self, previous: Option<&ShardAssignment>) {
-        self.raft_leader = previous
-            .and_then(|previous| previous.raft_leader.clone())
+        self.raft.leader = previous
+            .and_then(|previous| previous.raft.leader.clone())
             .filter(|held| held.incarnation == self.incarnation);
     }
 }

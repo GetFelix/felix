@@ -2,6 +2,7 @@
 //!
 //! A consumer seeds from a snapshot and then follows `next_seq` page by page.
 //! Each step here is a way that can silently lose a change.
+use crate::store::MetadataStore;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -10,21 +11,21 @@ use crate::model::{
     Cache, ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, ShardAssignment,
     ShardKey, ShardKind, ShardState, Stream, StreamKind, Tenant,
 };
-use crate::store::{ChangeSet, ControlPlaneAuthStore, StoreResult};
+use crate::store::{ChangeSet, StoreResult};
 
 const TENANT: &str = "feedtenant";
 const NAMESPACE: &str = "feedns";
 const STREAM: &str = "feedstream";
 
 /// `limit` must be the store's `changes_limit`.
-pub(crate) async fn run_change_feed_contract(store: Arc<dyn ControlPlaneAuthStore>, limit: usize) {
+pub(crate) async fn run_change_feed_contract(store: Arc<MetadataStore>, limit: usize) {
     every_feed_is_followed_past_a_full_page(store.as_ref(), limit).await;
 }
 
 /// More changes than fit on a page, followed from a snapshot's `next_seq`,
 /// all arrive. A full page whose `next_seq` is the feed's tail rather than the
 /// seq after its last change sends the consumer past everything after it.
-async fn every_feed_is_followed_past_a_full_page(store: &dyn ControlPlaneAuthStore, limit: usize) {
+async fn every_feed_is_followed_past_a_full_page(store: &MetadataStore, limit: usize) {
     let count = limit * 2 + 1;
     let names =
         |prefix: &str| -> Vec<String> { (0..count).map(|i| format!("{prefix}{i:03}")).collect() };
@@ -254,15 +255,6 @@ fn assignment(shard: u32, leader: &str) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     }
 }

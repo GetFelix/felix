@@ -1,8 +1,8 @@
 //! The placement acknowledgement a broker's heartbeats carried.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::model::PlacementAck;
-use crate::store::ControlPlaneStore;
 
 fn heard(incarnation: u64, node_incarnation: u64) -> PlacementAck {
     PlacementAck {
@@ -11,14 +11,14 @@ fn heard(incarnation: u64, node_incarnation: u64) -> PlacementAck {
     }
 }
 
-async fn record(store: &Arc<dyn ControlPlaneStore>, node: &str, heard: PlacementAck) -> bool {
+async fn record(store: &Arc<MetadataStore>, node: &str, heard: PlacementAck) -> bool {
     store
         .record_placement_ack(node, heard)
         .await
         .expect("record")
 }
 
-async fn register(store: &Arc<dyn ControlPlaneStore>, node: &str, port: u16) -> u64 {
+async fn register(store: &Arc<MetadataStore>, node: &str, port: u16) -> u64 {
     store
         .register_node(super::nodes::node(node, port))
         .await
@@ -35,7 +35,7 @@ async fn register(store: &Arc<dyn ControlPlaneStore>, node: &str, port: u16) -> 
 /// predecessor's. Before any restore the incarnation is 0, and a broker that
 /// never reported has acknowledged it. One above the incarnation raises the
 /// incarnation past it, unless it is out of bound.
-pub(crate) async fn run_placement_ack_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_placement_ack_contract(store: Arc<MetadataStore>) {
     let (a, b) = ("broker-a", "broker-b");
     let brokers = [a.to_string(), b.to_string()];
     let a0 = register(&store, a, 7801).await;

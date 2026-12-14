@@ -90,7 +90,7 @@ pub(crate) async fn create_stream(port: &dyn Propose, mut stream: Stream) -> Sto
     require_mount_level(level, stream.mount.is_some())?;
     let needs_identity = port.needs_identity(level).await?;
     let incarnations = decides_at(level);
-    if incarnations && stream.incarnation == 0 && port.stamps_incarnations() {
+    if incarnations && stream.incarnation == 0 && port.in_group() {
         stream.incarnation = crate::model::proposed_incarnation();
     }
     match port
@@ -177,7 +177,7 @@ pub(crate) async fn create_cache(port: &dyn Propose, mut cache: Cache) -> StoreR
     let level = port.group_level().await?;
     let needs_identity = port.needs_identity(level).await?;
     let incarnations = caches_decide_at(level, std::slice::from_ref(&cache));
-    if incarnations && cache.incarnation == 0 && port.stamps_incarnations() {
+    if incarnations && cache.incarnation == 0 && port.in_group() {
         cache.incarnation = crate::model::proposed_incarnation();
     }
     match port
@@ -242,7 +242,7 @@ pub(crate) async fn create_resources(
     let needs_identity = port.needs_identity(level).await?;
     let incarnations = caches_decide_at(level, &caches);
     let (mut streams, mut caches) = (streams, caches);
-    if incarnations && port.stamps_incarnations() {
+    if incarnations && port.in_group() {
         for stream in streams.iter_mut().filter(|s| s.incarnation == 0) {
             stream.incarnation = crate::model::proposed_incarnation();
         }

@@ -19,15 +19,15 @@ use felix_controlplane_service::model::{
 use felix_controlplane_service::raft::{
     AppStateMachine, LeadershipGate, NodeId, RaftHandle, RaftSettings,
 };
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use felix_controlplane_service::store::identity::GroupIdentity;
 use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::raft::RaftStore;
 use felix_controlplane_service::store::raft::state_machine::MetadataStateMachine;
-use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
 
 struct TestNode {
     handle: RaftHandle,
-    store: Arc<RaftStore>,
+    store: Arc<MetadataStore>,
     addr: std::net::SocketAddr,
     server: tokio::task::JoinHandle<()>,
 }
@@ -90,7 +90,7 @@ async fn start_node(id: NodeId, dir: &std::path::Path) -> TestNode {
         let _ = axum::serve(listener, router).await;
     });
     TestNode {
-        store: Arc::new(RaftStore::new(handle.clone(), machine)),
+        store: Arc::new(MetadataStore::raft(handle.clone(), machine)),
         handle,
         addr,
         server,
@@ -236,6 +236,8 @@ async fn every_member_agrees_on_the_recorded_identity() {
     for node in &nodes {
         drop(
             node.store
+                .group()
+                .expect("group")
                 .spawn_identity_recorder("hybrid".to_string(), shutdown.clone()),
         );
     }
@@ -499,6 +501,8 @@ async fn a_follower_answering_a_delete_reads_the_leaders_fence() {
     for node in &nodes {
         drop(
             node.store
+                .group()
+                .expect("group")
                 .spawn_identity_recorder("raft".to_string(), shutdown.clone()),
         );
     }
@@ -584,16 +588,7 @@ async fn a_follower_answering_a_delete_reads_the_leaders_fence() {
             readmitted: Default::default(),
             placed: None,
             switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target_counter: 0,
-            raft_target: None,
-            raft_floor: None,
-            raft_formed: None,
-            raft_voters: None,
-            raft_seed: None,
-            raft_bases: None,
-            raft_leader: None,
-            raft_ordered: None,
+            raft: Default::default(),
         })
         .await
         .expect("assignment");

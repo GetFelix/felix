@@ -1,3 +1,4 @@
+use crate::store::MetadataStore;
 use std::collections::BTreeSet;
 
 use super::*;
@@ -365,10 +366,10 @@ fn head_trim_can_be_finalized() {
     assert!(check_operator_finalizable("head_trim").is_ok());
 }
 
-type Shared = Arc<dyn crate::store::ControlPlaneStore + Send + Sync>;
+type Shared = Arc<MetadataStore>;
 
-fn memory() -> Arc<crate::store::memory::InMemoryStore> {
-    Arc::new(crate::store::memory::InMemoryStore::new(
+fn memory() -> Arc<MetadataStore> {
+    Arc::new(crate::store::MetadataStore::in_memory(
         crate::store::StoreConfig {
             changes_limit: crate::config::DEFAULT_CHANGES_LIMIT,
             change_retention_max_rows: Some(1_000),
@@ -378,7 +379,7 @@ fn memory() -> Arc<crate::store::memory::InMemoryStore> {
 
 /// What an operator's seed job creates before any broker is up: a stream
 /// and a cache, named as `contract::shards::assignment` expects.
-async fn seed_job(store: &dyn crate::store::ControlPlaneStore) {
+async fn seed_job(store: &MetadataStore) {
     use crate::model::{
         Cache, ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, Stream, StreamKind,
         Tenant,
@@ -564,6 +565,7 @@ async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
         .await
         .expect("register");
     store
+        .applied_state()
         .faults
         .fleet_finalizes
         .store(1, std::sync::atomic::Ordering::SeqCst);
@@ -607,7 +609,7 @@ async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
 async fn a_restored_store_keeps_fsync_until_the_operator_finalizes() {
     let store = memory();
     seed_job(store.as_ref()).await;
-    let backup = store.export_state().await;
+    let backup = store.applied_state().export_state().await;
     let shared = Arc::clone(&store) as Shared;
     shared
         .import_state(backup, true)

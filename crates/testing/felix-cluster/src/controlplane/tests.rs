@@ -1,8 +1,6 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use felix_controlplane_service::store::ControlPlaneStore;
-
 use super::ControlPlane;
 
 /// One HTTP request from a plain thread, so the caller can block its own

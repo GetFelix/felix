@@ -23,7 +23,8 @@ use utoipa::ToSchema;
 
 use crate::model::{ShardAssignment, ShardKey};
 
-use crate::store::{ControlPlaneStore, StoreResult};
+use crate::store::StoreResult;
+use crate::store::memory::InMemoryStore;
 pub use apply::ReformApplyView;
 
 /// How long a round waits for every broker before planning without the
@@ -653,7 +654,7 @@ fn restore_at(planned: &PlannedRestore, shard: &ShardAssignment) -> Result<Resto
 /// `store`. Nothing is written to `store`.
 pub(crate) async fn answer(
     plans: &ReformPlans,
-    store: &dyn ControlPlaneStore,
+    store: &InMemoryStore,
     request: ReformRequest,
 ) -> StoreResult<ReformReply> {
     let now = Instant::now();

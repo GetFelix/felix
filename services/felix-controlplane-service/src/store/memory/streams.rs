@@ -4,7 +4,7 @@ use crate::model::mount;
 use crate::model::{
     NamespaceKey, ShardKind, Stream, StreamChange, StreamChangeOp, StreamKey, StreamPatchRequest,
 };
-use crate::store::{ChangeSet, ControlPlaneStore, Snapshot, StoreError, StoreResult};
+use crate::store::{ChangeSet, Snapshot, StoreError, StoreResult};
 
 pub(super) async fn list_streams(
     store: &InMemoryStore,

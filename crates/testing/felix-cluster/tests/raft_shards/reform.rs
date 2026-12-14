@@ -734,7 +734,9 @@ async fn a_subscriber_is_told_the_records_a_re_form_lost() {
             .into_iter()
             .find(|a| a.key.stream == STREAM && a.key.shard == 0)
             .expect("shard 0 is placed")
-            .raft_floor
+            .raft
+            .floor()
+            .cloned()
     };
     let reported = felix_cluster::wait::until(
         ELECTED_WITHIN,

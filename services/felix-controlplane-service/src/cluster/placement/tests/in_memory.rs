@@ -1,12 +1,12 @@
 //! An in-memory shard has one owner and no log: placed by `choose`, placed
 //! again in the same pass once its owner cannot keep it, at a new generation.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use felix_router::RegionRouter;
 
 use super::reconciler::cluster;
 use super::*;
-use crate::store::ControlPlaneStore;
 
 fn policies() -> [MovePolicy; 1] {
     [MovePolicy::default()]
@@ -556,7 +556,7 @@ async fn a_report_of_a_shard_that_is_not_released_moves_nothing() {
     assert_eq!(current(&store).await.generation, served.generation);
 }
 
-async fn current(store: &crate::store::memory::InMemoryStore) -> ShardAssignment {
+async fn current(store: &MetadataStore) -> ShardAssignment {
     store
         .list_shard_assignments()
         .await

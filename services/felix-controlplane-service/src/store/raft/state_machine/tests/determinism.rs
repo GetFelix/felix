@@ -10,7 +10,7 @@
 //! every run, rather than as two Raft replicas quietly disagreeing in
 //! production.
 use super::*;
-use crate::store::AuthStore;
+use crate::store::MetadataStore;
 
 /// **The determinism harness.** Two state machines, one script, byte-equal
 /// snapshots. A clock read, a generated value, or a HashMap iteration order
@@ -145,7 +145,7 @@ async fn a_restored_machine_has_the_leaders_refresh_tokens() {
     let follower = machine();
     crate::raft::AppStateMachine::restore(&follower, &snapshot).await;
 
-    let store = follower.store();
+    let store = MetadataStore::standalone(Arc::clone(follower.store()));
     assert!(matches!(
         store
             .take_refresh_token("t-a", "live", 2_000)

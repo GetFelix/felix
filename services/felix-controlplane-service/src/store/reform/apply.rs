@@ -13,7 +13,8 @@ use utoipa::ToSchema;
 
 use super::{ROUND_TIMEOUT, ReformAnswer, ReformPlans, ReformSurvey, ShardSurvey, SurveyKind};
 use crate::model::{RaftEpochBase, RaftLogId, ReformEpochStart, ShardKey};
-use crate::store::ControlPlaneStore;
+use crate::store::memory::InMemoryStore;
+use crate::store::writes;
 
 /// One shard's line of an applied plan.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -482,12 +483,9 @@ fn compare(
 }
 
 /// Commit every due epoch write and move its shard to the start round.
-pub(super) async fn write_due(plans: &ReformPlans, store: &dyn ControlPlaneStore) {
+pub(super) async fn write_due(plans: &ReformPlans, store: &InMemoryStore) {
     for due in plans.take_due() {
-        let written = match store
-            .start_reformed_epoch(&due.key, due.start.clone())
-            .await
-        {
+        let written = match writes::start_reformed_epoch(store, &due.key, due.start.clone()).await {
             Ok(shard) => Ok(shard.group_epoch()),
             // A write committed for a request that was dropped before it
             // answered is refused the second time: the group moved on.

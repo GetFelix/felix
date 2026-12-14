@@ -5,11 +5,11 @@
 //! revocation — and a backend that implements them *almost* right is
 //! indistinguishable from one that implements them until someone steals a
 //! token.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::auth::refresh_token::{Narrowing, RefreshToken, RefreshTokenTake, hash_secret};
 use crate::model::Tenant;
-use crate::store::ControlPlaneStore;
 
 const TENANT: &str = "refresh-t";
 const PRINCIPAL: &str = "oidc:issuer#user-1";
@@ -46,7 +46,7 @@ fn narrowing() -> Narrowing {
     }
 }
 
-async fn seed(store: &dyn ControlPlaneStore) {
+async fn seed(store: &MetadataStore) {
     let _ = store
         .create_tenant(Tenant {
             tenant_id: TENANT.to_string(),
@@ -55,8 +55,8 @@ async fn seed(store: &dyn ControlPlaneStore) {
         .await;
 }
 
-pub(crate) async fn run_refresh_contract(store: Arc<dyn crate::store::ControlPlaneAuthStore>) {
-    let store: &dyn crate::store::ControlPlaneAuthStore = store.as_ref();
+pub(crate) async fn run_refresh_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     seed(store).await;
 
     a_stored_token_can_be_spent_once(store).await;
@@ -71,7 +71,7 @@ pub(crate) async fn run_refresh_contract(store: Arc<dyn crate::store::ControlPla
     a_rotation_spends_and_stores_together(store).await;
 }
 
-async fn a_rotation_spends_and_stores_together(store: &dyn crate::store::ControlPlaneAuthStore) {
+async fn a_rotation_spends_and_stores_together(store: &MetadataStore) {
     store
         .insert_refresh_token(token("rotated", "family-rotated"))
         .await
@@ -135,7 +135,7 @@ async fn a_rotation_spends_and_stores_together(store: &dyn crate::store::Control
     );
 }
 
-async fn a_stored_token_can_be_spent_once(store: &dyn crate::store::ControlPlaneAuthStore) {
+async fn a_stored_token_can_be_spent_once(store: &MetadataStore) {
     store
         .insert_refresh_token(token("once", "family-once"))
         .await
@@ -163,7 +163,7 @@ async fn a_stored_token_can_be_spent_once(store: &dyn crate::store::ControlPlane
     );
 }
 
-async fn a_spent_token_is_reported_as_a_replay(store: &dyn crate::store::ControlPlaneAuthStore) {
+async fn a_spent_token_is_reported_as_a_replay(store: &MetadataStore) {
     store
         .insert_refresh_token(token("replayed", "family-replay"))
         .await
@@ -190,7 +190,7 @@ async fn a_spent_token_is_reported_as_a_replay(store: &dyn crate::store::Control
     );
 }
 
-async fn an_unknown_token_is_unusable(store: &dyn crate::store::ControlPlaneAuthStore) {
+async fn an_unknown_token_is_unusable(store: &MetadataStore) {
     let take = store
         .take_refresh_token(TENANT, "never-issued", NOW)
         .await
@@ -198,7 +198,7 @@ async fn an_unknown_token_is_unusable(store: &dyn crate::store::ControlPlaneAuth
     assert!(matches!(take, RefreshTokenTake::Unusable), "{take:?}");
 }
 
-async fn an_expired_token_cannot_be_spent(store: &dyn crate::store::ControlPlaneAuthStore) {
+async fn an_expired_token_cannot_be_spent(store: &MetadataStore) {
     store
         .insert_refresh_token(token("expired", "family-expired"))
         .await
@@ -223,7 +223,7 @@ async fn an_expired_token_cannot_be_spent(store: &dyn crate::store::ControlPlane
     assert!(matches!(again, RefreshTokenTake::Unusable), "{again:?}");
 }
 
-async fn a_revoked_token_cannot_be_spent(store: &dyn crate::store::ControlPlaneAuthStore) {
+async fn a_revoked_token_cannot_be_spent(store: &MetadataStore) {
     store
         .insert_refresh_token(token("revoked", "family-revoked"))
         .await
@@ -256,9 +256,7 @@ async fn a_revoked_token_cannot_be_spent(store: &dyn crate::store::ControlPlaneA
     );
 }
 
-async fn revoking_a_family_leaves_other_families_alone(
-    store: &dyn crate::store::ControlPlaneAuthStore,
-) {
+async fn revoking_a_family_leaves_other_families_alone(store: &MetadataStore) {
     store
         .insert_refresh_token(token("chain-a1", "chain-a"))
         .await
@@ -291,9 +289,7 @@ async fn revoking_a_family_leaves_other_families_alone(
     );
 }
 
-async fn revoking_a_principal_leaves_other_principals_alone(
-    store: &dyn crate::store::ControlPlaneAuthStore,
-) {
+async fn revoking_a_principal_leaves_other_principals_alone(store: &MetadataStore) {
     let mut other_principal = token("other-principal", "family-other");
     other_principal.principal_id = "oidc:issuer#user-2".to_string();
     store
@@ -324,9 +320,7 @@ async fn revoking_a_principal_leaves_other_principals_alone(
     );
 }
 
-async fn the_stored_record_carries_the_claims_a_refresh_needs(
-    store: &dyn crate::store::ControlPlaneAuthStore,
-) {
+async fn the_stored_record_carries_the_claims_a_refresh_needs(store: &MetadataStore) {
     store
         .insert_refresh_token(token("claims", "family-claims"))
         .await
@@ -352,7 +346,7 @@ async fn the_stored_record_carries_the_claims_a_refresh_needs(
     assert_eq!(record.narrowing, Some(narrowing()));
 }
 
-async fn purging_removes_only_what_has_expired(store: &dyn crate::store::ControlPlaneAuthStore) {
+async fn purging_removes_only_what_has_expired(store: &MetadataStore) {
     store
         .insert_refresh_token(token("still-good", "family-purge"))
         .await
