@@ -167,6 +167,7 @@ never have dialled the one that shipped to it.
 | `1 << 27` | `CLIENT_CERTS` | reads a forward wrapped in `ClientCertified` and checks the client's certificate chain against its own client CA (see "Client certificates across a forward"). Offered only by a broker with `FELIX_TLS_CLIENT_CERT_BIND_SUBJECT=true`; a forward goes in the envelope only to a peer that offered it |
 | `1 << 30` | `RAFT_BASE_PULL` | answers a base pull (message 11 under "Raft messages"): the learner of a re-formed stream group asks a voter for the base entries below the gap, which the gap snapshot does not carry. Offered with `RAFT`; a learner asks only a voter that offers it. A start past the base, or a copy with no base, is refused as unreachable |
 | `1 << 29` | `RAFT_LAYOUTS` | answers a `HelloCapable` that offers this bit with the Raft body layouts it reads, when it offers `RAFT` (see "Raft layouts" below). Every current broker offers the bit when it dials |
+| `1 << 31` | `RAFT_CONTROL_PORT` | answers a `HelloCapable` that offers this bit with the port of its Raft control listener, when it has one (see "Raft control listener" below). Offered by a broker that would send heartbeats and votes there |
 
 The bits the hybrid engine used are retired and never offered again. They
 are listed under "Retired numbers".
@@ -247,6 +248,47 @@ lets a later build that reads two layouts pick one its peer reads. A peer
 that offered `RAFT` without `RAFT_LAYOUTS` predates this field and is read
 as reading layout 6 only. That reading is frozen. If it is wrong, the peer
 still refuses the body at its first byte, so nothing is misread.
+
+#### Raft control listener
+
+Where stream groups have no group threads of their own but the cache group
+does (four to seven cores), a broker binds a second internal listener on the
+same address and a free port, with its endpoint and handlers on a runtime of
+their own (`node/cluster.rs`, `raft_control_runtime`). It serves what the
+first listener serves, to the same peers, under the same mTLS and `Hello`
+rules. It travels on `HelloCapableOk` after the layouts, and only when the
+bits include `RAFT_CONTROL_PORT`: the port the first listener bound, then
+the control listener's port.
+
+```text
+u64 correlation_id | str node_id | u64 bits | [16 bytes identity, if bits has 1 << 10]
+  | [u8 registered | u64 incarnation if registered = 1, if bits has 1 << 11]
+  | [u8 lowest | u8 highest, if bits has 1 << 29]
+  | [u16 listener port | u16 control port, if bits has 1 << 31]
+```
+
+A responder sets the bit only when the caller offered it and it has the
+listener. A decoder refuses a body where the bit and the bytes disagree.
+
+A caller with a control runtime of its own sends Raft heartbeats (single or
+batched), votes, pre-votes, leadership transfers and read indexes to the
+control port, at the address it dialled, over a connection whose endpoint is
+bound on that runtime. Appends that carry entries, written reports,
+snapshots, base pulls and every forward stay on the first listener, beside
+the groups and fanout they feed. It uses the control connection only once
+it is up: the first such message to a peer goes over the first listener and
+queues a dial in the background, and whenever the control connection is
+down they go over the first listener again. A caller that dialled a port
+other than the listener port the answer names went through a proxy or a
+port mapping, which would not carry the second port, so it keeps to the
+first listener.
+
+This changes nothing Raft relies on. Heartbeats and votes already went on a
+stream of their own, apart from appends, and were answered as they finished,
+so their order relative to appends was never kept. A heartbeat that
+arrives before an append sent ahead of it cannot commit that append's
+entries early: openraft commits on a follower only up to the log it has
+accepted from the current leader (`calculate_local_committed`).
 
 ### Versioning
 
