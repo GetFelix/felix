@@ -68,13 +68,20 @@ use writer::{Ceiling, Pacing};
 const MAX_RECORDS_PER_READ: usize = 10_000;
 
 /// How many entries a read takes from the log at a time, so a read of a long
-/// log stops near its budget. Sized by the entries read so far: 64 entries of
+/// log stops near its budget. Sized by the last step's entries: 64 entries of
 /// one small record are a few KiB, but 64 batch entries can be megabytes,
-/// most of which a page would read, decode and drop.
+/// most of which a page would read, decode and drop. The last step, not the
+/// whole read, so a change in entry size is followed at once.
 #[derive(Default)]
 struct ReadStep {
     bytes: usize,
     entries: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps taken on this thread, one `read_held` each.
+    static STEPS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ReadStep {
@@ -84,6 +91,8 @@ impl ReadStep {
 
     /// The entries to read next, with `left` bytes of the budget to fill.
     fn next(&self, left: usize) -> u64 {
+        #[cfg(test)]
+        STEPS_TAKEN.with(|taken| taken.set(taken.get() + 1));
         if self.entries == 0 {
             return Self::FIRST;
         }
@@ -91,14 +100,11 @@ impl ReadStep {
         (left.div_ceil(per_entry) as u64).clamp(1, Self::MOST)
     }
 
-    /// The entries just read, which the next step is sized by.
-    fn saw(&mut self, frames: &[crate::segment::frame::Frame]) {
-        self.entries += frames.len();
-        self.bytes += frames
-            .iter()
-            .flat_map(|frame| frame.records())
-            .map(|record| record.payload.len())
-            .sum::<usize>();
+    /// `entries` were just read and took `bytes` of the budget, counted as
+    /// the read counts them; the next step is sized by that.
+    fn saw(&mut self, entries: usize, bytes: usize) {
+        self.entries = entries;
+        self.bytes = bytes;
     }
 }
 
@@ -1634,7 +1640,7 @@ impl Inner {
                     break;
                 }
             }
-            steps.saw(&frames);
+            let (read, spent) = (frames.len(), bytes);
             'frames: for frame in frames {
                 from = frame.index.next();
                 // Below the offset-rule marker an entry that holds no record
@@ -1664,6 +1670,7 @@ impl Inner {
                 }
                 seen = seen.max(frame_end);
             }
+            steps.saw(read, bytes - spent);
         }
         Ok((records, seen))
     }
@@ -1693,7 +1700,7 @@ impl Inner {
                     break;
                 }
             }
-            steps.saw(&frames);
+            let (read, spent) = (frames.len(), bytes);
             for frame in frames {
                 from = frame.index.next();
                 let index = frame.index;
@@ -1704,6 +1711,7 @@ impl Inner {
                     return Ok(entries);
                 }
             }
+            steps.saw(read, bytes - spent);
         }
         Ok(entries)
     }
