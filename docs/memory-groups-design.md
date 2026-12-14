@@ -130,11 +130,11 @@ lapse (`handlers/redirect.rs:195` `lease_valid`).
 
 The control plane places an in-memory shard with its own step: one owner from
 `choose`, kept while live, placed again in the same pass otherwise
-(`placement/in_memory.rs:34` `in_memory_step`). Every placement write is a new
-assignment at the next generation (`model/shard.rs:823` `next_generation`),
+(`placement/in_memory.rs:35` `in_memory_step`). Every placement write is a new
+assignment at the next generation (`model/shard.rs:753` `next_generation`),
 and generations stay monotonic across a metadata restore because the first
 one is seeded from the restore incarnation and the change sequence
-(`model/shard.rs:808` `first_generation`).
+(`model/shard.rs:738` `first_generation`).
 
 ### Who else uses this path
 
@@ -164,7 +164,7 @@ These are documented, and every one is kept:
 - A cut-off owner refuses writes and ends its readers once its lease runs out.
 - Idempotent producer sequences last as long as the owner.
 - A replication factor above 1 is accepted and ignored: the shard has one
-  copy (`placement/plan.rs:755-761` `replication_factor`, and the stream API
+  copy (`placement/plan.rs:747-753` `replication_factor`, and the stream API
   skips the live-broker check for it, `api/streams.rs:194` `durable`).
 - Waiting for the control plane: with it down, a lost owner is not replaced.
 
@@ -441,7 +441,7 @@ them.
    same leader, the next generation, and `successor` naming the chosen
    broker. No broker opens a group from a release. Today a `successor` on an
    in-memory assignment is a hybrid leftover that `hybrid_leftovers` clears
-   (`placement/in_memory.rs:244` `hybrid_leftovers`); that rule changes with
+   (`placement/in_memory.rs:245` `hybrid_leftovers`); that rule changes with
    it.
 2. **Close.** The old owner's engine, on reading the release, stops
    admitting at once. It waits for writes already admitted, up to
@@ -591,7 +591,7 @@ answers from routing: `not_leader` naming the leader, or not ready
 
 The control plane already has the rule an in-memory shard needs: one owner,
 kept while live, placed again at once on loss
-(`placement/in_memory.rs:34` `in_memory_step`). It stays, because a durable
+(`placement/in_memory.rs:35` `in_memory_step`). It stays, because a durable
 RF 1 shard must never be placed again while its only copy may live, and a
 memory shard must be. It gains the release step above. What changes on the
 broker is that the Raft engine takes the shard instead of `MemoryShards`.
