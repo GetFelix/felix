@@ -74,7 +74,7 @@ impl OnRaft {
 
     /// Write one record as producer `producer`; returns its offset.
     async fn write(&self, producer: u64, payload: &'static [u8]) -> u64 {
-        fixture::write_batch(&self.shards, &self.orders, producer, 0, 0, 1, &[payload]).await
+        fixture::write_batch(&self.shards, &self.orders, producer, 0, payload).await
     }
 
     async fn poll(&self, max: usize) -> Vec<GroupRecord> {
@@ -738,6 +738,7 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
 async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
     use crate::shards::raft::tests as fixture;
     use crate::shards::routing::EngineShards;
+    use bytes::Bytes;
     use felix_replication::raft::{AckAt, Batch, Record, Sequenced};
 
     let root = tempfile::tempdir().expect("tempdir");
