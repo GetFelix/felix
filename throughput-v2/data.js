@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797235671820,
+  "lastUpdate": 1797236089298,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85696,6 +85696,58 @@ window.BENCHMARK_DATA = {
             "range": "81008.55",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 832167.96\nmean: 778692.84\nstdev: 81008.55\ncv: 10.40%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "47e4c648a986d8c56a213e13097ce3622cddb75c",
+          "message": "replication: cache groups' Raft heartbeats and votes over their own listener and runtime (#3808) (#3835)\n\n* replication: Raft heartbeats and votes over a control listener on their own runtime (#3808)\n\nSpec-Unaffected: transport placement only; heartbeats and appends already travel on different streams, so their relative order is unchanged in kind\n\n* replication: use the control listener only where the dialled port is its listener's (#3808)\n\nA proxy or port mapping in front of the peer listener would not carry the\nsecond port, so the handshake names both and the pool keeps to the first\nlistener when they differ.\n\nSpec-Unaffected: transport placement only\n\n* replication: only heartbeats, votes, transfers and read indexes take the control listener (#3808)\n\nWritten reports stay with the appends a Quorum write waits on; snapshots\nand base pulls stay with the bulk traffic.\n\nSpec-Unaffected: transport placement only\n\n* replication: keep heartbeats on a live control connection when the first one idles out (#3808)\n\nAlso falls back to the first connection when the control one is lost\nbetween the check and the send, and counts inbound connections across\nboth listeners together.\n\nSpec-Unaffected: transport placement only\n\n* docs: the Raft control listener and its handshake field (#3808)\n\nSpec-Unaffected: docs only\n\n* docs: the Raft control runtime in the thread docs, and a changelog entry (#3808)\n\nSpec-Unaffected: docs only\n\n* replication: heartbeats leave the first connection only while it is up, and no control dial during backoff (#3808)\n\nA leader whose appends cannot reach a peer now stops reaching it with\nheartbeats too, so the peer elects. The control listener's port goes\nonly to a caller that offered the bit, now tested on the listener; the\nruntime is made only for the Raft engine.\n\nSpec-Unaffected: transport placement only\n\n* replication: only cache groups' Raft control messages take the control listener (#3808)\n\nWith stream groups' heartbeats on the control path too, renewals were\nslower than base in 12 of 13 paired canary copies and appends succeeded\nless often in 12 of 13: stream groups' tasks run on the broker runtime,\nso their heartbeats gain nothing there. The pool now has request and\nrequest_control, and the Raft transport asks for the control connection\nonly for a cache group's heartbeats, votes, transfers and read indexes.\nCache heartbeats batch apart from stream ones.\n\nSpec-Unaffected: transport placement only\n\n* replication: control messages go around the first connection only while it answers (#3808)\n\nA connection that is open is not evidence that the broker runtime is\nmoving: on Linux its drivers stall with that runtime and it is never seen\nclosed, so heartbeats over the control runtime would hold a stalled leader\nin place. The pool now stamps when a request sent with `request` is\nanswered, and a cache group's control messages take the control\nconnection only while that stamp is within the peer deadline. Past it they\ngo over the first connection and stall with it, and an idle group\nheartbeats there as on base.\n\nThe control listener and pool endpoint stay on the control runtime when the\nQUIC I/O runtime pool is on, and take no place in it. Inbound admission\ncounts each listener per source on its own, so a control connection\ncannot refuse the first connection's redial. Docs say a same-number port\nmapping is not detected, and the changelog quotes the paired runs'\nfigures.\n\nSpec-Unaffected: transport routing only; Raft messages and their handling are unchanged\n\n* replication: gate the control path on broker runtime liveness and a stuck data path (#3808)\n\nThe old gate sent a cache group's control messages around the first\nconnection only if this node's data requests to that peer had been\nanswered within the peer deadline. A node with no data traffic to a peer\nnever refreshed that stamp, so its heartbeats fell back to the busy\nbroker runtime.\n\nNow the control connection is used while (a) a task on the broker\nruntime has stamped the time within the peer deadline (every 100 ms),\nand (b) no data-path request to that peer has waited longer than the\ndeadline with no answer from it. An idle peer passes. Tracking is a\nper-peer count and a time that only moves forward: two atomic adds per\nrequest, and a clock read only when the count leaves or stays above 0.\n\nTests: a stalled broker runtime sends control messages back to the\nfirst connection; a peer with no data traffic stays on control; an\nunanswered data request past the deadline sends them back until it is\nanswered; the control endpoints stay off the QUIC I/O pool when it is on.\n\nSpec-Unaffected: transport routing only; Raft messages and their handling are unchanged\n\n* replication: keep the first connection while control messages go around it (#3808)\n\nWith the new gate a peer that gets only control messages sends nothing\nover the first connection, so the reaper closed it after the idle\ntimeout and the next heartbeat waited for a redial through the broker\nruntime. Taking the control path now marks the first connection used.\n\nSpec-Unaffected: transport routing only; Raft messages and their handling are unchanged\n\n* replication: both ends of the control test pair share one transport config (#3808)\n\nThe server was bound with config(), whose 500 ms request timeout gives a\n375 ms QUIC idle timeout, and QUIC takes the lower of the two ends'. A\ntest that held the broker runtime for 1.2 s lost the first connection and\nits beat failed Disconnected, every run. Brokers share one config, so the\npair does too.\n\n* replication: the stuck data path check waits out the request timeout (#3808)",
+          "timestamp": "2026-12-14T08:08:59Z",
+          "tree_id": "89e5291601a70dac59fb85a3e8066d3ab721c267",
+          "url": "https://github.com/GetFelix/felix/commit/47e4c648a986d8c56a213e13097ce3622cddb75c"
+        },
+        "date": 1797236088474,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 687921.93,
+            "range": "88178.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 687921.93\nmean: 674850.70\nstdev: 88178.81\ncv: 13.07%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 687921.93,
+            "range": "88178.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 687921.93\nmean: 674850.70\nstdev: 88178.81\ncv: 13.07%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 166389.03,
+            "range": "8486.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 166389.03\nmean: 163969.64\nstdev: 8486.39\ncv: 5.18%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1663890.26,
+            "range": "84863.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1663890.26\nmean: 1639696.37\nstdev: 84863.88\ncv: 5.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
