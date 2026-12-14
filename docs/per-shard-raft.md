@@ -938,7 +938,10 @@ control plane still never calls a broker:
    `placed` record, appends the base to `raft_bases`, sets the voters as
    the epoch's seed with each broker's part of the plan (`raft_seed.starts`)
    and starts an empty ordered list, in one write the shard feed carries to
-   every broker. The command is level 51, so no member
+   every broker. The metadata leader holds the plans and proposes this
+   write through the metadata log like any other, so it counts as written
+   only once it has committed, and every member and the next leader hold
+   it. The command is level 51, so no member
    that cannot apply it is ever asked to: a member below that level would
    refuse the entry and keep the old epoch while the others start the next.
 4. **Start.** Each listed broker sees the new epoch in its shard feed and,
@@ -953,7 +956,9 @@ land twice: the second one finds the group one epoch on, which the control
 plane reads as written when the record holds this plan's base and voters.
 So a request dropped while its write is in flight leaves nothing stuck: the
 write goes back to due and the next request writes it again or finds it
-written.
+written. A write that timed out goes back to due too, since it may still
+commit. Below metadata level 61 the record holds the base without its
+offsets, and is read as written all the same.
 
 **What a start needs.** A broker cannot plan on its own: the plan reads
 every broker's copy. So the epoch write records each broker's part of the

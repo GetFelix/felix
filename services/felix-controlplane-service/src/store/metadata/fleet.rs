@@ -8,8 +8,8 @@ use crate::store::{ChangeSet, Page, PageRequest, Snapshot};
 
 impl MetadataStore {
     /// Answer a re-form plan request where the plans live: on the metadata
-    /// Raft leader, or on this store when it is the only member. Writes
-    /// nothing.
+    /// Raft leader, or on this store when it is the only member. The one
+    /// write, an epoch start the request made due, goes through the log.
     pub async fn reform(
         &self,
         request: crate::store::reform::ReformRequest,
