@@ -82,25 +82,22 @@ impl MemoryCache {
         self.stop.cancel();
     }
 
-    /// Stamp `commands`, give each the next index and apply it, under the
-    /// caller's hold of the lock. Returns what each answered.
-    fn commit(&self, held: &mut Held, commands: Vec<Unstamped>) -> Vec<Option<Answer>> {
-        let at = stamp((self.clock)(), held.state.time());
-        commands
-            .into_iter()
-            .map(|command| {
-                let command = command.stamped(at);
-                if let CacheCommand::Put { expires_at, .. } = &command
-                    && *expires_at != 0
-                    && *expires_at < self.next_wake.load(Ordering::Acquire)
-                {
-                    self.next_wake.store(*expires_at, Ordering::Release);
-                    self.wake.notify_one();
-                }
-                held.index += 1;
-                held.state.apply(self.base + held.index, at, &command)
-            })
-            .collect()
+    /// Stamp `command` from `now`, give it the next index and apply it,
+    /// under the caller's hold of the lock. `now` may be read before the
+    /// lock is taken: the stamp is held up to the state's time, so stamps
+    /// never go back. Returns what it answered.
+    fn commit(&self, held: &mut Held, now: u64, command: Unstamped) -> Option<Answer> {
+        let at = stamp(now, held.state.time());
+        let command = command.stamped(at);
+        if let CacheCommand::Put { expires_at, .. } = &command
+            && *expires_at != 0
+            && *expires_at < self.next_wake.load(Ordering::Acquire)
+        {
+            self.next_wake.store(*expires_at, Ordering::Release);
+            self.wake.notify_one();
+        }
+        held.index += 1;
+        held.state.apply(self.base + held.index, at, &command)
     }
 }
 
@@ -121,6 +118,8 @@ impl MemoryGroup {
     ) -> Result<CacheReply, CommitError> {
         let cache = self.cache()?;
         self.admit(generation)?;
+        // Read before the lock, which every writer of the cache waits on.
+        let now = (cache.clock)();
         let answer = {
             let mut held = cache.held.write();
             held.sequence += 1;
@@ -130,10 +129,7 @@ impl MemoryGroup {
                 floor: held.sequence,
             };
             let (command, ttl) = cache_command(op, request);
-            cache
-                .commit(&mut held, vec![Unstamped { command, ttl }])
-                .pop()
-                .flatten()
+            cache.commit(&mut held, now, Unstamped { command, ttl })
         };
         self.answer()?;
         // Every client write is answered by its own apply.
@@ -151,7 +147,8 @@ impl MemoryGroup {
         self.admit(generation)?;
         let taken = {
             let mut held = cache.held.write();
-            match held.state.read(key, (cache.clock)()) {
+            let now = (cache.clock)();
+            match held.state.read(key, now) {
                 Read::Absent => None,
                 Read::Expire { version } => {
                     let expire = CacheCommand::Expire {
@@ -160,10 +157,11 @@ impl MemoryGroup {
                     };
                     cache.commit(
                         &mut held,
-                        vec![Unstamped {
+                        now,
+                        Unstamped {
                             command: expire,
                             ttl: 0,
-                        }],
+                        },
                     );
                     None
                 }
@@ -179,7 +177,7 @@ impl MemoryGroup {
                         version: Some(version),
                     };
                     let (command, ttl) = cache_command(delete, request);
-                    cache.commit(&mut held, vec![Unstamped { command, ttl }]);
+                    cache.commit(&mut held, now, Unstamped { command, ttl });
                     Some(value)
                 }
             }
@@ -206,10 +204,11 @@ impl MemoryGroup {
                 };
                 cache.commit(
                     &mut held,
-                    vec![Unstamped {
+                    (cache.clock)(),
+                    Unstamped {
                         command: expire,
                         ttl: 0,
-                    }],
+                    },
                 );
                 Ok(None)
             }
@@ -254,16 +253,10 @@ impl MemoryGroup {
             return Some(EXPIRE_RETRY);
         }
         let mut held = cache.held.write();
-        let due = held.state.due((cache.clock)(), EXPIRE_AT_ONCE);
-        if !due.is_empty() {
-            let expires = due
-                .into_iter()
-                .map(|(key, version)| Unstamped {
-                    command: CacheCommand::Expire { key, version },
-                    ttl: 0,
-                })
-                .collect();
-            cache.commit(&mut held, expires);
+        let now = (cache.clock)();
+        for (key, version) in held.state.due(now, EXPIRE_AT_ONCE) {
+            let command = CacheCommand::Expire { key, version };
+            cache.commit(&mut held, now, Unstamped { command, ttl: 0 });
         }
         let next = held.state.next_expiry();
         cache

@@ -179,6 +179,16 @@ impl Cut {
     }
 }
 
+/// Whether a put's condition holds for a key whose unexpired value has
+/// version `here`.
+fn holds(cond: Condition, here: Option<u64>) -> bool {
+    match cond {
+        Condition::None => true,
+        Condition::Absent => here.is_none(),
+        Condition::Version(version) => here == Some(version),
+    }
+}
+
 /// What the leader stamps its next entry with: its clock, held up to
 /// `floor` so stamps never go back along the log.
 pub(crate) fn stamp(clock: u64, floor: u64) -> u64 {
@@ -393,33 +403,31 @@ impl CacheState {
                 cond,
                 ..
             } => {
-                // One lookup for both: on a large cache each walk of the map
-                // is a run of cache misses, and the write lock is held.
+                let entry = Entry {
+                    value: value.clone(),
+                    version: index,
+                    expires_at: *expires_at,
+                };
+                let grows = size::entry(key, value.len());
+                // Far under the bound, the check and the write share one
+                // walk of the map: on a large cache each walk is a run of
+                // cache misses, and the caller holds the write lock.
+                if self.layered.is_none() && self.data + grows <= self.bound.0 {
+                    return self.put_in_place(key, entry, stamp, *cond);
+                }
                 let (here, shrinks) = self
                     .entry(key)
                     .filter(|entry| entry.live(stamp))
                     .map_or((None, 0), |entry| {
                         (Some(entry.version), size::entry(key, entry.value.len()))
                     });
-                let holds = match cond {
-                    Condition::None => true,
-                    Condition::Absent => here.is_none(),
-                    Condition::Version(version) => here == Some(*version),
-                };
-                if !holds {
+                if !holds(*cond, here) {
                     return Answer::Refused { version: here };
                 }
-                if self.full(stamp, size::entry(key, value.len()), shrinks) {
+                if self.full(stamp, grows, shrinks) {
                     return Answer::Full;
                 }
-                self.put(
-                    key,
-                    Entry {
-                        value: value.clone(),
-                        version: index,
-                        expires_at: *expires_at,
-                    },
-                );
+                self.put(key, entry);
                 Answer::Written { version: index }
             }
             CacheCommand::Delete { key, version, .. } => {
@@ -469,6 +477,39 @@ impl CacheState {
         }
         let expires_at = entry.expires_at;
         let old = self.tables.entries.insert(key.to_owned(), entry);
+        self.replaced(key, old, expires_at);
+    }
+
+    /// [`Self::write`]'s put while unlayered and far enough under the
+    /// bound that no put can be full: `key` is looked up once, for the
+    /// condition and the write.
+    fn put_in_place(&mut self, key: &str, entry: Entry, stamp: u64, cond: Condition) -> Answer {
+        let (version, expires_at) = (entry.version, entry.expires_at);
+        let cost = size::entry(key, entry.value.len());
+        let old = match self.tables.entries.entry(key.to_owned()) {
+            btree_map::Entry::Occupied(mut slot) => {
+                let here = slot.get().live(stamp).then_some(slot.get().version);
+                if !holds(cond, here) {
+                    return Answer::Refused { version: here };
+                }
+                Some(slot.insert(entry))
+            }
+            btree_map::Entry::Vacant(slot) => {
+                if !holds(cond, None) {
+                    return Answer::Refused { version: None };
+                }
+                slot.insert(entry);
+                None
+            }
+        };
+        self.account(cost, expires_at, true);
+        self.replaced(key, old, expires_at);
+        Answer::Written { version }
+    }
+
+    /// The bookkeeping after an unlayered insert of `key`, expiring at
+    /// `expires_at`, replaced `old`.
+    fn replaced(&mut self, key: &str, old: Option<Entry>, expires_at: u64) {
         if let Some(old) = &old {
             self.account(size::entry(key, old.value.len()), old.expires_at, false);
         }
