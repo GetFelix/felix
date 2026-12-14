@@ -113,19 +113,6 @@ impl ShardReaders {
         }
     }
 
-    /// Forget the consumer groups' in-flight state for a stream shard, so it
-    /// is rebuilt from the cursors that came back with the shard.
-    pub(crate) async fn begin_term(&self, key: &ShardKey) {
-        if key.kind != ShardKind::Stream {
-            return;
-        }
-        if let Some(groups) = self.broker.group_reader() {
-            groups
-                .reset_shard(&key.tenant_id, &key.namespace, &key.stream, key.shard)
-                .await;
-        }
-    }
-
     /// Close everything the broker holds open for the shard.
     pub(crate) async fn close(
         &self,

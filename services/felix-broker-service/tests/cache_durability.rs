@@ -71,24 +71,6 @@ async fn start_within(root: &std::path::Path, wait: Duration) -> Result<Running>
     )
     .context("open the cache log")?;
 
-    // Group state gets its own root under the same directory, exactly as the
-    // broker binary arranges it, so this exercises the real layout.
-    let dead_letters = felix_broker::DeadLetters::open(
-        root.join("dead-letters"),
-        LogConfig {
-            fsync_mode: FsyncMode::None,
-            preallocate_segments: false,
-            ..LogConfig::default()
-        },
-    )?;
-    let groups = felix_broker::ConsumerGroups::open(
-        root.join("groups"),
-        LogConfig {
-            fsync_mode: FsyncMode::None,
-            preallocate_segments: false,
-            ..LogConfig::default()
-        },
-    )?;
     // Stream logs under their own root, as the binary arranges them. A
     // consumer group reads a durable stream, so the broker needs both.
     let storage = felix_broker::DurableStorage::open(
@@ -102,13 +84,12 @@ async fn start_within(root: &std::path::Path, wait: Duration) -> Result<Running>
     let broker = Arc::new(
         Broker::new(Box::new(cache))
             .with_durable_storage(storage)
-            .with_consumer_groups(
-                Arc::new(groups),
-                Arc::new(dead_letters),
-                Duration::from_secs(30),
+            .with_group_settings(felix_broker::GroupSettings {
+                visibility: Duration::from_secs(30),
                 // Low, so the poison-record test does not need many rounds.
-                2,
-            ),
+                max_attempts: 2,
+                max_in_flight: 10_000,
+            }),
     );
     // The cache and the stream run as Raft groups of one, as the binary runs
     // them with a data directory and no node id.

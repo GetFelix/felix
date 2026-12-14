@@ -367,8 +367,6 @@ impl EngineMemory {
             );
             return;
         }
-        // A new owner starts empty; group state from an earlier term goes.
-        self.readers().begin_term(key).await;
         self.served.lock().insert(key.clone(), wanted);
         // The perf gate reads this line to tell which path served the shard.
         tracing::info!(

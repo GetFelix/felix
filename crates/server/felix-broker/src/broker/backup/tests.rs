@@ -78,7 +78,6 @@ async fn a_quorum_stream_is_cut_at_its_mark_and_a_leader_stream_at_its_tail() {
         .expect("offsets")
         .expect("durable");
     assert_eq!(quorum.records, 1, "three written, one past the mark");
-    assert_eq!(quorum.group_cursors, None);
 
     let leader = broker
         .committed_offsets(LogKind::Stream, "t1", "ns", "leader", 0, |_| {

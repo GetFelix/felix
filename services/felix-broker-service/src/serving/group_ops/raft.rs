@@ -106,8 +106,8 @@ pub(super) async fn served(
     // Routing may have opened an in-memory shard's group just now.
     let here = here.or_else(|| engine.raft_groups(&key));
     // Configuration, checked once routing says the shard is ours. A broker
-    // with no group storage serves no groups, a memory group's included.
-    if broker.group_reader().is_none() && here.as_ref().is_none_or(|here| here.in_memory) {
+    // with no durable storage serves no groups, a memory group's included.
+    if broker.group_settings().is_none() && here.as_ref().is_none_or(|here| here.in_memory) {
         return Err(super::no_storage(
             "this broker has no durable storage, so it serves no consumer groups",
         ));

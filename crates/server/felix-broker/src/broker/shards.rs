@@ -560,8 +560,7 @@ impl Broker {
     }
 
     /// Let go of everything this broker holds open for a stream shard it no
-    /// longer has any role in: its logs (records, group cursors, dead
-    /// letters) and its in-memory state.
+    /// longer has any role in: its log and its in-memory state.
     ///
     /// Anything still holding a handle fails with a storage error from here
     /// on; the next request for the shard opens it afresh from disk. Readers
@@ -584,24 +583,6 @@ impl Broker {
                     .close_stream(tenant_id, namespace, stream, shard)
                     .await,
             );
-        }
-        if let Some(groups) = &self.consumer_groups {
-            closed = closed.and(
-                groups
-                    .close_shard(tenant_id, namespace, stream, shard)
-                    .await,
-            );
-        }
-        if let Some(reader) = &self.group_reader {
-            closed = closed.and(
-                reader
-                    .dead_letters()
-                    .close_shard(tenant_id, namespace, stream, shard)
-                    .await,
-            );
-            reader
-                .reset_shard(tenant_id, namespace, stream, shard)
-                .await;
         }
         let removed = self
             .topics

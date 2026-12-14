@@ -811,7 +811,7 @@ Stated because a guarantee without its failure model is a slogan.
   > `claims_stop_at_the_in_flight_cap`,
   > `a_group_at_its_in_flight_cap_gets_nothing_more`,
   > `a_poll_at_the_cap_is_woken_by_an_ack`,
-  > `a_waiting_poll_is_woken_by_a_publish`.
+  > `a_waiting_raft_poll_is_woken_by_a_commit`.
 
   The rules are fixed. A group's position on a shard is durable, monotonic, and
   survives a restart. Above that position the broker tracks what has been handed
@@ -838,12 +838,11 @@ Stated because a guarantee without its failure model is a slogan.
   own Raft log (`crates/server/felix-broker/src/queue/raft.rs`), so the member
   elected next resumes each group where it had reached,
   lists what it had abandoned, and serves an operator's redrive. A redrive is
-  itself recorded in the dead-letter log before it is acknowledged, so a record
-  redriven before a failover is still owed after it, until a consumer finishes
-  it.
+  itself an entry in that log, answered once it applied, so a record redriven
+  before a failover is still owed after it, until a consumer finishes it.
 
-  > `a_redriven_record_is_still_owed_after_a_restart` and
-  > `a_finished_redrive_is_not_redelivered_after_a_restart` in
+  > `keep_redriven_a_redriven_record_stays_owed_until_finished` and
+  > `a_redriven_ack_above_the_tables_cursor_survives_a_change_of_leader` in
   > `crates/server/felix-broker`.
 
   > `crates/testing/felix-cluster/tests/queues/consumer_groups.rs`, including

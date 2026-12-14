@@ -3,9 +3,7 @@
 //! standalone broker without durable storage.
 //!
 //! None of these shards has a follower, so nothing waits on a majority. A
-//! cluster member still answers only for a shard it serves, and a state
-//! read only while its lease holds: an in-memory shard's owner is placed by
-//! the control plane and must stop once cut off from it.
+//! cluster member still answers only for a shard it serves.
 
 use felix_broker::{ConsistencyLevel, ReadBound};
 use felix_replication::engine::{CommitError, Unreadable};
@@ -22,8 +20,6 @@ pub(crate) trait Serves: Send + Sync {
     fn replicated(&self, key: &ShardKey) -> bool;
     /// Whether this broker's lease is valid right now, against the clock.
     fn lease_valid(&self) -> bool;
-    /// Count a read refused at its confirmation because the lease lapsed.
-    fn record_ack_refusal(&self);
 }
 
 impl Serves for IngressRouter {
@@ -37,12 +33,6 @@ impl Serves for IngressRouter {
 
     fn lease_valid(&self) -> bool {
         self.lease_valid()
-    }
-
-    fn record_ack_refusal(&self) {
-        crate::cluster::lease::metrics::record_refusal(
-            crate::cluster::lease::metrics::BOUNDARY_ACK,
-        );
     }
 }
 
@@ -128,22 +118,6 @@ impl<S: Serves + ?Sized> Local<S> {
             return ReadBound::Refused;
         }
         ReadBound::Settling
-    }
-
-    /// The lease decides whether this broker still owns the shard after a
-    /// state read took its value.
-    pub(crate) fn confirm_read(&self) -> Result<(), CommitError> {
-        let Some(serving) = self.serving.as_deref() else {
-            return Ok(());
-        };
-        if serving.lease_valid() {
-            return Ok(());
-        }
-        serving.record_ack_refusal();
-        Err(CommitError::LeadershipLost {
-            what: "read",
-            detail: "the lease lapsed",
-        })
     }
 }
 

@@ -1,123 +1,177 @@
-//! Consumer-group operations on the hybrid's single-node path. The lease and
-//! leadership on a clustered shard are tested on its Raft group, in
+//! Consumer-group operations as the broker serves them: on a durable
+//! stream's Raft group, here a group of one, and on an in-memory stream's
+//! memory group. The lease and leadership on a clustered shard are tested in
 //! `streams/tests/raft_groups.rs`.
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use felix_storage::log::{FsyncMode, LogConfig};
 
 use super::*;
 use crate::config::BrokerConfig;
 use crate::serving::quic::ClusterContext;
 use crate::serving::quic::handlers::publish::build_publish_context;
-use crate::test_support::leader::{DURABLE, Leader, NAMESPACE, TENANT};
+use crate::shards::raft::RaftShards;
+use crate::shards::raft::tests as fixture;
+use crate::shards::routing::EngineShards;
 
 const GROUP: &str = "workers";
 
-/// A broker with no cluster identity: a durable stream on a cluster member
-/// runs on its Raft group, so the hybrid path is the single-node one.
-fn context(leader: &Leader) -> PublishContext {
-    build_publish_context(
-        Arc::clone(&leader.broker),
-        &BrokerConfig::default(),
-        ClusterContext::default(),
-    )
+/// The settings a broker with durable storage serves groups with.
+const SETTINGS: felix_broker::GroupSettings = felix_broker::GroupSettings {
+    visibility: Duration::from_secs(30),
+    max_attempts: 3,
+    max_in_flight: 10_000,
+};
+
+/// A broker whose durable stream `orders` runs as a Raft group of one here,
+/// with the context its group operations are served in.
+struct OnRaft {
+    _root: tempfile::TempDir,
+    broker: Arc<Broker>,
+    shards: Arc<RaftShards>,
+    orders: crate::shards::ShardKey,
+    publish_ctx: PublishContext,
 }
 
-/// A leader with two records on the queue and the first one claimed.
-async fn claimed_one() -> (Leader, PublishContext) {
-    let leader = Leader::start().await;
-    leader
-        .broker
-        .publish_batch(
-            TENANT,
-            NAMESPACE,
-            DURABLE,
+impl OnRaft {
+    async fn start(settings: felix_broker::GroupSettings) -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let broker = fixture::registered(
+            Broker::new(felix_storage::EphemeralCache::new().into()).with_group_settings(settings),
+            root.path(),
+            1,
+            fixture::INCARNATION,
+            felix_broker::ConsistencyLevel::Leader,
+            LogConfig {
+                fsync_mode: FsyncMode::None,
+                preallocate_segments: false,
+                ..LogConfig::default()
+            },
+        )
+        .await;
+        let shards = fixture::shards(&broker);
+        let orders = fixture::key("orders", 0);
+        let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+        fixture::take_formed(&shards, assigned).await;
+        fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+        let publish_ctx = build_publish_context(
+            Arc::clone(&broker),
+            &BrokerConfig::default(),
+            ClusterContext {
+                engine: Arc::new(fixture::engine(&shards)),
+                ..ClusterContext::default()
+            },
+        );
+        Self {
+            _root: root,
+            broker,
+            shards,
+            orders,
+            publish_ctx,
+        }
+    }
+
+    /// Write one record as producer `producer`; returns its offset.
+    async fn write(&self, producer: u64, payload: &'static [u8]) -> u64 {
+        fixture::write_batch(&self.shards, &self.orders, producer, 0, 0, 1, &[payload]).await
+    }
+
+    async fn poll(&self, max: usize) -> Vec<GroupRecord> {
+        poll(
+            &self.broker,
+            &self.publish_ctx,
+            "t1",
+            "ns",
+            "orders",
             0,
-            &[Bytes::from_static(b"first"), Bytes::from_static(b"second")],
+            GROUP,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+            felix_broker::ClaimsSetting::Leader,
         )
         .await
-        .expect("publish");
-    let publish_ctx = context(&leader);
-    let claimed = poll(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        1,
-        Duration::ZERO,
-        None,
-        None,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-    .expect("served before the move");
-    assert_eq!(claimed.len(), 1);
-    (leader, publish_ctx)
-}
+        .expect("polled")
+    }
 
-async fn committed(leader: &Leader) -> Option<u64> {
-    leader
-        .broker
-        .group_reader()
-        .expect("groups")
-        .committed(&group_key(TENANT, NAMESPACE, DURABLE, 0, GROUP))
+    async fn settle(&self, offset: u64, finish: Settle) -> Result<(), ClientError> {
+        settle(
+            &self.broker,
+            &self.publish_ctx,
+            "t1",
+            "ns",
+            "orders",
+            0,
+            GROUP,
+            offset,
+            finish,
+        )
         .await
-        .expect("committed")
-}
+    }
 
-/// **A claim made before the shard moved here is still settled.** The
-/// tracker is in memory and does not move with the shard, so the new leader
-/// never saw the claim; every claim its predecessor made is below the tail it
-/// first saw, and the ack lands instead of being refused mid-move.
-#[tokio::test]
-async fn a_claim_from_before_the_move_is_still_settled() {
-    let (leader, publish_ctx) = claimed_one().await;
-    // What a move back, a failover or an eviction does to the tracker.
-    leader
-        .broker
-        .group_reader()
-        .expect("groups")
-        .reset_shard(TENANT, NAMESPACE, DURABLE, 0)
-        .await;
-    settle(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        0,
-        Settle::Ack,
-    )
-    .await
-    .expect("the pre-move claim is settled");
-    assert_eq!(committed(&leader).await, Some(1));
+    async fn committed(&self) -> Option<u64> {
+        let (snapshot, _tail) = describe(
+            &self.broker,
+            &self.publish_ctx,
+            "t1",
+            "ns",
+            "orders",
+            0,
+            GROUP,
+        )
+        .await
+        .expect("describe");
+        snapshot.committed
+    }
+
+    /// A poll waiting up to a minute for records, looking again unprompted
+    /// every `recheck`.
+    fn waiting_poll(
+        &self,
+        recheck: Duration,
+    ) -> tokio::task::JoinHandle<Result<Vec<GroupRecord>, ClientError>> {
+        let (broker, publish_ctx) = (Arc::clone(&self.broker), self.publish_ctx.clone());
+        tokio::spawn(async move {
+            poll_rechecking(
+                &broker,
+                &publish_ctx,
+                "t1",
+                "ns",
+                "orders",
+                0,
+                GROUP,
+                10,
+                Duration::from_secs(60),
+                recheck,
+                None,
+                None,
+                felix_broker::ClaimsSetting::Leader,
+            )
+            .await
+        })
+    }
+
+    async fn shutdown(self) {
+        EngineShards::shutdown(&*self.shards).await;
+    }
 }
 
 /// **An ack for a record newer than the tracker is a retryable
-/// `stale_claim`.** Offset 2 was written after the tracker was built and has
-/// not been polled, so nobody holds a claim on it; the consumer is told so
-/// and the record will come round. Past the tail nothing was ever handed
+/// `stale_claim`.** The record was written after the tracker was built and
+/// has not been polled, so nobody holds a claim on it; the consumer is told
+/// so and the record will come round. Past the tail nothing was ever handed
 /// out, so that stays a bad request.
 #[tokio::test]
 async fn an_ack_for_a_record_newer_than_the_tracker_is_stale_not_invalid() {
-    let (leader, publish_ctx) = claimed_one().await;
-    leader
-        .broker
-        .publish_batch(
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            &[Bytes::from_static(b"third")],
-        )
-        .await
-        .expect("publish");
+    let raft = OnRaft::start(SETTINGS).await;
+    let first = raft.write(1, b"first").await;
+    let claimed = raft.poll(1).await;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].offset, first);
+    let committed = raft.committed().await;
+    let newer = raft.write(2, b"newer").await;
     for finish in [
         Settle::Ack,
         Settle::Nack {
@@ -130,39 +184,23 @@ async fn an_ack_for_a_record_newer_than_the_tracker_is_stale_not_invalid() {
         },
         Settle::DeadLetter,
     ] {
-        for (offset, code, retry) in [
-            (
-                2,
-                felix_wire::ErrorCode::StaleClaim,
-                felix_wire::RetryClass::Fatal,
-            ),
-            (
-                7,
-                felix_wire::ErrorCode::InvalidRequest,
-                felix_wire::RetryClass::Fatal,
-            ),
+        for (offset, code) in [
+            (newer, felix_wire::ErrorCode::StaleClaim),
+            (newer + 100, felix_wire::ErrorCode::InvalidRequest),
         ] {
-            let refused = settle(
-                &leader.broker,
-                &publish_ctx,
-                TENANT,
-                NAMESPACE,
-                DURABLE,
-                0,
-                GROUP,
-                offset,
-                finish,
-            )
-            .await
-            .expect_err("settled an offset never handed out here");
+            let refused = raft
+                .settle(offset, finish)
+                .await
+                .expect_err("settled an offset never handed out here");
             assert_eq!(
                 (refused.code(), refused.retry()),
-                (&code, retry),
+                (&code, felix_wire::RetryClass::Fatal),
                 "offset {offset}, {finish:?}"
             );
         }
     }
-    assert_eq!(committed(&leader).await, None, "the cursor moved");
+    assert_eq!(raft.committed().await, committed, "the cursor moved");
+    raft.shutdown().await;
 }
 
 /// Extend, ack and ack again each of `claimed`, all answered `ok`. The second
@@ -286,33 +324,6 @@ async fn assert_refused_as_never_handed_out(
 /// finding the work on a recheck.
 const NEVER: Duration = Duration::from_secs(3600);
 
-/// A poll waiting for records, with no recheck to fall back on.
-fn waiting_poll(
-    leader: &Leader,
-    publish_ctx: &PublishContext,
-) -> tokio::task::JoinHandle<Result<Vec<GroupRecord>, ClientError>> {
-    let broker = Arc::clone(&leader.broker);
-    let publish_ctx = publish_ctx.clone();
-    tokio::spawn(async move {
-        poll_rechecking(
-            &broker,
-            &publish_ctx,
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            GROUP,
-            10,
-            Duration::from_secs(60),
-            NEVER,
-            None,
-            None,
-            felix_broker::ClaimsSetting::Leader,
-        )
-        .await
-    })
-}
-
 async fn answered(
     waiting: tokio::task::JoinHandle<Result<Vec<GroupRecord>, ClientError>>,
     why: &str,
@@ -327,61 +338,43 @@ async fn answered(
         .collect()
 }
 
-/// A waiting poll is woken by the shard's append, not by looking again later.
+/// **A poll held back by the in-flight cap is woken when an ack makes
+/// room.** The ack's entry moves the shard's commit index, which wakes the
+/// poll; its recheck is an hour.
 #[tokio::test]
-async fn a_waiting_poll_is_woken_by_a_publish() {
-    let leader = Leader::start().await;
-    let publish_ctx = context(&leader);
-    let waiting = waiting_poll(&leader, &publish_ctx);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+async fn a_poll_at_the_cap_is_woken_by_an_ack() {
+    let raft = OnRaft::start(felix_broker::GroupSettings {
+        max_in_flight: 1,
+        ..SETTINGS
+    })
+    .await;
+    let first = raft.write(1, b"first").await;
+    let second = raft.write(2, b"second").await;
+    assert_eq!(raft.poll(10).await.len(), 1, "handed out past the cap");
+    let waiting = raft.waiting_poll(NEVER);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "handed out past the cap");
 
-    leader
-        .broker
-        .publish_batch(
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            &[Bytes::from_static(b"late")],
-        )
-        .await
-        .expect("publish");
-    assert_eq!(answered(waiting, "a publish").await, vec![0]);
+    raft.settle(first, Settle::Ack).await.expect("ack");
+    assert_eq!(answered(waiting, "an ack").await, vec![second]);
+    raft.shutdown().await;
 }
 
-/// A record handed back is owed at once, and a poll already waiting gets it.
+/// **A record handed back is owed at once, and a poll already waiting gets
+/// it.** A hand-back of a leader-held claim writes no entry, so nothing
+/// signals it: the waiting poll finds it when it looks again.
 #[tokio::test]
-async fn a_waiting_poll_is_woken_by_a_hand_back() {
-    let (leader, publish_ctx) = claimed_one().await;
-    let rest = poll(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        10,
-        Duration::ZERO,
-        None,
-        None,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-    .expect("poll");
-    assert_eq!(rest.len(), 1);
-    let waiting = waiting_poll(&leader, &publish_ctx);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+async fn a_waiting_poll_gets_a_handed_back_record() {
+    let raft = OnRaft::start(SETTINGS).await;
+    let first = raft.write(1, b"first").await;
+    raft.write(2, b"second").await;
+    assert_eq!(raft.poll(10).await.len(), 2);
+    let waiting = raft.waiting_poll(Duration::from_millis(50));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "answered with nothing owed");
 
-    settle(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        0,
+    raft.settle(
+        first,
         Settle::Nack {
             delay: Duration::ZERO,
             attempts: None,
@@ -389,153 +382,8 @@ async fn a_waiting_poll_is_woken_by_a_hand_back() {
     )
     .await
     .expect("nack");
-    assert_eq!(answered(waiting, "a hand-back").await, vec![0]);
-}
-
-/// A poll held back by the in-flight cap is woken when an acknowledgement
-/// makes room.
-#[tokio::test]
-async fn a_poll_at_the_cap_is_woken_by_an_ack() {
-    let (leader, publish_ctx) = claimed_one().await;
-    leader
-        .broker
-        .group_reader()
-        .expect("groups")
-        .set_max_in_flight(1);
-    let waiting = waiting_poll(&leader, &publish_ctx);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!waiting.is_finished(), "handed out past the cap");
-
-    settle(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        0,
-        Settle::Ack,
-    )
-    .await
-    .expect("ack");
-    assert_eq!(answered(waiting, "an ack").await, vec![1]);
-}
-
-/// **A member that restarts under its name gets its records back at once.**
-/// The first process claimed a record and died; the next, polling as the
-/// same member with `reclaim`, is handed that record rather than the newer one
-/// behind it, without waiting out the visibility timeout, and at the same
-/// attempt: the first process may never have seen it.
-#[tokio::test]
-async fn a_restarted_member_reclaims_what_it_held() {
-    let leader = Leader::start().await;
-    leader
-        .broker
-        .publish_batch(
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            &[Bytes::from_static(b"first"), Bytes::from_static(b"second")],
-        )
-        .await
-        .expect("publish");
-    let publish_ctx = context(&leader);
-    let as_member = |connection, reclaim| {
-        felix_broker::GroupConsumer::new("", "snapshotter", connection, reclaim)
-    };
-    let poll_one = |member: felix_broker::GroupConsumer| {
-        let broker = Arc::clone(&leader.broker);
-        let publish_ctx = publish_ctx.clone();
-        async move {
-            poll(
-                &broker,
-                &publish_ctx,
-                TENANT,
-                NAMESPACE,
-                DURABLE,
-                0,
-                GROUP,
-                1,
-                Duration::ZERO,
-                Some(&member),
-                None,
-                felix_broker::ClaimsSetting::Leader,
-            )
-            .await
-            .expect("poll")
-        }
-    };
-
-    let held = poll_one(as_member(1, false)).await;
-    assert_eq!(held[0].payload.as_ref(), b"first");
-
-    let back = poll_one(as_member(2, true)).await;
-    assert_eq!(back[0].offset, held[0].offset);
-    assert_eq!(back[0].attempts, 1, "reclaiming spent an attempt");
-}
-
-async fn seek_to(
-    leader: &Leader,
-    publish_ctx: &PublishContext,
-    start: StartPosition,
-    if_new: bool,
-) -> Result<felix_broker::Seek, ClientError> {
-    seek(
-        &leader.broker,
-        publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        start,
-        if_new,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-}
-
-/// `earliest` and `latest` are the ends of what the shard holds, and an
-/// offset outside them is refused rather than clamped.
-#[tokio::test]
-async fn a_seek_lands_inside_the_log() {
-    let (leader, publish_ctx) = claimed_one().await;
-
-    let latest = seek_to(&leader, &publish_ctx, StartPosition::Latest, false)
-        .await
-        .expect("latest");
-    assert_eq!(latest.offset, 2);
-    let earliest = seek_to(&leader, &publish_ctx, StartPosition::Earliest, false)
-        .await
-        .expect("earliest");
-    assert_eq!(earliest.offset, 0);
-    let past = seek_to(&leader, &publish_ctx, StartPosition::Offset(3), false)
-        .await
-        .expect_err("past the tail");
-    assert_eq!(past.code(), &felix_wire::ErrorCode::InvalidRequest);
-    assert_eq!(committed(&leader).await, Some(0));
-}
-
-#[tokio::test]
-async fn describe_reports_the_tail_and_the_claims() {
-    let (leader, publish_ctx) = claimed_one().await;
-
-    let (snapshot, tail) = describe(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-    )
-    .await
-    .expect("describe");
-    assert_eq!(tail, 2);
-    assert_eq!(snapshot.committed, None);
-    assert_eq!(snapshot.in_flight, 1);
+    assert_eq!(answered(waiting, "a hand-back").await, vec![first]);
+    raft.shutdown().await;
 }
 
 /// **An in-memory stream's groups run on its memory group and open no
@@ -1139,29 +987,6 @@ fn an_unsettled_ack_is_retryable() {
         assert_eq!(acked.retry(), RetryClass::Retry, "timed out: {timed_out}");
         assert_eq!(acked, ClientError::from_broker(&stalled, "m"));
     }
-}
-
-/// A durable shard off Raft has no group table to keep a claims setting
-/// in, so a configure is refused as a fatal `invalid_request` rather than
-/// answered with a setting nothing keeps.
-#[tokio::test]
-async fn a_configure_off_raft_is_refused() {
-    let leader = Leader::start().await;
-    let publish_ctx = context(&leader);
-    let refused = configure(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        felix_broker::ClaimsSetting::Durable,
-    )
-    .await
-    .expect_err("configured a group off Raft");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::InvalidRequest);
-    assert_eq!(refused.retry(), felix_wire::RetryClass::Fatal);
 }
 
 /// An in-memory shard's groups hold their claims in its memory group, so a

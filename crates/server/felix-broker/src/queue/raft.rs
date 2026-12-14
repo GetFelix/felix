@@ -1,10 +1,9 @@
-//! Consumer groups on a Raft stream shard.
+//! Consumer groups on a stream shard's Raft or memory group.
 //!
-//! [`RaftGroups`] serves what [`GroupReader`](super::GroupReader) serves, but a
-//! group's writes are entries in the shard's own Raft log ([`GroupEntry`]),
-//! and its durable state is the [`ShardGroups`] table every member folds from
-//! them. The leader still keeps what is in flight in a [`GroupTracker`], bound
-//! to the term and the group incarnation it was hydrated for.
+//! A group's writes are entries in the shard's own log ([`GroupEntry`]), and
+//! its state is the [`ShardGroups`] table every member folds from them. The
+//! leader keeps what is in flight in a [`GroupTracker`], bound to the term
+//! and the group incarnation it was hydrated for.
 //!
 //! The rules are those `docs/formal/FelixRaftGroups.tla` checks:
 //!
@@ -53,7 +52,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use super::entry::{
     ClaimHolder, Claims, ClaimsSetting, CreatedBy, CreationToken, GroupEntry, GroupOp,
 };
-use super::reader::{Claimed, GroupKey, GroupSnapshot, Seek};
+use super::group::{Claimed, DEFAULT_MAX_IN_FLIGHT, GroupKey, GroupSnapshot, MAX_POLL_BYTES, Seek};
 use super::table::ShardGroups;
 use super::tracker::{GroupConsumer, GroupTracker};
 use crate::error::{BrokerError, Result};
@@ -258,8 +257,9 @@ struct Tracked {
 /// settled a page at a time rather than one read per offset.
 const PAGE_BYTES: usize = 64 * 1024;
 
-/// How long a group goes untouched before its tracker may be dropped, as
-/// on the in-memory reader (`queue/reader.rs`).
+/// How long a group goes untouched before its tracker may be dropped. A
+/// dropped tracker is rebuilt from the table on next use, redelivering what
+/// it had in flight, as a new leader would.
 const TRACKER_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How often an operation also sweeps for idle trackers.
@@ -276,7 +276,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             consensus,
             visibility,
             max_attempts,
-            max_in_flight: super::reader::DEFAULT_MAX_IN_FLIGHT,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             slots: parking_lot::Mutex::default(),
             last_proposed: parking_lot::Mutex::default(),
             fences: Arc::default(),
@@ -284,13 +284,27 @@ impl<C: GroupConsensus> RaftGroups<C> {
         }
     }
 
+    /// Bound how many records one group may have handed out and unsettled
+    /// on a shard. A poll past it answers empty until acknowledgements or
+    /// lapsed claims free room.
+    pub fn with_max_in_flight(mut self, max_in_flight: usize) -> Self {
+        self.max_in_flight = max_in_flight.max(1);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn consensus(&self) -> &C {
         &self.consensus
     }
 
-    /// [`GroupReader::poll_below`](super::GroupReader::poll_below) on a Raft
-    /// shard. Gives up waiting for the shard at `deadline`.
+    /// Take up to `max` records for the group, claimed until `visibility`
+    /// lapses, or the configured visibility when `None`. Gives up waiting for the
+    /// shard at `deadline`.
+    ///
+    /// Reads are by offset rather than as a range: the offsets a group is
+    /// owed are not contiguous once anything has been redelivered. The first
+    /// record is returned whatever its size, so a record larger than the
+    /// poll's byte budget is delivered alone rather than owed for ever.
     ///
     /// `committed` gives one past the last committed record. It is asked
     /// only after the read index, or on a current tracker once this member
@@ -394,11 +408,13 @@ impl<C: GroupConsensus> RaftGroups<C> {
         let mut wrote = false;
         let mut bytes = 0usize;
         let mut page: Option<(u64, ReadPage)> = None;
+        let mut capped = false;
         loop {
             let held = guard.as_mut().expect("current hydrates");
             let claim = held
                 .tracker
                 .claim_as(tail, max - claimed.len(), now, visibility, consumer);
+            capped |= claim.capped;
             for (i, dead) in claim.dead_lettered.iter().enumerate() {
                 let written = self.dead_letter_settled(key, &mut guard, dead.offset, deadline);
                 if let Err(err) = written.await {
@@ -423,7 +439,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 .expect("a dead letter that applied keeps the tracker");
             let mut skipped_any = false;
             for (i, &offset) in claim.offsets.iter().enumerate() {
-                if bytes >= super::reader::MAX_POLL_BYTES {
+                if bytes >= MAX_POLL_BYTES {
                     for &offset in &claim.offsets[i..] {
                         held.tracker.unclaim(offset);
                     }
@@ -495,9 +511,12 @@ impl<C: GroupConsensus> RaftGroups<C> {
             }
             // A claim that was only skipped records claims again past them, so a
             // long run of group records costs one poll, not one per claim.
-            if !claimed.is_empty() || !skipped_any || bytes >= super::reader::MAX_POLL_BYTES {
+            if !claimed.is_empty() || !skipped_any || bytes >= MAX_POLL_BYTES {
                 break;
             }
+        }
+        if capped {
+            metrics::counter!("felix_group_polls_capped_total").increment(1);
         }
 
         let held = guard.as_mut().expect("current hydrates");
@@ -836,9 +855,13 @@ impl<C: GroupConsensus> RaftGroups<C> {
         Ok(())
     }
 
-    /// See [`GroupReader::inherit_below`](super::GroupReader::inherit_below).
-    /// The claims are the ones this term's tracker holds, rebuilt from the
-    /// applied table.
+    /// Tell the group's tracker the log tail, if it has not seen one yet:
+    /// claims a predecessor made before a move, failover or eviction are all
+    /// below it, and settles for them are taken. A poll does this itself.
+    ///
+    /// Returns whether `offset` is a claim the group holds: handed out and
+    /// unsettled, so a record. The claims are the ones this term's tracker
+    /// holds, rebuilt from the applied table.
     pub async fn inherit_below(
         &self,
         key: &GroupKey,
@@ -879,8 +902,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .await
     }
 
-    /// [`GroupReader::nack_after`](super::GroupReader::nack_after) on a Raft
-    /// shard. Claims are leader memory, so nothing is proposed.
+    /// Give one record back, to be owed again `delay` after `now`, or at once
+    /// for a zero `delay`. Until then it holds a place in flight, as a claim
+    /// would, so a group cannot park more records than its in-flight cap.
+    /// Claims are leader memory, so nothing is proposed.
+    ///
+    /// With `attempts`, only the claim that delivery made is handed back:
+    /// refused with [`BrokerError::GroupClaimLapsed`] once it no longer
+    /// stands, so a nack arriving after the record went out again does not
+    /// take the new delivery from whoever holds it.
     pub async fn nack_after(
         &self,
         key: &GroupKey,

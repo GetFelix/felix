@@ -89,18 +89,15 @@ impl Running {
             ..LogConfig::default()
         };
         let cache = LogCache::open(root, log()).context("open the cache log")?;
-        let dead_letters = felix_broker::DeadLetters::open(root.join("dead-letters"), log())?;
-        let groups = felix_broker::ConsumerGroups::open(root.join("groups"), log())?;
         let storage = felix_broker::DurableStorage::open(root.join("streams"), log())?;
         let broker = Arc::new(tune(
             Broker::new(Box::new(cache))
                 .with_durable_storage(storage)
-                .with_consumer_groups(
-                    Arc::new(groups),
-                    Arc::new(dead_letters),
-                    Duration::from_secs(30),
-                    3,
-                ),
+                .with_group_settings(felix_broker::GroupSettings {
+                    visibility: Duration::from_secs(30),
+                    max_attempts: 3,
+                    max_in_flight: 10_000,
+                }),
         ));
         // Every shard runs as a Raft group of one, as a standalone broker
         // runs them.

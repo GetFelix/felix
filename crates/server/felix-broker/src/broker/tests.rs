@@ -56,7 +56,7 @@ async fn the_cache_watch_byte_bound_reaches_the_hub() {
 /// next start keeps the storage id only after one, so a store left unsynced
 /// would let a power loss right after the stop lose records peers counted.
 async fn flushed_on_shutdown(kind: crate::LogKind) {
-    use crate::{ConsumerGroups, DeadLetters, DurableStorage};
+    use crate::DurableStorage;
 
     let dir = tempfile::tempdir().expect("tempdir");
     // Never synced until something asks, so a flush is visible.
@@ -67,18 +67,11 @@ async fn flushed_on_shutdown(kind: crate::LogKind) {
     };
     let root = dir.path();
     let cache = LogCache::open(root.join("caches"), config.clone()).expect("cache");
-    let groups = std::sync::Arc::new(
-        ConsumerGroups::open(root.join("groups"), config.clone()).expect("groups"),
-    );
-    let dead = std::sync::Arc::new(
-        DeadLetters::open(root.join("dead-letters"), config.clone()).expect("dead letters"),
-    );
     let counters = std::sync::Arc::new(
         felix_storage::CounterStore::open(root.join("counters"), config.clone()).expect("counters"),
     );
     let streams = DurableStorage::open(root, config).expect("streams");
     let broker = Broker::new(Box::new(cache))
-        .with_consumer_groups(groups, dead, std::time::Duration::from_secs(30), 5)
         .with_durable_storage(streams)
         .with_counters(counters);
 
@@ -103,16 +96,6 @@ async fn shutdown_storage_flushes_stream_logs() {
 #[tokio::test]
 async fn shutdown_storage_flushes_the_cache() {
     flushed_on_shutdown(crate::LogKind::Cache).await;
-}
-
-#[tokio::test]
-async fn shutdown_storage_flushes_group_cursors() {
-    flushed_on_shutdown(crate::LogKind::GroupCursors).await;
-}
-
-#[tokio::test]
-async fn shutdown_storage_flushes_dead_letters() {
-    flushed_on_shutdown(crate::LogKind::GroupDeadLetters).await;
 }
 
 #[tokio::test]

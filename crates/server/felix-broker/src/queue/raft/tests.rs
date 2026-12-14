@@ -3275,3 +3275,5 @@ async fn a_slot_made_by_an_ack_is_stamped_from_the_runtime_clock() {
         .evict_idle(super::super::now() + Duration::from_secs(60));
     assert_eq!(evicted, 0, "a new slot was idle at birth");
 }
+
+mod claims;

@@ -307,20 +307,23 @@ impl RaftShards {
         fleet: Arc<FleetGate>,
     ) -> Arc<Self> {
         let terms = Arc::default();
-        // A broker without a group reader serves no groups, so its values
-        // are never read.
-        let (visibility, max_attempts) = broker
-            .group_reader()
-            .map_or((Duration::from_secs(30), 1), |reader| {
-                (reader.visibility(), reader.max_attempts())
-            });
+        // A broker without group settings serves no groups, so the
+        // defaults are never read.
+        let settings = broker.group_settings();
+        let (visibility, max_attempts) = settings.map_or((Duration::from_secs(30), 1), |s| {
+            (s.visibility, s.max_attempts)
+        });
+        let mut groups = groups::Groups::new(
+            groups::OnRaft::new(runtime.clone(), Arc::clone(&terms)),
+            visibility,
+            max_attempts,
+        );
+        if let Some(settings) = settings {
+            groups = groups.with_max_in_flight(settings.max_in_flight);
+        }
         let leading = Arc::new(Leading {
             broker: Arc::clone(&broker),
-            groups: Arc::new(groups::Groups::new(
-                groups::OnRaft::new(runtime.clone(), Arc::clone(&terms)),
-                visibility,
-                max_attempts,
-            )),
+            groups: Arc::new(groups),
             terms,
             ending: Arc::default(),
             wake: std::sync::OnceLock::new(),
