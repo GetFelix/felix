@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797265350939,
+  "lastUpdate": 1797269812378,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85956,6 +85956,58 @@ window.BENCHMARK_DATA = {
             "range": "52021.12",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1315452.90\nmean: 1289659.80\nstdev: 52021.12\ncv: 4.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f863ab94be7bad7e2924e0cf67a14e7b67e7e1b",
+          "message": "build(deps): bump metrics to 0.25.1 and metrics-exporter-prometheus to 0.19.0 (#3842)\n\n* build(deps): bump metrics-exporter-prometheus from 0.18.3 to 0.19.0\n\nBumps [metrics-exporter-prometheus](https://github.com/metrics-rs/metrics) from 0.18.3 to 0.19.0.\n- [Changelog](https://github.com/metrics-rs/metrics/blob/main/release.toml)\n- [Commits](https://github.com/metrics-rs/metrics/compare/metrics-exporter-prometheus-v0.18.3...metrics-exporter-prometheus-v0.19.0)\n\n---\nupdated-dependencies:\n- dependency-name: metrics-exporter-prometheus\n  dependency-version: 0.19.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n\n* build(deps): bump metrics to 0.25 with the exporter, and re-lock every own-workspace crate\n\nmetrics-exporter-prometheus 0.19 implements metrics 0.25's Recorder, so\nthe two bumps only build together. felix-common pins metrics itself, and\nthe demos and SDK bindings keep their own lockfiles (task lock:refresh).\n\n---------\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\nCo-authored-by: Gabriel Loewen <gabrielloewen@outlook.com>",
+          "timestamp": "2026-12-14T09:22:57-08:00",
+          "tree_id": "1d5c464d1db00ac1c849f5bc4d1929b295df90e8",
+          "url": "https://github.com/GetFelix/felix/commit/6f863ab94be7bad7e2924e0cf67a14e7b67e7e1b"
+        },
+        "date": 1797269811619,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 563914.9,
+            "range": "37341.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 563914.90\nmean: 561027.78\nstdev: 37341.49\ncv: 6.66%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 563914.9,
+            "range": "37341.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 563914.90\nmean: 561027.78\nstdev: 37341.49\ncv: 6.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 132599.26,
+            "range": "992.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 132599.26\nmean: 132713.52\nstdev: 992.79\ncv: 0.75%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1325992.61,
+            "range": "9927.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1325992.61\nmean: 1327135.15\nstdev: 9927.88\ncv: 0.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
