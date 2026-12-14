@@ -43,7 +43,7 @@ fn more() -> Vec<InternalMessage> {
             identity: Some([7; 16]),
             incarnation: Some(9),
             raft_layouts: None,
-            raft_control_port: None,
+            raft_control: None,
         }), // Kinds 34 and 35, the conditional cache write and its answer.
         InternalMessage::ForwardCacheOp(ForwardCacheOp {
             correlation_id: 42,

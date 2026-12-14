@@ -351,19 +351,18 @@ impl PeerPool {
     }
 
     /// The address of `node_id`'s Raft control listener, from a live
-    /// connection's handshake to it at `addr`.
+    /// connection's handshake to it at `addr`. None when `addr` is not the
+    /// port its listener bound: a proxy or port mapping is in between, and
+    /// the control port would go around it, or nowhere.
     fn control_addr(&self, node_id: &str, addr: SocketAddr) -> Option<SocketAddr> {
-        if addr.port() == 0 {
-            return None;
-        }
         let peer = self.peers.lock().get(node_id).cloned()?;
         let state = peer.state.lock();
-        let port = state
+        let control = state
             .connections
             .iter()
             .filter(|connection| connection.is_live())
-            .find_map(|connection| connection.raft_control_port())?;
-        Some(SocketAddr::new(addr.ip(), port))
+            .find_map(|connection| connection.raft_control())?;
+        (control.listener == addr.port()).then(|| SocketAddr::new(addr.ip(), control.port))
     }
 
     fn has_live(&self, node_id: &str) -> bool {

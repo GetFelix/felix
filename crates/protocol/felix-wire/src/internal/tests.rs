@@ -89,7 +89,7 @@ fn every_message() -> Vec<InternalMessage> {
             identity: None,
             incarnation: None,
             raft_layouts: None,
-            raft_control_port: None,
+            raft_control: None,
         }),
         InternalMessage::Hello(Hello {
             correlation_id: 42,
@@ -103,7 +103,7 @@ fn every_message() -> Vec<InternalMessage> {
             identity: None,
             incarnation: None,
             raft_layouts: None,
-            raft_control_port: None,
+            raft_control: None,
         }),
         InternalMessage::Ping(Ping { correlation_id: 42 }),
         InternalMessage::Pong(Pong { correlation_id: 42 }),

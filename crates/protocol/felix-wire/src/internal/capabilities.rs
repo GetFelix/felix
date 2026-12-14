@@ -104,10 +104,10 @@ impl PeerCapabilities {
     pub const RAFT_BASE_PULL: Self = Self(1 << 30);
     /// Answers a `HelloCapable` offering this bit with the port of a second
     /// listener for Raft heartbeats and votes, when it has one
-    /// ([`HelloOk::raft_control_port`]). A caller may send those there, at
-    /// the address it dialled, and everything else on the first.
+    /// ([`HelloOk::raft_control`]). A caller may send those there, at the
+    /// address it dialled, and everything else on the first.
     ///
-    /// [`HelloOk::raft_control_port`]: super::HelloOk::raft_control_port
+    /// [`HelloOk::raft_control`]: super::HelloOk::raft_control
     pub const RAFT_CONTROL_PORT: Self = Self(1 << 31);
 
     /// What every 0.8 broker offers as a listener, whatever its

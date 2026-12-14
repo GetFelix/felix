@@ -21,7 +21,7 @@ use felix_storage::StorageId;
 use felix_transport::{QuicConnection, QuicServer};
 use felix_wire::internal::{
     ErrorCode, ForwardCacheError, ForwardPublishError, HelloOk, InternalMessage, PeerCapabilities,
-    Pong, RaftAnswer, ReplicateError,
+    Pong, RaftAnswer, RaftControl, ReplicateError,
 };
 use futures::FutureExt;
 use tokio::sync::Semaphore;
@@ -375,11 +375,15 @@ impl PeerServer {
 
     /// Accept peer connections until cancelled.
     pub async fn serve(self, shutdown: CancellationToken) {
-        let control_port = self
+        let raft_control = self
             .control
             .as_ref()
             .and_then(|control| control.server.local_addr().ok())
-            .map(|addr| addr.port());
+            .zip(self.server.local_addr().ok())
+            .map(|(control, listener)| RaftControl {
+                listener: listener.port(),
+                port: control.port(),
+            });
         let listening = Listening {
             node_id: self.node_id,
             handler: self.handler,
@@ -395,7 +399,7 @@ impl PeerServer {
                 handler_timeout: self.handler_timeout,
                 served_forwards: self.served_forwards,
                 raft: self.raft,
-                control_port,
+                raft_control,
             },
         };
         let control = self.control.map(|control| {
@@ -538,8 +542,8 @@ struct Offered {
     /// Forwards being served across every connection.
     served_forwards: Arc<Semaphore>,
     raft: Option<Arc<dyn RaftHandler>>,
-    /// The control listener's port, told to a caller that asks for it.
-    control_port: Option<u16>,
+    /// The control listener, told to a caller that asks for it.
+    raft_control: Option<RaftControl>,
 }
 
 // The application close codes of an internal connection. A peer reads the
@@ -840,11 +844,11 @@ async fn serve_connection(
                             .as_ref()
                             .map(|raft| raft.layouts())
                             .filter(|_| asked(PeerCapabilities::RAFT_LAYOUTS));
-                        let raft_control_port = offered
-                            .control_port
+                        let raft_control = offered
+                            .raft_control
                             .filter(|_| asked(PeerCapabilities::RAFT_CONTROL_PORT));
                         let mut answered = offered.capabilities;
-                        if raft_control_port.is_some() {
+                        if raft_control.is_some() {
                             answered = answered.union(PeerCapabilities::RAFT_CONTROL_PORT);
                         }
                         if identity.is_some() {
@@ -883,7 +887,7 @@ async fn serve_connection(
                             identity: identity.map(|id| id.to_bytes()),
                             incarnation: at,
                             raft_layouts,
-                            raft_control_port,
+                            raft_control,
                         })
                     }
                     // A kind that needs a capability this broker never offered

@@ -115,7 +115,7 @@ mod correlation {
                 identity: None,
                 incarnation: None,
                 raft_layouts: None,
-                raft_control_port: None,
+                raft_control: None,
             }),
             InternalMessage::ReplicateError(ReplicateError {
                 correlation_id: 7,

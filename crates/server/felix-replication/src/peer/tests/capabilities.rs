@@ -78,7 +78,7 @@ impl OldBroker {
                     identity: None,
                     incarnation: None,
                     raft_layouts: None,
-                    raft_control_port: None,
+                    raft_control: None,
                 })
             }
             _ => InternalMessage::ForwardPublishOk(ForwardPublishOk {
@@ -253,7 +253,7 @@ async fn a_caller_without_the_bit_gets_neither_the_bit_nor_the_identity() {
         identity: None,
         incarnation: None,
         raft_layouts: None,
-        raft_control_port: None,
+        raft_control: None,
     });
     assert_eq!(frame, today.encode().expect("encode"));
 
@@ -339,7 +339,7 @@ async fn raft_layouts_travel_only_to_a_caller_that_offered_them() {
         identity: None,
         incarnation: None,
         raft_layouts: None,
-        raft_control_port: None,
+        raft_control: None,
     });
     assert_eq!(frame, before.encode().expect("encode"));
     connection.close(0u32.into(), b"done");
@@ -424,7 +424,7 @@ async fn the_incarnation_travels_only_to_a_caller_that_offered_it() {
         identity: Some(storage_id().to_bytes()),
         incarnation: None,
         raft_layouts: None,
-        raft_control_port: None,
+        raft_control: None,
     });
     assert_eq!(frame, today.encode().expect("encode"));
 
