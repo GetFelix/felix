@@ -124,8 +124,11 @@ Init ==
 ----------------------------------------------------------------------------
 \* The promise journal.
 
+\* A leader of the last term designates no one: no pledge can name the term
+\* after it, so its designation would only use up MaxDesig.
 Designate(l, s) ==
     /\ role[l] = "leader" /\ s # l /\ desig[l] # s
+    /\ vote[l].term < MaxTerm
     /\ used.desigs < MaxDesig
     /\ desig' = [desig EXCEPT ![l] = s]
     /\ used' = [used EXCEPT !.desigs = @ + 1]
@@ -323,18 +326,14 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-\* Init with the first election done: l leads term 1 with g's ballot grant,
-\* and the third member has not voted, so it may still stand in term 1.
-\* Until a leader exists there is no log, horizon or pledge, so that
-\* election has nothing of this module's to race with.
+\* Init with the first election done: l leads term 1 on every other
+\* member's ballot grant. Until a leader exists there is no log, horizon or
+\* pledge, so that election has nothing of this module's to race with.
 BootInit ==
-    \E l, g \in Servers :
+    \E l \in Servers :
         LET won == [term |-> 1, node |-> l, committed |-> FALSE]
-            v == [s \in Servers |->
-                    IF s = l THEN [won EXCEPT !.committed = TRUE]
-                    ELSE IF s = g THEN won ELSE NoVote]
-        IN /\ l # g
-           /\ role = [s \in Servers |-> IF s = l THEN "leader" ELSE "follower"]
+            v == [s \in Servers |-> IF s = l THEN [won EXCEPT !.committed = TRUE] ELSE won]
+        IN /\ role = [s \in Servers |-> IF s = l THEN "leader" ELSE "follower"]
            /\ vote = v
            /\ ballot = v
            /\ jdur = [s \in Servers |-> NoPledge]
@@ -351,7 +350,7 @@ BootInit ==
            /\ commitIdx = [s \in Servers |-> 0]
            /\ elected = {[term |-> 1, who |-> l, free |-> FALSE]}
            /\ committed = {}
-           /\ grants = {[v |-> s, t |-> 1, c |-> l, how |-> "ballot", hm |-> FALSE] : s \in {l, g}}
+           /\ grants = {[v |-> s, t |-> 1, c |-> l, how |-> "ballot", hm |-> FALSE] : s \in Servers}
            /\ stale = FALSE
            /\ cutSet = {}
            /\ cutTerm = 0
@@ -407,10 +406,15 @@ HorizonNeverLeads == \A s \in Servers : role[s] = "leader" => ~hmode[s]
 \* and the designation and reports a member that no longer leads still
 \* holds. BecomeLeader clears those before they are read again; each report
 \* was covered when taken, and a synced horizon only grows, so VouchCovered
-\* still holds for it.
+\* still holds for it. `heard` counts only where WritePledge may read it:
+\* every step that makes a member a follower holding a committed vote below
+\* the last term also sets `heard`.
 PassView ==
-    <<role, vote, ballot, jdur, jpend, hzd, hzp, hmode, heard, log, synced, commitIdx,
+    <<role, vote, ballot, jdur, jpend, hzd, hzp, hmode, log, synced, commitIdx,
       committed, stale, used,
+      [s \in Servers |->
+         IF role[s] = "follower" /\ vote[s].committed /\ vote[s].term < MaxTerm
+         THEN heard[s] ELSE Nobody],
       {[term |-> e.term, who |-> e.who] : e \in elected},
       {[v |-> g.v, t |-> g.t, c |-> g.c] : g \in grants},
       [s \in Servers |-> IF role[s] = "leader" THEN desig[s] ELSE Nobody],
