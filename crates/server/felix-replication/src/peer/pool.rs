@@ -105,10 +105,11 @@ pub struct ControlEndpoint {
     pub runtime: tokio::runtime::Handle,
     /// A control message goes to a peer's control listener only while the
     /// broker runtime has run a task within this, and no request on the
-    /// data path to that peer has gone unanswered for longer than this.
-    /// Otherwise control messages take the first connection, so they stall
-    /// with the broker runtime or the data path the way they would without
-    /// a control endpoint.
+    /// data path to that peer has gone unanswered for longer than the
+    /// transport's `request_timeout` (a longer window, so ordinary slow
+    /// requests do not trip it). Otherwise control messages take the first
+    /// connection, so they stall with the broker runtime or the data path
+    /// the way they would without a control endpoint.
     pub progress_within: Duration,
 }
 
@@ -453,12 +454,19 @@ impl PeerPool {
     }
 
     /// Whether the broker runtime ran within `progress_within`, and no
-    /// data-path request to `node_id` has waited longer than that with no
-    /// answer from it. A peer with nothing owed passes. A runtime that has
-    /// not stamped yet fails.
+    /// data-path request to `node_id` has waited longer than the request
+    /// timeout with no answer from it. A peer with nothing owed passes. A
+    /// runtime that has not stamped yet fails.
+    ///
+    /// The two windows differ on purpose. A stalled leader runtime shows in
+    /// the stamp, so that check stays tight. A request owed for longer than
+    /// `progress_within` is normal under load: lag at both ends, a forward
+    /// waiting on the owner's quorum, a snapshot piece, a base pull. Only a
+    /// request that outlives its own timeout says the path is cut.
     fn control_path_clear(&self, node_id: &str) -> bool {
         let now = self.millis_since_epoch();
         let within = self.progress_within.as_millis() as u64;
+        let owed_for = self.config.request_timeout.as_millis() as u64;
         let alive = self.alive_at.load(std::sync::atomic::Ordering::Relaxed);
         if alive == 0 || now.saturating_sub(alive - 1) > within {
             return false;
@@ -466,7 +474,7 @@ impl PeerPool {
         self.peers
             .lock()
             .get(node_id)
-            .is_some_and(|peer| !peer.stuck(now, within))
+            .is_some_and(|peer| !peer.stuck(now, owed_for))
     }
 
     /// Stamp `alive_at` from the runtime this is called on, every

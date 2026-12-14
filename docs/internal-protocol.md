@@ -284,26 +284,35 @@ slowed appends and cache writes. It uses the control connection only once
 it is up: the first such message to a peer goes over the first listener and
 queues a dial in the background.
 
-It also uses it only while two things hold, each measured against the
-peer deadline (`peer_deadline`, 800 ms by default). Otherwise these messages
-go over the first connection too.
+It also uses it only while two things hold. Otherwise these messages go
+over the first connection too.
 
 - The broker runtime runs. A task on it stamps the time every 100 ms, and
-  the latest stamp must be no older than the deadline. A runtime 100 to 400 ms behind
-  under load, as in #3808, still passes.
+  the latest stamp must be no older than the peer deadline (`peer_deadline`,
+  800 ms by default). A runtime 100 to 400 ms behind under load, as in
+  #3808, still passes.
 - The data path to that peer is not stuck. A request to it that is not one
   of these control messages (an append, a forward) must not have waited
-  longer than the deadline with no answer from the peer in that time. A
-  peer with nothing outstanding passes, so a broker that sends a peer only
+  longer than the request timeout (`FELIX_INTERNAL_REQUEST_TIMEOUT_MS`, 5 s
+  by default) with no answer from the peer in that time. A peer with
+  nothing outstanding passes, so a broker that sends a peer only
   heartbeats keeps them on the control connection. A failed request does
   not count as an answer.
+
+The windows differ on purpose. A stalled broker runtime shows in the stamp,
+so that check is tight. A request owed for longer than the peer deadline is
+normal under load: lag at both ends, a forward waiting on the owner's
+quorum, a snapshot piece, a base pull. Using the peer deadline for the data
+path as well sent heartbeats back to the busy runtime under the #3808 load.
+A cut data path is rare, so it may be noticed later.
 
 A leader whose broker runtime stalls stops sending appends, and on Linux
 the first connection's drivers stall with it without the connection ever
 closing. A data path cut while the control port still answers (a firewall
 that drops only the first port) stops appends the same way. In both cases
-its heartbeats then stall too, at most one peer deadline later than without
-a control listener, and its followers elect a new leader.
+its heartbeats then stall too, and its followers elect a new leader. A
+stalled runtime does so at most one peer deadline later than without a
+control listener, a cut data path at most one request timeout later.
 
 While control messages go around the first connection, the pool keeps that
 connection from being closed as idle. Otherwise a peer that gets only

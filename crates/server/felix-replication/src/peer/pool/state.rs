@@ -71,7 +71,18 @@ impl Peer {
     /// two atomic adds, plus a clock read only when nothing was owed.
     pub(super) fn wait(&self, now: impl FnOnce() -> u64) -> Waiting<'_> {
         use std::sync::atomic::Ordering;
-        if self.waiting.fetch_add(1, Ordering::AcqRel) == 0 {
+        // Store the time before the count becomes 1, so `stuck` never pairs
+        // the new episode with the last one's time. If another send emptied
+        // the count between the load and the add, set it after instead.
+        let mut now = Some(now);
+        if self.waiting.load(Ordering::Acquire) == 0
+            && let Some(now) = now.take()
+        {
+            self.waiting_since.fetch_max(now(), Ordering::Release);
+        }
+        if self.waiting.fetch_add(1, Ordering::AcqRel) == 0
+            && let Some(now) = now
+        {
             self.waiting_since.fetch_max(now(), Ordering::Release);
         }
         Waiting { peer: self }

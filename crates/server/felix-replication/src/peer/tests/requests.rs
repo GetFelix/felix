@@ -613,12 +613,37 @@ impl ControlPair {
         Self::start_on(progress_within, None, config().idle_timeout)
     }
 
+    /// [`Self::start`], with the data path's request timeout set to
+    /// `request_timeout`.
+    fn start_with_request_timeout(progress_within: Duration, request_timeout: Duration) -> Self {
+        Self::start_full(
+            progress_within,
+            None,
+            config().idle_timeout,
+            request_timeout,
+        )
+    }
+
     /// [`Self::start`], with the pool built on `broker`, the runtime whose
     /// liveness it checks.
     fn start_on(
         progress_within: Duration,
         broker: Option<&tokio::runtime::Runtime>,
         idle_timeout: Duration,
+    ) -> Self {
+        Self::start_full(
+            progress_within,
+            broker,
+            idle_timeout,
+            Duration::from_secs(5),
+        )
+    }
+
+    fn start_full(
+        progress_within: Duration,
+        broker: Option<&tokio::runtime::Runtime>,
+        idle_timeout: Duration,
+        request_timeout: Duration,
     ) -> Self {
         let control = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -630,7 +655,7 @@ impl ControlPair {
         // idle timeout of the two, and the server's 375 ms from `config()`
         // closed the first connection while a test held the broker runtime.
         let transport = PeerTransportConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout,
             idle_timeout,
             forward_timeout: Duration::from_secs(5),
             ..config()
@@ -767,7 +792,7 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
 }
 
 /// **While a request on the data path to a peer goes unanswered past the
-/// window, control messages to it go over the first connection, and they
+/// request timeout, control messages to it go over the first connection, and they
 /// return to the control connection once it is answered.** A data path cut
 /// while the control connection still works (a firewall that drops only
 /// the first port) stopped heartbeats along with appends on base, so the
@@ -776,7 +801,8 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_messages_follow_a_data_request_left_unanswered() {
     let within = Duration::from_millis(300);
-    let pair = ControlPair::start(within);
+    let owed = Duration::from_millis(600);
+    let pair = ControlPair::start_with_request_timeout(within, owed);
     pair.bring_up_control().await;
     pair.raft_taken();
     pair.forward().await;
@@ -787,7 +813,7 @@ async fn control_messages_follow_a_data_request_left_unanswered() {
     let pool = Arc::clone(&pair.pool);
     let addr = pair.addr;
     let stuck = tokio::spawn(async move { pool.request(PEER, addr, forward()).await });
-    tokio::time::sleep(within * 2).await;
+    tokio::time::sleep(owed + within).await;
     pair.beat(pair.addr).await;
     pair.beat(pair.addr).await;
     assert!(pair.pool.control_connected(PEER));
@@ -809,6 +835,37 @@ async fn control_messages_follow_a_data_request_left_unanswered() {
         vec![true],
         "answered again: back on control"
     );
+    pair.stop().await;
+}
+
+/// **A data request owed for longer than the peer deadline but shorter than
+/// the request timeout keeps control messages on the control connection.**
+/// Lag at both ends and long requests (a forward waiting on the owner's
+/// quorum, a snapshot piece) look like this under the load in #3808, and
+/// sending heartbeats back to the busy broker runtime then undid the fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_messages_stay_on_control_for_a_slow_but_young_data_request() {
+    let within = Duration::from_millis(200);
+    let pair = ControlPair::start_with_request_timeout(within, Duration::from_secs(5));
+    pair.bring_up_control().await;
+    pair.raft_taken();
+    pair.forward().await;
+
+    pair.handled.stalled.send_replace(true);
+    let pool = Arc::clone(&pair.pool);
+    let addr = pair.addr;
+    let slow = tokio::spawn(async move { pool.request(PEER, addr, forward()).await });
+    tokio::time::sleep(within * 3).await;
+    pair.beat(pair.addr).await;
+    pair.beat(pair.addr).await;
+    assert_eq!(
+        pair.raft_taken(),
+        vec![true, true],
+        "a request owed past the peer deadline but not its timeout is not a stuck path"
+    );
+
+    pair.handled.stalled.send_replace(false);
+    slow.await.expect("task").expect("forward");
     pair.stop().await;
 }
 
