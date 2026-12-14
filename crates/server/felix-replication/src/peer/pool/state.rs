@@ -40,6 +40,9 @@ pub(super) struct Peer {
     /// Set while a background dial is queued, so a burst of heartbeats
     /// queues one.
     pub(super) dial_queued: std::sync::atomic::AtomicBool,
+    /// When a request on the first connection was last answered, in
+    /// milliseconds since the pool's epoch plus one; 0 is never.
+    pub(super) answered_at: std::sync::atomic::AtomicU64,
 }
 
 impl Peer {
@@ -55,6 +58,7 @@ impl Peer {
             )),
             raft_control_inflight: Arc::new(Semaphore::new(max_inflight)),
             dial_queued: std::sync::atomic::AtomicBool::new(false),
+            answered_at: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

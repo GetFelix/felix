@@ -211,7 +211,11 @@ most `FELIX_INTERNAL_MAX_INBOUND_CONNECTIONS` (512) in total and
 `FELIX_INTERNAL_MAX_INBOUND_PER_SOURCE` (16) from any one address, so neither a
 hostile caller nor a peer looping on a reconnect bug can take the listener.
 The total alone would not do it: one source would still starve every other
-broker before anyone noticed.
+broker before anyone noticed. A broker with a Raft control listener
+(`docs/internal-protocol.md`, "Raft control listener") counts the total
+across both listeners and the per-source limit on each separately, so a
+source can hold up to twice the per-source limit, and the total still caps
+the listener.
 
 `max_inflight_per_peer` is a separate control and does not help here: it is an
 *outbound* shed, applied by this broker's pool to requests it is sending.

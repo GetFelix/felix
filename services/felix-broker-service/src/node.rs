@@ -297,7 +297,13 @@ where
     let cluster::Peers {
         tls: peer_tls,
         pool: peers,
-    } = cluster::connect_peers(&config, &peer_shutdown, raft_control_runtime.clone())?;
+    } = cluster::connect_peers(
+        &config,
+        &peer_shutdown,
+        raft_control_runtime
+            .clone()
+            .map(|runtime| cluster::control_endpoint(runtime, shard_raft)),
+    )?;
     let sync_shutdown = CancellationToken::new();
     let metrics_shutdown = CancellationToken::new();
     for token in [

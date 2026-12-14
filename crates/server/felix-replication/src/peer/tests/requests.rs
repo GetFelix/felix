@@ -565,6 +565,8 @@ async fn appends_of_one_key_take_their_turns_in_the_order_read() {
 struct HandledOn {
     raft: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
     requests: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
+    /// Forwards go unanswered while set, as on a stalled broker runtime.
+    stalled: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -587,6 +589,9 @@ impl PeerRequestHandler for HandledOn {
         self.requests
             .lock()
             .push(tokio::runtime::Handle::current().id());
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         InternalMessage::ForwardPublishOk(ForwardPublishOk {
             correlation_id: request.correlation_id(),
             first_offset: 10,
@@ -595,52 +600,63 @@ impl PeerRequestHandler for HandledOn {
     }
 }
 
-/// **With a control runtime on both ends, heartbeats and votes sent with
-/// `request_control` go over a second connection to the peer's control
-/// listener and are answered on its runtime, once that connection is up;
-/// appends with entries, forwards and anything sent with `request` keep to
-/// the first connection and the runtime that bound the listener.**
-/// A broker runtime kept busy by stream groups held a lease cache's
-/// heartbeats up (#3808). Until the control connection is up, heartbeats go
-/// over the first, so none waits out a dial.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
-    let control = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .expect("control runtime");
-    let handled = Arc::new(HandledOn::default());
-    let server = PeerServer::bind(
-        PEER.to_string(),
-        &config(),
-        Arc::clone(&handled) as Arc<dyn PeerRequestHandler>,
-    )
-    .expect("bind")
-    .with_raft(Arc::clone(&handled) as Arc<dyn crate::peer::RaftHandler>)
-    .with_control_listener(control.handle().clone())
-    .expect("control listener");
-    let addr = server.local_addr().expect("addr");
-    let control_addr = server.control_addr().expect("control").expect("addr");
-    assert_ne!(control_addr.port(), addr.port());
-    let stop = CancellationToken::new();
-    tokio::spawn(server.serve(stop.clone()));
-    let pool = PeerPool::new_with_control(
-        "broker-a".to_string(),
-        config(),
-        CancellationToken::new(),
-        None,
-        Some(control.handle().clone()),
-    )
-    .expect("pool");
+/// A listener with a control listener on its own runtime, and a pool with
+/// a control endpoint on that runtime too.
+struct ControlPair {
+    handled: Arc<HandledOn>,
+    pool: Arc<PeerPool>,
+    addr: std::net::SocketAddr,
+    stop: CancellationToken,
+    control: tokio::runtime::Runtime,
+}
 
-    let beat = || raft_call(raft_body(1, 1_000, 1));
-    let append = || raft_call(raft_body(crate::peer::RAFT_APPEND_ENTRIES, 1_000, 1));
-    // The first dials the first connection, whose handshake names the
-    // control port; the second goes over it too and queues a dial there.
-    for _ in 0..2 {
-        let answer = pool
-            .request_control(PEER, addr, beat())
+impl ControlPair {
+    fn start(progress_within: Duration) -> Self {
+        let control = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("control runtime");
+        let handled = Arc::new(HandledOn::default());
+        let server = PeerServer::bind(
+            PEER.to_string(),
+            &config(),
+            Arc::clone(&handled) as Arc<dyn PeerRequestHandler>,
+        )
+        .expect("bind")
+        .with_raft(Arc::clone(&handled) as Arc<dyn crate::peer::RaftHandler>)
+        .with_control_listener(control.handle().clone())
+        .expect("control listener");
+        let addr = server.local_addr().expect("addr");
+        let control_addr = server.control_addr().expect("control").expect("addr");
+        assert_ne!(control_addr.port(), addr.port());
+        let stop = CancellationToken::new();
+        tokio::spawn(server.serve(stop.clone()));
+        let pool = PeerPool::new_with_control(
+            "broker-a".to_string(),
+            config(),
+            CancellationToken::new(),
+            None,
+            Some(crate::peer::ControlEndpoint {
+                runtime: control.handle().clone(),
+                progress_within,
+            }),
+        )
+        .expect("pool");
+        Self {
+            handled,
+            pool,
+            addr,
+            stop,
+            control,
+        }
+    }
+
+    /// Send a heartbeat with `request_control` to `at`.
+    async fn beat(&self, at: std::net::SocketAddr) {
+        let answer = self
+            .pool
+            .request_control(PEER, at, raft_call(raft_body(1, 1_000, 1)))
             .await
             .expect("beat");
         assert!(
@@ -648,11 +664,65 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
             "{answer:?}"
         );
     }
-    let up = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !pool.control_connected(PEER) {
-        assert!(tokio::time::Instant::now() < up, "no control connection");
-        tokio::time::sleep(Duration::from_millis(5)).await;
+
+    /// Send heartbeats until the control connection is up: the first dials
+    /// the first connection, whose handshake names the control port.
+    async fn bring_up_control(&self) {
+        let up = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !self.pool.control_connected(PEER) {
+            assert!(tokio::time::Instant::now() < up, "no control connection");
+            self.beat(self.addr).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
+
+    async fn forward(&self) {
+        let answer = self
+            .pool
+            .request(PEER, self.addr, forward())
+            .await
+            .expect("forward");
+        assert!(
+            matches!(answer, InternalMessage::ForwardPublishOk(_)),
+            "{answer:?}"
+        );
+    }
+
+    /// Where each Raft message was answered since the last call, as
+    /// `true` for the control runtime.
+    fn raft_taken(&self) -> Vec<bool> {
+        let there = self.control.handle().id();
+        std::mem::take(&mut *self.handled.raft.lock())
+            .into_iter()
+            .map(|id| id == there)
+            .collect()
+    }
+
+    async fn stop(self) {
+        self.pool.shutdown().await;
+        self.stop.cancel();
+        self.control.shutdown_background();
+    }
+}
+
+/// **With a control runtime on both ends, heartbeats and votes sent with
+/// `request_control` go over a second connection to the peer's control
+/// listener and are answered on its runtime, once that connection is up
+/// and the first has answered something recently; appends with entries,
+/// forwards and anything sent with `request` keep to the first connection
+/// and the runtime that bound the listener.** A broker runtime kept busy
+/// by stream groups held a lease cache's heartbeats up (#3808). Until the
+/// control connection is up, heartbeats go over the first, so none waits
+/// out a dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
+    let pair = ControlPair::start(Duration::from_secs(30));
+    pair.bring_up_control().await;
+    assert!(pair.raft_taken().iter().all(|there| !there));
+    pair.forward().await;
+
+    let beat = || raft_call(raft_body(1, 1_000, 1));
+    let append = || raft_call(raft_body(crate::peer::RAFT_APPEND_ENTRIES, 1_000, 1));
     for (control, message) in [
         (true, beat()),
         (true, append()),
@@ -660,8 +730,8 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
         (false, beat()),
     ] {
         let answer = match control {
-            true => pool.request_control(PEER, addr, message).await,
-            false => pool.request(PEER, addr, message).await,
+            true => pair.pool.request_control(PEER, pair.addr, message).await,
+            false => pair.pool.request(PEER, pair.addr, message).await,
         }
         .expect("raft");
         assert!(
@@ -669,21 +739,128 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
             "{answer:?}"
         );
     }
-    let answer = pool.request(PEER, addr, forward()).await.expect("forward");
-    assert!(
-        matches!(answer, InternalMessage::ForwardPublishOk(_)),
-        "{answer:?}"
-    );
+    pair.forward().await;
 
+    assert_eq!(pair.raft_taken(), vec![true, false, true, false]);
     let here = tokio::runtime::Handle::current().id();
-    let there = control.handle().id();
-    assert_eq!(
-        *handled.raft.lock(),
-        vec![here, here, there, here, there, here]
-    );
-    assert_eq!(*handled.requests.lock(), vec![here]);
+    assert_eq!(*pair.handled.requests.lock(), vec![here, here]);
+    pair.stop().await;
+}
 
-    pool.shutdown().await;
-    stop.cancel();
-    control.shutdown_background();
+/// **Once the first connection to a peer has answered nothing for the
+/// progress window, control messages to it go over the first connection,
+/// and only an answer to something else there sends them back.** A leader
+/// whose broker runtime stalls sends no appends, and on base its heartbeats
+/// stalled with them so the followers elected. Heartbeats that kept going
+/// over the control runtime would hold that leader in place (#3808). A
+/// heartbeat's own answer on the first connection does not count, since it
+/// was sent from the control runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_messages_stall_with_a_first_connection_that_stops_answering() {
+    let within = Duration::from_millis(500);
+    let pair = ControlPair::start(within);
+    pair.bring_up_control().await;
+    pair.raft_taken();
+    pair.forward().await;
+    pair.beat(pair.addr).await;
+    assert_eq!(
+        pair.raft_taken(),
+        vec![true],
+        "fresh: over the control path"
+    );
+
+    // The data path stops: a forward goes unanswered past the window.
+    pair.handled.stalled.store(true, Ordering::SeqCst);
+    let stuck = pair.pool.request(PEER, pair.addr, forward());
+    let (stuck, ()) = tokio::join!(stuck, tokio::time::sleep(within * 2));
+    assert!(stuck.is_err(), "the stalled forward was answered");
+    pair.beat(pair.addr).await;
+    pair.beat(pair.addr).await;
+    assert!(pair.pool.control_connected(PEER));
+    assert_eq!(
+        pair.raft_taken(),
+        vec![false, false],
+        "control messages went around a first connection that stopped answering"
+    );
+
+    pair.handled.stalled.store(false, Ordering::SeqCst);
+    pair.forward().await;
+    pair.beat(pair.addr).await;
+    assert_eq!(
+        pair.raft_taken(),
+        vec![true],
+        "progress again: back on control"
+    );
+    pair.stop().await;
+}
+
+/// **A caller that reached the peer through a port mapping never dials its
+/// control listener.** The handshake names the port the first listener
+/// bound; one that differs from the dialled port means something in
+/// between, and the control port would go around it (#3808).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_reached_through_a_mapped_port_gets_no_control_dial() {
+    let pair = ControlPair::start(Duration::from_secs(30));
+    let (mapped, relay) = udp_relay(pair.addr).await;
+    assert_ne!(mapped.port(), pair.addr.port());
+
+    pair.beat(mapped).await;
+    pair.forward().await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < until {
+        pair.beat(mapped).await;
+        assert!(
+            !pair.pool.control_connected(PEER),
+            "dialled the control port around a mapped one"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pair.raft_taken().iter().all(|there| !there));
+    relay.abort();
+    pair.stop().await;
+}
+
+/// Relay UDP from one client to `upstream` on another port, as a port
+/// mapping would.
+async fn udp_relay(
+    upstream: std::net::SocketAddr,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    // Big buffers: QUIC on loopback sends datagrams past macOS's 9 KiB
+    // default.
+    let socket = || {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .expect("socket");
+        socket.set_send_buffer_size(1 << 20).expect("send buffer");
+        socket.set_recv_buffer_size(1 << 20).expect("recv buffer");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let any: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        socket.bind(&any.into()).expect("bind");
+        tokio::net::UdpSocket::from_std(socket.into()).expect("tokio socket")
+    };
+    let (front, back) = (socket(), socket());
+    back.connect(upstream).await.expect("connect");
+    let addr = front.local_addr().expect("addr");
+    let task = tokio::spawn(async move {
+        let mut client = None;
+        let (mut up, mut down) = (vec![0u8; 65_536], vec![0u8; 65_536]);
+        loop {
+            tokio::select! {
+                Ok((len, from)) = front.recv_from(&mut up) => {
+                    client = Some(from);
+                    let _ = back.send(&up[..len]).await;
+                }
+                Ok(len) = back.recv(&mut down) => {
+                    if let Some(to) = client {
+                        let _ = front.send_to(&down[..len], to).await;
+                    }
+                }
+                else => break,
+            }
+        }
+    });
+    (addr, task)
 }

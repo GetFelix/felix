@@ -131,6 +131,23 @@ pub(crate) fn quinn_runtime(role: EndpointRole) -> EndpointRuntime {
     EndpointRuntime { quinn, io, app }
 }
 
+/// Drivers and pumps on the runtime current at bind, never the I/O pool, and
+/// without taking a place in it.
+pub(crate) fn current_runtime() -> EndpointRuntime {
+    let app = tokio::runtime::Handle::try_current().ok();
+    let quinn: Arc<dyn quinn::Runtime> = match app.as_ref() {
+        Some(handle) => Arc::new(IoRuntime {
+            handle: handle.clone(),
+        }),
+        None => Arc::new(quinn::TokioRuntime),
+    };
+    EndpointRuntime {
+        quinn,
+        io: None,
+        app,
+    }
+}
+
 /// Which runtime in a pool of `pool_len` an endpoint gets. The last one is
 /// reserved for clients.
 fn io_runtime_index(role: EndpointRole, sequence: usize, pool_len: usize) -> usize {

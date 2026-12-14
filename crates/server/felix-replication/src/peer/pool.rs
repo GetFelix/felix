@@ -81,6 +81,38 @@ pub struct PeerPool {
     control: Option<Arc<PeerPool>>,
     /// The runtime a control pool's endpoint runs on, where it dials.
     home: Option<tokio::runtime::Handle>,
+    /// How recently a peer must have answered on the first connection for a
+    /// control message to go around it.
+    progress_within: Duration,
+    /// What `Peer::answered_at` counts from.
+    epoch: Instant,
+}
+
+/// The second endpoint [`PeerPool::new_with_control`] binds for
+/// [`PeerPool::request_control`].
+#[derive(Debug, Clone)]
+pub struct ControlEndpoint {
+    /// The runtime its endpoint is bound on, where its drivers, pumps and
+    /// dials run.
+    pub runtime: tokio::runtime::Handle,
+    /// A control message goes to a peer's control listener only while the
+    /// first connection to that peer has answered a request within this.
+    /// Past it, control messages take the first connection, so they stall
+    /// with it the way they would without a control endpoint.
+    pub progress_within: Duration,
+}
+
+/// How [`PeerPool::request_inner`] sends a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Path {
+    /// Dialling if need be. Its answer is the connection's progress.
+    Data,
+    /// A control message kept on the first connection. Its answer is not
+    /// counted as progress: it is sent from the control runtime, so it would
+    /// vouch for the path it is checking.
+    ControlFallback,
+    /// Over a control connection already up, never dialling.
+    Control,
 }
 
 impl PeerPool {
@@ -119,10 +151,13 @@ impl PeerPool {
         config: PeerTransportConfig,
         shutdown: CancellationToken,
         tls: Option<Arc<tls::PeerTls>>,
-        control: Option<tokio::runtime::Handle>,
+        control: Option<ControlEndpoint>,
     ) -> Result<Arc<Self>> {
+        let progress_within = control
+            .as_ref()
+            .map_or(Duration::ZERO, |control| control.progress_within);
         let control = match control {
-            Some(runtime) => {
+            Some(ControlEndpoint { runtime, .. }) => {
                 // An endpoint's drivers and pumps go to the runtime it is
                 // bound on. One connection with one stream of each class:
                 // only the control stream is used.
@@ -139,11 +174,20 @@ impl PeerPool {
                     tls.clone(),
                     None,
                     Some(runtime.clone()),
+                    Duration::ZERO,
                 )?)
             }
             None => None,
         };
-        let pool = Self::bind(local_node_id, config, shutdown, tls, control, None)?;
+        let pool = Self::bind(
+            local_node_id,
+            config,
+            shutdown,
+            tls,
+            control,
+            None,
+            progress_within,
+        )?;
         pool.clone().spawn_reaper();
         Ok(pool)
     }
@@ -155,12 +199,19 @@ impl PeerPool {
         tls: Option<Arc<tls::PeerTls>>,
         control: Option<Arc<PeerPool>>,
         home: Option<tokio::runtime::Handle>,
+        progress_within: Duration,
     ) -> Result<Arc<Self>> {
-        let client = QuicClient::bind(
-            "0.0.0.0:0".parse().expect("literal address"),
-            tls::client_config(tls.as_deref())?,
-            config.quic_transport(),
-        )
+        let addr = "0.0.0.0:0".parse().expect("literal address");
+        let client_config = tls::client_config(tls.as_deref())?;
+        // A control endpoint stays on its runtime even with the QUIC I/O
+        // runtime pool on, where it would share a thread with every other
+        // client endpoint.
+        let client = match home {
+            Some(_) => {
+                QuicClient::bind_on_current_runtime(addr, client_config, config.quic_transport())
+            }
+            None => QuicClient::bind(addr, client_config, config.quic_transport()),
+        }
         .context("bind peer QUIC endpoint")?;
         let authenticated = tls.is_some();
         let cert_expiry = tls
@@ -183,6 +234,8 @@ impl PeerPool {
             known: KnownCapabilities::default(),
             control,
             home,
+            progress_within,
+            epoch: Instant::now(),
         });
         Ok(pool)
     }
@@ -214,16 +267,18 @@ impl PeerPool {
         message: InternalMessage,
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         let started = Instant::now();
-        let result = self.request_inner(node_id, addr, message, true).await;
+        let result = self.request_inner(node_id, addr, message, Path::Data).await;
         record(started, &result);
         result
     }
 
     /// [`Self::request`] for a Raft heartbeat, vote, transfer or read index
     /// of a group that runs off the broker runtime: over a connection to the
-    /// peer's Raft control listener once one is up (see
-    /// [`Self::new_with_control`]). Stream groups' own tasks run on the broker
-    /// runtime, so their messages gain nothing there and only add work.
+    /// peer's Raft control listener once one is up, and while the first
+    /// connection to the peer answers other requests (see
+    /// [`ControlEndpoint::progress_within`]). Stream groups' own tasks run on
+    /// the broker runtime, so their messages gain nothing there and only add
+    /// work.
     pub async fn request_control(
         &self,
         node_id: &str,
@@ -353,32 +408,56 @@ impl PeerPool {
         if let Some(control) = &self.control
             && is_raft_control(&message)
         {
-            // Only over a connection already up: a heartbeat must not wait
-            // out a dial to a port it cannot reach. Until one is, and
-            // whenever either is lost, the first connection carries them, so
-            // a peer whose appends cannot get through stops hearing
-            // heartbeats too and elects. A first connection closed as idle
-            // is dialled again the same way.
-            if control.has_live(node_id) && self.has_live(node_id) {
-                match control
-                    .request_inner(node_id, addr, message.clone(), false)
-                    .await
-                {
-                    // Lost since the check; nothing was sent.
-                    Err(PeerError::Unavailable { .. }) if !control.has_live(node_id) => {}
-                    answered => return answered,
+            // Only over a connection already up, so a heartbeat never waits
+            // out a dial to a port it cannot reach. And only while the first
+            // connection shows progress: a leader whose broker runtime has
+            // stalled sends no appends, and its heartbeats must stall with
+            // them so the followers elect. A first connection that is down,
+            // idle or stuck carries them itself.
+            if control.has_live(node_id) {
+                if self.has_live(node_id) && self.progressing(node_id) {
+                    match control
+                        .request_inner(node_id, addr, message.clone(), Path::Control)
+                        .await
+                    {
+                        // Lost since the check; nothing was sent.
+                        Err(PeerError::Unavailable { .. }) if !control.has_live(node_id) => {}
+                        answered => return answered,
+                    }
                 }
             } else if let Some(at) = self.control_addr(node_id, addr) {
                 control.dial_soon(node_id, at);
             }
+            return self
+                .request_inner(node_id, addr, message, Path::ControlFallback)
+                .await;
         }
-        self.request_inner(node_id, addr, message, true).await
+        self.request_inner(node_id, addr, message, Path::Data).await
+    }
+
+    /// Whether `node_id` answered a request on the first connection within
+    /// `progress_within`.
+    fn progressing(&self, node_id: &str) -> bool {
+        let Some(peer) = self.peers.lock().get(node_id).cloned() else {
+            return false;
+        };
+        let at = peer.answered_at.load(std::sync::atomic::Ordering::Relaxed);
+        // 0 is never.
+        at > 0
+            && self.millis_since_epoch().saturating_sub(at - 1)
+                <= self.progress_within.as_millis() as u64
+    }
+
+    fn millis_since_epoch(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
     }
 
     /// The address of `node_id`'s Raft control listener, from a live
     /// connection's handshake to it at `addr`. None when `addr` is not the
     /// port its listener bound: a proxy or port mapping is in between, and
-    /// the control port would go around it, or nowhere.
+    /// the control port would go around it, or nowhere. A mapping that keeps
+    /// the port number passes; an unforwarded control port then fails its
+    /// dial and the peer backs off.
     fn control_addr(&self, node_id: &str, addr: SocketAddr) -> Option<SocketAddr> {
         let peer = self.peers.lock().get(node_id).cloned()?;
         let state = peer.state.lock();
@@ -427,7 +506,7 @@ impl PeerPool {
         node_id: &str,
         addr: SocketAddr,
         message: InternalMessage,
-        dial: bool,
+        path: Path,
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         if self.shutdown.is_cancelled() {
             return Err(PeerError::ShuttingDown);
@@ -500,9 +579,9 @@ impl PeerPool {
             });
         };
 
-        let connection = match dial {
-            true => peer.connection(self, addr).await?,
-            false => peer.live().ok_or_else(|| PeerError::Unavailable {
+        let connection = match path {
+            Path::Data | Path::ControlFallback => peer.connection(self, addr).await?,
+            Path::Control => peer.live().ok_or_else(|| PeerError::Unavailable {
                 node_id: node_id.to_string(),
                 detail: "no Raft control connection".to_string(),
             })?,
@@ -518,10 +597,15 @@ impl PeerPool {
             });
         }
         let timeout = request_timeout(&self.config, &message);
-        connection
-            .request(message, timeout, &self.shutdown)
-            .await
-            .map(|answer| (answer, connection.identity()))
+        let answer = connection.request(message, timeout, &self.shutdown).await?;
+        if path == Path::Data {
+            // Plus one, so 0 stays "never".
+            peer.answered_at.store(
+                self.millis_since_epoch() + 1,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Ok((answer, connection.identity()))
     }
 
     fn peer(&self, node_id: &str) -> Arc<Peer> {

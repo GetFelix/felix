@@ -89,6 +89,22 @@ pub(super) fn raft_control_runtime(
         .map(|runtime| runtime.handle().clone())
 }
 
+/// The peer pool's endpoint on `runtime`. A control message goes around
+/// the first connection only while that connection answered within the
+/// peer deadline, the time a leader gives any answer before counting the
+/// call failed. So a leader whose broker runtime stalls stops heartbeating
+/// at most that much later than without the control path, and its
+/// followers elect.
+pub(super) fn control_endpoint(
+    runtime: tokio::runtime::Handle,
+    settings: crate::config::RaftSettings,
+) -> peer::ControlEndpoint {
+    peer::ControlEndpoint {
+        runtime,
+        progress_within: timers(settings).peer_deadline(),
+    }
+}
+
 /// Its threads. They carry heartbeats and votes, not group work, so two
 /// keep up on a small host.
 const RAFT_CONTROL_THREADS: usize = 2;
@@ -108,7 +124,7 @@ fn needs_raft_control_runtime(timers: &replication::raft::RuntimeConfig) -> bool
 pub(super) fn connect_peers(
     config: &BrokerConfig,
     peer_shutdown: &CancellationToken,
-    raft_control: Option<tokio::runtime::Handle>,
+    raft_control: Option<peer::ControlEndpoint>,
 ) -> Result<Peers> {
     // One identity for both ends of the peer transport, so a rotation
     // reaches the listener and the dialler together. Loaded before either

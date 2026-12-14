@@ -139,7 +139,10 @@ impl PeerRequestHandler for UnavailableHandler {
 #[derive(Debug, Default)]
 struct Admitted {
     total: usize,
-    per_source: felix_common::random::HashMap<std::net::IpAddr, usize>,
+    /// Keyed by address and whether it is the control listener. Counted
+    /// apart so a control connection never takes the place a source needs
+    /// to redial its first connection, which its control path waits on.
+    per_source: felix_common::random::HashMap<(std::net::IpAddr, bool), usize>,
 }
 
 /// Holds a connection's place in the count, and gives it back on drop.
@@ -150,7 +153,7 @@ struct Admitted {
 /// uptime nobody can correlate with anything.
 struct Admission {
     counts: Arc<parking_lot::Mutex<Admitted>>,
-    source: std::net::IpAddr,
+    source: (std::net::IpAddr, bool),
 }
 
 impl Drop for Admission {
@@ -172,7 +175,7 @@ impl Admitted {
     /// Take a place for `source`, or say which limit refused it.
     fn admit(
         counts: &Arc<parking_lot::Mutex<Self>>,
-        source: std::net::IpAddr,
+        source: (std::net::IpAddr, bool),
         max_total: usize,
         max_per_source: usize,
     ) -> Result<Admission, &'static str> {
@@ -295,9 +298,11 @@ impl PeerServer {
     /// first does, to the same peers; the pool sends it only cache groups'
     /// Raft heartbeats, votes and read indexes.
     pub fn with_control_listener(mut self, runtime: tokio::runtime::Handle) -> Result<Self> {
-        // An endpoint's drivers and pumps go to the runtime it is bound on.
+        // Its drivers and pumps stay on `runtime`, also with the QUIC I/O
+        // runtime pool on, where it would share a client listener's thread
+        // and take a place the pool was not sized for.
         let _on = runtime.enter();
-        let server = QuicServer::bind(
+        let server = QuicServer::bind_on_current_runtime(
             std::net::SocketAddr::new(self.bind.ip(), 0),
             tls::server_config(self.tls.as_deref())?,
             self.quic.clone(),
@@ -402,20 +407,21 @@ impl PeerServer {
                 raft_control,
             },
         };
-        // One count across both listeners, so a second listener does not
-        // double what a peer may hold open.
+        // One total across both listeners. Each counts its own per source
+        // (see `Admitted`), so a caller holds at most one control
+        // connection beside its first ones in the normal course.
         let counts: Arc<parking_lot::Mutex<Admitted>> = Arc::default();
         let control = self.control.map(|control| {
             let accepting = accept(
                 control.server,
                 listening.clone(),
-                Arc::clone(&counts),
+                (Arc::clone(&counts), true),
                 control.runtime.clone(),
                 shutdown.clone(),
             );
             control.runtime.spawn(accepting)
         });
-        accept(self.server, listening, counts, self.app, shutdown).await;
+        accept(self.server, listening, (counts, false), self.app, shutdown).await;
         if let Some(control) = control {
             let _ = control.await;
         }
@@ -437,7 +443,7 @@ struct Listening {
 async fn accept(
     server: QuicServer,
     listening: Listening,
-    counts: Arc<parking_lot::Mutex<Admitted>>,
+    (counts, control): (Arc<parking_lot::Mutex<Admitted>>, bool),
     app: tokio::runtime::Handle,
     shutdown: CancellationToken,
 ) {
@@ -464,7 +470,7 @@ async fn accept(
         //
         // Refused rather than queued: a peer told no can back off, where
         // one left waiting cannot tell a busy broker from a stuck one.
-        let source = connection.info().peer_addr.ip();
+        let source = (connection.info().peer_addr.ip(), control);
         let admission = match Admitted::admit(
             &counts,
             source,
@@ -1210,3 +1216,6 @@ fn overloaded(request: &InternalMessage) -> InternalMessage {
         }),
     }
 }
+
+#[cfg(test)]
+mod tests;

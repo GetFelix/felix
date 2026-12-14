@@ -254,7 +254,9 @@ still refuses the body at its first byte, so nothing is misread.
 Where stream groups have no group threads of their own but the cache group
 does (four to seven cores), a broker binds a second internal listener on the
 same address and a free port, with its endpoint and handlers on a runtime of
-their own (`node/cluster.rs`, `raft_control_runtime`). It serves what the
+their own (`node/cluster.rs`, `raft_control_runtime`). The QUIC I/O runtime
+pool does not take it, even when the pool is on, and it is not counted in
+the pool's size. It serves what the
 first listener serves, to the same peers, under the same mTLS and `Hello`
 rules. Its port travels on `HelloCapableOk` after the layouts, and only when the
 bits include `RAFT_CONTROL_PORT`: the port the first listener bound, then
@@ -280,13 +282,35 @@ and fanout they feed. A stream group's tasks run on the broker runtime
 anyway, and in the lease canary (#3808) moving its heartbeats as well
 slowed appends and cache writes. It uses the control connection only once
 it is up: the first such message to a peer goes over the first listener and
-queues a dial in the background. Whenever the control connection or the
-first one is down they go over the first listener again, so a peer that
-cannot get appends through also stops getting heartbeats and elects a new
-leader. A caller that dialled a port
-other than the listener port the answer names went through a proxy or a
-port mapping, which would not carry the second port, so it keeps to the
-first listener.
+queues a dial in the background.
+
+It also uses it only while the first connection to that peer shows
+progress: some request sent over it, other than one of these control
+messages, was answered within the peer deadline (`peer_deadline`, 800 ms by
+default). Otherwise these messages go over the first connection too. A
+leader whose broker runtime stalls stops sending appends, and on Linux the
+first connection's drivers stall with it without the connection ever
+closing. Its heartbeats then stall too, at most one peer deadline later
+than without a control listener, and its followers elect a new leader. A
+control message's own answer on the first connection does not count: it
+was sent from the control runtime, so it says nothing about the broker
+runtime. A group with nothing else to send to a peer also heartbeats over
+the first connection, as it would without a control listener.
+
+The handshake names the port the first listener bound. A caller that
+dialled a different port went through a proxy or a port mapping, which
+would not carry the second port, so it keeps to the first listener. A
+mapping that keeps the port number (Docker's `-p 7000:7000`, or a
+Kubernetes Service whose `port` equals its `targetPort`) is not detected.
+The caller then dials the control port at the address it dialled. If that
+port is not forwarded, the dial fails, the peer goes into its reconnect
+backoff, and control messages keep to the first listener throughout, so
+nothing is lost beyond a failed dial per backoff period.
+
+The listener's admission counts connections from a source separately on
+each listener, against the same `FELIX_INTERNAL_MAX_INBOUND_PER_SOURCE`, so a
+control connection never takes the place the first connection needs to
+redial. The total limit covers both listeners together.
 
 Raft never relied on heartbeats and appends arriving in order: heartbeats
 and votes already went on a stream of their own and were answered as they
