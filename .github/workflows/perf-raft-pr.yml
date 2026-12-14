@@ -51,7 +51,7 @@ env:
 jobs:
   ab:
     runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Check the inputs
         env:
@@ -137,8 +137,11 @@ jobs:
           echo "Ingest cluster mode: on" | tee -a "$GITHUB_STEP_SUMMARY"
           failures=0
           # name, fsync mode, payload bytes, batch. All RF 3, all Raft. gate_perf.py
-          # reads a -b1 suffix as a latency cell.
-          cells="rf3-oncommit-1k:on_commit:1024:64 rf3-oncommit-1k-b1:on_commit:1024:1"
+          # reads a -b1 suffix as a latency cell. rf3-cache-1k is a durable cache
+          # with eight workers putting then getting: one trial writes the
+          # rf3-cache-put-1k and rf3-cache-get-1k rows (gate-perf-cell.sh).
+          cells="rf3-oncommit-1k:on_commit:1024:64 rf3-oncommit-1k-b1:on_commit:1024:1 rf3-cache-1k:on_commit:1024:1"
+          export CACHE_WARMUP=5000 CACHE_TOTAL=50000
           for round in $(seq 1 "$ROUNDS"); do
             echo "::group::Round $round of $ROUNDS"
             if [ $((round % 2)) -eq 1 ]; then sides="baseline head"; else sides="head baseline"; fi
@@ -166,7 +169,7 @@ jobs:
           out=/tmp/felix-raft-pr
           [ -s "$out/results.jsonl" ] || { echo "No trials completed." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
           python3 scripts/ci/gate_perf.py compare "$out/results.jsonl" \
-            --expect-cells rf3-oncommit-1k,rf3-oncommit-1k-b1 \
+            --expect-cells rf3-oncommit-1k,rf3-oncommit-1k-b1,rf3-cache-put-1k,rf3-cache-get-1k \
             --md "$out/table.md" --json "$out/verdict.json" || true
           {
             echo "### Raft RF 3, head against main (informational)"

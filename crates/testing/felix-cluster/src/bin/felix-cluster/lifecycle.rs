@@ -20,6 +20,7 @@ pub(crate) async fn up(args: &[String]) -> Result<()> {
     let mut config = cluster_config(nodes, true);
     let spec = up_stream(args)?;
     config.streams = vec![spec.clone()];
+    config.caches = up_cache(args)?.into_iter().collect();
     let census_secs = flag_usize(args, "--census")?;
     // The start does not wait for every hand-over to the placed leader; the census counts them.
     config.pending_raft_hand_overs = census_secs.is_some();
@@ -29,6 +30,12 @@ pub(crate) async fn up(args: &[String]) -> Result<()> {
         eprintln!(
             "stream {}: {} shard(s), replication factor {}, durable: {}",
             stream.name, stream.shards, stream.replication_factor, stream.durable
+        );
+    }
+    for cache in &config.caches {
+        eprintln!(
+            "cache {}: {} shard(s), replication factor {}",
+            cache.name, cache.shards, cache.replication_factor
         );
     }
     let cluster = Cluster::start(config).await?;
@@ -129,6 +136,24 @@ pub(crate) fn up_stream(args: &[String]) -> Result<StreamSpec> {
     } else {
         spec
     })
+}
+
+/// The cache `up` creates beside the stream, if `--cache` names one: one
+/// shard with the stream's replication factor, quorum-acknowledged above 1,
+/// so a perf run can measure a replicated cache.
+pub(crate) fn up_cache(args: &[String]) -> Result<Option<CacheSpec>> {
+    let Some(name) = flag(args, "--cache")? else {
+        return Ok(None);
+    };
+    let factor = flag_usize(args, "--replication-factor")?.unwrap_or(1);
+    if factor == 0 {
+        bail!("--replication-factor must be at least 1");
+    }
+    Ok(Some(if factor == 1 {
+        CacheSpec::new(name, 1)
+    } else {
+        CacheSpec::quorum(name, 1, factor as u32)
+    }))
 }
 
 /// The engine and fsync choices a perf run makes, taken from the caller's

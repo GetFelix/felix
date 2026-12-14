@@ -789,6 +789,10 @@ blank, a membership change, a trim, a group write, a later marker) takes no
 offset: the frame after it carries the same base offset. The switch
 therefore leaves no gap in a stream's offsets.
 
+A cache shard's log never holds the marker, so every frame in it takes
+at least one offset: a blank or membership change takes one, and a
+frame of several cache writes takes one per write.
+
 The rule is a function of the log below a frame: a marker, or any frame
 after a switched frame, is switched, and no other is. A frame log
 derives it on open from its last frame, or from the active segment's

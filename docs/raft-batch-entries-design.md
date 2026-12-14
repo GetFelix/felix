@@ -56,8 +56,9 @@ Step 9 is built: once the fleet finalizes `raft_batch_entries` the cache
 writes a shard's leader drains together go as one entry, and write `p`
 takes the entry's base offset plus `p`, applied or refused. Cache shards
 never took the offset-rule marker, so their versions were still entry
-indexes until this step; a blank or membership entry in a cache log still
-takes one offset. A cache snapshot whose end is not one past its index
+indexes until this step. A blank or membership entry in a cache log takes
+one offset, as it always did, so logs and snapshots from before the step
+read the same. A cache snapshot whose end is not one past its index
 carries the end (snapshot version 3). `FelixRaftCache` models entries of
 several writes (`VersionNamesItsWrite`, `AppliesWholeEntries`).
 Tracks
@@ -576,9 +577,10 @@ write, and a write's version is `base_offset + position`. Every write takes
 its offset whether it applies or is refused, because the offset is set at
 the append and apply decides later (decided). A watch already treats its offsets as
 sparse (`docs/protocol.md`, cache watches), so a refused write looks like any
-other change it does not match. Blanks and membership no longer take
-versions. The first step keeps one write per entry, so the switch and the
-batching land separately.
+other change it does not match. A blank or membership entry still takes one
+offset: cache shards never take the offset-rule marker, so offset and index
+agree in every log written before batching, and a snapshot carries its end
+only once they differ. A blank's offset is a gap like a refused write's.
 
 ## The TLA models
 
@@ -594,7 +596,7 @@ Each code PR changes its models in the same PR. Step 1's changes to
 | `FelixRaftIdempotent` | Dedupe per batch, not per piece |
 | `FelixRaftReform` | The floor is an offset; the epoch starts at a first index and a first offset, each the maximum of its own bounds; entries hold several records; relaxed fsync, so a power cut takes an entry counted before its fsync; `raft-reserved` in offsets |
 | `FelixRaftPlacement` | `OffsetNeverReused` restated in offsets |
-| `FelixRaftCache` | Version is the write's offset; `FloorCountsBlank` goes |
+| `FelixRaftCache` | Version is the write's offset; a blank takes one offset; entries hold several writes |
 | `FelixRaftGroups`, `FelixHeadTrim`, `FelixRaftStreamPurge` | Trim floor in offsets, purge in indexes, and a purge never removes a batch at or above the floor |
 | `FelixRaftReads`, `FelixRaftWritten` | Read bound and written answer in offsets |
 | `FelixRaftRestore` | A restore point is a frame end |
