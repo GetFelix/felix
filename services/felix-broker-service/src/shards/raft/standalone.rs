@@ -261,8 +261,10 @@ impl RaftShards {
                 // bases are all there is.
                 floor: None,
                 next_offset: None,
-                // Offsets start at the first index while an entry holds one
-                // record, so a standalone copy still opens on an older build.
+                // Offsets start at the first index unless the copy held batch
+                // entries, which the plan then covers in offsets
+                // (`plan_reform_as`). Without them a standalone copy still
+                // opens on an older build.
                 offsets: false,
             })
             .await?;

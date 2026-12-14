@@ -67,6 +67,41 @@ use writer::{Ceiling, Pacing};
 /// The most records one client read returns: a record log's default.
 const MAX_RECORDS_PER_READ: usize = 10_000;
 
+/// How many entries a read takes from the log at a time, so a read of a long
+/// log stops near its budget. Sized by the entries read so far: 64 entries of
+/// one small record are a few KiB, but 64 batch entries can be megabytes,
+/// most of which a page would read, decode and drop.
+#[derive(Default)]
+struct ReadStep {
+    bytes: usize,
+    entries: usize,
+}
+
+impl ReadStep {
+    /// Before any entry is read, a few; the most in any step.
+    const FIRST: u64 = 8;
+    const MOST: u64 = 64;
+
+    /// The entries to read next, with `left` bytes of the budget to fill.
+    fn next(&self, left: usize) -> u64 {
+        if self.entries == 0 {
+            return Self::FIRST;
+        }
+        let per_entry = (self.bytes / self.entries).max(1);
+        (left.div_ceil(per_entry) as u64).clamp(1, Self::MOST)
+    }
+
+    /// The entries just read, which the next step is sized by.
+    fn saw(&mut self, frames: &[crate::segment::frame::Frame]) {
+        self.entries += frames.len();
+        self.bytes += frames
+            .iter()
+            .flat_map(|frame| frame.records())
+            .map(|record| record.payload.len())
+            .sum::<usize>();
+    }
+}
+
 /// How a [`FrameStore`] lays out and syncs its log.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameStoreConfig {
@@ -1584,10 +1619,10 @@ impl Inner {
         let mut bytes = 0;
         let mut from = first_index_at(&log, range.start)?;
         let mut seen = range.start;
-        // Some at a time, so a read of a long log stops near its budget.
-        const STEP: u64 = 64;
+        let mut steps = ReadStep::default();
         while from < end && records.len() < cap && (records.is_empty() || bytes < range.max_bytes) {
-            let until = from.forward(STEP).min(end);
+            let step = steps.next(range.max_bytes.saturating_sub(bytes));
+            let until = from.forward(step).min(end);
             let mut frames = log.read_held(from, until)?;
             if frames.is_empty() {
                 // A re-form's gap has no indexes: go on at the first entry
@@ -1596,13 +1631,14 @@ impl Inner {
                 // entries from offset reads, and they are still the
                 // stream's records.
                 match log.next_held_index(until) {
-                    Some(next) => frames = log.read_held(next, next.forward(STEP).min(end))?,
+                    Some(next) => frames = log.read_held(next, next.forward(step).min(end))?,
                     None => break,
                 }
                 if frames.is_empty() {
                     break;
                 }
             }
+            steps.saw(&frames);
             'frames: for frame in frames {
                 from = frame.index.next();
                 // Below the offset-rule marker an entry that holds no record
@@ -1646,20 +1682,22 @@ impl Inner {
         // Below the oldest segment there is nothing to read; the caller sees
         // the first index it gets back and decides.
         let mut from = start.max(log.oldest_index());
-        const STEP: u64 = 64;
+        let mut steps = ReadStep::default();
         while from < end && (entries.is_empty() || bytes < max_bytes) {
-            let until = from.forward(STEP).min(end);
+            let step = steps.next(max_bytes.saturating_sub(bytes));
+            let until = from.forward(step).min(end);
             let mut frames = log.read_held(from, until)?;
             if frames.is_empty() {
                 // A re-form's gap has no indexes, as in `read_records`.
                 match log.next_held_index(until) {
-                    Some(next) => frames = log.read_held(next, next.forward(STEP).min(end))?,
+                    Some(next) => frames = log.read_held(next, next.forward(step).min(end))?,
                     None => break,
                 }
                 if frames.is_empty() {
                     break;
                 }
             }
+            steps.saw(&frames);
             for frame in frames {
                 from = frame.index.next();
                 let index = frame.index;

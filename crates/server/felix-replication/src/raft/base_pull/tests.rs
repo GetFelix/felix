@@ -26,6 +26,7 @@ fn record(index: u64, payload: &'static [u8]) -> EntryOf<ShardTypes> {
         log_id(2, index),
         Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 7,
             payload: Bytes::from_static(payload),
             producer: None,

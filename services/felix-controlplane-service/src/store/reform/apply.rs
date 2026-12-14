@@ -390,8 +390,16 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
             if missing.is_empty() {
                 // Offsets again from the post-stop answers: a broker rolled
                 // back since the survey would start from its first index.
-                let record = shard.planned_record(offsets_from);
-                let mut next = compare(shard, record.as_ref(), &apply.planned, reports);
+                let record = shard.planned_record(offsets_from, reports);
+                let mut next = if shard.index_plan_refused(offsets_from, reports) {
+                    ended(
+                        "changed",
+                        "after the stop, batch entries may exist and a broker did not answer \
+                         that it plans re-forms in offsets; plan again",
+                    )
+                } else {
+                    compare(shard, record.as_ref(), &apply.planned, reports)
+                };
                 if let Phase::Due(due) = &mut next
                     && let Some(record) = &record
                 {

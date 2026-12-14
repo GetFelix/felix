@@ -681,6 +681,19 @@ fn a_self_reform_epoch_start_is_refused_below_level_55() {
 
 /// Finalizing `raft_alone_reform` raises the group's floor to the level the
 /// command it enables needs, so no member that cannot apply it stays.
+/// Batch entries let an offset sit far above its index, so their finalize
+/// waits for every member to block re-form plans by index.
+#[test]
+fn finalizing_batch_entries_needs_level_63() {
+    let finalize = MetaCommand::FinalizeFleetFeature {
+        feature: felix_common::fleet::RAFT_BATCH_ENTRIES.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    };
+    assert_eq!(finalize.version(), 63);
+}
+
 #[test]
 fn finalizing_the_self_reform_needs_level_55() {
     let finalize = MetaCommand::FinalizeFleetFeature {

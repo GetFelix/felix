@@ -77,6 +77,8 @@ pub(crate) struct OpenBatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Holds {
     Record,
+    /// A batch entry's records, at least two, committed whole.
+    Records(u32),
     /// A record of a conditional batch, at `position` of `len`.
     Piece {
         position: u32,
@@ -336,7 +338,7 @@ impl Commits {
             }
         }
         let record = match holds {
-            Holds::Record => true,
+            Holds::Record | Holds::Records(_) => true,
             Holds::Piece { position, len } if position + 1 < len => {
                 self.batch = Some(OpenBatch {
                     first: base,

@@ -416,15 +416,28 @@ where
         // fsync mode. A copy written by a build that reserved only under
         // written commit can hold entries above it.
         let tail = log.tail_index_now();
-        if let Some(last) = tail.prev()
-            && reserved.is_none_or(|reserved| reserved.index < last)
-        {
-            let next = raised(reserved, last);
-            // A blocking synced write, like the loads above: this
-            // constructor is not async and runs once per open, before
-            // the log takes any traffic.
-            reserved::store(dir, next)?;
-            reserved = Some(next);
+        if let Some(last) = tail.prev() {
+            // The offset after the last entry: a batch entry takes many,
+            // and the reservation has to cover every one of them. A log
+            // whose entries were all purged holds none above the reservation
+            // that covered them when they were written.
+            let end = match log.next_offset_after(last) {
+                Ok(end) => end,
+                Err(crate::StorageError::Trimmed { .. }) => last.get().saturating_add(1),
+                Err(err) => return Err(io::Error::other(err)),
+            };
+            let held = reserved::Reservation {
+                index: last,
+                next_offset: end,
+            };
+            if !reserved.is_some_and(|reserved| reserved.covers(held)) {
+                let next = raised(reserved, held);
+                // A blocking synced write, like the loads above: this
+                // constructor is not async and runs once per open, before
+                // the log takes any traffic.
+                reserved::store(dir, next)?;
+                reserved = Some(next);
+            }
         }
         Ok(Self {
             shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<K, S>>| {
@@ -756,13 +769,18 @@ impl<K, S: RaftStore> Shared<K, S> {
     }
 
     /// Raise the reservation, synced, to [`reserved::STEP`] past `index`
-    /// unless it already covers `index`. Never lowered.
-    async fn reserve_through(&self, index: Index) -> io::Result<()> {
+    /// and past `end`, the offset after that entry, unless it already
+    /// covers both. Never lowered.
+    async fn reserve_through(&self, index: Index, end: Offset) -> io::Result<()> {
         let mut reserved = self.reserved.lock().await;
-        if reserved.is_some_and(|reserved| reserved.index >= index) {
+        let held = reserved::Reservation {
+            index,
+            next_offset: end,
+        };
+        if reserved.is_some_and(|reserved| reserved.covers(held)) {
             return Ok(());
         }
-        let next = raised(*reserved, index);
+        let next = raised(*reserved, held);
         let dir = self.dir().to_path_buf();
         felix_common::blocking::spawn(move || reserved::store(&dir, next))
             .await
@@ -839,11 +857,22 @@ fn term_at(writer: WriterAt, index: Index) -> io::Result<u64> {
     }
 }
 
-/// The reservation a raise to [`reserved::STEP`] past `index` writes over
-/// `held`. Its offset bound comes from the index, which covers every offset
-/// while no entry holds more than one record. Neither number is lowered.
-fn raised(held: Option<reserved::Reservation>, index: Index) -> reserved::Reservation {
-    let next = reserved::Reservation::through_index(index.forward(reserved::STEP));
+/// The reservation a raise for `needed` writes over `held`: [`reserved::STEP`]
+/// entries past its index and `STEP` offsets past its end, so one entry of
+/// many records never outruns its own raise. The offset bound also stays at
+/// or above the index form, which older reservations used. Neither number
+/// is lowered.
+fn raised(
+    held: Option<reserved::Reservation>,
+    needed: reserved::Reservation,
+) -> reserved::Reservation {
+    let by_index = reserved::Reservation::through_index(needed.index.forward(reserved::STEP));
+    let next = reserved::Reservation {
+        index: by_index.index,
+        next_offset: by_index
+            .next_offset
+            .max(needed.next_offset.saturating_add(reserved::STEP)),
+    };
     held.map_or(next, |held| held.max(next))
 }
 

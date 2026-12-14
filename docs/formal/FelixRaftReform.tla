@@ -256,6 +256,21 @@
 (*                      before.                                            *)
 (*                      GateNoReserve removes a rule: the reservations are *)
 (*                      not among the bounds.                              *)
+(*   AloneOffsets    -- FALSE, or Yes, with OffsetsGate: a group of one    *)
+(*                      plans its first offset from the offset bounds too, *)
+(*                      as it must once an entry holds several records.    *)
+(*                      Without it a group of one pads one offset per gap  *)
+(*                      index, which is safe only while MaxBatch is 1.     *)
+(*   ReserveStep     -- 0, or ReserveStepOne: a raise of raft-reserved     *)
+(*                      goes that far past the write, and only a write the *)
+(*                      reservation does not cover raises it, in index or  *)
+(*                      in offset (raft_log/reserved.rs STEP). 0 reserves  *)
+(*                      exactly what was written.                          *)
+(*   ReserveFromIndex -- removes a rule, with ReserveStep: the raise takes *)
+(*                      its offset bound from the index, index + STEP, and *)
+(*                      is skipped once the index is covered, as           *)
+(*                      Reservation::through_index does. An entry of more  *)
+(*                      records than the step outruns it.                  *)
 (*                                                                         *)
 (* Three constants are not knobs:                                          *)
 (*                                                                         *)
@@ -412,6 +427,8 @@ GapZero == FALSE
 OffsetsGate == FALSE
 OffsetsGateOn == TRUE
 GateNoReserve == FALSE
+\* A group of one plans in offsets too, set by override (see the header).
+AloneOffsets == FALSE
 
 \* Snapshot purges and a lost list of ordered targets, set by override in a
 \* cfg (see the header).
@@ -463,6 +480,24 @@ NoRes == [i |-> 0, o |-> 1]
 ResAt(l, i) ==
     [i |-> i, o |-> IF OffsetBounds = "index" THEN i + 1 ELSE NextOffOf(SubSeq(l, 1, i))]
 RaiseRes(r, x) == [i |-> Max(r.i, x.i), o |-> Max(r.o, x.o)]
+
+\* The raft-reserved raise a write through entry i of l makes, set by
+\* override (see the header). With ReserveStep 0 it reserves exactly what
+\* was written. Above 0 a raise happens only when the reservation does not
+\* cover the write, and goes ReserveStep past it: past the entry's index
+\* and past its end offset. ReserveFromIndex takes the offset bound from
+\* the index instead, one offset per entry, and raises only for the index.
+ReserveStep == 0
+ReserveStepOne == 1
+ReserveFromIndex == FALSE
+Reserved(r, l, i) ==
+    LET x == ResAt(l, i) IN
+    IF ReserveStep = 0 THEN RaiseRes(r, x)
+    ELSE IF ReserveFromIndex
+    THEN IF r.i >= i THEN r
+         ELSE RaiseRes(r, [i |-> i + ReserveStep, o |-> i + ReserveStep + 1])
+    ELSE IF r.i >= x.i /\ r.o >= x.o THEN r
+         ELSE RaiseRes(r, [i |-> x.i + ReserveStep, o |-> x.o + ReserveStep])
 
 LastKey(l) == IF Len(l) = 0 THEN <<0, 0>> ELSE <<l[Len(l)].e, l[Len(l)].t>>
 KeyLess(k1, k2) == k1[1] < k2[1] \/ (k1[1] = k2[1] /\ k1[2] < k2[2])
@@ -666,7 +701,7 @@ Written(f, new) ==
     /\ synced' = IF Kept THEN [synced EXCEPT ![f] = Min(@, Len(CommonPrefix(log[f], new)))]
                  ELSE synced
     /\ reserve' = IF Kept /\ Reserve = "every"
-                  THEN [reserve EXCEPT ![f] = RaiseRes(@, ResAt(new, Len(new)))]
+                  THEN [reserve EXCEPT ![f] = Reserved(@, new, Len(new))]
                   ELSE reserve
 
 \* What a follower's log is after an append carrying the sender's log. It
@@ -741,7 +776,7 @@ Commit(l, i) ==
                 j \in (commit[l] + 1)..i}
     /\ cpFloor' = IF Floor = "exact" /\ i > cpFloor.i THEN FloorAt(log[l], i) ELSE cpFloor
     /\ reserve' = IF Kept /\ Reserve # "none"
-                  THEN [reserve EXCEPT ![l] = RaiseRes(@, ResAt(log[l], i))] ELSE reserve
+                  THEN [reserve EXCEPT ![l] = Reserved(@, log[l], i)] ELSE reserve
     /\ UNCHANGED <<ep, cid, term, role, log, match, retired, boot, msgs, elected>>
     /\ UNCHANGED <<cpEpoch, cpMem, ordered, placed, everPlaced, dead, plans, forms, lost, counters>>
     /\ UNCHANGED <<keptLogs, synced, cuts, returns, snap>>
@@ -1298,8 +1333,8 @@ ReformKept(p, src) ==
         tEntry == ~mk /\ Top(e, R, FALSE) = MaxKey({LastKey(c.log) : c \in R})
         \* The gate, and what vouch.rs's first_offset adds under it: each
         \* copy's next offset, as the survey reports it. A group of one
-        \* keeps the padding.
-        gate == OffsetsGate /\ ~one
+        \* keeps the padding unless AloneOffsets.
+        gate == OffsetsGate /\ (~one \/ AloneOffsets)
         resOffs == IF gate /\ GateNoReserve THEN {} ELSE {c.res.o : c \in R}
         nexts == IF gate THEN {NextOffOf(c.log) : c \in R} ELSE {}
         held == IF tEntry \/ one

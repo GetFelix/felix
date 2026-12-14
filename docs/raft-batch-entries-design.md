@@ -38,6 +38,20 @@ future skip and sent only to a client that offered `0x0800`. The broker never
 passes over a hole in a cache watch today (a resume below what a member kept, a
 re-form gap, a trim or a snapshot install ends in a resnapshot or
 `cache_watch_lagged`), so the count is 0 and neither is sent.
+Step 7 is built: once the fleet finalizes `raft_batch_entries` (metadata
+level 63, after `raft_snapshot_offsets` and `raft_reform_offsets`) a stream
+shard's leader proposes a plain, conditional or idempotent publish of
+several records as one entry, a data frame of those records on disk, and
+dedupe holds the batch whole. Apply takes both shapes whatever the gate
+says. A batch of one, a Kafka producer's records and the rest of a batch
+cut as pieces still go as an entry per record, so the piece machinery stays
+until step 8. Once the feature is finalized the control plane blocks a
+re-form plan that cannot use offset bounds. `FelixRaftIdempotent` has the
+whole-batch entry (`WholeFrom`), with snapshots, installs and purges over it.
+`FelixRaftBatch` checks whole entries across snapshots, purges and installs,
+`FelixRaftCond` a conditional batch entry decided once at its base offset, and
+`FelixRaftReform` the reservation and a group of one's re-form bounds in
+offsets, each with a mutant that breaks when its rule is dropped.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -343,9 +357,13 @@ offset: a copy's report carries the offset after its last entry
 or, for the purged id, from `raft-purged`. A broker that predates them
 leaves them out, and the plan reads the index after the entry instead,
 an upper bound while an entry holds at most one record. A
-group of one re-formed by its broker, and a standalone broker, keep the
-first offset at the first index: the broker cannot tell whether the control
-plane has finalized the gate.
+group of one re-formed by its broker, and a standalone broker, cannot tell
+from `raft_reform_offsets`, a baseline feature, whether the control plane
+finalized it. A clustered one plans in offsets once its fleet finalized
+`raft_batch_entries`, which needs it. Otherwise the plan keeps the first
+offset at the first index unless an offset bound from the copy is higher,
+which only a copy that held batch entries has; the epoch then starts above
+it.
 
 `FelixRaftReform` checks this rule with the offset switch on (`OffsetsGate`,
 the `FelixRaftReformMarkerKept` configurations): the gap takes no offset,

@@ -17,6 +17,7 @@ use super::commit::Holds;
 pub(crate) fn taken(holds: Holds, switched: bool) -> u64 {
     let records = match holds {
         Holds::Record | Holds::Piece { .. } => 1,
+        Holds::Records(count) => count,
         Holds::Nothing | Holds::Marker => 0,
     };
     offsets_taken(records, switched)
@@ -38,6 +39,9 @@ mod tests {
         assert_eq!(taken(Holds::Record, true), 1);
         assert_eq!(taken(piece, true), 1);
         assert_eq!(taken(Holds::Nothing, true), 0);
+        // A batch entry takes one offset per record on either side.
+        assert_eq!(taken(Holds::Records(3), false), 3);
+        assert_eq!(taken(Holds::Records(3), true), 3);
         assert_eq!(taken(Holds::Marker, true), 0);
     }
 }

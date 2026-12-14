@@ -342,6 +342,11 @@ impl RaftShards {
         runtime.carry_snapshot_offsets_when(move || {
             offsets.supports(felix_common::fleet::RAFT_SNAPSHOT_OFFSETS)
         });
+        // A member that predates batch entries refuses them.
+        let batches = Arc::clone(&fleet);
+        runtime.propose_batch_entries_when(move || {
+            batches.supports(felix_common::fleet::RAFT_BATCH_ENTRIES)
+        });
         let memory = memory::EngineMemory::new(
             local.clone(),
             Arc::clone(&broker),

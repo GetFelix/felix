@@ -114,6 +114,26 @@ impl std::fmt::Display for VersionMismatch {
 
 impl std::error::Error for VersionMismatch {}
 
+impl<B> BrokerReport<B> {
+    /// Whether any copy it read holds an offset past its index: only a
+    /// batch entry puts one there, so a plan that starts an epoch at the
+    /// first index could hand out offsets the base already did.
+    pub fn holds_batch_entries(&self) -> bool {
+        let copies = std::iter::once(&self.copies.current).chain(&self.copies.kept);
+        copies.into_iter().any(|copy| {
+            let past_last = match (copy.last, copy.next_offset) {
+                (Some(last), Some(next)) => next > last.index.get().saturating_add(1),
+                _ => false,
+            };
+            past_last
+                || copy
+                    .ends
+                    .iter()
+                    .any(|(&index, &end)| end > index.saturating_add(1))
+        })
+    }
+}
+
 impl From<&BrokerReport<std::sync::Arc<str>>> for WireReport {
     fn from(report: &BrokerReport<std::sync::Arc<str>>) -> Self {
         Self {

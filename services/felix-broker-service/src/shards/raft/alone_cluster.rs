@@ -162,12 +162,13 @@ impl RaftShards {
         };
         let kind = key.kind;
         let local = self.local.as_str();
-        // A group of one starts its offsets at its first index: the broker
-        // cannot tell whether the control plane has finalized
-        // `raft_reform_offsets`, and a write before it refuses a base whose
-        // offsets start lower. The epoch's index bounds cover its offsets
-        // while an entry holds one record.
-        let offsets = false;
+        // `raft_reform_offsets` is baseline, so the broker cannot tell from
+        // it whether the control plane finalized it, and a write before that
+        // refuses a base whose offsets start lower than its index. It can
+        // tell from `raft_batch_entries`, which the control plane finalizes
+        // only after it. Without that word the plan still takes the offset
+        // bounds when the copy held batch entries (`plan_reform_as`).
+        let offsets = self.fleet.supports(fleet::RAFT_BATCH_ENTRIES);
         let carry = self.fleet.supports(fleet::RAFT_SNAPSHOT_OFFSETS);
         let fold = |copy: u64| {
             Box::new(

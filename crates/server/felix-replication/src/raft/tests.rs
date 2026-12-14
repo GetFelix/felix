@@ -26,6 +26,7 @@ use crate::{ShardKey, ShardKind};
 
 mod apply_read;
 mod base_pull;
+mod batch_entries;
 mod beats;
 mod cache;
 mod callback_panic;
@@ -705,6 +706,7 @@ impl Cluster {
                 .expect("group");
             let command = Command {
                 offset_rule: false,
+                packed: 0,
                 timestamp_micros: 1_700_000_000,
                 payload: Bytes::from_static(payload),
                 producer: None,
@@ -742,6 +744,7 @@ impl Cluster {
             let writes = (0..100).map(|_| {
                 member.raft().client_write(Command {
                     offset_rule: false,
+                    packed: 0,
                     timestamp_micros: 1_700_000_000,
                     payload: Bytes::from_static(b"record"),
                     producer: None,
@@ -2274,6 +2277,7 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
     let (token, written) = WrittenToken::channel();
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -2331,6 +2335,7 @@ fn a_commands_token_is_not_serialized() {
     let (token, _written) = WrittenToken::channel();
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -2767,6 +2772,7 @@ async fn a_restarted_member_reads_back_publisher_and_headers() {
     let headers = Bytes::from_static(b"\x00\x01k\x00\x01v");
     let command = Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"headered"),
         producer: None,
@@ -2934,6 +2940,7 @@ async fn a_follower_far_behind_catches_up_over_a_gigabit_link() {
     for _ in 0..48 {
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: record.clone(),
             producer: None,
@@ -3161,6 +3168,7 @@ async fn a_healed_cut_commits_within_about_a_heartbeat() {
     let write = tokio::spawn(async move {
         raft.client_write(Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(b"after the cut"),
             producer: None,
@@ -3682,6 +3690,7 @@ async fn an_entry_waiting_on_dead_brokers_commits_within_about_a_heartbeat_of_on
     let write = tokio::spawn(async move {
         raft.client_write(Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(b"while b and c are down"),
             producer: None,
@@ -3814,6 +3823,7 @@ async fn late_open_to_first_commit(wake: bool) -> Duration {
             tokio::spawn(async move {
                 raft.client_write(Command {
                     offset_rule: false,
+                    packed: 0,
                     timestamp_micros: 1_700_000_000,
                     payload: Bytes::from_static(b"after the restart"),
                     producer: None,
@@ -4118,6 +4128,7 @@ fn a_membership_stored_before_versions_reads_as_the_zero_version() {
 fn a_group_write_round_trips_through_its_record() {
     let group = || Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"an encoded group entry"),
         producer: None,
@@ -4218,6 +4229,7 @@ fn a_conditional_piece_round_trips_through_its_record() {
     use felix_storage::log::{CondPiece, LogRecord, RecordMark};
     let piece = |expected| Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"b"),
         producer: None,

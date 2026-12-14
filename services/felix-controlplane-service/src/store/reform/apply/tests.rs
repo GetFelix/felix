@@ -47,6 +47,7 @@ fn planned(
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     answer_all(&plans, now, SurveyKind::Survey, read);
@@ -171,6 +172,7 @@ fn a_plan_still_surveying_or_unknown_is_not_applied() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     assert!(plans.apply(&id, &[], now).is_err());
@@ -273,6 +275,7 @@ fn restore_plan(now: Instant, restore: ReformRestore) -> (ReformPlans, String) {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     answer_all(&plans, now, SurveyKind::Survey, whole);
@@ -319,6 +322,7 @@ fn an_older_plan_is_not_applied_after_a_newer_one_wrote() {
         Some(restore(5, 3, None)),
         &[shard()],
         &BTreeSet::new(),
+        false,
         false,
         now,
     );
@@ -439,6 +443,24 @@ fn a_short_gap_is_refused_unless_accepted() {
     assert_eq!(short.refused(), None);
     assert_eq!(restore(5, 3, Some(MIN_OFFSET_GAP)).refused(), None);
     assert_eq!(restore(5, 3, None).refused(), None);
+}
+
+/// The post-stop compare refuses an index plan when a copy now holds offsets
+/// past its indexes, the way the survey does: the gate the plan read may have
+/// been stale.
+#[test]
+fn a_stop_that_reads_offsets_past_indexes_does_not_write_an_index_plan() {
+    let now = Instant::now();
+    let (plans, id) = planned(now, whole);
+    assert_eq!(plans.apply(&id, &[], now), Ok(1));
+    answer_all(&plans, now, SurveyKind::Stop, |node, probes| {
+        let mut read = whole(node, probes);
+        read.next_offset = Some(500);
+        read
+    });
+    assert!(plans.take_due().is_empty(), "nothing is written");
+    let view = apply_state(&plans, &id, now);
+    assert_eq!(view.state, "changed", "{view:?}");
 }
 
 /// A standalone store's port at a chosen metadata level, whose writes can
@@ -601,6 +623,7 @@ async fn due_on_a_store(level: u16, now: Instant) -> (AtLevel, ReformPlans, Stri
         None,
         &[shard],
         &BTreeSet::new(),
+        false,
         false,
         now,
     );

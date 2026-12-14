@@ -116,14 +116,20 @@ fn a_new_cluster_leaves_publisher_principal_to_the_operator() {
 
 /// What only a new cluster finalizes is what a broker does not turn on by
 /// itself: a broker on a restored store must not relax before the control
-/// plane, or the operator, says so.
+/// plane, or the operator, says so. Batch entries are off at a broker until
+/// told too, but every cluster finalizes them, after re-form offsets.
 #[test]
 fn only_a_new_cluster_finalizes_what_brokers_leave_off_until_told() {
     let not_baseline: Vec<_> = NEW_CLUSTER
         .iter()
         .filter(|feature| !felix_common::fleet::BASELINE.contains(feature))
+        .filter(|feature| **feature != felix_common::fleet::RAFT_BATCH_ENTRIES)
         .collect();
     assert_eq!(not_baseline, ONLY_WHEN_NEW.iter().collect::<Vec<_>>());
+    let at = |feature| NEW_CLUSTER.iter().position(|f| *f == feature);
+    assert!(
+        at(felix_common::fleet::RAFT_REFORM_OFFSETS) < at(felix_common::fleet::RAFT_BATCH_ENTRIES)
+    );
 }
 
 /// `finalize_in_order` skips the election gate, which only the election

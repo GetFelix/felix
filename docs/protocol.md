@@ -1771,13 +1771,15 @@ contract. The producer id and sequence are in each record's entry, so every
 member's log holds them and a leader elected later answers a re-send from its
 own log. The batch is written exactly once.
 
-On Raft each record is a log entry of its own. A batch goes to the group as one
+On Raft, once the cluster finalizes `raft_batch_entries`, a batch is one log
+entry: it is held whole or not at all, and a re-send is answered from it.
+Until then each record is a log entry of its own. A batch goes to the group as one
 write, so a lapsed lease refuses all of it or none. A leader that stops
 partway can leave only the start of a batch in the next leader's log; the
 re-send then writes just the missing records and is answered from the first
 record's original offset. Other records can lie between the two parts, so a
 reader sees the batch's records in order but not always as one run. See
-`docs/per-shard-raft.md`, "Idempotent publishes".
+`docs/per-shard-raft.md`, "Idempotent publishes" and "Batch entries".
 
 A producer is known while any of its batches is in the log. One whose batches
 retention has removed entirely is forgotten, as is the one whose newest batch
@@ -2181,8 +2183,9 @@ u64 offset
 A batch's offsets are contiguous, so the record at index `i` is at `offset + i`,
 with one exception: on a Raft shard, a re-sent idempotent batch that a leader
 change cut short is answered with its first record's original offset, and other
-records can lie between the part written before the cut and the rest. See
-`docs/per-shard-raft.md`, "Idempotent publishes".
+records can lie between the part written before the cut and the rest. A batch
+written as one entry, once the cluster finalizes `raft_batch_entries`, is never
+cut. See `docs/per-shard-raft.md`, "Idempotent publishes".
 
 An ack carries an offset only if the broker sent it after the batch was
 written. The broker leaves the bit off when it has no offset to give: the stream

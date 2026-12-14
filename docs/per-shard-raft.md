@@ -1945,10 +1945,11 @@ cells need it, and modelled first").
 The publish path on a Raft shard:
 
 1. The broker hands the batch to `propose`, in its commit order.
-2. The engine hands openraft one entry per record, in one write, and
-   names the term the publish was admitted at ("A batch is written only at the term it
-   was admitted at"). openraft assigns each the next index, which is the
-   record's offset.
+2. The engine hands openraft one entry per record, or one entry for the
+   whole publish once the fleet has finalized batch entries ("Batch
+   entries"), in one write, and names the term the publish was admitted at
+   ("A batch is written only at the term it was admitted at"). openraft
+   assigns each entry the next index.
 3. openraft calls the adapter's `append`. The adapter runs `begin_append`
    and `commit` on the `DiskLog`, under group commit.
 4. `propose` returns the `Written` position. A `Leader` write is then
@@ -2196,7 +2197,8 @@ offset to order by before the write. The order is the order of the calls:
 1. `propose` puts the batch on the queue before it returns its future.
    Dropping the future takes nothing back.
 2. One task per shard takes everything queued that was admitted at one
-   term and hands it to openraft in one go, one entry per record. Batches
+   term and hands it to openraft in one go, one entry per record or per
+   batch ("Batch entries"). Batches
    that arrive while an append runs go down together in the next call. The
    task starts with the shard's first publish, so a shard that takes none
    has no task. It runs on the runtime the group was opened on, not on the
@@ -4037,11 +4039,12 @@ no end for an entry fails with an error.
   (version 3), and a learner pulling a re-formed group's base is told the
   first entry's offset and rule (base answer 10). A re-form's gap still
   reserves one offset for every index a lost tail could have held, marker
-  or not: counting fewer could give out an acknowledged offset again. The
-  epoch also starts no lower than its first index: no entry takes more
-  than one offset, so no lost tail below that index held an offset at or
-  past it, however far blanks left the base's offsets behind its indexes
-  (`frame_log::gap_end_offset`).
+  or not: counting fewer could give out an acknowledged offset again. Such
+  a base, written before the control plane kept first offsets, also starts
+  the epoch no lower than its first index: it predates batch entries, so no
+  entry took more than one offset and no lost tail below that index held
+  an offset at or past it, however far blanks left the base's offsets
+  behind its indexes (`frame_log::gap_end_offset`).
 - **Conditional writes.** A conditional batch expects the log id of the
   entry its offset follows, read from the leader's log
   (`propose::expected_last`), since an offset no longer names an index.
@@ -4058,6 +4061,78 @@ no end for an entry fails with an error.
 > `raft::tests::offset_rule::a_conditional_batch_past_the_marker_is_kept_as_one_run`,
 > `raft::tests::commit::entries_after_the_marker_take_one_offset_per_record` and
 > `raft::wire::tests::an_offset_rule_marker_is_its_own_tag_and_carries_nothing_else`.
+
+### Batch entries
+
+Once the fleet has finalized `raft_batch_entries`, a stream shard's leader
+proposes a publish of several records as one entry (`Command::packed`, wire
+entry tag 12, a data frame of several records on disk). The entry takes one
+offset per record, commits or is cut whole, and a reader on any member gets
+each record at its own offset. A plain, a conditional and an idempotent
+batch all go this way:
+
+- **Conditional.** Every member decides the entry once, at its base offset.
+  Expected there, all its records land; anywhere else it is stored as a
+  blank and none do.
+- **Idempotent.** The entry names the producer and the batch's sequence.
+  Every member's producer table holds the batch whole or not at all, so a
+  re-send is answered from it or written as new; no leader change leaves
+  part of it to finish.
+
+Three publishes stay an entry per record: a batch of one record, a Kafka
+producer's records (each its own one-record batch), and the rest of a batch
+an earlier leader wrote as pieces and a leader change cut. A batch entry is
+at most one append (`MAX_RECORD_BYTES`), so a publish past that is refused
+with `TooLarge` before it takes an index, even when each record would fit
+on its own.
+
+**The gate.** A build without the tag refuses the entry, which stalls
+replication to that member until it is upgraded. Only the leader looks at
+the gate, when it splits a publish; apply never does.
+Every build that has the tag applies both shapes, and old entries in a log
+apply as they always did. The feature needs `raft_snapshot_offsets` and
+`raft_reform_offsets` finalized first: once an entry can take several
+offsets, an offset can sit far above its index, and a re-form that started
+an epoch's offsets at its first index would hand out offsets again. It is
+not part of the broker's baseline: a broker waits for the control plane to
+finalize it.
+
+**No re-form plans a batch entry's offsets by index.** Each path that
+plans a re-form takes the first offset from the offset bounds once batch
+entries can be in the log:
+
+- **The control plane's survey.** Once `raft_batch_entries` is finalized, a
+  shard where a broker it asked did not answer that it plans in offsets (a
+  broker rolled back to an older build) is blocked instead of planned. Every
+  request reads the gate again, so a plan made just before the gate was
+  finalized blocks the same way when it settles or applies after it.
+- **A group of one, in a cluster or standalone.** Its broker plans by
+  itself, in offsets once it knows the fleet finalized batch entries.
+  Until then, and always on a standalone broker, the plan keeps the first
+  offset at the first index unless an offset bound from its copy is higher.
+  Only a copy that held batch entries has one, and the epoch then starts
+  above it.
+- **The reservation.** `raft-reserved` covers a batch entry's offsets:
+  each raise goes `STEP` offsets past the end of the entry that needs it,
+  and an open raises it over the entries on disk in offsets as well as
+  indexes. So a relaxed crash that takes counted batch entries still
+  leaves a bound above every offset they were given.
+
+> **Tests:** `raft::tests::batch_entries::a_finalized_fleet_writes_a_publish_as_one_entry`,
+> `raft::tests::batch_entries::an_unfinalized_fleet_writes_an_entry_per_record`,
+> `raft::tests::batch_entries::old_entries_and_batch_entries_apply_alike_on_every_member`,
+> `raft::tests::batch_entries::a_conditional_publish_lands_whole_or_not_at_all`,
+> `raft::tests::idempotent::a_batch_entry_is_held_whole_and_its_resend_answered`,
+> `raft::tests::propose::a_batch_entry_is_one_command_only_where_it_may_be`,
+> `raft::wire::tests::a_batch_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build`
+> `raft::tests::batch_entries::a_read_from_inside_a_batch_entry_starts_at_its_offset`,
+> `raft::tests::batch_entries::a_member_with_the_gate_shut_applies_batch_entries_and_proposes_per_record`,
+> `raft::tests::batch_entries::a_batch_entry_cut_by_a_leader_change_is_lost_whole_and_resent_whole`,
+> `raft::tests::batch_entries::a_snapshot_ending_at_a_batch_entry_installs_at_its_end_offset`,
+> `raft_log::tests::written_commit::a_batch_entry_reserves_its_offsets_not_only_its_index`,
+> `raft_copy::tests::alone::a_group_of_one_with_batch_entries_re_forms_past_their_offsets`,
+> `store::reform::tests::finalized_batch_entries_block_a_plan_that_is_not_in_offsets`
+> and `store::reform::tests::a_plan_made_before_batch_entries_are_finalized_does_not_settle_by_index`.
 
 ### Reads
 
@@ -4743,9 +4818,11 @@ written, and a gap, an unknown producer, an expired sequence and a reused
 one are refused with the same errors.
 
 What makes it hold across a leader change is where the sequences live.
-A producer's batch is one record, and its entry carries the producer's
+Each record of a producer's batch is an entry that carries the producer's
 mark: the producer id, the sequence, the record's position in the batch and
-the batch's length. The mark is stored in the record and
+the batch's length. Once the fleet has finalized batch entries a new batch
+is one entry that names the producer and the sequence, and the log holds it
+whole or not at all ("Batch entries"). The mark is stored in the record and
 sent with the entry, so every member's log holds it, and each member
 derives every producer's place from its own log, the same way every log
 does (`docs/storage-format.md`, "Producer marks"). A log that a
@@ -4754,7 +4831,10 @@ producer is kept in a leader's memory alone.
 
 `FelixRaftIdempotent.tla` checks this over Raft elections, for a producer
 with two batches in flight: a re-send to any leader, after a change of
-leader and after a batch cut short by one, never commits a record twice. Its twin `FelixRaftIdempotentMemory`, where a leader
+leader and after a batch cut short by one, never commits a record twice,
+with batches written as pieces, as one entry each (`FelixRaftIdempotentWhole`),
+and with the switch between the two after the first term
+(`FelixRaftIdempotentWholeMixed`). Its twin `FelixRaftIdempotentMemory`, where a leader
 keeps the table in memory and starts it empty when it wins a term, writes a
 re-send to the next leader a second time.
 
