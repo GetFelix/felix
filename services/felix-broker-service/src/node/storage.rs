@@ -112,34 +112,6 @@ pub(crate) fn open_with(
         }
     };
 
-    // Consumer-group positions live on their own root, for the same reason the
-    // cache does: a stream named `orders` and a cache named `orders` must not
-    // share a directory, and neither must the group state for either.
-    //
-    // Only with durable storage. A group whose position is lost on restart
-    // redelivers everything it had already processed, so an in-memory version
-    // would be worse than not offering queues at all.
-    let consumer_groups = match &durable_config {
-        Some(durable) => {
-            let root = durable.root.join("groups");
-            tracing::info!(root = %root.display(), "opening consumer-group state");
-            let dead_root = durable.root.join("dead-letters");
-            Some((
-                std::sync::Arc::new(
-                    felix_broker::ConsumerGroups::open(&root, durable.log.clone()).with_context(
-                        || format!("open the consumer-group log at {}", root.display()),
-                    )?,
-                ),
-                std::sync::Arc::new(
-                    felix_broker::DeadLetters::open(&dead_root, durable.log.clone()).with_context(
-                        || format!("open the dead-letter log at {}", dead_root.display()),
-                    )?,
-                ),
-            ))
-        }
-        None => None,
-    };
-
     let broker = Broker::new(cache)
         .with_topic_capacity(config.subscriber_queue_capacity.max(1))
         .context("configure subscriber queue depth")?
@@ -154,18 +126,16 @@ pub(crate) fn open_with(
             config.cache_watch_max_bytes,
             config.cache_watch_max_bytes_total,
         );
-    let broker = match consumer_groups {
-        Some((groups, dead_letters)) => broker.with_consumer_groups(
-            groups,
-            dead_letters,
-            Duration::from_millis(config.group_visibility_timeout_ms),
-            config.group_max_attempts,
-        ),
+    // Groups only with durable storage: a broker that keeps nothing on disk
+    // would lose every group's position on restart, so it refuses them.
+    let broker = match &durable_config {
+        Some(_) => broker.with_group_settings(felix_broker::GroupSettings {
+            visibility: Duration::from_millis(config.group_visibility_timeout_ms),
+            max_attempts: config.group_max_attempts.max(1),
+            max_in_flight: config.group_max_in_flight,
+        }),
         None => broker,
     };
-    if let Some(reader) = broker.group_reader() {
-        reader.set_max_in_flight(config.group_max_in_flight);
-    }
     let broker = match durable_storage.clone() {
         Some(storage) => broker.with_durable_storage(storage),
         None => broker,

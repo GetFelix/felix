@@ -19,11 +19,16 @@
 //! 4. **The ledger**, so every claim above is a number rather than a story.
 //!
 //! ## Why there are no sleeps in here
-//! `GroupReader::poll` takes the current time as an argument rather than reading
-//! a clock. So the visibility timeout is driven forward explicitly, and the
-//! demo's output is identical every run instead of depending on how loaded the
-//! machine is. A demo that sometimes fails to show its own point is worse than
-//! no demo.
+//! `RaftGroups::poll_below` takes the current time as an argument rather than
+//! reading a clock. So the visibility timeout is driven forward explicitly, and
+//! the demo's output is identical every run instead of depending on how loaded
+//! the machine is. A demo that sometimes fails to show its own point is worse
+//! than no demo.
+//!
+//! The groups run over a one-member stand-in for the shard's consensus
+//! ([`OneMember`]), which applies each group write as it is proposed. In a
+//! broker the same reader runs over the shard's Raft group, or over an
+//! in-memory stream's memory group.
 //!
 //! Run it with:
 //!
@@ -34,13 +39,15 @@
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use felix_broker::{
-    Broker, Claimed, ConsumerGroups, DeadLetters, DurableStorage, GroupKey, GroupReader,
-    StreamMetadata,
+    Broker, Claimed, ClaimsSetting, DurableStorage, FreshGroups, GroupConsensus, GroupEntry,
+    GroupKey, Proposed, RaftGroups, ShardGroups, StreamLog, StreamMetadata,
 };
 use felix_storage::EphemeralCache;
 use felix_storage::log::{FsyncMode, LogConfig};
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const TENANT: &str = "t1";
@@ -60,35 +67,102 @@ const MAX_ATTEMPTS: u32 = 3;
 /// The job that never succeeds. Act 3 nacks this one every time it appears.
 const POISON: &str = "job-06 (poison)";
 
+/// The only term the one member ever leads in.
+const TERM: u64 = 1;
+
 fn log_config() -> LogConfig {
     LogConfig {
-        // A group's cursor is only as durable as the log under it, and the
-        // whole promise here is that a restart does not redeliver finished work.
         fsync_mode: FsyncMode::OnCommit,
         ..LogConfig::default()
     }
 }
 
+/// The shard's consensus with one member, which leads for good and applies
+/// each group entry as it is proposed. Every group write still goes through
+/// it as an entry and is folded into the shard's group table, so the reader
+/// above it behaves as it does on a Raft shard.
+#[derive(Default)]
+struct OneMember {
+    groups: Arc<RwLock<ShardGroups>>,
+    last_index: AtomicU64,
+}
+
+impl OneMember {
+    fn lead(&self) -> FreshGroups {
+        FreshGroups {
+            term: TERM,
+            groups: Arc::clone(&self.groups),
+        }
+    }
+}
+
+impl GroupConsensus for OneMember {
+    async fn fresh(
+        &self,
+        _key: &GroupKey,
+        _deadline: Instant,
+    ) -> felix_broker::Result<FreshGroups> {
+        Ok(self.lead())
+    }
+
+    fn leading(&self, _key: &GroupKey) -> Option<FreshGroups> {
+        Some(self.lead())
+    }
+
+    fn folded(&self, _key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
+        Some(Arc::clone(&self.groups))
+    }
+
+    async fn caught_up(
+        &self,
+        _key: &GroupKey,
+        _term: u64,
+        _deadline: Instant,
+    ) -> felix_broker::Result<()> {
+        Ok(())
+    }
+
+    async fn propose(
+        &self,
+        _key: &GroupKey,
+        term: u64,
+        entries: &[GroupEntry],
+    ) -> felix_broker::Result<Proposed> {
+        let mut groups = self.groups.write();
+        let mut last = None;
+        for entry in entries {
+            let index = self.last_index.fetch_add(1, Ordering::Relaxed) + 1;
+            groups.apply(term, index, entry);
+            last = Some(Proposed {
+                term,
+                index,
+                end: index + 1,
+            });
+        }
+        Ok(last.expect("a proposal is never empty"))
+    }
+
+    async fn applied(
+        &self,
+        _key: &GroupKey,
+        _proposed: Proposed,
+        _deadline: Instant,
+    ) -> felix_broker::Result<()> {
+        Ok(())
+    }
+}
+
 struct Queue {
     broker: Broker,
-    reader: Arc<GroupReader>,
+    log: StreamLog,
+    groups: RaftGroups<OneMember>,
     key: GroupKey,
 }
 
 impl Queue {
     async fn open(dir: &std::path::Path) -> Result<Self> {
         let storage = DurableStorage::open(dir, log_config()).context("open durable storage")?;
-        let groups = Arc::new(
-            ConsumerGroups::open(dir.join("groups"), log_config()).context("open group cursors")?,
-        );
-        let dead = Arc::new(
-            DeadLetters::open(dir.join("dead-letters"), log_config())
-                .context("open dead letters")?,
-        );
-
-        let broker = Broker::new(EphemeralCache::new().into())
-            .with_durable_storage(storage)
-            .with_consumer_groups(groups, dead, VISIBILITY, MAX_ATTEMPTS);
+        let broker = Broker::new(EphemeralCache::new().into()).with_durable_storage(storage);
 
         broker.register_tenant(TENANT).await?;
         broker.register_namespace(TENANT, NAMESPACE).await?;
@@ -97,8 +171,8 @@ impl Queue {
                 TENANT,
                 NAMESPACE,
                 STREAM,
-                // A group's cursor is a projection over the stream's log, so
-                // there has to be a log. A non-durable stream serves no groups.
+                // The reader takes records from the stream's log, so the demo
+                // keeps one on disk.
                 StreamMetadata {
                     durable: true,
                     shards: 1,
@@ -106,12 +180,12 @@ impl Queue {
                 },
             )
             .await?;
+        let log = broker
+            .durable_storage()
+            .context("no durable storage")?
+            .open_stream(TENANT, NAMESPACE, STREAM, SHARD)?;
 
-        let reader = Arc::clone(
-            broker
-                .group_reader()
-                .context("consumer groups were not wired up")?,
-        );
+        let groups = RaftGroups::new(OneMember::default(), VISIBILITY, MAX_ATTEMPTS);
         let key = GroupKey {
             tenant_id: TENANT.to_string(),
             namespace: NAMESPACE.to_string(),
@@ -121,7 +195,8 @@ impl Queue {
         };
         Ok(Self {
             broker,
-            reader,
+            log,
+            groups,
             key,
         })
     }
@@ -134,21 +209,43 @@ impl Queue {
     }
 
     async fn poll(&self, max: usize, now: Instant) -> Result<Vec<Claimed>> {
-        let storage = self
-            .broker
-            .durable_storage()
-            .context("no durable storage")?;
-        let log = storage.open_stream(TENANT, NAMESPACE, STREAM, SHARD)?;
-        Ok(self.reader.poll(&self.key, &log, max, now).await?)
+        Ok(self
+            .groups
+            .poll_below(
+                &self.key,
+                &self.log,
+                || Ok(u64::MAX),
+                max,
+                now,
+                None,
+                None,
+                ClaimsSetting::Leader,
+                deadline(),
+            )
+            .await?)
     }
 
     async fn ack(&self, offset: u64) -> Result<()> {
-        Ok(self.reader.ack(&self.key, offset).await?)
+        Ok(self.groups.ack(&self.key, offset, deadline()).await?)
+    }
+
+    /// Give a record back, owed again at once.
+    async fn nack(&self, offset: u64, now: Instant) -> Result<()> {
+        Ok(self
+            .groups
+            .nack_after(&self.key, offset, None, Duration::ZERO, now, deadline())
+            .await?)
     }
 
     async fn dead_lettered(&self) -> Result<Vec<u64>> {
-        Ok(self.reader.dead_lettered(&self.key).await?)
+        Ok(self.groups.dead_letters(&self.key, deadline()).await?)
     }
+}
+
+/// How long an operation may wait for the shard. Nothing here waits: the one
+/// member always leads and has applied everything.
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
 }
 
 fn body(claimed: &Claimed) -> String {
@@ -318,7 +415,7 @@ async fn main() -> Result<()> {
             "  attempt {}/{}  offset {:>2}  → failed, handed back",
             claimed.attempts, MAX_ATTEMPTS, claimed.offset
         );
-        queue.reader.nack(&queue.key, claimed.offset).await?;
+        queue.nack(claimed.offset, now).await?;
     }
     let poison_offset = poison_offset.context("the poison job was never delivered")?;
 
@@ -403,9 +500,10 @@ async fn main() -> Result<()> {
     step("What this does not show");
     println!("  • One shard. A group is bound to the shard the caller names, so");
     println!("    consuming a multi-shard stream means polling each shard's group.");
-    println!("  • One broker. A group's position and its dead-letter list are");
-    println!("    replicated with the shard and survive a failover — the cluster");
-    println!("    tests are where that is shown, not this single-broker demo.");
+    println!("  • One broker. On a durable stream a group's position and its dead");
+    println!("    letters are entries in the shard's Raft log, so they survive a");
+    println!("    failover; the cluster tests show that, not this demo. An in-memory");
+    println!("    stream's groups are lost on a restart, as its records are.");
     println!("  • No competing brokers. Only the shard's leader serves its group,");
     println!("    which is what stops two brokers handing out the same record.");
 

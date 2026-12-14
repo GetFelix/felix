@@ -85,6 +85,31 @@ fn without_a_node_only_the_shards_present_are_restored() {
     );
 }
 
+/// **A point naming group logs restores the records alone**: its
+/// `group_cursors` and `group_dead_letters` are ignored, so no copy of them
+/// is required.
+#[test]
+fn a_point_naming_group_logs_cuts_only_the_records() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "format_version": 1,
+        "name": "older",
+        "shards": [{
+            "tenant_id": "t", "namespace": "ns", "name": "orders", "shard": 0,
+            "kind": "stream", "leader": "broker-0", "generation": 3,
+            "logs": { "records": 10, "group_cursors": 5, "group_dead_letters": 2 }
+        }]
+    }))
+    .expect("manifest");
+    place(root.path(), LogKind::Stream, &manifest, 0);
+
+    let plan = manifest.plan(Some("broker-0"), root.path()).expect("plan");
+    assert_eq!(
+        cuts(&plan),
+        vec![("t/ns/orders/0".to_string(), LogKind::Stream, 10)]
+    );
+}
+
 #[test]
 fn a_manifest_of_another_format_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");

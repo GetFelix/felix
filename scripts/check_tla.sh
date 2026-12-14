@@ -98,7 +98,6 @@ module_of() {
     FelixAtomicCommit*) echo FelixAtomicCommit ;;
     FelixCrossShardCommit*) echo FelixCrossShardCommit ;;
     FelixHeadTrim*) echo FelixHeadTrim ;;
-    FelixGroups*) echo FelixGroups ;;
     FelixRaftMembership*) echo FelixRaftMembership ;;
     FelixRaftIdentity*) echo FelixRaftIdentity ;;
     FelixRaftFirstForm*) echo FelixRaftFirstForm ;;
@@ -233,13 +232,6 @@ expectations=(
   "FelixHeadTrimFollowerNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimLeaderNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimTailNoReadIndex violates NoReadBelowAckedTrim"
-  "FelixGroups pass"
-  "FelixGroupsNoCheck violates NoSkip"
-  "FelixGroupsLengthOnly violates NoSkip"
-  "FelixGroupsDropGroup violates NoSkip"
-  "FelixGroupsSplitSources pass"
-  "FelixGroupsSplitSourcesLengthOnly violates NoSkip"
-  "FelixGroupsShipUnsynced violates NoSkip"
   "FelixRaft pass"
   "FelixRaftCrashes pass"
   "FelixRaftTerms pass"
@@ -1117,8 +1109,6 @@ weights=(
   "FelixRaftReformKeptCampaign 5"
   "FelixRaftReformKeptPurgeHappens 8"
   "FelixRaftReformKeptPurgeLogOnly 2"
-  "FelixGroupsSplitSources 17"
-  "FelixGroups 24"
   "FelixHeadTrimCrash 240"
   "FelixHeadTrimTwoPromotions 10"
   "FelixHeadTrimCrashTwoPromotions 3"

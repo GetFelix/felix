@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use felix_broker::{ConsistencyLevel, ReadBound};
 use felix_replication::engine::{CommitError, Unreadable};
@@ -13,7 +13,6 @@ struct Serving {
     served: AtomicBool,
     replicated: AtomicBool,
     lease: AtomicBool,
-    refusals: AtomicUsize,
 }
 
 impl Serving {
@@ -37,10 +36,6 @@ impl Serves for Serving {
 
     fn lease_valid(&self) -> bool {
         self.lease.load(Ordering::SeqCst)
-    }
-
-    fn record_ack_refusal(&self) {
-        self.refusals.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -71,7 +66,6 @@ fn a_standalone_broker_has_nothing_to_wait_for() {
     );
     assert_eq!(local.read_bound(QUORUM, &key), Ok(None));
     assert_eq!(local.committed_bound(&key), ReadBound::Unbounded);
-    assert_eq!(local.confirm_read(), Ok(()));
 }
 
 /// **An owner serving its shard with no followers acknowledges at once**:
@@ -127,27 +121,6 @@ fn leader_streams_and_publishes_without_offsets_wait_for_nothing() {
         local.read_bound(Some(ConsistencyLevel::Leader), &key),
         Ok(None)
     );
-}
-
-/// **A state read is confirmed by the lease**: an in-memory shard's owner
-/// that lost its lease may have been replaced, so the read is refused and
-/// counted.
-#[test]
-fn a_lapsed_lease_refuses_a_state_read() {
-    let serving = Serving::owner();
-    let local = Local::new(Some(Arc::clone(&serving)));
-    assert_eq!(local.confirm_read(), Ok(()));
-    assert_eq!(serving.refusals.load(Ordering::SeqCst), 0);
-
-    serving.lease.store(false, Ordering::SeqCst);
-    assert_eq!(
-        local.confirm_read(),
-        Err(CommitError::LeadershipLost {
-            what: "read",
-            detail: "the lease lapsed",
-        })
-    );
-    assert_eq!(serving.refusals.load(Ordering::SeqCst), 1);
 }
 
 /// **A shard placed with followers is never acknowledged here**: no engine

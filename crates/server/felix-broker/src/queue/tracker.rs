@@ -1,13 +1,14 @@
 //! What a consumer group has handed out, and what it owes.
 //!
-//! The durable cursor in [`ConsumerGroups`](crate::queue::ConsumerGroups) says where a group has
-//! finished. This is everything between there and the tail: offsets handed to a
-//! consumer and not yet settled, offsets whose consumer stopped answering, and
-//! the bookkeeping that turns acknowledgements into cursor movement.
+//! The group's cursor in its shard's [`ShardGroups`](crate::queue::ShardGroups)
+//! table says where it has finished. This is everything between there and
+//! the tail: offsets handed to a consumer and not yet settled, offsets whose
+//! consumer stopped answering, and the bookkeeping that turns
+//! acknowledgements into cursor movement.
 //!
 //! **In memory.** A leader that dies loses what was in flight, and the group
-//! resumes from its durable cursor, so those records are delivered again.
-//! On a Raft shard a group set to `durable` also writes every hand-out and
+//! resumes from its cursor, so those records are delivered again.
+//! A group set to `durable` also writes every hand-out and
 //! extension as a group entry, and a new leader rebuilds those claims with
 //! [`GroupTracker::restore_claim`]. Any group writes the count of a
 //! redelivery, which a new leader takes back with
@@ -147,8 +148,9 @@ impl GroupTracker {
         self.max_in_flight = max_in_flight.max(1);
     }
 
-    /// When the earliest standing claim lapses, if any does. A waiting poll
-    /// sleeps no longer than this, since that record is owed from then on.
+    /// When the earliest standing claim lapses, if any does. The tests read
+    /// the lapse order through it.
+    #[cfg(test)]
     pub(crate) fn next_lapse(&self) -> Option<Instant> {
         self.lapses.first().map(|(deadline, _)| *deadline)
     }

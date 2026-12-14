@@ -8,28 +8,15 @@ use crate::durable::StreamLog;
 use crate::error::{BrokerError, Result};
 
 /// Which of a shard's logs a request is about.
-///
-/// A stream shard has two: the records themselves, and the consumer-group
-/// cursors kept beside them. Both have to reach a replica, or a promoted leader
-/// serves the records and has no idea where any group had got to — it starts
-/// them at the beginning and redelivers everything already finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogKind {
     /// A stream's records.
     Stream,
     /// A cache's records.
     Cache,
-    /// The consumer-group cursors belonging to a stream shard.
-    GroupCursors,
-    /// The dead-letter list belonging to a stream shard: the offsets its
-    /// groups gave up on. Beside the cursors for the same reason the cursors
-    /// are beside the records — a promoted leader that serves the stream but
-    /// has lost which records its groups abandoned would silently redrive
-    /// nothing and list nothing.
-    GroupDeadLetters,
     /// The counter log belonging to a cache shard: signed deltas folded into
-    /// running sums. Rides the cache shard's replica set the way group state
-    /// rides a stream shard's, so a promoted replica resumes the true sum.
+    /// running sums. Rides the cache shard's replica set, so a promoted
+    /// replica resumes the true sum.
     Counters,
 }
 
@@ -159,23 +146,6 @@ impl Broker {
                 .await
                 .map(StreamLog::from_log)
                 .ok_or(Unopened::Absent),
-            LogKind::GroupCursors => self
-                .consumer_groups
-                .as_ref()
-                .ok_or(Unopened::Absent)?
-                .shard_log(tenant_id, namespace, name, shard)
-                .await
-                .map(StreamLog::from_log)
-                .map_err(Unopened::failed),
-            LogKind::GroupDeadLetters => self
-                .group_reader
-                .as_ref()
-                .ok_or(Unopened::Absent)?
-                .dead_letters()
-                .shard_log(tenant_id, namespace, name, shard)
-                .await
-                .map(StreamLog::from_log)
-                .map_err(Unopened::failed),
             LogKind::Counters => self
                 .counters
                 .as_ref()
@@ -214,23 +184,6 @@ impl Broker {
                 .await
                 .map(StreamLog::from_log)
                 .ok_or(Unopened::Absent),
-            LogKind::GroupCursors => self
-                .consumer_groups
-                .as_ref()
-                .ok_or(Unopened::Absent)?
-                .shard_log_at(tenant_id, namespace, name, shard, base_offset)
-                .await
-                .map(StreamLog::from_log)
-                .map_err(Unopened::failed),
-            LogKind::GroupDeadLetters => self
-                .group_reader
-                .as_ref()
-                .ok_or(Unopened::Absent)?
-                .dead_letters()
-                .shard_log_at(tenant_id, namespace, name, shard, base_offset)
-                .await
-                .map(StreamLog::from_log)
-                .map_err(Unopened::failed),
             LogKind::Counters => self
                 .counters
                 .as_ref()
@@ -250,9 +203,9 @@ impl Broker {
 
     /// [`Broker::shard_log`], created at `base_offset` when given, for a
     /// caller acting for a named incarnation of the stream: a replication
-    /// request, or an assignment. With `Some`, a stream's own and group logs
-    /// open only when that incarnation is the registered one, checked by the
-    /// open itself, so a delete and create landing after the caller's own
+    /// request, or an assignment. With `Some`, a stream's log opens only
+    /// when that incarnation is the registered one, checked by the open
+    /// itself, so a delete and create landing after the caller's own
     /// check cannot hand it (or create) the new stream's log. A cache's and
     /// its counters' logs are checked against the cache's incarnation the
     /// same way.
@@ -334,23 +287,6 @@ impl Broker {
                 .as_ref()
                 .ok_or(Unopened::Absent)?
                 .open_stream_for(tenant_id, namespace, name, shard, base_offset, incarnation)
-                .map_err(Unopened::failed),
-            LogKind::GroupCursors => self
-                .consumer_groups
-                .as_ref()
-                .ok_or(Unopened::Absent)?
-                .shard_log_for(tenant_id, namespace, name, shard, base_offset, incarnation)
-                .await
-                .map(StreamLog::from_log)
-                .map_err(Unopened::failed),
-            LogKind::GroupDeadLetters => self
-                .group_reader
-                .as_ref()
-                .ok_or(Unopened::Absent)?
-                .dead_letters()
-                .shard_log_for(tenant_id, namespace, name, shard, base_offset, incarnation)
-                .await
-                .map(StreamLog::from_log)
                 .map_err(Unopened::failed),
         }
     }
@@ -488,19 +424,6 @@ impl Broker {
                     .opened_shard_log(tenant_id, namespace, name, shard, incarnation)
                     .await
             }
-            LogKind::GroupCursors => {
-                self.consumer_groups
-                    .as_ref()?
-                    .opened_shard_log(tenant_id, namespace, name, shard, incarnation)
-                    .await
-            }
-            LogKind::GroupDeadLetters => {
-                self.group_reader
-                    .as_ref()?
-                    .dead_letters()
-                    .opened_shard_log(tenant_id, namespace, name, shard, incarnation)
-                    .await
-            }
         };
         log.map(StreamLog::from_log)
     }
@@ -515,7 +438,7 @@ impl Broker {
                 !self.cache_registration_required()
                     || self.cache_incarnation(tenant_id, namespace, name).is_some()
             }
-            LogKind::Stream | LogKind::GroupCursors | LogKind::GroupDeadLetters => {
+            LogKind::Stream => {
                 !self.registration_required()
                     || self
                         .stream_incarnation(tenant_id, namespace, name)
@@ -527,9 +450,8 @@ impl Broker {
     /// Whether `kind` is the records log of a stream registered here as in
     /// memory. Such a stream has no log: its records never reach one, and
     /// opening it would leave an empty log on disk for replication to ship
-    /// (#3071). A stream not registered here counts as durable. Its group logs
-    /// are not covered: they open through the group stores whatever the
-    /// durability. Synchronous so a durable stream's open awaits nothing new.
+    /// (#3071). A stream not registered here counts as durable. Synchronous
+    /// so a durable stream's open awaits nothing new.
     fn in_memory_stream(
         &self,
         kind: LogKind,
@@ -586,9 +508,8 @@ impl Broker {
     }
 
     /// One of a shard's logs was cut back to `tail` or rebuilt from it; forget
-    /// the state derived from the records that went. A stream's tail, or the
-    /// index over a cache, a counter shard or a group log; a group log also
-    /// has its shard's cursors checked again before it is next served.
+    /// the state derived from the records that went: a stream's tail, or the
+    /// index over a cache or a counter shard.
     pub async fn reset_log(
         &self,
         kind: LogKind,
@@ -613,26 +534,6 @@ impl Broker {
                     .await?),
                 None => Ok(()),
             },
-            LogKind::GroupCursors | LogKind::GroupDeadLetters => {
-                // Its cursors are checked against what the logs now hold
-                // before the shard is next served.
-                if let Some(reader) = &self.group_reader {
-                    reader.invalidate(tenant_id, namespace, name, shard);
-                    if kind == LogKind::GroupCursors {
-                        if let Some(groups) = &self.consumer_groups {
-                            groups
-                                .forget_index(tenant_id, namespace, name, shard)
-                                .await?;
-                        }
-                    } else {
-                        reader
-                            .dead_letters()
-                            .forget_index(tenant_id, namespace, name, shard)
-                            .await?;
-                    }
-                }
-                Ok(())
-            }
         }
     }
 }

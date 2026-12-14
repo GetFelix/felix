@@ -5485,6 +5485,12 @@ broker on this build reports.
 > `attempts_fold_until_the_record_is_passed`,
 > `a_setting_survives_seek_and_delete`.
 
+An in-memory stream's groups run the same reader over its memory group
+(`docs/memory-groups-design.md`). Their table lives in that group's memory,
+beside the stream's records, so it is lost with them on a restart or a move.
+Every broker setting for groups (visibility, attempt bound, in-flight cap)
+applies to both.
+
 **Publishers and record headers.** A record on a Raft shard keeps the
 publisher id (the principal that published it,
 which is not the producer id) and its key-and-headers block

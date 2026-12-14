@@ -793,9 +793,9 @@ Stated because a guarantee without its failure model is a slogan.
   capacity, and the broker cannot know when that is. A poll can ask the broker
   to wait for work, so an idle consumer costs one open request rather than a
   round trip per attempt. A waiting poll is woken by the things that make work
-  available: an append to the shard, an acknowledgement or hand-back in the
-  group, and the earliest standing claim lapsing. It also looks again every
-  100 ms on its own, which is what notices anything that does not signal.
+  available: a commit on the shard, which covers an append and every group
+  entry. It also looks again every 100 ms on its own, which is what notices a
+  hand-back or a claim lapsing.
   Only the broker leading a shard serves its groups, and ownership is re-checked
   while a poll waits. A shard that moves mid-wait ends the wait rather than
   being served by its former owner.
@@ -811,10 +811,11 @@ Stated because a guarantee without its failure model is a slogan.
   > `claims_stop_at_the_in_flight_cap`,
   > `a_group_at_its_in_flight_cap_gets_nothing_more`,
   > `a_poll_at_the_cap_is_woken_by_an_ack`,
-  > `a_waiting_poll_is_woken_by_a_publish`.
+  > `a_waiting_raft_poll_is_woken_by_a_commit`.
 
   The rules are fixed. A group's position on a shard is durable, monotonic, and
-  survives a restart. Above that position the broker tracks what has been handed
+  survives a restart, except on an in-memory stream, whose group state goes
+  with the stream's records. Above that position the broker tracks what has been handed
   out: a record claimed by one consumer is not handed to another while the claim
   stands, a claim that lapses makes the record owed again, and the cursor moves
   only over a contiguous run of acknowledgements and never past a gap, which would
@@ -838,12 +839,11 @@ Stated because a guarantee without its failure model is a slogan.
   own Raft log (`crates/server/felix-broker/src/queue/raft.rs`), so the member
   elected next resumes each group where it had reached,
   lists what it had abandoned, and serves an operator's redrive. A redrive is
-  itself recorded in the dead-letter log before it is acknowledged, so a record
-  redriven before a failover is still owed after it, until a consumer finishes
-  it.
+  itself an entry in that log, answered once it applied, so a record redriven
+  before a failover is still owed after it, until a consumer finishes it.
 
-  > `a_redriven_record_is_still_owed_after_a_restart` and
-  > `a_finished_redrive_is_not_redelivered_after_a_restart` in
+  > `keep_redriven_a_redriven_record_stays_owed_until_finished` and
+  > `a_redriven_ack_above_the_tables_cursor_survives_a_change_of_leader` in
   > `crates/server/felix-broker`.
 
   > `crates/testing/felix-cluster/tests/queues/consumer_groups.rs`, including

@@ -30,6 +30,9 @@ pub(crate) struct EngineMemory {
     local: String,
     broker: Arc<Broker>,
     runtime: GroupRuntime,
+    /// The consumer-group reader, told when a group closes so it drops the
+    /// trackers it hydrated from that group's table.
+    groups: Arc<super::groups::Groups>,
     /// The control-plane lease every group reads. Without one the engine
     /// serves no in-memory shard: nothing would fence a group on a broker
     /// that was cut off.
@@ -52,11 +55,17 @@ pub(crate) struct EngineMemory {
 const GROUP_KEEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).expect("nonzero");
 
 impl EngineMemory {
-    pub(super) fn new(local: String, broker: Arc<Broker>, runtime: GroupRuntime) -> Self {
+    pub(super) fn new(
+        local: String,
+        broker: Arc<Broker>,
+        runtime: GroupRuntime,
+        groups: Arc<super::groups::Groups>,
+    ) -> Self {
         Self {
             local,
             broker,
             runtime,
+            groups,
             lease: std::sync::OnceLock::new(),
             readers: std::sync::OnceLock::new(),
             served: parking_lot::Mutex::default(),
@@ -269,10 +278,10 @@ impl EngineMemory {
         kind: ShardKind,
         through: u64,
     ) {
-        let closing: Vec<ShardKey> = {
+        let closing: Vec<(ShardKey, Served)> = {
             let _applying = self.applying.lock().await;
             let mut served = self.served.lock();
-            let closing: Vec<ShardKey> = served
+            let closing: Vec<(ShardKey, Served)> = served
                 .iter()
                 .filter(|(key, served)| {
                     key.kind == kind
@@ -281,9 +290,9 @@ impl EngineMemory {
                         && key.stream == stream
                         && served.incarnation <= through
                 })
-                .map(|(key, _)| key.clone())
+                .map(|(key, served)| (key.clone(), *served))
                 .collect();
-            for key in &closing {
+            for (key, _) in &closing {
                 served.remove(key);
             }
             closing
@@ -292,7 +301,7 @@ impl EngineMemory {
         // reopens these until the next incarnation registers, which waits
         // for this. Its readers were ended when it was unregistered.
         let deadline = tokio::time::Instant::now() + QUIESCE_BOUND;
-        futures::future::join_all(closing.iter().map(|key| async move {
+        futures::future::join_all(closing.iter().map(|(key, served)| async move {
             if tokio::time::timeout_at(deadline, self.runtime.close(key))
                 .await
                 .is_err()
@@ -303,6 +312,7 @@ impl EngineMemory {
                     "closing a deleted in-memory shard with writes still fanning out",
                 );
             }
+            self.forget_groups(key, served.generation);
         }))
         .await;
     }
@@ -357,8 +367,6 @@ impl EngineMemory {
             );
             return;
         }
-        // A new owner starts empty; group state from an earlier term goes.
-        self.readers().begin_term(key).await;
         self.served.lock().insert(key.clone(), wanted);
         // The perf gate reads this line to tell which path served the shard.
         tracing::info!(
@@ -391,6 +399,7 @@ impl EngineMemory {
                 "closing an in-memory shard with writes still fanning out",
             );
         }
+        self.forget_groups(key, served.generation);
         if let Err(err) = self.readers().close(key, Some(to)).await {
             tracing::warn!(
                 stream = %key.stream,
@@ -426,6 +435,16 @@ impl EngineMemory {
                 incarnation: 0,
             },
         );
+    }
+
+    /// Drop the consumer-group trackers hydrated from `key`'s group, which
+    /// has stopped: its table goes with it, and a group served again starts
+    /// from the next group's.
+    fn forget_groups(&self, key: &ShardKey, generation: u64) {
+        if key.kind == ShardKind::Stream {
+            self.groups
+                .step_down(&super::groups::any_group_of(key), generation);
+        }
     }
 
     fn readers(&self) -> &ShardReaders {
