@@ -323,6 +323,42 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* Init with the first election done: l leads term 1 with g's ballot grant,
+\* and the third member has not voted, so it may still stand in term 1.
+\* Until a leader exists there is no log, horizon or pledge, so that
+\* election has nothing of this module's to race with.
+BootInit ==
+    \E l, g \in Servers :
+        LET won == [term |-> 1, node |-> l, committed |-> FALSE]
+            v == [s \in Servers |->
+                    IF s = l THEN [won EXCEPT !.committed = TRUE]
+                    ELSE IF s = g THEN won ELSE NoVote]
+        IN /\ l # g
+           /\ role = [s \in Servers |-> IF s = l THEN "leader" ELSE "follower"]
+           /\ vote = v
+           /\ ballot = v
+           /\ jdur = [s \in Servers |-> NoPledge]
+           /\ jpend = [s \in Servers |-> NoPledge]
+           /\ hzd = [s \in Servers |-> NoId]
+           /\ hzp = [s \in Servers |-> NoId]
+           /\ hmode = [s \in Servers |-> FALSE]
+           /\ desig = [s \in Servers |-> Nobody]
+           /\ heard = [s \in Servers |-> Nobody]
+           /\ granted = [s \in Servers |-> {}]
+           /\ log = [s \in Servers |-> IF s = l THEN <<1>> ELSE <<>>]
+           /\ synced = [s \in Servers |-> 0]
+           /\ wrote = [s \in Servers |-> [t \in Servers |-> NoId]]
+           /\ commitIdx = [s \in Servers |-> 0]
+           /\ elected = {[term |-> 1, who |-> l, free |-> FALSE]}
+           /\ committed = {}
+           /\ grants = {[v |-> s, t |-> 1, c |-> l, how |-> "ballot", hm |-> FALSE] : s \in {l, g}}
+           /\ stale = FALSE
+           /\ cutSet = {}
+           /\ cutTerm = 0
+           /\ used = [writes |-> 0, cuts |-> 0, desigs |-> 0]
+
+BootSpec == BootInit /\ [][Next]_vars
+
 ----------------------------------------------------------------------------
 
 TypeOK ==
@@ -392,11 +428,15 @@ NeverPledgedRecovery ==
         /\ e.free
         /\ committed # {}
 
-\* Constraints that keep FelixRaftPledgeHorizonReach.cfg to the shape of its
-\* trace, so the search reaches it within the job limit: nothing is flushed,
-\* the power cuts come after a commit, and no member reaches the last term
-\* before both cuts. A trace found under them is still a behaviour of Spec.
+\* No log fsync. Safe for the pass configurations too: every member here is
+\* relaxed, so `synced` only bounds what a power cut keeps, and with no
+\* flush a cut may take any tail, which covers every cut a flush allows.
 NoFlush == \A s \in Servers : synced[s] = 0
+
+\* With NoFlush, these keep FelixRaftPledgeHorizonReach.cfg to the shape of
+\* its trace, so the search reaches it within the job limit: the power cuts
+\* come after a commit, and no member reaches the last term before both
+\* cuts. A trace found under them is still a behaviour of Spec.
 CutsAfterCommit == used.cuts > 0 => committed # {}
 LastTermAfterCuts == \A s \in Servers : vote[s].term = MaxTerm => used.cuts = MaxPowerCuts
 

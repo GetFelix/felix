@@ -1367,6 +1367,10 @@ weights=(
   "FelixRaftStreamPurgeReformKeepsOwnFloor 4"
   "FelixRaftSwitchCopySource 4"
   "FelixRaftSwitchInFlightFailover 6"
+  # Measured in dispatch 49175278331 (#3825).
+  "FelixRaftPledge 17"
+  "FelixRaftPledgeLiteral 18"
+  "FelixRaftPledgeSkipSave 39"
   "FelixRaftPledgeHorizonIgnoresHorizon 10"
   "FelixRaftPledgeLiteralSkipSave 9"
   "FelixRaftHorizonLeaveOnLaterTerm 7"
