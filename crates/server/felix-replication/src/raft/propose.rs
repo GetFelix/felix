@@ -312,13 +312,18 @@ impl Unstamped {
         }
     }
 
-    fn encode(mut self, at: u64) -> Bytes {
+    fn encode(self, at: u64) -> Bytes {
+        self.stamped(at).encode()
+    }
+
+    /// The command as stamped `at`: a put with a TTL expires that long after.
+    pub(crate) fn stamped(mut self, at: u64) -> CacheCommand {
         if let CacheCommand::Put { expires_at, .. } = &mut self.command
             && self.ttl > 0
         {
             *expires_at = at.saturating_add(self.ttl);
         }
-        self.command.encode()
+        self.command
     }
 }
 

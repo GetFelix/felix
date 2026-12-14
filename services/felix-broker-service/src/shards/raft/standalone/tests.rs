@@ -509,11 +509,13 @@ async fn a_standalone_write_dispatch_opens_the_group() {
     EngineShards::shutdown(&*shards).await;
 }
 
-/// **A conditional write to an in-memory stream is refused before it is
-/// dispatched**, so it never reaches the stream's memory group: on a
-/// standalone broker the dispatch alone would open the group.
+/// **A conditional write, commit or trim to an in-memory stream is refused
+/// before it is dispatched**, so it never reaches the stream's memory group:
+/// on a standalone broker the write dispatch alone would open the group. A
+/// state read is not here: its dispatch opens nothing, so it was refused the
+/// same way before.
 #[tokio::test]
-async fn a_conditional_write_to_an_in_memory_stream_never_reaches_its_group() {
+async fn an_offset_bearing_request_to_an_in_memory_stream_never_reaches_its_group() {
     let (broker, shards, engine) = alone_in_memory(3).await;
     let ctx = crate::serving::quic::handlers::publish::build_publish_context(
         Arc::clone(&broker),
@@ -552,9 +554,22 @@ async fn a_conditional_write_to_an_in_memory_stream_never_reaches_its_group() {
         None,
     )
     .await;
+    let trimmed = crate::serving::commit_ops::trim_at(
+        &broker,
+        &ctx,
+        "t1",
+        "ns",
+        "scratch",
+        0,
+        1,
+        0,
+        bytes::Bytes::new(),
+    )
+    .await;
     for (what, refused) in [
         ("conditional publish", format!("{published:?}")),
         ("commit", format!("{committed:?}")),
+        ("trim", format!("{:?}", trimmed.map(|_| ()))),
     ] {
         assert!(
             refused.contains("InvalidRequest") && refused.contains("Fatal"),

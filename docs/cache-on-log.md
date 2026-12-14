@@ -108,7 +108,7 @@ leader writes a delete for each entry whose TTL has passed
 replicated like one. That delete is what tells a watch the entry is gone, and
 lets compaction drop it. It checks the expiry again where it is staged, after
 any write to the key that is staged but not yet applied has applied, so a put
-that refreshed the key after it was found due keeps its value. An in-memory cache still expires lazily only.
+that refreshed the key after it was found due keeps its value. A cache on a broker without a disk is a memory group, which deletes each value when it expires (`docs/per-shard-raft.md`, "A cache without a disk").
 
 The leader's expiry pass runs once a second and writes at most 1024 deletes per
 shard per pass, so under a mass expiry the deletes lag the TTLs by as many
@@ -225,8 +225,8 @@ version it had before, and seeing the same version twice means nothing was
 written in between. Offsets alone would not survive compaction, which copies a
 live value to a new offset, so a copy carries the original version in its
 record (version `2` above) and replay keeps it. A record of version `1` is its
-own offset's version. The in-memory cache keeps one counter for the whole
-store instead.
+own offset's version. A cache on a broker without a disk numbers its writes in
+its memory group and offsets the number by the time the group opened.
 
 **The check and the write are one step.** The condition is checked where the
 write is staged, under the shard lock that claims its offset. That alone is not

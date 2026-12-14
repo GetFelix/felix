@@ -2462,7 +2462,26 @@ impl felix_broker::EngineLogs for RaftShards {
             // assignments; a standalone broker's have only this to go by.
             if self.alone.load(Ordering::Acquire) {
                 self.memory
-                    .close_through(tenant_id, namespace, stream, through)
+                    .close_through(tenant_id, namespace, stream, ShardKind::Stream, through)
+                    .await;
+            }
+        })
+    }
+
+    fn close_cache_through<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        namespace: &'a str,
+        cache: &'a str,
+        through: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            // As for a stream: a standalone broker's logless caches are
+            // memory groups, closed here before a later incarnation's
+            // writes could reach the old group.
+            if self.alone.load(Ordering::Acquire) {
+                self.memory
+                    .close_through(tenant_id, namespace, cache, ShardKind::Cache, through)
                     .await;
             }
         })

@@ -15,7 +15,7 @@ async fn control_loop_cache_put_best_effort_closed_reports_error() -> Result<()>
             felix_broker::CacheMetadata::default(),
         )
         .await?;
-    let publish_ctx = build_publish_context(Arc::clone(&broker)).await;
+    let publish_ctx = build_cache_context(Arc::clone(&broker)).await;
     let auth = auth_fixture("t1", default_perms());
     let (server_config, cert) = build_server_config()?;
     let server = QuicServer::bind(
@@ -101,7 +101,7 @@ async fn control_loop_cache_put_missing_scope_with_request_id_continues() -> Res
         }))),
         Ok(None),
     ];
-    let (result, messages) = run_control_loop_with_frames(
+    let (result, messages) = run_cache_control_loop(
         broker,
         Arc::clone(&auth.auth),
         frames,
@@ -133,7 +133,7 @@ async fn control_loop_cache_get_missing_scope_with_request_id_continues() -> Res
         }))),
         Ok(None),
     ];
-    let (result, messages) = run_control_loop_with_frames(
+    let (result, messages) = run_cache_control_loop(
         broker,
         Arc::clone(&auth.auth),
         frames,
@@ -179,7 +179,7 @@ async fn control_loop_cache_put_records_timing_and_ack() -> Result<()> {
         }))),
         Ok(None),
     ];
-    let (result, messages) = run_control_loop_with_frames(
+    let (result, messages) = run_cache_control_loop(
         broker,
         Arc::clone(&auth.auth),
         frames,
@@ -207,7 +207,7 @@ async fn control_loop_cache_put_best_effort_full_and_closed() -> Result<()> {
             felix_broker::CacheMetadata::default(),
         )
         .await?;
-    let publish_ctx = build_publish_context(Arc::clone(&broker)).await;
+    let publish_ctx = build_cache_context(Arc::clone(&broker)).await;
     let auth = auth_fixture("t1", default_perms());
     let (server_config, cert) = build_server_config()?;
     let server = QuicServer::bind(
@@ -291,7 +291,7 @@ async fn control_loop_cache_put_best_effort_full_and_closed() -> Result<()> {
         connection_clone,
         BrokerConfig::default(),
         Arc::clone(&auth.auth),
-        build_publish_context(Arc::clone(&broker)).await,
+        build_cache_context(Arc::clone(&broker)).await,
         HashMap::default(),
         String::new(),
         closed_tx,
@@ -329,7 +329,7 @@ async fn control_loop_cache_get_records_lookup_timing() -> Result<()> {
             felix_broker::CacheMetadata::default(),
         )
         .await?;
-    let publish_ctx = build_publish_context(Arc::clone(&broker)).await;
+    let publish_ctx = build_cache_context(Arc::clone(&broker)).await;
     let auth = auth_fixture("t1", default_perms());
     let (server_config, cert) = build_server_config()?;
     let server = QuicServer::bind(
@@ -416,7 +416,7 @@ async fn control_loop_cache_timings_recorded() -> Result<()> {
             felix_broker::CacheMetadata::default(),
         )
         .await?;
-    let publish_ctx = build_publish_context(Arc::clone(&broker)).await;
+    let publish_ctx = build_cache_context(Arc::clone(&broker)).await;
     let auth = auth_fixture("t1", default_perms());
     let (server_config, cert) = build_server_config()?;
     let server = QuicServer::bind(
@@ -543,7 +543,7 @@ async fn control_loop_cache_get_missing_no_request_id_returns_true() -> Result<(
         connection,
         BrokerConfig::default(),
         Arc::clone(&auth.auth),
-        build_publish_context(Arc::new(Broker::new(EphemeralCache::new().into()))).await,
+        build_cache_context(Arc::new(Broker::new(EphemeralCache::new().into()))).await,
         HashMap::default(),
         String::new(),
         out_ack_tx,
@@ -614,7 +614,7 @@ async fn control_loop_cache_put_missing_no_request_id_returns_true() -> Result<(
         connection,
         BrokerConfig::default(),
         Arc::clone(&auth.auth),
-        build_publish_context(Arc::new(Broker::new(EphemeralCache::new().into()))).await,
+        build_cache_context(Arc::new(Broker::new(EphemeralCache::new().into()))).await,
         HashMap::default(),
         String::new(),
         out_ack_tx,
@@ -675,7 +675,7 @@ async fn control_loop_refuses_a_retained_watch_with_an_offset() -> Result<()> {
             subscription_id: None,
         }))),
     ];
-    let (_, messages) = run_control_loop_with_frames(
+    let (_, messages) = run_cache_control_loop(
         broker,
         Arc::clone(&auth.auth),
         frames,
@@ -733,7 +733,7 @@ async fn control_loop_refuses_a_watch_with_an_ambiguous_filter() -> Result<()> {
         Ok(Some(frame_from_message(watch(Some("k"), Some("k"))))),
         Ok(Some(frame_from_message(watch(None, None)))),
     ];
-    let (_, messages) = run_control_loop_with_frames(
+    let (_, messages) = run_cache_control_loop(
         broker,
         Arc::clone(&auth.auth),
         frames,
@@ -782,7 +782,7 @@ async fn control_loop_group_poll_with_an_oversized_consumer_is_refused() -> Resu
         poll(String::new(), 2),
         Ok(None),
     ];
-    let (result, messages) = run_control_loop_with_frames(
+    let (result, messages) = run_cache_control_loop(
         broker,
         Arc::clone(&auth.auth),
         frames,
@@ -822,25 +822,30 @@ async fn control_loop_serves_conditional_cache_writes() -> Result<()> {
             felix_broker::CacheMetadata::default(),
         )
         .await?;
-    // Versions start from the broker's start time, so learn where they are.
-    broker
-        .cache()
-        .put(
-            "t1",
-            "default",
-            "leases",
-            0,
-            "probe",
-            Bytes::from_static(b"p"),
-            None,
-        )
-        .await?;
-    let first = broker
-        .cache()
-        .get_versioned("t1", "default", "leases", 0, "probe")
-        .await?
+    // Versions start from the memory group's open time, so learn where they
+    // are.
+    let publish_ctx = build_cache_context(Arc::clone(&broker)).await;
+    let probe = crate::serving::cache_routing::apply_cache_request(
+        (&publish_ctx.engine, publish_ctx.quorum_timeout),
+        None,
+        None,
+        &Default::default(),
+        "t1",
+        "default",
+        "leases",
+        "probe",
+        crate::serving::forward::CacheRequest::PutIf {
+            value: Bytes::from_static(b"p"),
+            ttl_ms: 0,
+            condition: felix_storage::CacheCondition::Absent,
+        },
+        None,
+    )
+    .await?;
+    let first = probe
+        .outcome
+        .and_then(|outcome| outcome.version)
         .expect("probe written")
-        .version
         + 1;
     let auth = auth_fixture("t1", default_perms());
     let put_if = |request_id| {
@@ -882,11 +887,12 @@ async fn control_loop_serves_conditional_cache_writes() -> Result<()> {
         delete_if(first, 5),
         Ok(None),
     ];
-    let (result, messages) = run_control_loop_with_frames(
+    let (result, messages) = run_control_loop_on(
         Arc::clone(&broker),
         Arc::clone(&auth.auth),
         frames,
         BrokerConfig::default(),
+        publish_ctx,
     )
     .await?;
     assert!(result);

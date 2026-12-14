@@ -18,6 +18,7 @@ use crate::engine::{CommitError, Written};
 
 mod cache;
 
+pub(crate) use cache::{ANONYMOUS, command as cache_command, reply as cache_reply};
 pub use cache::{
     CacheCondition, CacheOp, CacheReplay, CacheReplayed, CacheReply, CacheWatchPoint,
     ProducerRequest,

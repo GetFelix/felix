@@ -11,7 +11,7 @@ use crate::raft::cache::{Answer, CacheCommand, Condition, Request};
 
 /// The top bit marks the producer ids this crate takes for writes that came
 /// with none, so a client's id can never collide with one.
-const ANONYMOUS: u64 = 1 << 63;
+pub(crate) const ANONYMOUS: u64 = 1 << 63;
 
 /// Where a cache watch joins a Raft cache shard's member. See
 /// [`RaftShard::cache_watch_point`].
@@ -239,7 +239,7 @@ impl RaftShard {
     }
 }
 
-fn command(op: CacheOp, request: Request) -> (CacheCommand, u64) {
+pub(crate) fn command(op: CacheOp, request: Request) -> (CacheCommand, u64) {
     match op {
         CacheOp::Put {
             key,
@@ -285,7 +285,7 @@ fn command(op: CacheOp, request: Request) -> (CacheCommand, u64) {
     }
 }
 
-fn reply(answer: Answer) -> CacheReply {
+pub(crate) fn reply(answer: Answer) -> CacheReply {
     match answer {
         Answer::Written { version } => CacheReply::Written { version },
         Answer::Removed { version } => CacheReply::Removed { version },

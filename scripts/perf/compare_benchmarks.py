@@ -203,7 +203,17 @@ def coefficient_of_variation(values):
 
 def compare_group(key, baseline_runs, candidate_runs, alpha, min_effect_pct, inconclusive_pct):
     rows = []
+    succeeded = [
+        run
+        for run in baseline_runs + candidate_runs
+        if not run.get("parse_error") and run.get("exit_code") in (0, None)
+    ]
     for metric in LATENCY_METRICS + THROUGHPUT_METRICS:
+        # A metric no successful run names is one the cell does not measure (the
+        # cache rows have no delivered throughput). A cell with no successful run
+        # at all still shows every metric as insufficient data.
+        if succeeded and not any(metric in (run.get("metrics") or {}) for run in succeeded):
+            continue
         base_vals = successful_values(baseline_runs, metric)
         cand_vals = successful_values(candidate_runs, metric)
         if not base_vals or not cand_vals:
@@ -268,7 +278,9 @@ def compare_group(key, baseline_runs, candidate_runs, alpha, min_effect_pct, inc
 
 def format_key(key):
     profile, fanout, batch, payload, preset, binary = key
-    return f"{profile}/{preset} fanout={fanout} batch={batch} payload={payload}B"
+    # The cache rows have no fanout.
+    fanout_part = "" if fanout is None else f" fanout={fanout}"
+    return f"{profile}/{preset}{fanout_part} batch={batch} payload={payload}B"
 
 
 def _p(value):
@@ -323,7 +335,10 @@ def render_markdown(all_rows, alpha, min_effect_pct, inconclusive_pct):
             "regression": ":warning:",
             "inconclusive": ":grey_question: inconclusive",
         }.get(row["status"], ":white_check_mark:")
-        unit = "us" if row["metric"] in LATENCY_METRICS else "msg/s"
+        if row["metric"] in LATENCY_METRICS:
+            unit = "us"
+        else:
+            unit = "op/s" if str(row["key"][4] or "").startswith("cache-") else "msg/s"
         lines.append(
             f"| {cfg} | {row['metric']} | {row['baseline_median']:.1f} {unit} | "
             f"{row['candidate_median']:.1f} {unit} | {row['pct_change']:+.1f}% | "
