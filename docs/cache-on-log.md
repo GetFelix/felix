@@ -225,8 +225,8 @@ version it had before, and seeing the same version twice means nothing was
 written in between. Offsets alone would not survive compaction, which copies a
 live value to a new offset, so a copy carries the original version in its
 record (version `2` above) and replay keeps it. A record of version `1` is its
-own offset's version. A cache on a broker without a disk takes its versions
-from its memory group's log, offset by the time the group opened.
+own offset's version. A cache on a broker without a disk numbers its writes in
+its memory group and offsets the number by the time the group opened.
 
 **The check and the write are one step.** The condition is checked where the
 write is staged, under the shard lock that claims its offset. That alone is not

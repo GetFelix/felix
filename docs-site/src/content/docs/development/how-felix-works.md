@@ -484,8 +484,9 @@ Counters go to a separate `CounterStore`.
   `CounterStore` under `counters/`. Watches, resume by offset and replication
   need this log.
 - Without it, each cache runs as a memory group: a single-voter Raft group
-  over a log in memory, holding the same cache state machine a cache group on
-  a disk folds. Counters are not offered. A read never returns an expired
+  in memory, holding the same cache state machine a cache group on a disk
+  folds. Its writes are applied straight to that state, since nothing reads
+  them back from a log. Counters are not offered. A read never returns an expired
   value, the group deletes each value when it expires, and there is no entry
   limit.
 

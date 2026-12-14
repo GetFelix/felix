@@ -1,24 +1,24 @@
 //! A memory group that runs a cache shard: the logless cache of a broker
-//! without a disk. Each write is stamped, appended and applied to a
-//! [`CacheState`] in one step under the state's lock, so the log's order is
-//! the state's order and a write is answered from its own apply. Versions
-//! and expiry follow the same rules as a cache group on a disk
-//! (`docs/per-shard-raft.md`, "Cache and counters").
+//! without a disk. Each write is stamped, given the next index and applied
+//! to a [`CacheState`] in one step under the state's lock, and is answered
+//! from its own apply. Nothing reads a cache's entries back (no follower,
+//! snapshot, watch or restart), so they are not kept in the group's log:
+//! the index and the state are the whole record. Versions and expiry follow
+//! the same rules as a cache group on a disk (`docs/per-shard-raft.md`,
+//! "A cache without a disk").
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use felix_storage::raft_log::memory::MemLog;
 use tokio_util::sync::CancellationToken;
 
-use super::{MemoryGroup, not_appended, payload};
+use super::{MemoryGroup, not_appended};
 use crate::engine::CommitError;
 use crate::raft::cache::{Answer, Bound, CacheCommand, CacheState, Read, Request, stamp};
 use crate::raft::engine::{ANONYMOUS, CacheOp, CacheReply, cache_command, cache_reply};
-use crate::raft::propose::{Clock, Record, Unstamped};
-use crate::raft::types::ShardTypes;
+use crate::raft::propose::{Clock, Unstamped};
 
 /// Expiry deletes written in one step, so a mass expiry does not hold the
 /// state's lock for long.
@@ -31,7 +31,7 @@ const EXPIRE_RETRY: Duration = Duration::from_secs(1);
 pub(super) struct MemoryCache {
     held: parking_lot::RwLock<Held>,
     clock: Clock,
-    /// Added to each entry's index to give the version a put writes. Taken
+    /// Added to each write's index to give the version a put writes. Taken
     /// from the wall clock at open, so a version handed out before a
     /// restart, or by a group this one replaced, names no value written
     /// here unless that group averaged more than a write a microsecond.
@@ -57,6 +57,8 @@ struct Held {
     /// The last sequence a write took. Each write's floor is its own
     /// sequence, so the state keeps one answer in all.
     sequence: u64,
+    /// The last index a write took, expiries included.
+    index: u64,
 }
 
 impl MemoryCache {
@@ -66,6 +68,7 @@ impl MemoryCache {
             held: parking_lot::RwLock::new(Held {
                 state: CacheState::default().bounded(Bound::UNBOUNDED),
                 sequence: 0,
+                index: 0,
             }),
             clock,
             base,
@@ -79,47 +82,25 @@ impl MemoryCache {
         self.stop.cancel();
     }
 
-    /// Stamp `commands`, append them to `log` and apply each, under one hold
-    /// of the lock. Returns what each answered.
-    fn commit(
-        &self,
-        log: &MemLog<ShardTypes>,
-        held: &mut Held,
-        commands: Vec<Unstamped>,
-    ) -> Result<Vec<Option<Answer>>, CommitError> {
+    /// Stamp `commands`, give each the next index and apply it, under the
+    /// caller's hold of the lock. Returns what each answered.
+    fn commit(&self, held: &mut Held, commands: Vec<Unstamped>) -> Vec<Option<Answer>> {
         let at = stamp((self.clock)(), held.state.time());
-        let commands: Vec<CacheCommand> = commands
+        commands
             .into_iter()
-            .map(|command| command.stamped(at))
-            .collect();
-        let count = commands.len() as u64;
-        let payloads = commands.iter().map(|command| {
-            payload(Record {
-                timestamp_micros: at,
-                payload: command.encode(),
-                headers: None,
-            })
-        });
-        let last = log
-            .append_direct(payloads)
-            .map_err(|_| not_appended("the memory group's log is not held for its writes"))?
-            .index;
-        let first = self.base + last + 1 - count;
-        let answers = commands
-            .iter()
-            .zip(first..)
-            .map(|(command, index)| {
-                if let CacheCommand::Put { expires_at, .. } = command
+            .map(|command| {
+                let command = command.stamped(at);
+                if let CacheCommand::Put { expires_at, .. } = &command
                     && *expires_at != 0
                     && *expires_at < self.next_wake.load(Ordering::Acquire)
                 {
                     self.next_wake.store(*expires_at, Ordering::Release);
                     self.wake.notify_one();
                 }
-                held.state.apply(index, at, command)
+                held.index += 1;
+                held.state.apply(self.base + held.index, at, &command)
             })
-            .collect();
-        Ok(answers)
+            .collect()
     }
 }
 
@@ -150,7 +131,7 @@ impl MemoryGroup {
             };
             let (command, ttl) = cache_command(op, request);
             cache
-                .commit(&self.log, &mut held, vec![Unstamped { command, ttl }])?
+                .commit(&mut held, vec![Unstamped { command, ttl }])
                 .pop()
                 .flatten()
         };
@@ -178,13 +159,12 @@ impl MemoryGroup {
                         version,
                     };
                     cache.commit(
-                        &self.log,
                         &mut held,
                         vec![Unstamped {
                             command: expire,
                             ttl: 0,
                         }],
-                    )?;
+                    );
                     None
                 }
                 Read::Value { value, version } => {
@@ -199,7 +179,7 @@ impl MemoryGroup {
                         version: Some(version),
                     };
                     let (command, ttl) = cache_command(delete, request);
-                    cache.commit(&self.log, &mut held, vec![Unstamped { command, ttl }])?;
+                    cache.commit(&mut held, vec![Unstamped { command, ttl }]);
                     Some(value)
                 }
             }
@@ -225,13 +205,12 @@ impl MemoryGroup {
                     version,
                 };
                 cache.commit(
-                    &self.log,
                     &mut held,
                     vec![Unstamped {
                         command: expire,
                         ttl: 0,
                     }],
-                )?;
+                );
                 Ok(None)
             }
         }
@@ -284,9 +263,7 @@ impl MemoryGroup {
                     ttl: 0,
                 })
                 .collect();
-            if cache.commit(&self.log, &mut held, expires).is_err() {
-                return Some(EXPIRE_RETRY);
-            }
+            cache.commit(&mut held, expires);
         }
         let next = held.state.next_expiry();
         cache

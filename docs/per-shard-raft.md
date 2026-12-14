@@ -7225,17 +7225,22 @@ broker runs each cache as a memory group of one
 on demand by the first operation on a new cache.
 
 - **The same state machine.** The group holds a `CacheState`. A write is
-  stamped by the leader's rule, appended with `append_direct` and applied,
-  all under the state's lock, so the log's order is the state's order and
-  the write is answered from its own apply. A plain delete reads the value
-  and deletes that version in the same step, so it needs no rounds.
+  stamped by the leader's rule, given the next index and applied, all
+  under the state's lock, and is answered from its own apply. A plain
+  delete reads the value and deletes that version in the same step, so it
+  needs no rounds.
+- **No entries in the log.** Nothing reads a cache's writes back: the
+  group has no follower, builds no snapshot, serves no watch and is lost
+  on restart. So they are not appended to its `MemLog`, which would only
+  copy each value under the lock. The group's log holds just the entries
+  that formed it.
 - **Admitted like any memory group.** A write checks the lease, the
   generation and the close at admission and the lease again at its answer.
   A read checks the lease. On a standalone broker the lease always holds.
 - **Expiry.** A read that finds a value only the clock says has lapsed
   writes the expire first, as a leader does. A task deletes each value
   when `next_expiry` says it is due, and a put that expires sooner wakes it.
-- **Versions** are the entry's index plus the group's open time in
+- **Versions** are the write's index plus the group's open time in
   microseconds. A version from before a restart, or from the group of a
   deleted cache, names nothing written here unless the old group averaged
   more than a write a microsecond.

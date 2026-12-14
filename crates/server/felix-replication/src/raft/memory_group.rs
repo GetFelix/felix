@@ -43,8 +43,8 @@ use felix_storage::raft_log::memory::MemLog;
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::entry::RaftPayload;
 use openraft::storage::RaftLogStorage;
-use openraft::type_config::alias::PayloadOf;
-use openraft::{Config, Raft, ServerState, SnapshotPolicy};
+use openraft::type_config::alias::{PayloadOf, WatchReceiverOf};
+use openraft::{Config, Raft, RaftMetrics, ServerState, SnapshotPolicy};
 
 use super::propose::{Clock, Record};
 use super::runtime::OpenError;
@@ -89,6 +89,9 @@ pub(crate) struct MemoryGroup {
     /// write must carry. Never the Raft term.
     generation: AtomicU64,
     raft: Raft<ShardTypes, MemoryMachine>,
+    /// openraft's metrics, kept rather than cloned from `raft` at each
+    /// admission: a clone and its drop are atomics every writer shares.
+    metrics: WatchReceiverOf<ShardTypes, RaftMetrics<ShardTypes>>,
     /// Held for direct writes once the group is open.
     log: MemLog<ShardTypes>,
     #[cfg(test)]
@@ -180,6 +183,7 @@ impl MemoryGroup {
         Ok(Self {
             id,
             generation: AtomicU64::new(generation),
+            metrics: raft.metrics(),
             raft,
             log,
             #[cfg(test)]
@@ -381,8 +385,7 @@ impl MemoryGroup {
     }
 
     fn leads(&self) -> bool {
-        let metrics = self.raft.metrics();
-        let metrics = metrics.borrow_watched();
+        let metrics = self.metrics.borrow_watched();
         metrics.state == ServerState::Leader && metrics.running_state.is_ok()
     }
 }

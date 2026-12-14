@@ -64,7 +64,13 @@ impl Producer {
     pub(super) fn raise(&mut self, floor: u64) {
         if floor > self.floor {
             self.floor = floor;
-            self.answers = self.answers.split_off(&floor);
+            // Most writes drop one answer or none: popping them keeps the
+            // map's node, where a split would build a new one each time.
+            while let Some(answer) = self.answers.first_entry()
+                && *answer.key() < floor
+            {
+                answer.remove();
+            }
         }
     }
 }
@@ -366,13 +372,6 @@ impl CacheState {
         self.swept = stamp;
     }
 
-    /// The bytes of `key`'s value, if it has one unexpired at `at`.
-    fn live_size(&self, key: &str, at: u64) -> u64 {
-        self.entry(key)
-            .filter(|entry| entry.live(at))
-            .map_or(0, |entry| size::entry(key, entry.value.len()))
-    }
-
     fn write(&mut self, index: u64, stamp: u64, command: &CacheCommand) -> Answer {
         match command {
             CacheCommand::Add { key, delta, .. } => {
@@ -394,7 +393,14 @@ impl CacheState {
                 cond,
                 ..
             } => {
-                let here = self.live_version(key, stamp);
+                // One lookup for both: on a large cache each walk of the map
+                // is a run of cache misses, and the write lock is held.
+                let (here, shrinks) = self
+                    .entry(key)
+                    .filter(|entry| entry.live(stamp))
+                    .map_or((None, 0), |entry| {
+                        (Some(entry.version), size::entry(key, entry.value.len()))
+                    });
                 let holds = match cond {
                     Condition::None => true,
                     Condition::Absent => here.is_none(),
@@ -403,7 +409,6 @@ impl CacheState {
                 if !holds {
                     return Answer::Refused { version: here };
                 }
-                let shrinks = self.live_size(key, stamp);
                 if self.full(stamp, size::entry(key, value.len()), shrinks) {
                     return Answer::Full;
                 }
@@ -451,16 +456,22 @@ impl CacheState {
 
     /// Set `key` to `entry`, replacing any value it had, in one lookup.
     fn put(&mut self, key: &str, entry: Entry) {
-        if let Some(old) = self.entry(key) {
-            let (cost, at) = (size::entry(key, old.value.len()), old.expires_at);
-            self.account(cost, at, false);
-        }
         self.account(size::entry(key, entry.value.len()), entry.expires_at, true);
-        if let Some(layered) = &mut self.layered {
-            return layered.put(key, entry);
+        if self.layered.is_some() {
+            if let Some(old) = self.entry(key) {
+                let (cost, at) = (size::entry(key, old.value.len()), old.expires_at);
+                self.account(cost, at, false);
+            }
+            if let Some(layered) = &mut self.layered {
+                layered.put(key, entry);
+            }
+            return;
         }
         let expires_at = entry.expires_at;
         let old = self.tables.entries.insert(key.to_owned(), entry);
+        if let Some(old) = &old {
+            self.account(size::entry(key, old.value.len()), old.expires_at, false);
+        }
         let old = old.map_or(0, |old| old.expires_at);
         if old != expires_at {
             let expiring = &mut self.tables.expiring;
@@ -485,16 +496,21 @@ impl CacheState {
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some(old) = self.entry(key) {
-            let (cost, at) = (size::entry(key, old.value.len()), old.expires_at);
-            self.account(cost, at, false);
+        if self.layered.is_some() {
+            if let Some(old) = self.entry(key) {
+                let (cost, at) = (size::entry(key, old.value.len()), old.expires_at);
+                self.account(cost, at, false);
+            }
+            if let Some(layered) = &mut self.layered {
+                layered.remove(key);
+            }
+            return;
         }
-        if let Some(layered) = &mut self.layered {
-            return layered.remove(key);
-        }
-        if let Some(entry) = self.tables.entries.remove(key)
-            && entry.expires_at != 0
-        {
+        let Some(entry) = self.tables.entries.remove(key) else {
+            return;
+        };
+        self.account(size::entry(key, entry.value.len()), entry.expires_at, false);
+        if entry.expires_at != 0 {
             self.tables
                 .expiring
                 .remove(&(entry.expires_at, key.to_string()));
