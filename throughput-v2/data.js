@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797259307505,
+  "lastUpdate": 1797265350939,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85904,6 +85904,58 @@ window.BENCHMARK_DATA = {
             "range": "113886.36",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1249486.42\nmean: 1208613.05\nstdev: 113886.36\ncv: 9.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6519c3a84fd47f1f07c7e6098bb55ff1692802e7",
+          "message": "build(deps): bump the cargo-minor-and-patch group across 1 directory with 5 updates (#3840)\n\nBumps the cargo-minor-and-patch group with 5 updates in the / directory:\n\n| Package | From | To |\n| --- | --- | --- |\n| [io-uring](https://github.com/tokio-rs/io-uring) | `0.7.16` | `0.7.17` |\n| [rcgen](https://github.com/rustls/rcgen) | `0.14.10` | `0.14.11` |\n| [rustls](https://github.com/rustls/rustls) | `0.23.46` | `0.23.48` |\n| [memchr](https://github.com/BurntSushi/memchr) | `2.8.3` | `2.8.4` |\n| [sha2](https://github.com/RustCrypto/hashes) | `0.11.1` | `0.11.3` |\n\n\n\nUpdates `io-uring` from 0.7.16 to 0.7.17\n- [Commits](https://github.com/tokio-rs/io-uring/compare/v0.7.16...v0.7.17)\n\nUpdates `rcgen` from 0.14.10 to 0.14.11\n- [Release notes](https://github.com/rustls/rcgen/releases)\n- [Commits](https://github.com/rustls/rcgen/compare/v0.14.10...v0.14.11)\n\nUpdates `rustls` from 0.23.46 to 0.23.48\n- [Release notes](https://github.com/rustls/rustls/releases)\n- [Changelog](https://github.com/rustls/rustls/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/rustls/rustls/compare/v/0.23.46...v/0.23.48)\n\nUpdates `memchr` from 2.8.3 to 2.8.4\n- [Commits](https://github.com/BurntSushi/memchr/compare/2.8.3...2.8.4)\n\nUpdates `sha2` from 0.11.1 to 0.11.3\n- [Commits](https://github.com/RustCrypto/hashes/compare/sha2-v0.11.1...sha2-v0.11.3)\n\n---\nupdated-dependencies:\n- dependency-name: io-uring\n  dependency-version: 0.7.17\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: memchr\n  dependency-version: 2.8.4\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: rcgen\n  dependency-version: 0.14.11\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: rustls\n  dependency-version: 0.23.48\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: sha2\n  dependency-version: 0.11.3\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-14T08:13:16-08:00",
+          "tree_id": "bab3e86843594f3b2b5c9166cc021029b97ba163",
+          "url": "https://github.com/GetFelix/felix/commit/6519c3a84fd47f1f07c7e6098bb55ff1692802e7"
+        },
+        "date": 1797265350229,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 562272.45,
+            "range": "19788.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 562272.45\nmean: 560106.17\nstdev: 19788.64\ncv: 3.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 562272.45,
+            "range": "19788.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 562272.45\nmean: 560106.17\nstdev: 19788.64\ncv: 3.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 131545.29,
+            "range": "5202.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 131545.29\nmean: 128965.98\nstdev: 5202.11\ncv: 4.03%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1315452.9,
+            "range": "52021.12",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1315452.90\nmean: 1289659.80\nstdev: 52021.12\ncv: 4.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
