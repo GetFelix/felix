@@ -1468,7 +1468,7 @@ fn a_start_removes_the_retired_copy_trust_files_unread() {
 #[cfg(feature = "raft")]
 #[test]
 fn a_start_on_a_hybrid_root_keeps_the_copy_trust_files() {
-    for store in ["", "caches", "groups", "dead-letters", "counters"] {
+    for store in ["", "caches", "counters"] {
         let dir = tempfile::tempdir().expect("tempdir");
         let shard = dir.path().join(store).join("t_ns_s_0");
         std::fs::create_dir_all(&shard).expect("shard");

@@ -1,9 +1,9 @@
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use super::*;
 use crate::api::readiness::HealthProbe;
 use crate::store::StoreConfig;
-use crate::store::memory::InMemoryStore;
 
 /// A store that is up but holds nothing the group holds -- a member whose
 /// volume was replaced and has not caught up.
@@ -19,7 +19,7 @@ impl HealthProbe for NeverReady {
 }
 
 fn state_with(probe: Arc<dyn HealthProbe>) -> AppState {
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: crate::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(crate::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS),
     });

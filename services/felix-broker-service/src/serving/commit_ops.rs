@@ -1,25 +1,20 @@
 //! Serving an atomic commit, a conditional publish, a head trim, and reads of
 //! the state commits write.
 //!
-//! Each is a write to one stream shard's log, so it takes the same gates a
-//! publish does: the shard dispatched here, a place in its write fence, and on
-//! a `Quorum` stream a majority before the answer. There is no forwarding: a
-//! broker that does not lead the shard answers `not_leader`, and the client
-//! goes to the one that does. See `docs/atomic-commit.md`.
-
-use std::future::Future;
+//! Each goes to one durable stream shard's Raft group, at the term routing
+//! answered: a write is proposed to the group's leader, a read confirms the
+//! term first. There is no forwarding: a broker that does not lead the shard
+//! answers `not_leader`, and the client goes to the one that does. An
+//! in-memory stream takes none of them. See `docs/atomic-commit.md`.
 
 use bytes::Bytes;
-use felix_broker::{
-    Broker, BrokerError, PublishOutcome, StateOp, StateRead, StreamHandle, TrimFailed, TrimOutcome,
-};
+use felix_broker::{Broker, BrokerError, StateOp, StateRead, TrimFailed, TrimOutcome};
 use felix_replication::engine::CommitError;
 use felix_wire::StateChange;
 
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;
-use crate::shards::lifecycle::fence;
-use crate::shards::routing::{Dispatch, RaftRefusal, dispatch, dispatch_write};
+use crate::shards::routing::{Dispatch, RaftRefusal, Reason, dispatch, dispatch_write};
 use crate::shards::{ShardKey, ShardKind};
 
 /// Why a write was not made.
@@ -87,36 +82,26 @@ pub(crate) async fn commit(
         Some(entity_key),
         shard,
     )?;
-    let ops = changes.into_iter().map(state_op).collect();
-    if publish_ctx.engine.on_raft(&key) {
-        return commit_on_raft(
-            broker,
-            publish_ctx,
-            &key,
-            event,
-            ops,
-            publisher.cloned(),
-            expected_offset,
-        )
-        .await;
-    }
-    leader_write(
+    refuse_in_memory(
         broker,
         publish_ctx,
         &key,
-        "commit not served",
-        "commits",
         BrokerError::CommitNeedsDurableStream,
-        |handle| async move {
-            broker
-                .commit_to_handle_at(&handle, event, ops, expected_offset, publisher)
-                .await
-        },
+    )?;
+    let ops = changes.into_iter().map(state_op).collect();
+    commit_on_raft(
+        broker,
+        publish_ctx,
+        &key,
+        event,
+        ops,
+        publisher.cloned(),
+        expected_offset,
     )
     .await
 }
 
-/// [`commit`] on a shard a Raft group runs here. The commit is one entry,
+/// [`commit`] on the shard's Raft group. The commit is one entry,
 /// so every member applies its event and its state updates at one index.
 /// With `expected_offset`, the leader's log decides the condition at the
 /// entry's final index, as for a conditional publish, so a refusal is known
@@ -200,35 +185,24 @@ pub(crate) async fn publish_at(
         crate::serving::quic::handlers::publish::admit_unqueued(publish_ctx, tenant_id, &payloads)
             .await?;
     let shard = shard_key(publish_ctx, tenant_id, namespace, stream, key, named)?;
-    if publish_ctx.engine.on_raft(&shard) {
-        let publisher = publisher.cloned();
-        return publish_at_on_raft(
-            broker,
-            publish_ctx,
-            &shard,
-            payloads,
-            publisher,
-            expected_offset,
-        )
-        .await;
-    }
-    leader_write(
+    refuse_in_memory(
         broker,
         publish_ctx,
         &shard,
-        "publish not served",
-        "conditional publishes",
         BrokerError::ExpectedOffsetNeedsDurableStream,
-        |handle| async move {
-            broker
-                .publish_batch_at(&handle, &payloads, expected_offset, publisher)
-                .await
-        },
+    )?;
+    publish_at_on_raft(
+        broker,
+        publish_ctx,
+        &shard,
+        payloads,
+        publisher.cloned(),
+        expected_offset,
     )
     .await
 }
 
-/// [`publish_at`] on a shard a Raft group runs here. The leader's log
+/// [`publish_at`] on the shard's Raft group. The leader's log
 /// decides the condition at the entry's final index, so a refusal is known
 /// only at the commit, and it took an offset. See `docs/per-shard-raft.md`,
 /// "Conditional publishes".
@@ -296,31 +270,16 @@ pub(crate) async fn trim_at(
     headers: Bytes,
 ) -> Result<TrimOutcome, NotWritten> {
     let key = shard_key(publish_ctx, tenant_id, namespace, stream, None, Some(shard))?;
-    if publish_ctx.engine.on_raft(&key) {
-        return trim_at_on_raft(broker, publish_ctx, &key, before, expected_offset, headers).await;
-    }
-    let dispatched =
-        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key).await;
-    owned(dispatched, &key)?;
-    let handle = broker
-        .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
-        .await
-        .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
-    fence::enter(publish_ctx.ingress.as_deref(), Some(&key)).map_err(ClientError::from)?;
-    let step = broker
-        .claim_trim(&handle, before, expected_offset, headers)
-        .await
-        // The broker's own text: the handler puts the context in front.
-        .map_err(|err| NotWritten::from_broker(&err, &err.to_string()))?;
-    let trimmed = broker
-        .finish_trim(&handle, step)
-        .await
-        .map_err(|err| NotWritten::from_broker(&err, &err.to_string()))?;
-    fence::answer::<_, anyhow::Error>(publish_ctx.ingress.as_deref(), Some(&key), Ok(trimmed))
-        .map_err(|err| ClientError::from_anyhow(&err).into())
+    refuse_in_memory(
+        broker,
+        publish_ctx,
+        &key,
+        BrokerError::TrimNeedsDurableStream,
+    )?;
+    trim_at_on_raft(broker, publish_ctx, &key, before, expected_offset, headers).await
 }
 
-/// [`trim_at`] on a shard a Raft group runs here. Checked as on the hybrid;
+/// [`trim_at`] on the shard's Raft group. Checked as on the hybrid;
 /// a trim the leader's log refuses at its final index still takes an
 /// offset. See `docs/per-shard-raft.md`, "Head trims".
 async fn trim_at_on_raft(
@@ -383,53 +342,27 @@ fn raft_trim_failed(failed: TrimFailed<CommitError>, expected_offset: u64) -> No
     NotWritten::from_broker(&err, &err.to_string())
 }
 
-/// Make `write` on the shard `key` names, if this broker leads it, and wait for the quorum its stream asks for. Returns
-/// the write's first offset.
-#[allow(clippy::too_many_arguments)]
-async fn leader_write<W, F>(
+/// Refuse an offset-bearing request to an in-memory stream with `refusal`,
+/// before it is dispatched for a write. Its shard is a memory group, which
+/// takes plain publishes only, and on a standalone broker the write dispatch
+/// alone would open the group.
+///
+/// The refusal is final only where this broker serves the shard. A cluster
+/// member that does not answers from routing as for any shard, since its
+/// registration may predate the stream being recreated as durable.
+fn refuse_in_memory(
     broker: &Broker,
     publish_ctx: &PublishContext,
     key: &ShardKey,
-    context: &str,
-    // What the write is, for a shard on Raft that reached the hybrid path.
-    what: &'static str,
-    // The refusal for an in-memory stream, which takes neither write.
-    in_memory: BrokerError,
-    write: W,
-) -> Result<u64, NotWritten>
-where
-    W: FnOnce(StreamHandle) -> F,
-    F: Future<Output = felix_broker::Result<PublishOutcome>>,
-{
-    // Before the dispatch: an in-memory shard's writes go through its
-    // memory group, and this path does not, so it must not reach the
-    // group's shard at all, not even to be refused there.
-    if broker.stream_in_memory(&key.tenant_id, &key.namespace, &key.stream) {
-        return Err(NotWritten::from_broker(&in_memory, &in_memory.to_string()));
+    refusal: BrokerError,
+) -> Result<(), ClientError> {
+    if !broker.stream_in_memory(&key.tenant_id, &key.namespace, &key.stream) {
+        return Ok(());
     }
-    publish_ctx
-        .engine
-        .refuse_on_raft(key, what)
-        .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
-    let dispatched = dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
-    owned(dispatched, key)?;
-    let handle = broker
-        .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
-        .await
-        .map_err(|err| ClientError::from_broker(&err, context))?;
-    fence::enter(publish_ctx.ingress.as_deref(), Some(key)).map_err(ClientError::from)?;
-    let outcome = write(handle.clone())
-        .await
-        .map_err(|err| NotWritten::from_broker(&err, context))?;
-    let Some((offset, _)) = outcome.offsets else {
-        return Err(ClientError::internal("a write reported no offset").into());
-    };
-    publish_ctx
-        .engine
-        .check_acknowledgeable(&handle, publish_ctx.ingress.as_ref().map(|_| key), &outcome)
-        .map_err(|err| ClientError::from_anyhow(&err))?;
-    fence::answer::<_, anyhow::Error>(publish_ctx.ingress.as_deref(), Some(key), Ok(offset))
-        .map_err(|err| ClientError::from_anyhow(&err).into())
+    if let Some(ingress) = publish_ctx.ingress.as_deref() {
+        owned(ingress.dispatch(key), key)?;
+    }
+    Err(ClientError::from_broker(&refusal, refusal.to_string()))
 }
 
 /// Read `key` in the state of the shard `entity_key` routes to, or of
@@ -453,30 +386,20 @@ pub(crate) async fn state_get(
         Some(entity_key),
         named,
     )?;
+    refuse_in_memory(
+        broker,
+        publish_ctx,
+        &shard,
+        BrokerError::CommitNeedsDurableStream,
+    )?;
     let term = owned(
         dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &shard),
         &shard,
     )?;
-    if publish_ctx.engine.on_raft(&shard) {
-        return state_get_on_raft(broker, publish_ctx, &shard, term, key).await;
-    }
-    // The view holds only what the ring holds, which on a `Quorum` stream is
-    // what the committed mark covers, so the answer is never one a failover
-    // takes back.
-    refuse_read_without_lease(publish_ctx)?;
-    let handle = broker
-        .resolve_stream_handle(tenant_id, namespace, stream, shard.shard)
-        .await
-        .map_err(|err| ClientError::from_broker(&err, "state read not served"))?;
-    let read = broker
-        .state_get(&handle, key)
-        .await
-        .map_err(|err| ClientError::from_broker(&err, "state read not served"))?;
-    confirm_read_leader(publish_ctx, &shard).await?;
-    Ok(read)
+    state_get_on_raft(broker, publish_ctx, &shard, term, key).await
 }
 
-/// [`state_get`] on a shard a Raft group runs here. A read-index round
+/// [`state_get`] on the shard's Raft group. A read-index round
 /// confirms the term before the value is taken. The value is then taken only
 /// once the view holds everything committed at that read index, so no reader
 /// has seen an event this read misses the state of.
@@ -487,15 +410,13 @@ async fn state_get_on_raft(
     term: u64,
     key: &str,
 ) -> Result<StateRead, ClientError> {
-    publish_ctx
-        .engine
-        .confirm_raft_read(shard, term)
-        .await
-        .unwrap_or(Err(CommitError::LeadershipLost {
-            what: "read",
-            detail: "the shard is not on Raft here",
-        }))
-        .map_err(|err| ClientError::from_anyhow(&err.into()))?;
+    // No group here yet: nothing was read, so the client retries as for a
+    // shard still opening.
+    let Some(confirmed) = publish_ctx.engine.confirm_raft_read(shard, term).await else {
+        let reason = Reason::NotReady;
+        return Err(ClientError::unavailable(&reason, reason.to_string()));
+    };
+    confirmed.map_err(|err| ClientError::from_anyhow(&err.into()))?;
     let handle = broker
         .resolve_stream_handle(
             &shard.tenant_id,
@@ -513,32 +434,6 @@ async fn state_get_on_raft(
         .state_get(&handle, key)
         .await
         .map_err(|err| ClientError::from_broker(&err, "state read not served"))
-}
-
-/// Refuse a read of shard-local state up front when the lease has lapsed.
-pub(crate) fn refuse_read_without_lease(publish_ctx: &PublishContext) -> Result<(), ClientError> {
-    if publish_ctx
-        .ingress
-        .as_deref()
-        .is_some_and(|ingress| !ingress.lease_valid())
-    {
-        return Err(ClientError::from(fence::Fenced::LeaseLapsed));
-    }
-    Ok(())
-}
-
-/// Confirm, after a read of shard-local state took its value, that this
-/// broker still leads `shard`, by the lease. A deposed leader would answer
-/// from stale state.
-pub(crate) async fn confirm_read_leader(
-    publish_ctx: &PublishContext,
-    shard: &ShardKey,
-) -> Result<(), ClientError> {
-    publish_ctx
-        .engine
-        .confirm_read(shard)
-        .await
-        .map_err(|err| ClientError::from_anyhow(&err))
 }
 
 fn shard_key(

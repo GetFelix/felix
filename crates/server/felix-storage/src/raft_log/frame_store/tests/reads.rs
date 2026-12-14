@@ -212,3 +212,99 @@ async fn a_read_from_the_base_past_the_marker_is_served() {
     assert_eq!(page.records.first().map(|record| record.offset), Some(base));
     assert_eq!(page.next, store.tail_offset_now());
 }
+
+/// **A read steps by the size of what it reads.** It starts with a few
+/// entries, then takes only as many as the rest of its budget holds, up to
+/// 64. Taking 64 batch entries at a time read and decoded megabytes a page
+/// of 1 MiB then dropped.
+#[test]
+fn a_read_takes_as_many_entries_as_its_budget_holds() {
+    use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord};
+    let frame = |records: u32, bytes: usize| {
+        let payload = bytes::Bytes::from(vec![0u8; bytes]);
+        Frame {
+            switched: true,
+            kind: FrameKind::Data { producer: None },
+            index: Index::new(1),
+            generation: 1,
+            base_offset: 0,
+            body: FrameBody::Records(
+                (0..records)
+                    .map(|_| FrameRecord {
+                        timestamp_micros: 0,
+                        payload: payload.clone(),
+                        headers: None,
+                        publisher: None,
+                    })
+                    .collect(),
+            ),
+        }
+    };
+    let mut steps = ReadStep::default();
+    assert_eq!(steps.next(1 << 20), ReadStep::FIRST);
+
+    // Batch entries of 64 records of 1 KiB: a 1 MiB page holds 16.
+    steps.saw(&vec![frame(64, 1024); 8]);
+    assert_eq!(steps.next(1 << 20), 16);
+    assert_eq!(steps.next(100), 1, "always at least one");
+
+    // Entries of one small record: as many as a step takes.
+    let mut small = ReadStep::default();
+    small.saw(&vec![frame(1, 100); 8]);
+    assert_eq!(small.next(1 << 20), ReadStep::MOST);
+}
+
+/// **Pages over batch entries return every record once, in order**, with a
+/// budget that ends pages inside entries and steps sized by the entries.
+#[tokio::test]
+async fn pages_over_batch_entries_return_every_record_once() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 1).await;
+    let mut next = 1u64;
+    for entry in 0..40u64 {
+        let records = (0..16u8)
+            .map(|at| AppendRecord {
+                payload: bytes::Bytes::from(vec![at; 1000]),
+                timestamp_micros: entry,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            })
+            .collect();
+        store
+            .append_batch_for_tests(Index::new(1 + entry), records, 1)
+            .await
+            .expect("batch");
+        next += 16;
+    }
+    store
+        .save_committed(Index::new(40), 1)
+        .await
+        .expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+
+    let mut at = 0;
+    let mut read = Vec::new();
+    while at < next {
+        let page = AppendOnlyLog::read_range(
+            &store,
+            ReadRange {
+                start: at,
+                max_bytes: 5_500,
+            },
+        )
+        .await
+        .expect("read");
+        assert!(!page.records.is_empty(), "a page at {at}");
+        // A page stops at the record that reaches its budget.
+        let before_last: usize = page.records[..page.records.len() - 1]
+            .iter()
+            .map(|record| record.payload.len())
+            .sum();
+        assert!(before_last < 5_500, "{before_last} bytes before the last");
+        read.extend(offsets(&page.records));
+        at = page.next;
+    }
+    assert_eq!(read, (0..next).collect::<Vec<_>>());
+}

@@ -176,6 +176,7 @@ impl PointShard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PointLogs {
     pub(crate) records: u64,
+    // 0.7 manifests carry these; kept so they still parse. Never shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) group_cursors: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -668,8 +669,6 @@ fn render_summary(manifest: &Manifest) -> String {
                 shard.leader.clone(),
                 shard.generation.to_string(),
                 shard.logs.records.to_string(),
-                optional(shard.logs.group_cursors),
-                optional(shard.logs.group_dead_letters),
                 optional(shard.logs.counters),
             ]
         })
@@ -679,15 +678,7 @@ fn render_summary(manifest: &Manifest) -> String {
         manifest.name, manifest.taken_at_millis, manifest.metadata_version
     );
     out.push_str(&table(
-        &[
-            "SHARD",
-            "LEADER",
-            "GENERATION",
-            "RECORDS",
-            "CURSORS",
-            "DEAD_LETTERS",
-            "COUNTERS",
-        ],
+        &["SHARD", "LEADER", "GENERATION", "RECORDS", "COUNTERS"],
         rows,
     ));
     out

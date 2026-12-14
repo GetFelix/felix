@@ -103,14 +103,14 @@ The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
 `Completion::commit` makes the batch durable. On a Raft shard the batch then
 goes to the group through `RaftShard::propose`
-(`raft/engine.rs:153` `propose`), which returns once the leader has written it or, for a
+(`raft/engine.rs:152` `propose`), which returns once the leader has written it or, for a
 `Quorum` write, the commit index has passed it. openraft replicates it to the
 followers, which store it at the leader's offsets.
 
 ### 2. Commit mark
 
 The commit mark is openraft's commit index. `RaftShard::await_commit`
-(`raft/engine.rs:226` `await_commit`) waits on it. A publish to a Raft shard
+(`raft/engine.rs:227` `await_commit`) waits on it. A publish to a Raft shard
 reaches it through the shard's `RaftShard`, which `StreamEngine::raft` looks
 up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 `services/felix-broker-service/src/shards/engine.rs`). Any other shard, in
@@ -120,11 +120,10 @@ wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answe
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:816` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
-- Atomic commits: `serving/commit_ops.rs:429` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:272` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
-`RaftShard::admit_local_ack` (`raft/engine.rs:187` `admit_local_ack`) says the lease holds;
+`RaftShard::admit_local_ack` (`raft/engine.rs:188` `admit_local_ack`) says the lease holds;
 when it refuses, the write waits on the commit index like a `Quorum` write.
 Caches and counters are Raft state machines in the shard's group, so their
 writes wait on the same commit index (`raft/cache.rs`).
@@ -158,7 +157,7 @@ The broker learns of a change through the routing feed, so
 
 ### 5. Read bound
 
-`RaftShard::read_bound` (`raft/engine.rs:286` `read_bound`) gives the highest offset a
+`RaftShard::read_bound` (`raft/engine.rs:287` `read_bound`) gives the highest offset a
 reader may see: the commit index, at every consistency level. The broker
 core's readers take it through `StreamEngine::committed_bound`
 (`services/felix-broker-service/src/shards/engine.rs`), which
@@ -167,8 +166,8 @@ core's readers take it through `StreamEngine::committed_bound`
 reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
-lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:340` `read_bound`,
-`serving/group_ops.rs:283` `confirm_read_leader` and `:437` `confirm_read_leader`, `serving/commit_ops.rs:475` `confirm_read_leader`,
+lease and has no caller left: an in-memory shard's group reads go through its
+memory group. Callers: `serving/kafka.rs:340` `read_bound`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
@@ -1144,7 +1143,7 @@ skip the record the way they skip a generation-start record.
 
 **Performance.** The skip is one check of the record's mark, made on records
 already decoded for the read. That check sits at several read sites:
-`crates/server/felix-broker/src/durable.rs:772` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:389` `is_data`,
+`crates/server/felix-broker/src/durable.rs:772` `is_data`, `crates/server/felix-broker/src/queue/raft.rs:480` `is_data`,
 and in the Kafka layer at `felix-kafka/src/records.rs:44` `is_data` and
 `api/list_offsets.rs:139` `is_data`. One predicate on `RecordMark` (in
 `crates/server/felix-storage/src/log.rs`) replaces those checks, so a new kind
@@ -1299,7 +1298,7 @@ different points after a failover.
    does not use it: the read bound is the commit index, and a state read
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard
-   (`shards/engine/local.rs:115` `committed_bound`, `:135` `confirm_read`,
+   (`shards/engine/local.rs:105` `committed_bound`,
    `serving/forward/owner.rs` `check_ownership`).
 2. **One delivery rule.** Readers receive only committed records, on
    `Leader` streams as well as `Quorum` ones, through every read path. A

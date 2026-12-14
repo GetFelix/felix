@@ -30,9 +30,7 @@ use felix_controlplane_service::auth::oidc::UpstreamOidcValidator;
 use felix_controlplane_service::auth::principal::principal_id;
 use felix_controlplane_service::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use felix_controlplane_service::model::Tenant;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneStore, StoreConfig, memory::InMemoryStore,
-};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde_json::json;
 use tower::ServiceExt;
@@ -131,7 +129,7 @@ async fn exchange_returns_tenant_scoped_token() {
     let issuer = format!("http://{addr}");
     let token = mint_upstream_token(&idp_key().pem, &issuer, "aud-1", "kid-1");
 
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     });
@@ -318,7 +316,7 @@ async fn stream_trim_is_minted_only_once_head_trim_is_finalized() {
     let (addr, _handle) = spawn_jwks_server(jwks_for_key("kid-1")).await;
     let issuer = format!("http://{addr}");
     let token = mint_upstream_token(&idp_key().pem, &issuer, "aud-1", "kid-1");
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     }));
@@ -483,7 +481,7 @@ async fn exchange_forbidden_without_policies() {
     let issuer = format!("http://{addr}");
     let token = mint_upstream_token(&idp_key().pem, &issuer, "aud-1", "kid-1");
 
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     });
@@ -585,7 +583,7 @@ async fn exchange_supports_group_claim_based_rbac() {
         json!({ "groups": ["g1"] }),
     );
 
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     });
@@ -734,7 +732,7 @@ async fn exchange_group_claim_rbac_requires_groups_claim_mapping() {
         json!({ "groups": ["g1"] }),
     );
 
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     });
@@ -862,7 +860,7 @@ async fn exchange_does_not_map_a_prefixed_group_claim_onto_the_bare_group() {
         json!({ "groups": ["group:g1"] }),
     );
 
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     });
@@ -983,7 +981,7 @@ async fn a_bound_exchange_binds_the_resolved_principal() {
     let (addr, _handle) = spawn_jwks_server(jwks_for_key("kid-1")).await;
     let issuer = format!("http://{addr}");
     let token = mint_upstream_token(&idp_key().pem, &issuer, "aud-1", "kid-1");
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     });
@@ -1174,8 +1172,8 @@ fn mint_upstream_token_with_claims(
 
 /// A tenant trusting `issuer`, with `user-1` granted a read, behind a
 /// validator allowing 60 s of clock skew.
-async fn revocable_app(issuer: &str) -> (axum::Router, Arc<InMemoryStore>, String) {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+async fn revocable_app(issuer: &str) -> (axum::Router, Arc<MetadataStore>, String) {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     }));

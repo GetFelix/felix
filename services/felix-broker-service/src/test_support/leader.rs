@@ -65,18 +65,11 @@ impl Leader {
             felix_broker::DurableStorage::open(root.join("streams"), config.clone())
                 .expect("streams"),
         )
-        .with_consumer_groups(
-            Arc::new(
-                felix_broker::ConsumerGroups::open(root.join("groups"), config.clone())
-                    .expect("groups"),
-            ),
-            Arc::new(
-                felix_broker::DeadLetters::open(root.join("dead-letters"), config.clone())
-                    .expect("dead letters"),
-            ),
-            Duration::from_secs(30),
-            3,
-        )
+        .with_group_settings(felix_broker::GroupSettings {
+            visibility: Duration::from_secs(30),
+            max_attempts: 3,
+            max_in_flight: 10_000,
+        })
         .with_counters(Arc::new(
             felix_storage::CounterStore::open(root.join("counters"), config).expect("counters"),
         ));
@@ -138,26 +131,7 @@ impl Leader {
                 (key.clone(), placed)
             })
             .collect();
-        let nodes: HashMap<String, NodeRef> = [(NODE, 7001), (SUCCESSOR, 7002)]
-            .into_iter()
-            .map(|(node_id, port)| {
-                (
-                    node_id.to_string(),
-                    NodeRef {
-                        node_id: node_id.to_string(),
-                        advertise_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                        region: "us-west-2".to_string(),
-                        live: true,
-                    },
-                )
-            })
-            .collect();
-        let router = Arc::new(ShardRouter::new(
-            NODE,
-            "us-west-2",
-            RegionRouter::new("us-west-2".to_string()),
-        ));
-        router.publish(routing_table_from(&assignments, &nodes), &nodes);
+        let router = router_over(&assignments);
 
         let engine = Arc::new(engine);
         let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)));
@@ -202,6 +176,48 @@ impl Leader {
         self.bind_lease(Arc::clone(&lease));
         lease
     }
+}
+
+/// An ingress router with no engine whose routes name [`SUCCESSOR`] the
+/// leader of shard 0 of each of `streams`, as a cluster member that does not
+/// own them sees them.
+pub(crate) fn non_owner(streams: &[&str]) -> Arc<IngressRouter> {
+    let assignments = streams
+        .iter()
+        .map(|stream| {
+            let key = stream_key(stream);
+            let mut placed = assignment(&key, "active");
+            placed.leader = SUCCESSOR.to_string();
+            (key, placed)
+        })
+        .collect();
+    Arc::new(IngressRouter::new(router_over(&assignments)))
+}
+
+/// A router at [`NODE`] over `assignments`, with [`NODE`] and [`SUCCESSOR`]
+/// live.
+fn router_over(assignments: &HashMap<ShardKey, ShardAssignment>) -> Arc<ShardRouter> {
+    let nodes: HashMap<String, NodeRef> = [(NODE, 7001), (SUCCESSOR, 7002)]
+        .into_iter()
+        .map(|(node_id, port)| {
+            (
+                node_id.to_string(),
+                NodeRef {
+                    node_id: node_id.to_string(),
+                    advertise_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    region: "us-west-2".to_string(),
+                    live: true,
+                },
+            )
+        })
+        .collect();
+    let router = Arc::new(ShardRouter::new(
+        NODE,
+        "us-west-2",
+        RegionRouter::new("us-west-2".to_string()),
+    ));
+    router.publish(routing_table_from(assignments, &nodes), &nodes);
+    router
 }
 
 pub(crate) fn stream_key(stream: &str) -> ShardKey {

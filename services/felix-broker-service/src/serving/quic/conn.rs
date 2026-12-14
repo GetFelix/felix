@@ -28,7 +28,9 @@ use crate::serving::limits::{ListenerLimits, admit_quic_connection};
 /// stream shard is written through a memory group of one.
 ///
 /// # Errors
-/// Propagates QUIC accept errors from the server.
+/// Refuses a broker with a cache log or counters, which only Raft groups
+/// serve: start those with `node::start_standalone_engine` and call
+/// [`serve_with_shutdown`]. Propagates QUIC accept errors from the server.
 pub async fn serve(
     server: Arc<QuicServer>,
     broker: Arc<Broker>,
@@ -42,16 +44,21 @@ pub async fn serve(
     // A broker without a disk runs each in-memory stream shard as a memory
     // group of one, as `node` starts it, so this entry takes the same publish
     // path a running broker does. The groups stop when this returns or is
-    // aborted. A broker given logs of its own (durable storage, counters or a
-    // cache log) keeps the bare engine for now: its stores would need Raft
-    // groups this entry does not start.
+    // aborted. A broker given durable storage keeps the bare engine for now:
+    // its stores would need Raft groups this entry does not start. Its
+    // durable streams still serve, but a cache log or counters would refuse
+    // every operation, so such a broker is refused here instead.
+    if broker.counters().is_some() || broker.cache().as_log_cache().is_some() {
+        anyhow::bail!(
+            "a broker with a cache log or counters serves them only through Raft \
+             groups, which `serve` does not start; start them with \
+             `node::start_standalone_engine` and serve with `serve_with_shutdown`"
+        );
+    }
     let stop = CancellationToken::new();
     let _stop_on_exit = stop.clone().drop_guard();
     let mut cluster = ClusterContext::default();
-    if broker.durable_storage().is_none()
-        && broker.counters().is_none()
-        && broker.cache().as_log_cache().is_none()
-    {
+    if broker.durable_storage().is_none() {
         let started = crate::node::start_memory_only_engine(&broker, &stop, &TaskTracker::new())?;
         cluster.engine = Arc::clone(&started.engine);
         let stopped = stop.clone();

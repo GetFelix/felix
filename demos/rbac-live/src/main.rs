@@ -57,7 +57,7 @@ use felix_controlplane_service::config::{
 use felix_controlplane_service::model::{
     ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, StreamKind,
 };
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig, memory::InMemoryStore};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use felix_storage::EphemeralCache;
 use felix_transport::{QuicServer, TransportConfig};
 use felix_wire::AckMode;
@@ -309,7 +309,7 @@ struct IdpState {
 /// - In-memory store only.
 /// - Bootstrap enabled with a fixed token.
 async fn spawn_controlplane() -> Result<(SocketAddr, JoinHandle<()>)> {
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(DEFAULT_CHANGE_RETENTION_MAX_ROWS),
     });

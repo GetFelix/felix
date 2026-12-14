@@ -51,8 +51,8 @@ Every job is either finished or explicitly given up on.
 
 ## Why it has no sleeps
 
-`GroupReader::poll` takes the current time as an argument instead of reading a
-clock, so the demo moves the visibility timeout forward itself. The output is
+`RaftGroups::poll_below` takes the current time as an argument instead of
+reading a clock, so the demo moves the visibility timeout forward itself. The output is
 the same on every run, however loaded the machine is.
 
 That also makes the demo a behavioural test, which is why `task demo:check`
@@ -62,9 +62,11 @@ non-zero if one breaks.
 ## Notes
 
 - The broker runs in-process over a temp directory, with no QUIC and no network.
-- Durable storage is **required**: a group's cursor is a projection over the
-  stream's log, so a non-durable stream serves no groups. A broker started
-  without `FELIX_DURABLE_STORAGE_DIR` answers a poll with "this broker has no
+- The group runs over a one-member stand-in for the shard's Raft group, which
+  applies each group write as it is proposed. In a broker the same reader runs
+  over the shard's Raft group, or over an in-memory stream's memory group.
+- A broker started without `FELIX_DURABLE_STORAGE_DIR` serves no groups, not
+  even on in-memory streams, and answers a poll with "this broker has no
   durable storage, so it serves no consumer groups".
 - `max_attempts` is 3 here so the whole retry sequence fits on screen. The
   broker default is `FELIX_GROUP_MAX_ATTEMPTS`.

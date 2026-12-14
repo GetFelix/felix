@@ -20,6 +20,7 @@ pub(crate) mod listing;
 pub(crate) mod reports;
 pub(crate) mod seals;
 
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use axum::Json;
@@ -37,7 +38,7 @@ use crate::auth::rbac::authorize::{
 };
 use crate::clock::now_millis;
 use crate::model::{Node, NodeLifecycle, NodePatchRequest, NodeSpec, NodeStatus};
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
 #[utoipa::path(
     post,
@@ -115,7 +116,7 @@ pub(crate) async fn register_node(
     };
 
     // Before the registration, which wakes placement: see `never_placed`.
-    let store = Arc::clone(&state.store) as Arc<dyn ControlPlaneStore + Send + Sync>;
+    let store = Arc::clone(&state.store) as Arc<MetadataStore>;
     let never_placed = crate::cluster::fleet::never_placed(store.as_ref()).await;
     let (node, fleet_features) = state
         .store

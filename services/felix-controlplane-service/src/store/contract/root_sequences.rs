@@ -1,8 +1,8 @@
 //! The highest root sequence a broker's heartbeats carried.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::model::RootSequence;
-use crate::store::ControlPlaneStore;
 
 fn heard(storage_id: char, sequence: u64, incarnation: u64) -> RootSequence {
     RootSequence {
@@ -12,7 +12,7 @@ fn heard(storage_id: char, sequence: u64, incarnation: u64) -> RootSequence {
     }
 }
 
-async fn record(store: &Arc<dyn ControlPlaneStore>, node: &str, heard: RootSequence) -> bool {
+async fn record(store: &Arc<MetadataStore>, node: &str, heard: RootSequence) -> bool {
     store
         .record_root_sequence(node, heard)
         .await
@@ -24,7 +24,7 @@ async fn record(store: &Arc<dyn ControlPlaneStore>, node: &str, heard: RootSeque
 /// incarnation. Another storage id replaces it only from a later
 /// incarnation: a late beat of the process before a rotation never brings
 /// back the old id at a sequence its root has since passed.
-pub(crate) async fn run_root_sequence_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_root_sequence_contract(store: Arc<MetadataStore>) {
     assert_eq!(store.root_sequence("broker-a").await.expect("read"), None);
     assert!(record(&store, "broker-a", heard('a', 5, 1)).await);
     assert!(!record(&store, "broker-a", heard('a', 5, 1)).await);

@@ -98,7 +98,6 @@ module_of() {
     FelixAtomicCommit*) echo FelixAtomicCommit ;;
     FelixCrossShardCommit*) echo FelixCrossShardCommit ;;
     FelixHeadTrim*) echo FelixHeadTrim ;;
-    FelixGroups*) echo FelixGroups ;;
     FelixRaftMembership*) echo FelixRaftMembership ;;
     FelixRaftIdentity*) echo FelixRaftIdentity ;;
     FelixRaftFirstForm*) echo FelixRaftFirstForm ;;
@@ -233,13 +232,6 @@ expectations=(
   "FelixHeadTrimFollowerNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimLeaderNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimTailNoReadIndex violates NoReadBelowAckedTrim"
-  "FelixGroups pass"
-  "FelixGroupsNoCheck violates NoSkip"
-  "FelixGroupsLengthOnly violates NoSkip"
-  "FelixGroupsDropGroup violates NoSkip"
-  "FelixGroupsSplitSources pass"
-  "FelixGroupsSplitSourcesLengthOnly violates NoSkip"
-  "FelixGroupsShipUnsynced violates NoSkip"
   "FelixRaft pass"
   "FelixRaftCrashes pass"
   "FelixRaftTerms pass"
@@ -1102,8 +1094,6 @@ weights=(
   "FelixRaftReformKeptCampaign 5"
   "FelixRaftReformKeptPurgeHappens 8"
   "FelixRaftReformKeptPurgeLogOnly 2"
-  "FelixGroupsSplitSources 17"
-  "FelixGroups 24"
   "FelixHeadTrimCrash 240"
   "FelixHeadTrimTwoPromotions 10"
   "FelixHeadTrimCrashTwoPromotions 3"
@@ -1227,7 +1217,7 @@ weights=(
   "FelixRaftCondLeaderDecidesNoMembers 200"
   "FelixRaftCondPrecondition 165"
   "FelixRaftCondPreconditionThreeTerms 15"
-  "FelixRaftIdempotentWhole 25"
+  "FelixRaftIdempotentWhole 30"
   "FelixRaftIdempotentWholeSnapshot 8"
   "FelixRaftReads 8"
   "FelixRaftReadsWritten 1"
@@ -1293,6 +1283,8 @@ weights=(
   # Unmeasured: each ran past its PR job limit (run 48101010173), so it
   # gets a job of its own up to the runner's six hours.
   "FelixRaftMarker 172"
+  # Unmeasured: still running after 30 min in a PR shard (run 49165163377).
+  "FelixRaftReformMarkerAloneBatch 172"
   "FelixRaftMarkerTwoWrites 10"
   # Bounded to the bug's shape: 2.7M distinct, 2.5 min on four local cores.
   "FelixRaftMarkerSnapNextIsLast 7"

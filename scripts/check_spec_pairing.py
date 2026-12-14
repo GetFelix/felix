@@ -35,16 +35,15 @@ import sys
 
 # The implementation of what the kept models describe: FelixRaftReads and
 # FelixRaftSessions (the serving path), FelixPlacementPacing (the control
-# plane's placement), and FelixAtomicCommit and FelixGroups (the commit record
-# and the views that apply it, the dead-letter and cursor logs, and the cache
-# index). The rest of the Raft engine's models are paired separately.
+# plane's placement), and FelixAtomicCommit (the commit record, the views
+# that apply it and the cache index). The rest of the Raft engine's models
+# are paired separately.
 MODELLED = (
     "services/felix-broker-service/src/serving",
     "services/felix-controlplane-service/src/cluster/placement",
     "crates/server/felix-broker/src/broker/commit",
     "crates/server/felix-broker/src/broker/publish",
     "crates/server/felix-broker/src/broker/shard_logs",
-    "crates/server/felix-broker/src/queue/cursors",
     "crates/server/felix-storage/src/cache/log_cache",
 )
 SPEC = "docs/formal/"

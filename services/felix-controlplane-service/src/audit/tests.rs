@@ -3,7 +3,6 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 use super::*;
-use crate::store::AuthStore;
 
 fn entry(path: &str) -> AuditEntry {
     AuditEntry {

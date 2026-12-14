@@ -27,9 +27,7 @@ use felix_controlplane_service::api::{AppState, build_router};
 use felix_controlplane_service::auth::felix_token::TenantSigningKeys;
 use felix_controlplane_service::config::NodeLivenessConfig;
 use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneAuthStore, ControlPlaneStore, StoreConfig,
-};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials::{Credentials, TOKEN_TTL};
@@ -76,10 +74,10 @@ pub struct ControlPlane {
     /// The store the harness reads and writes through. In metadata group
     /// mode it is an empty placeholder, not the group: go through
     /// `live_store`, which follows the members as they are killed and restarted.
-    pub store: Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+    pub store: Arc<felix_controlplane_service::store::MetadataStore>,
     /// The in-memory store behind `store`, kept for [`Self::stop`]. `None`
     /// when the control plane is a metadata group.
-    memory: Option<Arc<InMemoryStore>>,
+    memory: Option<Arc<MetadataStore>>,
     group: Option<Arc<group::Group>>,
     keys: TenantSigningKeys,
     placement_wakes: Arc<felix_controlplane_service::cluster::placement::PlacementWakes>,
@@ -136,14 +134,14 @@ impl ControlPlane {
         engine: Option<&str>,
     ) -> Result<Self> {
         crate::cluster::capture_control_plane();
-        let mut store = InMemoryStore::new(StoreConfig {
+        let mut state = InMemoryStore::new(StoreConfig {
             changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
             change_retention_max_rows: Some(10_000),
         });
         if let Some(engine) = engine {
-            store = store.with_shard_engine(engine);
+            state = state.with_shard_engine(engine);
         }
-        let store = Arc::new(store);
+        let store = Arc::new(MetadataStore::standalone(state));
         let keys = felix_controlplane_service::auth::keys::generate_signing_keys()
             .context("generate tenant signing keys")?;
         store
@@ -191,14 +189,14 @@ impl ControlPlane {
             .context("start metadata group")??;
         // Not a member's store: a clone of one would keep its database open
         // after the member is killed, and a restart could not take the lock.
-        let store = Arc::new(InMemoryStore::new(StoreConfig {
+        let store = Arc::new(MetadataStore::in_memory(StoreConfig {
             changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
             change_retention_max_rows: None,
         }));
         let group = Arc::new(group);
         let control_plane = Self {
             base_url: format!("http://{front}"),
-            store: store as Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+            store,
             memory: None,
             group: Some(group),
             keys,
@@ -216,9 +214,9 @@ impl ControlPlane {
 
     /// The store to read and write through now. In group mode that is a
     /// running member's, and which one changes as members are killed.
-    pub(crate) fn live_store(&self) -> Arc<dyn ControlPlaneAuthStore + Send + Sync> {
+    pub(crate) fn live_store(&self) -> Arc<felix_controlplane_service::store::MetadataStore> {
         match self.group.as_ref().and_then(|group| group.live_store()) {
-            Some(store) => store as Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+            Some(store) => store,
             None => Arc::clone(&self.store),
         }
     }
@@ -272,7 +270,7 @@ impl ControlPlane {
 
     /// Serve `store` on `addr`, with the expiry sweep running.
     async fn serve(
-        store: Arc<InMemoryStore>,
+        store: Arc<MetadataStore>,
         keys: TenantSigningKeys,
         addr: std::net::SocketAddr,
         liveness: NodeLivenessConfig,
@@ -288,8 +286,7 @@ impl ControlPlane {
                 tiered_storage: false,
                 bridges: false,
             },
-            store: Arc::clone(&store)
-                as Arc<dyn felix_controlplane_service::store::ControlPlaneAuthStore + Send + Sync>,
+            store: Arc::clone(&store),
             oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(
             ),
             bootstrap_enabled: false,
@@ -333,10 +330,7 @@ impl ControlPlane {
                 // Expiry has to run, or a stopped broker stays `live` forever
                 // and no failure test can observe it leaving.
                 let expiry = felix_controlplane_service::cluster::membership::spawn_expiry_sweep(
-                    sweep_store
-                        as Arc<
-                            dyn felix_controlplane_service::store::ControlPlaneStore + Send + Sync,
-                        >,
+                    sweep_store as Arc<felix_controlplane_service::store::MetadataStore>,
                     sweep_liveness,
                     felix_controlplane_service::raft::LeadershipGate::Always,
                     sweep_shutdown,
@@ -350,7 +344,7 @@ impl ControlPlane {
 
         Ok(Self {
             base_url: format!("http://{addr}"),
-            store: Arc::clone(&store) as Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+            store: Arc::clone(&store),
             memory: Some(store),
             group: None,
             keys,
@@ -532,8 +526,7 @@ impl ControlPlane {
         let _runtime = self.runtime.handle().enter();
         drop(
             felix_controlplane_service::cluster::placement::spawn_reconciler(
-                Arc::clone(&self.store)
-                    as Arc<dyn felix_controlplane_service::store::ControlPlaneStore + Send + Sync>,
+                Arc::clone(&self.store),
                 self.liveness.clone(),
                 unsettled(felix_controlplane_service::cluster::placement::MovePolicy::default()),
                 interval,
@@ -608,7 +601,7 @@ impl Drop for Runtime {
 /// one whose database survives: [`Self::start`] brings it back on the same
 /// address over the same store and keys.
 pub(crate) struct StoppedControlPlane {
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     keys: TenantSigningKeys,
     addr: std::net::SocketAddr,
     liveness: NodeLivenessConfig,

@@ -84,12 +84,13 @@ task demo:queues
 
 **Notes**
 
-- No sleeps. `GroupReader::poll` takes the current time as an argument, so the
-  demo drives the visibility timeout itself and its output is identical every
-  run. That determinism is why `task demo:check` runs it as a behavioural test:
+- No sleeps. `RaftGroups::poll_below` takes the current time as an argument,
+  so the demo drives the visibility timeout itself and its output is identical
+  every run. That determinism is why `task demo:check` runs it as a behavioural test:
   every guarantee it narrates is an assertion.
-- Durable storage is required. A group's cursor is a projection over the
-  stream's log, so a non-durable stream serves no groups.
+- The groups run over a one-member stand-in for the shard's Raft group, which
+  applies each group write as it is proposed. In a broker the same reader runs
+  over the shard's Raft group, or an in-memory stream's memory group.
 - One shard, one broker. Group state (cursor and dead-letter list alike) is
   replicated with its shard in a cluster; showing that takes the cluster tests
   rather than this single-broker demo.

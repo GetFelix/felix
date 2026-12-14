@@ -9,10 +9,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use felix_controlplane_service::store::export::export_state_from;
-use felix_controlplane_service::store::memory::InMemoryStore;
 use felix_controlplane_service::store::raft::command::{MetaCommand, encode_command};
-use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
 
 const CLUSTER_ID: &str = "runtime-cluster";
 const PEER_TOKEN: &str = "runtime-peer-token-runtime-peer-token";
@@ -250,7 +250,7 @@ fn seed_operator(addr: SocketAddr, peer: SocketAddr, bootstrap: SocketAddr) -> S
         .build()
         .expect("runtime");
     let exported = runtime.block_on(async {
-        let seed = InMemoryStore::new(StoreConfig {
+        let seed = MetadataStore::in_memory(StoreConfig {
             changes_limit: 100,
             change_retention_max_rows: Some(1_000),
         });

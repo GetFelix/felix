@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use felix_broker::{Broker, DurableStorage};
-use felix_storage::{EphemeralCache, StorageId};
+use felix_storage::StorageId;
 
 use crate::cluster::membership::Registered;
 use crate::config::{BrokerConfig, DurableStorageConfig};
 
 /// Open durable storage, the cache, consumer groups and counters, and build
-/// the broker over them. Without durable storage everything but the cache is
-/// left out and the cache lives in memory.
+/// the broker over them. Without durable storage all of them are left out:
+/// each cache then runs as a memory group ([`MemoryGroupCaches`]).
 ///
 /// Durable storage comes with the lock on its root ([`lock_root`]), taken
 /// before anything read or wrote there and held by the caller for as long as
@@ -89,8 +89,8 @@ pub(crate) fn open_with(
     // a name would otherwise interleave their records. See
     // `docs/cache-on-log.md`.
     //
-    // Without durable storage the cache stays in memory, which is the only
-    // thing it can be: there is nowhere to write a log.
+    // Without durable storage each cache is a memory group the engine runs,
+    // and the store holds nothing.
     let cache: Box<dyn felix_storage::StorageApi + Send> = match &durable_config {
         Some(durable) => {
             let root = durable.root.join("caches");
@@ -107,37 +107,9 @@ pub(crate) fn open_with(
             )
         }
         None => {
-            tracing::info!("cache is in memory and is lost on restart");
-            Box::new(EphemeralCache::new())
+            tracing::info!("caches run as memory groups and are lost on restart");
+            Box::new(MemoryGroupCaches)
         }
-    };
-
-    // Consumer-group positions live on their own root, for the same reason the
-    // cache does: a stream named `orders` and a cache named `orders` must not
-    // share a directory, and neither must the group state for either.
-    //
-    // Only with durable storage. A group whose position is lost on restart
-    // redelivers everything it had already processed, so an in-memory version
-    // would be worse than not offering queues at all.
-    let consumer_groups = match &durable_config {
-        Some(durable) => {
-            let root = durable.root.join("groups");
-            tracing::info!(root = %root.display(), "opening consumer-group state");
-            let dead_root = durable.root.join("dead-letters");
-            Some((
-                std::sync::Arc::new(
-                    felix_broker::ConsumerGroups::open(&root, durable.log.clone()).with_context(
-                        || format!("open the consumer-group log at {}", root.display()),
-                    )?,
-                ),
-                std::sync::Arc::new(
-                    felix_broker::DeadLetters::open(&dead_root, durable.log.clone()).with_context(
-                        || format!("open the dead-letter log at {}", dead_root.display()),
-                    )?,
-                ),
-            ))
-        }
-        None => None,
     };
 
     let broker = Broker::new(cache)
@@ -154,18 +126,16 @@ pub(crate) fn open_with(
             config.cache_watch_max_bytes,
             config.cache_watch_max_bytes_total,
         );
-    let broker = match consumer_groups {
-        Some((groups, dead_letters)) => broker.with_consumer_groups(
-            groups,
-            dead_letters,
-            Duration::from_millis(config.group_visibility_timeout_ms),
-            config.group_max_attempts,
-        ),
+    // Groups only with durable storage: a broker that keeps nothing on disk
+    // would lose every group's position on restart, so it refuses them.
+    let broker = match &durable_config {
+        Some(_) => broker.with_group_settings(felix_broker::GroupSettings {
+            visibility: Duration::from_millis(config.group_visibility_timeout_ms),
+            max_attempts: config.group_max_attempts.max(1),
+            max_in_flight: config.group_max_in_flight,
+        }),
         None => broker,
     };
-    if let Some(reader) = broker.group_reader() {
-        reader.set_max_in_flight(config.group_max_in_flight);
-    }
     let broker = match durable_storage.clone() {
         Some(storage) => broker.with_durable_storage(storage),
         None => broker,
@@ -186,6 +156,101 @@ pub(crate) fn open_with(
         None => broker,
     };
     Ok((broker, durable_storage, storage_id, unclean, replaced, kept))
+}
+
+/// The cache store of a broker without durable storage. Each cache runs as
+/// a memory group (`shards/raft/memory.rs`), so nothing is kept here and an
+/// operation that reached it would be a routing bug: it is refused rather
+/// than answered from a second copy.
+#[derive(Debug)]
+pub(crate) struct MemoryGroupCaches;
+
+const IN_GROUPS: felix_storage::StorageError =
+    felix_storage::StorageError::Unsupported("each cache of this broker runs as a memory group");
+
+// The trait's arguments, unused: every operation is refused.
+#[allow(clippy::too_many_arguments)]
+#[async_trait::async_trait]
+impl felix_storage::StorageApi for MemoryGroupCaches {
+    async fn put(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: bytes::Bytes,
+        _: Option<Duration>,
+    ) -> felix_storage::Result<()> {
+        Err(IN_GROUPS)
+    }
+
+    async fn get(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u32,
+        _: &str,
+    ) -> felix_storage::Result<Option<bytes::Bytes>> {
+        Err(IN_GROUPS)
+    }
+
+    async fn put_if(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: bytes::Bytes,
+        _: Option<Duration>,
+        _: felix_storage::CacheCondition,
+    ) -> felix_storage::Result<felix_storage::ConditionalWrite> {
+        Err(IN_GROUPS)
+    }
+
+    async fn delete_if(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u64,
+    ) -> felix_storage::Result<felix_storage::ConditionalWrite> {
+        Err(IN_GROUPS)
+    }
+
+    async fn get_versioned(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u32,
+        _: &str,
+    ) -> felix_storage::Result<Option<felix_storage::VersionedValue>> {
+        Err(IN_GROUPS)
+    }
+
+    async fn delete(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u32,
+        _: &str,
+    ) -> felix_storage::Result<Option<bytes::Bytes>> {
+        Err(IN_GROUPS)
+    }
+
+    async fn len(&self) -> usize {
+        0
+    }
+
+    async fn is_empty(&self) -> bool {
+        true
+    }
 }
 
 /// Lock the data directory at `root` for this process, creating it if it is

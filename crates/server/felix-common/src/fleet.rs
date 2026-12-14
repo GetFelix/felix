@@ -201,10 +201,10 @@ pub const PUBLISHER_PRINCIPAL: FleetFeature = FleetFeature::new("publisher_princ
 /// reports it. See `docs/durable-storage.md` ("Deleting a stream").
 pub const STREAM_INCARNATIONS: FleetFeature = FleetFeature::new("stream_incarnations");
 
-/// A consumer group's cursor records the dead-letter log it needs beneath it,
-/// so a cursor left without its dead letters is put back rather than served.
-/// An older build refuses such a cursor value, so it waits for the whole
-/// fleet. See `docs/storage-format.md` ("Consumer-group cursor values").
+/// Has no effect from 0.8 on: nothing reads it. The name stays because older
+/// brokers still report and finalize it. In 0.7 it gated a cursor layout that
+/// recorded the dead-letter log a group needed ("Consumer-group cursor
+/// values" in `docs/storage-format.md`).
 pub const GROUP_CURSOR_DEPENDENCIES: FleetFeature = FleetFeature::new("group_cursor_dependencies");
 
 /// Caches created once this is enabled carry an incarnation, kept in cache

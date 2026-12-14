@@ -58,6 +58,11 @@ pub enum RaftTargetError {
 }
 
 impl ShardAssignment {
+    /// Record the Raft copy id `node_id` reported for this shard.
+    pub(crate) fn record_raft_copy_id(&mut self, node_id: &str, copy_id: u64) {
+        self.raft.copy_ids.insert(node_id.to_string(), copy_id);
+    }
+
     /// Drop the copy ids of brokers no longer in the set, and work out the
     /// target the set and its copy ids now name. Returns whether the target
     /// changed, which is the only time the counter rises.
@@ -72,29 +77,31 @@ impl ShardAssignment {
         hold_formed: bool,
     ) -> Result<bool, RaftTargetError> {
         let set = self.raft_set();
-        self.raft_copy_ids.retain(|node, _| set.contains(node));
-        let complete = set.iter().all(|node| self.raft_copy_ids.contains_key(node));
+        self.raft.copy_ids.retain(|node, _| set.contains(node));
+        let complete = set.iter().all(|node| self.raft.copy_ids.contains_key(node));
         if !complete
-            || (hold_formed && self.holds_formed_target(&self.raft_copy_ids))
+            || (hold_formed && self.holds_formed_target(&self.raft.copy_ids))
             || self
-                .raft_target
+                .raft
+                .target
                 .as_ref()
-                .is_some_and(|target| target.members == self.raft_copy_ids)
+                .is_some_and(|target| target.members == self.raft.copy_ids)
         {
             return Ok(false);
         }
         let last = self
-            .raft_target
+            .raft
+            .target
             .as_ref()
-            .map_or(self.raft_target_counter, |target| target.counter);
+            .map_or(self.raft.target_counter, |target| target.counter);
         let counter = last
             .checked_add(1)
             .ok_or(RaftTargetError::CounterExhausted)?;
-        self.raft_target = Some(RaftTarget {
+        self.raft.target = Some(RaftTarget {
             counter,
-            members: self.raft_copy_ids.clone(),
+            members: self.raft.copy_ids.clone(),
         });
-        self.raft_target_counter = 0;
+        self.raft.target_counter = 0;
         Ok(true)
     }
 
@@ -112,26 +119,27 @@ impl ShardAssignment {
         existing: Option<&ShardAssignment>,
         keep_counter: bool,
     ) {
-        self.raft_target_counter = 0;
+        self.raft.target_counter = 0;
         let Some(existing) = existing else {
-            self.raft_copy_ids.clear();
-            self.raft_target = None;
+            self.raft.copy_ids.clear();
+            self.raft.target = None;
             return;
         };
         if existing.raft_set() == self.raft_set() {
-            self.raft_copy_ids = existing.raft_copy_ids.clone();
-            self.raft_target = existing.raft_target.clone();
-            self.raft_target_counter = existing.raft_target_counter;
+            self.raft.copy_ids = existing.raft.copy_ids.clone();
+            self.raft.target = existing.raft.target.clone();
+            self.raft.target_counter = existing.raft.target_counter;
             return;
         }
         if keep_counter && existing.incarnation == self.incarnation {
-            self.raft_target_counter = existing
-                .raft_target
+            self.raft.target_counter = existing
+                .raft
+                .target
                 .as_ref()
-                .map_or(existing.raft_target_counter, |target| target.counter);
+                .map_or(existing.raft.target_counter, |target| target.counter);
         }
-        self.raft_copy_ids.clear();
-        self.raft_target = None;
+        self.raft.copy_ids.clear();
+        self.raft.target = None;
     }
 
     /// Whether this record's set must stay as it is: its group's first
@@ -143,7 +151,7 @@ impl ShardAssignment {
     /// membership. A re-form starts a new group, so an earlier epoch's mark
     /// releases nothing.
     pub fn holds_unformed_set(&self) -> bool {
-        self.raft_target.is_some() && self.raft_formed != Some(self.formed_key())
+        self.raft.target.is_some() && self.raft.formed != Some(self.formed_key())
     }
 
     /// Note that a leader of the group at `incarnation` and reform `epoch`
@@ -152,10 +160,10 @@ impl ShardAssignment {
     /// Returns whether this changed the record.
     pub(crate) fn mark_raft_formed(&mut self, incarnation: u64, epoch: u64) -> bool {
         let formed = RaftFormed { incarnation, epoch };
-        if formed != self.formed_key() || self.raft_formed == Some(formed) {
+        if formed != self.formed_key() || self.raft.formed == Some(formed) {
             return false;
         }
-        self.raft_formed = Some(formed);
+        self.raft.formed = Some(formed);
         true
     }
 
@@ -170,12 +178,12 @@ impl ShardAssignment {
             return false;
         };
         let key = self.formed_key();
-        match &self.raft_target {
+        match &self.raft.target {
             Some(target) => target.members.get(node_id) == Some(copy),
             None => {
                 self.raft_set().contains(node_id)
-                    && self.raft_copy_ids.get(node_id).is_none_or(|id| id == copy)
-                    && self.raft_voters.as_ref().is_some_and(|held| {
+                    && self.raft.copy_ids.get(node_id).is_none_or(|id| id == copy)
+                    && self.raft.voters.as_ref().is_some_and(|held| {
                         held.incarnation == key.incarnation
                             && held.epoch == key.epoch
                             && held.members.get(node_id) == Some(copy)
@@ -204,12 +212,12 @@ impl ShardAssignment {
         }
         let older = |index: u64| index > report.index;
         let below_floor = by_floor
-            && self.raft_floor.as_ref().is_some_and(|floor| {
+            && self.raft.floor.as_ref().is_some_and(|floor| {
                 floor.incarnation == key.incarnation
                     && floor.epoch == key.epoch
                     && older(floor.index)
             });
-        let below_held = self.raft_voters.as_ref().is_some_and(|held| {
+        let below_held = self.raft.voters.as_ref().is_some_and(|held| {
             held.incarnation == key.incarnation && held.epoch == key.epoch && older(held.index)
         });
         if below_floor || below_held {
@@ -221,10 +229,10 @@ impl ShardAssignment {
             index: report.index,
             members: voters.clone(),
         };
-        if self.raft_voters.as_ref() == Some(&next) {
+        if self.raft.voters.as_ref() == Some(&next) {
             return false;
         }
-        self.raft_voters = Some(next);
+        self.raft.voters = Some(next);
         true
     }
 
@@ -241,7 +249,7 @@ impl ShardAssignment {
         *next != self.raft_set()
             && self.formed_voters().is_some_and(|voters| match voters {
                 None => true,
-                Some(voters) => !keeps_majority(voters, &self.raft_copy_ids, next),
+                Some(voters) => !keeps_majority(voters, &self.raft.copy_ids, next),
             })
     }
 
@@ -262,7 +270,7 @@ impl ShardAssignment {
     /// id it reported. No report is no evidence, so it is `false`.
     pub(crate) fn reports_voting(&self, node: &str) -> bool {
         matches!(self.formed_voters(), Some(Some(voters))
-            if self.raft_copy_ids.get(node).is_some_and(|copy| voters.members.get(node) == Some(copy)))
+            if self.raft.copy_ids.get(node).is_some_and(|copy| voters.members.get(node) == Some(copy)))
     }
 
     /// Whether the voters a leader of this record's formed group last
@@ -293,8 +301,9 @@ impl ShardAssignment {
     /// its leader reported at this incarnation and epoch, if any.
     fn formed_voters(&self) -> Option<Option<&RaftVoters>> {
         let key = self.formed_key();
-        (self.raft_formed == Some(key)).then(|| {
-            self.raft_voters
+        (self.raft.formed == Some(key)).then(|| {
+            self.raft
+                .voters
                 .as_ref()
                 .filter(|voters| voters.incarnation == key.incarnation && voters.epoch == key.epoch)
         })
@@ -312,11 +321,11 @@ impl ShardAssignment {
     /// incarnation. A new incarnation is a new group, not yet formed; a mark
     /// from an earlier epoch is kept but holds nothing.
     pub(crate) fn carry_raft_formed(&mut self, previous: Option<&ShardAssignment>) {
-        self.raft_formed = previous
-            .and_then(|previous| previous.raft_formed)
+        self.raft.formed = previous
+            .and_then(|previous| previous.raft.formed)
             .filter(|formed| formed.incarnation == self.incarnation);
-        self.raft_voters = previous
-            .and_then(|previous| previous.raft_voters.clone())
+        self.raft.voters = previous
+            .and_then(|previous| previous.raft.voters.clone())
             .filter(|voters| voters.incarnation == self.incarnation);
     }
 

@@ -108,6 +108,7 @@ fn every_body_begins_with_its_correlation_id() {
             identity: None,
             incarnation: None,
             raft_layouts: None,
+            raft_control: None,
         }),
         InternalMessage::Hello(Hello {
             correlation_id: id,
@@ -121,6 +122,7 @@ fn every_body_begins_with_its_correlation_id() {
             identity: None,
             incarnation: None,
             raft_layouts: None,
+            raft_control: None,
         }),
         InternalMessage::Ping(Ping { correlation_id: id }),
         InternalMessage::Pong(Pong { correlation_id: id }),

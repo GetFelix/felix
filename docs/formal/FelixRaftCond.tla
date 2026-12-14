@@ -296,7 +296,9 @@ SumCnt(l) == IF l = <<>> THEN 0 ELSE Cnt(Head(l)) + SumCnt(Tail(l))
 
 \* The offset the next entry after the entries l starts at.
 NextOff(l) ==
-    IF Switch THEN 1 + SumCnt(l) ELSE Len(l) + 1
+    IF ~Switch THEN Len(l) + 1
+    ELSE IF CondWhole THEN 1 + SumCnt(l)
+    ELSE 1 + Cardinality({j \in 1..Len(l) : TakesOff(l[j])})
 
 \* Where a member derives that the next entry starts, when it decides a
 \* conditional entry. CondOnePerEntry counts one per entry that takes any.
@@ -667,9 +669,17 @@ Top(s) == IF Switch THEN NextOff(SubSeq(log[s], 1, commit[s])) - 1 ELSE commit[s
 \* for o in 1..Top(s).
 \* With CondWhole an entry holds offsets Off(s, j) .. Off(s, j) + Cnt - 1;
 \* the position of offset o in it is its first position plus o - Off(s, j).
-HoldsOff(s, j, o) == TakesOff(log[s][j]) /\ Off(s, j) <= o /\ o < Off(s, j) + Cnt(log[s][j])
+\* Without CondWhole an entry takes one offset, so these are the plain
+\* Off(s, j) = o and pos: each Off rebuilds the log's prefix, and these run
+\* in the invariants on every state.
+HoldsOff(s, j, o) ==
+    /\ TakesOff(log[s][j])
+    /\ IF CondWhole
+       THEN LET at == Off(s, j) IN at <= o /\ o < at + Cnt(log[s][j])
+       ELSE Off(s, j) = o
 RecAt(s, o) == CHOOSE j \in 1..commit[s] : HoldsOff(s, j, o)
-PosAt(s, j, o) == log[s][j].pos + (o - Off(s, j))
+PosAt(s, j, o) ==
+    IF CondWhole THEN log[s][j].pos + (o - Off(s, j)) ELSE log[s][j].pos
 
 CondKeptAtExpected ==
     \A s \in Servers : \A k \in 1..commit[s] :

@@ -63,7 +63,7 @@ impl Credentials {
     /// own keys; tokens minted here would not verify against those.
     pub(crate) async fn adopt(
         &self,
-        store: &(dyn felix_controlplane_service::store::AuthStore + Send + Sync),
+        store: &felix_controlplane_service::store::MetadataStore,
         tenant_id: &str,
     ) {
         store
@@ -75,7 +75,7 @@ impl Credentials {
 
 /// Seed the operator tenant and its keys, so cluster-scoped tokens verify.
 pub(crate) async fn seed_credentials(
-    store: &(dyn felix_controlplane_service::store::ControlPlaneAuthStore + Send + Sync),
+    store: &felix_controlplane_service::store::MetadataStore,
 ) -> Credentials {
     let keys =
         felix_controlplane_service::auth::keys::generate_signing_keys().expect("generate keys");

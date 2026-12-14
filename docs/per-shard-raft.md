@@ -938,7 +938,10 @@ control plane still never calls a broker:
    `placed` record, appends the base to `raft_bases`, sets the voters as
    the epoch's seed with each broker's part of the plan (`raft_seed.starts`)
    and starts an empty ordered list, in one write the shard feed carries to
-   every broker. The command is level 51, so no member
+   every broker. The metadata leader holds the plans and proposes this
+   write through the metadata log like any other, so it counts as written
+   only once it has committed, and every member and the next leader hold
+   it. The command is level 51, so no member
    that cannot apply it is ever asked to: a member below that level would
    refuse the entry and keep the old epoch while the others start the next.
 4. **Start.** Each listed broker sees the new epoch in its shard feed and,
@@ -953,7 +956,9 @@ land twice: the second one finds the group one epoch on, which the control
 plane reads as written when the record holds this plan's base and voters.
 So a request dropped while its write is in flight leaves nothing stuck: the
 write goes back to due and the next request writes it again or finds it
-written.
+written. A write that timed out goes back to due too, since it may still
+commit. Below metadata level 61 the record holds the base without its
+offsets, and is read as written all the same.
 
 **What a start needs.** A broker cannot plan on its own: the plan reads
 every broker's copy. So the epoch write records each broker's part of the
@@ -2866,7 +2871,7 @@ flight.
 
 The runtime is built, in `crates/server/felix-replication/src/raft.rs`,
 behind the `raft` cargo feature of `felix-replication`, which the broker
-service turns on by default. A broker with a node id runs it, and refuses to start without
+service always turns on. A broker with a node id runs it, and refuses to start without
 the internal listener. Without durable storage it runs only memory groups, and
 the control plane gives it only in-memory stream shards (`docs/control-plane.md`,
 "Nodes without durable storage"). A standalone broker, with no node
@@ -2885,7 +2890,8 @@ synced offset reservation: the log fsyncs on the broker's `Periodic`
 schedule, and once a second under `None`. Otherwise it fsyncs on every
 commit ("Proposal: commit on a written majority on relaxed brokers"). A standalone broker serves each in-memory stream shard as a memory group
 of one (`docs/memory-groups-design.md`), and one with no durable storage
-runs only those, on a runtime that opens no group on a disk. `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
+runs only those and its caches, on a runtime that opens no group on a disk
+("A cache without a disk"). `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
 `None` fsync each group re-forms itself from its own copy ("A standalone
 broker re-forms itself"). A standalone data directory written by 0.7 is refused at startup; 0.8 does not migrate it.
 The cluster test suites run on Raft only (see
@@ -3253,7 +3259,12 @@ that thread's queue, and one wake-up runs every ready task of every group.
 - Work all groups share never runs on, or waits for, one group's thread,
   or a stream group busy opening in bulk would hold up a cache group (#3503).
   Heartbeat batches' timers and sends and the data root's mark writes run on
-  the broker runtime. Once a peer has its full set of connections, a send
+  the broker runtime, except where stream groups have no threads and the
+  cache group has one. There the broker runtime is the busy one when shards
+  open in bulk, so the cache group's heartbeat batches, votes and read
+  indexes go through a 2-thread Raft control runtime with a peer listener
+  and connections of their own (#3808; `docs/internal-protocol.md`, "Raft control listener").
+  Once a peer has its full set of connections, a send
   takes no lock held across an await (one waits only while the pool dials up
   to its size). Quinn drivers and stream pumps run on the QUIC I/O runtime,
   or else the runtime the peer endpoint was bound on.
@@ -5469,6 +5480,12 @@ broker on this build reports.
 > `attempts_fold_until_the_record_is_passed`,
 > `a_setting_survives_seek_and_delete`.
 
+An in-memory stream's groups run the same reader over its memory group
+(`docs/memory-groups-design.md`). Their table lives in that group's memory,
+beside the stream's records, so it is lost with them on a restart or a move.
+Every broker setting for groups (visibility, attempt bound, in-flight cap)
+applies to both.
+
 **Publishers and record headers.** A record on a Raft shard keeps the
 publisher id (the principal that published it,
 which is not the producer id) and its key-and-headers block
@@ -6839,7 +6856,7 @@ either:
   storage id from a node that has any directory declared dead. The broker
   comes back only with a new data directory (a wiped disk, or
   `rotate-storage-id`), so a copy the plan left out never votes as itself.
-- The dead set a plan takes (`ControlPlaneStore::dead_nodes`) is the nodes
+- The dead set a plan takes (`MetadataStore::dead_nodes`) is the nodes
   whose registered storage id was declared dead, plus those declared and
   since deleted. A broker that registered again under a new storage id is
   live again and must answer like any placed broker. Returning never
@@ -7205,6 +7222,45 @@ no more of them than are in flight. A write that fails or whose caller gives
 up stops holding the floor. Such a write has no retry guarantee: a client that
 sends it again after an unknown outcome may apply it twice.
 
+### A cache without a disk
+
+Only a standalone broker without durable storage has a cache with no log:
+in a cluster every cache shard is placed on brokers with storage. Such a
+broker runs each cache as a memory group of one
+(`raft/memory_group/cache.rs`), fed beside its in-memory streams and opened
+on demand by the first operation on a new cache.
+
+- **The same state machine.** The group spreads its keys over 16
+  `CacheState`s by a hash of the key, each under its own lock, so puts to
+  different keys rarely wait on each other. All of a key's operations go
+  to one of them. A write is stamped by the leader's rule, given the next
+  index from one counter for the group and applied, all under its state's
+  lock, and is answered from its own apply. A plain delete reads the value
+  and deletes that version in the same step, so it needs no rounds.
+- **No entries in the log.** Nothing reads a cache's writes back: the
+  group has no follower, builds no snapshot, serves no watch and is lost
+  on restart. So they are not appended to its `MemLog`, which would only
+  copy each value under the lock. The group's log holds just the entries
+  that formed it.
+- **Admitted like any memory group.** A write checks the lease, the
+  generation and the close at admission and the lease again at its answer.
+  A read checks the lease. On a standalone broker the lease always holds.
+- **Expiry.** A read that finds a value only the clock says has lapsed
+  writes the expire first, as a leader does. A task deletes each value
+  when `next_expiry` says it is due, and a put that expires sooner wakes it.
+- **Versions** are the write's index plus the group's open time in
+  microseconds. A version from before a restart, or from the group of a
+  deleted cache, names nothing written here unless the old group averaged
+  more than a write a microsecond.
+- **Unbounded.** The state is never sent as a snapshot, so it has no
+  `cache_full` bound.
+- **No counters or watches.** Counters are refused (Fatal): a sum any
+  restart resets is worse than none. Watches are not advertised.
+
+Deleting or replacing the cache closes its group at once
+(`EngineLogs::close_cache_through`), so no write to the new incarnation
+lands in the old group.
+
 ### How big a cache group gets
 
 A member that is behind its leader's purge, or a new member, catches up
@@ -7307,8 +7363,9 @@ A broker that runs Raft shards also runs every
 cache shard it is placed on as a Raft group, when it has durable storage
 and the cache is registered here. The group's replica count is the cache's
 `replication_factor` from the control plane; a cache whose control plane
-does not send one is never formed, like a stream. An in-memory cache stays
-in memory, with one owner and no group.
+does not send one is never formed, like a stream. A broker without durable
+storage runs each cache as a memory group instead ("A cache without a
+disk").
 
 - **Where the log lives.** The member's directory is the cache shard's
   own, under the cache store's root (`<data>/caches/<incarnation dir>`), never

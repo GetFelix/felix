@@ -9,6 +9,10 @@
 # brokers served it as memory groups and a baseline's did not; a trial that cannot show
 # it fails instead of reporting.
 #
+# <rf> `cache` is a cache cell: no cluster, one standalone broker without storage, and
+# felix-loadgen's cache scenario (standalone-cache-trial.sh). A cache-put-* cell reports
+# the puts, a cache-get-* cell the gets; <batch> and <secs> are ignored.
+#
 # A queue cell (QUEUE_TOTAL set) drains a durable stream through one consumer group
 # instead: <batch> is the poll batch, and the trial fails unless every record was acked
 # and the group was left with nothing in flight.
@@ -65,6 +69,26 @@ set -euo pipefail
 bin=${1:?bin dir}; side=${2:?side}; cell=${3:?cell}; rf=${4:?replication factor}
 payload=${5:?payload bytes}; batch=${6:?batch}; secs=${7:?seconds}; round=${8:?round}
 results=${9:?results file}
+
+# A cache cell (<rf> cache) has no cluster: one standalone broker without storage,
+# measured by standalone-cache-trial.sh. Its row is the put or the get half.
+if [ "$rf" = cache ]; then
+  case "$cell" in
+    cache-put*) op="put" ;;
+    cache-get*) op="get" ;;
+    *) echo "a cache cell is named cache-put-* or cache-get-*, not $cell" >&2; exit 2 ;;
+  esac
+  [ -z "${ENGINE:-}" ] || export FELIX_SHARD_ENGINE=$ENGINE
+  row=$(mktemp)
+  trap 'rm -f "$row"' EXIT
+  LOG_DIR=${UP_LOG_DIR:-} \
+    "$(dirname "$0")/standalone-cache-trial.sh" "$bin" "$side-$cell-r$round" "$payload" "$row"
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "${ENGINE:-}" --arg op "$op" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine,
+      msg_s: .[$op].throughput_op_s, p50_us: .[$op].latency_us.p50, p99_us: .[$op].latency_us.p99,
+      n: .[$op].n, concurrency: .concurrency}' "$row" >>"$results"
+  exit 0
+fi
 
 work=$(mktemp -d)
 export TMPDIR=$work

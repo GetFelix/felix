@@ -10,6 +10,7 @@
 //! duplicate sweeps cost a query and produce no duplicate events.
 pub mod metrics;
 
+use crate::store::MetadataStore;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::NodeLivenessConfig;
 use crate::model::{Node, NodeLifecycle};
-use crate::store::ControlPlaneStore;
 
 /// Run one expiry pass against `now_millis`, the store's clock.
 ///
@@ -29,7 +29,7 @@ use crate::store::ControlPlaneStore;
 /// Separate from the loop so tests can drive it at an exact time instead of
 /// waiting for a timer.
 pub async fn expire_once(
-    store: &dyn ControlPlaneStore,
+    store: &MetadataStore,
     liveness: &NodeLivenessConfig,
     now_millis: u64,
 ) -> usize {
@@ -48,7 +48,7 @@ pub async fn expire_once(
 /// broker that is still inside its lease. The watch cannot be stepped, so a
 /// node goes down only when both agree.
 pub async fn expire_observed(
-    store: &dyn ControlPlaneStore,
+    store: &MetadataStore,
     liveness: &NodeLivenessConfig,
     now_millis: u64,
     watch: &mut SilenceWatch,
@@ -95,7 +95,7 @@ pub fn left_within_lease(node: &Node, liveness: &NodeLivenessConfig, now_millis:
 /// hour. At now, it is a stamp the watch sees change, so the node gets one
 /// full window of silence from here like any other.
 async fn list_clamped(
-    store: &dyn ControlPlaneStore,
+    store: &MetadataStore,
     now_millis: u64,
 ) -> crate::store::StoreResult<Vec<Node>> {
     let nodes = store.list_nodes().await?;
@@ -116,7 +116,7 @@ async fn list_clamped(
     store.list_nodes().await
 }
 
-async fn expire_before(store: &dyn ControlPlaneStore, expiry_before: u64) -> usize {
+async fn expire_before(store: &MetadataStore, expiry_before: u64) -> usize {
     match store.expire_stale_nodes(expiry_before).await {
         Ok(expired) => {
             for node in &expired {
@@ -161,7 +161,7 @@ async fn expire_before(store: &dyn ControlPlaneStore, expiry_before: u64) -> usi
 /// Nothing is expired until this instance has watched for a full expiry
 /// window; see [`SweepGrace`].
 pub fn spawn_expiry_sweep(
-    store: Arc<dyn ControlPlaneStore + Send + Sync>,
+    store: Arc<MetadataStore>,
     liveness: NodeLivenessConfig,
     gate: crate::raft::LeadershipGate,
     shutdown: CancellationToken,

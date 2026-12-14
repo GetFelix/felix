@@ -1,3 +1,4 @@
+use felix_controlplane_service::store::MetadataStore;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -7,7 +8,7 @@ use felix_controlplane_service::api::{AppState, build_router};
 use felix_controlplane_service::model::{
     Node, NodeCapacity, NodeLifecycle, NodeSpec, NodeStatus, RetentionPolicy, StreamKind,
 };
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::StoreConfig;
 use tower::ServiceExt;
 
 use crate::common::read_json;
@@ -15,7 +16,7 @@ use crate::common::{Credentials, json_request_as, seed_credentials};
 
 struct Harness {
     app: axum::routing::RouterIntoService<Body, ()>,
-    store: Arc<felix_controlplane_service::store::memory::InMemoryStore>,
+    store: Arc<MetadataStore>,
     credentials: Credentials,
 }
 
@@ -30,14 +31,14 @@ impl Harness {
 }
 
 async fn harness() -> Harness {
-    let store = Arc::new(
-        felix_controlplane_service::store::memory::InMemoryStore::new(StoreConfig {
+    let store = Arc::new(felix_controlplane_service::store::MetadataStore::in_memory(
+        StoreConfig {
             changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
             change_retention_max_rows: Some(
                 felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,
             ),
-        }),
-    );
+        },
+    ));
     let credentials = seed_credentials(store.as_ref()).await;
     let state = AppState {
         region: felix_controlplane_service::api::types::Region {
@@ -50,8 +51,7 @@ async fn harness() -> Harness {
             tiered_storage: false,
             bridges: false,
         },
-        store: Arc::clone(&store)
-            as Arc<dyn felix_controlplane_service::store::ControlPlaneAuthStore + Send + Sync>,
+        store: Arc::clone(&store) as Arc<felix_controlplane_service::store::MetadataStore>,
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),

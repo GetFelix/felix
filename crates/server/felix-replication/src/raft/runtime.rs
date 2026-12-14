@@ -752,16 +752,38 @@ impl GroupRuntime {
         config: RuntimeConfig,
         transport: Arc<dyn RaftTransport>,
     ) -> Result<Self, InvalidTimers> {
-        let runtime = Self::without_ticker(broker, config, transport)?;
+        Self::start_on(broker, config, transport, None)
+    }
+
+    /// [`Self::start`], with heartbeats batched and sent on
+    /// `transport_home`, the peer transport's own runtime when it has one.
+    /// Without it they go from the runtime this is called on.
+    pub fn start_on(
+        broker: impl Into<String>,
+        config: RuntimeConfig,
+        transport: Arc<dyn RaftTransport>,
+        transport_home: Option<tokio::runtime::Handle>,
+    ) -> Result<Self, InvalidTimers> {
+        let runtime = Self::without_ticker_on(broker, config, transport, transport_home)?;
         runtime.start_ticker();
         Ok(runtime)
     }
 
     /// The runtime with no ticker: its groups never notice a timeout.
+    #[cfg(test)]
     pub(crate) fn without_ticker(
         broker: impl Into<String>,
         config: RuntimeConfig,
         transport: Arc<dyn RaftTransport>,
+    ) -> Result<Self, InvalidTimers> {
+        Self::without_ticker_on(broker, config, transport, None)
+    }
+
+    fn without_ticker_on(
+        broker: impl Into<String>,
+        config: RuntimeConfig,
+        transport: Arc<dyn RaftTransport>,
+        transport_home: Option<tokio::runtime::Handle>,
     ) -> Result<Self, InvalidTimers> {
         let started = tokio::time::Instant::now();
         Ok(Self {
@@ -784,7 +806,7 @@ impl GroupRuntime {
                 },
                 raft: Arc::new(config.raft(ShardKind::Stream)?),
                 raft_cache: Arc::new(config.raft(ShardKind::Cache)?),
-                transport: super::beats::Beats::for_config(transport, &config),
+                transport: super::beats::Beats::for_config(transport, &config, transport_home),
                 clock: parking_lot::RwLock::new(Arc::new(wall_clock_micros)),
                 registry: Arc::new(Registry {
                     slots: parking_lot::RwLock::default(),

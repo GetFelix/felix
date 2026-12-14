@@ -90,7 +90,7 @@ pub(crate) async fn create_stream(port: &dyn Propose, mut stream: Stream) -> Sto
     require_mount_level(level, stream.mount.is_some())?;
     let needs_identity = port.needs_identity(level).await?;
     let incarnations = decides_at(level);
-    if incarnations && stream.incarnation == 0 && port.stamps_incarnations() {
+    if incarnations && stream.incarnation == 0 && port.in_group() {
         stream.incarnation = crate::model::proposed_incarnation();
     }
     match port
@@ -177,7 +177,7 @@ pub(crate) async fn create_cache(port: &dyn Propose, mut cache: Cache) -> StoreR
     let level = port.group_level().await?;
     let needs_identity = port.needs_identity(level).await?;
     let incarnations = caches_decide_at(level, std::slice::from_ref(&cache));
-    if incarnations && cache.incarnation == 0 && port.stamps_incarnations() {
+    if incarnations && cache.incarnation == 0 && port.in_group() {
         cache.incarnation = crate::model::proposed_incarnation();
     }
     match port
@@ -242,7 +242,7 @@ pub(crate) async fn create_resources(
     let needs_identity = port.needs_identity(level).await?;
     let incarnations = caches_decide_at(level, &caches);
     let (mut streams, mut caches) = (streams, caches);
-    if incarnations && port.stamps_incarnations() {
+    if incarnations && port.in_group() {
         for stream in streams.iter_mut().filter(|s| s.incarnation == 0) {
             stream.incarnation = crate::model::proposed_incarnation();
         }
@@ -401,18 +401,22 @@ pub(crate) async fn start_alone_epoch(
 /// them, where a member would refuse the entry. The base then reads as
 /// starting its offsets at its first index, which is what every re-form
 /// does until the bounds move to offsets.
-async fn base_offsets_at_level(
-    port: &dyn Propose,
-    mut start: ReformEpochStart,
-) -> ReformEpochStart {
+async fn base_offsets_at_level(port: &dyn Propose, start: ReformEpochStart) -> ReformEpochStart {
     if port
         .cluster_version_if_known()
         .await
         .is_none_or(|level| level < RAFT_EPOCH_OFFSETS_LEVEL)
     {
-        start.base.first_offset = None;
-        start.base.lost_end = None;
+        return without_base_offsets(start);
     }
+    start
+}
+
+/// `start` as [`start_reformed_epoch`] writes it below the level that keeps
+/// a base's offsets.
+pub(crate) fn without_base_offsets(mut start: ReformEpochStart) -> ReformEpochStart {
+    start.base.first_offset = None;
+    start.base.lost_end = None;
     start
 }
 

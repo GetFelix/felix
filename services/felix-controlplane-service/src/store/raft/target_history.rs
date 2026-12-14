@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{MetaCommand, RaftStore};
+use super::{MetaCommand, RaftGroup};
 use crate::model::{ShardKind, StreamKey};
 
 const RETRY: Duration = Duration::from_secs(5);
 
-impl RaftStore {
+impl RaftGroup {
     /// Propose a level-57 entry once the group can take it, then stop. The
     /// entry is a stop report naming no fence, which changes nothing.
     pub fn spawn_target_history_start(
