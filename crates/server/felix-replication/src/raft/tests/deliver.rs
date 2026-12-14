@@ -1833,7 +1833,7 @@ async fn marks_on_every_member(led: &Led, start: u64, count: usize) -> Vec<Vec<R
 /// on every member, or refused whole with nothing appended.** It is one
 /// entry, so openraft's precondition admits or refuses all of it. Backs
 /// `RefusedNeverAppended` and `WholeBatchesOnly`
-/// (`FelixRaftCondBatchPrecondition.cfg`).
+/// (`FelixRaftCondWholeBatchPrecondition.cfg`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conditional_batch_is_kept_whole_or_refused_with_nothing_appended() {
     let mut led = led_batched().await;
