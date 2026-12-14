@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797188180282,
+  "lastUpdate": 1797207032271,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -85540,6 +85540,58 @@ window.BENCHMARK_DATA = {
             "range": "29501.14",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 817485.16\nmean: 809095.36\nstdev: 29501.14\ncv: 3.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26f5689fe6081a8786daa1756d1bcd4ac6d2c190",
+          "message": "broker: offset-bearing requests go only through Raft (#3361) (#3827)\n\n* broker: offset-bearing requests go only through Raft (#3361)\n\nA conditional publish, commit, head trim or state read to an in-memory\nstream is refused with its \"needs a durable stream\" error before it is\ndispatched. Every other one goes to the shard's Raft group, and a broker\nwith no group for it answers from routing (not_leader, or not ready).\nThe paths for shards not on Raft (leader_write, and the non-Raft tails of\ntrim_at and state_get) are deleted: on a Raft broker nothing reached them\nbut an in-memory stream, which they refused late, and a trim on a\nstandalone broker opened the stream's memory group on the way.\n\nThe conditional-publish quota test now runs on a standalone Raft engine.\n\nSpec-Unaffected: refusal order for requests memory groups never take; Raft write and read paths unchanged.\n\n* docs: refresh what is left of the hybrid's in-memory path (#3361)\n\nThe router-less round check, the move hold and the groupless publish\nbranch are gone, and the service always builds the Raft engine, so the\n\"Hybrid code left\" cells and the feature notes said otherwise. The design's\ndeletion table now separates the done branches from the cache ones that\nwait on the logless-cache decision.\n\nSpec-Unaffected: docs only.\n\n* broker: refuse in-memory offset requests only where the shard is served (#3361)\n\nReview fixes on the offset-bearing requests change. The in-memory refusal\nis now final only on the broker that serves the shard; a cluster member\nthat does not answers not_leader from routing, because its registration\nmay predate the stream being recreated as durable. A state read on a\ndurable shard with no Raft group here is shard_unavailable (not ready),\nnot leadership_lost with an unknown outcome.\n\nTests: a durable shard with no group here refuses a state read and a\ncommit (fleet finalized) as well as the conditional publish and trim; an\nin-memory stream led elsewhere answers not_leader for all four. The\nstandalone test drops its state-read row, which passed before the change\ntoo. Each new assertion fails on the pre-change commit_ops.rs.\n\nThe changelog no longer claims the refusal comes at whichever broker gets\nthe request: the QUIC handlers redirect first.\n\nSpec-Unaffected: refusal codes for requests outside the modelled read and write paths; FelixRaftReads.tla gets a line-number fix only.\n\n* docs: a non-owner may also answer shard_unavailable (#3361)\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-13T23:57:55Z",
+          "tree_id": "ca0e825c97cf797b6c1d8062811a1a0426f77fd9",
+          "url": "https://github.com/GetFelix/felix/commit/26f5689fe6081a8786daa1756d1bcd4ac6d2c190"
+        },
+        "date": 1797207031258,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 523658.48,
+            "range": "54787.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 523658.48\nmean: 504209.30\nstdev: 54787.60\ncv: 10.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 523658.48,
+            "range": "54787.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 523658.48\nmean: 504209.30\nstdev: 54787.60\ncv: 10.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 121020.29,
+            "range": "4785.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 121020.29\nmean: 120348.63\nstdev: 4785.19\ncv: 3.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1210202.9,
+            "range": "47851.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1210202.90\nmean: 1203486.33\nstdev: 47851.94\ncv: 3.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
