@@ -81,12 +81,20 @@ pub struct PeerPool {
     control: Option<Arc<PeerPool>>,
     /// The runtime a control pool's endpoint runs on, where it dials.
     home: Option<tokio::runtime::Handle>,
-    /// How recently a peer must have answered on the first connection for a
-    /// control message to go around it.
+    /// See [`ControlEndpoint::progress_within`].
     progress_within: Duration,
-    /// What `Peer::answered_at` counts from.
+    /// When a task on the runtime that built this pool, the broker runtime,
+    /// last ran: milliseconds since `epoch`, plus one so 0 is never. Kept
+    /// only with a control pool (see [`Self::spawn_alive_stamp`]).
+    alive_at: std::sync::atomic::AtomicU64,
+    /// What `alive_at` and `Peer::waiting_since` count from.
     epoch: Instant,
 }
+
+/// How often the broker runtime stamps `PeerPool::alive_at`. Well inside the
+/// peer deadline, so a runtime running 100 to 400 ms behind (#3808) still
+/// counts as alive and one stalled past the deadline does not.
+const ALIVE_EVERY: Duration = Duration::from_millis(100);
 
 /// The second endpoint [`PeerPool::new_with_control`] binds for
 /// [`PeerPool::request_control`].
@@ -96,20 +104,22 @@ pub struct ControlEndpoint {
     /// dials run.
     pub runtime: tokio::runtime::Handle,
     /// A control message goes to a peer's control listener only while the
-    /// first connection to that peer has answered a request within this.
-    /// Past it, control messages take the first connection, so they stall
-    /// with it the way they would without a control endpoint.
+    /// broker runtime has run a task within this, and no request on the
+    /// data path to that peer has gone unanswered for longer than this.
+    /// Otherwise control messages take the first connection, so they stall
+    /// with the broker runtime or the data path the way they would without
+    /// a control endpoint.
     pub progress_within: Duration,
 }
 
 /// How [`PeerPool::request_inner`] sends a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
-    /// Dialling if need be. Its answer is the connection's progress.
+    /// Dialling if need be. Counted as owed until answered or failed (see
+    /// `Peer::wait`).
     Data,
-    /// A control message kept on the first connection. Its answer is not
-    /// counted as progress: it is sent from the control runtime, so it would
-    /// vouch for the path it is checking.
+    /// A control message kept on the first connection. Not counted: the
+    /// gate reads only the data path.
     ControlFallback,
     /// Over a control connection already up, never dialling.
     Control,
@@ -146,6 +156,9 @@ impl PeerPool {
     /// drivers, streams and answers stay on `control`, away from a broker
     /// runtime that stream groups can keep busy (#3808); appends and
     /// everything else keep to the first endpoint.
+    ///
+    /// Call it on the broker runtime: with `control`, a task spawned here
+    /// is how the pool tells that runtime still runs.
     pub fn new_with_control(
         local_node_id: String,
         config: PeerTransportConfig,
@@ -188,6 +201,9 @@ impl PeerPool {
             None,
             progress_within,
         )?;
+        if pool.control.is_some() {
+            pool.clone().spawn_alive_stamp();
+        }
         pool.clone().spawn_reaper();
         Ok(pool)
     }
@@ -235,6 +251,7 @@ impl PeerPool {
             control,
             home,
             progress_within,
+            alive_at: std::sync::atomic::AtomicU64::new(0),
             epoch: Instant::now(),
         });
         Ok(pool)
@@ -274,8 +291,8 @@ impl PeerPool {
 
     /// [`Self::request`] for a Raft heartbeat, vote, transfer or read index
     /// of a group that runs off the broker runtime: over a connection to the
-    /// peer's Raft control listener once one is up, and while the first
-    /// connection to the peer answers other requests (see
+    /// peer's Raft control listener once one is up, while the broker runtime
+    /// runs and the data path to the peer is not stuck (see
     /// [`ControlEndpoint::progress_within`]). Stream groups' own tasks run on
     /// the broker runtime, so their messages gain nothing there and only add
     /// work.
@@ -409,13 +426,13 @@ impl PeerPool {
             && is_raft_control(&message)
         {
             // Only over a connection already up, so a heartbeat never waits
-            // out a dial to a port it cannot reach. And only while the first
-            // connection shows progress: a leader whose broker runtime has
-            // stalled sends no appends, and its heartbeats must stall with
-            // them so the followers elect. A first connection that is down,
-            // idle or stuck carries them itself.
+            // out a dial to a port it cannot reach. And only while the
+            // broker runtime runs and the data path to the peer is not
+            // stuck: a leader that can no longer append must stop
+            // heartbeating too, so the followers elect. Otherwise the first
+            // connection carries them.
             if control.has_live(node_id) {
-                if self.has_live(node_id) && self.progressing(node_id) {
+                if self.has_live(node_id) && self.control_path_clear(node_id) {
                     match control
                         .request_inner(node_id, addr, message.clone(), Path::Control)
                         .await
@@ -435,17 +452,39 @@ impl PeerPool {
         self.request_inner(node_id, addr, message, Path::Data).await
     }
 
-    /// Whether `node_id` answered a request on the first connection within
-    /// `progress_within`.
-    fn progressing(&self, node_id: &str) -> bool {
-        let Some(peer) = self.peers.lock().get(node_id).cloned() else {
+    /// Whether the broker runtime ran within `progress_within`, and no
+    /// data-path request to `node_id` has waited longer than that with no
+    /// answer from it. A peer with nothing owed passes. A runtime that has
+    /// not stamped yet fails.
+    fn control_path_clear(&self, node_id: &str) -> bool {
+        let now = self.millis_since_epoch();
+        let within = self.progress_within.as_millis() as u64;
+        let alive = self.alive_at.load(std::sync::atomic::Ordering::Relaxed);
+        if alive == 0 || now.saturating_sub(alive - 1) > within {
             return false;
-        };
-        let at = peer.answered_at.load(std::sync::atomic::Ordering::Relaxed);
-        // 0 is never.
-        at > 0
-            && self.millis_since_epoch().saturating_sub(at - 1)
-                <= self.progress_within.as_millis() as u64
+        }
+        self.peers
+            .lock()
+            .get(node_id)
+            .is_some_and(|peer| !peer.stuck(now, within))
+    }
+
+    /// Stamp `alive_at` from the runtime this is called on, every
+    /// [`ALIVE_EVERY`], until shutdown. One per broker, whatever the peers.
+    /// A stalled broker runtime stops it, and with it the control path.
+    fn spawn_alive_stamp(self: Arc<Self>) {
+        tokio::spawn(async move {
+            loop {
+                self.alive_at.fetch_max(
+                    self.millis_since_epoch() + 1,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                tokio::select! {
+                    () = self.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(ALIVE_EVERY) => {}
+                }
+            }
+        });
     }
 
     fn millis_since_epoch(&self) -> u64 {
@@ -597,13 +636,12 @@ impl PeerPool {
             });
         }
         let timeout = request_timeout(&self.config, &message);
+        // Only a pool with a control path reads it.
+        let waiting = (path == Path::Data && self.control.is_some())
+            .then(|| peer.wait(|| self.millis_since_epoch()));
         let answer = connection.request(message, timeout, &self.shutdown).await?;
-        if path == Path::Data {
-            // Plus one, so 0 stays "never".
-            peer.answered_at.store(
-                self.millis_since_epoch() + 1,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        if let Some(waiting) = waiting {
+            waiting.answered(|| self.millis_since_epoch());
         }
         Ok((answer, connection.identity()))
     }

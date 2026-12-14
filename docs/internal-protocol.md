@@ -284,18 +284,26 @@ slowed appends and cache writes. It uses the control connection only once
 it is up: the first such message to a peer goes over the first listener and
 queues a dial in the background.
 
-It also uses it only while the first connection to that peer shows
-progress: some request sent over it, other than one of these control
-messages, was answered within the peer deadline (`peer_deadline`, 800 ms by
-default). Otherwise these messages go over the first connection too. A
-leader whose broker runtime stalls stops sending appends, and on Linux the
-first connection's drivers stall with it without the connection ever
-closing. Its heartbeats then stall too, at most one peer deadline later
-than without a control listener, and its followers elect a new leader. A
-control message's own answer on the first connection does not count: it
-was sent from the control runtime, so it says nothing about the broker
-runtime. A group with nothing else to send to a peer also heartbeats over
-the first connection, as it would without a control listener.
+It also uses it only while two things hold, each measured against the
+peer deadline (`peer_deadline`, 800 ms by default). Otherwise these messages
+go over the first connection too.
+
+- The broker runtime runs. A task on it stamps the time every 100 ms, and
+  the latest stamp must be no older than the deadline. A runtime 100 to 400 ms behind
+  under load, as in #3808, still passes.
+- The data path to that peer is not stuck. A request to it that is not one
+  of these control messages (an append, a forward) must not have waited
+  longer than the deadline with no answer from the peer in that time. A
+  peer with nothing outstanding passes, so a broker that sends a peer only
+  heartbeats keeps them on the control connection. A failed request does
+  not count as an answer.
+
+A leader whose broker runtime stalls stops sending appends, and on Linux
+the first connection's drivers stall with it without the connection ever
+closing. A data path cut while the control port still answers (a firewall
+that drops only the first port) stops appends the same way. In both cases
+its heartbeats then stall too, at most one peer deadline later than without
+a control listener, and its followers elect a new leader.
 
 The handshake names the port the first listener bound. A caller that
 dialled a different port went through a proxy or a port mapping, which

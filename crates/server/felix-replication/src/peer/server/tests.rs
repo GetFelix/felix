@@ -4,7 +4,7 @@ use super::*;
 /// connection needs, and both listeners share one total.** With one place
 /// per source, a control connection counted with the first ones would refuse
 /// the first connection's redial after an idle close, and the control path
-/// waits on that connection's progress (#3808).
+/// is used only while that connection is up (#3808).
 #[test]
 fn a_control_connection_leaves_a_sources_first_place_free() {
     let counts: Arc<parking_lot::Mutex<Admitted>> = Arc::default();

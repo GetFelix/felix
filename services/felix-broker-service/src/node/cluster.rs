@@ -90,11 +90,12 @@ pub(super) fn raft_control_runtime(
 }
 
 /// The peer pool's endpoint on `runtime`. A control message goes around
-/// the first connection only while that connection answered within the
+/// the first connection only while the broker runtime has run within the
 /// peer deadline, the time a leader gives any answer before counting the
-/// call failed. So a leader whose broker runtime stalls stops heartbeating
-/// at most that much later than without the control path, and its
-/// followers elect.
+/// call failed, and no append or other data-path request to that peer has
+/// waited longer than that unanswered. So a leader whose broker runtime or
+/// data path stalls stops heartbeating at most that much later than without
+/// the control path, and its followers elect.
 pub(super) fn control_endpoint(
     runtime: tokio::runtime::Handle,
     settings: crate::config::RaftSettings,

@@ -565,8 +565,8 @@ async fn appends_of_one_key_take_their_turns_in_the_order_read() {
 struct HandledOn {
     raft: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
     requests: parking_lot::Mutex<Vec<tokio::runtime::Id>>,
-    /// Forwards go unanswered while set, as on a stalled broker runtime.
-    stalled: std::sync::atomic::AtomicBool,
+    /// Forwards wait while set, as on a data path that stopped answering.
+    stalled: tokio::sync::watch::Sender<bool>,
 }
 
 #[async_trait::async_trait]
@@ -589,9 +589,7 @@ impl PeerRequestHandler for HandledOn {
         self.requests
             .lock()
             .push(tokio::runtime::Handle::current().id());
-        if self.stalled.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
+        let _ = self.stalled.subscribe().wait_for(|stalled| !stalled).await;
         InternalMessage::ForwardPublishOk(ForwardPublishOk {
             correlation_id: request.correlation_id(),
             first_offset: 10,
@@ -612,6 +610,12 @@ struct ControlPair {
 
 impl ControlPair {
     fn start(progress_within: Duration) -> Self {
+        Self::start_on(progress_within, None)
+    }
+
+    /// [`Self::start`], with the pool built on `broker`, the runtime whose
+    /// liveness it checks.
+    fn start_on(progress_within: Duration, broker: Option<&tokio::runtime::Runtime>) -> Self {
         let control = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -632,9 +636,16 @@ impl ControlPair {
         assert_ne!(control_addr.port(), addr.port());
         let stop = CancellationToken::new();
         tokio::spawn(server.serve(stop.clone()));
+        let _on = broker.map(tokio::runtime::Runtime::enter);
         let pool = PeerPool::new_with_control(
             "broker-a".to_string(),
-            config(),
+            // Long enough that a request held up on purpose is still owed
+            // when a test looks.
+            PeerTransportConfig {
+                request_timeout: Duration::from_secs(5),
+                forward_timeout: Duration::from_secs(5),
+                ..config()
+            },
             CancellationToken::new(),
             None,
             Some(crate::peer::ControlEndpoint {
@@ -747,51 +758,117 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
     pair.stop().await;
 }
 
-/// **Once the first connection to a peer has answered nothing for the
-/// progress window, control messages to it go over the first connection,
-/// and only an answer to something else there sends them back.** A leader
-/// whose broker runtime stalls sends no appends, and on base its heartbeats
-/// stalled with them so the followers elected. Heartbeats that kept going
-/// over the control runtime would hold that leader in place (#3808). A
-/// heartbeat's own answer on the first connection does not count, since it
-/// was sent from the control runtime.
+/// **While a request on the data path to a peer goes unanswered past the
+/// window, control messages to it go over the first connection, and they
+/// return to the control connection once it is answered.** A data path cut
+/// while the control connection still works (a firewall that drops only
+/// the first port) stopped heartbeats along with appends on base, so the
+/// followers elected. Heartbeats that kept going over the control
+/// connection would hold that leader in place (#3808).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn control_messages_stall_with_a_first_connection_that_stops_answering() {
-    let within = Duration::from_millis(500);
+async fn control_messages_follow_a_data_request_left_unanswered() {
+    let within = Duration::from_millis(300);
     let pair = ControlPair::start(within);
     pair.bring_up_control().await;
     pair.raft_taken();
     pair.forward().await;
     pair.beat(pair.addr).await;
-    assert_eq!(
-        pair.raft_taken(),
-        vec![true],
-        "fresh: over the control path"
-    );
+    assert_eq!(pair.raft_taken(), vec![true], "answered: over control");
 
-    // The data path stops: a forward goes unanswered past the window.
-    pair.handled.stalled.store(true, Ordering::SeqCst);
-    let stuck = pair.pool.request(PEER, pair.addr, forward());
-    let (stuck, ()) = tokio::join!(stuck, tokio::time::sleep(within * 2));
-    assert!(stuck.is_err(), "the stalled forward was answered");
+    pair.handled.stalled.send_replace(true);
+    let pool = Arc::clone(&pair.pool);
+    let addr = pair.addr;
+    let stuck = tokio::spawn(async move { pool.request(PEER, addr, forward()).await });
+    tokio::time::sleep(within * 2).await;
     pair.beat(pair.addr).await;
     pair.beat(pair.addr).await;
     assert!(pair.pool.control_connected(PEER));
     assert_eq!(
         pair.raft_taken(),
         vec![false, false],
-        "control messages went around a first connection that stopped answering"
+        "control messages went around a data path that stopped answering"
     );
 
-    pair.handled.stalled.store(false, Ordering::SeqCst);
-    pair.forward().await;
+    pair.handled.stalled.send_replace(false);
+    let answered = stuck.await.expect("task").expect("forward");
+    assert!(
+        matches!(answered, InternalMessage::ForwardPublishOk(_)),
+        "{answered:?}"
+    );
     pair.beat(pair.addr).await;
     assert_eq!(
         pair.raft_taken(),
         vec![true],
-        "progress again: back on control"
+        "answered again: back on control"
     );
     pair.stop().await;
+}
+
+/// **A peer this broker sends nothing else keeps its control messages on
+/// the control connection.** A cache leader that leads no stream group
+/// with a follower there, or a broker back from a restart that only
+/// follows, sends that peer no appends. Silence is not a stall, so their
+/// heartbeats must not fall back to the busy broker runtime (#3808).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_messages_to_a_peer_with_no_data_traffic_stay_on_control() {
+    let within = Duration::from_millis(200);
+    let pair = ControlPair::start(within);
+    pair.bring_up_control().await;
+    pair.raft_taken();
+    tokio::time::sleep(within * 3).await;
+    pair.beat(pair.addr).await;
+    pair.beat(pair.addr).await;
+    assert_eq!(pair.raft_taken(), vec![true, true]);
+    assert!(pair.handled.requests.lock().is_empty(), "no data request");
+    pair.stop().await;
+}
+
+/// **While the broker runtime does not run, control messages go over the
+/// first connection, and they return to the control connection once it
+/// runs again.** A leader whose broker runtime stalls sends no appends, and
+/// on base its heartbeats stalled with them so the followers elected. The
+/// control runtime would keep heartbeating for it (#3808).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_messages_stall_with_the_broker_runtime() {
+    let within = Duration::from_millis(300);
+    let broker = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("broker runtime");
+    let pair = ControlPair::start_on(within, Some(&broker));
+    pair.bring_up_control().await;
+    pair.raft_taken();
+    pair.beat(pair.addr).await;
+    assert_eq!(pair.raft_taken(), vec![true], "running: over control");
+
+    // Its one worker blocks, so no task on it runs.
+    let (blocked_tx, blocked) = tokio::sync::oneshot::channel();
+    let block = within * 4;
+    broker.spawn(async move {
+        let _ = blocked_tx.send(());
+        std::thread::sleep(block);
+    });
+    blocked.await.expect("blocked");
+    tokio::time::sleep(within * 2).await;
+    pair.beat(pair.addr).await;
+    assert_eq!(
+        pair.raft_taken(),
+        vec![false],
+        "a control message went around a stalled broker runtime"
+    );
+
+    let back = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        pair.beat(pair.addr).await;
+        if pair.raft_taken() == vec![true] {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < back, "never back on control");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pair.stop().await;
+    broker.shutdown_background();
 }
 
 /// **A caller that reached the peer through a port mapping never dials its
