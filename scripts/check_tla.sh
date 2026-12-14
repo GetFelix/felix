@@ -1296,7 +1296,8 @@ weights=(
   "FelixRaftMarkerTwoWrites 10"
   # Bounded to the bug's shape: 2.7M distinct, 2.5 min on four local cores.
   "FelixRaftMarkerSnapNextIsLast 7"
-  "FelixRaftCondMarkerPreconditionRetry 10"
+  # 1 h 22 min in dispatch run 49156029661, so it gets a job of its own.
+  "FelixRaftCondMarkerPreconditionRetry 82"
   # Measured on main run 48899262376 and the pull request runs of #3796.
   "FelixRaftCacheFullSnapshot 4"
   "FelixRaftPlacement 4"
@@ -1361,7 +1362,6 @@ pr_minutes=(
   "FelixRaftCachePutAbsentSnapshot 102"
   "FelixRaftCacheCondSnapshot 47"
   "FelixHeadTrimTwoPromotions 28"
-  "FelixRaftCondMarkerPreconditionRetry 18"
   "FelixRaftGroups 20"
   "FelixRaftPlacementPlaceDoomed 12"
   "FelixRaftSleepWake 14"
