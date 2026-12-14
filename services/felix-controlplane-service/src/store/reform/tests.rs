@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use felix_storage::raft_copy::{REPORT_VERSION, WireCopy, WireReport};
 
 use super::*;
+use crate::model::RaftGroupRecord;
 use crate::model::{PlacedInEpoch, RaftOrdered, RaftSeed, RaftTarget, ShardKind, ShardState};
 
 fn set(nodes: &[&str]) -> BTreeSet<String> {
@@ -44,32 +45,27 @@ pub(crate) fn shard() -> ShardAssignment {
             brokers: set(&["a", "b", "c"]),
         }),
         switch: None,
-        raft_copy_ids: members.clone(),
-        raft_target_counter: 0,
-        raft_target: Some(RaftTarget {
-            counter: 1,
-            members: members.clone(),
-        }),
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: Some(RaftSeed {
-            incarnation: 3,
-            epoch: 0,
-            members: members.clone(),
-            starts: Default::default(),
-        }),
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: Some(RaftOrdered {
-            incarnation: 3,
-            epoch: 0,
-            targets: vec![RaftTarget {
+        raft: RaftGroupRecord::default()
+            .with_copy_ids(members.clone())
+            .with_target(Some(RaftTarget {
                 counter: 1,
-                members,
-            }],
-            lost: false,
-        }),
+                members: members.clone(),
+            }))
+            .with_seed(Some(RaftSeed {
+                incarnation: 3,
+                epoch: 0,
+                members: members.clone(),
+                starts: Default::default(),
+            }))
+            .with_ordered(Some(RaftOrdered {
+                incarnation: 3,
+                epoch: 0,
+                targets: vec![RaftTarget {
+                    counter: 1,
+                    members,
+                }],
+                lost: false,
+            })),
     }
 }
 

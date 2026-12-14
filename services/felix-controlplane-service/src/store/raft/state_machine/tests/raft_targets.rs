@@ -33,7 +33,8 @@ async fn counter(machine: &MetadataStateMachine, key: &crate::model::ShardKey) -
         .get_shard_assignment(key)
         .await
         .expect("assignment")
-        .raft_target
+        .raft
+        .target()
         .map(|target| target.counter)
 }
 

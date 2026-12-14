@@ -12,7 +12,8 @@ async fn floor(machine: &MetadataStateMachine, key: &crate::model::ShardKey) -> 
         .get_shard_assignment(key)
         .await
         .expect("assignment")
-        .raft_floor
+        .raft
+        .floor()
         .map(|floor| floor.index)
 }
 

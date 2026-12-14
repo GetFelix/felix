@@ -1133,7 +1133,11 @@ routes; no Raft path reads it. The Raft store writes it only at metadata level
 
 The Raft store writes it only at metadata level 22.
 
-A shard on Raft also carries `raft_copy_ids`, the copy id each
+A shard on Raft also carries a group record, the `raft_*` fields, which only
+the store's apply fills in: placement builds assignments with an empty one, and
+a write's own copy is replaced. In code it is `RaftGroupRecord`; in the JSON
+its fields sit flat beside the rest of the assignment, as they always have.
+It holds `raft_copy_ids`, the copy id each
 broker in its set reported through `POST /v1/nodes/{node_id}/raft-copy-id`,
 and `raft_target`: `counter` and `members`, copy id by node id. The store
 writes the target once every broker in the set has an id, and again with the

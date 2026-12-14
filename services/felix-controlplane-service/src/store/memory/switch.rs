@@ -263,14 +263,14 @@ pub(super) async fn record_raft_copy_id(
             group_epoch.unwrap_or(0)
         )));
     }
-    if existing.raft_copy_ids.get(node_id) == Some(&copy_id) {
+    if existing.raft.copy_ids().get(node_id) == Some(&copy_id) {
         return Ok(false);
     }
     let mut stored = existing.clone();
     if started_on_raft && keep_ordered {
         stored.start_native_raft_ordered();
     }
-    stored.raft_copy_ids.insert(node_id.to_string(), copy_id);
+    stored.record_raft_copy_id(node_id, copy_id);
     let moved = stored
         .settle_raft_target(hold_formed)
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
@@ -345,8 +345,8 @@ pub(super) async fn record_raft_floors(
         // this incarnation and epoch. Before the floor, which a shard started
         // on Raft keeps only from level 62.
         let in_target = record
-            .raft_target
-            .as_ref()
+            .raft
+            .target()
             .is_some_and(|target| target.members.contains_key(node_id));
         if mark_formed && in_target {
             record.mark_raft_formed(report.incarnation, report.epoch);
@@ -359,10 +359,10 @@ pub(super) async fn record_raft_floors(
             Some(voters) => {
                 voters.contains_key(node_id)
                     && (in_target
-                        || (record.raft_target.is_none()
+                        || (record.raft.target().is_none()
                             && record
-                                .raft_voters
-                                .as_ref()
+                                .raft
+                                .voters()
                                 .is_some_and(|held| held.members.contains_key(node_id))))
             }
             None => false,
