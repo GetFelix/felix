@@ -153,7 +153,16 @@ fn pinned(stream: &str, shard: u32, leader: &str) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     }
 }
 
@@ -183,7 +192,16 @@ fn assigned(stream: &str, leader: &str, replicas: &[&str]) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     }
 }
 
@@ -192,20 +210,20 @@ fn assigned(stream: &str, leader: &str, replicas: &[&str]) -> ShardAssignment {
 /// a durable shard needs before it is decided.
 fn formed(mut assignment: ShardAssignment) -> ShardAssignment {
     let members: BTreeMap<String, u64> = assignment.nodes().map(|n| (n.clone(), 7)).collect();
-    assignment.raft.set_target(Some(crate::model::RaftTarget {
+    assignment.raft_target = Some(crate::model::RaftTarget {
         counter: 2,
         members: members.clone(),
-    }));
-    assignment.raft.set_formed(Some(crate::model::RaftFormed {
+    });
+    assignment.raft_formed = Some(crate::model::RaftFormed {
         incarnation: assignment.incarnation,
         epoch: 0,
-    }));
-    assignment.raft.set_voters(Some(crate::model::RaftVoters {
+    });
+    assignment.raft_voters = Some(crate::model::RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 1,
         members: members.clone(),
-    }));
-    assignment.raft.set_copy_ids(members);
+    });
+    assignment.raft_copy_ids = members;
     assignment
 }

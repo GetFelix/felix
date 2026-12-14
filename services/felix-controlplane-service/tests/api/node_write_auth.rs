@@ -431,7 +431,16 @@ async fn seed_shard(store: &MetadataStore, leader: &str, generation: u64) {
                 readmitted: Default::default(),
                 placed: None,
                 switch: None,
-                raft: Default::default(),
+                raft_copy_ids: Default::default(),
+                raft_target: None,
+                raft_target_counter: 0,
+                raft_floor: None,
+                raft_formed: None,
+                raft_voters: None,
+                raft_seed: None,
+                raft_bases: None,
+                raft_leader: None,
+                raft_ordered: None,
             })
             .await
             .expect("assign");

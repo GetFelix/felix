@@ -79,21 +79,21 @@ fn raft_member_on_diskless() -> Vec<ShardAssignment> {
         .iter()
         .map(|node| (node.to_string(), 7))
         .collect();
-    assignment.raft.set_target(Some(crate::model::RaftTarget {
+    assignment.raft_target = Some(crate::model::RaftTarget {
         counter: 2,
         members: members.clone().into_iter().collect(),
-    }));
-    assignment.raft.set_formed(Some(crate::model::RaftFormed {
+    });
+    assignment.raft_formed = Some(crate::model::RaftFormed {
         incarnation: assignment.incarnation,
         epoch: 0,
-    }));
-    assignment.raft.set_voters(Some(crate::model::RaftVoters {
+    });
+    assignment.raft_voters = Some(crate::model::RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 1,
         members: members.clone().into_iter().collect(),
-    }));
-    assignment.raft.set_copy_ids(members.into_iter().collect());
+    });
+    assignment.raft_copy_ids = members.into_iter().collect();
     vec![assignment]
 }
 

@@ -128,8 +128,7 @@ impl ShardAssignment {
             ));
         }
         if self
-            .raft
-            .target
+            .raft_target
             .as_ref()
             .is_some_and(|target| !only(target.members.keys(), node))
         {

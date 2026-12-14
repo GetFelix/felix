@@ -4,7 +4,7 @@
 //! `store::apply`, so they cannot answer differently.
 use async_trait::async_trait;
 
-use crate::model::{Node, RaftGroupRecord, ShardAssignment};
+use crate::model::{Node, ShardAssignment};
 use crate::store::export::ExportedState;
 use crate::store::identity::GroupIdentity;
 use crate::store::raft::command::{MetaCommand, MetaResponse};
@@ -183,8 +183,14 @@ pub(crate) fn drop_unstorable_fence_ids(level: u16, assignment: &mut ShardAssign
     assignment.readmitted.clear();
     assignment.placed = None;
     assignment.switch = None;
-    // The Raft group record is built only by the apply; placement has none.
-    assignment.raft = RaftGroupRecord::default();
+    assignment.raft_copy_ids.clear();
+    assignment.raft_target = None;
+    assignment.raft_target_counter = 0;
+    assignment.raft_floor = None;
+    assignment.raft_formed = None;
+    assignment.raft_voters = None;
+    assignment.raft_ordered = None;
+    assignment.raft_leader = None;
 }
 
 /// The floor a rename past a refusal's ballot is written with at `level`; 0,

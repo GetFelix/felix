@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use felix_storage::raft_copy::EpochLogId;
 
 use super::*;
-use crate::model::RaftGroupRecord;
 use crate::model::{
     PlacedInEpoch, RaftFloor, RaftOrdered, RaftTarget, ShardKey, ShardKind, ShardState,
 };
@@ -51,30 +50,35 @@ fn assignment() -> ShardAssignment {
             brokers: set(&["a", "b", "c", "d"]),
         }),
         switch: None,
-        raft: RaftGroupRecord::default()
-            .with_copy_ids(BTreeMap::from([
-                ("a".to_string(), 11),
-                ("b".to_string(), 12),
-                ("d".to_string(), 14),
-            ]))
-            .with_target(Some(target(2, &[("a", 11), ("b", 12), ("d", 14)])))
-            .with_floor(Some(RaftFloor {
-                incarnation: 3,
-                offset_floor: 40,
-                epoch: 0,
-                index: 40,
-                term: 5,
-                next_offset: None,
-            }))
-            .with_ordered(Some(RaftOrdered {
-                incarnation: 3,
-                epoch: 0,
-                targets: vec![
-                    target(1, &[("a", 11), ("b", 12), ("c", 13)]),
-                    target(2, &[("a", 11), ("b", 12), ("d", 14)]),
-                ],
-                lost: false,
-            })),
+        raft_copy_ids: BTreeMap::from([
+            ("a".to_string(), 11),
+            ("b".to_string(), 12),
+            ("d".to_string(), 14),
+        ]),
+        raft_target_counter: 0,
+        raft_target: Some(target(2, &[("a", 11), ("b", 12), ("d", 14)])),
+        raft_floor: Some(RaftFloor {
+            incarnation: 3,
+            offset_floor: 40,
+            epoch: 0,
+            index: 40,
+            term: 5,
+            next_offset: None,
+        }),
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: Some(RaftOrdered {
+            incarnation: 3,
+            epoch: 0,
+            targets: vec![
+                target(1, &[("a", 11), ("b", 12), ("c", 13)]),
+                target(2, &[("a", 11), ("b", 12), ("d", 14)]),
+            ],
+            lost: false,
+        }),
     }
 }
 
@@ -119,7 +123,7 @@ fn the_record_carries_what_the_shard_holds() {
 #[test]
 fn a_floor_of_another_incarnation_is_dropped() {
     let mut a = assignment();
-    a.raft.floor.as_mut().expect("floor").incarnation = 2;
+    a.raft_floor.as_mut().expect("floor").incarnation = 2;
     let record = a.reform_record(&BTreeSet::new()).expect("epoch 0");
     assert_eq!(record.floor, None);
     assert_eq!(record.offset_floor, None);
@@ -129,7 +133,7 @@ fn a_floor_of_another_incarnation_is_dropped() {
 #[test]
 fn a_floor_of_another_epoch_is_dropped() {
     let mut a = assignment();
-    a.raft.floor.as_mut().expect("floor").epoch = 1;
+    a.raft_floor.as_mut().expect("floor").epoch = 1;
     let record = a.reform_record(&BTreeSet::new()).expect("epoch 0");
     assert_eq!(record.floor, None);
 }
@@ -154,7 +158,7 @@ fn a_group_past_epoch_zero_is_refused() {
 fn what_the_record_cannot_vouch_for_stays_unknown() {
     let mut a = assignment();
     a.placed = None;
-    a.raft.ordered.as_mut().expect("ordered").lost = true;
+    a.raft_ordered.as_mut().expect("ordered").lost = true;
     let record = a.reform_record(&BTreeSet::new()).expect("epoch 0");
     assert_eq!(record.placed, None);
     assert_eq!(record.ordered, None);
@@ -179,7 +183,7 @@ fn seed(incarnation: u64, epoch: u64, pairs: &[(&str, u64)]) -> RaftSeed {
 #[test]
 fn only_the_current_epochs_seed_is_read() {
     let mut a = assignment();
-    a.raft.seed = Some(seed(3, 0, &[("a", 11), ("b", 12), ("c", 13)]));
+    a.raft_seed = Some(seed(3, 0, &[("a", 11), ("b", 12), ("c", 13)]));
     let record = a.reform_record(&BTreeSet::new()).expect("epoch 0");
     assert_eq!(
         record.seed,
@@ -187,7 +191,7 @@ fn only_the_current_epochs_seed_is_read() {
     );
 
     for stale in [seed(2, 0, &[("a", 11)]), seed(3, 1, &[("a", 11)])] {
-        a.raft.seed = Some(stale);
+        a.raft_seed = Some(stale);
         let record = a.reform_record(&BTreeSet::new()).expect("epoch 0");
         assert_eq!(record.seed, None);
     }
@@ -200,46 +204,44 @@ fn only_the_current_epochs_seed_is_read() {
 fn the_first_target_of_the_epoch_is_its_seed() {
     let first = target(1, &[("a", 11), ("b", 12), ("c", 13)]);
     let mut a = assignment();
-    a.raft.target = Some(first.clone());
-    a.raft.ordered.as_mut().expect("ordered").targets = vec![first.clone()];
+    a.raft_target = Some(first.clone());
+    a.raft_ordered.as_mut().expect("ordered").targets = vec![first.clone()];
     a.seed_from_first_target();
     assert_eq!(
-        a.raft.seed,
+        a.raft_seed,
         Some(seed(3, 0, &[("a", 11), ("b", 12), ("c", 13)]))
     );
 
     // A later target, such as a wiped copy's new id, leaves it alone.
     let second = target(2, &[("a", 11), ("b", 12), ("c", 23)]);
-    a.raft.target = Some(second.clone());
-    a.raft
-        .ordered
+    a.raft_target = Some(second.clone());
+    a.raft_ordered
         .as_mut()
         .expect("ordered")
         .targets
         .push(second);
     a.seed_from_first_target();
     assert_eq!(
-        a.raft.seed,
+        a.raft_seed,
         Some(seed(3, 0, &[("a", 11), ("b", 12), ("c", 13)]))
     );
 
     // Even when the target in force is the list's first again.
     let mut late = assignment();
-    late.raft.target = late
-        .raft
-        .ordered
+    late.raft_target = late
+        .raft_ordered
         .as_ref()
         .and_then(|o| o.targets.first().cloned());
     late.seed_from_first_target();
-    assert_eq!(late.raft.seed, None, "two targets on the list");
+    assert_eq!(late.raft_seed, None, "two targets on the list");
 
     let mut lost = assignment();
-    lost.raft.target = Some(first.clone());
-    let ordered = lost.raft.ordered.as_mut().expect("ordered");
+    lost.raft_target = Some(first.clone());
+    let ordered = lost.raft_ordered.as_mut().expect("ordered");
     ordered.targets = vec![first];
     ordered.lost = true;
     lost.seed_from_first_target();
-    assert_eq!(lost.raft.seed, None, "lost list");
+    assert_eq!(lost.raft_seed, None, "lost list");
 }
 
 fn base(last: Option<(u64, u64, u64)>, first_index: u64) -> RaftEpochBase {
@@ -272,14 +274,14 @@ fn a_re_form_writes_the_next_epochs_record() {
         a.placed.as_ref().map(|placed| placed.brokers.clone()),
         Some(set(&["a", "b", "d"]))
     );
-    assert_eq!(a.raft.seed, Some(seed(3, 1, &[("a", 11), ("b", 12)])));
+    assert_eq!(a.raft_seed, Some(seed(3, 1, &[("a", 11), ("b", 12)])));
     // The target stays: it is what tells the new leader to add the learner
     // `d` and promote it once it has caught up.
     assert_eq!(
-        a.raft.target,
+        a.raft_target,
         Some(target(2, &[("a", 11), ("b", 12), ("d", 14)]))
     );
-    let ordered = a.raft.ordered.as_ref().expect("ordered");
+    let ordered = a.raft_ordered.as_ref().expect("ordered");
     assert_eq!((ordered.epoch, ordered.targets.len()), (1, 0));
 
     let record = a.reform_record(&BTreeSet::new()).expect("bases recorded");
@@ -356,7 +358,7 @@ fn a_re_form_write_refuses_what_it_cannot_vouch_for() {
         ReformWriteError::BaseBehind(_)
     ));
     let mut unrecorded = once;
-    unrecorded.raft.bases = None;
+    unrecorded.raft_bases = None;
     assert_eq!(
         refused(unrecorded, 1, base(None, 60), voters()),
         ReformWriteError::Record(ReformRecordError::BasesNotRecorded(1))
@@ -371,7 +373,7 @@ fn a_re_form_write_refuses_what_it_cannot_vouch_for() {
 fn a_floor_raised_after_the_plan_refuses_the_start() {
     let voters = || copies(&[("a", 11), ("b", 12)]);
     let mut raised = assignment();
-    if let Some(floor) = raised.raft.floor.as_mut() {
+    if let Some(floor) = raised.raft_floor.as_mut() {
         floor.offset_floor = 50;
         floor.index = 50;
     }
@@ -455,17 +457,17 @@ fn a_write_keeps_the_stored_seed_and_bases() {
     )
     .expect("epoch 1");
     let mut write = assignment();
-    write.raft.seed = Some(seed(3, 1, &[("e", 1)]));
-    write.raft.bases = None;
+    write.raft_seed = Some(seed(3, 1, &[("e", 1)]));
+    write.raft_bases = None;
     write.carry_raft_epochs(Some(&held));
     assert_eq!(
-        (&write.raft.seed, &write.raft.bases),
-        (&held.raft.seed, &held.raft.bases)
+        (&write.raft_seed, &write.raft_bases),
+        (&held.raft_seed, &held.raft_bases)
     );
 
     write.incarnation = 4;
     write.carry_raft_epochs(Some(&held));
-    assert_eq!((write.raft.seed, write.raft.bases), (None, None));
+    assert_eq!((write.raft_seed, write.raft_bases), (None, None));
 }
 
 /// A plan made for an earlier incarnation of the stream never starts the
@@ -515,8 +517,7 @@ fn a_lost_range_ending_below_the_bases_end_index_is_kept() {
     a.start_reformed_epoch(0, &BTreeSet::new(), Some(40), low, copies(&[("a", 11)]))
         .expect("offsets lag the indexes");
     assert_eq!(
-        a.raft
-            .bases
+        a.raft_bases
             .as_ref()
             .and_then(|b| b.bases.last())
             .and_then(|b| b.lost_end),
@@ -531,7 +532,7 @@ fn offset_start(
     next_offset: Option<u64>,
 ) -> (ShardAssignment, ReformEpochStart) {
     let mut a = assignment();
-    if let Some(floor) = &mut a.raft.floor {
+    if let Some(floor) = &mut a.raft_floor {
         floor.next_offset = next_offset;
     }
     let mut base = base(Some((40, 0, 5)), 45);

@@ -438,7 +438,16 @@ async fn a_first_assignment_is_listed_and_a_later_write_is_not(store: &MetadataS
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     };
     let first = store
         .put_shard_assignment(assigned.clone())

@@ -62,8 +62,7 @@ fn set(record: &ShardAssignment) -> BTreeSet<String> {
 
 fn voters(record: &ShardAssignment) -> BTreeSet<String> {
     record
-        .raft
-        .voters()
+        .raft_voters
         .as_ref()
         .map(|voters| voters.members.keys().cloned().collect())
         .unwrap_or_default()
@@ -73,9 +72,8 @@ fn voters(record: &ShardAssignment) -> BTreeSet<String> {
 /// the group is told to reach.
 fn seats(record: &ShardAssignment) -> BTreeSet<String> {
     let target = record
-        .raft
-        .target()
-        .into_iter()
+        .raft_target
+        .iter()
         .flat_map(|target| target.members.keys().cloned());
     set(record)
         .into_iter()

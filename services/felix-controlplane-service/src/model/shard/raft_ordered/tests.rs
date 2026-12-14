@@ -2,7 +2,6 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::model::RaftGroupRecord;
 use crate::model::{ShardKey, ShardKind, ShardState};
 
 fn assignment() -> ShardAssignment {
@@ -31,14 +30,23 @@ fn assignment() -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     }
 }
 
 /// Report `pairs` and write the target they make, as a copy-id report does.
 fn order(a: &mut ShardAssignment, pairs: &[(&str, u64)], kept: bool) {
     for (node, id) in pairs {
-        a.raft.copy_ids.insert(node.to_string(), *id);
+        a.raft_copy_ids.insert(node.to_string(), *id);
     }
     if a.settle_raft_target(true).expect("counter") {
         a.order_raft_target(kept);
@@ -79,8 +87,8 @@ fn started() -> ShardAssignment {
 fn a_new_copy_id_appends_and_the_first_target_stays() {
     let mut a = started();
     order(&mut a, &[("broker-b", 9)], true);
-    assert_eq!(a.raft.target.as_ref().map(|t| t.counter), Some(2));
-    let ordered = a.raft.ordered.as_ref().expect("list");
+    assert_eq!(a.raft_target.as_ref().map(|t| t.counter), Some(2));
+    let ordered = a.raft_ordered.as_ref().expect("list");
     assert_eq!(
         ordered
             .targets
@@ -105,19 +113,21 @@ fn a_set_change_keeps_the_list() {
     let before = started();
     let mut after = ShardAssignment {
         replicas: vec!["broker-b".to_string(), "broker-d".to_string()],
-        raft: RaftGroupRecord::default(),
+        raft_copy_ids: Default::default(),
+        raft_target: None,
+        raft_ordered: None,
         ..before.clone()
     };
     after.carry_raft_target(Some(&before), true);
     after.carry_raft_ordered(Some(&before));
-    assert_eq!(after.raft.target, None);
+    assert_eq!(after.raft_target, None);
     order(
         &mut after,
         &[("broker-a", 1), ("broker-b", 2), ("broker-d", 4)],
         true,
     );
     // The count goes on from the dropped target.
-    assert_eq!(after.raft.target.as_ref().map(|t| t.counter), Some(2));
+    assert_eq!(after.raft_target.as_ref().map(|t| t.counter), Some(2));
     assert_eq!(
         after.ordered_voter_sets(),
         Some(vec![
@@ -135,7 +145,7 @@ fn a_new_incarnation_or_epoch_reads_as_unknown_until_started_again() {
         ..before.clone()
     };
     recreated.carry_raft_ordered(Some(&before));
-    assert_eq!(recreated.raft.ordered, None);
+    assert_eq!(recreated.raft_ordered, None);
 
     let mut reformed = before.clone();
     reformed.placed = Some(crate::model::PlacedInEpoch {
@@ -155,8 +165,8 @@ fn never_started_reads_as_unknown() {
         &[("broker-a", 1), ("broker-b", 2), ("broker-c", 3)],
         true,
     );
-    assert!(a.raft.target.is_some());
-    assert_eq!(a.raft.ordered, None);
+    assert!(a.raft_target.is_some());
+    assert_eq!(a.raft_ordered, None);
     assert_eq!(a.ordered_voter_sets(), None);
 }
 
@@ -164,7 +174,7 @@ fn never_started_reads_as_unknown() {
 fn a_target_not_kept_marks_the_list_lost() {
     let mut a = started();
     order(&mut a, &[("broker-b", 9)], false);
-    assert!(a.raft.ordered.as_ref().expect("list").lost);
+    assert!(a.raft_ordered.as_ref().expect("list").lost);
     assert_eq!(a.ordered_voter_sets(), None);
     // Lost stays lost for the epoch.
     order(&mut a, &[("broker-b", 10)], true);
@@ -176,8 +186,8 @@ fn a_target_ordered_again_is_listed_once() {
     let mut a = started();
     order(&mut a, &[("broker-b", 9)], true);
     order(&mut a, &[("broker-b", 2)], true);
-    assert_eq!(a.raft.target.as_ref().map(|t| t.counter), Some(3));
-    assert_eq!(a.raft.ordered.as_ref().expect("list").targets.len(), 2);
+    assert_eq!(a.raft_target.as_ref().map(|t| t.counter), Some(3));
+    assert_eq!(a.raft_ordered.as_ref().expect("list").targets.len(), 2);
 }
 
 #[test]
@@ -187,7 +197,7 @@ fn past_the_cap_the_list_is_lost() {
         order(&mut a, &[("broker-b", 100 + id)], true);
     }
     assert_eq!(
-        a.raft.ordered.as_ref().expect("list").targets.len(),
+        a.raft_ordered.as_ref().expect("list").targets.len(),
         RAFT_ORDERED_CAP
     );
     assert!(a.ordered_voter_sets().is_some());

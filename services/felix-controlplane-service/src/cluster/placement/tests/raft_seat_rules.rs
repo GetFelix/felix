@@ -66,21 +66,21 @@ fn formed(leader: &str, followers: &[&str], epoch: u64) -> ShardAssignment {
             brokers: members.keys().cloned().collect(),
         });
     }
-    assignment.raft.set_target(Some(RaftTarget {
+    assignment.raft_target = Some(RaftTarget {
         counter: 2,
         members: members.clone(),
-    }));
-    assignment.raft.set_formed(Some(RaftFormed {
+    });
+    assignment.raft_formed = Some(RaftFormed {
         incarnation: assignment.incarnation,
         epoch,
-    }));
-    assignment.raft.set_voters(Some(RaftVoters {
+    });
+    assignment.raft_voters = Some(RaftVoters {
         incarnation: assignment.incarnation,
         epoch,
         index: 1,
         members: members.clone(),
-    }));
-    assignment.raft.set_copy_ids(members);
+    });
+    assignment.raft_copy_ids = members;
     assignment
 }
 

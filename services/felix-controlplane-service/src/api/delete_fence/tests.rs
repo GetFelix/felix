@@ -53,9 +53,9 @@ async fn placed_with_keys() -> (
     assignment.key = crate::test_support::shard_zero();
     assignment.leader = "broker-x".to_string();
     assignment.replicas = vec!["broker-y".to_string()];
-    assignment.raft.set_target(None);
-    assignment.raft.set_voters(None);
-    assignment.raft.set_copy_ids(Default::default());
+    assignment.raft_target = None;
+    assignment.raft_voters = None;
+    assignment.raft_copy_ids = Default::default();
     let assignment = store
         .put_shard_assignment(assignment)
         .await
@@ -99,7 +99,7 @@ async fn targeted(store: &MetadataStore, assignment: &crate::model::ShardAssignm
         .get_shard_assignment(&assignment.key)
         .await
         .expect("assignment");
-    assert!(stored.raft.target().is_some(), "no target stored");
+    assert!(stored.raft_target.is_some(), "no target stored");
 }
 
 async fn send(
@@ -277,9 +277,9 @@ async fn cache_placed(store: &Arc<MetadataStore>) -> StreamKey {
     };
     assignment.leader = "broker-x".to_string();
     assignment.replicas = vec!["broker-y".to_string()];
-    assignment.raft.set_target(None);
-    assignment.raft.set_voters(None);
-    assignment.raft.set_copy_ids(Default::default());
+    assignment.raft_target = None;
+    assignment.raft_voters = None;
+    assignment.raft_copy_ids = Default::default();
     let assignment = store
         .put_shard_assignment(assignment)
         .await

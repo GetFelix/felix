@@ -42,7 +42,7 @@ impl ShardAssignment {
     /// that writes [`super::PlacedInEpoch::next_epoch`] must call this in the
     /// same write.
     pub(crate) fn start_raft_ordered(&mut self) {
-        self.raft.ordered = Some(RaftOrdered {
+        self.raft_ordered = Some(RaftOrdered {
             incarnation: self.incarnation,
             epoch: self.group_epoch(),
             targets: Vec::new(),
@@ -57,11 +57,11 @@ impl ShardAssignment {
     /// (`placed`), such as a restored one: a list started late would miss
     /// targets ordered before it.
     pub(crate) fn start_native_raft_ordered(&mut self) {
-        let started = self.raft.ordered.as_ref().is_some_and(|ordered| {
+        let started = self.raft_ordered.as_ref().is_some_and(|ordered| {
             ordered.incarnation == self.incarnation && ordered.epoch == self.group_epoch()
         });
         let first_epoch = self.placed.as_ref().is_some_and(|placed| placed.epoch == 0);
-        if !started && first_epoch && self.raft.target.is_none() {
+        if !started && first_epoch && self.raft_target.is_none() {
             self.start_raft_ordered();
         }
     }
@@ -71,12 +71,11 @@ impl ShardAssignment {
     /// then not on it, so the list is marked lost.
     pub(crate) fn order_raft_target(&mut self, kept: bool) {
         let (incarnation, epoch) = (self.incarnation, self.group_epoch());
-        let Some(target) = self.raft.target.clone() else {
+        let Some(target) = self.raft_target.clone() else {
             return;
         };
         let Some(ordered) = self
-            .raft
-            .ordered
+            .raft_ordered
             .as_mut()
             .filter(|ordered| ordered.incarnation == incarnation && ordered.epoch == epoch)
         else {
@@ -101,8 +100,8 @@ impl ShardAssignment {
     /// incarnation: a set change or a leader move stays in the epoch. A new
     /// incarnation is a new group, which starts its own list on its switch.
     pub(crate) fn carry_raft_ordered(&mut self, previous: Option<&ShardAssignment>) {
-        self.raft.ordered = previous
-            .and_then(|previous| previous.raft.ordered.clone())
+        self.raft_ordered = previous
+            .and_then(|previous| previous.raft_ordered.clone())
             .filter(|ordered| ordered.incarnation == self.incarnation);
     }
 
@@ -113,7 +112,7 @@ impl ShardAssignment {
     /// started at this epoch's start and nothing of it was lost, so a shard
     /// that switched before the list's metadata level reads as unknown.
     pub fn ordered_voter_sets(&self) -> Option<Vec<BTreeSet<(String, u64)>>> {
-        let ordered = self.raft.ordered.as_ref().filter(|ordered| {
+        let ordered = self.raft_ordered.as_ref().filter(|ordered| {
             ordered.incarnation == self.incarnation
                 && ordered.epoch == self.group_epoch()
                 && !ordered.lost
@@ -137,7 +136,7 @@ impl ShardAssignment {
     /// as the backup, with the same incarnation and epoch, which targets
     /// ordered since would be missing from.
     pub(crate) fn lose_raft_ordered(&mut self) {
-        if let Some(ordered) = &mut self.raft.ordered {
+        if let Some(ordered) = &mut self.raft_ordered {
             ordered.lost = true;
         }
     }

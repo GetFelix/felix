@@ -2,7 +2,6 @@
 //! group reported electing, since the group's leader does not hand over
 //! while a voter is down (#3041).
 use super::*;
-use crate::model::RaftGroupRecord;
 use crate::model::{RaftLeader, RaftTarget, RaftVoters};
 
 const ABC: [&str; 3] = ["broker-a", "broker-b", "broker-c"];
@@ -21,31 +20,31 @@ fn formed(leader: &str, set: &[&str]) -> ShardAssignment {
         .map(|node| node.to_string())
         .collect();
     let copies: BTreeMap<String, u64> = set.iter().map(|node| (node.to_string(), 7)).collect();
-    a.raft.set_target(Some(RaftTarget {
+    a.raft_target = Some(RaftTarget {
         counter: 2,
         members: copies.clone(),
-    }));
-    a.raft.set_formed(Some(crate::model::RaftFormed {
+    });
+    a.raft_formed = Some(crate::model::RaftFormed {
         incarnation: a.incarnation,
         epoch: 0,
-    }));
-    a.raft.set_voters(Some(RaftVoters {
+    });
+    a.raft_voters = Some(RaftVoters {
         incarnation: a.incarnation,
         epoch: 0,
         index: 1,
         members: copies.clone(),
-    }));
-    a.raft.set_copy_ids(copies);
+    });
+    a.raft_copy_ids = copies;
     a
 }
 
 fn reported(mut a: ShardAssignment, node: &str, term: u64) -> ShardAssignment {
-    a.raft.set_leader(Some(RaftLeader {
+    a.raft_leader = Some(RaftLeader {
         incarnation: a.incarnation,
         epoch: 0,
         term,
         node: node.to_string(),
-    }));
+    });
     a
 }
 
@@ -115,7 +114,7 @@ fn passes(
                 names.push(written.leader.clone());
             }
             existing = ShardAssignment {
-                raft: RaftGroupRecord::default().with_leader(existing.raft.leader().cloned()),
+                raft_leader: existing.raft_leader.clone(),
                 ..written.clone()
             };
         }
@@ -206,8 +205,7 @@ fn a_report_naming_a_non_voter_or_a_down_broker_is_ignored() {
     let other = other_than(&first);
     let mut not_voting = reported(formed("broker-a", &ABC), other, 5);
     not_voting
-        .raft
-        .voters_mut()
+        .raft_voters
         .as_mut()
         .expect("voters")
         .members

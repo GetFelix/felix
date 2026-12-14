@@ -83,7 +83,16 @@ fn assignment(leader: &str) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     }
 }
 
@@ -441,12 +450,12 @@ async fn the_view_leaves_out_the_reported_leader() {
     let fixture = fixture().await;
     fixture.assign("broker-x").await;
     let mut item = fixture.store.list_shard_assignments().await.expect("list")[0].clone();
-    item.raft.set_leader(Some(crate::model::RaftLeader {
+    item.raft_leader = Some(crate::model::RaftLeader {
         incarnation: item.incarnation,
         epoch: 0,
         term: 3,
         node: "broker-x".to_string(),
-    }));
+    });
     let view = super::routed(&Default::default(), item, Some(4));
     let json = serde_json::to_value(&view).expect("json");
     assert!(json.get("raft_leader").is_none(), "{json}");
@@ -461,14 +470,14 @@ async fn the_view_keeps_the_floor() {
     let fixture = fixture().await;
     fixture.assign("broker-x").await;
     let mut item = fixture.store.list_shard_assignments().await.expect("list")[0].clone();
-    item.raft.set_floor(Some(crate::model::RaftFloor {
+    item.raft_floor = Some(crate::model::RaftFloor {
         incarnation: item.incarnation,
         offset_floor: 30,
         epoch: 0,
         index: 30,
         term: 2,
         next_offset: Some(31),
-    }));
+    });
     let view = super::routed(&Default::default(), item, Some(4));
     let json = serde_json::to_value(&view).expect("json");
     assert_eq!(json["raft_floor"]["offset_floor"], 30, "{json}");

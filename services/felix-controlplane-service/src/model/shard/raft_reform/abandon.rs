@@ -103,8 +103,7 @@ impl ShardAssignment {
         .first_index()
         .ok_or(AbandonError::NoIndexLeft)?;
         let held = self
-            .raft
-            .floor
+            .raft_floor
             .as_ref()
             .filter(|floor| floor.incarnation == self.incarnation);
         let floor = held.map(|floor| floor.index.max(floor.offset_floor));
@@ -183,8 +182,7 @@ impl ShardAssignment {
         // The base is empty, so every offset a leader reported committed is
         // lost. The epoch starts its offsets on the line, as its indexes.
         let lost_end = self
-            .raft
-            .floor
+            .raft_floor
             .as_ref()
             .filter(|floor| start.offsets && floor.incarnation == self.incarnation)
             .and_then(|floor| floor.next_offset)
@@ -217,21 +215,20 @@ impl ShardAssignment {
         });
         // Nothing of the lost group names a voter of the new one. The new
         // leader's first copy id report seeds the epoch, as at epoch 0.
-        next.raft.copy_ids = Default::default();
+        next.raft_copy_ids = Default::default();
         // The count goes on from the dropped target, as for a set change, so
         // no later target reads as older than one a copy already acted on.
-        next.raft.target_counter = self
-            .raft
-            .target
+        next.raft_target_counter = self
+            .raft_target
             .as_ref()
-            .map_or(self.raft.target_counter, |target| target.counter)
-            .max(self.raft.target_counter);
-        next.raft.target = None;
-        next.raft.formed = None;
-        next.raft.voters = None;
-        next.raft.seed = None;
-        next.raft.leader = None;
-        next.raft.bases = Some(RaftBases {
+            .map_or(self.raft_target_counter, |target| target.counter)
+            .max(self.raft_target_counter);
+        next.raft_target = None;
+        next.raft_formed = None;
+        next.raft_voters = None;
+        next.raft_seed = None;
+        next.raft_leader = None;
+        next.raft_bases = Some(RaftBases {
             incarnation: self.incarnation,
             bases,
         });
@@ -247,8 +244,7 @@ impl ShardAssignment {
             && self.generation == start.expected_generation + 1
             && self.leader == start.leader
             && self
-                .raft
-                .bases
+                .raft_bases
                 .as_ref()
                 .and_then(|held| held.bases.last())
                 .is_some_and(|base| base.base_last.is_none())

@@ -16,15 +16,15 @@ fn shard_on(shard: u32, leader: &str, followers: &[&str], voters: &[&str]) -> Sh
     assignment.replicas = followers.iter().map(|node| node.to_string()).collect();
     assignment.state = ShardState::Active;
     let members: BTreeMap<String, u64> = assignment.nodes().map(|n| (n.clone(), 7)).collect();
-    assignment.raft.set_target(Some(RaftTarget {
+    assignment.raft_target = Some(RaftTarget {
         counter: 2,
         members: members.clone(),
-    }));
-    assignment.raft.set_formed(Some(RaftFormed {
+    });
+    assignment.raft_formed = Some(RaftFormed {
         incarnation: assignment.incarnation,
         epoch: 0,
-    }));
-    assignment.raft.set_voters(Some(RaftVoters {
+    });
+    assignment.raft_voters = Some(RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 1,
@@ -33,8 +33,8 @@ fn shard_on(shard: u32, leader: &str, followers: &[&str], voters: &[&str]) -> Sh
             .filter(|(node, _)| voters.contains(&node.as_str()))
             .map(|(node, copy)| (node.clone(), *copy))
             .collect(),
-    }));
-    assignment.raft.set_copy_ids(members);
+    });
+    assignment.raft_copy_ids = members;
     assignment
 }
 
@@ -304,8 +304,8 @@ fn a_drain_move_whose_destination_dies_unopened_is_undone_first() {
     let streams = vec![replicated_stream("orders", 1, 1)];
     let opened = shard_on(0, "broker-a", &["broker-b"], &["broker-a"]);
     let mut unopened = opened.clone();
-    unopened.raft.set_target(None);
-    unopened.raft.copy_ids_mut().remove("broker-b");
+    unopened.raft_target = None;
+    unopened.raft_copy_ids.remove("broker-b");
     let a_only: BTreeSet<String> = ["broker-a".to_string()].into();
 
     let mut down = a_is(
@@ -726,20 +726,19 @@ fn a_short_drain_holds_on_a_voter_report_from_before_the_grow() {
     // As the store leaves the write: copy ids and target dropped, then b's
     // copy reported and the target stored, the old report kept throughout.
     let mut unreported = grown.clone();
-    unreported.raft.set_target(None);
+    unreported.raft_target = None;
     unreported
-        .raft
-        .copy_ids_mut()
+        .raft_copy_ids
         .retain(|node, _| node == "broker-a");
     let mut stored = grown.clone();
-    stored.raft.copy_ids_mut().insert("broker-b".to_string(), 7);
-    stored.raft.set_target(Some(RaftTarget {
+    stored.raft_copy_ids.insert("broker-b".to_string(), 7);
+    stored.raft_target = Some(RaftTarget {
         counter: 3,
-        members: stored.raft.copy_ids().clone(),
-    }));
+        members: stored.raft_copy_ids.clone(),
+    });
     for stale in [&unreported, &stored] {
         assert_eq!(
-            stale.raft.voters().map(|v| v.members.len()),
+            stale.raft_voters.as_ref().map(|v| v.members.len()),
             Some(1),
             "the report from before the grow"
         );
@@ -762,10 +761,9 @@ fn a_short_drain_holds_on_a_voter_report_from_before_the_grow() {
     }
 
     let mut reported = stored.clone();
-    let copies = reported.raft.copy_ids().clone();
-    let voters = reported.raft.voters_mut().as_mut().unwrap();
+    let voters = reported.raft_voters.as_mut().unwrap();
     voters.index += 1;
-    voters.members = copies;
+    voters.members = reported.raft_copy_ids.clone();
     let plan = plan_with(&streams, &[], &nodes, &[reported], &NothingCaughtUp, raft());
     let (step, renamed) = the_move(&plan);
     assert!(matches!(step, MoveStep::RaftLeader { .. }), "{step:?}");

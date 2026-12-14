@@ -687,8 +687,8 @@ async fn a_reform_plan_asked_through_a_follower_is_the_leaders() {
         .expect("streams")[0]
         .incarnation;
     shard.incarnation = incarnation;
-    shard.raft.seed_mut().as_mut().unwrap().incarnation = incarnation;
-    shard.raft.ordered_mut().as_mut().unwrap().incarnation = incarnation;
+    shard.raft_seed.as_mut().unwrap().incarnation = incarnation;
+    shard.raft_ordered.as_mut().unwrap().incarnation = incarnation;
     local.put_shard_assignment(shard).await.expect("put");
 
     let ReformReply::Created { plan_id } = follower
@@ -853,7 +853,16 @@ async fn a_follower_strips_nothing_on_its_own_lagging_floor() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     };
     let written = follower
         .put_shard_assignment(assignment.clone())

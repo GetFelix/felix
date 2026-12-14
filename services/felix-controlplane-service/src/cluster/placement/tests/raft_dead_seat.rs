@@ -19,19 +19,19 @@ fn swapped(leader: &str, followers: &[&str], opened: &[&str], voters: &[&str]) -
     let mut assignment = pinned("orders", 0, leader);
     assignment.replicas = followers.iter().map(|node| node.to_string()).collect();
     assignment.state = ShardState::Active;
-    assignment.raft.set_target(None);
-    assignment.raft.set_target_counter(2);
-    assignment.raft.set_formed(Some(RaftFormed {
+    assignment.raft_target = None;
+    assignment.raft_target_counter = 2;
+    assignment.raft_formed = Some(RaftFormed {
         incarnation: assignment.incarnation,
         epoch: 0,
-    }));
-    assignment.raft.set_voters(Some(RaftVoters {
+    });
+    assignment.raft_voters = Some(RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 1,
         members: copies(voters),
-    }));
-    assignment.raft.set_copy_ids(copies(opened));
+    });
+    assignment.raft_copy_ids = copies(opened);
     assignment
 }
 
@@ -237,10 +237,10 @@ fn a_dead_seat_the_voters_name_waits_for_the_target() {
     );
 
     let mut settled = swapped("broker-2", &["broker-4", "broker-1"], &voters, &voters);
-    settled.raft.set_target(Some(crate::model::RaftTarget {
+    settled.raft_target = Some(crate::model::RaftTarget {
         counter: 3,
-        members: settled.raft.copy_ids().clone(),
-    }));
+        members: settled.raft_copy_ids.clone(),
+    });
     let (from, to, _) = the_swap(&pass(&settled, &nodes, 3, raft()), &settled);
     assert_eq!((from.as_str(), to.as_str()), ("broker-4", "broker-5"));
 }
@@ -255,7 +255,7 @@ fn a_dead_seat_without_a_voter_report_waits() {
         &["broker-1", "broker-2"],
         &["broker-1", "broker-2", "broker-3"],
     );
-    existing.raft.set_voters(None);
+    existing.raft_voters = None;
     let nodes = cluster(
         &["broker-1", "broker-2", "broker-5"],
         &["broker-3", "broker-4"],

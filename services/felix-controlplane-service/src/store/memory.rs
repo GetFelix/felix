@@ -304,8 +304,8 @@ impl InMemoryStore {
         for key in keys {
             let assignment = shards.records[&key].clone();
             if let Some(voters) = assignment
-                .raft
-                .voters()
+                .raft_voters
+                .as_ref()
                 .filter(|voters| voters.incarnation == assignment.incarnation)
             {
                 let set: std::collections::BTreeSet<String> =
@@ -1540,7 +1540,7 @@ impl ShardState {
     /// dropped within an incarnation: a stale leader or a lagging member may
     /// still run any earlier target, so a fence counts them all.
     fn note_target(&mut self, key: &ShardKey, assignment: &ShardAssignment) {
-        let Some(target) = assignment.raft.target() else {
+        let Some(target) = assignment.raft_target.as_ref() else {
             return;
         };
         let set: std::collections::BTreeSet<String> = target.members.keys().cloned().collect();

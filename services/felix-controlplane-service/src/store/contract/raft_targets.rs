@@ -112,12 +112,7 @@ async fn a_shard_started_on_raft_keeps_its_floor(store: &MetadataStore) {
         .await
         .expect("floor");
     assert_eq!(raised, 1);
-    let floor = read(store, &shard.key)
-        .await
-        .raft
-        .floor()
-        .cloned()
-        .expect("kept");
+    let floor = read(store, &shard.key).await.raft_floor.expect("kept");
     assert_eq!((floor.index, floor.next_offset), (10, Some(12)));
     clear(store).await;
     store.delete_node("broker-z").await.expect("deregister");
@@ -132,7 +127,7 @@ async fn a_set_holds_until_its_group_forms(store: &MetadataStore) {
     let stale = held_set(store).await;
     let shard = stale.clone();
     let at = Some(shard.incarnation);
-    let first = stale.raft.target().cloned().expect("first target");
+    let first = stale.raft_target.clone().expect("first target");
 
     let mut moved = stale.clone();
     moved.replicas = vec!["broker-z".to_string()];
@@ -158,7 +153,7 @@ async fn a_set_holds_until_its_group_forms(store: &MetadataStore) {
     assert!(store.put_shard_assignment(moved.clone()).await.is_err());
     let held = read(store, &shard.key).await;
     assert_eq!(
-        held.raft.target(),
+        held.raft_target.as_ref(),
         Some(&first),
         "every view names one target"
     );
@@ -189,12 +184,7 @@ async fn a_set_holds_until_its_group_forms(store: &MetadataStore) {
         .record_raft_floors("broker-y", vec![removed])
         .await
         .expect("floors");
-    let after = read(store, &shard.key)
-        .await
-        .raft
-        .voters()
-        .cloned()
-        .expect("voters");
+    let after = read(store, &shard.key).await.raft_voters.expect("voters");
     assert_eq!(after.index, 1, "a removed broker's voters");
     // The move cleared the target; a voter already kept still reports.
     let mut lagging = super::raft_floors::entry(&shard, 1, 1);
@@ -203,24 +193,14 @@ async fn a_set_holds_until_its_group_forms(store: &MetadataStore) {
         .record_raft_floors("broker-x", vec![lagging])
         .await
         .expect("floors");
-    let kept = read(store, &shard.key)
-        .await
-        .raft
-        .voters()
-        .cloned()
-        .expect("voters");
+    let kept = read(store, &shard.key).await.raft_voters.expect("voters");
     assert_eq!(kept.members.keys().collect::<Vec<_>>(), ["broker-x"]);
     for (node, id) in [("broker-x", 41), ("broker-z", 43)] {
         try_native_report(store, &shard, node, id, at)
             .await
             .expect(node);
     }
-    let target = read(store, &shard.key)
-        .await
-        .raft
-        .target()
-        .cloned()
-        .expect("retarget");
+    let target = read(store, &shard.key).await.raft_target.expect("retarget");
     assert_eq!(
         target.members.keys().collect::<Vec<_>>(),
         ["broker-x", "broker-z"]
@@ -307,7 +287,7 @@ async fn a_shard_started_on_raft_gets_its_target(store: &MetadataStore) {
     assert_eq!(counter(&stored), Some(1));
     let members = BTreeMap::from([("broker-x".to_string(), 21), ("broker-y".to_string(), 22)]);
     assert_eq!(
-        stored.raft.target().cloned().expect("target").members,
+        stored.raft_target.as_ref().expect("target").members,
         members
     );
     // Epoch 0's list started with the first copy id, so it holds the first target a re-form counts.
@@ -331,7 +311,7 @@ async fn a_native_report_names_the_streams_incarnation(store: &MetadataStore) {
             "{at:?}: got {err:?}"
         );
     }
-    assert!(read(store, &shard.key).await.raft.copy_ids().is_empty());
+    assert!(read(store, &shard.key).await.raft_copy_ids.is_empty());
     clear(store).await;
 }
 
@@ -347,8 +327,8 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &Metada
         .expect_err("two brokers for three replicas");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
     let stored = read(store, &shard.key).await;
-    assert!(stored.raft.copy_ids().is_empty());
-    assert!(stored.raft.ordered().is_none(), "no list starts either");
+    assert!(stored.raft_copy_ids.is_empty());
+    assert!(stored.raft_ordered.is_none(), "no list starts either");
 
     // Placement's fill (#3331): the full set in one write, here without
     // broker-x, as when the lone placed leader is down. broker-x is in no
@@ -385,7 +365,10 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &Metada
     }
     let settled = read(store, &shard.key).await;
     assert_eq!(
-        settled.raft.target().map(|target| target.members.clone()),
+        settled
+            .raft_target
+            .as_ref()
+            .map(|target| target.members.clone()),
         Some(BTreeMap::from([
             ("broker-w".to_string(), 65),
             ("broker-y".to_string(), 63),
@@ -478,7 +461,7 @@ async fn a_cache_shard_started_on_raft_gets_its_target(store: &MetadataStore) {
     assert_eq!(counter(&stored), Some(1));
     let members = BTreeMap::from([("broker-x".to_string(), 72), ("broker-y".to_string(), 73)]);
     assert_eq!(
-        stored.raft.target().cloned().expect("target").members,
+        stored.raft_target.as_ref().expect("target").members,
         members
     );
     assert_eq!(stored.generation, shard.generation, "written in place");
@@ -493,7 +476,7 @@ async fn a_shard_not_on_raft_takes_no_copy_id(store: &MetadataStore) {
         .await
         .expect_err("a hybrid shard");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
-    assert!(read(store, &shard.key).await.raft.copy_ids().is_empty());
+    assert!(read(store, &shard.key).await.raft_copy_ids.is_empty());
     clear(store).await;
 }
 
@@ -534,7 +517,7 @@ async fn try_report(
 }
 
 fn counter(a: &ShardAssignment) -> Option<u64> {
-    a.raft.target().map(|target| target.counter)
+    a.raft_target.as_ref().map(|target| target.counter)
 }
 
 async fn copy_ids_write_the_target_and_only_a_change_moves_it(store: &MetadataStore) {
@@ -548,7 +531,7 @@ async fn copy_ids_write_the_target_and_only_a_change_moves_it(store: &MetadataSt
     let first = read(store, &shard.key).await;
     assert_eq!(counter(&first), Some(1));
     assert_eq!(
-        first.raft.target().cloned().expect("target").members,
+        first.raft_target.as_ref().expect("target").members,
         BTreeMap::from([("broker-x".to_string(), 11), ("broker-y".to_string(), 12)])
     );
 
@@ -577,7 +560,7 @@ async fn only_a_broker_in_a_raft_shards_set_reports(store: &MetadataStore) {
         .await
         .expect_err("not switched");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
-    assert!(read(store, &hybrid.key).await.raft.copy_ids().is_empty());
+    assert!(read(store, &hybrid.key).await.raft_copy_ids.is_empty());
     clear(store).await;
 }
 
@@ -612,11 +595,7 @@ async fn a_report_from_an_earlier_process_is_refused(store: &MetadataStore) {
         .expect_err("an earlier process");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
     assert_eq!(
-        read(store, &shard.key)
-            .await
-            .raft
-            .copy_ids()
-            .get("broker-y"),
+        read(store, &shard.key).await.raft_copy_ids.get("broker-y"),
         Some(&42)
     );
     clear(store).await;
@@ -655,11 +634,7 @@ async fn a_report_from_before_a_delete_is_refused(store: &MetadataStore) {
         .expect_err("a process from before the delete");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
     assert_eq!(
-        read(store, &shard.key)
-            .await
-            .raft
-            .copy_ids()
-            .get("broker-y"),
+        read(store, &shard.key).await.raft_copy_ids.get("broker-y"),
         Some(&52)
     );
     clear(store).await;
@@ -745,15 +720,9 @@ async fn each_target_is_listed_in_the_write_that_stores_it(store: &MetadataStore
     for (node, id) in [("broker-x", 31), ("broker-y", 32), ("broker-y", 33)] {
         report(store, &shard, node, id).await;
         let record = read(store, &shard.key).await;
-        let listed = record
-            .raft
-            .ordered()
-            .cloned()
-            .expect("list")
-            .targets
-            .clone();
-        match &record.raft.target() {
-            Some(target) => assert_eq!(listed.last(), Some(*target)),
+        let listed = record.raft_ordered.as_ref().expect("list").targets.clone();
+        match &record.raft_target {
+            Some(target) => assert_eq!(listed.last(), Some(target)),
             None => assert!(listed.is_empty()),
         }
     }

@@ -880,7 +880,7 @@ fn replacement<'a>(
 /// write still has to pass the store's majority check on the reported
 /// voters. A down member the voters name keeps the settled-target rule.
 fn dead_seat(existing: &ShardAssignment, node: &str, is_serving: &dyn Fn(&str) -> bool) -> bool {
-    !is_serving(node) && existing.raft.target().is_none() && existing.reported_without(node)
+    !is_serving(node) && existing.raft_target.is_none() && existing.reported_without(node)
 }
 
 /// The member and copy id placement reports on a down member's behalf, so
@@ -897,12 +897,12 @@ pub(super) fn vouched_copy<'e>(
     existing: &'e ShardAssignment,
     is_serving: &dyn Fn(&str) -> bool,
 ) -> Option<(&'e str, u64)> {
-    if existing.raft.target().is_some() {
+    if existing.raft_target.is_some() {
         return None;
     }
     let mut unreported = existing
         .nodes()
-        .filter(|node| !existing.raft.copy_ids().contains_key(*node));
+        .filter(|node| !existing.raft_copy_ids.contains_key(*node));
     let node = unreported.next()?;
     if unreported.next().is_some()
         || is_serving(node)
@@ -913,7 +913,7 @@ pub(super) fn vouched_copy<'e>(
         return None;
     }
     let copy = existing.voted_copy(node)?;
-    let mut copies = existing.raft.copy_ids().clone();
+    let mut copies = existing.raft_copy_ids.clone();
     copies.insert(node.clone(), copy);
     (!existing.holds_formed_target(&copies)).then_some((node.as_str(), copy))
 }
@@ -1021,7 +1021,7 @@ fn top_up<'a>(
 /// Whether `existing`'s set may change now: its target is stored for the
 /// current set and the group has formed on it.
 pub(super) fn seat_open(existing: &ShardAssignment) -> Result<(), Blocked> {
-    let settled = existing.raft.target().is_some_and(|target| {
+    let settled = existing.raft_target.as_ref().is_some_and(|target| {
         target
             .members
             .keys()
@@ -1141,16 +1141,16 @@ fn never_formed(existing: &ShardAssignment, needed: usize) -> bool {
         .placed
         .as_ref()
         .is_some_and(|placed| placed.epoch == 0 && placed.brokers.len() < needed)
-        && existing.raft.target().is_none()
-        && existing.raft.target_counter() == 0
-        && existing.raft.formed().is_none()
-        && existing.raft.voters().is_none()
-        && existing.raft.floor().is_none()
-        && existing.raft.seed().is_none()
-        && existing.raft.bases().is_none()
+        && existing.raft_target.is_none()
+        && existing.raft_target_counter == 0
+        && existing.raft_formed.is_none()
+        && existing.raft_voters.is_none()
+        && existing.raft_floor.is_none()
+        && existing.raft_seed.is_none()
+        && existing.raft_bases.is_none()
         && existing
-            .raft
-            .ordered()
+            .raft_ordered
+            .as_ref()
             .is_none_or(|ordered| !ordered.lost && ordered.targets.is_empty())
 }
 

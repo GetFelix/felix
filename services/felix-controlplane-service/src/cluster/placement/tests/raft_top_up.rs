@@ -64,7 +64,7 @@ fn a_raft_shard_on_one_copy_at_rf_3_grows_back_to_three_voters() {
         settle(&mut current);
     }
 
-    let voters = &current.raft.voters().unwrap().members;
+    let voters = &current.raft_voters.as_ref().unwrap().members;
     assert_eq!(voters.len(), 3, "{current:?}");
     let full = plan_with(
         &streams,
@@ -150,8 +150,7 @@ fn a_short_raft_set_grows_into_a_zone_it_lacks() {
 fn learner_stuck() -> ShardAssignment {
     let mut assignment = short("broker-a", &["broker-d"]);
     assignment
-        .raft
-        .voters_mut()
+        .raft_voters
         .as_mut()
         .unwrap()
         .members

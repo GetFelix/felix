@@ -29,12 +29,12 @@ fn stranded() -> ShardAssignment {
         epoch: 0,
         brokers: set(&["a"]),
     });
-    shard.raft.copy_ids = BTreeMap::from([("a".to_string(), 11)]);
-    shard.raft.target = Some(RaftTarget {
+    shard.raft_copy_ids = BTreeMap::from([("a".to_string(), 11)]);
+    shard.raft_target = Some(RaftTarget {
         counter: 1,
         members: BTreeMap::from([("a".to_string(), 11)]),
     });
-    shard.raft.floor = Some(RaftFloor {
+    shard.raft_floor = Some(RaftFloor {
         incarnation: 3,
         offset_floor: 40,
         epoch: 0,
@@ -97,17 +97,17 @@ fn an_abandon_starts_the_next_epoch_empty_on_the_new_leader() {
     assert_eq!(next.generation, 6);
     assert_eq!(next.group_epoch(), 1);
     assert_eq!(next.placed.as_ref().unwrap().brokers, set(&["b"]));
-    assert!(next.raft.copy_ids.is_empty(), "no old copy is a voter");
-    assert!(next.raft.target.is_none());
+    assert!(next.raft_copy_ids.is_empty(), "no old copy is a voter");
+    assert!(next.raft_target.is_none());
     assert_eq!(
-        next.raft.target_counter, 1,
+        next.raft_target_counter, 1,
         "the next target counts on from the dropped one"
     );
-    let bases = &next.raft.bases.as_ref().unwrap().bases;
+    let bases = &next.raft_bases.as_ref().unwrap().bases;
     assert_eq!(bases.len(), 1);
     assert_eq!(bases[0].base_last, None);
     // The offset floor stays: offsets the lost group gave out stay given out.
-    assert_eq!(next.raft.floor, shard.raft.floor);
+    assert_eq!(next.raft_floor, shard.raft_floor);
     assert!(
         next.ordered_voter_sets()
             .is_some_and(|sets| sets.is_empty())
@@ -123,7 +123,7 @@ fn offsets_after_an_abandon_are_above_every_offset_the_lost_group_gave_out() {
     let shard = stranded();
     let start = start(&shard);
     let next = shard.abandon_epoch(&start, &set(&["a"])).expect("abandon");
-    let first = next.raft.bases.as_ref().unwrap().bases[0].first_index;
+    let first = next.raft_bases.as_ref().unwrap().bases[0].first_index;
     assert!(first > 40, "above the floor");
     // The lost leader writing at half the line's slope since the epoch
     // began at Unix time 0, which no real shard comes near, plus a gap's
@@ -164,7 +164,7 @@ fn offsets_after_an_abandon_are_above_every_offset_the_lost_group_gave_out() {
     let third = later
         .abandon_epoch(&ahead, &set(&["a", "b"]))
         .expect("second abandon");
-    let bases = &third.raft.bases.as_ref().unwrap().bases;
+    let bases = &third.raft_bases.as_ref().unwrap().bases;
     assert_eq!(bases.len(), 2);
     assert_eq!(
         bases[1].first_index,
@@ -182,7 +182,7 @@ fn abandoned_ahead() -> (ShardAssignment, AbandonEpochStart, u64) {
     let mut first = start(&shard);
     first.planned_at_millis += 10_000;
     let mut next = shard.abandon_epoch(&first, &set(&["a"])).expect("abandon");
-    let index = next.raft.bases.as_ref().unwrap().bases[0].first_index;
+    let index = next.raft_bases.as_ref().unwrap().bases[0].first_index;
     next.placed.as_mut().unwrap().brokers = set(&["b"]);
     let second = AbandonEpochStart {
         expected_epoch: 1,
@@ -231,7 +231,7 @@ fn an_abandon_a_full_gap_above_the_earlier_epoch_starts_on_the_line() {
     let next = shard
         .abandon_epoch(&second, &set(&["a", "b"]))
         .expect("abandon");
-    assert_eq!(next.raft.bases.as_ref().unwrap().bases[1].first_index, line);
+    assert_eq!(next.raft_bases.as_ref().unwrap().bases[1].first_index, line);
 }
 
 /// The floor needs the same full gap below the line.
@@ -241,14 +241,14 @@ fn an_abandon_is_refused_until_the_line_is_a_gap_above_the_floor() {
     let at = start(&shard);
     let line = RESTORE_OFFSETS_PER_MILLI * at.planned_at_millis + DEFAULT_OFFSET_GAP;
     let floor = line - MIN_OFFSET_GAP;
-    shard.raft.floor.as_mut().unwrap().offset_floor = floor;
+    shard.raft_floor.as_mut().unwrap().offset_floor = floor;
     assert_eq!(
         shard.abandon_epoch(&at, &set(&["a"])),
         Err(AbandonError::LineBehind { line, given: floor })
     );
-    shard.raft.floor.as_mut().unwrap().offset_floor = floor - 1;
+    shard.raft_floor.as_mut().unwrap().offset_floor = floor - 1;
     let next = shard.abandon_epoch(&at, &set(&["a"])).expect("abandon");
-    assert_eq!(next.raft.bases.as_ref().unwrap().bases[0].first_index, line);
+    assert_eq!(next.raft_bases.as_ref().unwrap().bases[0].first_index, line);
 }
 
 /// A floor at or above the line says the clock is behind too: refused
@@ -258,7 +258,7 @@ fn an_abandon_is_refused_while_the_floor_is_above_the_time_line() {
     let mut shard = stranded();
     let at = start(&shard);
     let line = RESTORE_OFFSETS_PER_MILLI * at.planned_at_millis + DEFAULT_OFFSET_GAP;
-    shard.raft.floor.as_mut().unwrap().offset_floor = line;
+    shard.raft_floor.as_mut().unwrap().offset_floor = line;
     assert_eq!(
         shard.abandon_epoch(&at, &set(&["a"])),
         Err(AbandonError::LineBehind { line, given: line })
@@ -328,24 +328,24 @@ fn an_abandon_asked_at_another_generation_or_incarnation_is_refused() {
 #[test]
 fn an_abandon_with_offsets_records_them_and_clears_the_next_offset() {
     let mut shard = stranded();
-    shard.raft.floor.as_mut().unwrap().next_offset = Some(37);
+    shard.raft_floor.as_mut().unwrap().next_offset = Some(37);
     let mut at = start(&shard);
     let line = RESTORE_OFFSETS_PER_MILLI * at.planned_at_millis + DEFAULT_OFFSET_GAP;
 
     let plain = shard.abandon_epoch(&at, &set(&["a"])).expect("abandon");
-    let base = plain.raft.bases.as_ref().unwrap().bases[0];
+    let base = plain.raft_bases.as_ref().unwrap().bases[0];
     assert_eq!((base.first_offset, base.lost_end), (None, None));
 
     at.offsets = true;
     let next = shard.abandon_epoch(&at, &set(&["a"])).expect("abandon");
-    let base = next.raft.bases.as_ref().unwrap().bases[0];
+    let base = next.raft_bases.as_ref().unwrap().bases[0];
     assert_eq!(base.first_offset, Some(line));
     assert_eq!(base.lost_end, Some(37));
 
     // A next offset the line does not clear by a full gap refuses, though
     // the index floor is far below it.
     let given = line - MIN_OFFSET_GAP;
-    shard.raft.floor.as_mut().unwrap().next_offset = Some(given + 1);
+    shard.raft_floor.as_mut().unwrap().next_offset = Some(given + 1);
     assert_eq!(
         shard.abandon_epoch(&at, &set(&["a"])),
         Err(AbandonError::LineBehind { line, given })

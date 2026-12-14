@@ -123,8 +123,7 @@ fn voters_and_learners_are_read_from_the_group_in_a_set_above_its_factor() {
 
     let mut learning = voting.clone();
     learning
-        .raft
-        .voters_mut()
+        .raft_voters
         .as_mut()
         .unwrap()
         .members

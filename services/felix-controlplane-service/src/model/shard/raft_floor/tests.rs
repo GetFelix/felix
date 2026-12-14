@@ -51,7 +51,16 @@ fn switched() -> ShardAssignment {
                 voters: Default::default(),
             }),
         }),
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     }
 }
 
@@ -68,7 +77,7 @@ fn report(index: u64, term: u64) -> RaftFloorReport {
 }
 
 fn floor(a: &ShardAssignment) -> Option<(u64, u64)> {
-    a.raft.floor.as_ref().map(|floor| (floor.index, floor.term))
+    a.raft_floor.as_ref().map(|floor| (floor.index, floor.term))
 }
 
 #[test]
@@ -107,7 +116,7 @@ fn a_higher_index_at_a_lower_term_is_refused() {
 fn a_shard_started_on_raft_keeps_one_at_level_62() {
     let mut native = switched();
     native.switch = None;
-    native.raft.copy_ids = [("broker-a".to_string(), 1)].into();
+    native.raft_copy_ids = [("broker-a".to_string(), 1)].into();
     let with_offset = RaftFloorReport {
         next_offset: Some(9),
         ..report(10, 2)
@@ -118,12 +127,12 @@ fn a_shard_started_on_raft_keeps_one_at_level_62() {
     );
     assert_eq!(native.raise_raft_floor(&with_offset, true), Ok(true));
     assert_eq!(
-        native.raft.floor.as_ref().and_then(|f| f.next_offset),
+        native.raft_floor.as_ref().and_then(|f| f.next_offset),
         Some(9)
     );
 
     // A set change drops the copy ids; the floor already kept still rises.
-    native.raft.copy_ids.clear();
+    native.raft_copy_ids.clear();
     assert_eq!(native.raise_raft_floor(&report(11, 2), true), Ok(true));
 
     let mut hybrid = switched();
@@ -135,7 +144,7 @@ fn a_shard_started_on_raft_keeps_one_at_level_62() {
     let mut cache = switched();
     cache.switch = None;
     cache.key.kind = ShardKind::Cache;
-    cache.raft.copy_ids = [("broker-a".to_string(), 1)].into();
+    cache.raft_copy_ids = [("broker-a".to_string(), 1)].into();
     let cache_report = RaftFloorReport {
         key: cache.key.clone(),
         ..report(1, 1)
@@ -206,8 +215,7 @@ fn only_a_switched_shard_at_the_reports_incarnation_and_epoch_keeps_one() {
 #[test]
 fn a_new_epoch_keeps_the_offset_floor_and_stores_its_own_log_id() {
     let floor = |a: &ShardAssignment| {
-        a.raft
-            .floor
+        a.raft_floor
             .as_ref()
             .map(|f| (f.offset_floor, (f.epoch, f.index, f.term)))
     };
@@ -238,19 +246,19 @@ fn a_write_at_the_same_incarnation_keeps_the_floor() {
 
     let mut same = switched();
     same.carry_raft_floor(Some(&held));
-    assert_eq!(same.raft.floor, held.raft.floor);
+    assert_eq!(same.raft_floor, held.raft_floor);
 
     let mut next = ShardAssignment {
         incarnation: 5,
         ..switched()
     };
     next.carry_raft_floor(Some(&held));
-    assert_eq!(next.raft.floor, None);
+    assert_eq!(next.raft_floor, None);
 
     let mut fresh = switched();
-    fresh.raft.floor = held.raft.floor.clone();
+    fresh.raft_floor = held.raft_floor.clone();
     fresh.carry_raft_floor(None);
-    assert_eq!(fresh.raft.floor, None, "a caller's value is replaced");
+    assert_eq!(fresh.raft_floor, None, "a caller's value is replaced");
 }
 
 /// The floor keeps the reported next offset, not one past the index: once
@@ -264,8 +272,7 @@ fn the_floor_keeps_the_reported_next_offset() {
         ..report(index, term)
     };
     let next = |a: &ShardAssignment| {
-        a.raft
-            .floor
+        a.raft_floor
             .as_ref()
             .map(|f| (f.offset_floor, f.next_offset, f.offsets_end()))
     };
@@ -292,16 +299,16 @@ fn a_floor_without_a_next_offset_reads_as_one_past_the_offset_floor() {
     let mut a = switched();
     a.raise_raft_floor(&report(100, 2), false)
         .expect("index only");
-    let held = a.raft.floor.clone().expect("floor");
+    let held = a.raft_floor.clone().expect("floor");
     assert_eq!((held.next_offset, held.offsets_end()), (None, 101));
     let with = |index, next| RaftFloorReport {
         next_offset: Some(next),
         ..report(index, 2)
     };
     assert_eq!(a.raise_raft_floor(&with(102, 97), false), Ok(true));
-    assert_eq!(a.raft.floor.as_ref().and_then(|f| f.next_offset), Some(101));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(101));
     assert_eq!(a.raise_raft_floor(&with(110, 104), false), Ok(true));
-    assert_eq!(a.raft.floor.as_ref().and_then(|f| f.next_offset), Some(104));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(104));
 }
 
 /// A later epoch starts its exact log id over but keeps the higher next
@@ -327,7 +334,7 @@ fn a_new_epoch_keeps_the_next_offset() {
         ..report(index, 1)
     };
     assert_eq!(a.raise_raft_floor(&in_epoch_1(3, 2), false), Ok(true));
-    assert_eq!(a.raft.floor.as_ref().and_then(|f| f.next_offset), Some(90));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(90));
     assert_eq!(a.raise_raft_floor(&in_epoch_1(120, 130), false), Ok(true));
-    assert_eq!(a.raft.floor.as_ref().and_then(|f| f.next_offset), Some(130));
+    assert_eq!(a.raft_floor.as_ref().and_then(|f| f.next_offset), Some(130));
 }

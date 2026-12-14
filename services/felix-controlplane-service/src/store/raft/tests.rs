@@ -942,7 +942,16 @@ async fn shard_renewal_waits_for_every_member() {
                     readmitted: Default::default(),
                     placed: None,
                     switch: None,
-                    raft: Default::default(),
+                    raft_copy_ids: Default::default(),
+                    raft_target_counter: 0,
+                    raft_target: None,
+                    raft_floor: None,
+                    raft_formed: None,
+                    raft_voters: None,
+                    raft_seed: None,
+                    raft_bases: None,
+                    raft_leader: None,
+                    raft_ordered: None,
                 })
                 .await
                 .expect("assign");
@@ -1032,7 +1041,16 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
                     readmitted: Default::default(),
                     placed: None,
                     switch: None,
-                    raft: Default::default(),
+                    raft_copy_ids: Default::default(),
+                    raft_target_counter: 0,
+                    raft_target: None,
+                    raft_floor: None,
+                    raft_formed: None,
+                    raft_voters: None,
+                    raft_seed: None,
+                    raft_bases: None,
+                    raft_leader: None,
+                    raft_ordered: None,
                 })
                 .await
                 .expect("assign");
@@ -1199,7 +1217,16 @@ async fn a_previous_generation_waits_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     };
     let assigned = store
         .put_shard_assignment(assignment.clone())
@@ -1295,7 +1322,16 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     };
     let first = |shard: u32| {
         let store = Arc::clone(&store);
@@ -1586,7 +1622,16 @@ async fn under_joint_fence_a_ballot_floor_waits_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     };
     let assigned = store
         .put_shard_assignment(assignment.clone())
@@ -1699,7 +1744,16 @@ async fn fence_storage_ids_wait_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     };
 
     let written = store
@@ -1786,7 +1840,16 @@ async fn pending_sets_wait_for_every_member() {
             readmitted: Default::default(),
             placed: None,
             switch: None,
-            raft: Default::default(),
+            raft_copy_ids: Default::default(),
+            raft_target_counter: 0,
+            raft_target: None,
+            raft_floor: None,
+            raft_formed: None,
+            raft_voters: None,
+            raft_seed: None,
+            raft_bases: None,
+            raft_leader: None,
+            raft_ordered: None,
         })
         .await
         .expect("assign");
@@ -1913,7 +1976,16 @@ async fn learners_wait_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     };
     let assigned = store
         .put_shard_assignment(learning.clone())
@@ -2272,7 +2344,16 @@ async fn confirmed_assignment_head_is_read_on_the_leader() {
             readmitted: Default::default(),
             placed: None,
             switch: None,
-            raft: Default::default(),
+            raft_copy_ids: Default::default(),
+            raft_target_counter: 0,
+            raft_target: None,
+            raft_floor: None,
+            raft_formed: None,
+            raft_voters: None,
+            raft_seed: None,
+            raft_bases: None,
+            raft_leader: None,
+            raft_ordered: None,
         })
         .await
         .expect("assign");
@@ -3730,8 +3811,7 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft
-                .copy_ids()
+                .raft_copy_ids
                 .get("broker-x"),
             None
         );
@@ -3883,8 +3963,7 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft
-                .floor(),
+                .raft_floor,
             None
         );
 
@@ -3908,8 +3987,7 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft
-                .floor()
+                .raft_floor
                 .map(|floor| floor.index),
             Some(4)
         );
@@ -3935,8 +4013,7 @@ async fn a_floor_keeps_the_next_offset_only_at_level_60() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft
-                .floor()
+                .raft_floor
                 .map(|floor| (floor.index, floor.next_offset))
         };
         shared
@@ -3994,8 +4071,7 @@ async fn a_shard_started_on_raft_keeps_its_floor_only_at_level_62() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft
-                .floor()
+                .raft_floor
                 .map(|floor| floor.index)
         };
         shared
@@ -4042,7 +4118,7 @@ async fn a_reform_base_keeps_its_offsets_only_at_level_61() {
                 .start_reformed_epoch(&shard.key, start)
                 .await
                 .expect("epoch 1");
-            let base = written.raft.bases().expect("bases").bases[0];
+            let base = written.raft_bases.expect("bases").bases[0];
             let offsets = (base.first_offset, base.lost_end);
             if kept {
                 assert_eq!(offsets, (Some(10), Some(9)), "at {level}");

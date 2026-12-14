@@ -83,7 +83,7 @@ fn a_raft_shard_placed_on_too_few_brokers_is_placed_in_full_in_one_write() {
             assert_eq!(added.len(), 3 - existing.nodes().count(), "{plan:?}");
             assert!(set_of(&existing).is_subset(&set_of(&written)), "{plan:?}");
             assert_eq!(written.leader, "broker-a", "the leader keeps its seat");
-            assert_eq!(written.raft.target(), None);
+            assert_eq!(written.raft_target, None);
         }
     }
 }
@@ -240,54 +240,54 @@ fn a_short_raft_set_with_any_trace_of_a_group_is_not_filled() {
         ("re-formed", |a| a.placed.as_mut().unwrap().epoch = 1),
         ("no placed record", |a| a.placed = None),
         ("a stored target", |a| {
-            a.raft.set_target(Some(RaftTarget {
+            a.raft_target = Some(RaftTarget {
                 counter: 1,
                 members: [("broker-a".to_string(), 7)].into(),
-            }));
+            });
         }),
         ("a counter kept from a dropped target", |a| {
-            a.raft.set_target_counter(2);
+            a.raft_target_counter = 2
         }),
         ("a formed mark", |a| {
-            a.raft.set_formed(Some(RaftFormed {
+            a.raft_formed = Some(RaftFormed {
                 incarnation: a.incarnation,
                 epoch: 0,
-            }));
+            });
         }),
         ("reported voters", |a| {
-            a.raft.set_voters(Some(RaftVoters {
+            a.raft_voters = Some(RaftVoters {
                 incarnation: a.incarnation,
                 epoch: 0,
                 index: 4,
                 members: [("broker-a".to_string(), 7)].into(),
-            }));
+            });
         }),
         ("a reported floor", |a| {
-            a.raft.set_floor(Some(crate::model::RaftFloor {
+            a.raft_floor = Some(crate::model::RaftFloor {
                 incarnation: a.incarnation,
                 offset_floor: 4,
                 epoch: 0,
                 index: 4,
                 term: 1,
                 next_offset: None,
-            }));
+            });
         }),
         ("an epoch seed", |a| {
-            a.raft.set_seed(Some(RaftSeed {
+            a.raft_seed = Some(RaftSeed {
                 incarnation: a.incarnation,
                 epoch: 0,
                 members: [("broker-a".to_string(), 7)].into(),
                 starts: Default::default(),
-            }));
+            });
         }),
         ("re-form bases", |a| {
-            a.raft.set_bases(Some(RaftBases {
+            a.raft_bases = Some(RaftBases {
                 incarnation: a.incarnation,
                 bases: Vec::new(),
-            }));
+            });
         }),
         ("an ordered target", |a| {
-            a.raft.set_ordered(Some(RaftOrdered {
+            a.raft_ordered = Some(RaftOrdered {
                 incarnation: a.incarnation,
                 epoch: 0,
                 targets: vec![RaftTarget {
@@ -295,15 +295,15 @@ fn a_short_raft_set_with_any_trace_of_a_group_is_not_filled() {
                     members: [("broker-a".to_string(), 7)].into(),
                 }],
                 lost: false,
-            }));
+            });
         }),
         ("a lost ordered list", |a| {
-            a.raft.set_ordered(Some(RaftOrdered {
+            a.raft_ordered = Some(RaftOrdered {
                 incarnation: a.incarnation,
                 epoch: 0,
                 targets: Vec::new(),
                 lost: true,
-            }));
+            });
         }),
     ];
     for (trace, add) in traces {
@@ -334,8 +334,8 @@ fn a_formed_raft_group_with_a_cleared_target_is_not_filled() {
     let streams = vec![replicated_stream("orders", 1, 3)];
     let mut existing = member_of(0, "broker-a");
     existing.replicas = vec!["broker-b".to_string()];
-    existing.raft.set_target(None);
-    existing.raft.copy_ids_mut().clear();
+    existing.raft_target = None;
+    existing.raft_copy_ids.clear();
     existing.placed = Some(PlacedInEpoch {
         epoch: 0,
         brokers: ABC.iter().map(|n| n.to_string()).collect(),

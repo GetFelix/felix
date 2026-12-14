@@ -28,7 +28,16 @@ fn assignment() -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft: Default::default(),
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     }
 }
 
@@ -81,7 +90,7 @@ fn a_reporter_outside_the_set_or_its_voters_is_ignored() {
             .collect(),
     );
     assert!(!a.note_raft_leader("broker-b", &without_self));
-    assert_eq!(a.raft.leader, None);
+    assert_eq!(a.raft_leader, None);
 }
 
 #[test]
@@ -101,5 +110,5 @@ fn another_group_is_ignored_and_a_new_incarnation_drops_it() {
     let mut next = assignment();
     next.incarnation = 4;
     next.carry_raft_leader(Some(&a));
-    assert_eq!(next.raft.leader, None);
+    assert_eq!(next.raft_leader, None);
 }
