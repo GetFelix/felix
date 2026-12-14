@@ -625,10 +625,20 @@ impl ControlPair {
             .enable_all()
             .build()
             .expect("control runtime");
+        // Long enough that a request held up on purpose is still owed when a
+        // test looks. Both ends share it, as brokers do: QUIC takes the lower
+        // idle timeout of the two, and the server's 375 ms from `config()`
+        // closed the first connection while a test held the broker runtime.
+        let transport = PeerTransportConfig {
+            request_timeout: Duration::from_secs(5),
+            idle_timeout,
+            forward_timeout: Duration::from_secs(5),
+            ..config()
+        };
         let handled = Arc::new(HandledOn::default());
         let server = PeerServer::bind(
             PEER.to_string(),
-            &config(),
+            &transport,
             Arc::clone(&handled) as Arc<dyn PeerRequestHandler>,
         )
         .expect("bind")
@@ -643,14 +653,7 @@ impl ControlPair {
         let _on = broker.map(tokio::runtime::Runtime::enter);
         let pool = PeerPool::new_with_control(
             "broker-a".to_string(),
-            // Long enough that a request held up on purpose is still owed
-            // when a test looks.
-            PeerTransportConfig {
-                request_timeout: Duration::from_secs(5),
-                idle_timeout,
-                forward_timeout: Duration::from_secs(5),
-                ..config()
-            },
+            transport,
             CancellationToken::new(),
             None,
             Some(crate::peer::ControlEndpoint {
