@@ -71,13 +71,13 @@ that goes to the old shard lifecycle.
 `shards/raft/memory.rs`) served a shard when the assignment names this broker
 as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
-(`shards/raft/memory.rs:314` `in_memory_at`). It opened the shard's write
+(`shards/raft/memory.rs:312` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:431` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:448` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
-owner if one is known (`shards/raft/memory.rs:360` `close`,
-`shards/raft/memory.rs:446` `handoff`). A new owner starts empty.
+owner if one is known (`shards/raft/memory.rs:375` `close`,
+`shards/raft/memory.rs:463` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -118,7 +118,7 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/routing.rs:210` `require_lease`). The lease is bound to the
-ingress router at startup (`felix-broker-service/src/node.rs:283` `bind_lease`),
+ingress router at startup (`felix-broker-service/src/node.rs:282` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
@@ -350,10 +350,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:431` `continues_to`),
+(`shards/raft/memory.rs:448` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does (`shards/raft/memory.rs:150` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:151` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -567,16 +567,25 @@ or returns offsets. Today's documented behaviour is kept for each one:
 | Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:304-308` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
 | Atomic commit | Refused (`CommitNeedsDurableStream`) | `serving/commit_ops.rs` `commit_on_raft` | Refuse with the same error before dispatching |
-| Trim | Not available without a log | `serving/commit_ops.rs:300` `trim_at_on_raft` | Refuse |
+| Trim | Not available without a log | `serving/commit_ops.rs` `trim_at_on_raft` | Refuse with `TrimNeedsDurableStream` before dispatching |
 | Replay, bounded subscribe, `offset_for_time` | Refused: needs a durable stream (`docs/protocol.md`) | Raft log reads | Refuse |
 
 The engine gets one question for these, whether the shard has a durable log,
 asked before `on_raft`; `on_raft` keeps meaning "this engine runs it". A
 failing-first test, `a_memory_group_refuses_every_offset_bearing_request`,
-drives each row. A conditional publish or commit that takes the path
-for shards not on Raft (`serving/commit_ops.rs` `leader_write`) is refused
-before its dispatch, which on a standalone broker would open the stream's
-memory group (`a_conditional_write_to_an_in_memory_stream_never_reaches_its_group`).
+drives each row. A conditional publish, commit, trim or state read to an
+in-memory stream is refused before its write dispatch (`serving/commit_ops.rs`
+`refuse_in_memory`), which on a standalone broker would open the stream's
+memory group
+(`an_offset_bearing_request_to_an_in_memory_stream_never_reaches_its_group`).
+The refusal is final only on the broker that serves the shard. Any other
+cluster member answers from routing, because its registration of the stream
+may be stale: `not_leader` naming the owner, or `shard_unavailable` while the
+owner is unknown or unreachable
+(`an_in_memory_stream_led_elsewhere_answers_not_leader`). One to a durable
+stream goes to the shard's Raft group, and a broker with no group for it
+answers from routing: `not_leader` naming the leader, or not ready
+(`a_durable_shard_without_a_raft_group_here_takes_no_write`).
 
 ## The control plane
 
@@ -636,8 +645,8 @@ feed's next pass, and a write to the new incarnation meanwhile would pass
 through the old group and be dropped when the pass closed it
 (`a_recreated_stream_keeps_what_it_acknowledged_before_the_next_pass`). The
 delete has already ended the old incarnation's subscribers; the new one
-starts empty at offset 0. A broker built
-without the `raft` feature has no groups and keeps the old in-memory path.
+starts empty at offset 0. Every broker build has memory groups: the service
+always builds the Raft engine.
 
 ## Cost
 
@@ -734,6 +743,15 @@ trial: the harness prints the stream it created, and a broker logs
 `memory_group=true` when it serves an in-memory shard as a group, so a Raft
 side with no such line, or a baseline with one, fails the trial. No ratio
 from two different runs is quoted anywhere in this work.
+
+Two more named cells, `cache-put-1k` and `cache-get-1k`, measure the caches of
+a standalone broker without storage: a control plane, one broker with no node
+id and no storage directory, and `felix-loadgen --scenario cache` with 1 KiB
+values (`scripts/ci/standalone-cache-trial.sh`). A trial counts only if the
+broker logged that its caches have no storage behind them and, where it runs
+them as memory groups, logged `memory_group=true` for the measured cache.
+`perf-pr.yml` runs the same trial on every pull request, merge-base against
+head.
 
 ## RF above 1
 
@@ -837,7 +855,9 @@ Counted at ebbd6ae31, tests included:
 | `shards/routing/` servable set | part of 3,540 in 5 files | Done (#3361) |
 | `shards/routing/` `dispatch_in` and the memory feed arm | part of 3,540 in 5 files | PR 6; the move hold and `settle` are gone (#3361) |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
-| Non-Raft branches of `publish/worker.rs`, `serving/cache_routing.rs`, `serving/commit_ops.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6 |
+| Non-Raft branches of `publish/worker.rs` and `serving/commit_ops.rs` | | Done (#3361) |
+| Non-Raft branches of `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs` | to count in PR 6 | PR 6 |
+| Non-Raft branches of `serving/cache_routing.rs`, `node/cache_expiry.rs` | | Done (#3361): a cache without logs runs as a memory group |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |
 
 The control plane loses nothing: `in_memory_step` and the generation stay.

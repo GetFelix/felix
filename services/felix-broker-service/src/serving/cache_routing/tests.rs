@@ -244,66 +244,7 @@ async fn resolution_is_deterministic() {
     }
 }
 
-/// A write the cache store refused. Acknowledging it would tell the client a
-/// value is set that no read will ever return.
-mod store_failure {
-    use bytes::Bytes;
-
-    use super::*;
-    use crate::serving::forward::CacheRequest;
-    use crate::serving::quic::client_error::ClientError;
-
-    /// A log-backed cache whose shard can never open: its root was replaced
-    /// by a plain file after the store was created.
-    fn broken_cache(dir: &std::path::Path) -> felix_broker::Broker {
-        let root = dir.join("caches");
-        let cache = felix_storage::LogCache::open(&root, felix_storage::log::LogConfig::default())
-            .expect("open cache");
-        std::fs::remove_dir(&root).expect("remove root");
-        std::fs::write(&root, b"not a directory").expect("replace root");
-        felix_broker::Broker::new(Box::new(cache))
-    }
-
-    async fn cache_op(
-        broker: &felix_broker::Broker,
-        request: CacheRequest,
-    ) -> Result<Option<Bytes>, ClientError> {
-        apply_cache_op(
-            broker,
-            (
-                &crate::shards::routing::StreamEngine::default(),
-                std::time::Duration::from_secs(1),
-            ),
-            None,
-            None,
-            &Default::default(),
-            TENANT,
-            NAMESPACE,
-            CACHE,
-            "k",
-            request,
-        )
-        .await
-        .map_err(|err| ClientError::from_anyhow(&err))
-    }
-
-    #[tokio::test]
-    async fn a_put_the_store_refused_is_not_acknowledged() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let broker = broken_cache(dir.path());
-        for (what, request) in [
-            ("put", put_request(Bytes::from_static(b"v"), None)),
-            ("delete", CacheRequest::Delete),
-            ("get", CacheRequest::Get),
-        ] {
-            let refused = cache_op(&broker, request).await.expect_err(&format!(
-                "a {what} the store failed was answered as a success"
-            ));
-            assert_eq!(refused.code(), &felix_wire::ErrorCode::Storage, "{what}");
-        }
-    }
-}
-
+mod memory;
 mod raft;
 
 /// A broker whose `orders` cache shard 0 is led by `broker-b`, and a key
@@ -343,7 +284,6 @@ async fn a_forward_without_peers_is_a_retryable_refusal_naming_the_owner() {
     };
     check(
         apply_cache_op(
-            &broker,
             quorum,
             Some(&ingress),
             None,
@@ -372,5 +312,64 @@ async fn a_forward_without_peers_is_a_retryable_refusal_naming_the_owner() {
         )
         .await
         .expect_err("no peers"),
+    );
+}
+
+/// **A broker that runs no shard groups refuses caches and counters as
+/// fatal.** No group will ever open on it, so a retryable refusal would have
+/// a client retry forever.
+#[tokio::test]
+async fn a_bare_engine_refuses_caches_and_counters_without_a_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let counters = felix_storage::CounterStore::open(
+        dir.path(),
+        felix_storage::log::LogConfig {
+            fsync_mode: felix_storage::log::FsyncMode::None,
+            preallocate_segments: false,
+            ..Default::default()
+        },
+    )
+    .expect("open counters");
+    let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into())
+        .with_counters(Arc::new(counters));
+    let engine = StreamEngine::default();
+    let quorum = (&engine, std::time::Duration::from_secs(1));
+    let credential = ForwardCredential::from("token");
+
+    let check = |err: anyhow::Error| {
+        let error = client_error(&err);
+        assert!(error.message().contains("no shard groups"), "{err:#}");
+        assert_eq!(error.retry(), felix_wire::RetryClass::Fatal, "{err:#}");
+    };
+    check(
+        apply_cache_op(
+            quorum,
+            None,
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            "k",
+            put_request(Bytes::from_static(b"v"), None),
+        )
+        .await
+        .expect_err("no groups"),
+    );
+    check(
+        apply_counter_op(
+            &broker,
+            quorum,
+            None,
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            "k",
+            CacheRequest::CounterAdd { delta: 1 },
+        )
+        .await
+        .expect_err("no groups"),
     );
 }

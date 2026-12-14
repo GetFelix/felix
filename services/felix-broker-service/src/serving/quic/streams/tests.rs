@@ -312,6 +312,31 @@ async fn run_control_loop_with_frames(
     run_control_loop_on(broker, auth, frames, config, publish_ctx).await
 }
 
+/// [`build_publish_context`] whose engine runs the broker's caches as memory
+/// groups, as on a broker without a disk.
+async fn build_cache_context(broker: Arc<Broker>) -> PublishContext {
+    let mut publish_ctx = build_publish_context(Arc::clone(&broker)).await;
+    let started = crate::node::start_memory_only_engine(
+        &broker,
+        &tokio_util::sync::CancellationToken::new(),
+        &tokio_util::task::TaskTracker::new(),
+    )
+    .expect("memory-only engine");
+    publish_ctx.engine = Arc::clone(&started.engine);
+    publish_ctx
+}
+
+/// As `run_control_loop_with_frames`, with the caches run as memory groups.
+async fn run_cache_control_loop(
+    broker: Arc<Broker>,
+    auth: Arc<BrokerAuth>,
+    frames: Vec<Result<Option<Frame>>>,
+    config: BrokerConfig,
+) -> Result<(bool, Vec<Outgoing>)> {
+    let publish_ctx = build_cache_context(Arc::clone(&broker)).await;
+    run_control_loop_on(broker, auth, frames, config, publish_ctx).await
+}
+
 /// As `run_control_loop_with_frames`, over `publish_ctx`.
 async fn run_control_loop_on(
     broker: Arc<Broker>,

@@ -363,6 +363,15 @@ impl StreamEngine {
             .is_some_and(|raft| raft.memory().serves(shard))
     }
 
+    /// The runtime holding `shard`'s memory group, when one serves it here.
+    pub(crate) fn memory_runtime(
+        &self,
+        shard: &ShardKey,
+    ) -> Option<&felix_replication::raft::GroupRuntime> {
+        let raft = self.raft.get()?;
+        raft.memory().serves(shard).then(|| raft.runtime())
+    }
+
     /// [`Self::standalone_dispatch`] for a write: an in-memory stream
     /// registered since the feed's last pass has its memory group opened
     /// here, so its first write is served rather than refused. Every
