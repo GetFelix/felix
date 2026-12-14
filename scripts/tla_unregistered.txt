@@ -63,3 +63,6 @@ FelixRaftMarkerCrash  did not finish in 3 h on 16 cores (188M distinct, 48M queu
 FelixRaftReformMarkerKeptTwoTerms  past two hours on a CI runner, no violation at 132M distinct, depth 22 (dispatch 49043915072)
 FelixRaftReformMarkerKeptFull  runs past a CI runner's six hours, no violation at 385M distinct, depth 19 (dispatch 49021780461, as MarkerKept)
 FelixRaftReformMarkerKeptThree  runs past a CI runner's six hours, no violation at 283M distinct, depth 26 (dispatch 49021780461)
+FelixRaftCondWholeBatch  no result in a CI runner's three hours (2.0M distinct, 738k queued, run 49156029661); run it on a build box
+FelixRaftCondWholeBatchPrecondition  no result in a CI runner's three hours (3.4M distinct, 920k queued, run 49156029661); run it on a build box
+FelixRaftCondWholeBatchPreconditionThreeTerms  no result in a CI runner's three hours (4.6M distinct, 1.2M queued, run 49156029661); run it on a build box
