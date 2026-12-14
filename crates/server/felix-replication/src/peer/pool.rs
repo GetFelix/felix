@@ -920,10 +920,15 @@ impl PeerRequester for PeerPool {
     }
 }
 
-/// Whether `message` is a Raft heartbeat or vote: what a control listener
-/// carries. Appends with entries stay with the groups they feed.
+/// Whether `message` is a Raft heartbeat, vote or other message a control
+/// listener carries.
 fn is_raft_control(message: &InternalMessage) -> bool {
-    matches!(message, InternalMessage::Raft(_)) && LaneClass::of(message) == LaneClass::Control
+    #[cfg(feature = "raft")]
+    if let InternalMessage::Raft(call) = message {
+        return crate::raft::for_control_listener(&call.body);
+    }
+    let _ = message;
+    false
 }
 
 /// How long the pool waits for `message`'s answer under `config`.

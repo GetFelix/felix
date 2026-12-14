@@ -328,6 +328,18 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
     Ok(buf.freeze())
 }
 
+/// Whether a peer's Raft control listener should carry this message, when
+/// there is one: heartbeats, votes, leadership transfers and read indexes,
+/// what keeps leaders and leases in place. Written reports stay with the
+/// appends whose writes wait on them, and snapshots and base pulls with
+/// the bulk traffic.
+pub(crate) fn for_control_listener(body: &[u8]) -> bool {
+    matches!(
+        body.get(1),
+        Some(&(APPEND | VOTE | PRE_VOTE | TRANSFER_LEADER | READ_INDEX | BEATS))
+    )
+}
+
 /// The key a listener orders an append that carries entries by: its group,
 /// re-form epoch and member, the one lane its leader sends on. `None` for
 /// any other message, or one that does not read.
