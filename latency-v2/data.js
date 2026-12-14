@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797188175745,
+  "lastUpdate": 1797207027497,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -108636,6 +108636,72 @@ window.BENCHMARK_DATA = {
             "range": "965.86",
             "unit": "us",
             "extra": "trials: 5\nmedian: 575.00\nmean: 1112.80\nstdev: 965.86\ncv: 86.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26f5689fe6081a8786daa1756d1bcd4ac6d2c190",
+          "message": "broker: offset-bearing requests go only through Raft (#3361) (#3827)\n\n* broker: offset-bearing requests go only through Raft (#3361)\n\nA conditional publish, commit, head trim or state read to an in-memory\nstream is refused with its \"needs a durable stream\" error before it is\ndispatched. Every other one goes to the shard's Raft group, and a broker\nwith no group for it answers from routing (not_leader, or not ready).\nThe paths for shards not on Raft (leader_write, and the non-Raft tails of\ntrim_at and state_get) are deleted: on a Raft broker nothing reached them\nbut an in-memory stream, which they refused late, and a trim on a\nstandalone broker opened the stream's memory group on the way.\n\nThe conditional-publish quota test now runs on a standalone Raft engine.\n\nSpec-Unaffected: refusal order for requests memory groups never take; Raft write and read paths unchanged.\n\n* docs: refresh what is left of the hybrid's in-memory path (#3361)\n\nThe router-less round check, the move hold and the groupless publish\nbranch are gone, and the service always builds the Raft engine, so the\n\"Hybrid code left\" cells and the feature notes said otherwise. The design's\ndeletion table now separates the done branches from the cache ones that\nwait on the logless-cache decision.\n\nSpec-Unaffected: docs only.\n\n* broker: refuse in-memory offset requests only where the shard is served (#3361)\n\nReview fixes on the offset-bearing requests change. The in-memory refusal\nis now final only on the broker that serves the shard; a cluster member\nthat does not answers not_leader from routing, because its registration\nmay predate the stream being recreated as durable. A state read on a\ndurable shard with no Raft group here is shard_unavailable (not ready),\nnot leadership_lost with an unknown outcome.\n\nTests: a durable shard with no group here refuses a state read and a\ncommit (fleet finalized) as well as the conditional publish and trim; an\nin-memory stream led elsewhere answers not_leader for all four. The\nstandalone test drops its state-read row, which passed before the change\ntoo. Each new assertion fails on the pre-change commit_ops.rs.\n\nThe changelog no longer claims the refusal comes at whichever broker gets\nthe request: the QUIC handlers redirect first.\n\nSpec-Unaffected: refusal codes for requests outside the modelled read and write paths; FelixRaftReads.tla gets a line-number fix only.\n\n* docs: a non-owner may also answer shard_unavailable (#3361)\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-13T23:57:55Z",
+          "tree_id": "ca0e825c97cf797b6c1d8062811a1a0426f77fd9",
+          "url": "https://github.com/GetFelix/felix/commit/26f5689fe6081a8786daa1756d1bcd4ac6d2c190"
+        },
+        "date": 1797206990734,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 89,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 89.00\nstdev: 0.71\ncv: 0.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 162,
+            "range": "32.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 162.00\nmean: 175.40\nstdev: 32.35\ncv: 18.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 1440,
+            "range": "908.41",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1440.00\nmean: 1494.20\nstdev: 908.41\ncv: 60.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 122,
+            "range": "1.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 121.40\nstdev: 1.34\ncv: 1.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 259,
+            "range": "14.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 259.00\nmean: 266.40\nstdev: 14.10\ncv: 5.29%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 737,
+            "range": "823.93",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 737.00\nmean: 975.80\nstdev: 823.93\ncv: 84.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
