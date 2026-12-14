@@ -305,6 +305,11 @@ that drops only the first port) stops appends the same way. In both cases
 its heartbeats then stall too, at most one peer deadline later than without
 a control listener, and its followers elect a new leader.
 
+While control messages go around the first connection, the pool keeps that
+connection from being closed as idle. Otherwise a peer that gets only
+heartbeats would lose it after the idle timeout, and the next heartbeat
+would wait for a redial through the broker runtime.
+
 The handshake names the port the first listener bound. A caller that
 dialled a different port went through a proxy or a port mapping, which
 would not carry the second port, so it keeps to the first listener. A

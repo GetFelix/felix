@@ -610,12 +610,16 @@ struct ControlPair {
 
 impl ControlPair {
     fn start(progress_within: Duration) -> Self {
-        Self::start_on(progress_within, None)
+        Self::start_on(progress_within, None, config().idle_timeout)
     }
 
     /// [`Self::start`], with the pool built on `broker`, the runtime whose
     /// liveness it checks.
-    fn start_on(progress_within: Duration, broker: Option<&tokio::runtime::Runtime>) -> Self {
+    fn start_on(
+        progress_within: Duration,
+        broker: Option<&tokio::runtime::Runtime>,
+        idle_timeout: Duration,
+    ) -> Self {
         let control = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -643,6 +647,7 @@ impl ControlPair {
             // when a test looks.
             PeerTransportConfig {
                 request_timeout: Duration::from_secs(5),
+                idle_timeout,
                 forward_timeout: Duration::from_secs(5),
                 ..config()
             },
@@ -836,7 +841,7 @@ async fn control_messages_stall_with_the_broker_runtime() {
         .enable_all()
         .build()
         .expect("broker runtime");
-    let pair = ControlPair::start_on(within, Some(&broker));
+    let pair = ControlPair::start_on(within, Some(&broker), config().idle_timeout);
     pair.bring_up_control().await;
     pair.raft_taken();
     pair.beat(pair.addr).await;
@@ -869,6 +874,33 @@ async fn control_messages_stall_with_the_broker_runtime() {
     }
     pair.stop().await;
     broker.shutdown_background();
+}
+
+/// **A first connection that carries nothing while control messages go
+/// around it is not closed as idle.** The control path needs it up, and
+/// once closed, the next control message would wait on a redial through
+/// the broker runtime, the delay the control path exists to avoid (#3808).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_connection_held_for_control_messages_is_not_reaped() {
+    let idle = Duration::from_millis(300);
+    let pair = ControlPair::start_on(Duration::from_secs(30), None, idle);
+    pair.bring_up_control().await;
+    pair.raft_taken();
+    let until = tokio::time::Instant::now() + idle * 3;
+    while tokio::time::Instant::now() < until {
+        pair.beat(pair.addr).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pair.pool.reap().await;
+    assert!(pair.raft_taken().iter().all(|there| *there));
+    assert_eq!(
+        pair.pool.connection_count().await,
+        1,
+        "first connection reaped"
+    );
+    pair.beat(pair.addr).await;
+    assert_eq!(pair.raft_taken(), vec![true]);
+    pair.stop().await;
 }
 
 /// **A caller that reached the peer through a port mapping never dials its

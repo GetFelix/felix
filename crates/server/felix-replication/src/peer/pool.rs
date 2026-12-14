@@ -432,7 +432,7 @@ impl PeerPool {
             // heartbeating too, so the followers elect. Otherwise the first
             // connection carries them.
             if control.has_live(node_id) {
-                if self.has_live(node_id) && self.control_path_clear(node_id) {
+                if self.hold_first(node_id) && self.control_path_clear(node_id) {
                     match control
                         .request_inner(node_id, addr, message.clone(), Path::Control)
                         .await
@@ -506,6 +506,23 @@ impl PeerPool {
             .filter(|connection| connection.is_live())
             .find_map(|connection| connection.raft_control())?;
         (control.listener == addr.port()).then(|| SocketAddr::new(addr.ip(), control.port))
+    }
+
+    /// Whether a first connection to `node_id` is up, marking it used so
+    /// the reaper keeps it. A peer that gets only control messages sends
+    /// nothing over it, and once reaped, the next control message would
+    /// wait on a redial through the broker runtime.
+    fn hold_first(&self, node_id: &str) -> bool {
+        let Some(peer) = self.peers.lock().get(node_id).cloned() else {
+            return false;
+        };
+        let state = peer.state.lock();
+        let mut live = false;
+        for connection in state.connections.iter().filter(|c| c.is_live()) {
+            *connection.last_used.lock() = Instant::now();
+            live = true;
+        }
+        live
     }
 
     fn has_live(&self, node_id: &str) -> bool {
