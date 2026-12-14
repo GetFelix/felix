@@ -595,10 +595,11 @@ impl PeerRequestHandler for HandledOn {
     }
 }
 
-/// **With a control runtime on both ends, heartbeats and votes go over a
-/// second connection to the peer's control listener and are answered on its
-/// runtime, once that connection is up; appends with entries and forwards
-/// keep to the first connection and the runtime that bound the listener.**
+/// **With a control runtime on both ends, heartbeats and votes sent with
+/// `request_control` go over a second connection to the peer's control
+/// listener and are answered on its runtime, once that connection is up;
+/// appends with entries, forwards and anything sent with `request` keep to
+/// the first connection and the runtime that bound the listener.**
 /// A broker runtime kept busy by stream groups held a lease cache's
 /// heartbeats up (#3808). Until the control connection is up, heartbeats go
 /// over the first, so none waits out a dial.
@@ -638,7 +639,10 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
     // The first dials the first connection, whose handshake names the
     // control port; the second goes over it too and queues a dial there.
     for _ in 0..2 {
-        let answer = pool.request(PEER, addr, beat()).await.expect("beat");
+        let answer = pool
+            .request_control(PEER, addr, beat())
+            .await
+            .expect("beat");
         assert!(
             matches!(answer, InternalMessage::RaftAnswer(_)),
             "{answer:?}"
@@ -649,8 +653,17 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
         assert!(tokio::time::Instant::now() < up, "no control connection");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    for message in [beat(), append(), beat()] {
-        let answer = pool.request(PEER, addr, message).await.expect("raft");
+    for (control, message) in [
+        (true, beat()),
+        (true, append()),
+        (true, beat()),
+        (false, beat()),
+    ] {
+        let answer = match control {
+            true => pool.request_control(PEER, addr, message).await,
+            false => pool.request(PEER, addr, message).await,
+        }
+        .expect("raft");
         assert!(
             matches!(answer, InternalMessage::RaftAnswer(_)),
             "{answer:?}"
@@ -664,7 +677,10 @@ async fn raft_control_messages_take_their_own_connection_once_it_is_up() {
 
     let here = tokio::runtime::Handle::current().id();
     let there = control.handle().id();
-    assert_eq!(*handled.raft.lock(), vec![here, here, there, here, there]);
+    assert_eq!(
+        *handled.raft.lock(),
+        vec![here, here, there, here, there, here]
+    );
     assert_eq!(*handled.requests.lock(), vec![here]);
 
     pool.shutdown().await;

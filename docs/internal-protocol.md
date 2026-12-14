@@ -270,12 +270,15 @@ u64 correlation_id | str node_id | u64 bits | [16 bytes identity, if bits has 1 
 A responder sets the bit only when the caller offered it and it has the
 listener. A decoder refuses a body where the bit and the bytes disagree.
 
-A caller with a control runtime of its own sends Raft heartbeats (single or
-batched), votes, pre-votes, leadership transfers and read indexes to the
-control port, at the address it dialled, over a connection whose endpoint is
-bound on that runtime. Appends that carry entries, written reports,
-snapshots, base pulls and every forward stay on the first listener, beside
-the groups and fanout they feed. It uses the control connection only once
+A caller with a control runtime of its own sends its cache groups' Raft
+heartbeats (single or batched apart from stream groups'), votes, pre-votes,
+leadership transfers and read indexes to the control port, at the address it
+dialled, over a connection whose endpoint is bound on that runtime. Stream
+groups' messages, appends that carry entries, written reports, snapshots,
+base pulls and every forward stay on the first listener, beside the groups
+and fanout they feed. A stream group's tasks run on the broker runtime
+anyway, and in the lease canary (#3808) moving its heartbeats as well
+slowed appends and cache writes. It uses the control connection only once
 it is up: the first such message to a peer goes over the first listener and
 queues a dial in the background. Whenever the control connection or the
 first one is down they go over the first listener again, so a peer that

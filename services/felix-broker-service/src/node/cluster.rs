@@ -48,11 +48,12 @@ pub(super) fn shard_state(config: &BrokerConfig) -> Option<ShardState> {
     })
 }
 
-/// The runtime Raft's control traffic runs on, when it needs one of its
-/// own: the timing and sending of heartbeat batches, and the answers to
-/// peers' heartbeats and votes. Appends with entries, forwarded publishes
-/// and every other request stay on the broker runtime, beside the groups
-/// and fanout they feed.
+/// The runtime cache groups' Raft control traffic runs on, when it needs
+/// one of its own: timing and sending their heartbeat batches, sending
+/// their heartbeats, votes and read indexes, and answering peers' ones.
+/// Stream groups' messages, appends with entries, forwarded publishes and
+/// every other request stay on the broker runtime, beside the groups and
+/// fanout they feed.
 ///
 /// Under eight cores stream groups get no group threads and their openraft
 /// tasks run on the broker runtime, while the cache group has a thread of

@@ -307,11 +307,13 @@ hosts this cut Raft's CPU per message by 12-33%. The details are in
 
 From four to seven cores the cache group gets a thread and stream groups
 do not, so stream groups opening in bulk keep the shared runtime busy. On
-those brokers Raft heartbeats, votes and read indexes go over a second
-peer listener and connections that run on a 2-thread runtime of their own,
-so a lease read does not wait behind the opens. Appends with entries
-stay on the shared runtime: in the measurements on #3808, moving them
-cost about 5% of single-message latency.
+those brokers the cache group's Raft heartbeats, votes and read indexes go
+over a second peer listener and connections that run on a 2-thread runtime
+of their own, so a lease read does not wait behind the opens. Appends with
+entries and everything stream groups send stay on the shared runtime: in
+the measurements on #3808, moving appends cost about 5% of single-message
+latency, and moving stream groups' heartbeats slowed appends and cache
+writes.
 
 ## Putting it together: what a "saturated" system looks like
 

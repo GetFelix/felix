@@ -32,14 +32,18 @@ pub(crate) struct Beats {
     /// Where a batch's timer and send run: the transport's runtime, never
     /// the group thread of whichever heartbeat opened the batch. There a
     /// busy thread would hold up every other group's heartbeat in the batch,
-    /// a cache's behind a stream's (#3503). Nor the broker runtime when the
-    /// transport has its own: stream groups can keep that one busy (#3808).
+    /// a cache's behind a stream's (#3503).
     home: Option<tokio::runtime::Handle>,
+    /// Where cache groups' batches run instead, when the transport has a
+    /// Raft control runtime: stream groups can keep the broker runtime busy
+    /// (#3808). Their heartbeats then batch apart from stream groups'.
+    cache_home: Option<tokio::runtime::Handle>,
 }
 
 #[derive(Default)]
 struct Queued {
-    batches: HashMap<Arc<str>, Batch>,
+    /// By broker, and whether the batch is cache groups' own.
+    batches: HashMap<(Arc<str>, bool), Batch>,
     /// Numbers the batches, so a window's timer sends only its own.
     next: u64,
 }
@@ -63,13 +67,14 @@ impl Beats {
         Self::wrap_on(inner, window, wait, None)
     }
 
-    /// [`Self::wrap`], with batches timed and sent on `home`, or on the
-    /// current runtime without one.
+    /// [`Self::wrap`], with cache groups' batches timed and sent on
+    /// `cache_home` when there is one, and every other batch on the current
+    /// runtime.
     pub(crate) fn wrap_on(
         inner: Arc<dyn RaftTransport>,
         window: Duration,
         wait: Duration,
-        home: Option<tokio::runtime::Handle>,
+        cache_home: Option<tokio::runtime::Handle>,
     ) -> Arc<dyn RaftTransport> {
         if window.is_zero() {
             return inner;
@@ -79,18 +84,24 @@ impl Beats {
             window,
             wait,
             queued: Arc::default(),
-            home: home.or_else(|| tokio::runtime::Handle::try_current().ok()),
+            home: tokio::runtime::Handle::try_current().ok(),
+            cache_home,
         })
     }
 
     /// `inner` wrapped as `config` says: its `beat_window`, and a wait of
-    /// [`straggler_wait`], with batches sent from `home`.
+    /// [`straggler_wait`], with cache groups' batches sent from `cache_home`.
     pub(crate) fn for_config(
         inner: Arc<dyn RaftTransport>,
         config: &RuntimeConfig,
-        home: Option<tokio::runtime::Handle>,
+        cache_home: Option<tokio::runtime::Handle>,
     ) -> Arc<dyn RaftTransport> {
-        Self::wrap_on(inner, config.beat_window, straggler_wait(config), home)
+        Self::wrap_on(
+            inner,
+            config.beat_window,
+            straggler_wait(config),
+            cache_home,
+        )
     }
 }
 
@@ -148,12 +159,14 @@ impl RaftTransport for Beats {
         if !is_beat(&request) || request.beat.alone {
             return self.inner.send(request).await;
         }
-        let broker = Arc::clone(&request.to().broker);
+        let cache =
+            self.cache_home.is_some() && request.group().shard.kind == crate::ShardKind::Cache;
+        let key = (Arc::clone(&request.to().broker), cache);
         let (waiter, answer) = oneshot::channel();
         let (full, timer) = {
             let mut queued = self.queued.lock();
             let Queued { batches, next } = &mut *queued;
-            let batch = batches.entry(Arc::clone(&broker)).or_insert_with(|| {
+            let batch = batches.entry(key.clone()).or_insert_with(|| {
                 *next += 1;
                 Batch {
                     id: *next,
@@ -165,24 +178,27 @@ impl RaftTransport for Beats {
             batch.beats.push(request);
             batch.waiters.push(waiter);
             match batch.beats.len() >= MAX_BEATS {
-                true => (batches.remove(&broker), None),
+                true => (batches.remove(&key), None),
                 false => (None, first.then_some(batch.id)),
             }
         };
-        let home = self.home.as_ref();
+        let home = match cache {
+            true => self.cache_home.as_ref(),
+            false => self.home.as_ref(),
+        };
         if let Some(full) = full {
             flush(home, &self.inner, self.wait, full);
         } else if let Some(id) = timer {
             let queued = Arc::clone(&self.queued);
             let inner = Arc::clone(&self.inner);
             let (window, wait) = (self.window, self.wait);
-            let timer_home = self.home.clone();
+            let timer_home = home.cloned();
             spawn(home, async move {
                 tokio::time::sleep(window).await;
                 let batch = {
                     let mut queued = queued.lock();
-                    match queued.batches.get(&broker) {
-                        Some(batch) if batch.id == id => queued.batches.remove(&broker),
+                    match queued.batches.get(&key) {
+                        Some(batch) if batch.id == id => queued.batches.remove(&key),
                         // Sent when it filled up; a newer batch has its own timer.
                         _ => None,
                     }

@@ -108,8 +108,9 @@ impl PeerPool {
         Self::new_with_control(local_node_id, config, shutdown, tls, None)
     }
 
-    /// [`Self::new_with_tls`], with a second endpoint on `control` for Raft
-    /// heartbeats and votes to each peer that has a control listener. Its
+    /// [`Self::new_with_tls`], with a second endpoint on `control` for what
+    /// [`Self::request_control`] sends to a peer that has a control
+    /// listener. Its
     /// drivers, streams and answers stay on `control`, away from a broker
     /// runtime that stream groups can keep busy (#3808); appends and
     /// everything else keep to the first endpoint.
@@ -213,12 +214,26 @@ impl PeerPool {
         message: InternalMessage,
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         let started = Instant::now();
-        let result = self.route(node_id, addr, message).await;
-        match &result {
-            Ok(_) => metrics::record_request(metrics::OUTCOME_OK, started.elapsed()),
-            Err(err) => metrics::record_request(err.outcome(), started.elapsed()),
-        }
+        let result = self.request_inner(node_id, addr, message, true).await;
+        record(started, &result);
         result
+    }
+
+    /// [`Self::request`] for a Raft heartbeat, vote, transfer or read index
+    /// of a group that runs off the broker runtime: over a connection to the
+    /// peer's Raft control listener once one is up (see
+    /// [`Self::new_with_control`]). Stream groups' own tasks run on the broker
+    /// runtime, so their messages gain nothing there and only add work.
+    pub async fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> std::result::Result<InternalMessage, PeerError> {
+        let started = Instant::now();
+        let result = self.route(node_id, addr, message).await;
+        record(started, &result);
+        result.map(|(answer, _)| answer)
     }
 
     /// What `node_id` can do, dialling it if there is no connection yet.
@@ -765,6 +780,19 @@ pub trait PeerRequester: Sync {
         message: InternalMessage,
     ) -> impl std::future::Future<Output = std::result::Result<InternalMessage, PeerError>> + Send;
 
+    /// [`Self::request`] for a message that may take a Raft control
+    /// connection ([`PeerPool::request_control`]). Without one it is
+    /// [`Self::request`].
+    fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> impl std::future::Future<Output = std::result::Result<InternalMessage, PeerError>> + Send
+    {
+        self.request(node_id, addr, message)
+    }
+
     /// What `node_id` said it can do, reaching it if need be. A requester
     /// that cannot tell says it can do nothing, which keeps every request
     /// that needs a capability from being sent.
@@ -841,6 +869,16 @@ impl<T: PeerRequester + Send> PeerRequester for std::sync::Arc<T> {
         T::request(self, node_id, addr, message)
     }
 
+    fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> impl std::future::Future<Output = std::result::Result<InternalMessage, PeerError>> + Send
+    {
+        T::request_control(self, node_id, addr, message)
+    }
+
     fn capabilities(
         &self,
         node_id: &str,
@@ -893,6 +931,15 @@ impl PeerRequester for PeerPool {
         PeerPool::request(self, node_id, addr, message).await
     }
 
+    async fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> std::result::Result<InternalMessage, PeerError> {
+        PeerPool::request_control(self, node_id, addr, message).await
+    }
+
     async fn capabilities(
         &self,
         node_id: &str,
@@ -928,6 +975,13 @@ impl PeerRequester for PeerPool {
         message: InternalMessage,
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         PeerPool::request_identified(self, node_id, addr, message).await
+    }
+}
+
+fn record<T>(started: Instant, result: &std::result::Result<T, PeerError>) {
+    match result {
+        Ok(_) => metrics::record_request(metrics::OUTCOME_OK, started.elapsed()),
+        Err(err) => metrics::record_request(err.outcome(), started.elapsed()),
     }
 }
 

@@ -455,17 +455,18 @@ impl RaftTransport for SentFrom {
     }
 }
 
-/// **Batches are timed and sent on the transport's runtime when it has one,
-/// not on the runtime the group runs on.** There a broker runtime kept busy
-/// by stream groups held a cache's heartbeats up for hundreds of
-/// milliseconds (#3808).
+/// **A cache group's heartbeats are batched apart and timed and sent on the
+/// transport's control runtime when it has one; a stream group's stay on the
+/// runtime the groups started from.** There a broker runtime kept busy by
+/// stream groups held a cache's heartbeats up for hundreds of milliseconds,
+/// and stream groups gain nothing from leaving it (#3808).
 #[test]
-fn batches_go_from_the_transport_runtime() {
-    let transport = tokio::runtime::Builder::new_multi_thread()
+fn cache_batches_go_from_the_control_runtime_and_stream_batches_stay() {
+    let control = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
-        .expect("transport runtime");
+        .expect("control runtime");
     let broker = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -476,12 +477,26 @@ fn batches_go_from_the_transport_runtime() {
             Arc::clone(&inner) as Arc<dyn RaftTransport>,
             WINDOW,
             WINDOW,
-            Some(transport.handle().clone()),
+            Some(control.handle().clone()),
         )
     });
+    let cache_beat = |n| {
+        let mut beat = beat(n, "b");
+        let mut shard = (*beat.group.shard).clone();
+        shard.kind = ShardKind::Cache;
+        beat.group = GroupId::new(shard, 0);
+        beat
+    };
+    let answers = broker.block_on(futures::future::join_all(
+        (0..2).map(|n| beats.send(cache_beat(n))),
+    ));
+    assert!(answers.iter().all(|answer| named(answer).is_some()));
     let answers = broker.block_on(futures::future::join_all(
         (0..2).map(|n| beats.send(beat(n, "b"))),
     ));
     assert!(answers.iter().all(|answer| named(answer).is_some()));
-    assert_eq!(*inner.0.lock(), vec![transport.handle().id()]);
+    assert_eq!(
+        *inner.0.lock(),
+        vec![control.handle().id(), broker.handle().id()]
+    );
 }

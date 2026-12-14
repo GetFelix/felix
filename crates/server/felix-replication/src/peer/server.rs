@@ -292,8 +292,8 @@ impl PeerServer {
     /// Bind a second listener, on the same address and any free port, whose
     /// endpoint and handlers run on `runtime`, and tell callers that offer
     /// [`PeerCapabilities::RAFT_CONTROL_PORT`] its port. It serves what the
-    /// first does, to the same peers; the pool sends it only Raft heartbeats
-    /// and votes.
+    /// first does, to the same peers; the pool sends it only cache groups'
+    /// Raft heartbeats, votes and read indexes.
     pub fn with_control_listener(mut self, runtime: tokio::runtime::Handle) -> Result<Self> {
         // An endpoint's drivers and pumps go to the runtime it is bound on.
         let _on = runtime.enter();
