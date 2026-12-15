@@ -22,7 +22,7 @@
 #                          different modes, so the mode is always named, and the trial fails
 #                          unless the loadgen reports the one asked for.
 #   LOG_DIR=<dir>          keeps the broker's and the control plane's logs, gzipped
-#   CAPTURE_DIR=<dir>      opt-in profile: a 6 s `perf record` of the broker mid-trial (frame-pointer
+#   CAPTURE_DIR=<dir>      opt-in profile: a 6 s `perf record` of the broker and of the loadgen mid-trial (frame-pointer
 #                          call graphs, so build with -C force-frame-pointers=yes), its flat and
 #                          inclusive reports, folded stacks, and a /metrics scrape at the end, in
 #                          <dir>/<label>/. Off when unset, so normal runs change nothing.
@@ -166,9 +166,14 @@ sleep 3
 loadgen_pid=$!
 profile_pid=
 if [ -n "${CAPTURE_DIR:-}" ] && command -v perf >/dev/null; then
-  # Mid-trial, clear of the connect and the tail.
-  (sleep $(( secs > 20 ? 10 : secs / 3 )); perf record -F 999 --call-graph fp --no-buildid --no-buildid-cache \
-    -p "$broker_pid" -o "$work/perf.data" -- sleep 6 >/dev/null 2>&1 || true) &
+  # Mid-trial, clear of the connect and the tail. The broker and the loadgen go to
+  # separate files over the same 6 s, so each side's cost per message can be compared.
+  (sleep $(( secs > 20 ? 10 : secs / 3 ))
+   perf record -F 999 --call-graph fp --no-buildid --no-buildid-cache \
+     -p "$broker_pid" -o "$work/perf.data" -- sleep 6 >/dev/null 2>&1 &
+   perf record -F 999 --call-graph fp --no-buildid --no-buildid-cache \
+     -p "$loadgen_pid" -o "$work/perf-loadgen.data" -- sleep 6 >/dev/null 2>&1 &
+   wait) &
   profile_pid=$!
 fi
 wait "$loadgen_pid" || { tail -20 "$work/loadgen.log" >&2; echo "loadgen failed" >&2; exit 1; }
@@ -177,16 +182,20 @@ if [ -n "${CAPTURE_DIR:-}" ]; then
   cap=$CAPTURE_DIR/$label
   mkdir -p "$cap"
   curl -s --max-time 2 "http://127.0.0.1:$broker_metrics/metrics" | grep '^felix_' > "$cap/metrics.txt" || true
-  if [ -s "$work/perf.data" ]; then
+  for proc in broker loadgen; do
+    data=$work/perf.data pre=perf
+    [ "$proc" = broker ] || data=$work/perf-$proc.data pre=perf-$proc
+    [ -s "$data" ] || continue
+    # Total samples over the same window: with the trial's msg/s, samples per message.
+    timeout 180 perf report -i "$data" --stdio --no-inline -g none --no-children --sort comm \
+      --percent-limit 0.5 > "$cap/$pre-threads.txt" 2>/dev/null || true
     # --no-inline: resolving inlined frames walks DWARF per sample and takes minutes.
-    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --no-children --sort comm \
-      --percent-limit 0.5 > "$cap/perf-threads.txt" 2>/dev/null || true
-    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --no-children --sort sym \
-      --percent-limit 0.2 > "$cap/perf-self.txt" 2>/dev/null || true
-    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --children --sort sym \
-      --percent-limit 1 > "$cap/perf-inclusive.txt" 2>/dev/null || true
+    timeout 180 perf report -i "$data" --stdio --no-inline -g none --no-children --sort sym \
+      --percent-limit 0.2 > "$cap/$pre-self.txt" 2>/dev/null || true
+    timeout 180 perf report -i "$data" --stdio --no-inline -g none --children --sort sym \
+      --percent-limit 1 > "$cap/$pre-inclusive.txt" 2>/dev/null || true
     # comm;root;...;leaf count, flamegraph.pl input.
-    timeout 240 perf script -i "$work/perf.data" --no-inline 2>/dev/null | awk '
+    timeout 240 perf script -i "$data" --no-inline 2>/dev/null | awk '
       function flush(   s, i) {
         if (have) { s = comm; for (i = n; i >= 1; i--) s = s ";" fr[i]; cnt[s]++ }
         have = 0; n = 0
@@ -199,8 +208,8 @@ if [ -n "${CAPTURE_DIR:-}" ]; then
         fr[++n] = line; next
       }
       /^$/ { flush() }
-      END { flush(); for (s in cnt) print s, cnt[s] }' | gzip -6 > "$cap/perf-folded.txt.gz" || true
-  fi
+      END { flush(); for (s in cnt) print s, cnt[s] }' | gzip -6 > "$cap/$pre-folded.txt.gz" || true
+  done
 fi
 
 # How the broker served the stream, from its own log; a trial that cannot show it fails.
