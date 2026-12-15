@@ -239,11 +239,23 @@ jobs:
 
       # Both are built before any trial, so compile time never sits between two
       # measurements. Separate target dirs: the two checkouts share crate names.
+      # A capture profiles the standalone cell's broker with perf, which needs
+      # frame pointers on both sides and perf on the runner.
+      - name: Install perf
+        if: inputs.capture
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq linux-tools-generic || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version || echo "::warning::perf is not available; the capture has no profile"
+
       - name: Build both sides
         env:
           SPECS: ${{ needs.plan.outputs.specs }}
+          CAPTURE: ${{ inputs.capture }}
         run: |
           set -euo pipefail
+          [ "$CAPTURE" != true ] || export RUSTFLAGS="-C force-frame-pointers=yes"
           # The baseline starts its own brokers with its own harness: head's
           # waits for Raft leaders a hybrid broker never opens. Releases before
           # `up` took --stream and --replication-factor get them from a patch.

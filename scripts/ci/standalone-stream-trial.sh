@@ -17,6 +17,10 @@
 #   IN_FLIGHT=N            one publisher with N batches outstanding (default 4 publishers x 8)
 #   BROKER_ENV="K=V ..."   exported for the broker only, as in gate-perf-cell.sh
 #   LOG_DIR=<dir>          keeps the broker's and the control plane's logs, gzipped
+#   CAPTURE_DIR=<dir>      opt-in profile: a 6 s `perf record` of the broker mid-trial (frame-pointer
+#                          call graphs, so build with -C force-frame-pointers=yes), its flat and
+#                          inclusive reports, folded stacks, and a /metrics scrape at the end, in
+#                          <dir>/<label>/. Off when unset, so normal runs change nothing.
 set -euo pipefail
 
 bin=${1:?bin dir}; label=${2:?label}; payload=${3:?payload bytes}; batch=${4:?batch}
@@ -140,8 +144,46 @@ sleep 3
 "$bin/felix-loadgen" --brokers "127.0.0.1:$quic_port" --tenant "$tenant" --namespace "$ns" \
   --token-file "$work/client.jwt" --stream "$stream" --payload-bytes "$payload" --batch "$batch" \
   --scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs" \
-  --environment "$label" >"$work/loadgen.log" 2>&1 \
-  || { tail -20 "$work/loadgen.log" >&2; echo "loadgen failed" >&2; exit 1; }
+  --environment "$label" >"$work/loadgen.log" 2>&1 &
+loadgen_pid=$!
+profile_pid=
+if [ -n "${CAPTURE_DIR:-}" ] && command -v perf >/dev/null; then
+  # Mid-trial, clear of the connect and the tail.
+  (sleep $(( secs > 20 ? 10 : secs / 3 )); perf record -F 999 --call-graph fp --no-buildid --no-buildid-cache \
+    -p "$broker_pid" -o "$work/perf.data" -- sleep 6 >/dev/null 2>&1 || true) &
+  profile_pid=$!
+fi
+wait "$loadgen_pid" || { tail -20 "$work/loadgen.log" >&2; echo "loadgen failed" >&2; exit 1; }
+[ -z "$profile_pid" ] || wait "$profile_pid" || true
+if [ -n "${CAPTURE_DIR:-}" ]; then
+  cap=$CAPTURE_DIR/$label
+  mkdir -p "$cap"
+  curl -s --max-time 2 "http://127.0.0.1:$broker_metrics/metrics" | grep '^felix_' > "$cap/metrics.txt" || true
+  if [ -s "$work/perf.data" ]; then
+    # --no-inline: resolving inlined frames walks DWARF per sample and takes minutes.
+    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --no-children --sort comm \
+      --percent-limit 0.5 > "$cap/perf-threads.txt" 2>/dev/null || true
+    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --no-children --sort sym \
+      --percent-limit 0.2 > "$cap/perf-self.txt" 2>/dev/null || true
+    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --children --sort sym \
+      --percent-limit 1 > "$cap/perf-inclusive.txt" 2>/dev/null || true
+    # comm;root;...;leaf count, flamegraph.pl input.
+    timeout 240 perf script -i "$work/perf.data" --no-inline 2>/dev/null | awk '
+      function flush(   s, i) {
+        if (have) { s = comm; for (i = n; i >= 1; i--) s = s ";" fr[i]; cnt[s]++ }
+        have = 0; n = 0
+      }
+      /^[^ \t]/ { flush(); comm = $1; have = 1; next }
+      /^[ \t]+[0-9a-f]+ / {
+        line = $0
+        sub(/^[ \t]+[0-9a-f]+ /, "", line); sub(/ \([^)]*\)$/, "", line)
+        sub(/\+0x[0-9a-f]+$/, "", line); gsub(/;/, ":", line)
+        fr[++n] = line; next
+      }
+      /^$/ { flush() }
+      END { flush(); for (s in cnt) print s, cnt[s] }' | gzip -6 > "$cap/perf-folded.txt.gz" || true
+  fi
+fi
 
 # How the broker served the stream, from its own log; a trial that cannot show it fails.
 log=$(sed 's/\x1b\[[0-9;]*m//g' "$work/broker.log")
