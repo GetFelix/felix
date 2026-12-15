@@ -1,0 +1,123 @@
+name: Repeat test
+
+# Builds once per (ref, profile) and runs one test N times, then reports the
+# pass count and the longest "waited" value seen. For chasing a flaky test on
+# a given ref.
+on:
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: 'JSON list of refs to test, e.g. ["main","abc123"]'
+        required: true
+        default: '["main"]'
+      package:
+        description: Cargo package
+        required: true
+        default: felix-replication
+      test:
+        description: Exact test path
+        required: true
+        default: raft::tests::core_stall::a_paced_leader_spreads_the_wait_and_keeps_answering
+      repeats:
+        description: Runs per job
+        required: true
+        default: '50'
+      profiles:
+        description: 'JSON list: "test" and/or "coverage"'
+        required: true
+        default: '["test","coverage"]'
+      pattern:
+        description: Regex whose last match on each run is summarized
+        required: true
+        default: 'longest write ([0-9.]+)(ms|s|µs)'
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: ${{ matrix.profile }} @ ${{ matrix.ref }}
+    runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(inputs.refs) }}
+        profile: ${{ fromJSON(inputs.profiles) }}
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Install cargo-llvm-cov
+        if: matrix.profile == 'coverage'
+        uses: taiki-e/install-action@32e16a23c68a001a1621efca19f131f965d4d122 # cargo-llvm-cov
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          if [ "${{ matrix.profile }}" = coverage ]; then
+            cargo llvm-cov --no-report --no-cfg-coverage --skip-functions --all-features -p "${{ inputs.package }}" --lib --no-run
+          else
+            cargo test -p "${{ inputs.package }}" --lib --no-run
+          fi
+
+      - name: Repeat
+        env:
+          PKG: ${{ inputs.package }}
+          TEST: ${{ inputs.test }}
+          REPEATS: ${{ inputs.repeats }}
+          PATTERN: ${{ inputs.pattern }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -uo pipefail
+          mkdir -p runs
+          pass=0
+          for i in $(seq 1 "$REPEATS"); do
+            if [ "$PROFILE" = coverage ]; then
+              cargo llvm-cov --no-report --no-cfg-coverage --skip-functions --all-features -p "$PKG" --lib -- --exact "$TEST" --nocapture > "runs/$i.log" 2>&1
+            else
+              cargo test -p "$PKG" --lib -- --exact "$TEST" --nocapture > "runs/$i.log" 2>&1
+            fi
+            if [ $? -eq 0 ]; then pass=$((pass+1)); else echo "run $i failed"; grep -E "waited|panicked" "runs/$i.log" | head -3; fi
+          done
+          {
+            echo "### ${{ matrix.profile }} @ ${{ matrix.ref }} ($(git rev-parse --short HEAD))"
+            echo "passed $pass of $REPEATS"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob, os, re, statistics
+          pat = re.compile(os.environ["PATTERN"])
+          unit = {"ms": 1.0, "s": 1000.0, "µs": 0.001}
+          vals, waited = [], []
+          for f in glob.glob("runs/*.log"):
+              text = open(f, errors="replace").read()
+              m = pat.findall(text)
+              if m:
+                  v, u = m[-1]
+                  vals.append(float(v) * unit[u])
+              w = re.findall(r"one write waited ([0-9.]+)(ms|s|µs)", text)
+              if w:
+                  waited.append(float(w[-1][0]) * unit[w[-1][1]])
+          for name, xs in (("longest write ms", vals), ("failing waited ms", waited)):
+              if xs:
+                  xs.sort()
+                  q = lambda p: xs[min(len(xs) - 1, int(p * len(xs)))]
+                  print(f"{name}: n={len(xs)} min={xs[0]:.0f} p50={q(.5):.0f} p90={q(.9):.0f} max={xs[-1]:.0f}")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runs-${{ matrix.profile }}-${{ strategy.job-index }}
+          path: runs
