@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797297667352,
+  "lastUpdate": 1797300070170,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -109428,6 +109428,72 @@ window.BENCHMARK_DATA = {
             "range": "166.07",
             "unit": "us",
             "extra": "trials: 5\nmedian: 269.00\nmean: 360.80\nstdev: 166.07\ncv: 46.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d16c27f6e649fd25d4bb9026610aaf0a903c115a",
+          "message": "replication: a commit to an idle follower no longer waits in a heartbeat batch (#3849) (#3850)\n\n* replication: a commit to an idle follower no longer waits in a heartbeat batch (#3849)\n\nThe client to a follower told a heartbeat from a commit by the shape of\nopenraft's stream: one append with no entries, then the end. A commit\nthat reaches an idle replication task has that shape too (openraft's\ncommit probe), so it went in a heartbeat batch and the follower's next\nwrite waited behind it for the window. Right after an election the\nfollower that answers second gets its commit that way.\n\nopenraft sends heartbeats through new_heartbeat_client, so the factory\nnow marks that client and only its appends with no entries are batched.\n\nThe new test forms 7 groups with a 350 ms window and times each first\nwrite to every member: without the fix 7 of 7 took 211-357 ms in each\nof 6 runs. Both beats tests now allow one slow write of their set, so a\nsingle commit slowed by a loaded runner (278 ms on CI) does not fail\nthem; with commits sent in batches again (#3687 reverted) the older test\nstill fails 5 of 5.\n\nSpec-Unaffected: when a commit-only append leaves is message delay, which the models leave unbounded.\n\n* replication: beats tests fail on a slow median or any write past the window (#3849)\n\nLetting one slow write of the set through would pass a regression that\nholds one write in five. Both tests now fail when the median reaches\nhalf the window or any write reaches the whole window. Without this\nPR's fix the first-write test still fails 5 of 5 (7 of 7 writes at\n216-362 ms, medians 272-297 ms); with #3687's fix reverted the older\ntest fails 5 of 5 (medians 134-135 ms against 75 ms).\n\nThe replication client's appends with no entries are also matching\nprobes after a refusal or an error, and those now go alone too; the\nclient and docs say so.\n\nSpec-Unaffected: test bounds and wording only.",
+          "timestamp": "2026-12-14T17:54:29-08:00",
+          "tree_id": "639f8110f75a5a57706e4cf24a1a5cfe31fb6305",
+          "url": "https://github.com/GetFelix/felix/commit/d16c27f6e649fd25d4bb9026610aaf0a903c115a"
+        },
+        "date": 1797300040875,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.40\nstdev: 0.55\ncv: 0.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 102,
+            "range": "590.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 102.00\nmean: 364.20\nstdev: 590.22\ncv: 162.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 856,
+            "range": "1082.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 856.00\nmean: 1083.00\nstdev: 1082.39\ncv: 99.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 80.60\nstdev: 0.55\ncv: 0.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 293,
+            "range": "137.68",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 293.00\nmean: 351.80\nstdev: 137.68\ncv: 39.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 2136,
+            "range": "832.46",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 2136.00\nmean: 1851.60\nstdev: 832.46\ncv: 44.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
