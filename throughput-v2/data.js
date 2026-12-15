@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797323124833,
+  "lastUpdate": 1797326150860,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86424,6 +86424,58 @@ window.BENCHMARK_DATA = {
             "range": "117505.89",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1369511.81\nmean: 1322821.35\nstdev: 117505.89\ncv: 8.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5673fc83181cd6fb86c806ee2550cd4448e6921e",
+          "message": "perf: memory groups build only the log entries they keep; the standalone cell compares like with like (#3857) (#3858)\n\n* perf: a standalone in-memory stream cell (#3361)\n\n* ci: an opt-in perf profile of the standalone stream cell's broker\n\n* ci: the standalone stream cell publishes the same way on both sides\n\nv0.7.x's loadgen defaults to plain connections and 0.8's to the cluster\nclient, so the cell compared one shared client against four connections.\nIt now names the mode, following CLUSTER, and fails unless the loadgen\nreports it.\n\n* perf: a memory group builds only the log entries it keeps (#3857)\n\nA memory group's log is read back by nothing, yet a write built, cloned and\nthen dropped one openraft entry per record: about 4% of a standalone\nbroker's CPU on an in-memory stream. The log now takes only the newest\nentries it keeps from a lazy iterator and counts the rest as appended and\ndropped in the same step, which leaves it exactly as before. The broker\nkeeps one entry per group, so a batch costs one entry.\n\n* review: the standalone cell's CLUSTER note, the design doc's kept entry, a check on the payload count\n\n* docs: move the design doc's memory.rs citations to their new lines",
+          "timestamp": "2026-12-15T01:08:08-08:00",
+          "tree_id": "6ad96ea5450bba2f4ea6e2061ea15c8f4d5ced97",
+          "url": "https://github.com/GetFelix/felix/commit/5673fc83181cd6fb86c806ee2550cd4448e6921e"
+        },
+        "date": 1797326150019,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 409809.47,
+            "range": "18008.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 409809.47\nmean: 418806.81\nstdev: 18008.61\ncv: 4.30%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 409809.47,
+            "range": "18008.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 409809.47\nmean: 418806.81\nstdev: 18008.61\ncv: 4.30%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 97791.3,
+            "range": "8170.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 97791.30\nmean: 94829.05\nstdev: 8170.18\ncv: 8.62%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 977912.99,
+            "range": "81701.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 977912.99\nmean: 948290.51\nstdev: 81701.84\ncv: 8.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
