@@ -3297,9 +3297,11 @@ answers about as many.
 The runtime wraps its transport (`raft/beats.rs`). A heartbeat, an append
 with no entries, waits up to `beat_window` (1 ms by default) for others to the
 same broker, and then all of them go as one message, answered with one result
-per heartbeat in order. openraft sends a heartbeat through the same client as
-its appends, as a stream of one request; any other append with no entries
-carries a commit, not a heartbeat, even the last of its stream, and is not held
+per heartbeat in order. openraft sends heartbeats through a client of their
+own (`new_heartbeat_client`), and only that client's appends wait. An append
+with no entries from the replication client carries a commit or probes where
+the follower's log matches, after a refusal or an error. It is not a
+heartbeat and is not held, even when it is the only append of its stream
 (`raft/network/client.rs`, and "A commit goes on the next append" below). This is the pattern openraft points to in
 openraft#2390 (`examples/multi-raft-kv`). Since the node ticker checks every
 group on the same tick, the heartbeats of all the groups due on a tick land in
@@ -3412,7 +3414,11 @@ append therefore goes at once when its hold ends, never in a heartbeat batch
 (see [Heartbeats sent together](#heartbeats-sent-together)), also when
 openraft ends the stream during the hold: openraft opens a follower's next
 stream only once every append of the last one is answered, so a held append in
-a batch would hold up the next write for the window. In a batch its
+a batch would hold up the next write for the window. That holds for a commit
+that reaches the follower's replication task while it is idle, which openraft
+sends as a stream of one append, the same shape as a heartbeat. Right after an
+election the follower that answers second gets its commit that way, and in a
+batch the first write reached it a window late (#3849). In a batch its
 round trip took the batch window as well, a median of 2.2 ms against 0.3 ms
 alone, and about a third of writes went out behind one. Their
 acknowledgements formed a second mode near 2.5 ms, the mode the GCP run in

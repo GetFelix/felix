@@ -111,7 +111,7 @@ async fn run(follower: &mut Follower, appends: Vec<Append>, then: Duration) -> V
         tx.unbounded_send(rpc).unwrap();
     }
     let follower = Arc::new(follower.clone());
-    let answers = stream_append(follower, rx, option(), HOLD, WINDOW)
+    let answers = stream_append(follower, rx, option(), HOLD, WINDOW, false)
         .await
         .unwrap();
     let ending = async move {
@@ -170,10 +170,9 @@ async fn a_commit_with_nothing_after_it_goes_after_the_hold() {
     assert!(waited >= HOLD && waited < HOLD * 2, "{waited:?}");
 }
 
-/// A commit-only append from a stream that goes on is sent as a commit,
-/// which the router keeps out of heartbeat batches. openraft's heartbeat is
-/// the one append of a stream that then ends, and is sent as a heartbeat
-/// (#3687).
+/// A commit-only append from the replication client is sent as a commit,
+/// which the router keeps out of heartbeat batches. One from openraft's
+/// heartbeat client is sent as a heartbeat (#3687).
 #[tokio::test(start_paused = true)]
 async fn a_commit_is_sent_as_a_commit_and_a_heartbeat_as_a_heartbeat() {
     let mut follower = Follower::default();
@@ -190,6 +189,7 @@ async fn a_commit_is_sent_as_a_commit_and_a_heartbeat_as_a_heartbeat() {
         option(),
         HOLD,
         WINDOW,
+        true,
     )
     .await
     .unwrap();
@@ -199,6 +199,18 @@ async fn a_commit_is_sent_as_a_commit_and_a_heartbeat_as_a_heartbeat() {
         vec![(2, 5, 6, 5), (2, 6, 6, 6), (2, 6, 6, 6)]
     );
     assert_eq!(follower.commits(), vec![false, true, false]);
+}
+
+/// A commit that reaches an idle replication task goes as a stream of one
+/// append with no entries, the shape of a heartbeat. It is still a commit:
+/// in a heartbeat batch it held up the follower's next write for the
+/// window (#3849).
+#[tokio::test(start_paused = true)]
+async fn a_commit_alone_in_its_stream_is_still_a_commit() {
+    let mut follower = Follower::default();
+    run(&mut follower, vec![append(2, 6, 6, 6)], Duration::ZERO).await;
+    assert_eq!(follower.sent(), vec![(2, 6, 6, 6)]);
+    assert_eq!(follower.commits(), vec![true]);
 }
 
 /// A commit that is the last append of its stream is still a commit. openraft
@@ -337,7 +349,7 @@ fn start(
     let follower = Arc::clone(follower);
     let into = Arc::clone(&got);
     let task = tokio::spawn(async move {
-        let mut answers = stream_append(follower, rx, option(), HOLD, WINDOW)
+        let mut answers = stream_append(follower, rx, option(), HOLD, WINDOW, false)
             .await
             .unwrap();
         while let Some(answer) = answers.next().await {
@@ -480,7 +492,7 @@ async fn a_reordered_append_is_refused_and_sent_again() {
     let (tx, rx) = mpsc::unbounded();
     tx.unbounded_send(append(2, 5, 6, 5)).unwrap();
     tx.unbounded_send(append(2, 6, 7, 5)).unwrap();
-    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW, false)
         .await
         .unwrap()
         .collect::<Vec<_>>();
@@ -497,7 +509,7 @@ async fn a_reordered_append_is_refused_and_sent_again() {
     let (tx, rx) = mpsc::unbounded();
     tx.unbounded_send(append(2, 6, 7, 5)).unwrap();
     drop(tx);
-    let answers: Vec<_> = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+    let answers: Vec<_> = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW, false)
         .await
         .unwrap()
         .collect()
@@ -604,7 +616,7 @@ async fn a_crash_mid_window_loses_only_what_was_never_acknowledged() {
     for n in 0..3 {
         tx.unbounded_send(append(2, 5 + n, 6 + n, 5)).unwrap();
     }
-    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW, false)
         .await
         .unwrap()
         .collect::<Vec<_>>();
@@ -629,7 +641,7 @@ async fn a_crash_mid_window_loses_only_what_was_never_acknowledged() {
     let (tx, rx) = mpsc::unbounded();
     tx.unbounded_send(append(2, 6, 8, 5)).unwrap();
     drop(tx);
-    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW)
+    let answers = stream_append(Arc::clone(&follower), rx, option(), HOLD, WINDOW, false)
         .await
         .unwrap()
         .collect::<Vec<_>>();

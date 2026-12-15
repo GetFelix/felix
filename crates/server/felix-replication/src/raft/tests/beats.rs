@@ -127,7 +127,7 @@ async fn a_write_after_a_commit_does_not_wait_out_the_heartbeat_window() {
     };
     let led = led_with(timers).await;
     let raft = led.engine.shard(&shard(0)).expect("a member here");
-    let mut slowest = Duration::ZERO;
+    let mut took = Vec::new();
     for _ in 0..5 {
         let first = led.propose(1).await;
         let committed = raft.await_commit(first, PATIENCE);
@@ -139,14 +139,51 @@ async fn a_write_after_a_commit_does_not_wait_out_the_heartbeat_window() {
         let second = led.propose(1).await;
         let committed = raft.await_commit(second, PATIENCE);
         assert_eq!(committed.await, Ok(()));
-        slowest = slowest.max(began.elapsed());
+        took.push(began.elapsed());
     }
-    assert!(
-        slowest < window / 2,
-        "a write took {slowest:?} to commit behind a {window:?} heartbeat window"
-    );
+    assert_none_waited(&took, window);
     let mut cluster = led.cluster;
     cluster.stop().await;
+}
+
+/// A commit that reaches a follower's idle replication task goes in a stream
+/// of its own, shaped like a heartbeat, and still goes at once (#3849). Right
+/// after an election the follower that answers second often gets its commit
+/// that way, so in a heartbeat batch the first write reached it a window late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_write_after_an_election_does_not_wait_out_the_heartbeat_window() {
+    // Longer than the test's own writes take by far, so the wait shows.
+    let window = Duration::from_millis(350);
+    let timers = RuntimeConfig {
+        heartbeat: Duration::from_millis(400),
+        beat_window: window,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(timers, true);
+    let mut took = Vec::new();
+    for n in 0..7 {
+        cluster.form(n).await;
+        let began = std::time::Instant::now();
+        let index = cluster.write(n, b"first").await;
+        cluster.committed_everywhere(n, index).await;
+        took.push(began.elapsed());
+    }
+    assert_none_waited(&took, window);
+    cluster.stop().await;
+}
+
+/// Fails if the median of `took` reached half of `window`, or any one write
+/// the whole window. A write held behind a batch waits most of the window,
+/// so the median catches a bug that holds most writes, while one write
+/// slowed by a busy machine may pass half the window but not all of it.
+fn assert_none_waited(took: &[Duration], window: Duration) {
+    let mut sorted = took.to_vec();
+    sorted.sort();
+    let median = sorted[sorted.len() / 2];
+    assert!(
+        median < window / 2 && sorted.last().is_none_or(|slowest| *slowest < window),
+        "writes took {took:?} (median {median:?}) behind a {window:?} heartbeat window"
+    );
 }
 
 /// A window as long as the heartbeat would hold every heartbeat past the

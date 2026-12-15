@@ -112,6 +112,9 @@ module_of() {
     FelixRaftCache*) echo FelixRaftCache ;;
     FelixRaftSwitch*) echo FelixRaftSwitch ;;
     FelixRaftWritten*) echo FelixRaftWritten ;;
+    FelixRaftPledgeHorizon*) echo FelixRaftPledgeHorizon ;;
+    FelixRaftPledge*) echo FelixRaftPledge ;;
+    FelixRaftHorizon*) echo FelixRaftHorizon ;;
     FelixRaftBatch*) echo FelixRaftBatch ;;
     FelixRaftGroups*) echo FelixRaftGroups ;;
     FelixRaftCond*) echo FelixRaftCond ;;
@@ -324,6 +327,43 @@ expectations=(
   "FelixRaftWrittenReformVouchDeadFive violates NeverLosesCommitted"
   "FelixRaftWrittenReformReplacedByBroker violates BaseAgrees"
   "FelixRaftWrittenReformReplacedHappens violates NoDeposedAppend"
+  "FelixRaftPledge pass"
+  "FelixRaftPledgeLiteral pass"
+  "FelixRaftPledgeSkipSave pass"
+  "FelixRaftPledgeReachGrant violates NeverPledgedGrant"
+  "FelixRaftPledgeReachFree violates NeverFreeElection"
+  "FelixRaftPledgeReachAdopt violates NeverAdopts"
+  "FelixRaftPledgeFromPending violates GrantDurable"
+  "FelixRaftPledgeRefreshRace violates GrantDurable"
+  "FelixRaftPledgeRestartIgnores violates NoStaleAppend"
+  "FelixRaftPledgeJournalWinsTie violates OneVotePerTerm"
+  "FelixRaftPledgeVoidGranted violates GrantDurable"
+  "FelixRaftPledgeLiteralSkipSave violates GrantDurable"
+  "FelixRaftPledgeIgnoreLease violates LeaseExclusive"
+  "FelixRaftPledgeStandAtOnce violates LeaseExclusive"
+  "FelixRaftPledgeHoldLetsAdopted violates LeaseExclusive"
+  "FelixRaftHorizonSmall pass"
+  "FelixRaftHorizonSlackSmall pass"
+  "FelixRaftHorizonMixedSmall pass"
+  "FelixRaftHorizonCleanSmall pass"
+  "FelixRaftHorizonSlackAgainstL violates CommittedHeld"
+  "FelixRaftHorizonMixedAgainstL violates CommittedHeld"
+  "FelixRaftHorizonReachEnter violates NeverEntersHorizon"
+  "FelixRaftHorizonReachLeave violates NeverLeavesHorizon"
+  "FelixRaftHorizonReachGrant violates NeverHorizonGrant"
+  "FelixRaftHorizonReachStale violates NeverStaleCount"
+  "FelixRaftHorizonReachRecover violates NeverAutoRecovers"
+  "FelixRaftHorizonNoHorizon violates CommittedHeld"
+  "FelixRaftHorizonAfterReport violates CommittedHeld"
+  "FelixRaftHorizonAgainstL violates CommittedHeld"
+  "FelixRaftHorizonMayLead violates HorizonNeverLeads"
+  "FelixRaftHorizonCleanNoCheck violates CommittedHeld"
+  "FelixRaftHorizonIndexOnly violates CommittedHeld"
+  "FelixRaftHorizonLeaveOnLaterTerm violates CommittedHeld"
+  "FelixRaftPledgeHorizonSmall pass"
+  "FelixRaftPledgeHorizonReach violates NeverPledgedRecovery"
+  "FelixRaftPledgeHorizonIgnoresHorizon violates CommittedHeld"
+  "FelixRaftPledgeHorizonSuccessorStands violates HorizonNeverLeads"
   "FelixRaftPipelineSmall pass"
   "FelixRaftPipelineSmallAcceptGap violates LogMatching"
   "FelixRaftPipelineSmallEveryConflict violates ConflictAboveMatch"
@@ -1350,6 +1390,17 @@ weights=(
   "FelixRaftStreamPurgeReformKeepsOwnFloor 4"
   "FelixRaftSwitchCopySource 4"
   "FelixRaftSwitchInFlightFailover 6"
+  # Measured in dispatch 49175278331 (#3825).
+  "FelixRaftPledge 17"
+  "FelixRaftPledgeLiteral 18"
+  "FelixRaftPledgeSkipSave 39"
+  "FelixRaftPledgeHorizonSmall 7"
+  "FelixRaftPledgeLiteralSkipSave 9"
+  "FelixRaftHorizonSlackSmall 7"
+  "FelixRaftHorizonLeaveOnLaterTerm 7"
+  "FelixRaftHorizonIndexOnly 3"
+  "FelixRaftPledgeReachFree 2"
+  "FelixRaftPledgeJournalWinsTie 2"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
