@@ -229,13 +229,13 @@ own offset's version. A cache on a broker without a disk numbers its writes in
 its memory group and offsets the number by the time the group opened.
 
 On a Raft cache shard a version is the offset of the write in the group's
-log. Once the fleet finalizes `raft_batch_entries`, writes that queue while
-the leader appends go together as one entry, and write `p` of an entry takes
-the entry's base offset plus `p`. A refused write takes its offset too: the
-log gives offsets when the entry is appended, and apply decides later. Each
-write still gets its own answer, its own version, refusal or sum, read from
-what apply recorded for its request id. Versions stay unique and growing, but
-are not consecutive, and a client must not read anything into the gaps.
+log. Once the fleet finalizes `raft_cache_batch_entries`, writes that queue
+while the leader appends go together as one entry, and write `p` of an entry
+takes the entry's base offset plus `p`. A refused write takes its offset too:
+the log gives offsets when the entry is appended, and apply decides later.
+Each write still gets its own answer, its own version, refusal or sum, read
+from what apply recorded for its request id. Versions stay unique and
+growing, and a client must not read anything into the gaps.
 
 **The check and the write are one step.** The condition is checked where the
 write is staged, under the shard lock that claims its offset. That alone is not

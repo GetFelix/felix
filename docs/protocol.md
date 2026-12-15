@@ -904,9 +904,8 @@ quorum as a plain `cache_put`, applied or not.
 A key's version is the log offset of the put that wrote its value. It is
 unique within the shard, only grows, and is kept when compaction moves the
 value, so the same version read twice means nothing was written in between.
-Versions are not consecutive: on a Raft cache shard several writes can share
-one log entry, each at its own offset, and a refused write takes an offset
-too.
+On a Raft cache shard several writes can share one log entry, each at its
+own offset, so a version is the entry's base offset plus the write's place.
 It says nothing about order across shards. A broker with no durable storage
 keeps its cache in memory and has no log; there a version is a counter that
 starts each run at the wall-clock time in microseconds, so a version read

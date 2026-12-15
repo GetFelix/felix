@@ -17,11 +17,13 @@ fn put_absent(key: &str, value: &'static [u8], sequence: u64) -> CacheCommand {
     }
 }
 
-/// A cluster whose members propose batch entries, formed.
+/// A cluster whose members propose batch entries, formed. Both fleet
+/// features are finalized.
 async fn batching() -> Cluster {
     let mut cluster = Cluster::new(true);
     for runtime in cluster.runtimes() {
         runtime.propose_batch_entries_when(|| true);
+        runtime.propose_cache_batch_entries_when(|| true);
     }
     cluster.form(N).await;
     cluster
@@ -137,11 +139,16 @@ async fn a_watch_resumes_from_an_offset_inside_a_batch() {
         put_absent("a", b"two", 3),
         put("b", b"three", 4),
     ];
-    let (_, answers, _) = behind_a_held_write(&cluster, writes).await;
+    let (_, answers, (index, _)) = behind_a_held_write(&cluster, writes).await;
     let Answer::Written { version: first } = answers[0] else {
         panic!("{answers:?}");
     };
     let (_, group) = leading(&cluster).await;
+    // The held write's entry, then one for the three.
+    assert_eq!(
+        next_position(&cluster, &group.member.broker),
+        (index.forward(2), first + 3)
+    );
     let tail = group.cache().read().applied() + 1;
     assert_eq!(tail, first + 3);
     let offsets = |changes: Option<Vec<super::super::super::cache::Change>>| {
@@ -201,7 +208,7 @@ async fn a_restart_past_a_batch_resumes_its_offsets() {
     cluster.stop().await;
     cluster.start(true);
     for runtime in cluster.runtimes() {
-        runtime.propose_batch_entries_when(|| true);
+        runtime.propose_cache_batch_entries_when(|| true);
     }
     cluster.open(N).await;
     cluster.elected(N).await;
@@ -224,11 +231,15 @@ async fn a_restart_past_a_batch_resumes_its_offsets() {
     cluster.stop().await;
 }
 
-/// **With the gate shut, each write is an entry**, as a member that
-/// predates batch entries reads them.
+/// **Without `raft_cache_batch_entries`, each write is an entry**, even
+/// with `raft_batch_entries` finalized: a member that has only that
+/// feature refuses a packed cache entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_the_gate_shut_each_write_is_an_entry() {
+async fn with_the_cache_gate_shut_each_write_is_an_entry() {
     let mut cluster = Cluster::new(true);
+    for runtime in cluster.runtimes() {
+        runtime.propose_batch_entries_when(|| true);
+    }
     cluster.form(N).await;
     let writes = vec![put("a", b"one", 2), put("b", b"two", 3)];
     let (_, answers, (index, offset)) = behind_a_held_write(&cluster, writes).await;
@@ -248,5 +259,57 @@ async fn with_the_gate_shut_each_write_is_an_entry() {
         next_position(&cluster, &leader.broker),
         (index.forward(3), offset + 3)
     );
+    cluster.stop().await;
+}
+
+/// **A packed entry keeps the last write's token**, so a leader that loses
+/// its term can still tell the entry was written, and the first token is
+/// dropped with the packing.
+#[test]
+fn a_packed_entry_keeps_the_last_writes_token() {
+    use super::super::super::propose::{Unstamped, pack_cache, split_cache};
+    let write = || Unstamped {
+        command: CacheCommand::Watched,
+        ttl: 0,
+    };
+    let (proposal, waiting) = split_cache(vec![write(), write(), write()], true).expect("split");
+    assert!(waiting.first.is_none());
+    let commands = proposal.commands();
+    assert!(commands[0].written.is_some());
+    assert!(commands[1].written.is_none());
+    assert!(commands[2].written.is_some());
+    let packed = pack_cache(commands.to_vec());
+    assert!(packed.written.is_some());
+}
+
+/// **A replay that starts from a stored snapshot past a batch counts
+/// offsets from the end the snapshot carries.** The log holds the entries
+/// above the snapshot, and the one write there is at the offset after the
+/// batch, not at its index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_from_a_snapshot_past_a_batch_keeps_true_offsets() {
+    let mut cluster = batching().await;
+    let writes = vec![put("a", b"one", 2), put("b", b"two", 3), add("n", 1, 4)];
+    let (_, answers, _) = behind_a_held_write(&cluster, writes).await;
+    let Answer::Written { version: first } = answers[0] else {
+        panic!("{answers:?}");
+    };
+    let (_, group) = leading(&cluster).await;
+    let last = next_position(&cluster, &group.member.broker).0.get() - 1;
+    cluster.committed_everywhere(N, last).await;
+    cluster.snapshot(&group.member.broker, N, last).await;
+    let after = write(&cluster, 1_000, put("c", b"after", 5)).await;
+    cluster.committed_everywhere(N, after).await;
+    let tail = group.cache().read().applied() + 1;
+    assert_eq!(tail, first + 4);
+    let replayed = group
+        .replay_from_log(first + 3, tail)
+        .await
+        .expect("read")
+        .expect("kept in the log")
+        .into_iter()
+        .map(|change| (change.key, change.offset))
+        .collect::<Vec<_>>();
+    assert_eq!(replayed, vec![("c".to_string(), first + 3)]);
     cluster.stop().await;
 }

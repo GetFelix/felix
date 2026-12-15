@@ -153,10 +153,13 @@ pub(crate) struct Group {
     /// member, leading a stream shard, propose the offset-rule marker.
     rule_gate: Option<machine::CarryOffsets>,
     /// Whether the fleet finalized `raft_batch_entries`, which lets this
-    /// member, leading, propose a publish as one entry, and a cache shard's
-    /// writes drained together as one entry. Read per write; apply never
-    /// reads it.
+    /// member, leading a stream shard, propose a publish as one entry. Read
+    /// per write; apply never reads it.
     batch_gate: Option<machine::CarryOffsets>,
+    /// Whether the fleet finalized `raft_cache_batch_entries`, which lets
+    /// this member, leading a cache shard, propose the writes drained
+    /// together as one entry. Read per write; apply never reads it.
+    cache_batch_gate: Option<machine::CarryOffsets>,
     /// The term this member last proposed the marker in, and when.
     rule_offered: parking_lot::Mutex<Option<(u64, u64)>>,
     #[cfg(test)]
@@ -770,6 +773,9 @@ pub(crate) struct Host {
     /// See [`super::GroupRuntime::propose_batch_entries_when`]. `None` never
     /// proposes them.
     pub(crate) batch_entries: Option<machine::CarryOffsets>,
+    /// See [`super::GroupRuntime::propose_cache_batch_entries_when`]. `None`
+    /// never packs cache writes.
+    pub(crate) cache_batch_entries: Option<machine::CarryOffsets>,
     /// The group thread its tasks run on. `None` runs them on the runtime
     /// the group is opened on.
     pub(crate) thread: Option<Placed>,
@@ -827,6 +833,7 @@ impl Group {
             stands_after,
             carry_offsets,
             batch_entries,
+            cache_batch_entries,
             thread,
         } = host;
         // Leader restore makes a member lead without an election, which a
@@ -1024,6 +1031,7 @@ impl Group {
             clock,
             rule_gate,
             batch_gate: batch_entries,
+            cache_batch_gate: cache_batch_entries,
             rule_offered: parking_lot::Mutex::default(),
             #[cfg(test)]
             gate: Arc::default(),
@@ -2901,10 +2909,16 @@ impl Group {
         })
     }
 
-    /// Whether this member may propose several records or cache writes as
-    /// one entry: see [`Self::batch_gate`].
+    /// Whether this member may propose several records as one entry: see
+    /// [`Self::batch_gate`].
     fn batch_entries(&self) -> bool {
         self.batch_gate.as_ref().is_some_and(|gate| gate())
+    }
+
+    /// Whether this member may propose several cache writes as one entry:
+    /// see [`Self::cache_batch_gate`].
+    fn cache_batch_entries(&self) -> bool {
+        self.cache_batch_gate.as_ref().is_some_and(|gate| gate())
     }
 
     fn cache_group(&self) -> Result<&Cache, CommitError> {
@@ -2923,7 +2937,7 @@ impl Group {
     ) -> Result<(), CommitError> {
         self.cache_group()?;
         let queued = self
-            .queue(propose::split_cache(writes, self.batch_entries()))
+            .queue(propose::split_cache(writes, self.cache_batch_entries()))
             .await;
         // `told` keeps a refusal made before the append distinct, so the
         // caller can answer it as safe to send again.
@@ -3197,7 +3211,7 @@ impl Group {
         }];
         // Queued by the call; nothing waits on it. A mark that does not
         // commit is asked for again.
-        drop(self.queue(propose::split_cache(mark, self.batch_entries())));
+        drop(self.queue(propose::split_cache(mark, self.cache_batch_entries())));
     }
 
     /// Free the changes a cache group kept for watches once its window has

@@ -679,7 +679,7 @@ pub(crate) fn split_marker(term: u64) -> Result<(Proposal, Waiting), CommitError
 /// The same for a cache shard's writes, whose caller waits for the commit.
 ///
 /// With `one_entry`, which only a leader whose fleet finalized
-/// `raft_batch_entries` passes, the writes share one entry with every
+/// `raft_cache_batch_entries` passes, the writes share one entry with every
 /// other such write drained with them ([`pack_cache`]), so they are
 /// answered when that entry is applied. Without it each write is an entry
 /// and the batch is acknowledged once written. A batch past what one
@@ -716,8 +716,10 @@ pub(crate) fn split_cache(
     if one_entry {
         proposal.one_entry = true;
         waiting.records = 1;
-        // A packed entry carries no token, so the answer comes at the
-        // apply, which the caller waits for anyway.
+        // The packed entry keeps the last write's token, so a leader that
+        // loses its term still learns whether the entry was written. The
+        // first token goes with the packing.
+        waiting.first = None;
         waiting.heard = Heard::Applied;
     }
     Ok((proposal, waiting))
@@ -725,9 +727,12 @@ pub(crate) fn split_cache(
 
 /// A cache shard's stamped writes as one entry: the writes packed in a
 /// frame's record layout, each with its own stamp. Write `p` takes the
-/// entry's base offset plus `p`, applied or refused. Their tokens go: the
-/// writes are answered at the apply.
-fn pack_cache(commands: Vec<Command>) -> Command {
+/// entry's base offset plus `p`, applied or refused. The entry carries the
+/// last write's token, and the others' go with the packing.
+pub(super) fn pack_cache(mut commands: Vec<Command>) -> Command {
+    let written = commands
+        .last_mut()
+        .and_then(|command| command.written.take());
     let bytes = commands.iter().map(|command| command.payload.len()).sum();
     let mut packed = PackedRecords::with_capacity(commands.len(), bytes);
     for command in &commands {
@@ -748,7 +753,7 @@ fn pack_cache(commands: Vec<Command>) -> Command {
         group: false,
         publisher: None,
         headers: None,
-        written: None,
+        written,
     }
 }
 

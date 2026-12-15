@@ -124,11 +124,16 @@ fn only_a_new_cluster_finalizes_what_brokers_leave_off_until_told() {
         .iter()
         .filter(|feature| !felix_common::fleet::BASELINE.contains(feature))
         .filter(|feature| **feature != felix_common::fleet::RAFT_BATCH_ENTRIES)
+        .filter(|feature| **feature != felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES)
         .collect();
     assert_eq!(not_baseline, ONLY_WHEN_NEW.iter().collect::<Vec<_>>());
     let at = |feature| NEW_CLUSTER.iter().position(|f| *f == feature);
     assert!(
         at(felix_common::fleet::RAFT_REFORM_OFFSETS) < at(felix_common::fleet::RAFT_BATCH_ENTRIES)
+    );
+    assert!(
+        at(felix_common::fleet::RAFT_BATCH_ENTRIES)
+            < at(felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES)
     );
 }
 

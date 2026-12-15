@@ -30,7 +30,7 @@ command ever reaches it unstored
 (`crates/server/felix-replication/src/raft/machine.rs:1388` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
-(`crates/server/felix-replication/src/raft/propose.rs:1161` `WriteOption::expect_leader`).
+(`crates/server/felix-replication/src/raft/propose.rs:1166` `WriteOption::expect_leader`).
 
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
@@ -133,7 +133,7 @@ proposing, with the leader's tail.
 Once offsets part from indexes (a re-form's gap, a snapshot's carried end,
 an empty entry after the offset-rule marker taking no offset), `X - 1` is
 no longer the entry before `X`. The propose task then finds it through the
-leader's log (`crates/server/felix-replication/src/raft/propose.rs:1189` `expected_last`): when the
+leader's log (`crates/server/felix-replication/src/raft/propose.rs:1194` `expected_last`): when the
 log's next offset is `X`, the expected id is the log's last entry. Past the
 log's end it counts one offset for each entry openraft holds that the log
 does not yet, which holds for the single-record entries a leader writes; a
@@ -147,7 +147,7 @@ index `X - 1`. All `n` land at `X .. X + n - 1` or none is appended.
 
 **The propose queue.** One task per group hands every stream write to
 openraft in queue order, and drains several queued batches into one
-`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:864` `drain`,
+`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:869` `drain`,
 `:688` `run`). It does not wait for one call to be answered before
 the next; openraft takes calls in the order they are sent. Because RaftCore
 compares at its own append, a conditional write sees every write the task
@@ -211,7 +211,7 @@ one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
-(`crates/server/felix-replication/src/raft/propose.rs:1471` `DISCARDED`).
+(`crates/server/felix-replication/src/raft/propose.rs:1476` `DISCARDED`).
 `PreconditionFailed` gets its own arm before that one and becomes a known
 refusal. The client then sees three distinct answers, all already on the
 wire:

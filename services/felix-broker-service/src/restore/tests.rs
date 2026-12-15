@@ -406,3 +406,19 @@ async fn restore_point_checks_its_arguments_and_the_point_first() {
         .expect_err("another format");
     assert!(format!("{err:#}").contains("format version 999"), "{err:#}");
 }
+
+/// **A cache copy's snapshot says where it ends in its own layout.** A log
+/// that holds a batch of writes has a snapshot whose next offset is not one
+/// past its index, and the cut must read it or take the snapshot to end
+/// below the point it covers.
+#[test]
+fn a_cache_copys_snapshot_end_is_read_from_its_data() {
+    // Version 3: the version byte, then the offset after the last entry.
+    let mut data = vec![3u8];
+    data.extend_from_slice(&41u64.to_le_bytes());
+    data.extend_from_slice(&[0; 16]);
+    let end = snapshot_end_reader(PointKind::Cache)(&data).map(|carried| carried.end);
+    assert_eq!(end, Some(41));
+    // Version 2, as before batches of writes, carries none.
+    assert_eq!(snapshot_end_reader(PointKind::Cache)(&[2u8; 24]), None);
+}
