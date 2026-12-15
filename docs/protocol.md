@@ -172,10 +172,9 @@ with no log are refused with `error` (`invalid_request`).
 
 On a stream shard that runs on Raft (`docs/per-shard-raft.md`, "Conditional
 publishes") two things differ. A batch of several records is taken once
-the cluster finalizes `raft_conditional_batches`, as every 0.8 cluster does, and
-refused with `error` (`invalid_request`) until then (it also needs
-`raft_batch_entries` finalized, as a batch is one entry); it is written whole or
-not at all, and readers never see part of it. And every answer waits for a
+the cluster finalizes `raft_batch_entries`, as every new 0.8 cluster does, and
+refused with `error` (`invalid_request`) until then. A batch is one entry: it
+is written whole or not at all, and readers never see part of it. And every answer waits for a
 commit, whatever the stream's consistency level: `publish_ok` for the
 record's own entry, `offset_mismatch` for the entry the shard's log ended at
 when the leader refused the publish. A refusal appends nothing and consumes
@@ -598,7 +597,9 @@ one.
 
 `skipped_before` is how many offsets directly below this record the broker
 settled without delivering: generation-start records, which are not a client's,
-and records retention removed before the group reached them. A gap in the
+records retention removed before the group reached them, and offsets a re-form
+lost or skipped. Past a Raft shard's offset-rule marker, the shard's own entries take
+no offset and add nothing. A gap in the
 offsets a consumer receives that this count covers will never fill, and one it
 does not cover is a record still to come. It is sent only to a client that
 offered `FEATURE_GROUP_SKIPPED` in `Auth`, and left out when it is `0`, so any
@@ -1718,7 +1719,7 @@ are always sent. Every field of `detail` is optional. See [Error codes](#error-c
   between consecutive delivered offsets is a drop unless the batch's
   `skipped_before` (bit `0x0800`, see Event batch offsets) accounts for it. A
   client that did not negotiate `0x0800` also sees a gap at every
-  generation-start record, which is not a drop.
+  generation-start record below a Raft shard's offset-rule marker, which is not a drop.
 
 ### Idempotent producers
 
@@ -2834,7 +2835,7 @@ mark can cover the records it inherited: after a promotion, at either end of a
 move, and when a cancelled move hands the shard back. A replicated leader that
 opens a shard again at a generation it already led, as after a restart,
 appends another. Each step of a move is a new generation, so a move can leave
-several in a row. A record takes the next
+several in a row. Below a Raft shard's offset-rule marker a record takes the next
 offset like any other and is never delivered, not to a subscription, a
 consumer group, or a Kafka fetch. A subscriber therefore sees `N-1` and then
 `N+1` across a generation start at `N`. A trim record, the membership and

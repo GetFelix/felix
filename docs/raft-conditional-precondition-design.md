@@ -1,6 +1,6 @@
 # Refusing a conditional publish before it is appended: design
 
-Status: decided, not built. Tracks
+Status: built (#3555). Tracks
 [#3498](https://github.com/GetFelix/felix/issues/3498). Checked against
 `ad0f52ff3` and the pinned openraft 0.10.2.
 
@@ -107,8 +107,9 @@ statement as "the last index is `i`".
 
 ## The mapping from offsets to log ids
 
-While an offset is its entry's index, as it is today and through
-[#3359](https://github.com/GetFelix/felix/issues/3359)'s adapter step, a
+While an offset is its entry's index, as it was before
+[#3359](https://github.com/GetFelix/felix/issues/3359)'s step 4 and still is
+below a shard's offset-rule marker, a
 write expecting offset `X`, admitted at term `T`, lands at `X` exactly when
 the leader's last index is `X - 1`. The propose task sends it with:
 
@@ -267,13 +268,13 @@ sequenceDiagram
 ## Once offsets leave indexes (#3359)
 
 `docs/raft-batch-entries-design.md` separates offsets from indexes. Through
-its step 3 (the adapter) every entry still advances the offset by at least
-one, so offset equals index and the mapping above is exact. The adapter moves
-"a conditional's comparison" to offset-typed calls; with this design that
-comparison is one function, the offset-to-expected-log-id mapping, so the
-adapter changes one call site.
+its step 3 (the adapter) every entry still advanced the offset by at least
+one, so offset equalled index and the mapping above was exact. The adapter
+moved "a conditional's comparison" to offset-typed calls; with this design
+that comparison is one function, the offset-to-expected-log-id mapping, so the
+adapter changed one call site.
 
-From step 4, entries with no record (blanks, membership, group writes, trims,
+From step 4, past the offset-rule marker, entries with no record (blanks, membership, group writes, trims,
 refused conditionals) take no offset. "Next offset is `X`" then no longer
 pins one log id: any such entry appended after the last data entry moves the
 last log id and leaves the next offset at `X`. A log-id precondition becomes
@@ -462,10 +463,10 @@ Tests that change: those that blank an entry through the propose path
 with a raw `client_write` instead, so they keep covering the backstop and
 the readers that skip blanks.
 
-**What gets deleted.** Little, and on purpose. `CondPiece` stays: it guards
-a batch against a leader change that commits only its prefix, which has
-nothing to do with the condition. #3359's step 8 deleted it once a batch
-was one entry. `blank_at` and the apply-time recheck stay as the
+**What gets deleted.** Little, and on purpose. `CondPiece` stayed for the
+time being: it guarded a batch against a leader change that commits only
+its prefix, which has nothing to do with the condition. #3359's step 8
+(#3853) deleted it once a batch was one entry. `blank_at` and the apply-time recheck stay as the
 backstop until #3359's step 4 replaces them with the derived-base decision.
 What goes are the documented costs: a refused conditional write takes no
 offset, entry, fsync or round.

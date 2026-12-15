@@ -1137,9 +1137,9 @@ Handle the record before you save the checkpoint, so a crash between the two
 repeats one record instead of losing it.
 
 Check the offsets as they arrive. A jump between consecutive offsets is a
-drop, with one exception the broker tells you about: a new leader writes a
-generation-start record that takes an offset and is never delivered, and the
-event after it reports the count in `skipped_before`. The first offset an event
+drop, with one exception the broker tells you about: offsets that hold no event,
+such as records retention removed or a re-form skipped, which the event after
+them counts in `skipped_before`. The first offset an event
 accounts for is `offset - skipped_before`.
 
 A subscribe can also fail with a cursor error, for one of two reasons. **Too

@@ -214,7 +214,8 @@ is the generation, a big-endian `u64`, and it has no tag. It belongs to the
 replication protocol rather than a client: it lets the leader's quorum mark cover the records
 it inherited ([`docs/replication-design.md`](https://github.com/GetFelix/felix/blob/main/docs/replication-design.md), "The generation-start record").
 
-It takes an offset like any record, and every reader but replication skips it:
+It takes an offset like any record in a record log. In a Raft log, past the
+offset-rule marker, it takes none. Every reader but replication skips it:
 subscriptions and replay, Kafka fetch, consumer groups, and the cache and
 counter projections. Replication ships and compares it exactly as stored.
 
@@ -350,6 +351,9 @@ recovery never takes a segment of another layout for a torn tail and nothing
 is cut. Segments are the data, so they are refused, never rebuilt. The index
 and the producer snapshot are derived from the segments, so one of another
 version is refused and rebuilt.
+
+Version 9 is frozen for 0.8. A Raft log from an earlier preview that holds a
+batch piece is refused when the open or a read reaches the piece.
 
 Each kind and part is described in full in
 [`docs/storage-format.md`](https://github.com/GetFelix/felix/blob/main/docs/storage-format.md).

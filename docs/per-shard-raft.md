@@ -5104,8 +5104,8 @@ of a record off its offset, logging an error and counting it in
 zero. Followers copy what the leader stored.
 
 A conditional publish may carry several records. A cluster takes such a
-batch once its fleet finalizes both `raft_conditional_batches` and
-`raft_batch_entries`, as every new 0.8 cluster does; until then it is
+batch once its fleet finalizes `raft_batch_entries`, as every new 0.8
+cluster does; until then it is
 refused with nothing written. A lone broker takes it from the start. The
 batch is one batch entry ("Batch entries") with one precondition, decided
 once at its base offset, so it is appended and committed whole or not at

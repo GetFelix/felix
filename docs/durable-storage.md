@@ -549,9 +549,11 @@ paths that must see every offset read that way: replication through
 reader goes through `StreamLog::read_from`, which keeps only data records
 (`RecordMark::is_data`) and reads on past the rest, so a page is empty only at
 the tail. The paths that read the raw log for a client (the replay ring,
-consumer groups, Kafka, cache watches) apply the same predicate. Skipped
+consumer groups, Kafka, cache watches) apply the same predicate. In a record log, and below a Raft log's offset-rule marker, skipped
 offsets stay taken: a reader sees the offset after one follow the offset
 before it, and a subscriber with skip counts is told the gap held no event.
+Past the marker an entry that holds no record takes no offset, so a Raft
+shard leaves no gap there.
 Membership and counter records are skipped the same way
 (`docs/storage-format.md`, "Record kinds").
 

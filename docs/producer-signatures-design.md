@@ -160,9 +160,9 @@ honest broker checks it.
   (`EXT_BATCH_SIGNATURE` in the extension word next to `EXT_RECORD_HEADERS`),
   and event batches carry it to readers that offered the same bit.
 - Storage gets a format version 10 with a record bit for "the batch's
-  signature follows". The v9 batch-piece tag already stores producer id,
-  sequence and position on every piece of an idempotent batch, so only the
-  last piece grows, by the `kid` and signature. As with publishers (v6) and
+  signature follows". The v9 data frame of an idempotent batch already
+  names the producer and the batch's sequence in its tag, so only that tag
+  grows, by the `kid` and signature. As with publishers (v6) and
   headers (v8), a segment is written at v10 only to hold such a record.
 - The leader verifies a batch against the producer key set before it takes
   offsets, and refuses a bad or missing signature on a `required` stream. That

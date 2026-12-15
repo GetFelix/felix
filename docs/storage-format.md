@@ -321,7 +321,9 @@ is the generation, a big-endian `u64`, and it has no tag. It is the Raft
 leader's blank entry, not a client's (see
 [Records as Raft entries](#records-as-raft-entries)).
 
-It takes an offset like any record, and every reader but Raft skips it:
+It takes an offset like any record in a record log. In a Raft log of frames,
+past the offset-rule marker, it takes none (see
+[The offset rule](#the-offset-rule)). Every reader but Raft skips it:
 subscriptions and replay, Kafka fetch, consumer groups, and the cache and
 counter projections. Raft replicates it like any other entry.
 
@@ -478,8 +480,10 @@ cut as a unit and a reader never sees part of it. Until the fleet finalizes
 
 ### Record kinds
 
-Every kind takes an offset, and offsets stay contiguous whatever the kind.
-Only **data** records reach a client: plain records, producer batch records
+In a record log every kind takes an offset, and offsets stay contiguous
+whatever the kind. A Raft log of frames takes none for an entry that holds
+no record once it passes the offset-rule marker (see
+[The offset rule](#the-offset-rule)). Only **data** records reach a client: plain records, producer batch records
 and commit records (returned as their event). Generation-start, trim,
 membership, counter and group records are skipped by every client read:
 subscriptions and replay, `StreamRead`, Kafka fetch and offset lookups,
@@ -487,7 +491,8 @@ consumer groups, cache watches, and the cache and counter projections. One
 predicate, `RecordMark::is_data`, makes that call at each of those sites, so
 a new kind must be decided once and cannot be missed at one site.
 
-A skipped record still holds its offset, so a reader sees a gap there. A
+A skipped record in a record log, or below the marker in a Raft log, still
+holds its offset, so a reader sees a gap there. A
 subscriber that negotiated event offsets and skip counts (`docs/protocol.md`,
 "Event batch offsets") is told how many offsets before a batch held no event,
 so a jump it covers is not a drop and any other jump is. A consumer group's
@@ -516,10 +521,11 @@ The term is stored plus one because openraft writes its first entry at term
 shift, no term is ever stored as 0. Reading a record stamped 0, or a record
 below the log's first index, as an entry is an error. It is never read as a term-0 entry.
 
-A blank or membership entry takes an offset, because the offset is the Raft
-index. Both are kinds every client read skips (above), so the offsets a
-consumer sees stay dense apart from the gaps it is told about, and a jump
-still means a drop.
+In a record log a blank or membership entry takes an offset, because the
+offset is the Raft index. Both are kinds every client read skips (above), so
+the offsets a consumer sees stay dense apart from the gaps it is told about,
+and a jump still means a drop. A frame log keeps the index and the offset
+apart, and past the offset-rule marker such an entry takes none.
 
 The adapter writes the same way. An append stores one record per entry at
 the entry's index and stamps each with its own term plus one, so one append
@@ -1261,7 +1267,15 @@ derived from the segments. One of any other version is refused and rebuilt
 from its log, never trusted.
 
 Frame segments (flag bit 1) are a version 9 layout too: one batch frame per
-Raft entry, written by nothing yet.
+Raft entry, written by every durable Raft stream and cache group (the control plane's
+metadata log stays a record log; a memory group runs on an in-memory log, where
+offsets equal indexes and no frame is written).
+
+Version 9 is frozen. The frame, the offset rule and the snapshot, reservation
+and epoch files that carry offsets are final, so a change to what any of them
+holds is a version 10 with a migration. Code 9 and the batch-piece record
+flags are retired rather than removed: a build refuses them (see "Logs that
+hold pieces" in `docs/raft-batch-entries-design.md`), and nothing writes them.
 
 ## Versioning policy
 
@@ -1602,9 +1616,10 @@ whose length does not match its version, or whose crc does not match, does
 not decode. Every write is version 2 and lowers neither number. There is
 no downgrade: the version is written on every raise, open, start and
 rotation, with no level gate, so an older 0.8 preview refuses a Raft copy
-that holds one (`InvalidData` on open). For now a
-raise takes its next offset from the index too (the raised index + 1), and
-a start reserves every offset below the epoch's first offset.
+that holds one (`InvalidData` on open). A raise covers the offsets of
+the entries it covers, not just their indexes: it goes a million offsets
+past the end of the entry that needs it, so a batch entry's offsets stay
+under the bound. A start reserves every offset below the epoch's first offset.
 
 A re-form must start above every index that was counted toward a commit.
 On a broker whose `fsync_mode` is `periodic` or `none`, a copy will be

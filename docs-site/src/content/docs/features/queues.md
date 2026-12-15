@@ -80,9 +80,10 @@ fast producer.
 
 ## Holes that will not fill
 
-Some offsets are settled by the broker and never delivered: generation-start
-records a new leader writes, and records retention removed before the group got
-to them. A record says how many offsets directly below it went that way
+Some offsets are settled by the broker and never delivered: records retention
+removed before the group got to them, offsets a re-form lost or skipped, and
+the generation-start records a leader writes below a Raft shard's offset-rule
+marker. A record says how many offsets directly below it went that way
 (`skipped_before`; `skippedBefore` in Node). A consumer that applies records in
 offset order can wait for a missing offset unless this count covers it. The
 count is negotiated (`FEATURE_GROUP_SKIPPED`), and the Felix clients offer it,
