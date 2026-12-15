@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797300074361,
+  "lastUpdate": 1797300418318,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86216,6 +86216,58 @@ window.BENCHMARK_DATA = {
             "range": "32776.09",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1653128.07\nmean: 1644015.90\nstdev: 32776.09\ncv: 1.99%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8f4d0f7bc2c29250b844b1624585742748c2eb29",
+          "message": "replication: hold the pipeline test's swap until the next append overtakes (#3851) (#3852)\n\nThe test asserted the swap reorders something, but the held append went\non after a fixed 50 ms whether or not the next one had overtaken it.\nUnder load the next append was often not sent or not handled in that\ntime, so nothing was refused and the first assertion failed. The turn\npath itself was never refused.\n\nThe held append now waits until the next one has been handled, or is\nwaiting for its turn behind it, and rounds of writes go until that has\nhappened. The test reads the turn's wait through Order::waiting.",
+          "timestamp": "2026-12-14T17:55:25-08:00",
+          "tree_id": "20de09502512c98b0f6ba455918c518ae17ddae1",
+          "url": "https://github.com/GetFelix/felix/commit/8f4d0f7bc2c29250b844b1624585742748c2eb29"
+        },
+        "date": 1797300417709,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 742183.72,
+            "range": "50265.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 742183.72\nmean: 761353.12\nstdev: 50265.41\ncv: 6.60%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 742183.72,
+            "range": "50265.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 742183.72\nmean: 761353.12\nstdev: 50265.41\ncv: 6.60%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 177489.18,
+            "range": "9825.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 177489.18\nmean: 173227.06\nstdev: 9825.49\ncv: 5.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1774891.76,
+            "range": "98254.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1774891.76\nmean: 1732270.59\nstdev: 98254.91\ncv: 5.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
