@@ -22,8 +22,8 @@
 //! computed from the records as they are observed, so a leader can tell a
 //! re-send from a different batch reusing the sequence.
 //!
-//! Builds before batch entries also kept batches cut by a leader change,
-//! written in part as pieces. Their tables stay in the saved layouts, always
+//! Builds before batch entries wrote any batch of several records as pieces,
+//! cut by a leader change or not. Their tables stay in the saved layouts, always
 //! written empty, and state that holds one is refused when read
 //! ([`StateRefused::HoldsCut`]).
 
@@ -722,7 +722,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(ProducerState, Offset), StateRefus
         for _ in 0..batches {
             let first = reader.u64().ok_or(Unreadable)?;
             let last = reader.u64().ok_or(Unreadable)?;
-            // A batch that was finished after a cut.
+            // Builds before batch entries wrote pieces for any batch written as
+            // pieces, cut or not; this build cannot read those.
             if reader.u32().ok_or(Unreadable)? != 0 {
                 return Err(StateRefused::HoldsCut);
             }

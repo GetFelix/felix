@@ -262,10 +262,11 @@ pub const RAFT_ATOMIC_COMMIT: FleetFeature = FleetFeature::new("raft_atomic_comm
 pub const RAFT_CONSUMER_GROUPS: FleetFeature = FleetFeature::new("raft_consumer_groups");
 
 /// A stream shard on the Raft engine takes conditional publishes of several
-/// records: the batch is one entry, a Raft entry kind a build that predates
-/// this refuses. So it waits for the whole fleet, and for
-/// [`RAFT_BATCH_ENTRIES`], which carries the entry. Until it is finalized
-/// such a publish is refused. See `docs/per-shard-raft.md` ("Conditional publishes").
+/// records, each batch one entry. The batch entry itself waits on
+/// [`RAFT_BATCH_ENTRIES`]; this feature is in [`BASELINE`], so every 0.8
+/// broker has it on from the start and it gates nothing more. The name stays
+/// because brokers report it by name on the wire. See `docs/per-shard-raft.md`
+/// ("Conditional publishes").
 pub const RAFT_CONDITIONAL_BATCHES: FleetFeature = FleetFeature::new("raft_conditional_batches");
 
 /// The Raft engine serves in-memory stream shards: each runs as a memory

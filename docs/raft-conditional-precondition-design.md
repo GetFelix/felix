@@ -392,9 +392,9 @@ Two broken twins:
   while `commit[i] < Expected[c]`, and the early answer records
   `answer[c].commit < refusedAt[c]`. PR 1 confirms it with TLC.
 
-`FelixRaftCondBatch` gets the same rule for batches. Its cut rules
-(`WholeBatchesOnly`, `ReadsStable`) are unchanged: a leader change can still
-commit a prefix of a kept batch.
+`FelixRaftCondBatch` gets the same rule for batches. Its rules
+(`WholeBatchesOnly`, `ReadsStable`) are unchanged. A batch is one entry, so a
+leader change commits all of it or none of it.
 
 ## Wire and client
 
