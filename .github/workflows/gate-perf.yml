@@ -8,7 +8,9 @@ name: Gate - performance A/B
 # through one consumer group, where each poll and each cursor-moving ack is a Raft
 # entry on the head; queue-p100 runs by default, queue-p1 and queue-p1000 when named.
 # The cache cells, run only when named, put and get 1 KiB values on one standalone
-# broker without storage (scripts/ci/standalone-cache-trial.sh).
+# broker without storage (scripts/ci/standalone-cache-trial.sh). mem-standalone-1k, also
+# named only, ingests into an in-memory stream on one such broker
+# (scripts/ci/standalone-stream-trial.sh).
 #
 # Both sides run in this job, alternate trial by trial, and the side that goes
 # first flips each round, so runner drift lands on both. A third trial per round
@@ -38,7 +40,7 @@ on:
         type: string
         default: "30"
       cells:
-        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group; fanout-1k, fanout-1k-paced time delivery to 4 subscribers; cache-put-1k, cache-get-1k are a standalone broker without storage)"
+        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group; fanout-1k, fanout-1k-paced time delivery to 4 subscribers; cache-put-1k, cache-get-1k and mem-standalone-1k are a standalone broker without storage)"
         type: string
         default: ""
       rounds:
@@ -128,15 +130,17 @@ jobs:
           # The one cell table. name:replication factor:payload bytes:batch.
           # RF 1 is one broker. mem is an in-memory stream on three brokers.
           # A queue cell's batch is its poll batch. cache is one standalone
-          # broker without storage; its batch is unused.
+          # broker without storage; its batch is unused. standalone is the same
+          # broker with an in-memory stream.
           table="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
                  rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1
                  mem-1k:mem:1024:64 mem-64k:mem:65536:64 mem-1k-b1:mem:1024:1
                  queue-p1:3:1024:1 queue-p100:3:1024:100 queue-p1000:3:1024:1000
                  fanout-1k:3:1024:16 fanout-1k-paced:3:1024:16
-                 cache-put-1k:cache:1024:1 cache-get-1k:cache:1024:1"
+                 cache-put-1k:cache:1024:1 cache-get-1k:cache:1024:1
+                 mem-standalone-1k:standalone:1024:64"
           # Cells that run only when named.
-          named_only=" mem-1k mem-64k mem-1k-b1 queue-p1 queue-p1000 fanout-1k fanout-1k-paced cache-put-1k cache-get-1k "
+          named_only=" mem-1k mem-64k mem-1k-b1 queue-p1 queue-p1000 fanout-1k fanout-1k-paced cache-put-1k cache-get-1k mem-standalone-1k "
           # Empty means every other cell. A name outside the table is an error.
           want=${CELLS// /}
           if [ -n "$want" ]; then
@@ -252,9 +256,9 @@ jobs:
           scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline
           # The paced fanout cell needs the head's pubsub --rate in it too.
           scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline
-          # The cache cells start their own control plane, so only they need it built.
+          # The cache and standalone cells start their own control plane, so only they need it built.
           cp_bin=()
-          [[ " $SPECS " != *:cache:* ]] || cp_bin=(-p felix-controlplane-service --bin felix-controlplane)
+          [[ " $SPECS " != *:cache:* && " $SPECS " != *:standalone:* ]] || cp_bin=(-p felix-controlplane-service --bin felix-controlplane)
           (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
             cargo build --locked --release -p felix-broker-service --bin felix-broker \
             -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen ${cp_bin[@]+"${cp_bin[@]}"})
