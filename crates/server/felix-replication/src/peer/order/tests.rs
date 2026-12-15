@@ -25,6 +25,20 @@ async fn turns_of_one_key_go_in_the_order_they_were_taken() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_turn_held_up_by_an_earlier_one_shows_as_waiting() {
+    let order = Arc::new(Order::default());
+    let first = order.take(3);
+    let second = order.take(3);
+    assert!(!order.waiting(3), "taken, not yet waiting");
+    let waiting = tokio::spawn(async move { second.wait().await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(order.waiting(3));
+    drop(first);
+    waiting.await.unwrap();
+    assert!(!order.waiting(3));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_turn_dropped_unused_lets_the_next_go() {
     let order = Arc::new(Order::default());
     let first = order.take(1);
