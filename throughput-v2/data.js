@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797286845150,
+  "lastUpdate": 1797297671370,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86112,6 +86112,58 @@ window.BENCHMARK_DATA = {
             "range": "24260.82",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 842976.90\nmean: 833205.31\nstdev: 24260.82\ncv: 2.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c5de60c8640cc0f1c76675d3807f50b0d7d87aeb",
+          "message": "storage: keep only the newest offset runs (#3846) (#3847)\n\nA batch entry starts an offset run, and a stream shard's log is rarely\npurged, so the runs grew by one entry for every batch entry, twice over\n(the frame log's and the positions copy). Once there are 2 * KEEP_RUNS\n(1024), the oldest are forgotten so KEEP_RUNS remain: one copy per 1024\nappends, at most 32 KiB a copy. The marks sit near the tail; an older\nentry's offset is read from its frame, as both lookups already did below\nwhat memory kept.",
+          "timestamp": "2026-12-14T16:52:42-08:00",
+          "tree_id": "2990f9be2158f0c85fddfaf30aa9cec8ecca7ed3",
+          "url": "https://github.com/GetFelix/felix/commit/c5de60c8640cc0f1c76675d3807f50b0d7d87aeb"
+        },
+        "date": 1797297670417,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 627076.98,
+            "range": "85320.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 627076.98\nmean: 627233.91\nstdev: 85320.62\ncv: 13.60%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 627076.98,
+            "range": "85320.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 627076.98\nmean: 627233.91\nstdev: 85320.62\ncv: 13.60%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 160410.27,
+            "range": "9636.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 160410.27\nmean: 158013.22\nstdev: 9636.87\ncv: 6.10%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1604102.71,
+            "range": "96368.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1604102.71\nmean: 1580132.21\nstdev: 96368.67\ncv: 6.10%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
