@@ -406,8 +406,7 @@ impl Stamper {
         commands: &mut [Command],
         unstamped: Vec<Unstamped>,
     ) -> Option<u64> {
-        let lead = self.leadership.lead();
-        let term = lead.term.filter(|_| lead.open)?;
+        let term = self.leadership.lead().served()?;
         let mut at = self.last.max(self.cache.read().time());
         for (command, unstamped) in commands.iter_mut().zip(unstamped) {
             at = cache::stamp((self.clock)(), at);

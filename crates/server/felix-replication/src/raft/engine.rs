@@ -326,8 +326,11 @@ impl RaftShard {
         })
     }
 
-    /// The term this broker has the shard open in, for a reader to take
-    /// before it reads state and hand to [`Self::confirm_read`].
+    /// The term this broker serves the shard in: Raft elected it at that
+    /// term, the term's blank entry committed and the broker's
+    /// [`crate::engine::TermHook`] got ready for it. The one answer to which
+    /// term a write may be taken at here. A reader takes it before it reads
+    /// state and hands it to [`Self::confirm_read`].
     pub fn open_term(&self) -> Option<u64> {
         self.held().ok()?.open_term()
     }

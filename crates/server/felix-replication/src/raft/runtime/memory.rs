@@ -147,12 +147,16 @@ impl GroupRuntime {
     /// (zero takes any). Answered once they are in the group's log, and
     /// only if the broker's lease held both when the write was admitted and
     /// when it was answered.
-    pub async fn write_memory(
+    pub async fn write_memory<R>(
         &self,
         shard: &ShardKey,
         generation: u64,
-        records: Vec<Record>,
-    ) -> Result<LogPoint, CommitError> {
+        records: R,
+    ) -> Result<LogPoint, CommitError>
+    where
+        R: IntoIterator<Item = Record>,
+        R::IntoIter: ExactSizeIterator + DoubleEndedIterator,
+    {
         let Some(group) = self.inner.registry.memory(shard) else {
             return Err(CommitError::NotAppended {
                 what: "write",
@@ -165,13 +169,18 @@ impl GroupRuntime {
     /// [`Self::write_memory`], for a caller that fans the write out itself:
     /// the returned [`MemoryWrite`] holds the group's write order until it
     /// drops, so writes reach subscribers in log order, and it is asked
-    /// [`MemoryWrite::answer`] before the write is acknowledged.
-    pub async fn write_memory_in_order(
+    /// [`MemoryWrite::answer`] before the write is acknowledged. Only the
+    /// records the group's log keeps are taken from `records`.
+    pub async fn write_memory_in_order<R>(
         &self,
         shard: &ShardKey,
         generation: u64,
-        records: Vec<Record>,
-    ) -> Result<MemoryWrite, CommitError> {
+        records: R,
+    ) -> Result<MemoryWrite, CommitError>
+    where
+        R: IntoIterator<Item = Record>,
+        R::IntoIter: ExactSizeIterator + DoubleEndedIterator,
+    {
         let Some(group) = self.inner.registry.memory(shard) else {
             return Err(CommitError::NotAppended {
                 what: "write",

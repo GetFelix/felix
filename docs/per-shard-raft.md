@@ -98,16 +98,17 @@ impl StreamEngine {
     pub async fn confirm_read(&self, shard: &ShardKey) -> anyhow::Result<()>;
 }
 
-pub(crate) trait EngineHost: Send + Sync {
-    /// This broker leads `shard` at `generation` and may take writes.
-    fn opened(&self, shard: &ShardKey, generation: u64);
-    /// This broker no longer leads `shard` at `generation`.
-    fn deposed(&self, shard: &ShardKey, generation: u64);
+pub trait TermHook: Send + Sync {
+    /// Raft elected this broker at `term` and its blank entry committed.
+    /// The term is served once the answer is `true`.
+    fn term_starting(&self, shard: &ShardKey, term: u64) -> TermStart;
+    /// A term `term_starting` was called for ended, after it closed.
+    fn term_ended(&self, shard: &ShardKey, term: u64);
 }
 ```
 
-`EngineHost` reaches the broker through `WriteFence` (`opened`, `deposed`,
-`quiesced`). A Raft shard writes through its group ("Writing through openraft").
+The broker service implements `TermHook` (`Leading`). A Raft shard writes
+through its group ("Writing through openraft").
 
 What the engine leaves out, and why:
 
@@ -122,8 +123,8 @@ What the engine leaves out, and why:
   delivering up to it needs no lease. An in-memory shard's still refuses
   once the broker stops serving it, or once the lease lapses on one placed
   with followers.
-- The engine tells the host the generation through `opened`, and every
-  durable shard is a group, so `EngineHost` has no `generation` or
+- The engine answers the served term itself (`RaftShard::open_term`), and
+  every durable shard is a group, so `TermHook` has no `generation` or
   `replicated`.
 
 The interface does not assume one group per stream. A `ShardKey` maps to a
@@ -2940,9 +2941,9 @@ open:
 - A command may carry a `WrittenToken`. The leader's `append` resolves it
   with the record's index and term once the record is written.
   `RaftShard::propose` sets them ("Writing through openraft").
-- `report_to(serving, fence)` names who is told when a shard opens and
-  closes here ("When a leader opens"). It is called once, before the first
-  `open`.
+- `report_to(hook)` names the broker's `TermHook`, which gets each term
+  ready before it is served and is told when it ends ("When a leader
+  opens"). It is called once, before the first `open`.
 - `status(shard)` also counts `client_writes`: the times the publish task
   handed queued batches to openraft. Each carries every batch that was
   queued at one term when it was made, so under load the count is well
@@ -3436,15 +3437,61 @@ still arrives early is refused, never taken out of place, and resent.
 
 ### When a leader opens
 
-The engine calls `EngineHost::opened(shard, term)` when the blank entry of
-its term is committed. At that point the leader holds every committed
-record, its commit index is current, and its lease clock has started.
-openraft writes the blank entry and the adapter stores it as the
-generation-start record. This costs one round at the start of a term.
+One module answers which term a shard is served in on this broker: the role
+watcher in `crates/server/felix-replication/src/raft/lead.rs`, read through
+`RaftShard::open_term` and `GroupRuntime::led_term`. The broker service's
+`StreamEngine::raft_term`, its routing, its consumer-group reader and its
+follower-read checks all read it, and so does the simulator.
+
+A term starts when the blank entry of a term this member leads is
+committed. At that point the leader holds every committed record, its
+commit index is current, and its lease clock has started. openraft writes
+the blank entry and the adapter stores it as the generation-start record.
+This costs one round at the start of a term.
+
+The engine then calls the broker's `TermHook::term_starting(shard, term)`,
+on a task of its own, and serves the term only once that answers `true`.
+The service's hook, `Leading` in
+`services/felix-broker-service/src/shards/raft.rs`, answers once:
+
+- the stream is at the committed tail, marked as led in the same step that
+  checks the term has not ended. A batch committed below the tail and
+  delivered after it would reach a resuming reader twice.
+- no deposed term of the shard still has subscribers to end. They would be
+  ended with the new term's.
+
+A cache shard has no stream, so its hook answers at once. Waiting for the
+control plane's feed head (the bar a new term's target waits for) is not
+part of the open: it never gated writes, only when the leader is told its
+target, and it stays in `Leading`.
+
+Reads and the offset-rule marker need only the committed log, so they go
+by the started term and do not wait for the hook: a read-index round, a
+lease read and a follower's read-index request are answered from the blank
+entry's commit, as before. A reader still takes the served term first and
+confirms it with `confirm_read`. A re-form survey counts a started term as a
+live leader (`GroupRuntime::started_term`).
+
+A cache's expiries and watch marks are writes, so they wait for the served
+term like any other. The expiry task and the watch-mark ask both check the
+served term before they start: a mark asked for and refused would hold the
+next ask back a whole retry (`MARK_RETRY_MICROS`, 10 s), and a cache's term
+is served one task hop after it starts.
+
+> `crates/server/felix-replication/src/raft/tests/commit.rs`,
+> `a_watch_mark_waits_for_the_served_term`.
+
+> `crates/server/felix-replication/src/raft/lead/tests.rs`,
+> `a_term_is_served_only_once_the_hook_answers` and
+> `a_late_answer_does_not_open_a_later_term`.
+> `crates/server/felix-replication/src/raft/tests/commit.rs`,
+> `a_led_term_is_served_only_once_its_hook_answers`.
+> `crates/testing/felix-sim/src/raft/tests.rs`,
+> `a_term_is_served_only_once_its_hook_answers`.
 
 ### When it closes
 
-The engine calls `deposed` and the write fence closes on any of:
+The term closes, and then the engine calls `term_ended`, on any of:
 
 - openraft reports a vote for a higher term, or a role other than leader.
 - A leadership transfer starts.
@@ -3457,12 +3504,17 @@ is still the leader until Raft says otherwise.
 (`crates/server/felix-replication/src/raft/lead.rs`). It watches openraft's
 server metrics, which change only with the role, the vote and the
 membership, so a heartbeat answer does not wake it. While a term waits to
-open it also watches the commit table ("Reads"). It calls
-`opened(shard, term)` when this member leads `term` and the last applied
-entry has that term. The blank entry is the first entry of a term, so by
-then it is committed. It calls `deposed(shard, term)`, once, for a term it
-opened, when openraft no longer names this member the leader of that term,
-or when the group has stopped. A storage error stops the group.
+start it also watches the commit table ("Reads"). It starts `term` when
+this member leads it and the last applied entry has that term. The blank
+entry is the first entry of a term, so by then it is committed. It ends a
+term it started, once, when openraft no longer names this member the
+leader of that term, or when the group has stopped. A storage error stops
+the group. The term stops being served before `term_ended` is called, so a
+reader that still sees the term served has not seen the service end its
+subscribers.
+
+> `crates/server/felix-replication/src/raft/lead/tests.rs`,
+> `a_deposed_term_closes_before_the_hook_hears_it_ended`.
 
 `RaftShard::transfer(to)` is the one way a transfer is asked for.
 It calls `transfer_starting(shard)` and then asks openraft. That call asks
@@ -3473,7 +3525,7 @@ the transfer goes through. The shard opens again in a later term. The call
 returns the term it closed, or nothing when this member leads no term, and
 then no transfer is asked for.
 
-Nothing else calls `deposed`. A write openraft refuses because its lease
+Nothing else ends a term. A write openraft refuses because its lease
 lapsed, a refused `admit_local_ack` and a read-index round no majority
 answers all leave the shard open. A round no majority answers within the
 lease (1.5 s by default) is refused as retryable then, not held to the
@@ -3551,8 +3603,8 @@ stays reported.
   fails it.
 
 Nothing the stopped copy did is trusted after it. Its core refuses appends,
-votes and read rounds, its role watcher closes the write fence
-(`deposed`), and a commit or publish wait ends as leadership lost. A
+votes and read rounds, its role watcher ends the served term
+(`term_ended`), and a commit or publish wait ends as leadership lost. A
 poisoned log comes back under a new copy id, which is not a voter in the
 group's membership, so it is never counted in a quorum with the cut log.
 
@@ -6233,6 +6285,15 @@ A leader hands over only when all of these hold:
    group wins it, and there is no earlier leader to churn with.
 6. The last transfer is not inside its backoff, and the broker's budget has
    a permit.
+7. A majority answers a leadership round (a read-index round) asked just
+   before the transfer. Peers count as answering for seconds after a cut,
+   so rules 3 and 4 still pass on a leader that has just been cut off. Such
+   a leader could not write what its broker hands over, so closing its term
+   would only send those claims back for redelivery. It gives the permit
+   back and looks again in a second.
+
+> `crates/server/felix-replication/src/raft/tests/driver.rs`,
+> `a_leader_no_majority_answers_asks_no_placement_transfer`.
 
 The transfer closes the shard for the term first (the lease is given up).
 It then waits, up to the shortest election timeout, until the target holds
@@ -6366,7 +6427,7 @@ before.
 | --- | --- |
 | `felix_broker_raft_shards_led_off_placement` | Shards this broker leads whose placement names another leader. Above zero for long means a hand-over is held back, or placement names a broker that holds no voter of the group |
 | `felix_broker_raft_membership_steps_total{step="placed_transfer"}` | Placement transfers asked |
-| `felix_broker_raft_placed_transfers_total` | By `outcome`: `landed` (this member stopped leading), `failed` (it still led a later term), `held` (counted once per reason, `why`: `unsettled`, `lagging`, `degraded`, `budget`) |
+| `felix_broker_raft_placed_transfers_total` | By `outcome`: `landed` (this member stopped leading), `failed` (it still led a later term), `held` (counted once per reason, `why`: `unsettled`, `lagging`, `degraded`, `budget`, `unheard`) |
 | `felix_broker_raft_snapshot_unsendable_total` | Snapshot sends a leader refused, one per attempt, because the snapshot was over the 1 GiB a member takes, for stream and cache groups; each is also logged with the group and member, once a minute per member ("How big a cache group gets") |
 | `felix_broker_raft_held_base_refusals_total` | Gap snapshots a re-formed stream group's learner refused although it held its pulled base, by `reason`: `held_above_floor`, `floor_past_base`, `not_gap_end` or `unreadable` ("A new member of a re-formed group") |
 | `felix_broker_raft_snapshots_installed_total` | Snapshots members of this broker were sent by their leader and installed, by `kind`: `cache` or `stream`. A cache member counts one each time it fell behind its leader's purge |
@@ -7931,8 +7992,8 @@ openraft, not by a publish. If a publish has claimed offset `X` in
 `begin_append` and openraft gives `X` to a membership entry, the two
 collide. So the engine never lets them race. Before it calls `add_learner`
 or `change_membership`, the engine closes the write fence for the shard,
-waits until the host reports `quiesced` (no claim outstanding) and every
-`appended` has been handed to openraft, and only then makes the call.
+waits until no claim is outstanding and every `appended` has been handed to
+openraft, and only then makes the call.
 
 The fence opens again, at the same term, only when every entry the call
 proposed is known to be committed or known to be dead. Dead means openraft
@@ -8328,7 +8389,7 @@ before `save_vote` returns in every mode.
 |---|---|---|
 | Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:399` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:158` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
-| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:170` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:532` `mark_batched` | the mark never names an unsynced id |
+| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:169` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:532` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
 | Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:253` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |

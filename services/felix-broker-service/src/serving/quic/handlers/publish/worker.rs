@@ -455,7 +455,6 @@ impl LaneWork {
                 raft,
                 &self.broker,
                 handle,
-                shard,
                 term,
                 payloads,
                 attribution,

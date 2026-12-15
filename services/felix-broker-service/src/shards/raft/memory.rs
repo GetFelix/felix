@@ -51,8 +51,10 @@ pub(crate) struct EngineMemory {
 }
 
 /// The applied entries a memory group's log keeps. Nothing reads them back:
-/// subscribers read the stream's ring, and its records share their buffers.
-const GROUP_KEEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).expect("nonzero");
+/// subscribers read the stream's ring. One, the last, is all the log needs,
+/// and a write builds only the entries its log keeps, so a batch costs one
+/// entry rather than one per record.
+const GROUP_KEEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN;
 
 impl EngineMemory {
     pub(super) fn new(

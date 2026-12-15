@@ -164,6 +164,26 @@ async fn a_read_with_no_majority_fails_at_its_bound() {
     led.cluster.stop().await;
 }
 
+/// Only a round no majority answered is `Silent`. A term this member does
+/// not lead is `Lost`, so a placement transfer is not counted as cut off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placement_round_tells_silence_from_a_lost_term() {
+    use crate::raft::group::driver::{Heard, Member};
+    let mut led = led().await;
+    let member = led
+        .cluster
+        .runtime(&led.leader.broker)
+        .group(&shard(0))
+        .expect("group");
+    assert_eq!(member.heard_by_majority(led.term).await, Heard::Majority);
+    assert_eq!(member.heard_by_majority(led.term + 1).await, Heard::Lost);
+    isolate_leader(&led);
+    assert_eq!(member.heard_by_majority(led.term).await, Heard::Silent);
+    led.heal();
+    led.cluster.net.unheard_candidates.lock().clear();
+    led.cluster.stop().await;
+}
+
 /// 1 KiB records, written while one follower was cut off.
 const CATCH_UP_RECORD: usize = 1024;
 

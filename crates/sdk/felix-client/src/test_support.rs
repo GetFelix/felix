@@ -90,3 +90,46 @@ pub(crate) fn build_client_config_with_overrides(
     config.auth_token = Some("demo-token".to_string());
     Ok(config)
 }
+
+/// Counts allocations of one exact size made on the arming thread, so a test
+/// can see whether code copied a buffer it was meant to borrow.
+pub(crate) mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static WATCHED: Cell<usize> = const { Cell::new(0) };
+        static HITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    // SAFETY: every call is forwarded to `System`; the thread-locals are
+    // const-initialised and never allocate.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if layout.size() == WATCHED.get() {
+                HITS.set(HITS.get() + 1);
+            }
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    /// Starts counting `size`-byte allocations on this thread.
+    pub(crate) fn watch(size: usize) {
+        HITS.set(0);
+        WATCHED.set(size);
+    }
+
+    /// Stops counting and returns how many were made.
+    pub(crate) fn stop() -> usize {
+        WATCHED.set(0);
+        HITS.get()
+    }
+}

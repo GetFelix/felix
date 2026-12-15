@@ -233,6 +233,10 @@ pub struct RaftOutcome {
     /// How many terms a broker opened a shard in, over every shard. Each
     /// is checked against what Raft elected.
     pub terms_opened: usize,
+    /// Term starts whose hook waited for an earlier term's end first, and
+    /// ones it answered `false` because the term ended before it was ready.
+    pub start_stalls: usize,
+    pub start_refusals: usize,
     /// How many times one member passed the leader lease check, as sampled
     /// at each write and each second. `None` when the run's skewed clocks
     /// are further apart than the lease is sized for, and no lease is
@@ -371,9 +375,11 @@ impl std::fmt::Display for RaftOutcome {
         writeln!(f, "{}", self.history.summary())?;
         writeln!(
             f,
-            "{} terms led, {} opened, {} leases held, {} live deliveries, trace {:016x}",
+            "{} terms led, {} opened ({} starts stalled, {} refused), {} leases held, {} live deliveries, trace {:016x}",
             self.terms_led,
             self.terms_opened,
+            self.start_stalls,
+            self.start_refusals,
             self.leases
                 .map_or_else(|| "no".into(), |leases| leases.to_string()),
             self.deliveries.len(),
@@ -501,6 +507,8 @@ struct Member {
     down: CancellationToken,
     /// Whether its streams are durable, opened on the logs above.
     durable: bool,
+    /// This start of the member, as its hook reports it.
+    run: u64,
 }
 
 /// Which directories of a member a disk fault replaces.
@@ -668,8 +676,9 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
     let runtime = GroupRuntime::start(name(member), timers(rate), wire)
         .map_err(|err| anyhow::anyhow!("timers: {err:?}"))?;
     // Before the first open: a group opened earlier reports to nobody.
-    let leads = Arc::new(groups::Leads::new(Arc::clone(opens)));
-    let reporter = opens.reporter(member, group_fence.then(|| Arc::clone(&leads)));
+    let hook_run = opens.next_run();
+    let leads = Arc::new(groups::Leads::new(member, hook_run, Arc::clone(opens)));
+    let reporter = opens.reporter(member, hook_run, group_fence.then(|| Arc::clone(&leads)));
     runtime.report_to(reporter);
     let engine = RaftEngine::new(runtime.clone());
     let broker = Broker::new(EphemeralCache::new().into());
@@ -735,6 +744,7 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
         root: Mutex::new(root),
         down: CancellationToken::new(),
         durable,
+        run: hook_run,
     };
     Ok((member, rotations))
 }
@@ -1096,7 +1106,7 @@ impl Sim {
         let links = Arc::new(Links::default());
         let copies = config.disks != Disks::Off;
         let minted = AtomicU64::new(1);
-        let opens = Arc::new(Opens::default());
+        let opens = Arc::new(Opens::new(rng.next_u64()));
         let (mut members, mut dirs, mut rates) = (Vec::new(), Vec::new(), Vec::new());
         for member in 0..count {
             let rate = match config.clocks {
@@ -1309,6 +1319,9 @@ impl Sim {
         // The term the member leads in, as the broker's admission reads it.
         let raft = at.engine.shard(&key);
         let term = raft.as_ref().and_then(|raft| raft.open_term());
+        if let Some(term) = term {
+            self.opens.serving(at.run, member, &key, term);
+        }
         let proposed = raft.map(|raft| {
             raft.publish(
                 &at.broker,
@@ -2932,6 +2945,8 @@ async fn run(seed: u64, config: RaftSimConfig) -> RaftOutcome {
                 findings: vec![format!("the groups did not start: {err:#}")],
                 terms_led: 0,
                 terms_opened: 0,
+                start_stalls: 0,
+                start_refusals: 0,
                 leases: None,
                 warnings: Vec::new(),
                 history: History::default(),
@@ -2963,6 +2978,7 @@ async fn run(seed: u64, config: RaftSimConfig) -> RaftOutcome {
     }
     sim.check_deliveries();
     let terms_opened = sim.check_opens();
+    let (start_stalls, start_refusals) = sim.opens.stalls_and_refusals();
     let history = sim.history.lock().clone();
     RaftOutcome {
         seed,
@@ -2971,6 +2987,8 @@ async fn run(seed: u64, config: RaftSimConfig) -> RaftOutcome {
         findings: sim.findings.lock().clone(),
         terms_led: sim.terms_led.load(Ordering::Relaxed),
         terms_opened,
+        start_stalls,
+        start_refusals,
         leases: sim.lease_judged.then(|| sim.leases.load(Ordering::Relaxed)),
         warnings: sim.burned_terms(),
         history,

@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::raft::group::Group;
-use crate::raft::group::driver::Placed;
 use crate::raft::group::driver::{self, Driver, Look, Member, MembershipProgress, Pass, Retry};
+use crate::raft::group::driver::{Heard, Placed};
 use crate::raft::group::membership::{Basis, Replication, StepError};
 use crate::raft::group::placed::{Budget, Placement, Placing};
 use crate::raft::lead::Lead;
@@ -79,6 +79,12 @@ struct Log {
     /// A transfer never lands, and this member leads the next term, as
     /// when no successor answers.
     transfers_fail: bool,
+    /// No majority answers a leadership round.
+    unheard: bool,
+    /// The shard is not open for the term yet.
+    unopened: bool,
+    /// Leadership rounds asked.
+    rounds: u32,
 }
 
 struct Fake {
@@ -106,6 +112,9 @@ impl Fake {
                 silent: BTreeSet::new(),
                 placed: Vec::new(),
                 transfers_fail: false,
+                unheard: false,
+                unopened: false,
+                rounds: 0,
             }),
         })
     }
@@ -232,6 +241,20 @@ impl Member for Arc<Fake> {
             log.term += 1;
         }
         asked
+    }
+
+    async fn heard_by_majority(&self, term: u64) -> Heard {
+        let mut log = self.log.lock();
+        log.rounds += 1;
+        if !log.leads || log.term != term {
+            Heard::Lost
+        } else if log.unopened {
+            Heard::NotOpen
+        } else if log.unheard {
+            Heard::Silent
+        } else {
+            Heard::Majority
+        }
     }
 
     async fn transfer_caught_up(&self, term: u64, to: MemberId, _within: Duration) -> Option<u64> {
@@ -703,6 +726,84 @@ async fn a_first_term_is_handed_over_at_once() {
     let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
     assert_eq!(took, Some(Duration::ZERO));
     assert_eq!(fake.log.lock().placed, [(1, m("c"))]);
+}
+
+/// **A leader no majority answers asks no placement transfer**, though
+/// its peers still look answering: its term is not closed for a hand-over
+/// it could not flush. Once a majority answers again, the transfer goes
+/// ahead at the next look.
+#[tokio::test(start_paused = true)]
+async fn a_leader_no_majority_answers_asks_no_placement_transfer() {
+    let (fake, mut driver) = placed_on(2, "b");
+    fake.log.lock().unheard = true;
+    let took = hands_over(&mut driver, None, Duration::from_secs(600)).await;
+    assert_eq!(took, None);
+    assert_eq!(fake.log.lock().placed, []);
+
+    fake.log.lock().unheard = false;
+    let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
+    let took = took.expect("a transfer once a majority answers");
+    // After a long cut-off the wait has grown to its cap.
+    assert!(
+        took <= Placement::default().backoff + Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert_eq!(fake.log.lock().placed, [(2, m("b"))]);
+}
+
+/// **A leader that stays cut off asks rounds at growing intervals**, not
+/// one a second, so a few cut-off shards cannot hold the broker's permits.
+/// Counted once as unheard, and never as the budget. A short cut-off
+/// still ends promptly.
+#[tokio::test(start_paused = true)]
+async fn a_cut_off_leader_backs_off_and_counts_once() {
+    let (fake, mut driver) = placed_on(2, "b");
+    fake.log.lock().unheard = true;
+    let took = hands_over(&mut driver, None, Duration::from_secs(120)).await;
+    assert_eq!(took, None);
+    let rounds = fake.log.lock().rounds;
+    assert!((4..=12).contains(&rounds), "{rounds} rounds in 120 s");
+    assert_eq!(driver.placing.counted, ["budget", "unheard"]);
+
+    fake.log.lock().unheard = false;
+    let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
+    assert!(took.expect("a transfer once heard") <= Duration::from_secs(31));
+    assert_eq!(driver.placing.counted, ["budget", "unheard"]);
+}
+
+/// **A short cut-off costs a short wait**: the backoff starts at one poll.
+#[tokio::test(start_paused = true)]
+async fn a_leader_cut_off_briefly_transfers_promptly() {
+    let (fake, mut driver) = placed_on(2, "b");
+    let placement = Placement::default();
+    fake.log.lock().unheard = true;
+    let cut = placement.led_min.max(placement.settle) + Duration::from_secs(2);
+    let _ = hands_over(&mut driver, None, cut).await;
+    assert!(fake.log.lock().rounds >= 1);
+    fake.log.lock().unheard = false;
+    let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
+    let took = took.expect("a transfer once heard");
+    assert!(took <= Duration::from_secs(3), "{took:?}");
+}
+
+/// **A leader that lost its term, or whose shard is not open yet, is not
+/// counted as cut off.**
+#[tokio::test(start_paused = true)]
+async fn a_lost_or_unopened_term_is_not_unheard() {
+    let (fake, mut driver) = placed_on(2, "b");
+    fake.log.lock().unopened = true;
+    let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
+    assert_eq!(took, None);
+    assert!(!driver.placing.counted.contains(&"unheard"));
+    fake.log.lock().unopened = false;
+    let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
+    assert!(took.is_some());
+
+    let (fake, mut driver) = placed_on(2, "b");
+    fake.log.lock().leads = false;
+    let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
+    assert_eq!(took, None);
+    assert!(!driver.placing.counted.contains(&"unheard"));
 }
 
 /// **A target that lags never gets a transfer**: no shard is closed for

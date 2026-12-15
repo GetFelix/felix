@@ -349,6 +349,37 @@ async fn concurrent_batches_each_land_contiguous() {
     runtime.shutdown().await;
 }
 
+/// A group that keeps one entry, as the broker opens them, builds one entry
+/// for a batch of many records: the records it does not keep are never
+/// built. The batch still takes one index per record.
+#[tokio::test]
+async fn a_batch_builds_only_the_entries_its_log_keeps() {
+    const RECORDS: u64 = 64;
+    let (runtime, _lease, _) = open_keeping(1, 1).await;
+    let group = runtime.memory_group(&shard()).expect("open");
+    let before = held(group.log()).await.last().copied().expect("formed");
+    let built = std::sync::atomic::AtomicU64::new(0);
+    let batch = records(RECORDS as usize);
+    let lazy = batch.iter().map(|record| {
+        built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record.clone()
+    });
+    let last = runtime
+        .write_memory(&shard(), 0, lazy)
+        .await
+        .expect("written");
+    assert_eq!(last.index.get(), before + RECORDS);
+    assert_eq!(built.into_inner(), 1, "built records the log drops at once");
+    assert_eq!(held(group.log()).await, vec![before + RECORDS]);
+    // The next write follows on.
+    let next = runtime
+        .write_memory(&shard(), 0, records(2))
+        .await
+        .expect("written");
+    assert_eq!(next.index.get(), before + RECORDS + 2);
+    runtime.shutdown().await;
+}
+
 /// Writers on many tasks at once each get their own run of indexes. Together
 /// they fill the log with no gap and no index taken twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
