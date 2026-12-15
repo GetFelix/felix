@@ -375,6 +375,15 @@ impl Placing {
         Decision::Transfer(to, self.within)
     }
 
+    /// No majority answered the leader before a transfer: its permit goes
+    /// back. The target's settle window stands, since nothing says it fell
+    /// behind. Returns when to look again.
+    pub(crate) fn unheard(&mut self) -> Duration {
+        self.release();
+        self.held("unheard");
+        POLL
+    }
+
     /// A transfer was asked in `term`. Its permit is held until the term
     /// ends or the transfer has had its time.
     pub(crate) fn asked(&mut self, term: u64) {

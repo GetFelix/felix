@@ -116,6 +116,10 @@ pub(crate) trait Member: Send + Sync {
     /// member no longer leads it, and then nothing was asked.
     fn transfer(&self, term: u64, to: MemberId) -> impl Future<Output = Option<u64>> + Send;
 
+    /// Whether a majority answers this member as the leader of `term`
+    /// now: one leadership round.
+    fn heard_by_majority(&self, term: u64) -> impl Future<Output = bool> + Send;
+
     /// [`Self::transfer`], asked once `to` holds the whole log or `within`
     /// has passed. The shard closes first.
     fn transfer_caught_up(
@@ -167,6 +171,10 @@ impl Member for Arc<Group> {
 
     async fn transfer(&self, term: u64, to: MemberId) -> Option<u64> {
         self.transfer_in(term, to).await
+    }
+
+    async fn heard_by_majority(&self, term: u64) -> bool {
+        self.read_index(term).await.is_ok()
     }
 
     async fn transfer_caught_up(&self, term: u64, to: MemberId, within: Duration) -> Option<u64> {
@@ -430,6 +438,13 @@ impl<M: Member> Driver<M> {
             Decision::Hold(again) => Pass::Placed(wait, Placed::Held(again)),
             Decision::Queue => Pass::Placed(wait, Placed::Queued),
             Decision::Transfer(to, within) => {
+                // A leader cut off from its majority can neither write what
+                // its host hands over nor reach `to`, so closing its term
+                // would only cost redeliveries. Its peers can look answering
+                // for seconds after the cut, so ask them.
+                if !self.member.heard_by_majority(term).await {
+                    return Pass::Placed(wait, Placed::Held(self.placing.unheard()));
+                }
                 match self.member.transfer_caught_up(term, to, within).await {
                     Some(term) => {
                         self.transfer = Some(term);

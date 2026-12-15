@@ -79,6 +79,8 @@ struct Log {
     /// A transfer never lands, and this member leads the next term, as
     /// when no successor answers.
     transfers_fail: bool,
+    /// No majority answers a leadership round.
+    unheard: bool,
 }
 
 struct Fake {
@@ -106,6 +108,7 @@ impl Fake {
                 silent: BTreeSet::new(),
                 placed: Vec::new(),
                 transfers_fail: false,
+                unheard: false,
             }),
         })
     }
@@ -232,6 +235,11 @@ impl Member for Arc<Fake> {
             log.term += 1;
         }
         asked
+    }
+
+    async fn heard_by_majority(&self, term: u64) -> bool {
+        let log = self.log.lock();
+        !log.unheard && log.leads && log.term == term
     }
 
     async fn transfer_caught_up(&self, term: u64, to: MemberId, _within: Duration) -> Option<u64> {
@@ -703,6 +711,25 @@ async fn a_first_term_is_handed_over_at_once() {
     let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
     assert_eq!(took, Some(Duration::ZERO));
     assert_eq!(fake.log.lock().placed, [(1, m("c"))]);
+}
+
+/// **A leader no majority answers asks no placement transfer**, though
+/// its peers still look answering: its term is not closed for a hand-over
+/// it could not flush. Once a majority answers again, the transfer goes
+/// ahead at the next look.
+#[tokio::test(start_paused = true)]
+async fn a_leader_no_majority_answers_asks_no_placement_transfer() {
+    let (fake, mut driver) = placed_on(2, "b");
+    fake.log.lock().unheard = true;
+    let took = hands_over(&mut driver, None, Duration::from_secs(600)).await;
+    assert_eq!(took, None);
+    assert_eq!(fake.log.lock().placed, []);
+
+    fake.log.lock().unheard = false;
+    let took = hands_over(&mut driver, None, Duration::from_secs(60)).await;
+    let took = took.expect("a transfer once a majority answers");
+    assert!(took <= Duration::from_secs(2), "{took:?}");
+    assert_eq!(fake.log.lock().placed, [(2, m("b"))]);
 }
 
 /// **A target that lags never gets a transfer**: no shard is closed for

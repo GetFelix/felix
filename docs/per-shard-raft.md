@@ -6285,6 +6285,15 @@ A leader hands over only when all of these hold:
    group wins it, and there is no earlier leader to churn with.
 6. The last transfer is not inside its backoff, and the broker's budget has
    a permit.
+7. A majority answers a leadership round (a read-index round) asked just
+   before the transfer. Peers count as answering for seconds after a cut,
+   so rules 3 and 4 still pass on a leader that has just been cut off. Such
+   a leader could not write what its broker hands over, so closing its term
+   would only send those claims back for redelivery. It gives the permit
+   back and looks again in a second.
+
+> `crates/server/felix-replication/src/raft/tests/driver.rs`,
+> `a_leader_no_majority_answers_asks_no_placement_transfer`.
 
 The transfer closes the shard for the term first (the lease is given up).
 It then waits, up to the shortest election timeout, until the target holds
@@ -6418,7 +6427,7 @@ before.
 | --- | --- |
 | `felix_broker_raft_shards_led_off_placement` | Shards this broker leads whose placement names another leader. Above zero for long means a hand-over is held back, or placement names a broker that holds no voter of the group |
 | `felix_broker_raft_membership_steps_total{step="placed_transfer"}` | Placement transfers asked |
-| `felix_broker_raft_placed_transfers_total` | By `outcome`: `landed` (this member stopped leading), `failed` (it still led a later term), `held` (counted once per reason, `why`: `unsettled`, `lagging`, `degraded`, `budget`) |
+| `felix_broker_raft_placed_transfers_total` | By `outcome`: `landed` (this member stopped leading), `failed` (it still led a later term), `held` (counted once per reason, `why`: `unsettled`, `lagging`, `degraded`, `budget`, `unheard`) |
 | `felix_broker_raft_snapshot_unsendable_total` | Snapshot sends a leader refused, one per attempt, because the snapshot was over the 1 GiB a member takes, for stream and cache groups; each is also logged with the group and member, once a minute per member ("How big a cache group gets") |
 | `felix_broker_raft_held_base_refusals_total` | Gap snapshots a re-formed stream group's learner refused although it held its pulled base, by `reason`: `held_above_floor`, `floor_past_base`, `not_gap_end` or `unreadable` ("A new member of a re-formed group") |
 | `felix_broker_raft_snapshots_installed_total` | Snapshots members of this broker were sent by their leader and installed, by `kind`: `cache` or `stream`. A cache member counts one each time it fell behind its leader's purge |
