@@ -591,7 +591,9 @@ a leader drains together become one entry with one record per write, and a
 write's version is `base_offset + position`. A packed entry carries no
 written token. After a leader change its writes answer NOT_LEADING or
 ELECTING ("may still be written") even if the entry later commits, and a
-retry is deduplicated by request id. Until then each write is an entry. Every write takes
+retry is deduplicated by request id. A packed write is answered at its
+apply, so its timeout covers the whole wait: a leader without a majority
+that is never deposed answers it timed out. Until then each write is an entry. Every write takes
 its offset whether it applies or is refused, because the offset is set at
 the append and apply decides later (decided). A watch already treats its offsets as
 sparse (`docs/protocol.md`, cache watches), so a refused write looks like any
