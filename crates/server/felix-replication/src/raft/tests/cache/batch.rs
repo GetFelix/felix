@@ -274,6 +274,7 @@ async fn a_packed_write_without_a_majority_times_out() {
         cut_off(&cluster, broker);
     }
     let brief = Duration::from_millis(300);
+    let term = group.open_term().expect("leading");
     let answered = tokio::time::timeout(
         Duration::from_secs(10),
         group.cache_write(put("k", b"unheard", 1), 0, brief),
@@ -287,5 +288,8 @@ async fn a_packed_write_without_a_majority_times_out() {
             timeout: brief
         })
     );
+    // The write's own timeout ended the wait, not a deposed leader.
+    assert_eq!(group.open_term(), Some(term), "still leading its term");
+    assert_eq!(group.leader_hint().1, term);
     cluster.stop().await;
 }
