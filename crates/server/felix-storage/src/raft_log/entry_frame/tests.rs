@@ -1,6 +1,5 @@
 use super::*;
 use crate::log::Index;
-use crate::log::{BatchPiece, CondPiece};
 use crate::raft_log::tests::{Codec, TestEntry, Types, blank, membership, normal};
 
 type MembershipOf = <Types as openraft::RaftTypeConfig>::Membership;
@@ -119,84 +118,40 @@ fn mark_read_back(mark: RecordMark) -> io::Result<RecordMark> {
 
 #[test]
 fn every_mark_the_raft_path_writes_reads_back_the_same() {
-    let batch = ProducerBatch {
+    let single = RecordMark::Opens(ProducerBatch {
         producer_id: 9,
         sequence: 4,
-        len: 3,
-    };
-    let piece = BatchPiece {
-        producer_id: 9,
-        sequence: 4,
-        position: 2,
-        len: 3,
-    };
-    // Every piece of a conditional batch keeps its place, so a reader still
-    // holds the batch back until its last piece is in.
-    let conds = (0..3).map(|position| RecordMark::CondPiece(CondPiece { position, len: 3 }));
-    let single = RecordMark::Opens(ProducerBatch { len: 1, ..batch });
+        len: 1,
+    });
     let marks = [
         RecordMark::None,
         RecordMark::Commit,
         RecordMark::Group,
         RecordMark::Trim { floor: 0 },
         single,
-        RecordMark::Opens(batch),
-        RecordMark::Piece(piece),
     ];
-    for mark in marks.into_iter().chain(conds) {
+    for mark in marks {
         assert_eq!(mark_read_back(mark).expect("frame"), mark);
     }
-    let frame = frame_from_entry::<Types, Marked>(
-        &Marked(RecordMark::Piece(piece)),
-        &normal(1, 1, "x"),
-        1,
-        false,
-        7,
-    )
-    .expect("frame");
-    assert!(matches!(frame.kind, FrameKind::Piece(_)));
-    assert_eq!(frame.count(), 1);
 }
 
+/// A batch of several records is one batch entry, so a record that opens
+/// one, or continues one, has no frame.
 #[test]
 fn a_mark_nothing_writes_on_a_raft_log_is_refused() {
+    let opens = RecordMark::Opens(ProducerBatch {
+        producer_id: 9,
+        sequence: 4,
+        len: 3,
+    });
     for mark in [
+        opens,
         RecordMark::Continues,
         RecordMark::CounterDelta,
         RecordMark::CounterCheckpoint,
     ] {
         mark_read_back(mark).expect_err("no place for it");
     }
-}
-
-#[test]
-fn a_piece_frame_outside_its_batch_is_refused() {
-    let frame =
-        frame_from_entry::<Types, Codec>(&Codec, &normal(1, 1, "x"), 1, false, 7).expect("frame");
-    let piece = PieceTag {
-        producer_id: 9,
-        sequence: 4,
-        position: 3,
-        len: 3,
-        flags: 0,
-    };
-    let bad = Frame {
-        kind: FrameKind::Piece(piece),
-        ..frame
-    };
-    entry_from_frame::<Types, Codec>(&Codec, bad.clone(), Index::new(1))
-        .expect_err("past its batch");
-    let with_producer = PieceTag {
-        position: 0,
-        flags: crate::segment::frame::PIECE_CONDITIONAL,
-        ..piece
-    };
-    let bad = Frame {
-        kind: FrameKind::Piece(with_producer),
-        ..bad
-    };
-    entry_from_frame::<Types, Codec>(&Codec, bad, Index::new(1))
-        .expect_err("a conditional piece has no producer");
 }
 
 /// **An append writes the same bytes from a borrowed record as from a built
@@ -219,17 +174,6 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
         RecordMark::Membership,
         RecordMark::Trim { floor: 2 },
         RecordMark::Opens(ProducerBatch { len: 1, ..batch }),
-        RecordMark::Opens(batch),
-        RecordMark::Piece(BatchPiece {
-            producer_id: 9,
-            sequence: 4,
-            position: 1,
-            len: 3,
-        }),
-        RecordMark::CondPiece(CondPiece {
-            position: 1,
-            len: 3,
-        }),
     ];
     // A record-holding mark goes once with headers and a publisher, once
     // with neither.
@@ -239,11 +183,7 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
     {
         let holds_record = matches!(
             mark,
-            RecordMark::None
-                | RecordMark::Commit
-                | RecordMark::Opens(_)
-                | RecordMark::Piece(_)
-                | RecordMark::CondPiece(_)
+            RecordMark::None | RecordMark::Commit | RecordMark::Opens(_)
         );
         let record = AppendRecord {
             payload: Bytes::from_static(b"payload"),
@@ -296,7 +236,7 @@ fn batch_record(sequenced: bool) -> AppendRecord {
 /// **A batch entry is one data frame of all its records**, written from the
 /// packed payload as is, and read back as the same packed record. A read of
 /// the frame's records gives each at its own offset, a producer's batch as
-/// its opening record and its pieces.
+/// its opening record and the records that continue it.
 #[test]
 fn a_batch_entry_is_one_data_frame_of_its_records() {
     use crate::segment::frame::{WriteFrame, encode_frame};
@@ -342,7 +282,7 @@ fn a_batch_entry_is_one_data_frame_of_its_records() {
                     len: 3
                 })
             );
-            assert!(matches!(marks[2], RecordMark::Piece(piece) if piece.position == 2));
+            assert_eq!(marks[1..], [RecordMark::Continues; 2]);
         } else {
             assert!(marks.iter().all(|mark| *mark == RecordMark::None));
         }

@@ -1118,7 +1118,7 @@ mod on_raft {
     async fn a_forward_to_a_raft_leader_commits_through_its_group() {
         let root = tempfile::tempdir().expect("tempdir");
         let broker = fixture::broker(root.path()).await;
-        let shards = fixture::shards(&broker);
+        let shards = fixture::batched_shards(&broker);
         let orders = fixture::key(STREAM, 0);
         let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
         fixture::take_formed(&shards, assigned).await;
@@ -1293,7 +1293,6 @@ mod on_raft {
         _root: tempfile::TempDir,
         broker: Arc<Broker>,
         shards: Arc<crate::shards::raft::RaftShards>,
-        orders: crate::shards::ShardKey,
         handler: ForwardingHandler,
     }
 
@@ -1301,7 +1300,7 @@ mod on_raft {
         async fn new() -> Self {
             let root = tempfile::tempdir().expect("tempdir");
             let broker = fixture::broker(root.path()).await;
-            let shards = fixture::shards(&broker);
+            let shards = fixture::batched_shards(&broker);
             let orders = fixture::key(STREAM, 0);
             let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
             fixture::take_formed(&shards, assigned).await;
@@ -1321,7 +1320,6 @@ mod on_raft {
                 _root: root,
                 broker,
                 shards,
-                orders,
                 handler,
             }
         }
@@ -1377,53 +1375,23 @@ mod on_raft {
         }
     }
 
-    /// **A forwarded re-send of a batch a leader change cut is finished on
-    /// the owner's group, and answered with the start's first offset and
-    /// the last record's.** Other records lie between them, so the last is
-    /// not the first plus the batch's length. A forwarded batch of several
-    /// records the log holds whole is answered as held, and nothing is
-    /// written again.
+    /// **A forwarded batch of several records lands whole on the owner's
+    /// group, and a re-send the log holds is answered as held** with the
+    /// same offsets. Nothing is written again, and other payloads under
+    /// its sequence are refused.
     #[tokio::test]
-    async fn a_forwarded_resend_of_a_cut_batch_is_finished_on_the_owner() {
+    async fn a_forwarded_resend_of_a_held_batch_is_answered_on_the_owner() {
         let owner = Owner::new().await;
         let (zero, _) = offsets(owner.send(0, &[b"a"]).await);
-        let start =
-            fixture::write_batch(&owner.shards, &owner.orders, 77, 1, 0, 4, &[b"b", b"c"]).await;
+        let sent = offsets(owner.send(1, &[b"f", b"g"]).await);
+        assert_eq!(sent, (zero + 1, zero + 2));
         let theirs = owner.plain().await;
-
-        let other = refused(owner.send(1, &[b"w", b"x", b"y", b"z"]).await);
-        assert!(other.contains("different payloads"), "{other}");
-        let shorter = refused(owner.send(1, &[b"b", b"c", b"d"]).await);
-        assert!(shorter.contains("older than the window"), "{shorter}");
-        let finished = offsets(owner.send(1, &[b"b", b"c", b"d", b"e"]).await);
-        assert_eq!(finished, (start, theirs + 2));
-        let again = offsets(owner.send(1, &[b"b", b"c", b"d", b"e"]).await);
-        assert_eq!(again, finished, "a finished batch is answered as held");
-
-        let whole =
-            fixture::write_batch(&owner.shards, &owner.orders, 77, 2, 0, 2, &[b"f", b"g"]).await;
-        let held = offsets(owner.send(2, &[b"f", b"g"]).await);
-        assert_eq!(held, (whole, whole + 1));
-        let reused = refused(owner.send(2, &[b"x", b"y"]).await);
+        assert_eq!(theirs, zero + 3);
+        let held = offsets(owner.send(1, &[b"f", b"g"]).await);
+        assert_eq!(held, sent, "a held batch is answered as held");
+        let reused = refused(owner.send(1, &[b"x", b"y"]).await);
         assert!(reused.contains("different payloads"), "{reused}");
-        assert_eq!(
-            owner.log_from(zero).await,
-            ["a", "b", "c", "forwarded", "d", "e", "f", "g"]
-        );
-        EngineShards::shutdown(&*owner.shards).await;
-    }
-
-    /// **A forwarded re-send of a cut batch the owner's log keeps only by
-    /// name is refused with `sequence_expired`**, as a refused sequence the
-    /// requester does not send again.
-    #[tokio::test]
-    async fn a_forwarded_resend_of_a_forgotten_batch_is_refused_as_expired() {
-        let owner = Owner::new().await;
-        fixture::forget_cut(&owner.shards, &owner.orders, 77, 0).await;
-        let tail = owner.plain().await;
-        let expired = refused(owner.send(0, &[b"cut", b"rest"]).await);
-        assert!(expired.contains("older than the window"), "{expired}");
-        assert_eq!(owner.plain().await, tail + 1, "a refusal took an offset");
+        assert_eq!(owner.log_from(zero).await, ["a", "f", "g", "forwarded"]);
         EngineShards::shutdown(&*owner.shards).await;
     }
 

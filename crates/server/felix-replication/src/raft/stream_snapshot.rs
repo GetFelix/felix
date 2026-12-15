@@ -1,19 +1,19 @@
 //! A stream shard's snapshot data: what a member that holds no record or
-//! entry below the snapshot cannot read from its log. That is the cut
-//! batches it must refuse by name ([`ForgottenCuts`]) and the consumer-group
+//! entry below the snapshot cannot read from its log. That is the producers
+//! it must refuse by name ([`ForgottenProducers`]) and the consumer-group
 //! table folded up to the snapshot's last entry ([`GroupTable`]).
 //!
 //! ```text
 //! (empty)                     nothing carried
-//! ForgottenCuts::encode       cut batches only, as before group tables
+//! ForgottenProducers::encode  forgotten producers only, as before group tables
 //! u32  magic "FLST"           both:
 //! u32  crc32 of the rest
-//! u32  cut batches length, then ForgottenCuts::encode (or nothing)
+//! u32  forgotten producers length, then ForgottenProducers::encode (or nothing)
 //! GroupTable::encode, to the end
 //!
 //! u32  magic "FLSP"           a purge snapshot (`raft_stream_purge`):
 //! u32  crc32 of the rest
-//! u32  cut batches length, then ForgottenCuts::encode (or nothing)
+//! u32  forgotten producers length, then ForgottenProducers::encode (or nothing)
 //! u64  carried trim's offset, u64 carried floor
 //! u32  carried headers length, then the headers
 //! GroupTable::encode, to the end
@@ -23,7 +23,7 @@
 //! u64  the offset after the snapshot's last entry
 //! u8   1 when a carried floor follows, else 0
 //!      (u64 trim's offset, u64 floor, u32 headers length, headers)
-//! u32  cut batches length, then ForgottenCuts::encode (or nothing)
+//! u32  forgotten producers length, then ForgottenProducers::encode (or nothing)
 //! GroupTable::encode, to the end
 //!
 //! u32  magic "FLSW"           the same, after the offset-rule marker
@@ -41,14 +41,19 @@
 //! A snapshot with no group writes keeps the older layout, so a member that
 //! predates group tables still reads every snapshot a fleet without them
 //! sends. A member that predates purges refuses a purge snapshot: its magic
-//! is not a cut batch's.
+//! is not the forgotten producers'.
+//!
+//! [`ForgottenProducers::encode`] starts with a table of cut batches, which
+//! builds before batch entries filled. It is always empty now, and a
+//! snapshot whose table is not is refused, so every member that installs it
+//! refuses alike.
 
 use felix_storage::log::Index;
 use std::io;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use felix_broker::{GroupTable, TableRefused};
-use felix_storage::disk_log::{CarriedFloor, ForgottenCuts};
+use felix_storage::disk_log::{CarriedFloor, ForgottenProducers};
 
 use super::codec::invalid;
 
@@ -59,9 +64,9 @@ const SWITCHED_MAGIC: u32 = 0x464C_5357;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamSnapshot {
-    /// What `ProducerState::prune` carries at the purge point. A forgotten
-    /// producer's retry at sequence 0 is written again; #2699 fixes that.
-    pub(crate) cuts: ForgottenCuts,
+    /// The producers a purge at the snapshot's end forgets, which no record
+    /// below it names any more.
+    pub(crate) forgotten: ForgottenProducers,
     pub(crate) groups: GroupTable,
     /// Set on a snapshot written for a purge: the highest floor its writer
     /// serves, with its trim's headers. Every entry the snapshot covers is
@@ -95,20 +100,20 @@ impl StreamSnapshot {
             return self.encode_purge(purge);
         }
         if self.groups == GroupTable::default() {
-            return if self.cuts.is_empty() {
+            return if self.forgotten.is_empty() {
                 Bytes::new()
             } else {
-                self.cuts.encode().into()
+                self.forgotten.encode().into()
             };
         }
-        let cuts = if self.cuts.is_empty() {
+        let forgotten = if self.forgotten.is_empty() {
             Vec::new()
         } else {
-            self.cuts.encode()
+            self.forgotten.encode()
         };
         let mut body = BytesMut::new();
-        body.put_u32(cuts.len() as u32);
-        body.put_slice(&cuts);
+        body.put_u32(forgotten.len() as u32);
+        body.put_slice(&forgotten);
         body.put_slice(&self.groups.encode());
         let mut out = BytesMut::with_capacity(8 + body.len());
         out.put_u32(MAGIC);
@@ -118,14 +123,14 @@ impl StreamSnapshot {
     }
 
     fn encode_purge(&self, carried: &CarriedFloor) -> Bytes {
-        let cuts = if self.cuts.is_empty() {
+        let forgotten = if self.forgotten.is_empty() {
             Vec::new()
         } else {
-            self.cuts.encode()
+            self.forgotten.encode()
         };
         let mut body = BytesMut::new();
-        body.put_u32(cuts.len() as u32);
-        body.put_slice(&cuts);
+        body.put_u32(forgotten.len() as u32);
+        body.put_slice(&forgotten);
         body.put_u64(carried.offset);
         body.put_u64(carried.floor);
         body.put_u32(carried.headers.len() as u32);
@@ -151,13 +156,13 @@ impl StreamSnapshot {
             }
             None => body.put_u8(0),
         }
-        let cuts = if self.cuts.is_empty() {
+        let forgotten = if self.forgotten.is_empty() {
             Vec::new()
         } else {
-            self.cuts.encode()
+            self.forgotten.encode()
         };
-        body.put_u32(cuts.len() as u32);
-        body.put_slice(&cuts);
+        body.put_u32(forgotten.len() as u32);
+        body.put_slice(&forgotten);
         body.put_slice(&self.groups.encode());
         let mut out = BytesMut::with_capacity(8 + body.len());
         out.put_u32(if self.switched {
@@ -217,7 +222,7 @@ impl StreamSnapshot {
         }
         if magic != Some(MAGIC) {
             return Ok(Self {
-                cuts: decode_cuts(data)?,
+                forgotten: decode_forgotten(data)?,
                 groups: GroupTable::default(),
                 purge: None,
                 next_offset: None,
@@ -233,11 +238,11 @@ impl StreamSnapshot {
             .get(..4)
             .map(|len| u32::from_be_bytes(len.try_into().expect("4 bytes")) as usize)
             .ok_or_else(damaged)?;
-        let cuts = body.get(4..4 + len).ok_or_else(damaged)?;
-        let cuts = if cuts.is_empty() {
-            ForgottenCuts::default()
+        let forgotten = body.get(4..4 + len).ok_or_else(damaged)?;
+        let forgotten = if forgotten.is_empty() {
+            ForgottenProducers::default()
         } else {
-            decode_cuts(cuts)?
+            decode_forgotten(forgotten)?
         };
         let groups = GroupTable::decode(&body[4 + len..]).map_err(refused)?;
         // `encode` writes an empty table in the older layout, so one state
@@ -246,7 +251,7 @@ impl StreamSnapshot {
             return Err(damaged());
         }
         Ok(Self {
-            cuts,
+            forgotten,
             groups,
             purge: None,
             next_offset: None,
@@ -269,11 +274,11 @@ fn decode_purge(data: &[u8]) -> io::Result<StreamSnapshot> {
     let u32_of = |b: &[u8]| u32::from_be_bytes(b.try_into().expect("4 bytes")) as usize;
     let u64_of = |b: &[u8]| u64::from_be_bytes(b.try_into().expect("8 bytes"));
     let len = u32_of(take(4)?);
-    let cuts = take(len)?;
-    let cuts = if cuts.is_empty() {
-        ForgottenCuts::default()
+    let forgotten = take(len)?;
+    let forgotten = if forgotten.is_empty() {
+        ForgottenProducers::default()
     } else {
-        decode_cuts(cuts)?
+        decode_forgotten(forgotten)?
     };
     let offset = u64_of(take(8)?);
     let floor = u64_of(take(8)?);
@@ -281,7 +286,7 @@ fn decode_purge(data: &[u8]) -> io::Result<StreamSnapshot> {
     let headers = Bytes::copy_from_slice(take(len)?);
     let groups = GroupTable::decode(body).map_err(refused)?;
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups,
         purge: Some(CarriedFloor {
             offset,
@@ -323,15 +328,15 @@ fn decode_with_offset(data: &[u8], switched: bool) -> io::Result<StreamSnapshot>
         _ => return Err(damaged()),
     };
     let len = u32_of(take(4)?);
-    let cuts = take(len)?;
-    let cuts = if cuts.is_empty() {
-        ForgottenCuts::default()
+    let forgotten = take(len)?;
+    let forgotten = if forgotten.is_empty() {
+        ForgottenProducers::default()
     } else {
-        decode_cuts(cuts)?
+        decode_forgotten(forgotten)?
     };
     let groups = GroupTable::decode(body).map_err(refused)?;
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups,
         purge,
         next_offset: Some(next_offset),
@@ -339,9 +344,12 @@ fn decode_with_offset(data: &[u8], switched: bool) -> io::Result<StreamSnapshot>
     })
 }
 
-fn decode_cuts(data: &[u8]) -> io::Result<ForgottenCuts> {
-    ForgottenCuts::decode(data)
-        .ok_or_else(|| invalid("a stream snapshot's forgotten cut batches do not parse".into()))
+fn decode_forgotten(data: &[u8]) -> io::Result<ForgottenProducers> {
+    ForgottenProducers::decode(data).map_err(|why| {
+        invalid(format!(
+            "a stream snapshot's forgotten producers are refused: {why}"
+        ))
+    })
 }
 
 fn refused(err: TableRefused) -> io::Error {

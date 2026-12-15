@@ -180,18 +180,23 @@ pub(super) async fn wire_broker(
             raft_headers.supports(felix_common::fleet::RECORD_HEADERS)
                 && raft_headers.supports(felix_common::fleet::RAFT_RECORD_HEADERS)
         });
-        // A conditional piece is an entry and a record kind an older member
-        // refuses.
-        let raft_cond = Arc::clone(fleet);
-        broker.allow_raft_conditional_batches_when(move || {
-            raft_cond.supports(felix_common::fleet::RAFT_CONDITIONAL_BATCHES)
+        // A conditional or idempotent batch of several records must land
+        // whole, which takes a batch entry, and a member that predates them
+        // refuses one. `RAFT_BATCH_ENTRIES` is the real gate; the other is in
+        // the baseline and always on. The shards read the same gate before
+        // they pack a batch, and finalizing is one-way, so the two never
+        // disagree.
+        let raft_batches = Arc::clone(fleet);
+        broker.allow_raft_batch_entries_when(move || {
+            raft_batches.supports(felix_common::fleet::RAFT_CONDITIONAL_BATCHES)
+                && raft_batches.supports(felix_common::fleet::RAFT_BATCH_ENTRIES)
         });
     } else {
         broker.allow_head_trims_when(|| true);
         broker.allow_raft_head_trims_when(|| true);
         broker.allow_raft_follower_reads_when(|| true);
         broker.allow_raft_record_headers_when(|| true);
-        broker.allow_raft_conditional_batches_when(|| true);
+        broker.allow_raft_batch_entries_when(|| true);
     }
     // Readers of a replicated `Quorum` stream see only what its quorum mark
     // has passed; see `StreamEngine::committed_bound`.

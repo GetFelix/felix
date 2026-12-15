@@ -2,8 +2,8 @@
 //! and resolves.
 
 use super::*;
+use crate::log::AppendOnlyLog;
 use crate::log::Index;
-use crate::log::{AppendOnlyLog, CondPiece, conditional};
 
 async fn write(store: &FrameStore, first: u64, marks: &[RecordMark]) {
     let records = marks
@@ -103,32 +103,6 @@ async fn a_page_of_trims_moves_past_them() {
     .expect("read");
     assert!(page.records.is_empty());
     assert_eq!(page.next, 1);
-}
-
-/// **A conditional batch resolves over frames as over records.** An
-/// undecided batch is held back, and a whole one is read.
-#[tokio::test]
-async fn conditional_batches_resolve_over_frames() {
-    let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
-    let piece = |position| RecordMark::CondPiece(CondPiece { position, len: 2 });
-    put(&store, 0, 1).await;
-    write(&store, 1, &[piece(0)]).await;
-    let range = ReadRange {
-        start: 0,
-        max_bytes: 1 << 20,
-    };
-    let page = conditional::read_range(&store, range.clone(), u64::MAX)
-        .await
-        .expect("read");
-    assert_eq!(offsets(&page.records), [0]);
-    assert_eq!(page.next, 1, "the undecided batch waits");
-
-    write(&store, 2, &[piece(1)]).await;
-    let page = conditional::read_range(&store, range, u64::MAX)
-        .await
-        .expect("read");
-    assert_eq!(offsets(&page.records), [0, 1, 2]);
 }
 
 /// **Writes and cuts go through the Raft log only.**
@@ -242,42 +216,104 @@ async fn a_read_from_the_base_past_the_marker_is_served() {
 /// **A read steps by the size of what it reads.** It starts with a few
 /// entries, then takes only as many as the rest of its budget holds, up to
 /// 64. Taking 64 batch entries at a time read and decoded megabytes a page
-/// of 1 MiB then dropped.
+/// of 1 MiB then dropped. The last step sizes the next, so a change in entry
+/// size is followed at once.
 #[test]
 fn a_read_takes_as_many_entries_as_its_budget_holds() {
-    use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord};
-    let frame = |records: u32, bytes: usize| {
-        let payload = bytes::Bytes::from(vec![0u8; bytes]);
-        Frame {
-            switched: true,
-            kind: FrameKind::Data { producer: None },
-            index: Index::new(1),
-            generation: 1,
-            base_offset: 0,
-            body: FrameBody::Records(
-                (0..records)
-                    .map(|_| FrameRecord {
-                        timestamp_micros: 0,
-                        payload: payload.clone(),
-                        headers: None,
-                        publisher: None,
-                    })
-                    .collect(),
-            ),
-        }
-    };
     let mut steps = ReadStep::default();
     assert_eq!(steps.next(1 << 20), ReadStep::FIRST);
 
-    // Batch entries of 64 records of 1 KiB: a 1 MiB page holds 16.
-    steps.saw(&vec![frame(64, 1024); 8]);
+    // Batch entries of 64 KiB: a 1 MiB page holds 16.
+    steps.saw(8, 8 * 64 * 1024);
     assert_eq!(steps.next(1 << 20), 16);
     assert_eq!(steps.next(100), 1, "always at least one");
 
     // Entries of one small record: as many as a step takes.
-    let mut small = ReadStep::default();
-    small.saw(&vec![frame(1, 100); 8]);
-    assert_eq!(small.next(1 << 20), ReadStep::MOST);
+    steps.saw(8, 8 * 100);
+    assert_eq!(steps.next(1 << 20), ReadStep::MOST);
+
+    // Entries that take no budget (blanks, trims) take a full step too.
+    steps.saw(8, 0);
+    assert_eq!(steps.next(1 << 20), ReadStep::MOST);
+}
+
+/// Append one entry of one record of `size` bytes at `index`.
+async fn put_sized(store: &FrameStore, index: u64, size: usize) {
+    let record = AppendRecord {
+        payload: bytes::Bytes::from(vec![7u8; size]),
+        timestamp_micros: 0,
+        mark: RecordMark::None,
+        publisher: None,
+        headers: None,
+    };
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(Index::new(index), vec![record], writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some());
+}
+
+/// **A catch-up page of large entries then small ones takes few steps.** The
+/// step follows the last entries read, so the small entries after eight
+/// 512 KiB ones are read 64 at a time, not one at a time until a running
+/// average catches up. Each step is a `read_held` under the log's read lock.
+#[tokio::test]
+async fn a_page_of_large_then_small_entries_takes_few_steps() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    for index in 0..8 {
+        put_sized(&store, index, 512 * 1024).await;
+    }
+    for index in 8..808 {
+        put_sized(&store, index, 100).await;
+    }
+    let budget = 8 * 512 * 1024 + 64 * 1024;
+
+    STEPS_TAKEN.with(|taken| taken.set(0));
+    let entries = store
+        .inner
+        .read_entries(Index::new(0), budget)
+        .expect("read");
+    let steps = STEPS_TAKEN.with(|taken| taken.get());
+
+    // The 64 KiB left holds 655 small entries, and the read stops past them.
+    assert_eq!(entries.len(), 8 + 656);
+    let indexes: Vec<u64> = entries.iter().map(|(index, _)| index.get()).collect();
+    assert_eq!(indexes, (0..8 + 656).collect::<Vec<u64>>());
+    assert!(steps <= 14, "{steps} steps for one page");
+}
+
+/// **Entries that hold no record take no budget** and are read in full steps:
+/// a page over blanks and trims still returns the records between them.
+#[tokio::test]
+async fn a_page_over_entries_without_records_is_read_in_full_steps() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 1).await;
+    for index in 1..200 {
+        write(&store, index, &[RecordMark::Trim { floor: 0 }]).await;
+    }
+    put(&store, 200, 1).await;
+
+    STEPS_TAKEN.with(|taken| taken.set(0));
+    let (records, _) = store
+        .inner
+        .read_records(
+            ReadRange {
+                start: 0,
+                max_bytes: 1 << 20,
+            },
+            TrimRecords::Skip,
+        )
+        .expect("read");
+    let steps = STEPS_TAKEN.with(|taken| taken.get());
+    assert_eq!(records.len(), 2, "{:?}", offsets(&records));
+    assert!(steps <= 6, "{steps} steps over 200 entries");
 }
 
 /// **Pages over batch entries return every record once, in order**, with a

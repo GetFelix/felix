@@ -159,6 +159,14 @@ pub enum CorruptionKind {
     FrameKind {
         found: u32,
     },
+    /// A frame whose header verifies and names the retired piece kind
+    /// (code 9), at Raft `index`. Earlier 0.8 previews wrote a batch that
+    /// way; this build cannot apply it, so the log is refused and never
+    /// repaired past it. See `docs/raft-batch-entries-design.md`, "Logs that
+    /// hold pieces".
+    RetiredPiece {
+        index: u64,
+    },
     /// The file ends inside the header a frame's kind bits ask for, with at
     /// least a whole smallest frame left. The kind bits are not verified, so
     /// this is a torn write or a rotted kind on a whole frame.
@@ -307,6 +315,10 @@ impl fmt::Display for CorruptionKind {
             CorruptionKind::FrameKind { found } => {
                 write!(f, "unknown batch frame kind in {found:#010x}")
             }
+            CorruptionKind::RetiredPiece { index } => write!(
+                f,
+                "entry {index} is a batch piece written by a build before batch entries; this build cannot read it, so this copy or cluster must start again on empty directories"
+            ),
             CorruptionKind::FrameHeaderCut { needed, available } => write!(
                 f,
                 "file ends inside a batch frame header: its unverified kind asks for {needed} bytes, {available} remain"

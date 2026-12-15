@@ -83,7 +83,7 @@ pub use dir_lock::RootLock;
 pub(crate) use head::frames::FrameHead;
 #[cfg(feature = "raft")]
 pub(crate) use producers::frames::FrameProducers;
-pub use producers::{ForgottenCuts, ProducerSequence, UnfinishedBatch};
+pub use producers::{ForgottenProducers, ProducerSequence, StateRefused};
 #[cfg(feature = "raft")]
 pub(crate) use producers::{forgotten_file_name, snapshot_file_name as producers_file_name};
 pub use provider::DiskLogProvider;
@@ -484,30 +484,19 @@ impl DiskLog {
         self.inner.producers.lock().classify(producer_id, sequence)
     }
 
-    /// `producer_id`'s batch `sequence` if this log holds part of it and
-    /// not all: its writer stopped partway. [`Self::producer_sequence`] does
-    /// not count a batch another record has cut, so a writer that finishes
-    /// one asks this first. See [`UnfinishedBatch`].
-    pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
-        self.inner
-            .producers
-            .lock()
-            .unfinished(producer_id, sequence)
-    }
-
-    /// The cut batches a copy of this log that starts at `base` has to
-    /// refuse by name: the ones a purge to `base` would forget, and the ones
-    /// this log carries already. A copy that takes them in with
-    /// [`Self::remember_forgotten_cuts`] answers a re-send the way a copy
+    /// The producers a copy of this log that starts at `base` has to refuse
+    /// by name: the ones a purge to `base` would forget, and the ones this
+    /// log carries already. A copy that takes them in with
+    /// [`Self::remember_forgotten_producers`] answers a re-send the way a copy
     /// that holds the records would. Read from the committed records below
     /// `base` and what earlier purges and installs carried, never from what
     /// this copy alone saw, so every copy hands on the same.
     ///
     /// Reads the log from its base, a chunk at a time, letting appends in
     /// between chunks.
-    pub async fn forgotten_cuts_from(&self, base: Offset) -> Result<ForgottenCuts> {
+    pub async fn forgotten_producers_from(&self, base: Offset) -> Result<ForgottenProducers> {
         if !self.inner.config.raft_log {
-            return Ok(ForgottenCuts::default());
+            return Ok(ForgottenProducers::default());
         }
         let inner = Arc::clone(&self.inner);
         felix_common::blocking::spawn(move || {
@@ -550,14 +539,17 @@ impl DiskLog {
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
     }
 
-    /// Take in the cut batches a snapshot at `base` carries, saved to
+    /// Take in the producers a snapshot at `base` carries, saved to
     /// `producers.forgotten` before this returns, ahead of the reset to
     /// `base`. Their re-send is refused as if this log had purged them. A
-    /// producer's higher sequence wins. The reset to `base` then drops the
-    /// unfinished batches this log held below it: the snapshot speaks for
-    /// those records. Only a Raft log keeps cut batches, so any other log
-    /// takes nothing.
-    pub async fn remember_forgotten_cuts(&self, base: Offset, cuts: ForgottenCuts) -> Result<()> {
+    /// producer's higher sequence wins. The reset to `base` then forgets
+    /// nothing else this log held below it: the snapshot speaks for those
+    /// records. Only a Raft log takes them.
+    pub async fn remember_forgotten_producers(
+        &self,
+        base: Offset,
+        carried: ForgottenProducers,
+    ) -> Result<()> {
         if !self.inner.config.raft_log {
             return Ok(());
         }
@@ -568,7 +560,7 @@ impl DiskLog {
             let segments = inner.segments.read();
             segments.check_open()?;
             let mut producers = inner.producers.lock();
-            producers.install(base, cuts);
+            producers.install(base, carried);
             inner.store_forgotten(&producers)
         })
         .await

@@ -8,10 +8,10 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    CarriedFrom, ForgottenCuts, ProducerState, SavedForgotten, load_forgotten, marked_digest,
+    CarriedFrom, ForgottenProducers, ProducerState, SavedForgotten, load_forgotten, marked_digest,
     store_forgotten,
 };
-use crate::log::{AppendRecord, BatchPiece, LogRecord, Offset, ProducerBatch, RecordMark};
+use crate::log::{AppendRecord, LogRecord, Offset, ProducerBatch, RecordMark};
 use crate::segment::frame::packed_payloads;
 
 pub(crate) struct FrameProducers {
@@ -33,7 +33,7 @@ impl FrameProducers {
     ) -> crate::Result<Self> {
         let saved = load_forgotten(dir)?;
         let mut state = ProducerState {
-            keeps_cuts: true,
+            raft: true,
             ..ProducerState::default()
         };
         state.restore(saved.clone());
@@ -85,7 +85,8 @@ impl FrameProducers {
     /// entry's base offset in `offsets`. An unmarked record is skipped
     /// unless a batch is open, as a record log skips it. A producer's batch
     /// entry is observed as the records a read of its frame returns: the
-    /// batch's opening record and its pieces, at consecutive offsets.
+    /// batch's opening record and the records that continue it, at
+    /// consecutive offsets.
     pub(crate) fn observe(
         &mut self,
         offsets: impl IntoIterator<Item = Offset>,
@@ -113,12 +114,7 @@ impl FrameProducers {
                             len: batch.count,
                         })
                     } else {
-                        RecordMark::Piece(BatchPiece {
-                            producer_id: batch.producer_id,
-                            sequence: batch.sequence,
-                            position,
-                            len: batch.count,
-                        })
+                        RecordMark::Continues
                     };
                     let digest = next_digest();
                     self.state
@@ -160,14 +156,18 @@ impl FrameProducers {
         self.save_current()
     }
 
-    /// Take in the cut batches a snapshot at `base` carries, ahead of the
+    /// Take in the producers a snapshot at `base` carries, ahead of the
     /// reset to `base`.
-    pub(crate) fn install(&mut self, base: Offset, cuts: ForgottenCuts) -> crate::Result<()> {
-        self.state.install(base, cuts);
+    pub(crate) fn install(
+        &mut self,
+        base: Offset,
+        carried: ForgottenProducers,
+    ) -> crate::Result<()> {
+        self.state.install(base, carried);
         self.save_current()
     }
 
-    /// Where [`crate::DiskLog::forgotten_cuts_from`]'s read starts from.
+    /// Where [`crate::DiskLog::forgotten_producers_from`]'s read starts from.
     pub(crate) fn carried_from(&self) -> CarriedFrom {
         CarriedFrom::new(self.state.carried())
     }

@@ -6,8 +6,8 @@
 //!
 //! All of it is kept in memory. A member starts from the snapshot in the
 //! group's [`SnapshotStore`] and openraft applies the log above it again.
-//! A stream shard's snapshot holds no records, only the cut batches its log
-//! refuses by name and the group table as of its last entry
+//! A stream shard's snapshot holds no records, only the producers its log
+//! forgot, which it refuses by name, and the group table as of its last entry
 //! ([`StreamSnapshot`]); a cache shard's is its projection as of the
 //! snapshot's last entry.
 
@@ -35,9 +35,9 @@ use tokio::sync::{Semaphore, watch};
 
 use super::cache::{CacheCommand, CacheState, CacheWatch, Cut};
 use super::codec::{ShardCodec, StoredMembership, invalid};
-use super::commit::{self, Commits, Holds, OpenBatch, Skips};
+use super::commit::{self, Commits, Holds, Skips};
 use super::stream_snapshot::StreamSnapshot;
-use super::types::{CondPlace, ShardTypes};
+use super::types::ShardTypes;
 use crate::ShardKind;
 
 /// A cache group's projection, shared by its state machine, which writes
@@ -188,8 +188,7 @@ impl Machine {
                 .unwrap_or(snapshot_rule),
             _ => snapshot_rule,
         };
-        let commits = Commits::resumed(applied, end, switched)
-            .in_batch(open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), end).await?);
+        let commits = Commits::resumed(applied, end, switched);
         let (published, watched) = watch::channel(commits.clone());
         let applied = Queue::new();
         let waiters = applied.waiters();
@@ -322,63 +321,6 @@ fn rule_after(log: &FrameStore, snapshots: &SnapshotStore, index: Option<u64>) -
             log.label()
         ))),
     }
-}
-
-/// The conditional batch a stream shard's log holds the applied entries
-/// inside, read back from the log the way a disk read resolves it. `end`
-/// is the offset after the last applied entry. Apply keeps it in memory, so
-/// only a member that resumes there asks. `None` when the log no longer
-/// holds the entries (a purge or an install dropped them): its reads then
-/// see the rest of the batch the same way.
-async fn open_batch(log: Option<&FrameStore>, end: u64) -> io::Result<Option<OpenBatch>> {
-    use felix_storage::log::{AppendOnlyLog, ReadRange, RecordMark, conditional};
-    // The last record below `end`.
-    let (Some(log), Some(at)) = (log, end.checked_sub(1)) else {
-        return Ok(None);
-    };
-    let last = log
-        .read_range_with_trims(ReadRange {
-            start: at.max(log.base_offset()),
-            max_bytes: 1,
-        })
-        .await
-        .map_err(io::Error::other)?;
-    let Some(RecordMark::CondPiece(piece)) = last
-        .first()
-        .filter(|record| record.offset == at)
-        .map(|record| record.mark)
-    else {
-        return Ok(None);
-    };
-    let from = at
-        .saturating_sub(u64::from(piece.position))
-        .max(log.base_offset());
-    let mut records = Vec::new();
-    let mut next = from;
-    while next < end {
-        let page = log
-            .read_range_with_trims(ReadRange {
-                start: next,
-                max_bytes: 1 << 20,
-            })
-            .await
-            .map_err(io::Error::other)?;
-        let Some(last) = page.last() else { break };
-        next = last.offset + 1;
-        records.extend(page.into_iter().filter(|record| record.offset < end));
-    }
-    let resolved = conditional::resolve(records, end, end);
-    let (Some(first), Some(last)) = (resolved.pending.first(), resolved.pending.last()) else {
-        return Ok(None);
-    };
-    Ok(match last.mark {
-        RecordMark::CondPiece(piece) => Some(OpenBatch {
-            first: first.offset,
-            next: piece.position + 1,
-            len: piece.len,
-        }),
-        _ => None,
-    })
 }
 
 /// A state machine as [`Machine::open`] opened it, and what the member's
@@ -753,8 +695,8 @@ async fn fold_through(
                 log.label()
             ))
         })?;
-    let cuts = log
-        .forgotten_cuts_from(end)
+    let forgotten = log
+        .forgotten_producers_from(end)
         .await
         .map_err(io::Error::other)?;
     let purge = log
@@ -766,7 +708,7 @@ async fn fold_through(
             headers: trim.headers,
         });
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups: groups.table().clone(),
         purge,
         next_offset: carried_end(carry_offsets, switched, Some(gap_end.index.get()), end)?,
@@ -952,8 +894,8 @@ impl Builder {
         // A panic or JoinError in the encode fails the build, which stops
         // the member. A cache member whose parse fails in `Group::dispatch`
         // refuses the snapshot and keeps running. A stream member parses
-        // in `install_snapshot` and stops: without the refusals it would
-        // write a cut batch again.
+        // in `install_snapshot` and stops: without the forgotten producers it
+        // would accept a re-send it had refused.
         let data = match (self.cut.take(), &self.log) {
             (Some(cut), _) => cpu(move || cut.snapshot()).await?,
             (None, Some(log)) => {
@@ -1090,15 +1032,15 @@ impl Builder {
                 }
             }
         };
-        let cuts = log
-            .forgotten_cuts_from(end)
+        let forgotten = log
+            .forgotten_producers_from(end)
             .await
             .map_err(io::Error::other)?;
         let trim = log
             .head_trim()
             .ok_or_else(|| io::Error::other("the floor a purge snapshot carries is gone"))?;
         let data = StreamSnapshot {
-            cuts,
+            forgotten,
             groups: groups.table().clone(),
             purge: Some(CarriedFloor {
                 offset: trim.offset,
@@ -1123,8 +1065,8 @@ impl Builder {
     }
 }
 
-/// A stream shard's snapshot data: the cut batches a member whose log starts
-/// right after the snapshot's last entry has to refuse by name, and
+/// A stream shard's snapshot data: the forgotten producers a member whose log
+/// starts right after the snapshot's last entry has to refuse by name, and
 /// `groups`, the group table folded up to that entry. A member that
 /// installs the snapshot holds no record below it, so the batches the log
 /// forgot, or would forget once purged there, and the group writes below
@@ -1144,8 +1086,8 @@ async fn stream_data(
     switched: bool,
     groups: GroupTable,
 ) -> io::Result<Bytes> {
-    let cuts = log
-        .forgotten_cuts_from(base)
+    let forgotten = log
+        .forgotten_producers_from(base)
         .await
         .map_err(io::Error::other)?;
     // Only a member that keeps a carried floor names one, and then the
@@ -1159,7 +1101,7 @@ async fn stream_data(
             headers: trim.headers,
         });
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups,
         purge,
         next_offset,
@@ -1371,10 +1313,9 @@ impl Machine {
             let holds = match &entry.payload {
                 EntryPayload::Normal(command) if command.offset_rule => Holds::Marker,
                 EntryPayload::Normal(command) if command.holds_record_at(base) => {
-                    match command.cond {
-                        Some(CondPlace { position, len }) => Holds::Piece { position, len },
-                        None if command.packed > 1 => Holds::Records(command.packed),
-                        None => Holds::Record,
+                    match command.packed {
+                        packed if packed > 1 => Holds::Records(packed),
+                        _ => Holds::Record,
                     }
                 }
                 _ => Holds::Nothing,
@@ -1511,7 +1452,7 @@ impl Machine {
             (
                 Some(log),
                 Some(StreamSnapshot {
-                    cuts,
+                    forgotten,
                     groups,
                     purge,
                     next_offset,
@@ -1526,7 +1467,7 @@ impl Machine {
                 // there would lower the floor of a member installing it.
                 if rewrite {
                     data = StreamSnapshot {
-                        cuts: cuts.clone(),
+                        forgotten: forgotten.clone(),
                         groups: groups.clone(),
                         purge: log.carried_floor(),
                         next_offset,
@@ -1547,7 +1488,7 @@ impl Machine {
                 };
                 installed_end = Some(base);
                 installed_rule = switched;
-                log.remember_forgotten_cuts(base, cuts)
+                log.remember_forgotten_producers(base, forgotten)
                     .await
                     .map_err(io::Error::other)?;
                 Some(groups)
@@ -1577,7 +1518,7 @@ impl Machine {
         // Only the snapshot's last entry is known by term now.
         let applied = meta.last_log_id.as_ref().map(point);
         // A stream snapshot's end is the one it carries, as the forgotten
-        // cuts' base above is. A cache shard's offsets are its indexes.
+        // producers' base above is. A cache shard's offsets are its indexes.
         let end = match (installed_end, applied) {
             (Some(end), _) => end,
             (None, None) => 0,
@@ -1594,8 +1535,7 @@ impl Machine {
         // By index: past the marker, entries that hold no record take no
         // offset, so a snapshot can be ahead at the same end.
         if applied.map(|at| at.index) > self.commits.applied().map(|at| at.index) {
-            let batch = open_batch(self.log.as_ref(), end).await?;
-            self.commits = Commits::resumed(applied, end, installed_rule).in_batch(batch);
+            self.commits = Commits::resumed(applied, end, installed_rule);
             self.quiet = 0..0;
             if self.publish() {
                 self.wake();

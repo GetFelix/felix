@@ -47,7 +47,6 @@ FelixRaftWrittenJointFailover  measuring in dispatch 44384289786
 FelixRaftWrittenReformReplaced  past a pull request's time, never run to the end; re-form bounds in #2729
 FelixRaftWrittenReformReplacedFull  past a pull request's time, never run to the end; re-form bounds in #2729
 FelixRaftWrittenTerms  measuring in dispatch 44384289786
-FelixRaftCondBatchThreeTerms  measuring by dispatch, run id in the lane's PR
 FelixRaftPipelineCrash  did not finish in five hours on a CI runner, no violation at 460M distinct (dispatch 46999748059); PipelineCrashSmall and its twin are what CI checks
 FelixRaftReformBatchKeptTwoReforms  past three hours on a CI runner, no violation at 196M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptTwoReformsNoEarlier  past three hours on a CI runner, no violation at 123M distinct (dispatch 46104122614)
@@ -61,10 +60,12 @@ FelixRaftPlacementSameIdGhostRetiredOnly  three-term scope of RetiredOnlyTwoTerm
 FelixRaftPlacementSameIdGhost  unfinished at seven hours on a 4-worker box (97.2M distinct, 12.8M queued, no violation; CI run 47456588769 reached 65.8M); needs a longer run
 FelixRaftPlacementSameIdGhostUnrecorded  unfinished at seven hours on a 4-worker box (144M distinct, 65.8M queued, no violation; CI run 47456588769 reached 86M); needs a longer run
 FelixRaftMarkerCrash  did not finish in 3 h on 16 cores (188M distinct, 48M queued, no violation, #3697): two terms, a crash and a snapshot with the offset switch
-FelixRaftCondMarkerBatchPrecondition  runs past a CI runner's six hours (run 48152631771); passes in 4 h 41 min on a 16-core box (14.9M distinct, #3697)
 FelixRaftReformMarkerKeptTwoTerms  past two hours on a CI runner, no violation at 132M distinct, depth 22 (dispatch 49043915072)
 FelixRaftReformMarkerKeptFull  runs past a CI runner's six hours, no violation at 385M distinct, depth 19 (dispatch 49021780461, as MarkerKept)
 FelixRaftReformMarkerKeptThree  runs past a CI runner's six hours, no violation at 283M distinct, depth 26 (dispatch 49021780461)
+FelixRaftCondWholeBatch  no result in a CI runner's three hours (2.0M distinct, 738k queued, run 49156029661); run it on a build box
+FelixRaftCondWholeBatchPrecondition  no result in a CI runner's three hours (3.4M distinct, 920k queued, run 49156029661); run it on a build box
+FelixRaftCondWholeBatchPreconditionThreeTerms  no result in a CI runner's three hours (4.6M distinct, 1.2M queued, run 49156029661); run it on a build box
 FelixRaftHorizon  runs past the 60 min job limit (85M distinct at depth 21, no violation, dispatch 49165144454); FelixRaftHorizonSmall is its twin with no client write
 FelixRaftHorizonClean  runs past the 60 min job limit (85M distinct at depth 20, no violation, dispatch 49165144454); FelixRaftHorizonCleanSmall is its twin with no client write
 FelixRaftHorizonMixed  runs past the 60 min job limit (56M distinct at depth 20, no violation, dispatch 49165144454); FelixRaftHorizonMixedSmall is its twin with no client write
@@ -72,4 +73,3 @@ FelixRaftHorizonSlack  runs past the 60 min job limit (76M distinct at depth 18,
 FelixRaftPledgeHorizon  runs past the 60 min job limit (47M distinct at depth 17, no violation, dispatch 49175278331); FelixRaftPledgeHorizonSmall is its bounded twin
 FelixRaftHorizonLong  three terms of FelixRaftHorizon; no violation in 60 min at 172M distinct, depth 21, unfinished (dispatch 49387248722)
 FelixRaftHorizonSlackLong  pass twin of IndexOnly (K=1, three terms, one write, PassView); no violation in 60 min at 165M distinct, depth 19, unfinished (dispatch 49387248722)
-FelixRaftCondWholeBatch  no violation after two hours on a CI runner (1.39M distinct, 530k queued and growing, run 49135603605); its piece twin CondMarkerBatch takes 172 minutes

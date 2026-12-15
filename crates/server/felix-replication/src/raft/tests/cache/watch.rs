@@ -220,7 +220,6 @@ async fn a_watch_joins_at_the_applied_edge_and_loses_no_write() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let raft = group.raft().clone();
     let writing = tokio::spawn(async move { raft.client_write(pending).await.expect("write") });

@@ -154,14 +154,7 @@ impl<S: StagingStore> Staging<S> {
             }
             // One record per entry, at the offset the entries before it
             // end at, as the writer derives it.
-            let (record, generation) = record_from_entry::<C, K>(
-                codec,
-                entry,
-                offset,
-                now,
-                // A voter sends stored outcomes, which decide nothing again.
-                &mut || Ok(None),
-            )?;
+            let (record, generation) = record_from_entry::<C, K>(codec, entry, offset, now)?;
             offset = self
                 .log
                 .offset_after_record(Index::new(index), offset, &record, switched)?;

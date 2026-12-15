@@ -26,8 +26,8 @@ use crate::segment::frame::reader::FrameReader;
 use crate::segment::frame::scan::{FrameScan, scan_frames};
 use crate::segment::frame::writer::{BlankSegment, FrameWriter};
 use crate::segment::frame::{
-    FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameSegmentHeader, PieceTag,
-    WriteFrame, parse_provisional_file_name, provisional_file_name,
+    FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameSegmentHeader, WriteFrame,
+    parse_provisional_file_name, provisional_file_name,
 };
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -1737,44 +1737,9 @@ impl FrameLog {
     /// start before `offset`; [`Frame::records_from`] gives its records from
     /// there. Entries that hold no record and entries at or below the
     /// purged id are passed over.
-    ///
-    /// A conditional batch stored as pieces is returned only whole: a read
-    /// that starts inside one goes back to its first piece, one that ends
-    /// inside one reads on until its last piece, a batch a leader change cut
-    /// short is never returned, and one whose last piece is not yet in the
-    /// log is held back.
     pub fn read_from_offset(&self, offset: Offset, max_bytes: u64) -> Result<Vec<Frame>> {
         self.check_usable()?;
-        let mut raw = self.read_raw(offset, max_bytes)?;
-        if let Some(first) = raw.first()
-            && let Some(piece) = conditional_piece(first)
-            && piece.position > 0
-        {
-            // Pieces sit at consecutive indexes and take one offset each.
-            let batch_index = first.index.saturating_back(u64::from(piece.position));
-            if batch_index < self.first_index() {
-                // The batch's first pieces were purged, so it can never be
-                // read whole. Its offsets are gone like any purged ones.
-                return Err(StorageError::Trimmed {
-                    requested: offset,
-                    oldest: first.base_offset + u64::from(piece.len - piece.position),
-                    trim_headers: None,
-                });
-            }
-            let start = first.base_offset.saturating_sub(u64::from(piece.position));
-            raw = self.read_raw(start, max_bytes)?;
-        }
-        // A page that ends inside a batch reads the rest of that batch only,
-        // so a read returns at most `max_bytes` and one batch more.
-        if let Some(last) = raw.last()
-            && let Some(piece) = conditional_piece(last)
-            && piece.position + 1 < piece.len
-        {
-            let rest = u64::from(piece.len - 1 - piece.position);
-            let more = self.read_range(last.index.next(), last.index.next().forward(rest))?;
-            raw.extend(more.into_iter().filter(|frame| frame.count() > 0));
-        }
-        let mut frames = whole_batches(raw);
+        let mut frames = self.read_raw(offset, max_bytes)?;
         frames.retain(|frame| frame.end_offset().is_none_or(|end| end > offset));
         Ok(frames)
     }
@@ -1866,43 +1831,6 @@ fn sealed_from(writer: &FrameWriter) -> Sealed {
         end: writer.size_bytes(),
         next_index: writer.next_index(),
     }
-}
-
-/// The piece tag of a conditional batch's record.
-fn conditional_piece(frame: &Frame) -> Option<PieceTag> {
-    match frame.kind {
-        FrameKind::Piece(piece) if piece.conditional() => Some(piece),
-        _ => None,
-    }
-}
-
-/// `frames` with every conditional batch that is not whole taken out: one
-/// cut short by a leader change, and one still waiting for its last piece.
-/// A batch's pieces are at consecutive indexes, in order, with one length.
-fn whole_batches(frames: Vec<Frame>) -> Vec<Frame> {
-    let mut whole = Vec::with_capacity(frames.len());
-    let mut pending: Vec<Frame> = Vec::new();
-    for frame in frames {
-        let Some(piece) = conditional_piece(&frame) else {
-            pending.clear();
-            whole.push(frame);
-            continue;
-        };
-        let follows = pending.last().is_none_or(|before| {
-            before.index.next() == frame.index
-                && conditional_piece(before).is_some_and(|b| b.len == piece.len)
-        });
-        if !follows || piece.position as usize != pending.len() {
-            pending.clear();
-        }
-        if piece.position as usize == pending.len() {
-            pending.push(frame);
-            if piece.position + 1 == piece.len {
-                whole.append(&mut pending);
-            }
-        }
-    }
-    whole
 }
 
 /// Whether the segment at `first` was created but its header never reached

@@ -93,7 +93,6 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_membership(log_id(2, 7), membership()),
@@ -107,8 +106,6 @@ fn every_request() -> Vec<RaftRequest> {
                 producer: Some(ProducerMark {
                     producer_id: 0xA1B2_C3D4_E5F6_0718,
                     sequence: 41,
-                    position: 0,
-                    len: 1,
                 }),
                 expected: None,
                 trim: None,
@@ -117,7 +114,6 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_normal(
@@ -126,12 +122,10 @@ fn every_request() -> Vec<RaftRequest> {
                 offset_rule: false,
                 packed: 0,
                 timestamp_micros: 101,
-                payload: Bytes::from_static(b"a piece of a batch"),
+                payload: Bytes::from_static(b"a Kafka producer's record"),
                 producer: Some(ProducerMark {
                     producer_id: 0xA1B2_C3D4_E5F6_0718,
                     sequence: 42,
-                    position: 2,
-                    len: 5,
                 }),
                 expected: None,
                 trim: None,
@@ -140,7 +134,6 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_normal(
@@ -158,7 +151,6 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_normal(
@@ -176,7 +168,6 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             },
         ),
     ];
@@ -593,9 +584,8 @@ fn a_layout_3_body_is_refused_by_layout() {
     assert!(refused.to_string().contains("layout 3"), "{refused}");
 }
 
-/// Layout 4 is what a build without the piece entry writes. It would refuse
-/// a piece by its tag in the middle of an append, so it is refused by layout
-/// first.
+/// Layout 4 is what a build without the piece entry writes. It is refused
+/// by layout, so a body from it is never read in part.
 #[test]
 fn a_layout_4_body_is_refused_by_layout() {
     let bytes = encode_request(&every_request()[2]).expect("encode");
@@ -630,7 +620,6 @@ fn a_conditional_entry_is_refused_by_its_tag_on_an_older_build() {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             },
         )],
         leader_commit: None,
@@ -641,7 +630,7 @@ fn a_conditional_entry_is_refused_by_its_tag_on_an_older_build() {
     // record.
     let at = bytes.len() - payload.len() - 4 - 8 - 8 - 1;
     assert_eq!(bytes[at], ENTRY_CONDITIONAL);
-    const { assert!(ENTRY_CONDITIONAL > ENTRY_PIECE) };
+    const { assert!(ENTRY_CONDITIONAL > RETIRED_PIECE) };
     // An older build takes 5 the way this one takes any tag it lacks.
     let mut unknown = BytesMut::from(&bytes[..]);
     unknown[at] = ENTRY_BATCH + 1;
@@ -670,7 +659,6 @@ fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -700,8 +688,6 @@ fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
     let producer = ProducerMark {
         producer_id: 1,
         sequence: 1,
-        position: 0,
-        len: 1,
     };
     for command in [trim(Some(11), None), trim(None, Some(producer))] {
         encode_request(&append(command)).expect_err("not sent");
@@ -728,7 +714,6 @@ fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
         publisher,
         headers: None,
         written: None,
-        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -760,8 +745,6 @@ fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     let producer = ProducerMark {
         producer_id: 1,
         sequence: 1,
-        position: 0,
-        len: 1,
     };
     for command in [
         commit(Some(12), None, None),
@@ -791,7 +774,6 @@ fn a_group_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -845,8 +827,6 @@ fn a_group_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     let producer = ProducerMark {
         producer_id: 1,
         sequence: 1,
-        position: 0,
-        len: 1,
     };
     let refusals: [fn(&mut Command, ProducerMark); 6] = [
         |c, _| c.commit = true,
@@ -885,7 +865,6 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
         publisher,
         headers: headers.map(Box::new),
         written: None,
-        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -895,11 +874,9 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
             leader_commit: None,
         }))
     };
-    let piece = ProducerMark {
+    let sequenced = ProducerMark {
         producer_id: 9,
         sequence: 3,
-        position: 1,
-        len: 2,
     };
     let attributes = [
         (Some(publisher.clone()), None),
@@ -907,7 +884,7 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
         (Some(publisher.clone()), Some(headers.clone())),
     ];
     for (who, what) in attributes {
-        for (producer, expected) in [(None, None), (Some(piece), None), (None, Some(10))] {
+        for (producer, expected) in [(None, None), (Some(sequenced), None), (None, Some(10))] {
             let written = record(producer, expected, who.clone(), what.clone());
             let bytes = encode_request(&append(written.clone())).expect("encode");
             assert_eq!(bytes[0], 7, "the layout is unchanged");
@@ -933,7 +910,7 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
                 - 8
                 - 1
                 - match (producer, expected) {
-                    (Some(_), _) => 24,
+                    (Some(_), _) => 16,
                     (_, Some(_)) => 8,
                     _ => 0,
                 };
@@ -967,6 +944,13 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
         nested[inner] = tag;
         let refused = decode_request(nested.freeze()).expect_err("refused");
         assert!(refused.to_string().contains("not a record"), "{refused}");
+    }
+    // A retired piece tag inside the wrapper is refused as a piece too.
+    for tag in [RETIRED_PIECE, RETIRED_COND_PIECE] {
+        let mut nested = BytesMut::from(&bytes[..]);
+        nested[inner] = tag;
+        let refused = decode_request(nested.freeze()).expect_err("refused");
+        assert!(refused.to_string().contains("piece entry"), "{refused}");
     }
     let mut trim = record(None, None, Some(publisher), None);
     trim.trim = Some(7);
@@ -1035,7 +1019,6 @@ fn a_large_append_is_cut_to_fit_a_frame() {
                     publisher: None,
                     headers: None,
                     written: None,
-                    cond: None,
                 },
             )
         })
@@ -1090,7 +1073,6 @@ fn an_append_is_cut_to_what_crosses_a_gigabit_link_in_time() {
                     publisher: None,
                     headers: None,
                     written: None,
-                    cond: None,
                 },
             )
         })
@@ -1178,10 +1160,12 @@ fn a_membership_entry_with_no_voters_is_refused() {
     assert!(refused.to_string().contains("no voters"), "{refused}");
 }
 
-/// Tag 4 was a record continuing a batch of several. Nothing sends one, and
-/// read as a plain record it would lose its producer.
+/// **Tags 4 and 10 were piece entries, one record of a batch of several
+/// each.** No leader sends one any more, and a follower that stored one as
+/// a plain record would show part of a batch as all of it, or lose its
+/// producer. So either tag is refused by name, never read as a record.
 #[test]
-fn an_entry_that_continues_a_batch_is_refused() {
+fn a_piece_entry_from_an_older_leader_is_refused() {
     let record = Command {
         offset_rule: false,
         packed: 0,
@@ -1195,7 +1179,6 @@ fn an_entry_that_continues_a_batch_is_refused() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let written = request(Request::Append(AppendEntriesRequest {
         vote: vote(2, true),
@@ -1203,13 +1186,22 @@ fn an_entry_that_continues_a_batch_is_refused() {
         entries: vec![EntryOf::<ShardTypes>::new_normal(log_id(2, 1), record)],
         leader_commit: None,
     }));
-    let mut bytes = BytesMut::from(&encode_request(&written).expect("encode")[..]);
+    let bytes = BytesMut::from(&encode_request(&written).expect("encode")[..]);
     let payload = bytes.windows(8).position(|at| at == b"a record");
     // The tag, the timestamp and the length come before the payload.
     let tag = payload.expect("the record") - 4 - 8 - 1;
-    assert_eq!(bytes[tag], 1, "not the entry's tag");
-    bytes[tag] = 4;
-    assert!(decode_request(bytes.freeze()).is_err());
+    assert_eq!(bytes[tag], ENTRY_RECORD, "not the entry's tag");
+    for retired in [RETIRED_PIECE, RETIRED_COND_PIECE] {
+        let mut piece = bytes.clone();
+        piece[tag] = retired;
+        let refused = decode_request(piece.freeze()).expect_err("refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("piece entry from a build before batch entries"),
+            "{refused}"
+        );
+    }
 }
 
 impl RaftRequest {
@@ -1224,65 +1216,6 @@ impl RaftRequest {
             entries: rpc.entries[..n].to_vec(),
             leader_commit: rpc.leader_commit,
         }))
-    }
-}
-
-fn piece_entry(expected: Option<u64>, position: u32, len: u32) -> Request {
-    Request::Append(AppendEntriesRequest {
-        vote: vote(2, true),
-        prev_log_id: None,
-        entries: vec![EntryOf::<ShardTypes>::new_normal(
-            log_id(2, 11),
-            Command {
-                offset_rule: false,
-                packed: 0,
-                timestamp_micros: 103,
-                payload: Bytes::from_static(b"a piece"),
-                producer: None,
-                expected,
-                trim: None,
-                commit: false,
-                group: false,
-                publisher: Some(Bytes::from_static(b"alice")),
-                headers: None,
-                written: None,
-                cond: Some(CondPlace { position, len }),
-            },
-        )],
-        leader_commit: None,
-    })
-}
-
-/// **A conditional piece crosses the wire with its place and, when the
-/// leader sends it before its append, the batch's offset.** A follower
-/// decides the piece's blank from them as the leader did, so a frame that
-/// dropped either would let the two logs differ.
-#[test]
-fn a_conditional_piece_keeps_its_place_and_offset_on_the_wire() {
-    for expected in [Some(10), None] {
-        let sent = request(piece_entry(expected, 1, 3));
-        let bytes = encode_request(&sent).expect("encode");
-        let Request::Append(read) = decode_request(bytes).expect("decode").body else {
-            panic!("not an append");
-        };
-        let Request::Append(sent) = &sent.body else {
-            unreachable!()
-        };
-        assert!(read.entries[0].payload == sent.entries[0].payload);
-    }
-}
-
-/// **A piece no conditional batch has is refused at encode.** The log's
-/// codec would refuse it at the follower's append, holding replication there.
-#[test]
-fn a_piece_of_no_batch_is_refused_on_the_wire() {
-    for (position, len) in [(0, 1), (3, 3), (0, 0)] {
-        let sent = request(piece_entry(Some(10), position, len));
-        let refused = encode_request(&sent).expect_err("refused");
-        assert!(
-            refused.to_string().contains("no conditional batch"),
-            "{refused}"
-        );
     }
 }
 
@@ -1563,7 +1496,7 @@ fn encodings_match_their_golden_digest() {
         &encode_beats(&beats, Duration::from_micros(250)).expect("encode"),
     );
     fnv(&mut hash, &encode_beats_reply(&every_reply()));
-    assert_eq!(hash, 0x9131_abe9_9296_b490, "digest {hash:#018x}");
+    assert_eq!(hash, 0x2adf_199a_34f4_8b4c, "digest {hash:#018x}");
 }
 
 /// **The offset-rule marker is a new tag.** It round-trips as a bare
@@ -1594,7 +1527,7 @@ fn an_offset_rule_marker_is_its_own_tag_and_carries_nothing_else() {
     // The tag, then a zero time and a zero length.
     let at = bytes.len() - 4 - 8 - 1;
     assert_eq!(bytes[at], ENTRY_OFFSET_RULE);
-    const { assert!(ENTRY_OFFSET_RULE == ENTRY_COND_PIECE + 1) };
+    const { assert!(ENTRY_OFFSET_RULE == RETIRED_COND_PIECE + 1) };
     let mut older = BytesMut::from(&bytes[..]);
     older[at] = ENTRY_BATCH + 1;
     let refused = decode_request(older.freeze()).expect_err("refused");
@@ -1634,8 +1567,6 @@ fn batch_entry(count: u32, producer: Option<u64>, expected: Option<u64>) -> Comm
         producer: producer.map(|sequence| crate::raft::types::ProducerMark {
             producer_id: 7,
             sequence,
-            position: 0,
-            len: count,
         }),
         expected,
         trim: None,
@@ -1644,7 +1575,6 @@ fn batch_entry(count: u32, producer: Option<u64>, expected: Option<u64>) -> Comm
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     }
 }
 

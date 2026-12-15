@@ -309,8 +309,6 @@ async fn a_batch_entry_cut_by_a_leader_change_is_lost_whole_and_resent_whole() {
         let producer = idempotent.then_some(Sequenced {
             producer_id: 41,
             sequence: 0,
-            position: 0,
-            len: 3,
             per_record: false,
         });
         let at = led.propose(1).await.end;

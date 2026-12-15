@@ -232,14 +232,14 @@ fn no_temporaries(dir: &Path) -> bool {
     })
 }
 
-/// Save cuts naming `producer`'s batch `sequence` in the log in `dir`, as
-/// an install or a purge leaves them: in no record.
+/// Save a tombstone naming `producer`'s batch `sequence` in the log in
+/// `dir`, as an install or a purge leaves it: in no record.
 async fn forget(dir: &Path, producer: u64, sequence: u64) {
     let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
     let base = log.base_offset();
-    log.remember_forgotten_cuts(
+    log.remember_forgotten_producers(
         base,
-        crate::disk_log::ForgottenCuts::of([(producer, sequence)]),
+        crate::disk_log::ForgottenProducers::of([(producer, sequence)]),
     )
     .await
     .expect("remember");
@@ -251,8 +251,8 @@ async fn forget(dir: &Path, producer: u64, sequence: u64) {
 /// re-send answers come from these. The kept log's floor comes too.
 #[tokio::test]
 async fn a_voter_from_a_kept_copy_carries_its_forgotten_batches_and_floor() {
+    use crate::disk_log::ProducerSequence;
     use crate::disk_log::carried_floor::{self, CarriedFloor};
-    use crate::disk_log::{ProducerSequence, UnfinishedBatch};
 
     let kept = tempfile::tempdir().expect("kept");
     log_of(kept.path(), 7).await;
@@ -284,22 +284,21 @@ async fn a_voter_from_a_kept_copy_carries_its_forgotten_batches_and_floor() {
 
     assert_eq!(carried_floor::load(dir.path()).expect("load"), Some(floor));
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    let cuts = log.forgotten_cuts_from(8).await.expect("cuts");
+    let forgotten = log.forgotten_producers_from(8).await.expect("forgotten");
     assert_eq!(
-        cuts.sequence(9),
+        forgotten.sequence(9),
         Some(0),
-        "the kept log's cut is not carried"
+        "the kept log's forgotten producer is not carried"
     );
-    assert_eq!(cuts.sequence(7), None, "the voter's own cut is carried");
     assert_eq!(
-        log.producer_unfinished(9, 0),
-        Some(UnfinishedBatch {
-            first: None,
-            held: 0,
-            len: 0,
-            digest: None,
-        }),
-        "a re-send of the kept log's cut batch is not refused"
+        forgotten.sequence(7),
+        None,
+        "the voter's own forgotten producer is carried"
+    );
+    assert_eq!(
+        log.producer_sequence(9, 0),
+        ProducerSequence::Retired,
+        "a re-send of the kept log's forgotten producer is not refused"
     );
     assert_eq!(log.producer_sequence(7, 5), ProducerSequence::Unknown);
     log.close().await.expect("close");
@@ -334,18 +333,18 @@ async fn a_voter_from_a_kept_copy_drops_its_own_forgotten_batches_and_floor() {
 
     assert_eq!(carried_floor::load(dir.path()).expect("load"), None);
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    let cuts = log.forgotten_cuts_from(8).await.expect("cuts");
+    let forgotten = log.forgotten_producers_from(8).await.expect("forgotten");
     assert!(
-        cuts.is_empty(),
-        "the voter's own cuts are carried: {cuts:?}"
+        forgotten.is_empty(),
+        "the voter's own forgotten producers are carried: {forgotten:?}"
     );
     log.close().await.expect("close");
 }
 
 /// An emptied learner drops its own forgotten batches and floor, as a voter
-/// rebuilt from a kept copy does: a re-send of a batch only its old log cut
-/// is taken alike on both, not refused on the learner alone. Its cuts
-/// arrive with the snapshot it installs.
+/// rebuilt from a kept copy does: a re-send from a producer only its old
+/// log forgot is taken alike on both, not refused on the learner alone. Its
+/// forgotten producers arrive with the snapshot it installs.
 #[tokio::test]
 async fn an_emptied_learner_drops_its_forgotten_batches_and_floor() {
     use crate::disk_log::ProducerSequence;
@@ -390,13 +389,16 @@ async fn an_emptied_learner_drops_its_forgotten_batches_and_floor() {
         assert_eq!(
             log.producer_sequence(7, 5),
             ProducerSequence::Unknown,
-            "the {name} refuses a re-send of its own old cut"
+            "the {name} refuses a re-send its own old log forgot"
         );
-        let cuts = log
-            .forgotten_cuts_from(log.base_offset())
+        let forgotten = log
+            .forgotten_producers_from(log.base_offset())
             .await
-            .expect("cuts");
-        assert!(cuts.is_empty(), "the {name} carries its own cuts: {cuts:?}");
+            .expect("forgotten");
+        assert!(
+            forgotten.is_empty(),
+            "the {name} carries its own forgotten producers: {forgotten:?}"
+        );
         log.close().await.expect("close");
     }
 }

@@ -290,24 +290,7 @@ where
                 Some(rule) => rule,
                 None => shared.append_rule(index)?,
             };
-            // The piece below, for a conditional piece's run: the record
-            // just appended, or for the first entry the log's own.
-            let mut below = || match &batch
-                .records
-                .last()
-                .or(earlier.last().and_then(|b| b.records.last()))
-            {
-                Some(below) => Ok(match below.mark {
-                    RecordMark::CondPiece(piece) => Some(piece),
-                    _ => None,
-                }),
-                None => match index.prev() {
-                    Some(below) => log.cond_piece_at(below).map_err(io::Error::other),
-                    None => Ok(None),
-                },
-            };
-            let (record, generation) =
-                record_from_entry::<C, K>(&shared.codec, &entry, at, now, &mut below)?;
+            let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, at, now)?;
             base = Some(log.offset_after_record(index, at, &record, rule)?);
             switched = Some(rule || record.mark.is_offset_rule());
             let bytes = record_header

@@ -24,10 +24,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use felix_storage::disk_log::{DiskLog, PendingAppend, ProducerSequence, UnfinishedBatch};
+use felix_storage::disk_log::{DiskLog, PendingAppend, ProducerSequence};
 use felix_storage::log::{
     AppendOnlyLog, AppendRecord, AppendResult, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
-    ReadRange, RecordMark, ShardKey, conditional,
+    ReadRange, RecordMark, ShardKey,
 };
 #[cfg(feature = "raft")]
 use felix_storage::raft_log::FrameStore;
@@ -684,12 +684,6 @@ impl StreamLog {
             frames => frames.producer_sequence(producer_id, sequence))
     }
 
-    /// An idempotent producer's batch this log holds part of and not all.
-    pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
-        on_log!(self, log => log.producer_unfinished(producer_id, sequence),
-            frames => frames.producer_unfinished(producer_id, sequence))
-    }
-
     /// The sequence an idempotent producer owes next in this log, or `None`
     /// when the log holds nothing from it.
     pub fn producer_next_sequence(&self, producer_id: u64) -> Option<u64> {
@@ -828,34 +822,12 @@ impl StreamLog {
     /// and a page can be empty below the tail: carry on from
     /// [`ReadPage::next`]. Replication, which must not have gaps, uses
     /// [`Self::read_replicated_from`].
-    ///
-    /// The pieces of a cut conditional batch are gaps too, and a page stops
-    /// before an undecided batch at the tail, with `next` at its first
-    /// piece. The tail is a safe end for that: every client reader also
-    /// stops at its read bound, which never sits inside a batch, so a batch
-    /// below it that looks whole is whole and committed. See
-    /// `log::conditional`.
     pub async fn read_log_from(&self, start: Offset, max_bytes: usize) -> Result<ReadPage> {
         let range = ReadRange { start, max_bytes };
-        let page = match &self.log {
-            Backend::Disk(log) => log.read_range(range.clone()).await,
-            #[cfg(feature = "raft")]
-            Backend::Frames(frames) => frames.read_range(range.clone()).await,
-        }
-        .map_err(read_error)?;
-        // Only a Raft log holds pieces, and only a page with one needs the
-        // rule, which may read past it.
-        if !page
-            .records
-            .iter()
-            .any(|record| matches!(record.mark, RecordMark::CondPiece(_)))
-        {
-            return Ok(page);
-        }
         match &self.log {
-            Backend::Disk(log) => conditional::read_range(log, range, u64::MAX).await,
+            Backend::Disk(log) => log.read_range(range).await,
             #[cfg(feature = "raft")]
-            Backend::Frames(frames) => conditional::read_range(frames, range, u64::MAX).await,
+            Backend::Frames(frames) => frames.read_range(range).await,
         }
         .map_err(read_error)
     }
@@ -880,9 +852,7 @@ impl StreamLog {
 
     /// Just past the last client record below `tail`, stepping back over the
     /// records that are not data the log ends with, but never below
-    /// `floor`. A conditional piece that is not its batch's last is stepped
-    /// over too: what follows it here is not its next piece, so its batch
-    /// is cut, or it ends the log and is undecided.
+    /// `floor`.
     ///
     /// Those records hold offsets no reader is ever handed, so a reader
     /// waiting to reach `tail` itself would wait for an event that never
@@ -893,7 +863,7 @@ impl StreamLog {
         while end > floor {
             let records = self.read_replicated_from(end - 1, 1).await?;
             match records.first() {
-                Some(record) if record.offset == end - 1 && !holds_event(record.mark) => {
+                Some(record) if record.offset == end - 1 && !record.mark.is_data() => {
                     end -= 1;
                 }
                 _ => break,
@@ -948,10 +918,9 @@ impl StreamLog {
     }
 
     /// Whether `offset` is known to hold nothing a consumer group ever hands
-    /// out: a group entry, a generation start, a trim record or a piece of a
-    /// cut batch. False for a data record, and whenever the log cannot say:
-    /// at or past the tail, past a poisoned flush, below the base, or an
-    /// undecided batch. Classified with the same raw read a group poll uses
+    /// out: a group entry, a generation start or a trim record. False for a
+    /// data record, and whenever the log cannot say: at or past the tail,
+    /// past a poisoned flush or below the base. Classified with the same raw read a group poll uses
     /// to skip such offsets, so a settle for one can be refused.
     pub async fn holds_no_client_record(&self, offset: Offset) -> Result<bool> {
         let end = self
@@ -1319,15 +1288,6 @@ pub fn append_time_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
-}
-
-/// Whether a record at the end of a log may be a client record, for
-/// [`StreamLog::event_end`]: data, and not a piece whose batch goes on.
-fn holds_event(mark: RecordMark) -> bool {
-    match mark {
-        RecordMark::CondPiece(piece) => piece.is_last(),
-        mark => mark.is_data(),
-    }
 }
 
 fn read_error(err: felix_storage::StorageError) -> BrokerError {

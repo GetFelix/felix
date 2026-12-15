@@ -8,13 +8,13 @@ use felix_broker::{
 };
 use felix_storage::EphemeralCache;
 use felix_storage::log::Index;
-use felix_storage::log::{AppendOnlyLog, CondPiece, ReadRange, RecordMark};
+use felix_storage::log::{AppendOnlyLog, ReadRange, RecordMark};
 use tokio::sync::oneshot;
 
 use super::super::deliver::{Proposed, settled};
 use super::super::lease;
 use super::super::propose::{Heard, Unacknowledged};
-use super::commit::{Led, led, led_switched, led_with, lost};
+use super::commit::{Led, led, led_batched, led_switched, led_with, lost};
 use super::propose::{cut_after_first, write_each};
 use super::*;
 use crate::engine::{CommitError, Written};
@@ -1278,7 +1278,6 @@ async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let told = write_each(&raft, vec![off], Some(led.term)).await;
     for answer in told {
@@ -1321,7 +1320,6 @@ async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
         publisher: None,
         headers: None,
         written: Some(token),
-        cond: None,
     };
     let before = super::super::codec::backstop_blanks();
     let (to, told) = oneshot::channel();
@@ -1782,7 +1780,8 @@ async fn a_read_is_refused_if_the_shard_closes_while_it_waits_for_the_apply() {
 
 /// **A conditional publish of no record proposes nothing, and one of
 /// several waits for its gate.** No record has no offset to land at, and
-/// several are pieces a member that predates them refuses.
+/// several must be one batch entry, which a member that predates them
+/// refuses.
 #[tokio::test]
 async fn a_conditional_publish_of_other_than_one_record_is_refused() {
     let mut led = led().await;
@@ -1832,15 +1831,19 @@ async fn marks_on_every_member(led: &Led, start: u64, count: usize) -> Vec<Vec<R
 
 /// **A conditional batch of several records is kept whole at its offsets
 /// on every member, or refused whole with nothing appended.** It is one
-/// call, so openraft's precondition admits or refuses all of it. Backs
+/// entry, so openraft's precondition admits or refuses all of it. Backs
 /// `RefusedNeverAppended` and `WholeBatchesOnly`
-/// (`FelixRaftCondBatchPrecondition.cfg`).
+/// (`FelixRaftCondWholeBatchPrecondition.cfg`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conditional_batch_is_kept_whole_or_refused_with_nothing_appended() {
-    let mut led = led().await;
+    let mut led = led_batched().await;
     let (broker, handle) = broker_on(&led.engine).await;
-    broker.allow_raft_conditional_batches_when(|| true);
-    let at = led.committed + 1;
+    broker.allow_raft_batch_entries_when(|| true);
+    let at = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .read_bound();
     let publish_at = |payloads: &[&'static [u8]], expected: u64| {
         let proposed = led
             .engine
@@ -1860,18 +1863,14 @@ async fn a_conditional_batch_is_kept_whole_or_refused_with_nothing_appended() {
     };
     let landed = publish_at(&[b"a", b"b", b"c"], at).await.expect("joined");
     assert_eq!(landed.expect("written").offsets, Some((at, at + 2)));
-    let piece = |position| RecordMark::CondPiece(CondPiece { position, len: 3 });
     for marks in marks_on_every_member(&led, at, 3).await {
-        assert_eq!(marks, [piece(0), piece(1), piece(2)]);
+        assert_eq!(marks, [RecordMark::None; 3]);
     }
 
+    let last = led.status().last_index;
     let refused = publish_at(&[b"x", b"y"], at).await.expect("joined");
     assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 3 }));
-    assert_eq!(
-        led.status().last_index,
-        Some(at + 2),
-        "nothing was appended"
-    );
+    assert_eq!(led.status().last_index, last, "nothing was appended");
     let landed = publish_at(&[b"x", b"y"], at + 3).await.expect("joined");
     assert_eq!(landed.expect("written").offsets, Some((at + 3, at + 4)));
     led.cluster.stop().await;
@@ -2092,16 +2091,15 @@ async fn a_conditional_publish_behind_a_trim_in_flight_lands_at_the_tail() {
 /// nothing reported skipped, and the refusal does not stall the stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_batch_of_three_takes_no_offset() {
-    let mut led = led().await;
+    let mut led = led_batched().await;
     let leader = led.leader.broker.to_string();
     let (broker, handle) = broker_on_log_of(&led, &leader).await;
-    broker.allow_raft_conditional_batches_when(|| true);
+    broker.allow_raft_batch_entries_when(|| true);
     let (mut receiver, _guard) = subscriber(&broker).await;
 
-    let at = led.committed + 1;
     let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
     let outcome = first.await.expect("joined").expect("committed");
-    assert_eq!(outcome.offsets, Some((at, at)));
+    let (at, _) = outcome.offsets.expect("offsets");
     let proposed = led
         .engine
         .shard(&shard(0))

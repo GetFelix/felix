@@ -17,20 +17,15 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 use super::codec::record_from_entry;
 use super::{EntryCodec, LogTypes, generation_of, invalid, log_id, term_of};
 use crate::log::Index;
-use crate::log::{
-    AppendRecord, BatchPiece, CondPiece, EntryBatch, LogRecord, Offset, ProducerBatch, RecordMark,
-};
+use crate::log::{AppendRecord, EntryBatch, LogRecord, Offset, ProducerBatch, RecordMark};
 use crate::segment::frame::{
-    BodyRef, Frame, FrameBody, FrameKind, FrameRecord, FrameRef, PIECE_CONDITIONAL, PieceTag,
-    ProducerTag, RecordRef, pack_records, stamp, unpack_records,
+    BodyRef, Frame, FrameBody, FrameKind, FrameRecord, FrameRef, ProducerTag, RecordRef,
+    pack_records, stamp, unpack_records,
 };
 
-/// The frame that holds `entry` at `base_offset`.
-///
-/// A record of a batch stored as an entry per record (`Opens` of more than
-/// one record, `Piece`, `CondPiece`) goes in a piece frame that keeps its
-/// mark, so a reader still sees a conditional batch only once its last
-/// piece is in. Refused for a mark nothing writes on a Raft log.
+/// The frame that holds `entry` at `base_offset`. Refused for a mark
+/// nothing writes on a Raft log, `Opens` of more than one record included:
+/// a producer's batch of several records is one batch entry.
 pub fn frame_from_entry<C, K>(
     codec: &K,
     entry: &C::Entry,
@@ -44,9 +39,7 @@ where
     K: EntryCodec<C>,
 {
     let (record, generation) =
-        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros, &mut || {
-            Ok(None)
-        })?;
+        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros)?;
     frame_from_record(
         record,
         generation,
@@ -175,36 +168,6 @@ fn kind_of(record: &AppendRecord, index: Index) -> io::Result<(FrameKind, bool)>
             };
             (kind, true)
         }
-        RecordMark::Opens(batch) => {
-            let piece = PieceTag {
-                producer_id: batch.producer_id,
-                sequence: batch.sequence,
-                position: 0,
-                len: batch.len,
-                flags: 0,
-            };
-            (FrameKind::Piece(piece), true)
-        }
-        RecordMark::Piece(at) => {
-            let piece = PieceTag {
-                producer_id: at.producer_id,
-                sequence: at.sequence,
-                position: at.position,
-                len: at.len,
-                flags: 0,
-            };
-            (FrameKind::Piece(piece), true)
-        }
-        RecordMark::CondPiece(at) => {
-            let piece = PieceTag {
-                producer_id: 0,
-                sequence: 0,
-                position: at.position,
-                len: at.len,
-                flags: PIECE_CONDITIONAL,
-            };
-            (FrameKind::Piece(piece), true)
-        }
         mark => {
             return Err(invalid(format!(
                 "entry {index}: a frame has no place for a {mark:?} record"
@@ -278,7 +241,7 @@ pub(crate) fn record_from_frame(frame: Frame) -> io::Result<LogRecord> {
 /// Every record `frame` holds, as [`record_from_frame`] returns one. A
 /// data frame of more than one record is a batch entry: its records take
 /// offsets one after another from the frame's base, and a producer's batch
-/// reads as the opening record and its pieces, as an entry per record does.
+/// reads as its opening record and the records that continue it.
 pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
     let (index, base, generation) = (frame.index, frame.base_offset, frame.generation);
     let switched = frame.switched;
@@ -311,12 +274,7 @@ pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
                     sequence: tag.first_sequence,
                     len,
                 }),
-                Some(tag) => RecordMark::Piece(BatchPiece {
-                    producer_id: tag.producer_id,
-                    sequence: tag.first_sequence,
-                    position,
-                    len,
-                }),
+                Some(_) => RecordMark::Continues,
             };
             Ok(LogRecord {
                 offset: base + u64::from(position),
@@ -378,8 +336,7 @@ fn record_of(
         (FrameKind::OffsetRule, FrameBody::Opaque(payload)) => {
             (RecordMark::OffsetRule, bare(payload))
         }
-        // Only a batch entry writes a data frame of several records: a
-        // batch stored as an entry per record is a frame per record.
+        // Only a batch entry writes a data frame of several records.
         (FrameKind::Data { producer }, FrameBody::Packed { records, bytes }) => {
             return batch_record(producer, &records, bytes, index, offset, generation);
         }
@@ -399,11 +356,6 @@ fn record_of(
                     sequence: producer.first_sequence,
                     len: 1,
                 }),
-                FrameKind::Piece(piece) => mark_of(piece).ok_or_else(|| {
-                    invalid(format!(
-                        "the piece frame at index {index} has no place in its batch: {piece:?}"
-                    ))
-                })?,
                 kind => {
                     return Err(invalid(format!(
                         "the {kind:?} frame at index {index} is not an entry this log writes"
@@ -427,33 +379,6 @@ fn record_of(
         publisher: record.publisher,
         headers: record.headers.map(Box::new),
         generation,
-    })
-}
-
-/// The mark a piece frame was written from. `None` for a place no batch
-/// has.
-pub(crate) fn mark_of(piece: PieceTag) -> Option<RecordMark> {
-    if !piece.well_formed() {
-        return None;
-    }
-    Some(if piece.conditional() {
-        RecordMark::CondPiece(CondPiece {
-            position: piece.position,
-            len: piece.len,
-        })
-    } else if piece.position == 0 {
-        RecordMark::Opens(ProducerBatch {
-            producer_id: piece.producer_id,
-            sequence: piece.sequence,
-            len: piece.len,
-        })
-    } else {
-        RecordMark::Piece(BatchPiece {
-            producer_id: piece.producer_id,
-            sequence: piece.sequence,
-            position: piece.position,
-            len: piece.len,
-        })
     })
 }
 

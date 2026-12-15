@@ -444,7 +444,7 @@ twin that must fail where there is one.
 | Ballot, kept-set, adoption, rename, reissue, report-order and control-plane-down configs (`AdoptedMatchesOpened`, `CpLeaderServes`, `OwnBallotCaughtUp`, `NeverRename*`, `CpDown*` and the rest) | Retired. Each guards a step between the control plane and a broker that no longer exists: the control plane does not name leaders | Retired |
 | `Counters*` | Retired. A cache shard has one log and one commit index | Retired |
 | `NoStaleRead`, `NoStaleGroupCommit`, `NoLostDelivery` | The same properties in `FelixRaftReads.cfg`, `FelixRaftReadsWritten.cfg`, `FelixRaftSessionsSubscriber.cfg` and `FelixRaftSessionsGroup.cfg`, each with a twin that drops the rule and fails (#2266) | Landed |
-| `NoDuplicate` (idempotent failover and handoff) | `NoDuplicate` in `FelixRaftIdempotent.cfg`, with the in-memory twin `FelixRaftIdempotentMemory.cfg` (#2267). A handoff is a change of leader under Raft | Landed |
+| `NoDuplicate` (idempotent failover and handoff) | `NoDuplicate` in `FelixRaftIdempotentWhole.cfg`, with the in-memory twin `FelixRaftIdempotentWholeMemory.cfg` (#2267). A handoff is a change of leader under Raft | Landed |
 | `EventuallyAtFactor`, the move give-up configs | Gap 3 | Deleted with the give-up spec, which held both. The Raft twin is tracked by #2268 |
 
 ### Gaps

@@ -758,7 +758,6 @@ impl Cluster {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             };
             match member.raft().client_write(command).await {
                 Ok(written) => return written.log_id.index,
@@ -796,7 +795,6 @@ impl Cluster {
                     publisher: None,
                     headers: None,
                     written: None,
-                    cond: None,
                 })
             });
             for written in futures::future::join_all(writes)
@@ -2327,7 +2325,6 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
         payload: Bytes::from_static(b"proposed"),
         producer: None,
         written: Some(token),
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -2385,7 +2382,6 @@ fn a_commands_token_is_not_serialized() {
         payload: Bytes::from_static(b"p"),
         producer: None,
         written: Some(token),
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -2824,7 +2820,6 @@ async fn a_restarted_member_reads_back_publisher_and_headers() {
         publisher: Some(publisher.clone()),
         headers: Some(Box::new(headers.clone())),
         written: None,
-        cond: None,
     };
     let at = member
         .raft()
@@ -2992,7 +2987,6 @@ async fn a_follower_far_behind_catches_up_over_a_gigabit_link() {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         };
         last = member
             .raft()
@@ -3220,7 +3214,6 @@ async fn a_healed_cut_commits_within_about_a_heartbeat() {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         })
         .await
     });
@@ -3742,7 +3735,6 @@ async fn an_entry_waiting_on_dead_brokers_commits_within_about_a_heartbeat_of_on
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         })
         .await
     });
@@ -3875,7 +3867,6 @@ async fn late_open_to_first_commit(wake: bool) -> Duration {
                     publisher: None,
                     headers: None,
                     written: None,
-                    cond: None,
                 })
                 .await
             })
@@ -4180,7 +4171,6 @@ fn a_group_write_round_trips_through_its_record() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let record = ShardCodec.encode_data(&group()).expect("encode");
     assert_eq!(record.mark, felix_storage::log::RecordMark::Group);
@@ -4213,8 +4203,6 @@ fn a_group_write_round_trips_through_its_record() {
     let producer = types::ProducerMark {
         producer_id: 1,
         sequence: 1,
-        position: 0,
-        len: 1,
     };
     let refusals: [fn(&mut Command, types::ProducerMark); 6] = [
         |c, _| c.commit = true,
@@ -4261,86 +4249,67 @@ fn a_dropped_tick_is_counted_for_the_broker() {
     );
 }
 
-/// **A conditional piece is kept only at `expected + position`, is stored
-/// with the log's piece mark and reads back as the same place with no
-/// offset.** So every piece of a batch proposed as one run is kept or
-/// every piece blanked, and a piece is never stored with another meaning.
+/// **A conditional record is kept only at its expected offset, and a stored
+/// record of a longer batch is never read back as a command.** A batch of
+/// more than one record is one batch entry, so a log that holds one record
+/// of it alone is refused rather than serve part of a batch as all of it.
 #[test]
-fn a_conditional_piece_round_trips_through_its_record() {
-    use felix_storage::log::{CondPiece, LogRecord, RecordMark};
-    let piece = |expected| Command {
+fn a_stored_batch_record_is_refused_and_a_conditional_record_kept_at_its_offset() {
+    use felix_storage::log::{LogRecord, ProducerBatch, RecordMark};
+    let conditional = Command {
         offset_rule: false,
         packed: 0,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"b"),
         producer: None,
-        expected,
+        expected: Some(10),
         trim: None,
         commit: false,
         group: false,
         publisher: None,
         headers: None,
         written: None,
-        cond: Some(types::CondPlace {
-            position: 1,
+    };
+    assert!(!conditional.blank_at(10));
+    assert!(conditional.blank_at(11));
+    assert!(conditional.blank_at(9));
+    let stored = |mark| LogRecord {
+        offset: 11,
+        timestamp_micros: 9,
+        checksum: 0,
+        payload: Bytes::from_static(b"b"),
+        mark,
+        publisher: None,
+        headers: None,
+        generation: 3,
+    };
+    let pieces = [
+        RecordMark::Opens(ProducerBatch {
+            producer_id: 1,
+            sequence: 1,
             len: 3,
         }),
-    };
-    assert!(!piece(Some(10)).blank_at(11));
-    assert!(piece(Some(10)).blank_at(10));
-    assert!(piece(Some(10)).blank_at(12));
-    assert!(piece(Some(u64::MAX)).blank_at(0));
-    let record = ShardCodec.encode_data(&piece(Some(10))).expect("encode");
+        RecordMark::Continues,
+    ];
+    for mark in pieces {
+        let err = ShardCodec.decode_data(stored(mark)).expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{mark:?}");
+    }
+    // A batch of one keeps its own mark.
+    let one = RecordMark::Opens(ProducerBatch {
+        producer_id: 1,
+        sequence: 1,
+        len: 1,
+    });
+    let read = ShardCodec.decode_data(stored(one)).expect("decode");
     assert_eq!(
-        record.mark,
-        RecordMark::CondPiece(CondPiece {
-            position: 1,
-            len: 3
+        read.producer,
+        Some(types::ProducerMark {
+            producer_id: 1,
+            sequence: 1,
         })
     );
-    let read = ShardCodec
-        .decode_data(LogRecord {
-            offset: 11,
-            timestamp_micros: record.timestamp_micros,
-            checksum: 0,
-            payload: record.payload,
-            mark: record.mark,
-            publisher: None,
-            headers: None,
-            generation: 3,
-        })
-        .expect("decode");
-    assert_eq!(read, piece(None));
-    let refusals: [fn(&mut Command); 6] = [
-        |c| c.commit = true,
-        |c| c.group = true,
-        |c| c.trim = Some(1),
-        |c| {
-            c.producer = Some(types::ProducerMark {
-                producer_id: 1,
-                sequence: 1,
-                position: 1,
-                len: 3,
-            })
-        },
-        |c| {
-            c.cond = Some(types::CondPlace {
-                position: 0,
-                len: 1,
-            })
-        },
-        |c| {
-            c.cond = Some(types::CondPlace {
-                position: 3,
-                len: 3,
-            })
-        },
-    ];
-    for refuse in refusals {
-        let mut command = piece(Some(10));
-        refuse(&mut command);
-        ShardCodec.encode_data(&command).expect_err("refused");
-    }
+    assert_eq!(ShardCodec.encode_data(&read).expect("encode").mark, one);
 }
 
 /// **A leader reports how far it has replicated to each other member**, for

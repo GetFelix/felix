@@ -140,59 +140,6 @@ fn a_term_starts_where_its_first_entry_does_even_if_it_takes_nothing() {
 }
 
 #[test]
-fn a_batch_counts_as_records_only_once_whole() {
-    let piece = |position| Holds::Piece { position, len: 3 };
-    for switched in [false, true] {
-        let mut member = Member::new();
-        let mut first = vec![Holds::Record];
-        if switched {
-            first.insert(0, Holds::Marker);
-        }
-        member.run(1, &first);
-        let bound = member.commits.read_bound();
-        let took = member.run(1, &[piece(0), piece(1)]);
-        assert_eq!(took, vec![(bound, bound + 1), (bound + 1, bound + 2)]);
-        // Readers stop below the batch, while waits on the apply do not.
-        assert_eq!(member.commits.read_bound(), bound, "switched {switched}");
-        assert_eq!(member.commits.applied_end(), bound + 2);
-        member.run(1, &[piece(2)]);
-        assert_eq!(member.commits.read_bound(), bound + 3);
-        assert!(member.skipped.is_empty());
-    }
-}
-
-#[test]
-fn a_cut_batch_holds_no_record() {
-    let piece = |position| Holds::Piece { position, len: 3 };
-    let mut member = Member::new();
-    member.run(1, &[Holds::Record, piece(0), piece(1)]);
-    // A new term's blank lands where the batch's last piece belonged.
-    let took = member.run(2, &[QUIET, Holds::Record]);
-    assert_eq!(took, vec![(3, 4), (4, 5)]);
-    assert_eq!(member.commits.read_bound(), 5);
-    // The two pieces and the blank are the run below the record at 4.
-    assert_eq!(member.skipped, vec![(4, 3)]);
-    assert_eq!(member.commits.records_end(4), 1);
-}
-
-#[test]
-fn a_last_piece_with_no_batch_below_it_is_a_record() {
-    let mut member = Member::new();
-    let took = member.run(
-        1,
-        &[
-            Holds::Marker,
-            Holds::Piece {
-                position: 1,
-                len: 2,
-            },
-        ],
-    );
-    assert_eq!(took, vec![(0, 0), (0, 1)]);
-    assert_eq!(member.commits.read_bound(), 1);
-}
-
-#[test]
 fn a_group_counts_from_its_first_index() {
     let mut member = Member::new();
     assert_eq!(member.apply(1, 1, QUIET), (1, 2));
@@ -232,32 +179,4 @@ fn a_gap_in_the_indexes_does_not_move_the_offsets() {
     let mut member = Member::from(Commits::resumed(Some(resumed), 5, false));
     assert_eq!(member.apply(2, 9, Holds::Record), (5, 6));
     assert_eq!(member.apply(2, 10, QUIET), (6, 7));
-}
-
-#[test]
-fn a_resumed_member_in_a_batch_holds_its_readers_back() {
-    let batch = OpenBatch {
-        first: 4,
-        next: 1,
-        len: 2,
-    };
-    let resumed = LogPoint {
-        term: 1,
-        index: Index::new(4),
-    };
-    let commits = Commits::resumed(Some(resumed), 5, false).in_batch(Some(batch));
-    let mut member = Member::from(commits);
-    assert_eq!(member.commits.read_bound(), 4);
-    assert_eq!(
-        member.apply(
-            1,
-            5,
-            Holds::Piece {
-                position: 1,
-                len: 2
-            }
-        ),
-        (5, 6)
-    );
-    assert_eq!(member.commits.read_bound(), 6);
 }

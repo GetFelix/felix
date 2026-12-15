@@ -44,7 +44,7 @@ impl Groups {
         // A lone broker has no older peer to hold these back.
         broker.allow_raft_follower_reads_when(|| true);
         broker.allow_raft_record_headers_when(|| true);
-        broker.allow_raft_conditional_batches_when(|| true);
+        broker.allow_raft_batch_entries_when(|| true);
         let stop = CancellationToken::new();
         let writers = TaskTracker::new();
         let engine = start_standalone_engine(broker, None, None, &stop, &writers)?;
