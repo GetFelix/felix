@@ -125,7 +125,7 @@ What a seed checks:
   opened term, and the final log must hold an entry of every term opened
   before it was read: a leader writes its blank entry first, so a committed
   blank leaves its term in the log for good
-  (`crates/testing/felix-sim/src/raft/opens.rs:28` `Opens`).
+  (`crates/testing/felix-sim/src/raft/opens.rs:33` `Opens`).
   The members keep running until the run ends, so a placement hand-over can
   open a later term after the read. That open is held to the other rules but
   not to a log read before it existed
@@ -139,6 +139,13 @@ What a seed checks:
   judged, so a failed read never looks like a missing entry. A term some
   member still holds was cut off or read from a leader that was behind; a term
   no member holds is gone from every disk.
+- A member writes at a term only once its broker's hook answered that term's
+  start. The engine serves a term (`RaftShard::open_term`) only after the
+  hook answers, as it does for the broker service, whose hook brings the
+  stream to the committed tail first. Each member's hook here answers a few
+  milliseconds after the start, and every publish and group read checks the
+  term it is served at against the answers
+  (`a_term_is_served_only_once_its_hook_answers`).
 - At most one member passes the leader lease check for a shard at one
   instant. A member that passes it may acknowledge a write on its own log and
   serve a read with no round. Every member is read in one step, before every

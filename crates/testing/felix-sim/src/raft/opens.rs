@@ -1,14 +1,19 @@
-//! The terms each broker opened its shards at, as the engine told it, and
+//! The terms each broker started its shards at, as the engine told it, and
 //! the check that each one was a term Raft elected that broker in, with its
 //! blank entry committed. This is the check that a host opens only what Raft
-//! elected (`docs/hybrid-retirement.md`, "Gaps", 4).
+//! elected (`docs/hybrid-retirement.md`, "Gaps", 4). Each member's hook
+//! answers a start a moment later, as the service's does once its stream is
+//! at the committed tail, and a write served at a term before that answer
+//! is a finding: the open gate is the engine's, the same as the service's
+//! (`docs/invariants.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use felix_replication::ShardKey;
-use felix_replication::engine::{HandOver, WriteFence};
+use felix_replication::engine::{HandOver, TermHook, TermStart};
 use parking_lot::Mutex;
 
 use super::groups::Leads;
@@ -30,6 +35,10 @@ pub(super) struct Opens {
     /// Opens that too few members held an entry of the term for, when the
     /// engine reported them.
     early: Mutex<Vec<String>>,
+    /// The starts each member's hook answered, as (member, shard, term).
+    answered: Mutex<BTreeSet<(usize, u32, u64)>>,
+    /// Terms a member served before its hook answered their start.
+    unanswered: Mutex<BTreeSet<(usize, u32, u64)>>,
     step_downs: AtomicUsize,
     hand_overs: AtomicUsize,
     flushed: AtomicUsize,
@@ -100,8 +109,30 @@ impl Opens {
         }
     }
 
+    /// `member` serves `key` at `term` for a write or a group read. The
+    /// engine serves a term only once the hook answered its start.
+    pub(super) fn serving(&self, member: usize, key: &ShardKey, term: u64) {
+        let at = (member, shard_of(key), term);
+        if !self.answered.lock().contains(&at) {
+            self.unanswered.lock().insert(at);
+        }
+    }
+
     pub(super) fn early(&self) -> Vec<String> {
-        self.early.lock().clone()
+        let unanswered = self.unanswered.lock().clone();
+        let unanswered = unanswered.into_iter().map(|(member, shard, term)| {
+            format!(
+                "{}: {} served term {term} before its hook answered the term's start",
+                list(shard),
+                name(member)
+            )
+        });
+        self.early
+            .lock()
+            .iter()
+            .cloned()
+            .chain(unanswered)
+            .collect()
     }
 
     /// What member `member` reports to, for each of its starts.
@@ -128,8 +159,23 @@ impl Opens {
     }
 }
 
-/// The broker side of one member: the engine's only calls into it on Raft
-/// are `opened` and `deposed`, and only `opened` is checked.
+/// The simulation's index of `key`'s shard, from its stream's name.
+fn shard_of(key: &ShardKey) -> u32 {
+    key.stream
+        .strip_prefix('s')
+        .and_then(|n| n.parse().ok())
+        .expect("the simulation names its streams s<n>")
+}
+
+/// How long a member's hook takes to answer a term's start, as the
+/// service's takes to bring its stream to the committed tail. Fixed per
+/// term, so a seed repeats.
+fn getting_ready(shard: u32, term: u64) -> Duration {
+    Duration::from_millis(1 + (term * 7 + u64::from(shard)) % 20)
+}
+
+/// The broker side of one member: its hook for each term, of which the
+/// start is checked.
 pub(super) struct Reporter {
     member: usize,
     /// The member's group fence, in a run with groups.
@@ -137,17 +183,9 @@ pub(super) struct Reporter {
     opens: Arc<Opens>,
 }
 
-impl WriteFence for Reporter {
-    fn quiesced(&self, _key: &ShardKey) -> bool {
-        true
-    }
-
-    fn opened(&self, key: &ShardKey, term: u64) {
-        let shard = key
-            .stream
-            .strip_prefix('s')
-            .and_then(|n| n.parse().ok())
-            .expect("the simulation names its streams s<n>");
+impl TermHook for Reporter {
+    fn term_starting(&self, key: &ShardKey, term: u64) -> TermStart {
+        let shard = shard_of(key);
         let open = Open {
             member: self.member,
             shard,
@@ -155,15 +193,17 @@ impl WriteFence for Reporter {
         };
         self.opens.opens.lock().push(open);
         self.opens.held_when_opened(open);
-        if let Some(leads) = &self.leads {
-            leads.opened(key, term);
-        }
+        let (opens, member) = (Arc::clone(&self.opens), self.member);
+        Box::pin(async move {
+            tokio::time::sleep(getting_ready(shard, term)).await;
+            opens.answered.lock().insert((member, shard, term));
+            true
+        })
     }
 
-    fn deposed(&self, key: &ShardKey, term: u64) {
-        if let Some(leads) = &self.leads
-            && leads.step_down(key, term)
-        {
+    fn term_ended(&self, key: &ShardKey, term: u64) {
+        if let Some(leads) = &self.leads {
+            leads.step_down(key, term);
             self.opens.step_downs.fetch_add(1, Ordering::Relaxed);
         }
     }

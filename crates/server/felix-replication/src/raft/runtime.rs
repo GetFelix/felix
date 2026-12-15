@@ -34,8 +34,7 @@ use super::propose::Clock;
 use super::reach::Reach;
 use super::ticker;
 use super::types::{GroupId, MemberId, ShardTypes};
-use crate::engine::WriteFence;
-use crate::engine::{EngineHost, Host};
+use crate::engine::TermHook;
 use crate::{ShardKey, ShardKind};
 
 mod admission;
@@ -683,8 +682,8 @@ struct Inner {
     raft_cache: Arc<Config>,
     transport: Arc<dyn RaftTransport>,
     registry: Arc<Registry>,
-    /// Who is told when a shard opens and closes here.
-    host: OnceLock<Arc<dyn EngineHost>>,
+    /// The broker's part in each shard's terms here.
+    hook: OnceLock<Arc<dyn TermHook>>,
     /// See [`GroupRuntime::report_cache_changes`].
     cache_changes: OnceLock<Arc<dyn felix_storage::CacheObserver>>,
     /// The clock cache shards opened from here on stamp by.
@@ -821,7 +820,7 @@ impl GroupRuntime {
                     #[cfg(test)]
                     trip_ticker: std::sync::atomic::AtomicBool::new(false),
                 }),
-                host: OnceLock::new(),
+                hook: OnceLock::new(),
                 cache_changes: OnceLock::new(),
                 stop: CancellationToken::new(),
                 ticker: parking_lot::Mutex::new(None),
@@ -843,18 +842,15 @@ impl GroupRuntime {
         })
     }
 
-    /// Tell `fence` when a shard opens for writes here and when it closes:
-    /// `opened(shard, term)` once the blank entry of a term this broker
-    /// leads is committed, `deposed(shard, term)` when it stops leading
-    /// that term. See `docs/per-shard-raft.md`, "When a leader opens".
+    /// Get `hook` ready for each term a shard is served in here, and tell
+    /// it when the term ends: a term is served only once the hook's
+    /// [`TermHook::term_starting`] answers. See `docs/per-shard-raft.md`,
+    /// "When a leader opens".
     ///
     /// Call it before the first [`Self::open_copy`]: a group opened earlier
-    /// reports to nobody. Only the first call counts.
-    pub fn report_to<F>(&self, fence: Arc<F>)
-    where
-        F: WriteFence + ?Sized + 'static,
-    {
-        self.set_host(Arc::new(Host::new(fence)));
+    /// serves its terms with no hook. Only the first call counts.
+    pub fn report_to(&self, hook: Arc<dyn TermHook>) {
+        let _ = self.inner.hook.set(hook);
     }
 
     /// Tell `observer` of every change a cache shard's applied entries make
@@ -867,10 +863,6 @@ impl GroupRuntime {
     #[cfg(test)]
     pub(crate) fn set_clock(&self, clock: Clock) {
         *self.inner.clock.write() = clock;
-    }
-
-    pub(crate) fn set_host(&self, host: Arc<dyn EngineHost>) {
-        let _ = self.inner.host.set(host);
     }
 
     /// Members opened from here on vote and replicate but do not stand,
@@ -1175,7 +1167,7 @@ impl GroupRuntime {
         let inner = &self.inner;
         let registry = &inner.registry;
         let host = group::Host {
-            engine: inner.host.get().cloned(),
+            hook: inner.hook.get().cloned(),
             clock: Arc::clone(&inner.clock.read()),
             placement: inner.placement.clone(),
             placed_budget: Arc::clone(&inner.placed_budget),
@@ -1779,12 +1771,21 @@ impl GroupRuntime {
         self.group(shard).is_some_and(|group| !group.leads())
     }
 
-    /// The term this broker's member leads `shard` in and has it open,
-    /// if it does.
+    /// The term this broker's member leads `shard` in and serves it in
+    /// (`lead.rs`), if it does.
     pub fn led_term(&self, shard: &ShardKey) -> Option<u64> {
         self.group(shard)
             .filter(|group| group.leads())
             .and_then(|group| group.open_term())
+    }
+
+    /// The term this broker's member leads `shard` in with the term's blank
+    /// entry committed, whether or not it is served yet (`lead.rs`). For
+    /// asking whether a live leader runs here, not whether it takes writes.
+    pub fn started_term(&self, shard: &ShardKey) -> Option<u64> {
+        self.group(shard)
+            .filter(|group| group.leads())
+            .and_then(|group| group.started_term())
     }
 
     /// Before this broker serves a read of `shard` that could start below

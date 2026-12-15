@@ -1428,7 +1428,7 @@ at once (`enable_leader_restore`), and a randomised election timeout.
   connected, the group ends up with a leader among them that none of them has
   outvoted, and keeps it.
 - `EventuallyServes`: under the same condition that leader's blank entry is
-  committed, so the shard is open (`opened` in `raft/lead.rs`), and every
+  committed, so the term starts (`raft/lead.rs`), and every
   member of the majority follows it and holds its log.
 
 Faults are crashes and cuts, a cut being one member that reaches no other.

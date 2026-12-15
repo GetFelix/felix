@@ -48,7 +48,7 @@ use super::ticker::{VoteClock, VoteSaves};
 use super::types::{GroupId, MemberId, ShardTypes};
 use super::written::Reports;
 use crate::ShardKind;
-use crate::engine::{CommitError, EngineHost, Written};
+use crate::engine::{CommitError, TermHook, Written};
 use crate::peer::Turn;
 use placed::Placement;
 
@@ -747,8 +747,8 @@ impl<F: Future<Output: Send> + Send + 'static> Drop for FinishOnDrop<F> {
 
 /// What a member is told and asks of the broker it runs on.
 pub(crate) struct Host {
-    /// Who is told when the shard opens and closes here.
-    pub(crate) engine: Option<Arc<dyn EngineHost>>,
+    /// The broker's part in a term of the shard here (`lead.rs`).
+    pub(crate) hook: Option<Arc<dyn TermHook>>,
     pub(crate) clock: Clock,
     pub(crate) placement: Placement,
     /// The broker's placement transfers, shared by all its groups.
@@ -816,7 +816,7 @@ impl Group {
         vote_saves: Arc<VoteSaves>,
     ) -> Result<Self, OpenError> {
         let Host {
-            engine: host,
+            hook,
             clock,
             placement,
             placed_budget,
@@ -977,7 +977,7 @@ impl Group {
         };
         let stop = CancellationToken::new();
         let leadership = Arc::new(
-            Leadership::new(Arc::clone(&id.shard), host).telling(log.frame_store().clone()),
+            Leadership::new(Arc::clone(&id.shard), hook).telling(log.frame_store().clone()),
         );
         // Ends on `stop`, or when the group's core is gone.
         runtime.spawn(lead::run(
@@ -1234,8 +1234,7 @@ impl Group {
         {
             return;
         }
-        let lead = self.leadership.lead();
-        let Some(term) = lead.term.filter(|_| lead.open) else {
+        let Some(term) = self.leadership.lead().started() else {
             return;
         };
         let now = self.pace.timers.now();
@@ -1952,7 +1951,7 @@ impl Group {
                 Ok(Reply::Written)
             }
             Request::ReadIndex => {
-                let index = match self.open_term() {
+                let index = match self.started_term() {
                     Some(term) => self.confirmed_index(term).await.ok(),
                     None => None,
                 };
@@ -2425,7 +2424,7 @@ impl Group {
         self.applied_through(bound, deadline, unanswered).await?;
         // The wait can outlast the term: a member deposed during it still
         // applies the index as a follower.
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err(CommitError::LeadershipLost {
                 what: "read",
                 detail: "the shard closed while the read waited for its apply",
@@ -2445,7 +2444,7 @@ impl Group {
             what: "read",
             detail,
         };
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err(lost("this broker does not have the shard open in the term"));
         }
         let committed = {
@@ -2465,7 +2464,7 @@ impl Group {
         };
         self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
             .await?;
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err(lost("the shard closed while the read waited for its apply"));
         }
         Ok(())
@@ -2489,7 +2488,7 @@ impl Group {
             (metrics.state != ServerState::Leader).then(|| metrics.current_leader.clone())
         };
         let Some(leader) = leader else {
-            let Some(term) = self.open_term() else {
+            let Some(term) = self.started_term() else {
                 return Err("this member leads but has not opened its term");
             };
             if let Some(bound) = self.leased_index(term) {
@@ -2573,7 +2572,7 @@ impl Group {
         self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
             .await
             .map_err(|_| "the read index was not applied in time")?;
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err("the shard closed while the read waited for its apply");
         }
         Ok(())
@@ -2629,7 +2628,7 @@ impl Group {
             what: "read",
             detail,
         };
-        match self.open_term() {
+        match self.started_term() {
             Some(open) if open == term => {}
             Some(_) => return Err(lost("the shard was opened again after the read began")),
             None => return Err(lost("this broker does not have the shard open")),
@@ -2845,10 +2844,17 @@ impl Group {
         Ok(())
     }
 
-    /// The term this member has the shard open in.
+    /// The term this member serves the shard in (`lead.rs`): the one a
+    /// write is taken at.
     pub(crate) fn open_term(&self) -> Option<u64> {
-        let lead = self.leadership.lead();
-        lead.term.filter(|_| lead.open)
+        self.leadership.lead().served()
+    }
+
+    /// The term this member leads with its blank entry committed, served or
+    /// still getting ready (`lead.rs`). Reads and the engine's own entries
+    /// go by it: they need the committed log, not the broker's stream.
+    pub(crate) fn started_term(&self) -> Option<u64> {
+        self.leadership.lead().started()
     }
 
     #[cfg(test)]
@@ -2973,7 +2979,7 @@ impl Group {
             what: "read",
             detail: "this broker does not have the shard open",
         };
-        let term = self.open_term().ok_or(lost)?;
+        let term = self.started_term().ok_or(lost)?;
         let bound = self.read_index(term).await?;
         let applied = self.applied.wait_for(&self.commits, bound, |commits| {
             (commits.applied_end() >= bound).then_some(())
@@ -3174,7 +3180,7 @@ impl Group {
             return;
         };
         let now = (self.clock)();
-        if self.open_term().is_none() || !cache.read().wants_mark(now) {
+        if self.started_term().is_none() || !cache.read().wants_mark(now) {
             return;
         }
         let last = self.marked_at.load(Ordering::Relaxed);
@@ -3275,7 +3281,7 @@ impl Group {
     /// or this member does not have the shard open.
     async fn expire(&self) -> Option<Duration> {
         let cache = self.cache.as_ref()?;
-        self.open_term()?;
+        self.started_term()?;
         let timers = self.pace.timers;
         let due = cache.read().due((self.clock)(), EXPIRE_AT_ONCE);
         if !due.is_empty() {

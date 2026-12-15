@@ -138,3 +138,19 @@ fn a_missing_term_names_where_the_log_was_read_and_who_holds_the_term() {
         "{gone}"
     );
 }
+
+/// **A term served before its hook answered is a finding,** and one served
+/// after is not.
+#[test]
+fn a_term_served_before_its_hook_answered_is_a_finding() {
+    let opens = Opens::default();
+    opens.answered.lock().insert((1, 0, 3));
+    opens.serving(1, &key(0), 3);
+    assert!(opens.early().is_empty());
+    opens.serving(0, &key(0), 4);
+    opens.serving(0, &key(0), 4);
+    assert_eq!(
+        opens.early(),
+        ["t/ns/s0: b1 served term 4 before its hook answered the term's start"]
+    );
+}

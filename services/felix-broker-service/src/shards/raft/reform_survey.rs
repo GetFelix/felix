@@ -246,7 +246,8 @@ impl RaftShards {
             .get(key)
             .is_some_and(|member| member.incarnation == survey.incarnation);
         if member_here {
-            if self.runtime.led_term(key).is_some() {
+            // A leader still getting its term ready is a live leader too.
+            if self.runtime.started_term(key).is_some() {
                 return read_report(&self.broker, &dir, survey, true);
             }
             let member = open.remove(key)?;

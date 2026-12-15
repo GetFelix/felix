@@ -6,7 +6,6 @@
 //! The reader is the broker's own `RaftGroups`, over this member's engine as
 //! the service builds it (`shards/raft/groups.rs`).
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -19,10 +18,10 @@ use felix_cluster::history::group::{
     ClaimTerms, Delivered, Drained, GroupAction, GroupName, GroupOp, GroupOutcome, Settle,
 };
 use felix_cluster::history::rng::Rng;
-use felix_replication::engine::{CommitError, HandOver, WriteFence, Written};
+use felix_replication::engine::{CommitError, HandOver, Written};
 use felix_replication::raft::{GroupWriteError, RaftEngine, RaftShard};
 use felix_replication::{ShardKey, ShardKind};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -45,18 +44,14 @@ const FORGET_PERCENT: u64 = 25;
 /// Polls the drain makes before it gives up on a group.
 const DRAIN_ROUNDS: usize = 120;
 
-/// A term this member leads, as the service's `Lead` keeps it.
-struct Lead {
-    term: u64,
-}
-
-/// What the service's `Leading` does with the engine's calls: the terms this
-/// member leads, the groups' step-down when a term is lost, and their
-/// hand-over before a planned transfer. The step-down and hand-over are the
-/// broker's own `RaftGroups` code.
+/// What the service's `Leading` does for the groups when a term ends or is
+/// handed over: their step-down when a term is lost, and their hand-over
+/// before a planned transfer, with the broker's own `RaftGroups` code. The
+/// term a group read or write is served at is the member's, as in the
+/// service.
 pub(super) struct Leads {
+    member: usize,
     opens: Arc<Opens>,
-    terms: Arc<Mutex<BTreeMap<ShardKey, Lead>>>,
     node: OnceLock<Node>,
 }
 
@@ -66,10 +61,10 @@ struct Node {
 }
 
 impl Leads {
-    pub(super) fn new(opens: Arc<Opens>) -> Self {
+    pub(super) fn new(member: usize, opens: Arc<Opens>) -> Self {
         Self {
+            member,
             opens,
-            terms: Arc::default(),
             node: OnceLock::new(),
         }
     }
@@ -82,49 +77,27 @@ impl Leads {
         });
     }
 
-    /// The term `key` was led in is lost: stop serving it and drop its
-    /// groups' trackers. Whether this member led that term.
-    pub(super) fn step_down(&self, key: &ShardKey, term: u64) -> bool {
-        let mut terms = self.terms.lock();
-        if !terms.get(key).is_some_and(|lead| lead.term <= term) {
-            return false;
-        }
-        terms.remove(key);
-        drop(terms);
+    /// The term `key` was led in ended: drop its groups' trackers.
+    pub(super) fn step_down(&self, key: &ShardKey, term: u64) {
         if let Some(groups) = self.node.get().and_then(|node| node.groups.upgrade()) {
             groups.step_down(&group_of(key), term);
         }
-        true
     }
 
-    /// The term served for `shard`: one the engine opened here and has not
-    /// since reported lost. The service also waits for the stream to reach the
-    /// committed tail, which the simulation's stream follows as it commits.
+    /// The term served for `shard`: the one the member serves, as the
+    /// service's group reader takes it. Checked against the hook's answers.
     fn serving(&self, shard: &ShardKey) -> Option<u64> {
-        let term = self.terms.lock().get(shard)?.term;
-        let node = self.node.get()?;
-        let open = node.engine.shard(shard)?.open_term();
-        (open == Some(term)).then_some(term)
-    }
-}
-
-impl WriteFence for Leads {
-    fn quiesced(&self, _key: &ShardKey) -> bool {
-        true
+        let term = self.node.get()?.engine.shard(shard)?.open_term()?;
+        self.opens.serving(self.member, shard, term);
+        Some(term)
     }
 
-    fn opened(&self, key: &ShardKey, term: u64) {
-        let mut terms = self.terms.lock();
-        if terms.get(key).is_none_or(|lead| lead.term < term) {
-            terms.insert(key.clone(), Lead { term });
-        }
-    }
-
-    fn deposed(&self, key: &ShardKey, term: u64) {
-        self.step_down(key, term);
-    }
-
-    fn handing_over(&self, key: &ShardKey, term: u64, deadline: std::time::Instant) -> HandOver {
+    pub(super) fn handing_over(
+        &self,
+        key: &ShardKey,
+        term: u64,
+        deadline: std::time::Instant,
+    ) -> HandOver {
         let groups = self.node.get().and_then(|node| node.groups.upgrade());
         let (key, opens) = (key.clone(), Arc::clone(&self.opens));
         Box::pin(async move {

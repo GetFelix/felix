@@ -188,7 +188,10 @@ async fn a_member_not_leading_proposes_no_trim() {
     let shard = Bounded::start(NO_TIMER, true).await;
     shard.publish(64).await;
     let tail = shard.tail().await;
-    shard.shards.leading.forget(&key("orders", 0));
+    // Closed for a transfer: the member still leads, but serves no term.
+    let raft = shard.shards.shard_for(&key("orders", 0)).expect("a member");
+    assert!(raft.transfer_starting().await.is_some());
+    assert_eq!(shard.shards.leading(&key("orders", 0)), None);
 
     assert_eq!(shard.pass().await, Pass::Nothing);
     assert_eq!(shard.tail().await, tail, "a trim was written");

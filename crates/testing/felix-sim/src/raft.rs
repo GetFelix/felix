@@ -668,7 +668,7 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
     let runtime = GroupRuntime::start(name(member), timers(rate), wire)
         .map_err(|err| anyhow::anyhow!("timers: {err:?}"))?;
     // Before the first open: a group opened earlier reports to nobody.
-    let leads = Arc::new(groups::Leads::new(Arc::clone(opens)));
+    let leads = Arc::new(groups::Leads::new(member, Arc::clone(opens)));
     let reporter = opens.reporter(member, group_fence.then(|| Arc::clone(&leads)));
     runtime.report_to(reporter);
     let engine = RaftEngine::new(runtime.clone());
@@ -1309,6 +1309,9 @@ impl Sim {
         // The term the member leads in, as the broker's admission reads it.
         let raft = at.engine.shard(&key);
         let term = raft.as_ref().and_then(|raft| raft.open_term());
+        if let Some(term) = term {
+            self.opens.serving(member, &key, term);
+        }
         let proposed = raft.map(|raft| {
             raft.publish(
                 &at.broker,
