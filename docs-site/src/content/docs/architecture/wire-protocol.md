@@ -1225,7 +1225,7 @@ Felix uses a different QUIC stream pattern for each kind of work:
 
 **Backpressure / resource exhaustion**:
 - Apply QUIC flow control (stop granting credits)
-- A slow subscriber may drop events. Delivered records carry log offsets for a durable stream, so a jump between consecutive offsets is a drop and the client can see it. The one exception is a promoted leader's generation-start record, which takes an offset and is never delivered: a client that negotiated `0x0800` is told how many offsets before a batch hold no event, so `offset - previous - 1 - skipped_before` events were dropped; an older client reads that one-offset gap as a drop
+- A slow subscriber may drop events. Delivered records carry log offsets for a durable stream, so a jump between consecutive offsets is a drop and the client can see it. The one exception is offsets that hold no event, such as records retention removed or a re-form skipped: a client that negotiated `0x0800` is told how many offsets before a batch hold no event, so `offset - previous - 1 - skipped_before` events were dropped; an older client reads that gap as a drop
 
 ## Conformance Testing
 

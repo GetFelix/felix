@@ -263,7 +263,10 @@ engine that writes through `DiskLog` keeps all of them.
 | `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:483` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
 | `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2060` `DiskLog::save_committed`), written at most once a second on a Raft log. |
 
-The offset is the Raft index: one record is one entry. The startup scan, the
+This is the design as first built, where the offset is the Raft index and one
+record is one entry. It no longer holds for a stream shard: an entry is a
+record batch, and the offset and the index are separate numbers
+(`docs/raft-batch-entries-design.md`). The startup scan, the
 torn-tail rule and the derived indexes keep working as they do; version 9
 adds the generation field to the record header and the record kinds below.
 
@@ -734,7 +737,9 @@ opens, for the reason Raft writes its no-op (Raft's Figure 8, see
 offset, readers skip it (`crates/server/felix-broker/src/durable.rs:772` `is_data`),
 and a client that negotiated `skipped_before` does not count it as a drop
 (`docs/protocol.md`, Event batch offsets). The Raft engine writes its blank
-entry as that record, with no format change.
+entry as that record, with no format change. On a stream shard past the
+offset-rule marker, which every 0.8 cluster has, the blank entry takes no
+offset at all (`docs/per-shard-raft.md`, "The offset rule").
 
 Membership has two options:
 
@@ -756,9 +761,10 @@ reconfiguration path alive. Set changes are rare, so the skipped offsets cost
 nothing measurable.
 
 Neither the blank entry nor a membership record reaches a consumer: readers
-skip both, and the batch's `skipped_before` covers the offsets they hold. A
-client that did not negotiate event offsets (`0x0800`) still sees a gap at
-each one, as it does at a generation-start record.
+skip both. Below the offset-rule marker each holds an offset and the batch's
+`skipped_before` covers it, and a client that did not negotiate event offsets
+(`0x0800`) sees a gap at each one, as it does at a generation-start record.
+Past the marker neither takes an offset, so there is no gap.
 
 ### One log adapter for shard groups and the control plane
 
@@ -1219,10 +1225,12 @@ broker's commit order (`CommitSequencer`). They do not get their own path.
 
 **Performance.** The hot path stays as it is: one encode, one group-commit
 fsync and one fanout per batch. What adoption adds is a call into the Raft
-task per batch. One record is one entry, so the offset stays the Raft index
-and each record's term is in its own header. A batch of many records is many
-entries handed to openraft in one call, so the Raft core's cost per record is
-what the prototype measures. The gate's single-node and RF 3 steady cells at
+task per batch. As first built, one record was one entry, so the offset stayed
+the Raft index and each record's term was in its own header, and a batch of
+many records was many entries handed to openraft in one call. That is how the
+prototype measured the Raft core's cost per record. A stream shard now
+proposes a publish of several records as one entry once the fleet finalizes
+`raft_batch_entries`. The gate's single-node and RF 3 steady cells at
 1 KiB, where per-record cost shows most, decide.
 
 With the `client_write` fallback the payload `Bytes` move into the entry by

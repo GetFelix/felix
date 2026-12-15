@@ -410,11 +410,12 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
   > `a_stuck_subscriber_does_not_delay_another`,
   > `a_subscriber_stuck_past_its_bound_ends_where_it_stopped`.
 - **A drop is detectable.** Delivered events on durable streams carry log
-  offsets, so a gap in offsets is a drop. The one gap that is not is a
-  new leader's generation-start record, which takes an offset and is never
-  delivered; a client that negotiated `EVENT_BATCH_SKIPPED` is told about it on
-  the next event (`skipped_before`), and an older client reads it as a drop of
-  one. A gap needs a later event, though, so the broker ends every
+  offsets, so a gap in offsets is a drop. A gap that is not is one the
+  next event's `skipped_before` covers: offsets that hold no event, such as
+  records retention removed or a re-form skipped. On a Raft shard past the
+  offset-rule marker a leader change takes no offset, so it leaves no gap;
+  a generation-start record below it does, and a client that did not negotiate
+  `EVENT_BATCH_SKIPPED` reads that as a drop of one. A gap needs a later event, though, so the broker ends every
   durable-stream subscription at its first drop with `subscription_lagged`,
   naming the offset to resume from. A client cannot keep going past a drop and
   see only a gap. felix-client reports drops in its own queue

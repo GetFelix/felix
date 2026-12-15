@@ -1,6 +1,7 @@
 # Raft entries as record batches: design
 
-Status: decided. The storage frame (step 2) is built. Of step 3, the log of
+Status: built. Steps 1 to 10 shipped (#3359), and format v9 is frozen. The
+notes below record what each step did. The storage frame (step 2) is built. Of step 3, the log of
 frame segments and the entry-to-frame mapping are built
 (`raft_log::frame_log`, `raft_log::entry_frame`), and the frame log takes a
 re-form epoch's start past its base. `RaftLog` runs over a storage trait
@@ -85,9 +86,10 @@ record count in the batch header. A record's offset and its entry's Raft index
 become separate numbers. Entries that hold no record take no offset, and a
 batch commits or is cut as a unit.
 
-## What the code does today
+## What the code did before
 
-Checked against `7c5f53d`.
+The code as it stood at `7c5f53d`, before step 2. Everything in this section
+is what the change removed.
 
 `felix_storage::raft_log` stores one record per openraft entry, and the
 record's offset is the entry's index (`raft_log.rs` module doc,
@@ -263,7 +265,7 @@ changing the file size, so valid frames still end at EOF.
 
 ## Offsets and indexes
 
-| Operation | Today | With batch entries |
+| Operation | Before | Now |
 | --- | --- | --- |
 | Raft read, append, truncate, purge | by index | by index, unchanged |
 | client read, subscribe, seek to `o` | by offset = index | sparse index to the frame holding `o`, then from `o` inside it |
@@ -700,14 +702,14 @@ its index, so index bounds still cover offsets.
 | 5, 6 | at or below its index | offset | offset | 1 |
 | 7 on | unrelated to its index | offset | offset | 1 or more |
 
-1. **Models.** `FelixRaft`, `FelixRaftReform` and `FelixRaftRestoreRepeated`
+1. **Models** (#3413, #3454). `FelixRaft`, `FelixRaftReform` and `FelixRaftRestoreRepeated`
    with batch entries, the offset map, relaxed-fsync loss, reservations in
    offsets, the propose-time rate cap, `BatchWhole`, `LossReported` and
    `ReservedCovers`, run in Actions.
-2. **Storage frame.** The batch frame in the segment writer, scan,
+2. **Storage frame** (#3521). The batch frame in the segment writer, scan,
    recovery, reader and sparse index, used only by Raft logs; unit tests for
    a torn frame and for reads that start inside one. `docs/storage-format.md`.
-3. **Adapter.** `raft_log` stores an entry as a frame, derives and checks
+3. **Adapter** (#3546, #3556, #3557, #3576). `raft_log` stores an entry as a frame, derives and checks
    the base offset, puts the next offset in snapshots, and serves reads by
    offset. Every entry advances the offset by `max(count, 1)`, so offsets
    still equal indexes and behaviour does not change. Every consumer of a
@@ -732,7 +734,10 @@ its index, so index bounds still cover offsets.
    retention, `felix-log-tool` and the position consumers, and deletes the
    record backend and gap segments for Raft logs. Only 3b(iii) changes what
    serves.
-4. **Offsets leave indexes.** One PR, never split: count-0 entries stop
+4. **Offsets leave indexes** (#3678 and #3685 for the plumbing, #3736
+   through #3768 for the change, #3810 for reads, syncs and cuts past the
+   marker). Planned as one PR, never split; it landed as a sequence that
+   kept every comparison on one side of the switch: count-0 entries stop
    taking offsets, every member decides a conditional from its own derived
    base, and the models swap (`FelixRaftReads`, `FelixRaftWritten`,
    `FelixRaftCache`, `FelixRaftGroups`, `FelixHeadTrim`,
@@ -752,7 +757,7 @@ its index, so index bounds still cover offsets.
    instead of deriving them from the index, every wait on the apply is
    keyed by offset, and a conditional is decided at the entry's base
    offset. The switch itself follows in its own PR.
-5. **Re-form and restore in offsets.** Every bound in "Re-form and restore
+5. **Re-form and restore in offsets** (#3812, #3815, #3816, #3819). Every bound in "Re-form and restore
    start in both numbers": `raft_copy/vouch.rs`, `raft-reserved` in
    offsets, the epoch's first offset and lost range, the restore time line
    in offsets, and the propose-time token bucket. The control plane floor:
@@ -762,22 +767,24 @@ its index, so index bounds still cover offsets.
    in `shards/raft/alone_cluster.rs` (`offset_floor`, `request`) and
    `raft_reform/abandon.rs`. Gap segments are already gone from Raft logs
    (step 3). Needs a metadata level.
-6. **Skip reasons on the wire.** `skip_reason` in the 0.8 event batch layout
+6. **Skip reasons on the wire** (#3813, #3820, #3824). `skip_reason` in the 0.8 event batch layout
    and `skipped_reason` on group records and cache watches, as baseline
    (#3362), the client changes and `docs/protocol.md`. Lands with step 5.
-7. **Propose batches.** A publish is one entry; idempotent dedupe per
+7. **Propose batches** (#3826). A publish is one entry; idempotent dedupe per
    batch.
    `FelixRaftBatch`, `FelixRaftIdempotent`. Needs steps 5 and 6 on main.
-8. **Delete the piece machinery** listed in "What goes away", the piece
+8. **Delete the piece machinery** (#3853) listed in "What goes away", the piece
    frame kind with it, and the piece configurations of `FelixRaftCond`,
    `FelixRaftBatch` and `FelixRaftIdempotent`. A log that holds a piece is
    refused (see "Logs that hold pieces").
-9. **Cache shards batch writes per entry.** Built, behind
+9. **Cache shards batch writes per entry** (#3864). Built, behind
    `raft_cache_batch_entries`. Cache shards never took
    the offset-rule marker, so this step is where their versions stop being
    entry indexes.
-10. **Docs and status**: `docs/durable-storage.md`, `docs/per-shard-raft.md`
-   and the docs-site status tables.
+10. **Docs and status**: built. `docs/protocol.md`, `docs/storage-format.md`,
+   `docs/durable-storage.md`, `docs/per-shard-raft.md`, the fleet feature
+   pages and the docs-site status tables say what shipped, and
+   `docs/storage-format.md` records that format v9 is frozen.
 
 Steps 2 to 8 are the large ones and each needs its own adversarial review.
 Step 4 is the one where a missed index-to-offset conversion exposes
@@ -787,7 +794,7 @@ runs on step 7, where the change in openraft entries per record shows.
 
 ## Format v9 freeze
 
-Every step through 9 lands before v9 freezes. Steps 2, 3 and 5 change bytes
+Every step through 9 landed before v9 froze. It is frozen now (step 10). Steps 2, 3 and 5 change bytes
 on disk: the frame (with the reserved stream id), the snapshot's next offset,
 `raft-reserved`, the `raft-epoch` file and the control plane's floor and
 bases. Step 8 removes the piece codes, so the frozen format carries no dead
@@ -816,8 +823,8 @@ differently after, which a frozen format cannot allow.
 - **Large entries can delay small ones** behind them in replication. Pacing
   is by bytes already; check it still bounds the delay.
 - **Throughput and IPM move.** Fewer openraft entries should help;
-  `scripts/perf/ipm-baseline.toml` will need a new baseline, justified by
-  the RF 3 runs.
+  `scripts/perf/ipm-baseline.toml` took a new baseline with step 7 (#3826),
+  justified by the RF 3 runs.
 
 ## Decisions
 

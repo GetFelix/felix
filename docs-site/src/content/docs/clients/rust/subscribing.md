@@ -200,9 +200,9 @@ Under the default policy a full subscriber queue sheds records instead of
 blocking the publisher, so a subscriber can miss records. A durable stream's
 subscription ends with `subscription_lagged` at its first dropped batch. Here is
 how to read the gap. **A jump between consecutive offsets is a drop**, with one
-exception the broker tells you about: a leader that takes or reopens the shard
-writes a generation-start record that takes an offset and is never delivered,
-and the event after it says so in `skipped_before`.
+exception the broker tells you about: offsets that hold no event, such as
+records retention removed or a re-form skipped, which the event after them
+counts in `skipped_before`.
 
 ```rust
 let mut expected: Option<u64> = None;

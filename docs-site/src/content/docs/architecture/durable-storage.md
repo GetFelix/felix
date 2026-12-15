@@ -250,11 +250,12 @@ also why a freshly written index can safely skip its fsync.
 
 A new Raft term's blank entry lands in the log as a generation-start record
 before the leader serves
-(see the [format specification](/architecture/storage-format/)). It takes
-an offset like any other record. `read_range` returns it, but only replication
+(see the [format specification](/architecture/storage-format/)). In a log
+below a Raft shard's offset-rule marker it takes an offset like any other
+record; past the marker it takes none. `read_range` returns it, but only replication
 reads the log that way (`StreamLog::read_log_from`), because it ships and
 compares the log exactly as stored. Subscribers and every other reader go
-through `StreamLog::read_from`, which skips these records, so they see a gap
+through `StreamLog::read_from`, which skips these records, so below the marker they see a gap
 of one offset where each one sits.
 
 ### Sealing, rolling, and retention

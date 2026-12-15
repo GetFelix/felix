@@ -137,9 +137,10 @@ one; the ack is answered only once the last has applied.
   standing, pruned at every advance, so its size is bounded by what is in
   flight, not by poll volume. Stream members refuse every snapshot install
   today (`docs/per-shard-raft.md`, "Group runtime"), so that path is not live.
-- "Each claim entry uses up a stream offset." Correct: the poll skips group
-  records as not data (`queue/raft.rs:480` `is_data`), and `skipped_before` counts them.
-  #3359 removes this for every non-data entry, claims or not.
+- "Each claim entry uses up a stream offset." Correct below the offset-rule
+  marker: the poll skips group records as not data (`queue/raft.rs:480`
+  `is_data`), and `skipped_before` counts them. Past the marker, which every
+  0.8 cluster has, no group entry takes an offset (#3359).
 
 ### Doc claims the code does not back
 
@@ -677,8 +678,9 @@ partitioning leaders, in both modes.
 #3359 makes a Raft entry a record batch with its own base offset and count,
 so group entries stop using up stream offsets. Three consequences here:
 
-- The poll's skip of group records (`queue/raft.rs:480` `is_data`) and the `skipped_before`
-  they cause go away with #3359, for every group entry, not just claims.
+- The poll still skips group records (`queue/raft.rs:480` `is_data`), but past
+  the offset-rule marker they take no offset, so they add nothing to
+  `skipped_before` (#3359).
 - The new ops change the `GroupEntry` payload, not the segment format. If
   #3359 moves group entries out of segment records, the payload moves with
   them unchanged. Whichever lands second rebases on the other's layout block
