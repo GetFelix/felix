@@ -1,3 +1,5 @@
+use crate::store::MetadataStore;
+use crate::store::memory::InMemoryStore;
 use axum::http::StatusCode;
 
 use super::*;
@@ -123,13 +125,14 @@ fn the_route_says_when_the_group_adopts_existing_data() {
 
 #[tokio::test]
 async fn a_memory_store_answers_no_group() {
-    let state = crate::test_support::app_state_ready(std::sync::Arc::new(
-        crate::store::memory::InMemoryStore::new(crate::store::StoreConfig {
-            changes_limit: 10,
-            change_retention_max_rows: Some(10),
-        })
-        .with_shard_engine("raft"),
-    ));
+    let state =
+        crate::test_support::app_state_ready(std::sync::Arc::new(MetadataStore::standalone(
+            InMemoryStore::new(crate::store::StoreConfig {
+                changes_limit: 10,
+                change_retention_max_rows: Some(10),
+            })
+            .with_shard_engine("raft"),
+        )));
     assert_eq!(group_id(&state).await.expect("read"), None);
     assert_eq!(
         state.store.group_identity().await.expect("identity"),

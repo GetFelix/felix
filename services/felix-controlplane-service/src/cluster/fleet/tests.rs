@@ -1,3 +1,4 @@
+use crate::store::MetadataStore;
 use std::collections::BTreeSet;
 
 use super::*;
@@ -115,14 +116,20 @@ fn a_new_cluster_leaves_publisher_principal_to_the_operator() {
 
 /// What only a new cluster finalizes is what a broker does not turn on by
 /// itself: a broker on a restored store must not relax before the control
-/// plane, or the operator, says so.
+/// plane, or the operator, says so. Batch entries are off at a broker until
+/// told too, but every cluster finalizes them, after re-form offsets.
 #[test]
 fn only_a_new_cluster_finalizes_what_brokers_leave_off_until_told() {
     let not_baseline: Vec<_> = NEW_CLUSTER
         .iter()
         .filter(|feature| !felix_common::fleet::BASELINE.contains(feature))
+        .filter(|feature| **feature != felix_common::fleet::RAFT_BATCH_ENTRIES)
         .collect();
     assert_eq!(not_baseline, ONLY_WHEN_NEW.iter().collect::<Vec<_>>());
+    let at = |feature| NEW_CLUSTER.iter().position(|f| *f == feature);
+    assert!(
+        at(felix_common::fleet::RAFT_REFORM_OFFSETS) < at(felix_common::fleet::RAFT_BATCH_ENTRIES)
+    );
 }
 
 /// `finalize_in_order` skips the election gate, which only the election
@@ -365,10 +372,10 @@ fn head_trim_can_be_finalized() {
     assert!(check_operator_finalizable("head_trim").is_ok());
 }
 
-type Shared = Arc<dyn crate::store::ControlPlaneStore + Send + Sync>;
+type Shared = Arc<MetadataStore>;
 
-fn memory() -> Arc<crate::store::memory::InMemoryStore> {
-    Arc::new(crate::store::memory::InMemoryStore::new(
+fn memory() -> Arc<MetadataStore> {
+    Arc::new(crate::store::MetadataStore::in_memory(
         crate::store::StoreConfig {
             changes_limit: crate::config::DEFAULT_CHANGES_LIMIT,
             change_retention_max_rows: Some(1_000),
@@ -378,7 +385,7 @@ fn memory() -> Arc<crate::store::memory::InMemoryStore> {
 
 /// What an operator's seed job creates before any broker is up: a stream
 /// and a cache, named as `contract::shards::assignment` expects.
-async fn seed_job(store: &dyn crate::store::ControlPlaneStore) {
+async fn seed_job(store: &MetadataStore) {
     use crate::model::{
         Cache, ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, Stream, StreamKind,
         Tenant,
@@ -564,6 +571,7 @@ async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
         .await
         .expect("register");
     store
+        .applied_state()
         .faults
         .fleet_finalizes
         .store(1, std::sync::atomic::Ordering::SeqCst);
@@ -607,7 +615,7 @@ async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
 async fn a_restored_store_keeps_fsync_until_the_operator_finalizes() {
     let store = memory();
     seed_job(store.as_ref()).await;
-    let backup = store.export_state().await;
+    let backup = store.applied_state().export_state().await;
     let shared = Arc::clone(&store) as Shared;
     shared
         .import_state(backup, true)

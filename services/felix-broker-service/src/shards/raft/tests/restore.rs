@@ -330,12 +330,10 @@ async fn a_cache_group_restored_at_a_backup_point_re_forms_at_it() {
     .await;
     let leader = leader.expect("a leader");
     let cache = |member: &Member, name: &'static str, request: CacheRequest| {
-        let broker = Arc::clone(&member.broker);
         let engine = Arc::clone(&member.engine);
         let ingress = ingress(&member.shards);
         async move {
             apply_cache_request(
-                &broker,
                 (&engine, Duration::from_secs(10)),
                 Some(&ingress),
                 None,

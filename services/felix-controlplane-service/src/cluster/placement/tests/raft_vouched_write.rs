@@ -3,7 +3,8 @@
 //! the record it lands on, as it does a broker's own report.
 use super::super::plan::VouchedCopy;
 use super::*;
-use crate::store::ControlPlaneStore;
+use crate::store::MetadataStore;
+
 use crate::store::contract::raft_floors::entry;
 use crate::store::contract::raft_targets::{held_set, try_native_report};
 use crate::store::contract::shards::{clear, on_streams_of_its_own};
@@ -14,21 +15,23 @@ const COPY_X: u64 = 41;
 const VOTED_Z: u64 = 43;
 const ROTATED_Z: u64 = 44;
 
-fn raft_store() -> InMemoryStore {
-    InMemoryStore::new(StoreConfig {
-        changes_limit: 1000,
-        change_retention_max_rows: Some(1000),
-    })
-    .with_shard_engine("raft")
+fn raft_store() -> MetadataStore {
+    MetadataStore::standalone(
+        InMemoryStore::new(StoreConfig {
+            changes_limit: 1000,
+            change_retention_max_rows: Some(1000),
+        })
+        .with_shard_engine("raft"),
+    )
 }
 
 /// `{x, y}` formed with voters `{x, y, z}`, then moved to `{x, z}`: the move
 /// dropped the copy ids, `x` reported again, and `z` has not, though the
 /// voters name it under `VOTED_Z`.
-async fn z_unreported(store: &InMemoryStore) -> ShardAssignment {
+async fn z_unreported(store: &MetadataStore) -> ShardAssignment {
     let held = held_set(store).await;
     let mut formed = entry(&held, 1, 1);
-    let mut voters = held.raft_target.clone().expect("target").members;
+    let mut voters = held.raft.target().cloned().expect("target").members;
     voters.insert("broker-z".to_string(), VOTED_Z);
     formed.voters = Some(voters);
     store
@@ -43,14 +46,17 @@ async fn z_unreported(store: &InMemoryStore) -> ShardAssignment {
         .await
         .expect("x");
     let shard = store.get_shard_assignment(&held.key).await.expect("shard");
-    assert_eq!(shard.raft_copy_ids.keys().collect::<Vec<_>>(), ["broker-x"]);
-    assert!(shard.raft_target.is_none());
+    assert_eq!(
+        shard.raft.copy_ids().keys().collect::<Vec<_>>(),
+        ["broker-x"]
+    );
+    assert!(shard.raft.target().is_none());
     shard
 }
 
 /// What placement plans for `shard`'s unreported `broker-z`, from the
 /// registration as it is now.
-async fn vouch(store: &InMemoryStore, shard: &ShardAssignment, copy_id: u64) -> VouchedCopy {
+async fn vouch(store: &MetadataStore, shard: &ShardAssignment, copy_id: u64) -> VouchedCopy {
     let process = store.get_node("broker-z").await.expect("node").status;
     VouchedCopy {
         key: shard.key.clone(),
@@ -63,7 +69,7 @@ async fn vouch(store: &InMemoryStore, shard: &ShardAssignment, copy_id: u64) -> 
     }
 }
 
-async fn write(store: &InMemoryStore, vouched: &VouchedCopy) -> Result<bool, StoreError> {
+async fn write(store: &MetadataStore, vouched: &VouchedCopy) -> Result<bool, StoreError> {
     store
         .record_raft_copy_id(
             &vouched.key,
@@ -77,7 +83,7 @@ async fn write(store: &InMemoryStore, vouched: &VouchedCopy) -> Result<bool, Sto
         .await
 }
 
-async fn stored(store: &InMemoryStore, shard: &ShardAssignment) -> ShardAssignment {
+async fn stored(store: &MetadataStore, shard: &ShardAssignment) -> ShardAssignment {
     store.get_shard_assignment(&shard.key).await.expect("shard")
 }
 
@@ -97,8 +103,8 @@ async fn a_vouch_records_the_copy_and_stores_the_target() {
             Some(true)
         );
         let after = stored(&store, &shard).await;
-        assert_eq!(after.raft_copy_ids.get("broker-z"), Some(&VOTED_Z));
-        let target = after.raft_target.expect("target");
+        assert_eq!(after.raft.copy_ids().get("broker-z"), Some(&VOTED_Z));
+        let target = after.raft.target().expect("target");
         assert_eq!(
             target.members,
             BTreeMap::from([
@@ -129,7 +135,8 @@ async fn a_vouch_planned_on_an_old_registration_is_refused() {
         assert!(
             !stored(&store, &shard)
                 .await
-                .raft_copy_ids
+                .raft
+                .copy_ids()
                 .contains_key("broker-z")
         );
         clear(&store).await;
@@ -156,7 +163,8 @@ async fn a_vouch_for_another_incarnation_or_epoch_is_refused() {
         assert!(
             !stored(&store, &shard)
                 .await
-                .raft_copy_ids
+                .raft
+                .copy_ids()
                 .contains_key("broker-z")
         );
         clear(&store).await;
@@ -196,7 +204,8 @@ async fn a_fenced_pass_does_not_vouch() {
         assert!(
             !stored(&store, &shard)
                 .await
-                .raft_copy_ids
+                .raft
+                .copy_ids()
                 .contains_key("broker-z")
         );
 
@@ -205,7 +214,7 @@ async fn a_fenced_pass_does_not_vouch() {
             super::super::reconciler::apply_pass(&store, &current, &mut Default::default()).await;
         assert!(!outcome.fenced, "{outcome:?}");
         assert_eq!(
-            stored(&store, &shard).await.raft_copy_ids.get("broker-z"),
+            stored(&store, &shard).await.raft.copy_ids().get("broker-z"),
             Some(&VOTED_Z)
         );
         clear(&store).await;
@@ -233,14 +242,14 @@ async fn known_limit_a_vouch_overwrites_a_rotated_copy_reported_after_the_plan()
                 .expect("z")
         );
         let own = stored(&store, &shard).await;
-        assert_eq!(own.raft_copy_ids.get("broker-z"), Some(&ROTATED_Z));
-        let own_target = own.raft_target.expect("one voter of two still matches");
+        assert_eq!(own.raft.copy_ids().get("broker-z"), Some(&ROTATED_Z));
+        let own_target = own.raft.target().expect("one voter of two still matches");
         assert_eq!(own_target.members.get("broker-z"), Some(&ROTATED_Z));
 
         assert!(write(&store, &planned).await.expect("vouch lands"));
         let after = stored(&store, &shard).await;
-        assert_eq!(after.raft_copy_ids.get("broker-z"), Some(&VOTED_Z));
-        let target = after.raft_target.expect("target");
+        assert_eq!(after.raft.copy_ids().get("broker-z"), Some(&VOTED_Z));
+        let target = after.raft.target().expect("target");
         assert_eq!(target.members.get("broker-z"), Some(&VOTED_Z));
         assert!(target.counter > own_target.counter);
 
@@ -252,7 +261,7 @@ async fn known_limit_a_vouch_overwrites_a_rotated_copy_reported_after_the_plan()
                 .expect("z again")
         );
         let healed = stored(&store, &shard).await;
-        assert_eq!(healed.raft_copy_ids.get("broker-z"), Some(&ROTATED_Z));
+        assert_eq!(healed.raft.copy_ids().get("broker-z"), Some(&ROTATED_Z));
         clear(&store).await;
     })
     .await;

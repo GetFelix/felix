@@ -30,16 +30,7 @@ fn assignment() -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     }
 }
 
@@ -48,7 +39,7 @@ fn ids(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
 }
 
 fn reported(mut a: ShardAssignment, pairs: &[(&str, u64)]) -> ShardAssignment {
-    a.raft_copy_ids.extend(ids(pairs));
+    a.raft.copy_ids.extend(ids(pairs));
     a
 }
 
@@ -56,10 +47,10 @@ fn reported(mut a: ShardAssignment, pairs: &[(&str, u64)]) -> ShardAssignment {
 fn no_target_until_every_broker_in_the_set_reported() {
     let mut a = reported(assignment(), &[("broker-a", 1), ("broker-b", 2)]);
     assert_eq!(a.settle_raft_target(true), Ok(false));
-    assert_eq!(a.raft_target, None);
-    a.raft_copy_ids.insert("broker-c".into(), 3);
+    assert_eq!(a.raft.target, None);
+    a.raft.copy_ids.insert("broker-c".into(), 3);
     assert_eq!(a.settle_raft_target(true), Ok(true));
-    let target = a.raft_target.clone().expect("target");
+    let target = a.raft.target.clone().expect("target");
     assert_eq!(target.counter, 1);
     assert_eq!(
         target.members,
@@ -78,7 +69,7 @@ fn the_same_set_keeps_the_counter() {
     a.leader = "broker-b".into();
     a.replicas = vec!["broker-a".into(), "broker-c".into()];
     assert_eq!(a.settle_raft_target(true), Ok(false));
-    assert_eq!(a.raft_target.as_ref().map(|t| t.counter), Some(1));
+    assert_eq!(a.raft.target.as_ref().map(|t| t.counter), Some(1));
 }
 
 #[test]
@@ -93,17 +84,17 @@ fn a_set_change_takes_the_next_counter_and_drops_the_leavers_id() {
         ],
     );
     a.settle_raft_target(true).expect("first");
-    assert!(!a.raft_copy_ids.contains_key("broker-d"));
+    assert!(!a.raft.copy_ids.contains_key("broker-d"));
     a.replicas = vec!["broker-b".into(), "broker-d".into()];
-    a.raft_copy_ids.insert("broker-d".into(), 4);
+    a.raft.copy_ids.insert("broker-d".into(), 4);
     assert_eq!(a.settle_raft_target(true), Ok(true));
-    let target = a.raft_target.expect("target");
+    let target = a.raft.target.expect("target");
     assert_eq!(target.counter, 2);
     assert_eq!(
         target.members,
         ids(&[("broker-a", 1), ("broker-b", 2), ("broker-d", 4)])
     );
-    assert!(!a.raft_copy_ids.contains_key("broker-c"));
+    assert!(!a.raft.copy_ids.contains_key("broker-c"));
 }
 
 #[test]
@@ -113,13 +104,13 @@ fn a_new_copy_id_takes_the_next_counter() {
         &[("broker-a", 1), ("broker-b", 2), ("broker-c", 3)],
     );
     a.settle_raft_target(true).expect("first");
-    a.raft_copy_ids.insert("broker-b".into(), 9);
+    a.raft.copy_ids.insert("broker-b".into(), 9);
     assert_eq!(a.settle_raft_target(true), Ok(true));
-    assert_eq!(a.raft_target.as_ref().map(|t| t.counter), Some(2));
+    assert_eq!(a.raft.target.as_ref().map(|t| t.counter), Some(2));
     // The same id again changes nothing.
-    a.raft_copy_ids.insert("broker-b".into(), 9);
+    a.raft.copy_ids.insert("broker-b".into(), 9);
     assert_eq!(a.settle_raft_target(true), Ok(false));
-    assert_eq!(a.raft_target.as_ref().map(|t| t.counter), Some(2));
+    assert_eq!(a.raft.target.as_ref().map(|t| t.counter), Some(2));
 }
 
 #[test]
@@ -128,7 +119,7 @@ fn the_counter_is_never_reused_at_its_limit() {
         assignment(),
         &[("broker-a", 1), ("broker-b", 2), ("broker-c", 3)],
     );
-    a.raft_target = Some(RaftTarget {
+    a.raft.target = Some(RaftTarget {
         counter: u64::MAX,
         members: ids(&[("broker-a", 1)]),
     });
@@ -150,10 +141,10 @@ fn only_a_report_from_the_placed_epoch_marks_the_group_formed() {
     });
     assert!(!a.mark_raft_formed(0, 0), "an old epoch's leader");
     assert!(!a.mark_raft_formed(1, 1), "another incarnation");
-    assert_eq!(a.raft_formed, None);
+    assert_eq!(a.raft.formed, None);
     assert!(a.mark_raft_formed(0, 1));
     assert_eq!(
-        a.raft_formed,
+        a.raft.formed,
         Some(RaftFormed {
             incarnation: 0,
             epoch: 1
@@ -196,7 +187,7 @@ fn set(nodes: &[&str]) -> BTreeSet<String> {
 
 /// Place `nodes`, each reporting copy 1.
 fn place(record: &mut ShardAssignment, nodes: &[&str]) {
-    record.raft_copy_ids = set(nodes).into_iter().map(|node| (node, 1)).collect();
+    record.raft.copy_ids = set(nodes).into_iter().map(|node| (node, 1)).collect();
     let mut nodes = set(nodes).into_iter();
     record.leader = nodes.next().expect("a leader");
     record.replicas = nodes.collect();
@@ -219,7 +210,7 @@ fn report(record: &mut ShardAssignment, index: u64, voters: &[&str]) -> bool {
 fn formed(nodes: &[&str]) -> ShardAssignment {
     let mut record = assignment();
     place(&mut record, nodes);
-    record.raft_formed = Some(RaftFormed {
+    record.raft.formed = Some(RaftFormed {
         incarnation: record.incarnation,
         epoch: 0,
     });
@@ -292,7 +283,7 @@ fn voters_count_only_at_the_placed_epoch() {
         epoch: 2,
         brokers: set(&["1", "2", "3"]),
     });
-    record.raft_formed = Some(RaftFormed {
+    record.raft.formed = Some(RaftFormed {
         incarnation: record.incarnation,
         epoch: 2,
     });
@@ -309,7 +300,7 @@ fn a_voter_that_reopened_empty_does_not_count() {
     let mut record = formed(&["1", "2", "3"]);
     assert!(report(&mut record, 5, &["1", "2", "3"]));
     assert!(!record.holds_formed_set(&set(&["2", "3", "4"])));
-    record.raft_copy_ids.insert("broker-2".to_string(), 2);
+    record.raft.copy_ids.insert("broker-2".to_string(), 2);
     assert!(
         record.holds_formed_set(&set(&["2", "3", "4"])),
         "broker-2 counts only under the copy it opened"
@@ -318,7 +309,7 @@ fn a_voter_that_reopened_empty_does_not_count() {
         !record.holds_formed_set(&set(&["1", "3", "4"])),
         "broker-1 and broker-3 are still the reported copies"
     );
-    record.raft_copy_ids.insert("broker-3".to_string(), 2);
+    record.raft.copy_ids.insert("broker-3".to_string(), 2);
     assert!(
         record.holds_formed_set(&set(&["1", "3", "4"])),
         "only broker-1 is left of the reported copies"
@@ -335,16 +326,16 @@ fn a_target_waits_for_reported_voters_to_keep_a_majority_of_its_copies() {
     let mut record = formed(&["1", "2", "3"]);
     assert!(report(&mut record, 5, &["1", "2", "3"]));
     assert_eq!(record.settle_raft_target(true), Ok(true));
-    record.raft_copy_ids.insert("broker-2".to_string(), 2);
+    record.raft.copy_ids.insert("broker-2".to_string(), 2);
     assert_eq!(
         record.settle_raft_target(true),
         Ok(true),
         "one copy replaced"
     );
-    let kept = record.raft_target.clone();
-    record.raft_copy_ids.insert("broker-3".to_string(), 2);
+    let kept = record.raft.target.clone();
+    record.raft.copy_ids.insert("broker-3".to_string(), 2);
     assert_eq!(record.settle_raft_target(true), Ok(false));
-    assert_eq!(record.raft_target, kept, "the target stays as it was");
+    assert_eq!(record.raft.target, kept, "the target stays as it was");
     assert_eq!(
         record.settle_raft_target(false),
         Ok(true),
@@ -354,12 +345,12 @@ fn a_target_waits_for_reported_voters_to_keep_a_majority_of_its_copies() {
     // A replication factor 1 copy that reopened empty is the whole group.
     let mut single = formed(&["1"]);
     assert!(report(&mut single, 3, &["1"]));
-    single.raft_copy_ids.insert("broker-1".to_string(), 2);
+    single.raft.copy_ids.insert("broker-1".to_string(), 2);
     assert_eq!(single.settle_raft_target(true), Ok(false));
 
     // No report yet holds no target of the current set.
     let mut quiet = formed(&["1", "2", "3"]);
-    quiet.raft_copy_ids.insert("broker-2".to_string(), 2);
+    quiet.raft.copy_ids.insert("broker-2".to_string(), 2);
     assert_eq!(quiet.settle_raft_target(true), Ok(true));
 }
 
@@ -372,7 +363,7 @@ fn only_a_vouched_broker_reports_voters() {
     let named = |nodes: &[&str]| -> BTreeMap<String, u64> {
         set(nodes).into_iter().map(|node| (node, 1)).collect()
     };
-    record.raft_target = Some(RaftTarget {
+    record.raft.target = Some(RaftTarget {
         counter: 1,
         members: named(&["1", "2", "3"]),
     });
@@ -393,7 +384,7 @@ fn only_a_vouched_broker_reports_voters() {
     // broker-3 leaves the set; the change clears the target.
     assert!(report(&mut record, 5, &["1", "2", "3"]));
     place(&mut record, &["1", "2", "4"]);
-    record.raft_target = None;
+    record.raft.target = None;
     assert!(record.may_report_voters("broker-1", &named(&["1", "2", "4"])));
     assert!(
         !record.may_report_voters("broker-3", &named(&["1", "2", "3"])),
@@ -403,7 +394,7 @@ fn only_a_vouched_broker_reports_voters() {
         !record.may_report_voters("broker-4", &named(&["1", "2", "4"])),
         "placed, but not a kept voter"
     );
-    record.raft_copy_ids.insert("broker-1".into(), 7);
+    record.raft.copy_ids.insert("broker-1".into(), 7);
     assert!(
         !record.may_report_voters("broker-1", &named(&["1", "2", "4"])),
         "a kept voter that reopened under a new copy"
@@ -415,7 +406,7 @@ fn only_a_vouched_broker_reports_voters() {
 #[test]
 fn a_raised_floor_does_not_freeze_the_voters() {
     let mut record = formed(&["1", "2", "3"]);
-    record.raft_floor = Some(super::super::RaftFloor {
+    record.raft.floor = Some(super::super::RaftFloor {
         incarnation: record.incarnation,
         offset_floor: u64::MAX,
         epoch: 0,
@@ -448,7 +439,7 @@ fn a_kept_voters_report_releases_a_held_target() {
     let mut record = formed(&["1", "2", "3"]);
     assert!(report(&mut record, 5, &["1", "2", "3"]));
     place(&mut record, &["1", "4", "5"]);
-    let copies = record.raft_copy_ids.clone();
+    let copies = record.raft.copy_ids.clone();
     assert!(
         record.holds_formed_target(&copies),
         "the kept voters name one of three"

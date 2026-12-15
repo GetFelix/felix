@@ -13,14 +13,14 @@
 //! # One log, three semantics
 //!
 //! A stream is the log read forward, a cache is a key-to-latest-value
-//! projection of it, and a queue is a durable cursor over it. They are not
-//! three subsystems:
+//! projection of it, and a queue is a cursor over it. They are not three
+//! subsystems:
 //!
 //! - [`Subscription`] and [`Cursor`] read the log forward.
 //! - [`CacheWatchHub`] delivers each applied write in the shard's write order.
-//! - [`GroupReader`], [`ConsumerGroups`] and [`DeadLetters`] are the queue: a
-//!   claim, an acknowledgement, a redelivery after a visibility timeout, and an
-//!   offset given up on.
+//! - [`RaftGroups`] is the queue: a claim, an acknowledgement, a redelivery
+//!   after a visibility timeout, and an offset given up on, each written as
+//!   an entry in the stream shard's own log.
 //! - [`replication`] stores what a leader shipped, on a follower.
 //! - [`DurableStorage`] is the disk-backed side, for streams created
 //!   `durable: true`.
@@ -83,10 +83,10 @@ pub use cache::{CacheChangeEvent, CacheWatchFilter, CacheWatchHub, CacheWatchSub
 
 // Queues.
 pub use queue::{
-    ClaimHolder, ClaimState, Claimed, Claims, ClaimsSetting, ConsumerGroups, CreatedBy,
-    CreationToken, DeadLetters, Fenced, Folded, FreshGroups, GroupConsensus, GroupConsumer,
-    GroupEntry, GroupKey, GroupOp, GroupReader, GroupSnapshot, GroupState, GroupTable, Proposed,
-    RaftGroups, Seek, ShardGroups, TableRefused,
+    ClaimHolder, ClaimState, Claimed, Claims, ClaimsSetting, CreatedBy, CreationToken, Fenced,
+    Folded, FreshGroups, GroupConsensus, GroupConsumer, GroupEntry, GroupKey, GroupOp,
+    GroupSettings, GroupSnapshot, GroupState, GroupTable, Proposed, RaftGroups, Seek, ShardGroups,
+    TableRefused,
 };
 
 // Durability.

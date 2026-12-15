@@ -427,8 +427,8 @@ where
         // the write and a later raise would leave a counted entry above the
         // synced reservation. A failed raise fails the append and the
         // callback never fires.
-        if let Some(last) = last {
-            shared.reserve_through(last.index).await?;
+        if let (Some(last), Some(end)) = (last, base) {
+            shared.reserve_through(last.index, end).await?;
         }
         if earlier
             .iter()

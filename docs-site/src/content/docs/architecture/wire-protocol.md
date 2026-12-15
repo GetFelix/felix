@@ -434,7 +434,9 @@ One cache change on a watch's event stream.
   "key": "string",
   "value": "base64-encoded-bytes | absent",
   "offset": "number",
-  "expires_at_millis": "number | absent"
+  "expires_at_millis": "number | absent",
+  "skipped_before": "number | absent",
+  "skipped_reason": "string | absent"
 }
 ```
 
@@ -443,6 +445,10 @@ One cache change on a watch's event stream.
 - `offset` is the change's cache-log offset; checkpoint `offset + 1` to resume
 - Offsets are sparse on a filtered watch, so a gap between them is not a drop
   signal; `cache_watch_lagged` is
+- `skipped_before` and `skipped_reason` (as in Skip reasons) are reserved for
+  offsets the watch passes over. The broker never passes over a hole in a cache
+  watch today, so the count is 0 and both are left out. They would go only to a
+  client that offered `0x0800`
 
 #### CacheWatchLagged
 
@@ -949,8 +955,8 @@ and a frame with `0x0800` but not `0x0020` is rejected.
 
 `skip_reason` is part of the 0.8 layout of `0x0800`, not a bit of its own:
 every 0.8 client offers `0x0800`, so every 0.8 peer reads the byte. Group
-records carry the same reason as `skipped_reason`, a string, whenever
-`skipped_before` is not 0.
+records and cache watch changes carry the same reason as `skipped_reason`, a
+string, whenever `skipped_before` is not 0.
 
 | Code | Name | What the skipped offsets were |
 | --- | --- | --- |

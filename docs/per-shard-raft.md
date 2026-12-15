@@ -938,7 +938,10 @@ control plane still never calls a broker:
    `placed` record, appends the base to `raft_bases`, sets the voters as
    the epoch's seed with each broker's part of the plan (`raft_seed.starts`)
    and starts an empty ordered list, in one write the shard feed carries to
-   every broker. The command is level 51, so no member
+   every broker. The metadata leader holds the plans and proposes this
+   write through the metadata log like any other, so it counts as written
+   only once it has committed, and every member and the next leader hold
+   it. The command is level 51, so no member
    that cannot apply it is ever asked to: a member below that level would
    refuse the entry and keep the old epoch while the others start the next.
 4. **Start.** Each listed broker sees the new epoch in its shard feed and,
@@ -953,7 +956,9 @@ land twice: the second one finds the group one epoch on, which the control
 plane reads as written when the record holds this plan's base and voters.
 So a request dropped while its write is in flight leaves nothing stuck: the
 write goes back to due and the next request writes it again or finds it
-written.
+written. A write that timed out goes back to due too, since it may still
+commit. Below metadata level 61 the record holds the base without its
+offsets, and is read as written all the same.
 
 **What a start needs.** A broker cannot plan on its own: the plan reads
 every broker's copy. So the epoch write records each broker's part of the
@@ -1940,10 +1945,11 @@ cells need it, and modelled first").
 The publish path on a Raft shard:
 
 1. The broker hands the batch to `propose`, in its commit order.
-2. The engine hands openraft one entry per record, in one write, and
-   names the term the publish was admitted at ("A batch is written only at the term it
-   was admitted at"). openraft assigns each the next index, which is the
-   record's offset.
+2. The engine hands openraft one entry per record, or one entry for the
+   whole publish once the fleet has finalized batch entries ("Batch
+   entries"), in one write, and names the term the publish was admitted at
+   ("A batch is written only at the term it was admitted at"). openraft
+   assigns each entry the next index.
 3. openraft calls the adapter's `append`. The adapter runs `begin_append`
    and `commit` on the `DiskLog`, under group commit.
 4. `propose` returns the `Written` position. A `Leader` write is then
@@ -2191,7 +2197,8 @@ offset to order by before the write. The order is the order of the calls:
 1. `propose` puts the batch on the queue before it returns its future.
    Dropping the future takes nothing back.
 2. One task per shard takes everything queued that was admitted at one
-   term and hands it to openraft in one go, one entry per record. Batches
+   term and hands it to openraft in one go, one entry per record or per
+   batch ("Batch entries"). Batches
    that arrive while an append runs go down together in the next call. The
    task starts with the shard's first publish, so a shard that takes none
    has no task. It runs on the runtime the group was opened on, not on the
@@ -2864,7 +2871,7 @@ flight.
 
 The runtime is built, in `crates/server/felix-replication/src/raft.rs`,
 behind the `raft` cargo feature of `felix-replication`, which the broker
-service turns on by default. A broker with a node id runs it, and refuses to start without
+service always turns on. A broker with a node id runs it, and refuses to start without
 the internal listener. Without durable storage it runs only memory groups, and
 the control plane gives it only in-memory stream shards (`docs/control-plane.md`,
 "Nodes without durable storage"). A standalone broker, with no node
@@ -2883,7 +2890,8 @@ synced offset reservation: the log fsyncs on the broker's `Periodic`
 schedule, and once a second under `None`. Otherwise it fsyncs on every
 commit ("Proposal: commit on a written majority on relaxed brokers"). A standalone broker serves each in-memory stream shard as a memory group
 of one (`docs/memory-groups-design.md`), and one with no durable storage
-runs only those, on a runtime that opens no group on a disk. `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
+runs only those and its caches, on a runtime that opens no group on a disk
+("A cache without a disk"). `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
 `None` fsync each group re-forms itself from its own copy ("A standalone
 broker re-forms itself"). A standalone data directory written by 0.7 is refused at startup; 0.8 does not migrate it.
 The cluster test suites run on Raft only (see
@@ -3251,7 +3259,12 @@ that thread's queue, and one wake-up runs every ready task of every group.
 - Work all groups share never runs on, or waits for, one group's thread,
   or a stream group busy opening in bulk would hold up a cache group (#3503).
   Heartbeat batches' timers and sends and the data root's mark writes run on
-  the broker runtime. Once a peer has its full set of connections, a send
+  the broker runtime, except where stream groups have no threads and the
+  cache group has one. There the broker runtime is the busy one when shards
+  open in bulk, so the cache group's heartbeat batches, votes and read
+  indexes go through a 2-thread Raft control runtime with a peer listener
+  and connections of their own (#3808; `docs/internal-protocol.md`, "Raft control listener").
+  Once a peer has its full set of connections, a send
   takes no lock held across an await (one waits only while the pool dials up
   to its size). Quinn drivers and stream pumps run on the QUIC I/O runtime,
   or else the runtime the peer endpoint was bound on.
@@ -3284,9 +3297,11 @@ answers about as many.
 The runtime wraps its transport (`raft/beats.rs`). A heartbeat, an append
 with no entries, waits up to `beat_window` (1 ms by default) for others to the
 same broker, and then all of them go as one message, answered with one result
-per heartbeat in order. openraft sends a heartbeat through the same client as
-its appends, as a stream of one request; any other append with no entries
-carries a commit, not a heartbeat, even the last of its stream, and is not held
+per heartbeat in order. openraft sends heartbeats through a client of their
+own (`new_heartbeat_client`), and only that client's appends wait. An append
+with no entries from the replication client carries a commit or probes where
+the follower's log matches, after a refusal or an error. It is not a
+heartbeat and is not held, even when it is the only append of its stream
 (`raft/network/client.rs`, and "A commit goes on the next append" below). This is the pattern openraft points to in
 openraft#2390 (`examples/multi-raft-kv`). Since the node ticker checks every
 group on the same tick, the heartbeats of all the groups due on a tick land in
@@ -3399,7 +3414,11 @@ append therefore goes at once when its hold ends, never in a heartbeat batch
 (see [Heartbeats sent together](#heartbeats-sent-together)), also when
 openraft ends the stream during the hold: openraft opens a follower's next
 stream only once every append of the last one is answered, so a held append in
-a batch would hold up the next write for the window. In a batch its
+a batch would hold up the next write for the window. That holds for a commit
+that reaches the follower's replication task while it is idle, which openraft
+sends as a stream of one append, the same shape as a heartbeat. Right after an
+election the follower that answers second gets its commit that way, and in a
+batch the first write reached it a window late (#3849). In a batch its
 round trip took the batch window as well, a median of 2.2 ms against 0.3 ms
 alone, and about a third of writes went out behind one. Their
 acknowledgements formed a second mode near 2.5 ms, the mode the GCP run in
@@ -4026,11 +4045,12 @@ no end for an entry fails with an error.
   (version 3), and a learner pulling a re-formed group's base is told the
   first entry's offset and rule (base answer 10). A re-form's gap still
   reserves one offset for every index a lost tail could have held, marker
-  or not: counting fewer could give out an acknowledged offset again. The
-  epoch also starts no lower than its first index: no entry takes more
-  than one offset, so no lost tail below that index held an offset at or
-  past it, however far blanks left the base's offsets behind its indexes
-  (`frame_log::gap_end_offset`).
+  or not: counting fewer could give out an acknowledged offset again. Such
+  a base, written before the control plane kept first offsets, also starts
+  the epoch no lower than its first index: it predates batch entries, so no
+  entry took more than one offset and no lost tail below that index held
+  an offset at or past it, however far blanks left the base's offsets
+  behind its indexes (`frame_log::gap_end_offset`).
 - **Conditional writes.** A conditional batch expects the log id of the
   entry its offset follows, read from the leader's log
   (`propose::expected_last`), since an offset no longer names an index.
@@ -4047,6 +4067,78 @@ no end for an entry fails with an error.
 > `raft::tests::offset_rule::a_conditional_batch_past_the_marker_is_kept_as_one_run`,
 > `raft::tests::commit::entries_after_the_marker_take_one_offset_per_record` and
 > `raft::wire::tests::an_offset_rule_marker_is_its_own_tag_and_carries_nothing_else`.
+
+### Batch entries
+
+Once the fleet has finalized `raft_batch_entries`, a stream shard's leader
+proposes a publish of several records as one entry (`Command::packed`, wire
+entry tag 12, a data frame of several records on disk). The entry takes one
+offset per record, commits or is cut whole, and a reader on any member gets
+each record at its own offset. A plain, a conditional and an idempotent
+batch all go this way:
+
+- **Conditional.** Every member decides the entry once, at its base offset.
+  Expected there, all its records land; anywhere else it is stored as a
+  blank and none do.
+- **Idempotent.** The entry names the producer and the batch's sequence.
+  Every member's producer table holds the batch whole or not at all, so a
+  re-send is answered from it or written as new; no leader change leaves
+  part of it to finish.
+
+Three publishes stay an entry per record: a batch of one record, a Kafka
+producer's records (each its own one-record batch), and the rest of a batch
+an earlier leader wrote as pieces and a leader change cut. A batch entry is
+at most one append (`MAX_RECORD_BYTES`), so a publish past that is refused
+with `TooLarge` before it takes an index, even when each record would fit
+on its own.
+
+**The gate.** A build without the tag refuses the entry, which stalls
+replication to that member until it is upgraded. Only the leader looks at
+the gate, when it splits a publish; apply never does.
+Every build that has the tag applies both shapes, and old entries in a log
+apply as they always did. The feature needs `raft_snapshot_offsets` and
+`raft_reform_offsets` finalized first: once an entry can take several
+offsets, an offset can sit far above its index, and a re-form that started
+an epoch's offsets at its first index would hand out offsets again. It is
+not part of the broker's baseline: a broker waits for the control plane to
+finalize it.
+
+**No re-form plans a batch entry's offsets by index.** Each path that
+plans a re-form takes the first offset from the offset bounds once batch
+entries can be in the log:
+
+- **The control plane's survey.** Once `raft_batch_entries` is finalized, a
+  shard where a broker it asked did not answer that it plans in offsets (a
+  broker rolled back to an older build) is blocked instead of planned. Every
+  request reads the gate again, so a plan made just before the gate was
+  finalized blocks the same way when it settles or applies after it.
+- **A group of one, in a cluster or standalone.** Its broker plans by
+  itself, in offsets once it knows the fleet finalized batch entries.
+  Until then, and always on a standalone broker, the plan keeps the first
+  offset at the first index unless an offset bound from its copy is higher.
+  Only a copy that held batch entries has one, and the epoch then starts
+  above it.
+- **The reservation.** `raft-reserved` covers a batch entry's offsets:
+  each raise goes `STEP` offsets past the end of the entry that needs it,
+  and an open raises it over the entries on disk in offsets as well as
+  indexes. So a relaxed crash that takes counted batch entries still
+  leaves a bound above every offset they were given.
+
+> **Tests:** `raft::tests::batch_entries::a_finalized_fleet_writes_a_publish_as_one_entry`,
+> `raft::tests::batch_entries::an_unfinalized_fleet_writes_an_entry_per_record`,
+> `raft::tests::batch_entries::old_entries_and_batch_entries_apply_alike_on_every_member`,
+> `raft::tests::batch_entries::a_conditional_publish_lands_whole_or_not_at_all`,
+> `raft::tests::idempotent::a_batch_entry_is_held_whole_and_its_resend_answered`,
+> `raft::tests::propose::a_batch_entry_is_one_command_only_where_it_may_be`,
+> `raft::wire::tests::a_batch_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build`
+> `raft::tests::batch_entries::a_read_from_inside_a_batch_entry_starts_at_its_offset`,
+> `raft::tests::batch_entries::a_member_with_the_gate_shut_applies_batch_entries_and_proposes_per_record`,
+> `raft::tests::batch_entries::a_batch_entry_cut_by_a_leader_change_is_lost_whole_and_resent_whole`,
+> `raft::tests::batch_entries::a_snapshot_ending_at_a_batch_entry_installs_at_its_end_offset`,
+> `raft_log::tests::written_commit::a_batch_entry_reserves_its_offsets_not_only_its_index`,
+> `raft_copy::tests::alone::a_group_of_one_with_batch_entries_re_forms_past_their_offsets`,
+> `store::reform::tests::finalized_batch_entries_block_a_plan_that_is_not_in_offsets`
+> and `store::reform::tests::a_plan_made_before_batch_entries_are_finalized_does_not_settle_by_index`.
 
 ### Reads
 
@@ -4732,9 +4824,11 @@ written, and a gap, an unknown producer, an expired sequence and a reused
 one are refused with the same errors.
 
 What makes it hold across a leader change is where the sequences live.
-A producer's batch is one record, and its entry carries the producer's
+Each record of a producer's batch is an entry that carries the producer's
 mark: the producer id, the sequence, the record's position in the batch and
-the batch's length. The mark is stored in the record and
+the batch's length. Once the fleet has finalized batch entries a new batch
+is one entry that names the producer and the sequence, and the log holds it
+whole or not at all ("Batch entries"). The mark is stored in the record and
 sent with the entry, so every member's log holds it, and each member
 derives every producer's place from its own log, the same way every log
 does (`docs/storage-format.md`, "Producer marks"). A log that a
@@ -4743,7 +4837,10 @@ producer is kept in a leader's memory alone.
 
 `FelixRaftIdempotent.tla` checks this over Raft elections, for a producer
 with two batches in flight: a re-send to any leader, after a change of
-leader and after a batch cut short by one, never commits a record twice. Its twin `FelixRaftIdempotentMemory`, where a leader
+leader and after a batch cut short by one, never commits a record twice,
+with batches written as pieces, as one entry each (`FelixRaftIdempotentWhole`),
+and with the switch between the two after the first term
+(`FelixRaftIdempotentWholeMixed`). Its twin `FelixRaftIdempotentMemory`, where a leader
 keeps the table in memory and starts it empty when it wins a term, writes a
 re-send to the next leader a second time.
 
@@ -5478,6 +5575,12 @@ broker on this build reports.
 > `the_same_entries_fold_to_the_same_table`,
 > `attempts_fold_until_the_record_is_passed`,
 > `a_setting_survives_seek_and_delete`.
+
+An in-memory stream's groups run the same reader over its memory group
+(`docs/memory-groups-design.md`). Their table lives in that group's memory,
+beside the stream's records, so it is lost with them on a restart or a move.
+Every broker setting for groups (visibility, attempt bound, in-flight cap)
+applies to both.
 
 **Publishers and record headers.** A record on a Raft shard keeps the
 publisher id (the principal that published it,
@@ -6849,7 +6952,7 @@ either:
   storage id from a node that has any directory declared dead. The broker
   comes back only with a new data directory (a wiped disk, or
   `rotate-storage-id`), so a copy the plan left out never votes as itself.
-- The dead set a plan takes (`ControlPlaneStore::dead_nodes`) is the nodes
+- The dead set a plan takes (`MetadataStore::dead_nodes`) is the nodes
   whose registered storage id was declared dead, plus those declared and
   since deleted. A broker that registered again under a new storage id is
   live again and must answer like any placed broker. Returning never
@@ -7215,6 +7318,45 @@ no more of them than are in flight. A write that fails or whose caller gives
 up stops holding the floor. Such a write has no retry guarantee: a client that
 sends it again after an unknown outcome may apply it twice.
 
+### A cache without a disk
+
+Only a standalone broker without durable storage has a cache with no log:
+in a cluster every cache shard is placed on brokers with storage. Such a
+broker runs each cache as a memory group of one
+(`raft/memory_group/cache.rs`), fed beside its in-memory streams and opened
+on demand by the first operation on a new cache.
+
+- **The same state machine.** The group spreads its keys over 16
+  `CacheState`s by a hash of the key, each under its own lock, so puts to
+  different keys rarely wait on each other. All of a key's operations go
+  to one of them. A write is stamped by the leader's rule, given the next
+  index from one counter for the group and applied, all under its state's
+  lock, and is answered from its own apply. A plain delete reads the value
+  and deletes that version in the same step, so it needs no rounds.
+- **No entries in the log.** Nothing reads a cache's writes back: the
+  group has no follower, builds no snapshot, serves no watch and is lost
+  on restart. So they are not appended to its `MemLog`, which would only
+  copy each value under the lock. The group's log holds just the entries
+  that formed it.
+- **Admitted like any memory group.** A write checks the lease, the
+  generation and the close at admission and the lease again at its answer.
+  A read checks the lease. On a standalone broker the lease always holds.
+- **Expiry.** A read that finds a value only the clock says has lapsed
+  writes the expire first, as a leader does. A task deletes each value
+  when `next_expiry` says it is due, and a put that expires sooner wakes it.
+- **Versions** are the write's index plus the group's open time in
+  microseconds. A version from before a restart, or from the group of a
+  deleted cache, names nothing written here unless the old group averaged
+  more than a write a microsecond.
+- **Unbounded.** The state is never sent as a snapshot, so it has no
+  `cache_full` bound.
+- **No counters or watches.** Counters are refused (Fatal): a sum any
+  restart resets is worse than none. Watches are not advertised.
+
+Deleting or replacing the cache closes its group at once
+(`EngineLogs::close_cache_through`), so no write to the new incarnation
+lands in the old group.
+
 ### How big a cache group gets
 
 A member that is behind its leader's purge, or a new member, catches up
@@ -7317,8 +7459,9 @@ A broker that runs Raft shards also runs every
 cache shard it is placed on as a Raft group, when it has durable storage
 and the cache is registered here. The group's replica count is the cache's
 `replication_factor` from the control plane; a cache whose control plane
-does not send one is never formed, like a stream. An in-memory cache stays
-in memory, with one owner and no group.
+does not send one is never formed, like a stream. A broker without durable
+storage runs each cache as a memory group instead ("A cache without a
+disk").
 
 - **Where the log lives.** The member's directory is the cache shard's
   own, under the cache store's root (`<data>/caches/<incarnation dir>`), never

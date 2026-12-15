@@ -8,8 +8,8 @@ use felix_controlplane_service::model::{
     self as model, ConsistencyLevel, DeliveryGuarantee, Namespace, Node, NodeCapacity,
     NodeLifecycle, NodeSpec, NodeStatus, RetentionPolicy, Stream, StreamKind, Tenant,
 };
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 
 use super::*;
 use crate::shards::watch::ShardAssignment;
@@ -43,8 +43,8 @@ fn node(node_id: &str, port: u16) -> Node {
 
 /// The in-memory stream "ticks" with one shard, and broker-a alone
 /// registered, so placement puts the shard there.
-async fn control_plane() -> InMemoryStore {
-    let store = InMemoryStore::new(StoreConfig {
+async fn control_plane() -> MetadataStore {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 1000,
         change_retention_max_rows: Some(1000),
     });
@@ -92,7 +92,7 @@ async fn control_plane() -> InMemoryStore {
     store
 }
 
-async fn current(store: &InMemoryStore) -> model::ShardAssignment {
+async fn current(store: &MetadataStore) -> model::ShardAssignment {
     store
         .list_shard_assignments()
         .await

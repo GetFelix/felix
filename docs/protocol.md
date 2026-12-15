@@ -91,7 +91,7 @@ Field definitions:
   | `0x0100` | `BINARY_PUBLISH_IDEMPOTENT` | Modifier on `0x0008`: the batch carries an idempotent producer's id and sequence |
   | `0x0200` | `BINARY_PUBLISH_ACK_CODE` | Modifier on `0x0010`: a failed ack carries an error code and retry class |
   | `0x0400` | `BINARY_PUBLISH_ACK_DETAIL` | Modifier on `0x0200`: the code is followed by the error's `detail` (reason, suggested wait) |
-  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event, and a `skip_reason` |
+  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event, and a `skip_reason`. A cache watch's `cache_event` carries the same two fields only to a client that offered it |
   | `0x1000` | `BINARY_PUBLISH_ACK_OFFSET` | Modifier on `0x0010`: a successful ack ends with the offset of the batch's first record. Offered by a client, it also lets `publish_ok` carry `offset` |
   | `0x2000` | `EVENT_BATCH_PUBLISHER` | Modifier on `0x0002` or `0x0004`: the batch carries the principal that published its events. See [Event batch publisher](#event-batch-publisher) |
   | `0x4000` | `EVENT_BATCH_TIMESTAMPS` | Modifier on `0x0002` or `0x0004`: each event is preceded by its record's append time. See [Event batch timestamps](#event-batch-timestamps) |
@@ -684,8 +684,8 @@ offset 0, as with any new group.
 
 `group_seek` and `group_delete` need `group.manage`; `group_describe` needs
 `group.consume`, like the dead-letter list. Both writes are made under the
-shard's write fence and acknowledged under the same rule as a group ack, and the
-cursor and dead-letter logs they write ship with the shard.
+shard's write fence and acknowledged under the same rule as a group ack. Both
+are entries in the shard's log, so they replicate with it.
 
 `group_describe` and `group_dead_letters` are reads of the leader's state and
 are checked like a `state_get`: refused with `shard_unavailable` when this
@@ -1033,7 +1033,8 @@ the same state.
 ### CacheEvent (server -> client)
 ```
 { "type": "cache_event", "key": "<string>", "value": "<base64|absent>",
-  "offset": <u64>, "expires_at_millis": <u64|absent> }
+  "offset": <u64>, "expires_at_millis": <u64|absent>,
+  "skipped_before": <u64|absent>, "skipped_reason": "<reason>"|absent }
 ```
 
 One change on the watch's event stream. An absent `value` means the key was
@@ -1043,6 +1044,15 @@ deleted. `offset` is the change's cache-log offset, the resume anchor.
 Offsets on a filtered watch are naturally sparse (other keys' changes consume
 them), so a gap between consecutive offsets is **not** a drop signal here, the
 way it is for a stream subscription. `cache_watch_lagged` is.
+
+`skipped_before` and `skipped_reason` (see [Skip reasons](#skip-reasons)) are
+reserved for offsets the watch passes over. Today the broker never passes over
+a hole in a cache watch: a resume below what a member kept, a re-form gap, a
+trim or a snapshot install ends in a resnapshot (`resnapshot` on
+`cache_watch_started`) or `cache_watch_lagged`, so the count is `0` and both
+fields are left out. They are in the 0.8 format so a later release can report
+a skip without a new flag, and would go only to a client that offered `0x0800`
+in `client_flags`.
 
 ### CacheWatchLagged (server -> client)
 ```
@@ -1761,13 +1771,15 @@ contract. The producer id and sequence are in each record's entry, so every
 member's log holds them and a leader elected later answers a re-send from its
 own log. The batch is written exactly once.
 
-On Raft each record is a log entry of its own. A batch goes to the group as one
+On Raft, once the cluster finalizes `raft_batch_entries`, a batch is one log
+entry: it is held whole or not at all, and a re-send is answered from it.
+Until then each record is a log entry of its own. A batch goes to the group as one
 write, so a lapsed lease refuses all of it or none. A leader that stops
 partway can leave only the start of a batch in the next leader's log; the
 re-send then writes just the missing records and is answered from the first
 record's original offset. Other records can lie between the two parts, so a
 reader sees the batch's records in order but not always as one run. See
-`docs/per-shard-raft.md`, "Idempotent publishes".
+`docs/per-shard-raft.md`, "Idempotent publishes" and "Batch entries".
 
 A producer is known while any of its batches is in the log. One whose batches
 retention has removed entirely is forgotten, as is the one whose newest batch
@@ -2171,8 +2183,9 @@ u64 offset
 A batch's offsets are contiguous, so the record at index `i` is at `offset + i`,
 with one exception: on a Raft shard, a re-sent idempotent batch that a leader
 change cut short is answered with its first record's original offset, and other
-records can lie between the part written before the cut and the rest. See
-`docs/per-shard-raft.md`, "Idempotent publishes".
+records can lie between the part written before the cut and the rest. A batch
+written as one entry, once the cluster finalizes `raft_batch_entries`, is never
+cut. See `docs/per-shard-raft.md`, "Idempotent publishes".
 
 An ack carries an offset only if the broker sent it after the batch was
 written. The broker leaves the bit off when it has no offset to give: the stream
@@ -2882,8 +2895,9 @@ A reader MUST accept a code it does not know and report it as `unknown`,
 never as `removed`, which would hide a loss. Refusing the frame would end
 every subscription when a later release adds a reason. A new code needs no
 new flag bit, because the byte is always there and the layout does not
-change. Group records carry the same reason by name, as
-`skipped_reason` (see [GroupRecords](#grouprecords-server---client)).
+change. Group records and cache watch changes carry the same reason by name, as
+`skipped_reason` (see [GroupRecords](#grouprecords-server---client) and
+[CacheEvent](#cacheevent-server---client)).
 
 When one count covers runs with two reasons, such as records retention
 removed just below a re-form's gap, the batch carries the more serious one:

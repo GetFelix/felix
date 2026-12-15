@@ -49,7 +49,7 @@ use tokio::sync::RwLock;
 use crate::cache::CacheWatchHub;
 use crate::durable::DurableStorage;
 use crate::error::{BrokerError, Result};
-use crate::queue::{ConsumerGroups, DeadLetters, GroupReader};
+use crate::queue::GroupSettings;
 use crate::stream::{QueueBytes, RingBytes, StreamState, SubQueuePolicy};
 use keys::{CacheKey, NamespaceKey, StreamKey, TopicKey};
 
@@ -137,19 +137,16 @@ pub struct Broker {
     catalog_wanted: Arc<tokio::sync::Notify>,
     /// See [`Broker::catalog_changes`].
     catalog_changes: AtomicU64,
-    /// Serves consumer groups, when this broker keeps their positions.
-    group_reader: Option<Arc<GroupReader>>,
-    /// Consumer-group positions, when this broker has somewhere to keep them.
+    /// How consumer groups are served, when this broker serves them.
     ///
-    /// `None` without durable storage, and deliberately not faked in memory: a
-    /// group whose position is lost on restart redelivers everything it had
-    /// already processed, which is worse than refusing to run a queue at all.
-    consumer_groups: Option<Arc<ConsumerGroups>>,
+    /// `None` without durable storage: a broker that keeps nothing on disk
+    /// refuses every group operation rather than run queues whose positions
+    /// any restart loses.
+    group_settings: Option<GroupSettings>,
     /// Counters, when this broker has somewhere to write their log.
     ///
     /// `None` without durable storage, and deliberately not faked in memory:
-    /// a sum that any restart resets is worse than refusing to count at all —
-    /// the same argument consumer groups make about their cursors.
+    /// a sum that any restart resets is worse than refusing to count at all.
     counters: Option<Arc<felix_storage::CounterStore>>,
     /// Fanout for cache watches, when the cache store can observe its writes.
     ///
@@ -262,8 +259,7 @@ impl Broker {
             cache_registration_required: Default::default(),
             catalog_wanted: Default::default(),
             catalog_changes: AtomicU64::new(0),
-            consumer_groups: None,
-            group_reader: None,
+            group_settings: None,
             counters: None,
             cache_watches,
             read_bounds: Arc::default(),
@@ -430,21 +426,10 @@ impl Broker {
         self
     }
 
-    /// Where consumer groups keep their positions, and how long a claim stands.
-    pub fn with_consumer_groups(
-        mut self,
-        groups: Arc<ConsumerGroups>,
-        dead_letters: Arc<DeadLetters>,
-        visibility: std::time::Duration,
-        max_attempts: u32,
-    ) -> Self {
-        self.group_reader = Some(Arc::new(GroupReader::new(
-            Arc::clone(&groups),
-            dead_letters,
-            visibility,
-            max_attempts,
-        )));
-        self.consumer_groups = Some(groups);
+    /// Serve consumer groups with `settings`. Without this the broker
+    /// serves none.
+    pub fn with_group_settings(mut self, settings: GroupSettings) -> Self {
+        self.group_settings = Some(settings);
         self
     }
 
@@ -680,14 +665,9 @@ impl Broker {
         self.durable_storage.as_ref()
     }
 
-    /// Serves consumer groups, if this broker can.
-    pub fn group_reader(&self) -> Option<&Arc<GroupReader>> {
-        self.group_reader.as_ref()
-    }
-
-    /// Consumer-group positions, if this broker keeps any.
-    pub fn consumer_groups(&self) -> Option<&Arc<ConsumerGroups>> {
-        self.consumer_groups.as_ref()
+    /// How consumer groups are served, if this broker serves them.
+    pub fn group_settings(&self) -> Option<&GroupSettings> {
+        self.group_settings.as_ref()
     }
 
     /// The counter store, if this broker can count.
@@ -695,8 +675,8 @@ impl Broker {
         self.counters.as_ref()
     }
 
-    /// Flush and stop every store this broker writes: stream logs, the cache,
-    /// consumer-group positions, dead letters and counters. Call once during
+    /// Flush and stop every store this broker writes: stream logs, the cache
+    /// and counters. Call once during
     /// graceful shutdown. Every store is flushed even when one fails; the
     /// first failure is returned.
     pub async fn shutdown_storage(&self) -> Result<()> {
@@ -714,12 +694,6 @@ impl Broker {
             "cache",
             self.cache.shutdown().await.map_err(BrokerError::from),
         );
-        if let Some(groups) = &self.consumer_groups {
-            note("groups", groups.shutdown().await);
-        }
-        if let Some(reader) = &self.group_reader {
-            note("dead-letters", reader.dead_letters().shutdown().await);
-        }
         if let Some(counters) = &self.counters {
             note(
                 "counters",

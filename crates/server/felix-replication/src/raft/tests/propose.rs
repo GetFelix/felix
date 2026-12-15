@@ -489,7 +489,7 @@ fn a_drain_stops_at_its_bounds() {
         let (queue, mut queued) = mpsc::unbounded_channel();
         let mut waiting = Vec::new();
         for batch in batches {
-            let (proposal, wait) = split(batch).expect("split");
+            let (proposal, wait) = split(batch, false).expect("split");
             assert!(queue.send(proposal).is_ok(), "not queued");
             waiting.push(wait);
         }
@@ -741,6 +741,7 @@ async fn a_token_does_not_leave_with_an_append() {
     let (token, written) = WrittenToken::channel();
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -789,8 +790,8 @@ fn a_record_no_append_can_carry_is_refused_before_the_log() {
         });
         sized
     };
-    assert!(split(sized(MAX_RECORD_BYTES)).is_ok());
-    let refused = split(sized(MAX_RECORD_BYTES + 1)).err();
+    assert!(split(sized(MAX_RECORD_BYTES), false).is_ok());
+    let refused = split(sized(MAX_RECORD_BYTES + 1), false).err();
     assert!(
         matches!(refused, Some(CommitError::TooLarge { bytes, max }) if bytes == MAX_RECORD_BYTES + 1 && max == MAX_RECORD_BYTES),
         "{refused:?}"
@@ -834,14 +835,80 @@ fn a_batch_of_more_records_than_the_bucket_holds_is_refused() {
         batch
     };
     for count in [MAX_BATCH_RECORDS + 1, (CAPACITY + DEBT + 1) as usize] {
-        let refused = split(empty(count)).err();
+        let refused = split(empty(count), false).err();
         assert!(
             matches!(refused, Some(CommitError::TooManyRecords { records, max }) if records == count && max == MAX_BATCH_RECORDS),
             "{count}: {refused:?}"
         );
     }
     assert!(within_records(MAX_BATCH_RECORDS).is_ok());
-    assert!(split(empty(DRAIN_RECORDS + 1)).is_ok());
+    assert!(split(empty(DRAIN_RECORDS + 1), false).is_ok());
+}
+
+/// **With batch entries, a publish of several records is one command**
+/// holding them packed, plain, conditional or numbered as a whole batch. A
+/// batch of one, a Kafka producer's records and the rest of a cut batch
+/// stay an entry per record. A packed batch past one append is refused
+/// before it takes an index, though each record would fit alone.
+#[test]
+fn a_batch_entry_is_one_command_only_where_it_may_be() {
+    use super::super::propose::{Sequenced, split};
+    use super::super::wire::MAX_RECORD_BYTES;
+    let commands = |batch: Batch, whole: bool| {
+        let (proposal, _) = split(batch, whole).expect("split");
+        proposal
+            .commands()
+            .iter()
+            .map(|command| command.packed)
+            .collect::<Vec<_>>()
+    };
+    let three = || batch(&[b"a", b"b", b"c"], AckAt::Flushed);
+    let sequenced = |position, len, per_record| Sequenced {
+        producer_id: 7,
+        sequence: 1,
+        position,
+        len,
+        per_record,
+    };
+    assert_eq!(commands(three(), true), [3]);
+    assert_eq!(commands(three(), false), [0, 0, 0]);
+    assert_eq!(commands(batch(&[b"a"], AckAt::Flushed), true), [0]);
+    let conditional = Batch {
+        expected: Some(4),
+        term: Some(2),
+        ..three()
+    };
+    assert_eq!(commands(conditional, true), [3]);
+    let numbered = |producer| Batch {
+        producer: Some(producer),
+        ..three()
+    };
+    assert_eq!(commands(numbered(sequenced(0, 3, false)), true), [3]);
+    assert_eq!(commands(numbered(sequenced(2, 5, false)), true), [0, 0, 0]);
+    let kafka = Batch {
+        producer: Some(sequenced(0, 1, true)),
+        ..batch(&[b"a", b"b", b"c"], AckAt::Flushed)
+    };
+    assert_eq!(commands(kafka, true), [0, 0, 0]);
+
+    let half = |n: usize| {
+        let mut big = batch(&[], AckAt::Flushed);
+        big.records = vec![
+            Record {
+                timestamp_micros: 1,
+                payload: Bytes::from(vec![7u8; MAX_RECORD_BYTES / 2]),
+                headers: None,
+            };
+            n
+        ];
+        big
+    };
+    assert!(split(half(3), false).is_ok());
+    let refused = split(half(3), true).err();
+    assert!(
+        matches!(refused, Some(CommitError::TooLarge { max, .. }) if max == MAX_RECORD_BYTES),
+        "{refused:?}"
+    );
 }
 
 /// Takes as long as a message's records take on a 1 Gbit/s link.
@@ -902,6 +969,7 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
     // 240 ms on the link, past a 200 ms heartbeat.
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -1066,6 +1134,7 @@ pub(super) async fn cut_after_first(
     use super::super::propose::write;
     let command = |payload: &&'static [u8]| Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,
@@ -1152,6 +1221,7 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
     let raft = member.expect("group").raft().clone();
     let command = |payload: &'static [u8]| Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,
@@ -1232,7 +1302,7 @@ fn a_drain_takes_batches_admitted_at_one_term() {
             producer: None,
             ..batch(&[b"r"], AckAt::Written)
         };
-        let (proposal, wait) = split(one).expect("split");
+        let (proposal, wait) = split(one, false).expect("split");
         assert!(queue.send(proposal).is_ok(), "not queued");
         waiting.push(wait);
     }
@@ -1261,7 +1331,7 @@ fn a_conditional_batch_is_drained_alone() {
             expected,
             ..batch(&[b"r"], AckAt::Written)
         };
-        let (proposal, wait) = split(one).expect("split");
+        let (proposal, wait) = split(one, false).expect("split");
         assert!(queue.send(proposal).is_ok(), "not queued");
         waiting.push(wait);
     }
@@ -1293,7 +1363,7 @@ fn a_conditional_batch_with_no_term_is_not_proposed() {
         expected: Some(3),
         ..batch(&[b"r"], AckAt::Written)
     };
-    let refused = split(one).err().expect("refused");
+    let refused = split(one, false).err().expect("refused");
     assert!(
         matches!(
             Unacknowledged::from(refused).told(),

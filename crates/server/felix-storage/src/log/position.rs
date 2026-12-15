@@ -30,6 +30,8 @@ mod runs;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(feature = "raft", test))]
+pub(crate) use runs::KEEP_RUNS;
 #[cfg(feature = "raft")]
 pub(crate) use runs::OffsetRuns;
 

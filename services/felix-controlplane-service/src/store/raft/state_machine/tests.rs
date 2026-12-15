@@ -17,12 +17,12 @@ use crate::model::{
     Cache, ConsistencyLevel, DeliveryGuarantee, Namespace, NamespaceKey, Node, NodeCapacity,
     NodeLifecycle, NodeSpec, NodeStatus, RetentionPolicy, Stream, StreamKey, StreamKind, Tenant,
 };
+use crate::store::StoreConfig;
 use crate::store::memory::InMemoryStore;
 use crate::store::raft::command::{
     COMMAND_VERSION, MetaCommand, MetaError, MetaResponse, decode_command, decode_result,
     encode_command,
 };
-use crate::store::{ControlPlaneStore, StoreConfig};
 
 fn machine() -> MetadataStateMachine {
     machine_with(StoreConfig {
@@ -145,16 +145,7 @@ fn shard_assignment(
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     }
 }
 

@@ -13,7 +13,9 @@ use utoipa::ToSchema;
 
 use super::{ROUND_TIMEOUT, ReformAnswer, ReformPlans, ReformSurvey, ShardSurvey, SurveyKind};
 use crate::model::{RaftEpochBase, RaftLogId, ReformEpochStart, ShardKey};
-use crate::store::ControlPlaneStore;
+use crate::store::memory::InMemoryStore;
+use crate::store::propose::Propose;
+use crate::store::writes;
 
 /// One shard's line of an applied plan.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -388,8 +390,16 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
             if missing.is_empty() {
                 // Offsets again from the post-stop answers: a broker rolled
                 // back since the survey would start from its first index.
-                let record = shard.planned_record(offsets_from);
-                let mut next = compare(shard, record.as_ref(), &apply.planned, reports);
+                let record = shard.planned_record(offsets_from, reports);
+                let mut next = if shard.index_plan_refused(offsets_from, reports) {
+                    ended(
+                        "changed",
+                        "after the stop, batch entries may exist and a broker did not answer \
+                         that it plans re-forms in offsets; plan again",
+                    )
+                } else {
+                    compare(shard, record.as_ref(), &apply.planned, reports)
+                };
                 if let Phase::Due(due) = &mut next
                     && let Some(record) = &record
                 {
@@ -481,18 +491,30 @@ fn compare(
     }
 }
 
-/// Commit every due epoch write and move its shard to the start round.
-pub(super) async fn write_due(plans: &ReformPlans, store: &dyn ControlPlaneStore) {
+/// Commit every due epoch write through `port` and move its shard to the
+/// start round. `store` is the applied state the write lands in.
+pub(super) async fn write_due(plans: &ReformPlans, store: &InMemoryStore, port: &dyn Propose) {
     for due in plans.take_due() {
-        let written = match store
-            .start_reformed_epoch(&due.key, due.start.clone())
-            .await
-        {
+        let written = match writes::start_reformed_epoch(port, &due.key, due.start.clone()).await {
             Ok(shard) => Ok(shard.group_epoch()),
             // A write committed for a request that was dropped before it
-            // answered is refused the second time: the group moved on.
+            // answered is refused the second time: the group moved on. The
+            // record holds the start as it was proposed, which leaves the
+            // base's offsets out below the level that keeps them.
             Err(err) => match store.get_shard_assignment(&due.key).await {
-                Ok(shard) if shard.started_by(&due.start) => Ok(shard.group_epoch()),
+                Ok(shard)
+                    if shard.started_by(&due.start)
+                        || shard.started_by(&writes::without_base_offsets(due.start.clone())) =>
+                {
+                    Ok(shard.group_epoch())
+                }
+                // It may still commit: hand it back, so a later request
+                // writes it again or finds it written.
+                _ if err.may_have_committed() => {
+                    tracing::warn!(shard = ?due.key, error = %err, "a re-form's epoch write may not have committed; retrying");
+                    drop(due);
+                    continue;
+                }
                 _ => Err(err.to_string()),
             },
         };

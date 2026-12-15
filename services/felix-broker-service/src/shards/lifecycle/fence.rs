@@ -54,13 +54,6 @@ pub fn answer<T, E: From<Fenced> + From<CommitError>>(
     result
 }
 
-/// [`IngressRouter::answer_lease`] for a write about to be acknowledged, on a
-/// path that has no abandon mark to read. Nothing to check on a single-node
-/// broker.
-pub(crate) fn answer_lease(ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
-    ingress.map_or(Ok(()), IngressRouter::answer_lease)
-}
-
 /// A write refused at its claim. Nothing was written, so it is safe to send
 /// again, to this broker once it holds the lease or to the shard's new owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,7 +12,7 @@ use super::{
     MAX_ENVELOPE_BYTES, MAX_IDENT_BYTES, MAX_INNER_BODY_BYTES, NotLeader, PeerCapabilities, Ping,
     Pong, RaftAnswer, RaftCall, RefusalReason, ReplicateError, ShardRef,
 };
-use super::{ClientCertified, MAX_CLIENT_CERTS, MAX_CLIENT_CHAIN_BYTES, RaftLayouts};
+use super::{ClientCertified, MAX_CLIENT_CERTS, MAX_CLIENT_CHAIN_BYTES, RaftControl, RaftLayouts};
 use crate::error::{Error, Result};
 
 /// Every payload is a 4-byte length prefix plus its bytes, so a body can never
@@ -226,6 +226,17 @@ impl InternalMessage {
                     (true, Some(layouts)) => {
                         body.put_u8(layouts.lowest());
                         body.put_u8(layouts.highest());
+                    }
+                    (false, None) => {}
+                    _ => return Err(Error::Incomplete),
+                }
+                let carries_control_port = m
+                    .capabilities
+                    .is_some_and(|c| c.contains(PeerCapabilities::RAFT_CONTROL_PORT));
+                match (carries_control_port, m.raft_control) {
+                    (true, Some(control)) => {
+                        body.put_u16(control.listener);
+                        body.put_u16(control.port);
                     }
                     (false, None) => {}
                     _ => return Err(Error::Incomplete),
@@ -572,6 +583,15 @@ impl InternalMessage {
                     }
                     _ => None,
                 };
+                let raft_control = match capabilities {
+                    Some(c) if c.contains(PeerCapabilities::RAFT_CONTROL_PORT) => {
+                        Some(RaftControl {
+                            listener: take_u16(&mut body)?,
+                            port: take_u16(&mut body)?,
+                        })
+                    }
+                    _ => None,
+                };
                 let message = HelloOk {
                     correlation_id,
                     node_id,
@@ -579,6 +599,7 @@ impl InternalMessage {
                     identity,
                     incarnation,
                     raft_layouts,
+                    raft_control,
                 };
                 expect_empty(&body)?;
                 Ok(Self::HelloOk(message))

@@ -1,3 +1,4 @@
+use crate::store::MetadataStore;
 use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -9,14 +10,13 @@ use crate::auth::felix_token::{
 };
 use crate::auth::rbac::policy_store::PolicyRule;
 use crate::auth::refresh::{TokenRefreshRequest, refresh_token_handler};
-use crate::store::{AuthStore, ControlPlaneStore};
 
 const ALICE_FEED: &str = "stream.publish:stream:t1/ns/alice-feed";
 const ALICE_READ: &str = "stream.subscribe:stream:t1/ns/alice-feed";
 
 struct Fixture {
     state: AppState,
-    memory: std::sync::Arc<crate::store::memory::InMemoryStore>,
+    memory: std::sync::Arc<MetadataStore>,
     keys: TenantSigningKeys,
     other_keys: TenantSigningKeys,
 }
@@ -797,6 +797,7 @@ async fn a_failed_read_does_not_spend_the_refresh_token() {
     let bound = exchange_for_alice(&fixture, gateway).await.expect("bound");
     fixture
         .memory
+        .applied_state()
         .faults
         .rbac_reads
         .store(1, std::sync::atomic::Ordering::SeqCst);
@@ -949,6 +950,7 @@ async fn a_failed_rotation_does_not_spend_the_refresh_token() {
     let bound = exchange_for_alice(&fixture, gateway).await.expect("bound");
     fixture
         .memory
+        .applied_state()
         .faults
         .refresh_writes
         .store(1, std::sync::atomic::Ordering::SeqCst);
@@ -976,6 +978,7 @@ async fn a_delegation_reads_revocations_once() {
     let reads = || {
         fixture
             .memory
+            .applied_state()
             .faults
             .cutoff_reads
             .load(std::sync::atomic::Ordering::SeqCst)

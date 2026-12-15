@@ -26,6 +26,7 @@ use crate::{ShardKey, ShardKind};
 
 mod apply_read;
 mod base_pull;
+mod batch_entries;
 mod beats;
 mod cache;
 mod callback_panic;
@@ -232,15 +233,26 @@ struct Net {
     /// gives them (`peer/order.rs`), in the order they are handed over.
     in_turn: std::sync::atomic::AtomicBool,
     order: Arc<crate::peer::Order>,
-    /// While set, every other append that carries entries to a broker is held
-    /// until the one after it has been handled, or 50 ms, so the later one
-    /// gets there first unless it waits for its turn.
+    /// While set, every other append that carries entries to a member is held
+    /// until the one after it has been handled or waits for its turn behind
+    /// it, so the later one gets there first unless it waits for its turn.
+    /// One with no append after it in 100 ms goes on alone.
     swap_pairs: std::sync::atomic::AtomicBool,
-    /// Appends that carry entries handed over, by broker, while swapping,
-    /// and what the held one waits on.
-    swapped: parking_lot::Mutex<HashMap<String, (u64, Arc<tokio::sync::Notify>)>>,
+    /// Appends that carry entries to each member while swapping, by turn key.
+    swapped: parking_lot::Mutex<HashMap<u64, Swapped>>,
+    /// Held appends that the one after them overtook.
+    overtaken: std::sync::atomic::AtomicU64,
     /// Appends refused for a missing previous entry, while `swap_pairs` is set.
     refusals: std::sync::atomic::AtomicU64,
+}
+
+/// One member's appends that carry entries while `swap_pairs` is set.
+#[derive(Default)]
+struct Swapped {
+    /// How many have been handed over.
+    sent: u64,
+    /// The number of the latest one answered.
+    handled: u64,
 }
 
 /// A vote or pre-vote request and its answer.
@@ -270,6 +282,31 @@ impl Net {
 }
 
 impl Net {
+    /// Holds the `nth` append that carries entries to `key` until the one
+    /// after it has been handled, or waits for its turn behind it.
+    async fn hold_for_next(&self, key: u64, nth: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = tokio::time::Instant::now();
+        loop {
+            let (sent, handled) = self
+                .swapped
+                .lock()
+                .get(&key)
+                .map_or((false, false), |pair| (pair.sent > nth, pair.handled > nth));
+            if sent && (handled || self.order.waiting(key)) {
+                self.overtaken.fetch_add(1, Relaxed);
+                return;
+            }
+            // Both well inside the leader's deadline, past which it drops
+            // this append and its turn.
+            let limit = Duration::from_millis(if sent { 500 } else { 100 });
+            if start.elapsed() >= limit {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     fn refused_entries(&self, broker: &str) {
         let mut heal = self.heal_after.lock();
         let Some(left) = heal.get_mut(broker) else {
@@ -307,24 +344,26 @@ impl RaftTransport for Net {
         use std::sync::atomic::Ordering::Relaxed;
         // Before anything waits: the order sends start in is the order sent.
         let entries = matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty());
-        let turn = (entries && self.in_turn.load(Relaxed)).then(|| {
+        let key = entries.then(|| {
             use std::hash::{Hash, Hasher};
             let mut key = std::collections::hash_map::DefaultHasher::new();
             (&request.group, request.to()).hash(&mut key);
-            self.order.take(key.finish())
+            key.finish()
         });
+        let turn = key
+            .filter(|_| self.in_turn.load(Relaxed))
+            .map(|key| self.order.take(key));
         let swapping = entries && self.swap_pairs.load(Relaxed);
-        let swap = swapping.then(|| {
+        let swap = key.filter(|_| swapping).map(|key| {
             let mut swapped = self.swapped.lock();
-            let (nth, handled) = swapped.entry(request.to().broker.to_string()).or_default();
-            *nth += 1;
-            (*nth % 2 == 1, Arc::clone(handled))
+            let pair = swapped.entry(key).or_default();
+            pair.sent += 1;
+            (key, pair.sent)
         });
-        if let Some((true, handled)) = &swap {
-            let next = handled.notified();
-            tokio::pin!(next);
-            next.as_mut().enable();
-            let _ = tokio::time::timeout(Duration::from_millis(50), next).await;
+        if let Some((key, nth)) = swap
+            && nth % 2 == 1
+        {
+            self.hold_for_next(key, nth).await;
         }
         self.sent.fetch_add(1, Relaxed);
         if request.beat.alone {
@@ -464,9 +503,6 @@ impl RaftTransport for Net {
             Some(runtime) => runtime.handle_unchecked_in_turn(request, turn).await,
             None => Err(Refused::Unreachable(format!("{broker} is down"))),
         };
-        if let Some((false, handled)) = &swap {
-            handled.notify_waiters();
-        }
         if swapping
             && matches!(
                 &answer,
@@ -476,6 +512,12 @@ impl RaftTransport for Net {
             )
         {
             self.refusals.fetch_add(1, Relaxed);
+        }
+        // After the refusal is counted: the held append goes on at this.
+        if let Some((key, nth)) = swap
+            && let Some(pair) = self.swapped.lock().get_mut(&key)
+        {
+            pair.handled = pair.handled.max(nth);
         }
         if let Some((from, to)) = vote_to {
             let answer = match &answer {
@@ -705,6 +747,7 @@ impl Cluster {
                 .expect("group");
             let command = Command {
                 offset_rule: false,
+                packed: 0,
                 timestamp_micros: 1_700_000_000,
                 payload: Bytes::from_static(payload),
                 producer: None,
@@ -742,6 +785,7 @@ impl Cluster {
             let writes = (0..100).map(|_| {
                 member.raft().client_write(Command {
                     offset_rule: false,
+                    packed: 0,
                     timestamp_micros: 1_700_000_000,
                     payload: Bytes::from_static(b"record"),
                     producer: None,
@@ -2274,6 +2318,7 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
     let (token, written) = WrittenToken::channel();
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -2331,6 +2376,7 @@ fn a_commands_token_is_not_serialized() {
     let (token, _written) = WrittenToken::channel();
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -2767,6 +2813,7 @@ async fn a_restarted_member_reads_back_publisher_and_headers() {
     let headers = Bytes::from_static(b"\x00\x01k\x00\x01v");
     let command = Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"headered"),
         producer: None,
@@ -2934,6 +2981,7 @@ async fn a_follower_far_behind_catches_up_over_a_gigabit_link() {
     for _ in 0..48 {
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: record.clone(),
             producer: None,
@@ -3161,6 +3209,7 @@ async fn a_healed_cut_commits_within_about_a_heartbeat() {
     let write = tokio::spawn(async move {
         raft.client_write(Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(b"after the cut"),
             producer: None,
@@ -3682,6 +3731,7 @@ async fn an_entry_waiting_on_dead_brokers_commits_within_about_a_heartbeat_of_on
     let write = tokio::spawn(async move {
         raft.client_write(Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(b"while b and c are down"),
             producer: None,
@@ -3814,6 +3864,7 @@ async fn late_open_to_first_commit(wake: bool) -> Duration {
             tokio::spawn(async move {
                 raft.client_write(Command {
                     offset_rule: false,
+                    packed: 0,
                     timestamp_micros: 1_700_000_000,
                     payload: Bytes::from_static(b"after the restart"),
                     producer: None,
@@ -4118,6 +4169,7 @@ fn a_membership_stored_before_versions_reads_as_the_zero_version() {
 fn a_group_write_round_trips_through_its_record() {
     let group = || Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"an encoded group entry"),
         producer: None,
@@ -4218,6 +4270,7 @@ fn a_conditional_piece_round_trips_through_its_record() {
     use felix_storage::log::{CondPiece, LogRecord, RecordMark};
     let piece = |expected| Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"b"),
         producer: None,

@@ -37,6 +37,15 @@ pub(super) struct Peer {
     /// other groups' leaders in place.
     pub(super) raft_entries_inflight: Arc<Semaphore>,
     pub(super) raft_control_inflight: Arc<Semaphore>,
+    /// Set while a background dial is queued, so a burst of heartbeats
+    /// queues one.
+    pub(super) dial_queued: std::sync::atomic::AtomicBool,
+    /// Requests sent on the data path and not yet answered or failed.
+    pub(super) waiting: std::sync::atomic::AtomicU32,
+    /// Since when, in milliseconds from the pool's epoch, this peer has owed
+    /// an answer without giving one. Read only while `waiting` is above 0.
+    /// Only moves forward, so concurrent writers cannot set it back.
+    pub(super) waiting_since: std::sync::atomic::AtomicU64,
 }
 
 impl Peer {
@@ -51,7 +60,47 @@ impl Peer {
                 max_inflight.saturating_mul(super::super::RAFT_APPEND_WINDOW),
             )),
             raft_control_inflight: Arc::new(Semaphore::new(max_inflight)),
+            dial_queued: std::sync::atomic::AtomicBool::new(false),
+            waiting: std::sync::atomic::AtomicU32::new(0),
+            waiting_since: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Count a data-path request about to be sent, until the guard is
+    /// answered, or dropped on a failure. This is on every append, so it is
+    /// two atomic adds, plus a clock read only when nothing was owed.
+    pub(super) fn wait(&self, now: impl FnOnce() -> u64) -> Waiting<'_> {
+        use std::sync::atomic::Ordering;
+        // Store the time before the count becomes 1, so `stuck` never pairs
+        // the new episode with the last one's time. If another send emptied
+        // the count between the load and the add, set it after instead.
+        let mut now = Some(now);
+        if self.waiting.load(Ordering::Acquire) == 0
+            && let Some(now) = now.take()
+        {
+            self.waiting_since.fetch_max(now(), Ordering::Release);
+        }
+        if self.waiting.fetch_add(1, Ordering::AcqRel) == 0
+            && let Some(now) = now
+        {
+            self.waiting_since.fetch_max(now(), Ordering::Release);
+        }
+        Waiting { peer: self }
+    }
+
+    /// Whether this peer has owed a data-path answer for longer than
+    /// `within` milliseconds without giving any. Nothing owed is not stuck.
+    pub(super) fn stuck(&self, now: u64, within: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        self.waiting.load(Ordering::Acquire) > 0
+            && now.saturating_sub(self.waiting_since.load(Ordering::Acquire)) > within
+    }
+
+    /// A live connection to this peer, without dialling.
+    pub(super) fn live(&self) -> Option<Arc<PeerConnection>> {
+        let mut state = self.state.lock();
+        state.drop_dead();
+        state.next(1)
     }
 
     /// A live connection to this peer, dialling if there is not one.
@@ -123,6 +172,39 @@ impl Peer {
             }));
         }
         None
+    }
+}
+
+/// A data-path request [`Peer::wait`] counts as owed.
+pub(super) struct Waiting<'a> {
+    peer: &'a Peer,
+}
+
+impl Waiting<'_> {
+    /// The peer answered, so what it still owes counts from `now`. Read
+    /// only when something is still owed: the next send from nothing owed
+    /// sets the time itself. A failure is not an answer. Dropping the guard
+    /// ends the count and leaves the time alone, so a path that only times
+    /// out stays stuck.
+    pub(super) fn answered(self, now: impl FnOnce() -> u64) {
+        use std::sync::atomic::Ordering;
+        // Counted down first, so a send racing this either sees nothing
+        // owed and sets the time, or is counted here and gets it from us.
+        if self.peer.waiting.fetch_sub(1, Ordering::AcqRel) > 1 {
+            let now = now();
+            if self.peer.waiting_since.load(Ordering::Relaxed) < now {
+                self.peer.waiting_since.fetch_max(now, Ordering::Release);
+            }
+        }
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.peer
+            .waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 

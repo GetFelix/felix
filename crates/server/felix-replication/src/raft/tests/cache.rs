@@ -41,6 +41,7 @@ fn add(key: &str, delta: i64, sequence: u64) -> CacheCommand {
 async fn write(cluster: &Cluster, stamp: u64, command: CacheCommand) -> u64 {
     let command = Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: stamp,
         payload: command.encode(),
         producer: None,
@@ -229,6 +230,7 @@ async fn a_stamp_taken_in_one_term_is_not_written_in_another() {
     let term = group.open_term().expect("open");
     let command = |sequence| Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 10,
         payload: put("k", b"one", sequence).encode(),
         producer: None,
@@ -512,6 +514,7 @@ async fn a_read_waits_until_the_leader_has_applied_what_is_committed() {
     let held = Arc::clone(&group.apply_hold).lock_owned().await;
     let second = Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 20,
         payload: put("k", b"two", 2).encode(),
         producer: None,
@@ -558,6 +561,7 @@ async fn a_read_whose_apply_lags_past_the_election_timeout_waits_out_its_own_dea
     let held = Arc::clone(&group.apply_hold).lock_owned().await;
     let second = Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 20,
         payload: put("k", b"two", 2).encode(),
         producer: None,
@@ -616,6 +620,7 @@ async fn a_snapshot_holds_the_state_as_of_the_entry_it_names() {
     let entry = |index: u64, command: CacheCommand| {
         let command = Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: index * 10,
             payload: command.encode(),
             producer: None,
@@ -672,6 +677,7 @@ fn entries(
         .map(|index| {
             let command = Command {
                 offset_rule: false,
+                packed: 0,
                 timestamp_micros: index * 10,
                 payload: command(index).encode(),
                 producer: None,
@@ -1600,6 +1606,7 @@ async fn what_a_write_call_per_entry_costs() {
             for round in 0..ROUNDS {
                 let commands = (0..entries).map(|entry| Command {
                     offset_rule: false,
+                    packed: 0,
                     timestamp_micros: 10,
                     payload: put("k", b"value", (mode * ROUNDS + round) * 1_000 + entry).encode(),
                     producer: None,
@@ -1738,6 +1745,7 @@ async fn a_snapshot_syncs_a_written_commit_log_first() {
     let super::super::machine::Opened { mut machine, .. } = opened.expect("open");
     let command = Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 10,
         payload: put("k", b"one", 1).encode(),
         producer: None,
@@ -2156,6 +2164,72 @@ async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
     .await;
     assert!(refused.is_err(), "folded below its snapshot");
 }
+/// **A watch resuming at or below a re-form's gap end is resnapshotted, not
+/// replayed across the gap.** A member holding the gap snapshot has no entries
+/// between the base and the gap end, so a replay from there would skip
+/// changes without saying so. The snapshot's covered index decides it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_at_or_below_a_re_forms_gap_end_is_resnapshotted() {
+    use felix_storage::raft_log::{
+        FrameStore, FrameStoreConfig, RaftLog, SnapshotStore, TailBudget,
+    };
+
+    let mut cluster = Cluster::new(true);
+    cluster.form(N).await;
+    let first = write(&cluster, 10, put("k", b"one", 1)).await;
+    let last = write(&cluster, 20, put("k", b"two", 2)).await;
+    cluster.committed_everywhere(N, last).await;
+    let base = eventually(|| {
+        BROKERS
+            .iter()
+            .map(|broker| cluster.last_applied(broker, N))
+            .collect::<Option<Vec<_>>>()
+            .filter(|applied| applied.iter().all(|at| at.index == Index::new(last)))
+            .map(|applied| applied[0])
+    })
+    .await;
+    cluster.stop().await;
+
+    let gap_end = LogPoint {
+        term: base.term,
+        index: Index::new(base.index.get() + 100),
+    };
+    let voters: BTreeSet<_> = [MemberId::new("a", 9)].into();
+    let dir = cluster.dir("a", N);
+    let folded = super::super::machine::gap_snapshot_in(
+        &dir,
+        &log_config(),
+        ShardKind::Cache,
+        &voters,
+        Some(base),
+        gap_end,
+        false,
+    )
+    .await
+    .expect("fold");
+    let snapshots = SnapshotStore::open(&dir).expect("store");
+    assert!(snapshots.install(folded).await.expect("install"));
+    let store = FrameStore::open(&dir, "gap", FrameStoreConfig::from(&log_config())).expect("log");
+    let log = RaftLog::<ShardTypes, crate::raft::codec::ShardCodec, FrameStore>::on_frames(
+        store,
+        crate::raft::codec::ShardCodec,
+        TailBudget::process(),
+    )
+    .expect("raft log");
+
+    for from in [first, last, gap_end.index.get()] {
+        let replay = super::super::machine::replay_from_log(
+            &snapshots,
+            log.reader(),
+            from,
+            gap_end.index.get() + 1,
+            &|_| true,
+        )
+        .await;
+        assert!(matches!(replay, Ok(None)), "from {from}: {replay:?}");
+    }
+}
+
 mod watch;
 
 /// A cache group does not share a thread with stream groups: with every

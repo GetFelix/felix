@@ -225,10 +225,11 @@ fn an_unseeded_gate_decides_only_once_adopted() {
 }
 
 /// There is no upgrade from 0.7, so every version-gated feature a 0.8 build
-/// has is baseline. Only the publisher opt-in, and the written commit a
-/// restored cluster leaves to its operator, wait for the fleet.
+/// has is baseline. Only the publisher opt-in, the written commit a
+/// restored cluster leaves to its operator, and batch entries, which wait
+/// for the control plane to plan re-forms in offsets, wait for the fleet.
 #[test]
-fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_and_written_commit() {
+fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_written_commit_and_batches() {
     let baseline: BTreeSet<&str> = BASELINE.iter().map(|f| f.name()).collect();
     let implemented: BTreeSet<&str> = IMPLEMENTED.iter().map(|f| f.name()).collect();
     assert_eq!(baseline.len(), BASELINE.len(), "listed twice");
@@ -237,7 +238,11 @@ fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_and_writte
             .difference(&baseline)
             .copied()
             .collect::<Vec<_>>(),
-        vec![PUBLISHER_PRINCIPAL.name(), RAFT_WRITTEN_COMMIT.name()],
+        vec![
+            PUBLISHER_PRINCIPAL.name(),
+            RAFT_BATCH_ENTRIES.name(),
+            RAFT_WRITTEN_COMMIT.name()
+        ],
     );
     assert!(baseline.is_subset(&implemented));
 }
@@ -344,6 +349,9 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         // Off, a re-form plan starts the epoch's offsets at its first index,
         // which every broker derives the same way.
         "raft_reform_offsets" => Off::FailsClosed,
+        // Off, a leader proposes a publish as an entry per record, which
+        // every build applies.
+        "raft_batch_entries" => Off::FailsClosed,
         // Read by the control plane, which refuses an abandon until it is
         // finalized.
         "raft_abandon"
@@ -371,6 +379,18 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
     for feature in prerequisites(REPLICA_ELECTION.name()) {
         assert!(matches!(class(*feature), Off::ElectionPrerequisite));
     }
+}
+
+/// A leader proposes batch entries only once snapshots and re-forms work
+/// in offsets.
+#[test]
+fn raft_batch_entries_need_offsets_in_snapshots_and_reforms() {
+    assert_eq!(
+        prerequisites(RAFT_BATCH_ENTRIES.name()),
+        [RAFT_SNAPSHOT_OFFSETS, RAFT_REFORM_OFFSETS]
+    );
+    assert!(IMPLEMENTED.contains(&RAFT_BATCH_ENTRIES));
+    assert!(!BASELINE.contains(&RAFT_BATCH_ENTRIES));
 }
 
 /// Purging a Raft stream shard waits for head trims on both engines.

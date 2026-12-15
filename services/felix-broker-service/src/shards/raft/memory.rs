@@ -1,4 +1,5 @@
-//! In-memory stream shards served by the Raft engine.
+//! In-memory shards served by the Raft engine: in-memory stream shards, and
+//! the cache shards of a broker whose cache keeps no logs.
 //!
 //! Each shard this broker owns runs as a memory group: a single-voter Raft
 //! group over a log kept in memory. The group is the only gate a write
@@ -29,6 +30,9 @@ pub(crate) struct EngineMemory {
     local: String,
     broker: Arc<Broker>,
     runtime: GroupRuntime,
+    /// The consumer-group reader, told when a group closes so it drops the
+    /// trackers it hydrated from that group's table.
+    groups: Arc<super::groups::Groups>,
     /// The control-plane lease every group reads. Without one the engine
     /// serves no in-memory shard: nothing would fence a group on a broker
     /// that was cut off.
@@ -51,11 +55,17 @@ pub(crate) struct EngineMemory {
 const GROUP_KEEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).expect("nonzero");
 
 impl EngineMemory {
-    pub(super) fn new(local: String, broker: Arc<Broker>, runtime: GroupRuntime) -> Self {
+    pub(super) fn new(
+        local: String,
+        broker: Arc<Broker>,
+        runtime: GroupRuntime,
+        groups: Arc<super::groups::Groups>,
+    ) -> Self {
         Self {
             local,
             broker,
             runtime,
+            groups,
             lease: std::sync::OnceLock::new(),
             readers: std::sync::OnceLock::new(),
             served: parking_lot::Mutex::default(),
@@ -152,8 +162,7 @@ impl EngineMemory {
         for key in keys {
             let assignment = &assignments[key];
             let current = self.served.lock().get(key).copied();
-            let serves = key.kind == ShardKind::Stream
-                && assignment.leader == self.local
+            let serves = assignment.leader == self.local
                 && !assignment.is_draining()
                 && self.in_memory_at(key, assignment.incarnation).await;
             if !serves {
@@ -227,9 +236,9 @@ impl EngineMemory {
         *self.released.lock() = released;
     }
 
-    /// Serve `key` now, ahead of the feed, if it is a shard of a stream
-    /// registered here in memory, at the generation `generation_of` gives
-    /// its incarnation. Returns the generation it serves at, `None` if it is
+    /// Serve `key` now, ahead of the feed, if it is a shard of a stream or
+    /// cache registered here in memory, at the generation `generation_of`
+    /// gives its incarnation. Returns the generation it serves at, `None` if it is
     /// not served. For a standalone broker, whose feed would open the same
     /// group at the same generation.
     pub(super) async fn serve_now(
@@ -240,28 +249,24 @@ impl EngineMemory {
         let _applying = self.applying.lock().await;
         // Read under the lock, so a delete or a recreate that lands first
         // is seen and no group opens for an incarnation already gone.
-        let metadata = self
-            .broker
-            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
-            .await
-            .filter(|metadata| !metadata.durable && key.shard < metadata.shards.max(1))?;
+        let incarnation = self.in_memory_incarnation(key).await?;
         let current = self.served.lock().get(key).copied();
         if let Some(served) = current {
-            return (served.incarnation == metadata.incarnation).then_some(served.generation);
+            return (served.incarnation == incarnation).then_some(served.generation);
         }
         self.open(
             key,
             Served {
-                generation: generation_of(metadata.incarnation),
-                incarnation: metadata.incarnation,
+                generation: generation_of(incarnation),
+                incarnation,
             },
         )
         .await;
         self.served.lock().get(key).map(|served| served.generation)
     }
 
-    /// Close the memory group of every shard of `stream` served at
-    /// incarnation `through` or an earlier one, as that incarnation is
+    /// Close the memory group of every shard of `kind` named `stream` served
+    /// at incarnation `through` or an earlier one, as that incarnation is
     /// deleted or replaced. For a standalone broker: its feed would see the
     /// change only on its next pass, and a write to the new incarnation could
     /// meanwhile pass through the old group, whose close would then drop it.
@@ -270,22 +275,24 @@ impl EngineMemory {
         tenant_id: &str,
         namespace: &str,
         stream: &str,
+        kind: ShardKind,
         through: u64,
     ) {
-        let closing: Vec<ShardKey> = {
+        let closing: Vec<(ShardKey, Served)> = {
             let _applying = self.applying.lock().await;
             let mut served = self.served.lock();
-            let closing: Vec<ShardKey> = served
+            let closing: Vec<(ShardKey, Served)> = served
                 .iter()
                 .filter(|(key, served)| {
-                    key.tenant_id == tenant_id
+                    key.kind == kind
+                        && key.tenant_id == tenant_id
                         && key.namespace == namespace
                         && key.stream == stream
                         && served.incarnation <= through
                 })
-                .map(|(key, _)| key.clone())
+                .map(|(key, served)| (key.clone(), *served))
                 .collect();
-            for key in &closing {
+            for (key, _) in &closing {
                 served.remove(key);
             }
             closing
@@ -294,7 +301,7 @@ impl EngineMemory {
         // reopens these until the next incarnation registers, which waits
         // for this. Its readers were ended when it was unregistered.
         let deadline = tokio::time::Instant::now() + QUIESCE_BOUND;
-        futures::future::join_all(closing.iter().map(|key| async move {
+        futures::future::join_all(closing.iter().map(|(key, served)| async move {
             if tokio::time::timeout_at(deadline, self.runtime.close(key))
                 .await
                 .is_err()
@@ -305,19 +312,39 @@ impl EngineMemory {
                     "closing a deleted in-memory shard with writes still fanning out",
                 );
             }
+            self.forget_groups(key, served.generation);
         }))
         .await;
     }
 
-    /// Whether `key` is a shard of a stream registered here in memory, at
-    /// `incarnation` when the assignment names one.
+    /// Whether `key` is a shard of a stream or cache registered here in
+    /// memory, at `incarnation` when the assignment names one.
     async fn in_memory_at(&self, key: &ShardKey, incarnation: u64) -> bool {
-        self.broker
-            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
+        self.in_memory_incarnation(key)
             .await
-            .is_some_and(|metadata| {
-                !metadata.durable && (incarnation == 0 || metadata.incarnation == incarnation)
-            })
+            .is_some_and(|registered| incarnation == 0 || registered == incarnation)
+    }
+
+    /// The incarnation `key`'s stream or cache is registered here at, if the
+    /// shard is one this broker keeps in memory. A cache is in memory only
+    /// on a broker whose cache store keeps no logs, where it has one shard.
+    async fn in_memory_incarnation(&self, key: &ShardKey) -> Option<u64> {
+        let (tenant, namespace, name) = (&key.tenant_id, &key.namespace, &key.stream);
+        match key.kind {
+            ShardKind::Stream => self
+                .broker
+                .stream_metadata(tenant, namespace, name)
+                .await
+                .filter(|metadata| !metadata.durable && key.shard < metadata.shards.max(1))
+                .map(|metadata| metadata.incarnation),
+            ShardKind::Cache if key.shard == 0 && self.broker.cache().as_log_cache().is_none() => {
+                self.broker
+                    .cache_metadata(tenant, namespace, name)
+                    .await
+                    .map(|metadata| metadata.incarnation)
+            }
+            ShardKind::Cache => None,
+        }
     }
 
     async fn open(&self, key: &ShardKey, wanted: Served) {
@@ -340,8 +367,6 @@ impl EngineMemory {
             );
             return;
         }
-        // A new owner starts empty; group state from an earlier term goes.
-        self.readers().begin_term(key).await;
         self.served.lock().insert(key.clone(), wanted);
         // The perf gate reads this line to tell which path served the shard.
         tracing::info!(
@@ -374,6 +399,7 @@ impl EngineMemory {
                 "closing an in-memory shard with writes still fanning out",
             );
         }
+        self.forget_groups(key, served.generation);
         if let Err(err) = self.readers().close(key, Some(to)).await {
             tracing::warn!(
                 stream = %key.stream,
@@ -409,6 +435,16 @@ impl EngineMemory {
                 incarnation: 0,
             },
         );
+    }
+
+    /// Drop the consumer-group trackers hydrated from `key`'s group, which
+    /// has stopped: its table goes with it, and a group served again starts
+    /// from the next group's.
+    fn forget_groups(&self, key: &ShardKey, generation: u64) {
+        if key.kind == ShardKind::Stream {
+            self.groups
+                .step_down(&super::groups::any_group_of(key), generation);
+        }
     }
 
     fn readers(&self) -> &ShardReaders {

@@ -4,7 +4,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use felix_controlplane_service::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use felix_controlplane_service::auth::refresh_token::RefreshTokenTake;
-use felix_controlplane_service::store::AuthStore;
 use tower::ServiceExt;
 
 use super::admin::{add_auth, setup, token};

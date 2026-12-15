@@ -20,7 +20,6 @@
 //! submodule. Their order is load-bearing, and the comments at each step say
 //! why.
 
-pub(crate) mod cache_expiry;
 mod cluster;
 mod from_view;
 mod handoff;
@@ -291,10 +290,19 @@ where
     // client may connect.
     let client_endpoints = Arc::new(crate::cluster::client_endpoints::ClientEndpoints::new());
     let peer_shutdown = CancellationToken::new();
+    let raft_control_runtime = (shard_engine == crate::config::ShardEngine::Raft)
+        .then(|| cluster::raft_control_runtime(&config, shard_raft))
+        .flatten();
     let cluster::Peers {
         tls: peer_tls,
         pool: peers,
-    } = cluster::connect_peers(&config, &peer_shutdown)?;
+    } = cluster::connect_peers(
+        &config,
+        &peer_shutdown,
+        raft_control_runtime
+            .clone()
+            .map(|runtime| cluster::control_endpoint(runtime, shard_raft)),
+    )?;
     let sync_shutdown = CancellationToken::new();
     let metrics_shutdown = CancellationToken::new();
     for token in [
@@ -497,7 +505,14 @@ where
         )?
     } else if shard_engine == crate::config::ShardEngine::Raft {
         cluster::start_raft_shards(
-            &config, shard_raft, &cluster, &peers, &broker, &engine, &fleet,
+            &config,
+            shard_raft,
+            &cluster,
+            &peers,
+            &broker,
+            &engine,
+            &fleet,
+            raft_control_runtime.clone(),
         )?
     } else {
         // A standalone broker without a disk: its in-memory streams run as
@@ -727,12 +742,6 @@ where
         ));
     }
 
-    run.writers().spawn(cache_expiry::run(
-        Arc::clone(&broker),
-        ingress_router.clone(),
-        cache_expiry::INTERVAL,
-        sync_shutdown.clone(),
-    ));
     // Set at each registration. The peer listener's handshake must tell "not
     // registered yet" from incarnation 0 and learn when it changes.
     let (registered, registered_watch) = tokio::sync::watch::channel(None);
@@ -819,6 +828,7 @@ where
         gate_readiness_on_sync.then_some(&clients),
         raft_shards.handler,
         &peer_listener_shutdown,
+        raft_control_runtime,
     );
     // The last bind, with the client listeners, membership and the catalog
     // sync already running: they stop before storage closes.

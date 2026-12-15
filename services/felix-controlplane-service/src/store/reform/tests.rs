@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use felix_storage::raft_copy::{REPORT_VERSION, WireCopy, WireReport};
 
 use super::*;
+use crate::model::RaftGroupRecord;
 use crate::model::{PlacedInEpoch, RaftOrdered, RaftSeed, RaftTarget, ShardKind, ShardState};
 
 fn set(nodes: &[&str]) -> BTreeSet<String> {
@@ -44,32 +45,27 @@ pub(crate) fn shard() -> ShardAssignment {
             brokers: set(&["a", "b", "c"]),
         }),
         switch: None,
-        raft_copy_ids: members.clone(),
-        raft_target_counter: 0,
-        raft_target: Some(RaftTarget {
-            counter: 1,
-            members: members.clone(),
-        }),
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: Some(RaftSeed {
-            incarnation: 3,
-            epoch: 0,
-            members: members.clone(),
-            starts: Default::default(),
-        }),
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: Some(RaftOrdered {
-            incarnation: 3,
-            epoch: 0,
-            targets: vec![RaftTarget {
+        raft: RaftGroupRecord::default()
+            .with_copy_ids(members.clone())
+            .with_target(Some(RaftTarget {
                 counter: 1,
-                members,
-            }],
-            lost: false,
-        }),
+                members: members.clone(),
+            }))
+            .with_seed(Some(RaftSeed {
+                incarnation: 3,
+                epoch: 0,
+                members: members.clone(),
+                starts: Default::default(),
+            }))
+            .with_ordered(Some(RaftOrdered {
+                incarnation: 3,
+                epoch: 0,
+                targets: vec![RaftTarget {
+                    counter: 1,
+                    members,
+                }],
+                lost: false,
+            })),
     }
 }
 
@@ -160,6 +156,7 @@ fn every_broker_readable_plans_an_unmarked_reform() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     assert_eq!(plans.view(&id, now).unwrap().state, "surveying");
@@ -194,6 +191,7 @@ fn a_lost_majority_is_marked_and_names_what_may_be_lost() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     survey(&plans, now, |node, probes| match node {
@@ -224,6 +222,7 @@ fn an_answer_for_another_round_or_broker_is_ignored() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         false,
         now,
     );
@@ -269,6 +268,7 @@ fn a_broker_that_never_answers_blocks_its_shard() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     for node in ["a", "b"] {
@@ -299,6 +299,7 @@ fn a_report_of_another_version_is_ignored() {
         &[shard()],
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     let survey = plans.surveys_for("a", now).remove(0);
@@ -318,6 +319,7 @@ fn another_member_has_no_plan() {
         None,
         &[shard()],
         &BTreeSet::new(),
+        false,
         false,
         now,
     );
@@ -353,6 +355,7 @@ fn a_raft_cache_shard_is_planned_like_a_stream_shard() {
         &picked,
         &BTreeSet::new(),
         false,
+        false,
         now,
     );
     let asked = survey(&plans, now, |_, probes| {
@@ -380,6 +383,7 @@ fn a_plan_uses_offset_bounds_only_when_every_asked_answer_has_them() {
             &[shard()],
             &set(dead),
             finalized,
+            false,
             now,
         );
         for node in ["a", "b", "c"] {
@@ -394,7 +398,7 @@ fn a_plan_uses_offset_bounds_only_when_every_asked_answer_has_them() {
         let all = plans.plans.lock();
         let shard = &all[0].shards[0];
         shard
-            .planned_record(&shard.offsets_from)
+            .planned_record(&shard.offsets_from, &shard.reports)
             .expect("record")
             .offsets
     };
@@ -405,4 +409,128 @@ fn a_plan_uses_offset_bounds_only_when_every_asked_answer_has_them() {
         "c's answer lacks raft_reform_offsets"
     );
     assert!(offsets(true, &["a", "b"], &["c"]), "c is declared dead");
+}
+
+/// **Once batch entries are finalized, a shard that cannot plan in offsets
+/// is blocked, not planned by index.** A broker rolled back after
+/// `raft_reform_offsets` was finalized would otherwise start the epoch's
+/// offsets at its first index, below offsets the base's batch entries gave
+/// out. With every answer in offsets the plan goes ahead.
+#[test]
+fn finalized_batch_entries_block_a_plan_that_is_not_in_offsets() {
+    let planned = |having: &[&str]| {
+        let plans = ReformPlans::default();
+        let now = Instant::now();
+        let id = plans.create(
+            ReformScope::Cluster,
+            None,
+            &[shard()],
+            &BTreeSet::new(),
+            true,
+            true,
+            now,
+        );
+        for _ in 0..MAX_ROUNDS {
+            for node in ["a", "b", "c"] {
+                for survey in plans.surveys_for(node, now) {
+                    let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+                    if having.contains(&node) {
+                        answer.features = set(&[OFFSETS]);
+                    }
+                    plans.record(node, vec![answer], now);
+                }
+            }
+        }
+        let view = plans.view(&id, now).expect("plan");
+        let shard = view.shards[0].clone();
+        (shard.state, shard.reason)
+    };
+    let (state, reason) = planned(&["a", "b"]);
+    assert_eq!(state, "blocked");
+    assert!(reason.expect("why").contains("raft_batch_entries"));
+    let (state, reason) = planned(&["a", "b", "c"]);
+    assert_eq!(state, "reform", "{reason:?}");
+}
+
+/// **A plan made before batch entries were finalized does not settle by
+/// index after it.** A request that finds the gate finalized marks every
+/// open plan, so the rest of the survey blocks where an answer is not in
+/// offsets, as a plan made after the gate does.
+#[test]
+fn a_plan_made_before_batch_entries_are_finalized_does_not_settle_by_index() {
+    let plans = ReformPlans::default();
+    let now = Instant::now();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard()],
+        &BTreeSet::new(),
+        true,
+        false,
+        now,
+    );
+    let answer_as = |node: &str, offsets: bool| {
+        for survey in plans.surveys_for(node, now) {
+            let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+            if offsets {
+                answer.features = set(&[OFFSETS]);
+            }
+            plans.record(node, vec![answer], now);
+        }
+    };
+    answer_as("a", true);
+    answer_as("b", true);
+    plans.batches_finalized();
+    answer_as("c", false);
+    let shard = plans.view(&id, now).expect("plan").shards[0].clone();
+    assert_eq!(shard.state, "blocked", "{:?}", shard.reason);
+    assert!(shard.reason.expect("why").contains("raft_batch_entries"));
+}
+
+/// **A plan that read a stale gate still refuses an index plan when a copy
+/// holds offsets past its indexes.** A control plane leader that has not yet
+/// applied the finalize creates plans with the gate off, so the reports
+/// themselves are the evidence: an offset above its index exists only with
+/// batch entries.
+#[test]
+fn offsets_past_indexes_block_a_plan_that_is_not_in_offsets() {
+    let planned = |next_offset: Option<u64>, end: Option<u64>| {
+        let plans = ReformPlans::default();
+        let now = Instant::now();
+        let id = plans.create(
+            ReformScope::Cluster,
+            None,
+            &[shard()],
+            &BTreeSet::new(),
+            false,
+            false,
+            now,
+        );
+        for _ in 0..8 {
+            for node in ["a", "b", "c"] {
+                for survey in plans.surveys_for(node, now) {
+                    let mut read = copy(&LOG, Some(4), Some(2), &survey.probes);
+                    read.next_offset = next_offset;
+                    if let Some(end) = end {
+                        read.ends.insert(2, end);
+                    }
+                    plans.record(node, vec![answer(&survey, read)], now);
+                }
+            }
+        }
+        let shard = plans.view(&id, now).expect("plan").shards[0].clone();
+        (shard.state, shard.reason)
+    };
+    let (state, reason) = planned(None, None);
+    assert_eq!(state, "reform", "{reason:?}");
+    let (state, _) = planned(Some(5), None);
+    assert_eq!(
+        state, "reform",
+        "the offset after the last entry is its index plus one"
+    );
+    let (state, reason) = planned(Some(500), None);
+    assert_eq!(state, "blocked");
+    assert!(reason.expect("why").contains("past its indexes"));
+    let (state, _) = planned(None, Some(900));
+    assert_eq!(state, "blocked", "an entry that ends far above its index");
 }

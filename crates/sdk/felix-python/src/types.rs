@@ -131,6 +131,13 @@ pub struct CacheChange {
     pub offset: u64,
     /// Absolute Unix milliseconds this value expires at; `0` means never.
     pub expires_at_millis: u64,
+    /// How many offsets directly below this change the broker passed over
+    /// because they hold nothing to deliver.
+    pub skipped_before: u64,
+    /// Why those offsets hold nothing: `"removed"`, `"lost_in_reform"`,
+    /// `"skipped_by_reform"` or `"unknown"`. `"removed"` when none were
+    /// skipped.
+    pub skip_reason: &'static str,
 }
 
 #[pymethods]
@@ -444,6 +451,8 @@ pub(crate) enum OwnedWatchItem {
         value: Option<Vec<u8>>,
         offset: u64,
         expires_at_millis: u64,
+        skipped_before: u64,
+        skip_reason: felix_wire::SkipReason,
     },
     Lagged {
         resume_from: u64,
@@ -459,6 +468,8 @@ impl From<felix_client::CacheWatchItem> for OwnedWatchItem {
                 value: change.value.map(|bytes| bytes.to_vec()),
                 offset: change.offset,
                 expires_at_millis: change.expires_at_millis,
+                skipped_before: change.skipped_before,
+                skip_reason: change.skip_reason,
             },
             felix_client::CacheWatchItem::Lagged { resume_from } => Self::Lagged { resume_from },
             felix_client::CacheWatchItem::ShardMoved(moved) => Self::ShardMoved(moved),
@@ -478,6 +489,8 @@ impl<'py> IntoPyObject<'py> for OwnedWatchItem {
                 value,
                 offset,
                 expires_at_millis,
+                skipped_before,
+                skip_reason,
             } => Ok(Bound::new(
                 py,
                 CacheChange {
@@ -485,6 +498,8 @@ impl<'py> IntoPyObject<'py> for OwnedWatchItem {
                     value: value.map(|bytes| PyBytes::new(py, &bytes).unbind()),
                     offset,
                     expires_at_millis,
+                    skipped_before,
+                    skip_reason: skip_reason.as_str(),
                 },
             )?
             .into_any()),

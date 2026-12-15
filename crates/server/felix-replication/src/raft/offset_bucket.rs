@@ -110,13 +110,15 @@ fn needed(count: u64) -> u64 {
     count.saturating_sub(DEBT).clamp(1, CAPACITY)
 }
 
-/// The offsets `commands` take: one per record. Trims, group writes and the
-/// offset-rule marker hold none, and never wait.
+/// The offsets `commands` take: one per record, so a batch entry takes its
+/// count. Trims, group writes and the offset-rule marker hold none, and
+/// never wait.
 pub(crate) fn offsets_taken(commands: &[Command]) -> u64 {
     commands
         .iter()
         .filter(|command| !command.offset_rule && command.trim.is_none() && !command.group)
-        .count() as u64
+        .map(|command| u64::from(command.records()))
+        .sum()
 }
 
 #[cfg(test)]

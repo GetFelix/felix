@@ -1,0 +1,1 @@
+- A shard assignment's ten `raft_*` fields now live in one `RaftGroupRecord` that only the store's apply fills in, so placement cannot set them and a write drops the record with one assignment instead of two hand-kept lists. The JSON is unchanged, field for field (#3834).

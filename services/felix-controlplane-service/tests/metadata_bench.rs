@@ -26,10 +26,10 @@ use felix_controlplane_service::model::{
 use felix_controlplane_service::raft::{
     AppStateMachine, NodeId, PeerSecurity, RaftHandle, RaftSettings,
 };
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::raft::RaftStore;
 use felix_controlplane_service::store::raft::state_machine::MetadataStateMachine;
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
 use serde_json::{Value, json};
 
 const TENANT: &str = "bench";
@@ -122,7 +122,7 @@ impl AppStateMachine for Probe {
 
 struct Member {
     handle: RaftHandle,
-    store: Arc<RaftStore>,
+    store: Arc<MetadataStore>,
     probe: Arc<Probe>,
     addr: std::net::SocketAddr,
     server: tokio::task::JoinHandle<()>,
@@ -180,7 +180,7 @@ async fn try_open_member(
         let _ = axum::serve(listener, router).await;
     });
     Ok(Member {
-        store: Arc::new(RaftStore::new(handle.clone(), inner)),
+        store: Arc::new(MetadataStore::raft(handle.clone(), inner)),
         handle,
         probe,
         addr,
@@ -236,6 +236,8 @@ impl Group {
             drop(
                 member
                     .store
+                    .group()
+                    .expect("group")
                     .spawn_identity_recorder("hybrid".to_string(), shutdown.clone()),
             );
         }
@@ -278,7 +280,7 @@ impl Group {
 
     /// Writes go to a follower when there is one, as the API behind a load
     /// balancer does, so the forwarding hop is in the number.
-    fn writer(&self) -> Arc<RaftStore> {
+    fn writer(&self) -> Arc<MetadataStore> {
         let leader = self.leader_index();
         let index = if self.members.len() > 1 {
             (leader + 1) % self.members.len()
@@ -609,7 +611,7 @@ async fn failover_cells(scale: &Scale, cells: &mut BTreeMap<String, Value>) {
 }
 
 /// Fill one member to about `bytes` of metadata, in 16 KiB namespaces.
-async fn fill(store: &Arc<RaftStore>, bytes: usize) {
+async fn fill(store: &Arc<MetadataStore>, bytes: usize) {
     const ENTRY: usize = 16 << 10;
     let count = bytes / ENTRY;
     let mut tasks = Vec::new();

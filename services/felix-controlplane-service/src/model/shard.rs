@@ -296,77 +296,11 @@ pub struct ShardAssignment {
     /// passes is replaced. Under Raft it needs metadata level 34.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch: Option<ShardSwitch>,
-    /// The Raft copy id each broker in the set last reported for this shard,
-    /// by node id. Only on a shard that switched to Raft; a broker that
-    /// leaves the set loses its entry. Store-owned like `generation`: only a
-    /// copy-id report writes it, and whatever a caller passes is replaced.
-    /// Under Raft it needs metadata level 36.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub raft_copy_ids: BTreeMap<String, u64>,
-    /// The voters the shard's Raft group should have: see [`RaftTarget`].
-    /// Today only a copy-id report moves it; a set change will too once Raft
-    /// shards are placed. Its counter counts within this record, at the
-    /// stream's `incarnation`: a stream created again starts a new group and
-    /// a new count. Store-owned like `generation`. Under Raft it needs
-    /// metadata level 36.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_target: Option<RaftTarget>,
-    /// The highest target counter stored at the stream's `incarnation`,
-    /// kept when a set change drops the target, so the next target's version
-    /// is newer than any membership the group already made. Store-owned like
-    /// `generation`. 0 when no set change has dropped a target. Under Raft it
-    /// needs metadata level 50.
-    #[serde(default, skip_serializing_if = "is_zero_counter")]
-    pub raft_target_counter: u64,
-    /// The highest committed log id the shard's Raft leaders reported at
-    /// the stream's `incarnation`: see [`RaftFloor`]. Store-owned like
-    /// `generation`: only a floor report raises it, a write at the same
-    /// incarnation keeps it, and whatever a caller passes is replaced.
-    /// Under Raft it needs metadata level 38.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_floor: Option<RaftFloor>,
-    /// The stream incarnation and reform epoch whose Raft group a leader of
-    /// the shard has reported from, so that group formed: see
-    /// [`RaftFormed`]. Store-owned like `generation`: only a floor report
-    /// sets it, a write at the same incarnation keeps it, and whatever a
-    /// caller passes is replaced. Under Raft it needs metadata level 45.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_formed: Option<RaftFormed>,
-    /// The voters a leader of the shard's Raft group last reported as
-    /// committed: see [`RaftVoters`]. Store-owned like `raft_formed`: only a
-    /// floor report sets it, a write at the same incarnation keeps it, and
-    /// whatever a caller passes is replaced. Under Raft it needs metadata
-    /// level 46.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_voters: Option<RaftVoters>,
-    /// Every target ordered in the group's current epoch: see
-    /// [`RaftOrdered`]. Store-owned like `generation`: started when the
-    /// switch to Raft is recorded, appended with each new target, kept by a
-    /// write at the same incarnation; whatever a caller passes is replaced.
-    /// Under Raft it needs metadata level 39.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_ordered: Option<RaftOrdered>,
-    /// The voters the group's current epoch started with: see
-    /// [`RaftSeed`]. Store-owned like `raft_ordered`: written with the
-    /// epoch's first target, or by the re-form that starts the epoch, and
-    /// kept by a write at the same incarnation. Under Raft it needs metadata
-    /// level 47.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_seed: Option<RaftSeed>,
-    /// How each re-form of the group started its epoch: see [`RaftBases`].
-    /// Store-owned: only a re-form appends to it. Under Raft it needs
-    /// metadata level 47.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_bases: Option<RaftBases>,
-    /// The broker the shard's Raft group last reported electing: see
-    /// [`RaftLeader`]. Store-owned like `raft_voters`: only a floor report
-    /// sets it, a write at the same incarnation keeps it, and whatever a
-    /// caller passes is replaced. Left out of the view brokers read
-    /// (`api::shard_assignments::routed`); a seal response carries the
-    /// whole record, as it does the floor. Under Raft it needs metadata
-    /// level 52.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raft_leader: Option<RaftLeader>,
+    /// What the shard's Raft group has reported and what was decided for it.
+    /// Only the store's apply builds one with content; whatever a caller
+    /// passes is replaced. Its fields sit at the top level of the JSON.
+    #[serde(flatten)]
+    pub raft: RaftGroupRecord,
 }
 
 /// A stream or cache at one incarnation. An import marks every one it
@@ -487,10 +421,6 @@ pub struct PendingSet {
 }
 
 fn is_zero_incarnation(value: &u64) -> bool {
-    *value == 0
-}
-
-fn is_zero_counter(value: &u64) -> bool {
     *value == 0
 }
 
@@ -867,7 +797,9 @@ pub(crate) fn check_elected_generation(current: u64, elected: u64) -> Result<(),
 }
 
 mod raft_floor;
+mod raft_group;
 pub use raft_floor::{RaftFloor, RaftFloorError, RaftFloorReport};
+pub use raft_group::RaftGroupRecord;
 mod raft_leader;
 pub use raft_leader::RaftLeader;
 mod raft_ordered;

@@ -520,7 +520,9 @@ acme_default_orders_3-5c1f0e2a9b7d4410 (stream)  /data/acme_default_orders_3-5c1
 ```
 
 One line per shard, for every store: streams directly under the data
-directory, then `caches/`, `groups/`, `dead-letters/` and `counters/`. A shard
+directory, then `caches/`, `groups/`, `dead-letters/` and `counters/`. The
+broker writes nothing to `groups/` or `dead-letters/`; they are listed so a
+data directory an earlier release wrote can be inspected. A shard
 directory is named from its key plus a hash, so `SHARD` is that name; give
 `TENANT/NAMESPACE/NAME/SHARD` (and `--kind` for a store other than streams) to
 look at one. Shards with findings, a shard you name, and with `--segments`

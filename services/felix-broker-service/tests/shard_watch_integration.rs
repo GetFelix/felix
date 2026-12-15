@@ -19,10 +19,7 @@ use felix_controlplane_service::model::{
     NodeStatus, RetentionPolicy, ShardAssignment, ShardKey, ShardKind, ShardState, Stream,
     StreamKind, Tenant,
 };
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneAuthStore, ControlPlaneStore, StoreConfig,
-};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use reqwest::{Client, redirect::Policy};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -37,7 +34,7 @@ const LIVENESS: NodeLivenessConfig = NodeLivenessConfig {
 
 struct Cluster {
     base_url: String,
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     client: Client,
     bearer: String,
     stop: tokio::sync::oneshot::Sender<()>,
@@ -46,7 +43,7 @@ struct Cluster {
 
 impl Cluster {
     async fn start() -> Self {
-        let store = Arc::new(InMemoryStore::new(StoreConfig {
+        let store = Arc::new(MetadataStore::in_memory(StoreConfig {
             changes_limit: 1000,
             change_retention_max_rows: Some(1000),
         }));
@@ -67,7 +64,7 @@ impl Cluster {
                 tiered_storage: false,
                 bridges: false,
             },
-            store: Arc::clone(&store) as Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+            store: Arc::clone(&store),
             oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(
             ),
             bootstrap_enabled: false,
@@ -219,16 +216,7 @@ impl Cluster {
                 readmitted: Default::default(),
                 placed: None,
                 switch: None,
-                raft_copy_ids: Default::default(),
-                raft_target: None,
-                raft_target_counter: 0,
-                raft_floor: None,
-                raft_formed: None,
-                raft_voters: None,
-                raft_ordered: None,
-                raft_seed: None,
-                raft_bases: None,
-                raft_leader: None,
+                raft: Default::default(),
             })
             .await
             .expect("assign");

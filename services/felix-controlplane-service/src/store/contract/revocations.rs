@@ -1,9 +1,10 @@
 //! Principal revocations every backend must satisfy.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::auth::rbac::policy_store::PolicyRule;
 use crate::auth::revocation::{ALL_PRINCIPALS, PrincipalRevocation};
-use crate::store::{AuthChange, ControlPlaneAuthStore, PrincipalCutoffs, Revocation, StoreError};
+use crate::store::{AuthChange, PrincipalCutoffs, Revocation, StoreError};
 
 const TENANT: &str = "revocation-t";
 /// Its own tenant, so the tenant-wide revocation above does not mask it.
@@ -17,7 +18,7 @@ fn rows_of_tenant(items: &[PrincipalRevocation]) -> Vec<(&str, i64)> {
         .collect()
 }
 
-pub(crate) async fn run_revocation_contract(store: Arc<dyn ControlPlaneAuthStore>) {
+pub(crate) async fn run_revocation_contract(store: Arc<MetadataStore>) {
     // Another suite may have written rows before this one on a shared store.
     let mut since = 0;
     loop {
@@ -118,7 +119,7 @@ pub(crate) async fn run_revocation_contract(store: Arc<dyn ControlPlaneAuthStore
 /// Its own tenant, so the rows above do not mask it.
 const ASSERTION_TENANT: &str = "revocation-assertion-t";
 
-async fn only_an_explicit_revocation_cuts_off_assertions(store: &dyn ControlPlaneAuthStore) {
+async fn only_an_explicit_revocation_cuts_off_assertions(store: &MetadataStore) {
     let cutoffs = |principal: &'static str| async move {
         store
             .principal_cutoffs(ASSERTION_TENANT, principal)
@@ -209,7 +210,7 @@ async fn only_an_explicit_revocation_cuts_off_assertions(store: &dyn ControlPlan
     assert_eq!(erin.assertions_revoked_at, Some(90));
 }
 
-async fn a_change_and_its_revocation_commit_together(store: &dyn ControlPlaneAuthStore) {
+async fn a_change_and_its_revocation_commit_together(store: &MetadataStore) {
     let policy = PolicyRule {
         subject: "dave".to_string(),
         object: format!("tenant:{CHANGE_TENANT}"),

@@ -35,10 +35,11 @@ pub(crate) use shard::{
 };
 pub use shard::{
     MoveReason, PendingSet, PlacedInEpoch, RaftBases, RaftEpochBase, RaftFloor, RaftFloorError,
-    RaftFloorReport, RaftFormed, RaftLeader, RaftLogId, RaftOrdered, RaftSeed, RaftTarget,
-    RaftTargetError, RaftVoters, Readmitted, ReformEpochStart, ReformRecordError, SealOrderError,
-    SealReport, SealReportError, SealedSideLog, ShardAssignment, ShardAssignmentChange,
-    ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch, ShardValidationError,
+    RaftFloorReport, RaftFormed, RaftGroupRecord, RaftLeader, RaftLogId, RaftOrdered, RaftSeed,
+    RaftTarget, RaftTargetError, RaftVoters, Readmitted, ReformEpochStart, ReformRecordError,
+    SealOrderError, SealReport, SealReportError, SealedSideLog, ShardAssignment,
+    ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch,
+    ShardValidationError,
 };
 pub(crate) use stream::default_replication_factor;
 pub(crate) use stream::deleted_stream_payload;

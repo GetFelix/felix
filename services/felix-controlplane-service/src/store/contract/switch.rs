@@ -1,22 +1,23 @@
 //! A shard's switch to Raft, as every backend must record it: one seal
 //! order per generation, one report or one give-up for it, and nothing
 //! written to a shard that switched.
+use crate::store::MetadataStore;
 use std::collections::BTreeMap;
 
 use super::shards::{CACHE, assignment, clear, key, next_stream, on_streams_of_its_own, seed};
 use crate::model::{
     SealReport, SealedSideLog, ShardAssignment, ShardKey, ShardKind, ShardState, StreamKey,
 };
-use crate::store::{AssignmentWrite, ControlPlaneStore, StoreError};
+use crate::store::{AssignmentWrite, StoreError};
 
 const COPY_X: &str = "000102030405060708090a0b0c0d0e0f";
 const COPY_Y: &str = "101112131415161718191a1b1c1d1e1f";
 
-pub(super) async fn run_switch_contract(store: &dyn ControlPlaneStore) {
+pub(super) async fn run_switch_contract(store: &MetadataStore) {
     on_streams_of_its_own(store, run_switch_cases(store)).await;
 }
 
-async fn run_switch_cases(store: &dyn ControlPlaneStore) {
+async fn run_switch_cases(store: &MetadataStore) {
     a_seal_order_names_the_leader_at_the_next_generation(store).await;
     a_seal_is_ordered_only_over_the_generation_read(store).await;
     only_a_settled_stream_shard_is_sealed(store).await;
@@ -38,7 +39,7 @@ async fn run_switch_cases(store: &dyn ControlPlaneStore) {
 /// The report is recorded at the seal's generation. It must not take the
 /// place of the assignment before the seal in the snapshot's pairing, or a
 /// broker that restarts loses the set its fence at that generation left.
-async fn the_set_before_the_seal_stays_listed_after_the_report(store: &dyn ControlPlaneStore) {
+async fn the_set_before_the_seal_stays_listed_after_the_report(store: &MetadataStore) {
     let before = active(store, 0).await;
     let order = written(
         store
@@ -66,7 +67,7 @@ async fn the_set_before_the_seal_stays_listed_after_the_report(store: &dyn Contr
 
 /// Checked in the compare itself, so a caller that read an older record
 /// cannot speak for a seal ordered from another node.
-async fn only_the_sealer_wins_or_gives_up_its_seal(store: &dyn ControlPlaneStore) {
+async fn only_the_sealer_wins_or_gives_up_its_seal(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     let err = store
         .accept_seal_report(&order.key, both(order.generation), "broker-y")
@@ -83,7 +84,7 @@ async fn only_the_sealer_wins_or_gives_up_its_seal(store: &dyn ControlPlaneStore
 }
 
 /// An active shard led by broker-x with broker-y as its replica.
-pub(super) async fn active(store: &dyn ControlPlaneStore, shard: u32) -> ShardAssignment {
+pub(super) async fn active(store: &MetadataStore, shard: u32) -> ShardAssignment {
     clear(store).await;
     let mut wanted = assignment(shard, "broker-x");
     wanted.replicas = vec!["broker-y".to_string()];
@@ -96,7 +97,7 @@ pub(super) async fn active(store: &dyn ControlPlaneStore, shard: u32) -> ShardAs
     store.put_shard_assignment(wanted).await.expect("activate")
 }
 
-pub(crate) async fn sealed(store: &dyn ControlPlaneStore, shard: u32) -> ShardAssignment {
+pub(crate) async fn sealed(store: &MetadataStore, shard: u32) -> ShardAssignment {
     let current = active(store, shard).await;
     written(
         store
@@ -137,11 +138,11 @@ pub(crate) fn both(generation: u64) -> SealReport {
     report(generation, &[("broker-x", COPY_X), ("broker-y", COPY_Y)])
 }
 
-pub(super) async fn read(store: &dyn ControlPlaneStore, key: &ShardKey) -> ShardAssignment {
+pub(super) async fn read(store: &MetadataStore, key: &ShardKey) -> ShardAssignment {
     store.get_shard_assignment(key).await.expect("assignment")
 }
 
-async fn a_seal_order_names_the_leader_at_the_next_generation(store: &dyn ControlPlaneStore) {
+async fn a_seal_order_names_the_leader_at_the_next_generation(store: &MetadataStore) {
     let before = active(store, 0).await;
     assert!(before.switch.is_none());
     let after = written(
@@ -161,7 +162,7 @@ async fn a_seal_order_names_the_leader_at_the_next_generation(store: &dyn Contro
     assert_eq!(read(store, &after.key).await, after);
 }
 
-async fn a_seal_is_ordered_only_over_the_generation_read(store: &dyn ControlPlaneStore) {
+async fn a_seal_is_ordered_only_over_the_generation_read(store: &MetadataStore) {
     let current = active(store, 0).await;
     let stale = store
         .seal_shard(&current.key, current.generation - 1)
@@ -181,7 +182,7 @@ async fn a_seal_is_ordered_only_over_the_generation_read(store: &dyn ControlPlan
     );
 }
 
-async fn only_a_settled_stream_shard_is_sealed(store: &dyn ControlPlaneStore) {
+async fn only_a_settled_stream_shard_is_sealed(store: &MetadataStore) {
     clear(store).await;
     let assigning = store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -222,7 +223,7 @@ async fn only_a_settled_stream_shard_is_sealed(store: &dyn ControlPlaneStore) {
     assert!(read(store, &cache.key).await.switch.is_none());
 }
 
-async fn one_report_wins_a_generation(store: &dyn ControlPlaneStore) {
+async fn one_report_wins_a_generation(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     let first = both(order.generation);
     let switched = written(
@@ -271,7 +272,7 @@ async fn one_report_wins_a_generation(store: &dyn ControlPlaneStore) {
 
 /// The report names the seal it is for. One for another generation is not
 /// this order's, though an order stands.
-async fn a_report_of_another_generation_loses(store: &dyn ControlPlaneStore) {
+async fn a_report_of_another_generation_loses(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     for generation in [order.generation - 1, order.generation + 1] {
         assert_eq!(
@@ -287,7 +288,7 @@ async fn a_report_of_another_generation_loses(store: &dyn ControlPlaneStore) {
     assert_eq!(read(store, &order.key).await, order);
 }
 
-async fn a_give_up_never_lands_beside_a_report(store: &dyn ControlPlaneStore) {
+async fn a_give_up_never_lands_beside_a_report(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     let switched = written(
         store
@@ -307,7 +308,7 @@ async fn a_give_up_never_lands_beside_a_report(store: &dyn ControlPlaneStore) {
     assert_eq!(read(store, &order.key).await, switched);
 }
 
-async fn a_report_never_lands_after_a_give_up(store: &dyn ControlPlaneStore) {
+async fn a_report_never_lands_after_a_give_up(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     let reopened = written(
         store
@@ -354,7 +355,7 @@ async fn a_report_never_lands_after_a_give_up(store: &dyn ControlPlaneStore) {
 
 /// A failover or any other placement write moves the shard past the seal's
 /// generation, and the seal's report then finds nothing to win.
-async fn a_later_generation_gives_the_seal_up(store: &dyn ControlPlaneStore) {
+async fn a_later_generation_gives_the_seal_up(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     let mut failover = order.clone();
     failover.leader = "broker-y".to_string();
@@ -375,7 +376,7 @@ async fn a_later_generation_gives_the_seal_up(store: &dyn ControlPlaneStore) {
     assert!(!read(store, &order.key).await.switched());
 }
 
-async fn no_shard_switches_without_a_seal(store: &dyn ControlPlaneStore) {
+async fn no_shard_switches_without_a_seal(store: &MetadataStore) {
     let current = active(store, 0).await;
     assert_eq!(
         store
@@ -399,7 +400,7 @@ async fn no_shard_switches_without_a_seal(store: &dyn ControlPlaneStore) {
     assert!(stored.switch.is_none());
 }
 
-async fn a_report_must_name_a_majority_with_the_sealer(store: &dyn ControlPlaneStore) {
+async fn a_report_must_name_a_majority_with_the_sealer(store: &MetadataStore) {
     // Three copies and only the sealer's copy id recorded, so each refusal
     // below has one reason.
     let _ = store
@@ -469,7 +470,7 @@ async fn a_report_must_name_a_majority_with_the_sealer(store: &dyn ControlPlaneS
 
 /// A sealer whose disk was replaced comes back under a new copy id, and
 /// holds nothing the seal can rest on.
-async fn a_report_must_name_the_copy_the_seal_was_ordered_from(store: &dyn ControlPlaneStore) {
+async fn a_report_must_name_the_copy_the_seal_was_ordered_from(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     let err = store
         .accept_seal_report(
@@ -486,7 +487,7 @@ async fn a_report_must_name_the_copy_the_seal_was_ordered_from(store: &dyn Contr
     assert!(!read(store, &order.key).await.switched());
 }
 
-async fn nothing_is_written_to_a_switched_shard(store: &dyn ControlPlaneStore) {
+async fn nothing_is_written_to_a_switched_shard(store: &MetadataStore) {
     let order = sealed(store, 0).await;
     let switched = written(
         store
@@ -542,7 +543,7 @@ async fn nothing_is_written_to_a_switched_shard(store: &dyn ControlPlaneStore) {
 
 /// The report is checked against the sealer's copy id, so a leader that
 /// registered none is not sealed: a replaced disk could not be told apart.
-async fn a_seal_needs_the_leaders_copy_id(store: &dyn ControlPlaneStore) {
+async fn a_seal_needs_the_leaders_copy_id(store: &MetadataStore) {
     clear(store).await;
     let mut wanted = assignment(0, "broker-x");
     wanted.replicas = vec!["broker-y".to_string()];
@@ -561,7 +562,7 @@ async fn a_seal_needs_the_leaders_copy_id(store: &dyn ControlPlaneStore) {
     assert_eq!(read(store, &current.key).await, current);
 }
 
-async fn a_seal_given_up_can_be_ordered_again(store: &dyn ControlPlaneStore) {
+async fn a_seal_given_up_can_be_ordered_again(store: &MetadataStore) {
     let first = sealed(store, 0).await;
     let reopened = written(
         store

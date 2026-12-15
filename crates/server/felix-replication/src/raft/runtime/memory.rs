@@ -10,6 +10,7 @@ use felix_storage::raft_log::LogPoint;
 use super::{GroupRuntime, OpenError, Slot};
 use crate::ShardKey;
 use crate::engine::CommitError;
+use crate::raft::engine::{CacheOp, CacheReply};
 use crate::raft::memory_group::{BrokerLease, MemoryGroup, MemoryRefusal, MemoryWrite};
 use crate::raft::propose::Record;
 use crate::raft::types::{GroupId, MemberId};
@@ -34,7 +35,9 @@ impl GroupRuntime {
             self.inner.broker.clone(),
             felix_storage::raft_copy::random_copy_id(),
         );
-        let opened = MemoryGroup::open(group, member.clone(), generation, keep, lease).await?;
+        let clock = Arc::clone(&self.inner.clock.read());
+        let opened =
+            MemoryGroup::open(group, member.clone(), generation, keep, lease, clock).await?;
         let opened = Arc::new(opened);
         let registry = &self.inner.registry;
         let placed = {
@@ -51,7 +54,93 @@ impl GroupRuntime {
             opened.shutdown().await;
             return Err(OpenError::Closed);
         }
+        opened.start_expiry();
         Ok(member)
+    }
+
+    /// Apply a cache or counter write to `shard`'s memory group, routed at
+    /// `generation` (zero takes any), and answer what it did.
+    pub fn write_memory_cache(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        op: CacheOp,
+    ) -> Result<CacheReply, CommitError> {
+        self.memory_cache(shard)?.cache_write(generation, op)
+    }
+
+    /// Remove `key` from `shard`'s memory group and answer the value it
+    /// had, if it had an unexpired one.
+    pub fn take_memory_cache(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        key: &str,
+    ) -> Result<Option<bytes::Bytes>, CommitError> {
+        self.memory_cache(shard)?.cache_take(generation, key)
+    }
+
+    /// `key`'s unexpired value and version in `shard`'s memory group. Read
+    /// only while the broker's lease holds.
+    pub fn read_memory_cache(
+        &self,
+        shard: &ShardKey,
+        key: &str,
+    ) -> Result<Option<(bytes::Bytes, u64)>, CommitError> {
+        self.memory_cache(shard)?.cache_read(key)
+    }
+
+    /// The counter `key`'s sum in `shard`'s memory group. Read only while
+    /// the broker's lease holds.
+    pub fn read_memory_counter(
+        &self,
+        shard: &ShardKey,
+        key: &str,
+    ) -> Result<Option<i64>, CommitError> {
+        self.memory_cache(shard)?.counter_read(key)
+    }
+
+    fn memory_cache(&self, shard: &ShardKey) -> Result<Arc<MemoryGroup>, CommitError> {
+        self.inner
+            .registry
+            .memory(shard)
+            .ok_or(CommitError::NotAppended {
+                what: "cache operation",
+                detail: "this broker holds no memory group for the shard",
+            })
+    }
+
+    /// Apply consumer-group `entries` to `shard`'s memory group, routed at
+    /// `generation` (zero takes any). Returns the generation they were
+    /// applied at and the last one's index. A `NotAppended` refusal applied
+    /// nothing; any other error is an unknown outcome.
+    pub fn write_memory_groups(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        entries: &[felix_broker::GroupEntry],
+    ) -> Result<(u64, u64), CommitError> {
+        let Some(group) = self.inner.registry.memory(shard) else {
+            return Err(CommitError::NotAppended {
+                what: "group write",
+                detail: "this broker holds no memory group for the shard",
+            });
+        };
+        group.groups_write(generation, entries)
+    }
+
+    /// The generation `shard`'s memory group serves its consumer groups at,
+    /// and their table. Refused, with the lease as the reason when it is
+    /// one, unless the group would take a new reader.
+    pub fn memory_groups(
+        &self,
+        shard: &ShardKey,
+    ) -> Result<(u64, Arc<parking_lot::RwLock<felix_broker::ShardGroups>>), MemoryRefusal> {
+        self.inner
+            .registry
+            .memory(shard)
+            .ok_or(MemoryRefusal::NoGroup)?
+            .groups_read()
     }
 
     /// Write `records` to `shard`'s memory group, routed at `generation`

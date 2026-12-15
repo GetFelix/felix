@@ -98,7 +98,6 @@ module_of() {
     FelixAtomicCommit*) echo FelixAtomicCommit ;;
     FelixCrossShardCommit*) echo FelixCrossShardCommit ;;
     FelixHeadTrim*) echo FelixHeadTrim ;;
-    FelixGroups*) echo FelixGroups ;;
     FelixRaftMembership*) echo FelixRaftMembership ;;
     FelixRaftIdentity*) echo FelixRaftIdentity ;;
     FelixRaftFirstForm*) echo FelixRaftFirstForm ;;
@@ -236,13 +235,6 @@ expectations=(
   "FelixHeadTrimFollowerNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimLeaderNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimTailNoReadIndex violates NoReadBelowAckedTrim"
-  "FelixGroups pass"
-  "FelixGroupsNoCheck violates NoSkip"
-  "FelixGroupsLengthOnly violates NoSkip"
-  "FelixGroupsDropGroup violates NoSkip"
-  "FelixGroupsSplitSources pass"
-  "FelixGroupsSplitSourcesLengthOnly violates NoSkip"
-  "FelixGroupsShipUnsynced violates NoSkip"
   "FelixRaft pass"
   "FelixRaftCrashes pass"
   "FelixRaftTerms pass"
@@ -400,6 +392,15 @@ expectations=(
   "FelixRaftBatchReachHeld violates NeverAnswersHeld"
   "FelixRaftBatchResetCrash pass"
   "FelixRaftBatchResetCrashDropsTable violates BatchExactlyOnce"
+  "FelixRaftBatchWhole pass"
+  "FelixRaftBatchWholeMixed pass"
+  "FelixRaftBatchWholeTrim pass"
+  "FelixRaftBatchWholeSnapOffByEntry violates OffsetNeverReused"
+  "FelixRaftBatchWholeTrimByIndex violates PurgeKeepsFloor"
+  "FelixRaftBatchWholeMixedRewrite violates BatchWhole"
+  "FelixRaftBatchWholeInstallWithoutTable violates ProducerPlaceAgrees"
+  "FelixRaftBatchWholeReachPurge violates NeverPurgesPastBatch"
+  "FelixRaftBatchWholeTrimReachInside violates NeverTrimsInsideBatch"
   "FelixRaftGroups pass"
   "FelixRaftGroupsNoCreationIndex violates NoSkip"
   "FelixRaftGroupsNoDeleteWatermark violates NoSkip"
@@ -520,6 +521,8 @@ expectations=(
   "FelixRaftCondMarkerPairOffset violates WholeBatchesOnly"
   "FelixRaftCondMarkerPreconditionRetry pass"
   "FelixRaftCondMarkerReachRetry violates NeverRetryableRefusalAnswered"
+  "FelixRaftCondWholeBatchOnePerEntry violates CondKeptAtExpected"
+  "FelixRaftCondWholeBatchReachRead violates NeverReadsBatch"
   "FelixRaftReads pass"
   "FelixRaftReadsWritten pass"
   "FelixRaftReadsNoRound violates NoStaleRead"
@@ -536,6 +539,13 @@ expectations=(
   "FelixRaftIdempotentRewrite violates NoDuplicate"
   "FelixRaftIdempotentReachFinish violates NeverFinishesACut"
   "FelixRaftIdempotentReachHeld violates NeverHeldByLaterLeader"
+  "FelixRaftIdempotentWhole pass"
+  "FelixRaftIdempotentWholeMixed pass"
+  "FelixRaftIdempotentWholeMemory violates NoDuplicate"
+  "FelixRaftIdempotentWholeReachFinish violates NeverFinishesACut"
+  "FelixRaftIdempotentWholeSnapshot pass"
+  "FelixRaftIdempotentWholeMixedSnapshot pass"
+  "FelixRaftIdempotentWholeSnapshotNoTable violates TableFromSnapshot"
   "FelixRaftIdentity pass"
   "FelixRaftIdentityBatched pass"
   "FelixRaftIdentityRelaxedCrash pass"
@@ -737,6 +747,8 @@ expectations=(
   "FelixRaftReformMarkerAlone pass"
   "FelixRaftReformMarkerAloneGapZero violates NoOffsetReuse"
   "FelixRaftReformMarkerAloneReachLost violates NeverLosesMarker"
+  "FelixRaftReformBatchAloneStep pass"
+  "FelixRaftReformMarkerAloneBatch pass"
   "FelixRaftReformMarkerKept pass"
   "FelixRaftReformMarkerKeptReachUnpadded violates NeverStartsBelowPad"
   "FelixRaftReformMarkerKeptNoReserve violates NoOffsetReuse"
@@ -784,6 +796,8 @@ expectations=(
   "FelixRaftReformBatchAloneIndex violates ReservedCovers"
   "FelixRaftReformBatchAloneIndexReuse violates OffsetNeverReused"
   "FelixRaftReformBatchAloneLostNotReported violates LossReported"
+  "FelixRaftReformBatchAloneStepIndex violates OffsetNeverReused"
+  "FelixRaftReformMarkerAloneBatchPads violates NoOffsetReuse"
   "FelixRaftReformBatchAbandonNoEarlier violates OffsetNeverReused"
   "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier violates StartAboveEarlier"
   "FelixRaftReformTwoRotatedOneVoter violates NeverOneVoterCommits"
@@ -1129,6 +1143,10 @@ fi
 # hours on a CI runner (run 47207121536, at least 186M distinct states at
 # depth 23, 64M queued) with no violation. The nightly exhaustive job in
 # tla-walk.yml runs it; LeaderClaimsThreeEntries is its bounded twin here.
+# On a 16-core box it passes: 282,847,997 distinct states, depth 39, 1 h 34 min
+# (#3697). FelixRaftPlacementFull passes there too (118,259,159 distinct, depth
+# 48, 3 h 43 min) and FelixRaftReformTwoReformsOldRestore (444,290,549, depth
+# 43, 2 h 45 min).
 # FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
 # ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
 # OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
@@ -1153,8 +1171,6 @@ weights=(
   "FelixRaftReformKeptCampaign 5"
   "FelixRaftReformKeptPurgeHappens 8"
   "FelixRaftReformKeptPurgeLogOnly 2"
-  "FelixGroupsSplitSources 17"
-  "FelixGroups 24"
   "FelixHeadTrimCrash 240"
   "FelixHeadTrimTwoPromotions 10"
   "FelixHeadTrimCrashTwoPromotions 3"
@@ -1285,6 +1301,10 @@ weights=(
   "FelixRaftCondBatchPreconditionThreeTerms 20"
   "FelixRaftCondMarkerBatch 172"
   "FelixRaftIdempotent 20"
+  "FelixRaftIdempotentWhole 30"
+  "FelixRaftIdempotentWholeMixed 20"
+  "FelixRaftIdempotentWholeSnapshot 8"
+  "FelixRaftIdempotentWholeMixedSnapshot 11"
   "FelixRaftReads 8"
   "FelixRaftReadsWritten 1"
   "FelixRaftSessionsSubscriber 25"
@@ -1349,10 +1369,13 @@ weights=(
   # Unmeasured: each ran past its PR job limit (run 48101010173), so it
   # gets a job of its own up to the runner's six hours.
   "FelixRaftMarker 172"
+  # Unmeasured: still running after 30 min in a PR shard (run 49165163377).
+  "FelixRaftReformMarkerAloneBatch 172"
   "FelixRaftMarkerTwoWrites 10"
   # Bounded to the bug's shape: 2.7M distinct, 2.5 min on four local cores.
   "FelixRaftMarkerSnapNextIsLast 7"
-  "FelixRaftCondMarkerPreconditionRetry 10"
+  # 1 h 22 min in dispatch run 49156029661, so it gets a job of its own.
+  "FelixRaftCondMarkerPreconditionRetry 82"
   # Measured on main run 48899262376 and the pull request runs of #3796.
   "FelixRaftCacheFullSnapshot 4"
   "FelixRaftPlacement 4"
@@ -1428,7 +1451,6 @@ pr_minutes=(
   "FelixRaftCachePutAbsentSnapshot 102"
   "FelixRaftCacheCondSnapshot 47"
   "FelixHeadTrimTwoPromotions 28"
-  "FelixRaftCondMarkerPreconditionRetry 18"
   "FelixRaftGroups 20"
   "FelixRaftPlacementPlaceDoomed 12"
   "FelixRaftSleepWake 14"

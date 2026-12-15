@@ -53,16 +53,16 @@ fn a_group_mid_change_needs_a_majority_of_every_set() {
     // commits with a majority of both, so {b, d} stopped is not enough.
     let mut assignment = shard();
     assignment.replicas = vec!["b".to_string(), "d".to_string()];
-    assignment.raft_target = Some(RaftTarget {
+    assignment.raft.set_target(Some(RaftTarget {
         counter: 2,
         members: members(&["a", "b", "d"]),
-    });
-    assignment.raft_voters = Some(RaftVoters {
+    }));
+    assignment.raft.set_voters(Some(RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 9,
         members: members(&["a", "b", "c"]),
-    });
+    }));
     let fence = of(assignment.incarnation, [&assignment]).unwrap();
     assert_eq!(fence.shards[0].voter_sets.len(), 2);
     assert!(!stopped(fence.clone(), &["c", "d"]).complete(&none()));
@@ -99,16 +99,16 @@ fn a_target_replaced_before_the_group_reached_it_is_still_fenced() {
     // committed {a, b, d}, where a and d alone commit.
     let mut assignment = shard();
     assignment.replicas = vec!["b".to_string(), "e".to_string()];
-    assignment.raft_target = Some(RaftTarget {
+    assignment.raft.set_target(Some(RaftTarget {
         counter: 3,
         members: members(&["a", "b", "e"]),
-    });
-    assignment.raft_voters = Some(RaftVoters {
+    }));
+    assignment.raft.set_voters(Some(RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 9,
         members: members(&["a", "b", "c"]),
-    });
+    }));
     let set = |nodes: &[&str]| nodes.iter().map(|node| node.to_string()).collect();
     let issued = vec![
         set(&["a", "b", "c"]),
@@ -144,11 +144,11 @@ fn a_broker_declared_dead_counts_as_stopped() {
 #[test]
 fn a_shard_whose_group_never_formed_has_nothing_to_stop() {
     let mut assignment = shard();
-    assignment.raft_target = None;
-    assignment.raft_voters = None;
-    assignment.raft_formed = None;
-    assignment.raft_bases = None;
-    assignment.raft_seed = None;
+    assignment.raft.set_target(None);
+    assignment.raft.set_voters(None);
+    assignment.raft.set_formed(None);
+    assignment.raft.set_bases(None);
+    assignment.raft.set_seed(None);
     assert!(
         of(assignment.incarnation, [&assignment]).is_none(),
         "no target was ever stored, so no group formed"

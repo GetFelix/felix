@@ -84,6 +84,15 @@ pub struct FelixWatchItem {
     /// Whether `resume_from` holds an offset.
     pub has_resume_from: bool,
     pub resume_from: u64,
+    /// For `FELIX_WATCH_CHANGE`: how many offsets directly below this change
+    /// the broker passed over because they hold nothing to deliver. Reserved:
+    /// always 0 today, as the broker never passes over a hole in a cache
+    /// watch.
+    pub skipped_before: u64,
+    /// Why the `skipped_before` offsets hold nothing: a `FELIX_SKIP_*` code,
+    /// `FELIX_SKIP_REMOVED` when nothing was skipped. Last, so the fields
+    /// before it keep their offsets.
+    pub skipped_reason: crate::event::FelixSkipReason,
 }
 
 /// Called once when a watch opens. On `FELIX_STATUS_OK`, `watch` is a new
@@ -213,6 +222,8 @@ pub(crate) struct Item {
     value: Option<Bytes>,
     offset: u64,
     expires_at_millis: u64,
+    skipped_before: u64,
+    skipped_reason: felix_client::SkipReason,
     resume_from: Option<u64>,
     /// Handed to C as the read's message.
     error: Option<String>,
@@ -227,6 +238,8 @@ impl Item {
             value: None,
             offset: 0,
             expires_at_millis: 0,
+            skipped_before: 0,
+            skipped_reason: felix_client::SkipReason::Removed,
             resume_from: None,
             error: None,
         }
@@ -238,6 +251,8 @@ impl Item {
             value: change.value,
             offset: change.offset,
             expires_at_millis: change.expires_at_millis,
+            skipped_before: change.skipped_before,
+            skipped_reason: change.skip_reason,
             ..Self::new(FELIX_WATCH_CHANGE, shard)
         }
     }
@@ -292,6 +307,8 @@ impl Item {
             expires_at_millis: self.expires_at_millis,
             has_resume_from: self.resume_from.is_some(),
             resume_from: self.resume_from.unwrap_or(0),
+            skipped_before: self.skipped_before,
+            skipped_reason: self.skipped_reason.code(),
         }
     }
 }

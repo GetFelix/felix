@@ -755,12 +755,17 @@ pub fn hybrid_log_under(root: &Path) -> io::Result<Option<PathBuf>> {
 
 /// The first shard directory, in any store of the broker data directory
 /// `data_dir`, that holds a log and no copy file: data the hybrid engine
-/// wrote. The stores are the root (streams) and its `caches`, `groups`,
-/// `dead-letters` and `counters` directories. The broker refuses such a root,
-/// and a run begun on one keeps the hybrid's `copy-trust` files, which a
-/// rollback to 0.7 needs.
+/// wrote. The stores are the root (streams) and its `caches` and `counters`
+/// directories. The broker refuses such a root, and a run begun on one keeps
+/// the hybrid's `copy-trust` files, which a rollback to 0.7 needs.
+///
+/// `groups` and `dead-letters` are not checked. Nothing opens them, a hybrid
+/// root's streams are refused by their own directories, and on a Raft root
+/// they can hold only in-memory streams' group state, which is not served
+/// after a restart.
 pub fn hybrid_data_under(data_dir: &Path) -> io::Result<Option<PathBuf>> {
-    for store in crate::disk_log::inspect::Store::ALL {
+    use crate::disk_log::inspect::Store;
+    for store in [Store::Stream, Store::Cache, Store::Counters] {
         if let Some(found) = hybrid_log_under(&store.root(data_dir))? {
             return Ok(Some(found));
         }

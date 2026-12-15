@@ -19,6 +19,7 @@
 //! ([`check_prerequisites`]). The control plane finalizes [`NEW_CLUSTER`],
 //! the 0.8 baseline, itself ([`finalize_new_cluster`]), but for
 //! [`ONLY_WHEN_NEW`] on a cluster that is not new.
+use crate::store::MetadataStore;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,7 +250,7 @@ pub(crate) const ELECTION_METADATA_LEVEL_READY: bool = true;
 /// operator's: it grows every record by its publisher's id and keeps
 /// principal ids in the log, an opt-in a lone broker also leaves off unless
 /// `FELIX_RECORD_PUBLISHERS` asks for it.
-pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 24] = [
+pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 25] = [
     felix_common::fleet::GENERATION_START,
     felix_common::fleet::MAJORITY_ACK,
     felix_common::fleet::LEASE_FREE_READS,
@@ -274,6 +275,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 24] = [
     felix_common::fleet::RAFT_MEMORY_SHARDS,
     felix_common::fleet::RAFT_SNAPSHOT_OFFSETS,
     felix_common::fleet::RAFT_REFORM_OFFSETS,
+    felix_common::fleet::RAFT_BATCH_ENTRIES,
 ];
 
 /// The [`NEW_CLUSTER`] features a cluster that is not new leaves to its
@@ -293,9 +295,7 @@ pub(crate) const ONLY_WHEN_NEW: [felix_common::fleet::FleetFeature; 1] =
 /// Read before a registration lands, so the placement pass that the
 /// registration wakes, which may place a shard on the registering broker at
 /// once, cannot make the cluster's first registration read as not new.
-pub(crate) async fn never_placed(
-    store: &dyn crate::store::ControlPlaneStore,
-) -> Result<bool, StoreError> {
+pub(crate) async fn never_placed(store: &MetadataStore) -> Result<bool, StoreError> {
     // On Raft these read this member's applied state, which may lag the
     // leader. That is safe because the finalize checks every node record
     // under the registration lock, and a broker missing a finalized feature
@@ -328,7 +328,7 @@ pub(crate) async fn never_placed(
 /// next node incarnation, so a store whose brokers ran before never reads as
 /// new.
 pub(crate) async fn is_new_cluster(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     never_placed: bool,
 ) -> Result<bool, StoreError> {
     Ok(never_placed
@@ -386,7 +386,7 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 /// passes keep trying ([`settle_before_first_placement`]).
 const GIVE_UP_AFTER: Duration = Duration::from_secs(600);
 
-type Store = Arc<dyn crate::store::ControlPlaneStore + Send + Sync>;
+type Store = Arc<MetadataStore>;
 
 /// Finalize [`NEW_CLUSTER`] after a registration, [`ONLY_WHEN_NEW`] only if
 /// the cluster is new, and answer with the enabled set after.
@@ -448,9 +448,7 @@ pub(crate) enum FirstPlacement {
 /// being finalized, and a broker registering in between would be answered
 /// without them. It would serve under the old rules and switch a moment
 /// later: an in-memory shard would lose what it had acknowledged.
-pub(crate) async fn settle_before_first_placement(
-    store: &dyn crate::store::ControlPlaneStore,
-) -> FirstPlacement {
+pub(crate) async fn settle_before_first_placement(store: &MetadataStore) -> FirstPlacement {
     let Ok(enabled) = store.enabled_fleet_features().await else {
         return FirstPlacement::Hold;
     };
@@ -556,7 +554,7 @@ fn retry(store: &Store, pending: &Arc<NewClusterFinalize>, is_new: bool) {
 /// and a broker without it is refused from then on. A feature whose prerequisites did not finalize is skipped.
 /// Answers with the enabled set after, and whether to try again.
 async fn finalize_in_order(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     mut enabled: BTreeSet<String>,
     is_new: bool,
 ) -> (BTreeSet<String>, bool) {

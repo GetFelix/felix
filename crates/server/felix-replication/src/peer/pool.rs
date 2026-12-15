@@ -76,6 +76,54 @@ pub struct PeerPool {
     cert_expiry: Option<felix_common::tls::ChainExpiry>,
     /// What each peer said it can do, shared with this broker's listener.
     known: KnownCapabilities,
+    /// Connections to peers' Raft control listeners, which carry heartbeats
+    /// and votes on another runtime (see [`Self::new_with_control`]).
+    control: Option<Arc<PeerPool>>,
+    /// The runtime a control pool's endpoint runs on, where it dials.
+    home: Option<tokio::runtime::Handle>,
+    /// See [`ControlEndpoint::progress_within`].
+    progress_within: Duration,
+    /// When a task on the runtime that built this pool, the broker runtime,
+    /// last ran: milliseconds since `epoch`, plus one so 0 is never. Kept
+    /// only with a control pool (see [`Self::spawn_alive_stamp`]).
+    alive_at: std::sync::atomic::AtomicU64,
+    /// What `alive_at` and `Peer::waiting_since` count from.
+    epoch: Instant,
+}
+
+/// How often the broker runtime stamps `PeerPool::alive_at`. Well inside the
+/// peer deadline, so a runtime running 100 to 400 ms behind (#3808) still
+/// counts as alive and one stalled past the deadline does not.
+const ALIVE_EVERY: Duration = Duration::from_millis(100);
+
+/// The second endpoint [`PeerPool::new_with_control`] binds for
+/// [`PeerPool::request_control`].
+#[derive(Debug, Clone)]
+pub struct ControlEndpoint {
+    /// The runtime its endpoint is bound on, where its drivers, pumps and
+    /// dials run.
+    pub runtime: tokio::runtime::Handle,
+    /// A control message goes to a peer's control listener only while the
+    /// broker runtime has run a task within this, and no request on the
+    /// data path to that peer has gone unanswered for longer than the
+    /// transport's `request_timeout` (a longer window, so ordinary slow
+    /// requests do not trip it). Otherwise control messages take the first
+    /// connection, so they stall with the broker runtime or the data path
+    /// the way they would without a control endpoint.
+    pub progress_within: Duration,
+}
+
+/// How [`PeerPool::request_inner`] sends a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Path {
+    /// Dialling if need be. Counted as owed until answered or failed (see
+    /// `Peer::wait`).
+    Data,
+    /// A control message kept on the first connection. Not counted: the
+    /// gate reads only the data path.
+    ControlFallback,
+    /// Over a control connection already up, never dialling.
+    Control,
 }
 
 impl PeerPool {
@@ -100,11 +148,87 @@ impl PeerPool {
         shutdown: CancellationToken,
         tls: Option<Arc<tls::PeerTls>>,
     ) -> Result<Arc<Self>> {
-        let client = QuicClient::bind(
-            "0.0.0.0:0".parse().expect("literal address"),
-            tls::client_config(tls.as_deref())?,
-            config.quic_transport(),
-        )
+        Self::new_with_control(local_node_id, config, shutdown, tls, None)
+    }
+
+    /// [`Self::new_with_tls`], with a second endpoint on `control` for what
+    /// [`Self::request_control`] sends to a peer that has a control
+    /// listener. Its
+    /// drivers, streams and answers stay on `control`, away from a broker
+    /// runtime that stream groups can keep busy (#3808); appends and
+    /// everything else keep to the first endpoint.
+    ///
+    /// Call it on the broker runtime: with `control`, a task spawned here
+    /// is how the pool tells that runtime still runs.
+    pub fn new_with_control(
+        local_node_id: String,
+        config: PeerTransportConfig,
+        shutdown: CancellationToken,
+        tls: Option<Arc<tls::PeerTls>>,
+        control: Option<ControlEndpoint>,
+    ) -> Result<Arc<Self>> {
+        let progress_within = control
+            .as_ref()
+            .map_or(Duration::ZERO, |control| control.progress_within);
+        let control = match control {
+            Some(ControlEndpoint { runtime, .. }) => {
+                // An endpoint's drivers and pumps go to the runtime it is
+                // bound on. One connection with one stream of each class:
+                // only the control stream is used.
+                let _on = runtime.enter();
+                let config = PeerTransportConfig {
+                    conns_per_peer: 1,
+                    streams_per_conn: 1,
+                    ..config.clone()
+                };
+                Some(Self::bind(
+                    local_node_id.clone(),
+                    config,
+                    shutdown.clone(),
+                    tls.clone(),
+                    None,
+                    Some(runtime.clone()),
+                    Duration::ZERO,
+                )?)
+            }
+            None => None,
+        };
+        let pool = Self::bind(
+            local_node_id,
+            config,
+            shutdown,
+            tls,
+            control,
+            None,
+            progress_within,
+        )?;
+        if pool.control.is_some() {
+            pool.clone().spawn_alive_stamp();
+        }
+        pool.clone().spawn_reaper();
+        Ok(pool)
+    }
+
+    fn bind(
+        local_node_id: String,
+        config: PeerTransportConfig,
+        shutdown: CancellationToken,
+        tls: Option<Arc<tls::PeerTls>>,
+        control: Option<Arc<PeerPool>>,
+        home: Option<tokio::runtime::Handle>,
+        progress_within: Duration,
+    ) -> Result<Arc<Self>> {
+        let addr = "0.0.0.0:0".parse().expect("literal address");
+        let client_config = tls::client_config(tls.as_deref())?;
+        // A control endpoint stays on its runtime even with the QUIC I/O
+        // runtime pool on, where it would share a thread with every other
+        // client endpoint.
+        let client = match home {
+            Some(_) => {
+                QuicClient::bind_on_current_runtime(addr, client_config, config.quic_transport())
+            }
+            None => QuicClient::bind(addr, client_config, config.quic_transport()),
+        }
         .context("bind peer QUIC endpoint")?;
         let authenticated = tls.is_some();
         let cert_expiry = tls
@@ -125,8 +249,12 @@ impl PeerPool {
             authenticated,
             cert_expiry,
             known: KnownCapabilities::default(),
+            control,
+            home,
+            progress_within,
+            alive_at: std::sync::atomic::AtomicU64::new(0),
+            epoch: Instant::now(),
         });
-        pool.clone().spawn_reaper();
         Ok(pool)
     }
 
@@ -157,12 +285,28 @@ impl PeerPool {
         message: InternalMessage,
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         let started = Instant::now();
-        let result = self.request_inner(node_id, addr, message).await;
-        match &result {
-            Ok(_) => metrics::record_request(metrics::OUTCOME_OK, started.elapsed()),
-            Err(err) => metrics::record_request(err.outcome(), started.elapsed()),
-        }
+        let result = self.request_inner(node_id, addr, message, Path::Data).await;
+        record(started, &result);
         result
+    }
+
+    /// [`Self::request`] for a Raft heartbeat, vote, transfer or read index
+    /// of a group that runs off the broker runtime: over a connection to the
+    /// peer's Raft control listener once one is up, while the broker runtime
+    /// runs and the data path to the peer is not stuck (see
+    /// [`ControlEndpoint::progress_within`]). Stream groups' own tasks run on
+    /// the broker runtime, so their messages gain nothing there and only add
+    /// work.
+    pub async fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> std::result::Result<InternalMessage, PeerError> {
+        let started = Instant::now();
+        let result = self.route(node_id, addr, message).await;
+        record(started, &result);
+        result.map(|(answer, _)| answer)
     }
 
     /// What `node_id` can do, dialling it if there is no connection yet.
@@ -204,6 +348,14 @@ impl PeerPool {
         &self.known
     }
 
+    /// Whether a Raft control connection to `node_id` is up.
+    #[cfg(test)]
+    pub(crate) fn control_connected(&self, node_id: &str) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| control.has_live(node_id))
+    }
+
     /// Peers the pool holds an entry for.
     #[cfg(test)]
     pub(crate) fn peer_count(&self) -> usize {
@@ -231,6 +383,9 @@ impl PeerPool {
 
     /// Close every connection and stop the reaper.
     pub async fn shutdown(&self) {
+        if let Some(control) = &self.control {
+            Box::pin(control.shutdown()).await;
+        }
         self.shutdown.cancel();
         let peers: Vec<_> = self.peers.lock().drain().map(|(_, peer)| peer).collect();
         for peer in peers {
@@ -262,11 +417,160 @@ impl PeerPool {
         self.peer(node_id).connection(self, addr).await
     }
 
+    async fn route(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
+        if let Some(control) = &self.control
+            && is_raft_control(&message)
+        {
+            // Only over a connection already up, so a heartbeat never waits
+            // out a dial to a port it cannot reach. And only while the
+            // broker runtime runs and the data path to the peer is not
+            // stuck: a leader that can no longer append must stop
+            // heartbeating too, so the followers elect. Otherwise the first
+            // connection carries them.
+            if control.has_live(node_id) {
+                if self.hold_first(node_id) && self.control_path_clear(node_id) {
+                    match control
+                        .request_inner(node_id, addr, message.clone(), Path::Control)
+                        .await
+                    {
+                        // Lost since the check; nothing was sent.
+                        Err(PeerError::Unavailable { .. }) if !control.has_live(node_id) => {}
+                        answered => return answered,
+                    }
+                }
+            } else if let Some(at) = self.control_addr(node_id, addr) {
+                control.dial_soon(node_id, at);
+            }
+            return self
+                .request_inner(node_id, addr, message, Path::ControlFallback)
+                .await;
+        }
+        self.request_inner(node_id, addr, message, Path::Data).await
+    }
+
+    /// Whether the broker runtime ran within `progress_within`, and no
+    /// data-path request to `node_id` has waited longer than the request
+    /// timeout with no answer from it. A peer with nothing owed passes. A
+    /// runtime that has not stamped yet fails.
+    ///
+    /// The two windows differ on purpose. A stalled leader runtime shows in
+    /// the stamp, so that check stays tight. A request owed for longer than
+    /// `progress_within` is normal under load: lag at both ends, a forward
+    /// waiting on the owner's quorum, a snapshot piece, a base pull. Only a
+    /// request that outlives its own timeout says the path is cut.
+    fn control_path_clear(&self, node_id: &str) -> bool {
+        let now = self.millis_since_epoch();
+        let within = self.progress_within.as_millis() as u64;
+        let owed_for = self.config.request_timeout.as_millis() as u64;
+        let alive = self.alive_at.load(std::sync::atomic::Ordering::Relaxed);
+        if alive == 0 || now.saturating_sub(alive - 1) > within {
+            return false;
+        }
+        self.peers
+            .lock()
+            .get(node_id)
+            .is_some_and(|peer| !peer.stuck(now, owed_for))
+    }
+
+    /// Stamp `alive_at` from the runtime this is called on, every
+    /// [`ALIVE_EVERY`], until shutdown. One per broker, whatever the peers.
+    /// A stalled broker runtime stops it, and with it the control path.
+    fn spawn_alive_stamp(self: Arc<Self>) {
+        tokio::spawn(async move {
+            loop {
+                self.alive_at.fetch_max(
+                    self.millis_since_epoch() + 1,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                tokio::select! {
+                    () = self.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(ALIVE_EVERY) => {}
+                }
+            }
+        });
+    }
+
+    fn millis_since_epoch(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// The address of `node_id`'s Raft control listener, from a live
+    /// connection's handshake to it at `addr`. None when `addr` is not the
+    /// port its listener bound: a proxy or port mapping is in between, and
+    /// the control port would go around it, or nowhere. A mapping that keeps
+    /// the port number passes; an unforwarded control port then fails its
+    /// dial and the peer backs off.
+    fn control_addr(&self, node_id: &str, addr: SocketAddr) -> Option<SocketAddr> {
+        let peer = self.peers.lock().get(node_id).cloned()?;
+        let state = peer.state.lock();
+        let control = state
+            .connections
+            .iter()
+            .filter(|connection| connection.is_live())
+            .find_map(|connection| connection.raft_control())?;
+        (control.listener == addr.port()).then(|| SocketAddr::new(addr.ip(), control.port))
+    }
+
+    /// Whether a first connection to `node_id` is up, marking it used so
+    /// the reaper keeps it. A peer that gets only control messages sends
+    /// nothing over it, and once reaped, the next control message would
+    /// wait on a redial through the broker runtime.
+    fn hold_first(&self, node_id: &str) -> bool {
+        let Some(peer) = self.peers.lock().get(node_id).cloned() else {
+            return false;
+        };
+        let state = peer.state.lock();
+        let mut live = false;
+        for connection in state.connections.iter().filter(|c| c.is_live()) {
+            *connection.last_used.lock() = Instant::now();
+            live = true;
+        }
+        live
+    }
+
+    fn has_live(&self, node_id: &str) -> bool {
+        self.peers
+            .lock()
+            .get(node_id)
+            .is_some_and(|peer| peer.state.lock().live_connections() > 0)
+    }
+
+    /// Dial `node_id` at `addr` in the background, unless a dial is already
+    /// queued or the peer is in its backoff.
+    fn dial_soon(self: &Arc<Self>, node_id: &str, addr: SocketAddr) {
+        let peer = self.peer(node_id);
+        if peer.state.lock().in_backoff()
+            || peer
+                .dial_queued
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let pool = Arc::clone(self);
+        let dial = async move {
+            if let Err(err) = peer.connection(&pool, addr).await {
+                tracing::debug!(peer = %peer.node_id, error = %err, "no Raft control connection");
+            }
+            peer.dial_queued
+                .store(false, std::sync::atomic::Ordering::Release);
+        };
+        match &self.home {
+            Some(home) => drop(home.spawn(dial)),
+            None => drop(tokio::spawn(dial)),
+        }
+    }
+
     async fn request_inner(
         &self,
         node_id: &str,
         addr: SocketAddr,
         message: InternalMessage,
+        path: Path,
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         if self.shutdown.is_cancelled() {
             return Err(PeerError::ShuttingDown);
@@ -339,7 +643,13 @@ impl PeerPool {
             });
         };
 
-        let connection = peer.connection(self, addr).await?;
+        let connection = match path {
+            Path::Data | Path::ControlFallback => peer.connection(self, addr).await?,
+            Path::Control => peer.live().ok_or_else(|| PeerError::Unavailable {
+                node_id: node_id.to_string(),
+                detail: "no Raft control connection".to_string(),
+            })?,
+        };
         // Checked here, where the handshake's answer is, so no caller can
         // send a peer a request it never said it understands.
         if let Some(needed) = required_capability(&message)
@@ -351,10 +661,14 @@ impl PeerPool {
             });
         }
         let timeout = request_timeout(&self.config, &message);
-        connection
-            .request(message, timeout, &self.shutdown)
-            .await
-            .map(|answer| (answer, connection.identity()))
+        // Only a pool with a control path reads it.
+        let waiting = (path == Path::Data && self.control.is_some())
+            .then(|| peer.wait(|| self.millis_since_epoch()));
+        let answer = connection.request(message, timeout, &self.shutdown).await?;
+        if let Some(waiting) = waiting {
+            waiting.answered(|| self.millis_since_epoch());
+        }
+        Ok((answer, connection.identity()))
     }
 
     fn peer(&self, node_id: &str) -> Arc<Peer> {
@@ -395,6 +709,19 @@ impl PeerPool {
     }
 
     pub(crate) async fn reap(&self) {
+        let (mut connections, mut streams) = self.reap_counts();
+        if let Some(control) = &self.control {
+            let (more, more_streams) = control.reap_counts();
+            connections += more;
+            streams += more_streams;
+        }
+        metrics::set_connections(connections);
+        metrics::set_streams(streams);
+    }
+
+    /// Close idle connections and forget idle peers; the live connections
+    /// and streams left.
+    fn reap_counts(&self) -> (usize, usize) {
         let peers: Vec<_> = self
             .peers
             .lock()
@@ -431,9 +758,7 @@ impl PeerPool {
                 }
             }
         }
-
-        metrics::set_connections(connections);
-        metrics::set_streams(streams);
+        (connections, streams)
     }
 
     /// Establish one connection and complete the handshake.
@@ -476,7 +801,13 @@ impl PeerPool {
             node_id.to_string(),
             self.local_node_id.clone(),
             // This side reads an identity whatever it offers itself.
-            self.config.outgoing_capabilities(),
+            match self.control {
+                Some(_) => self
+                    .config
+                    .outgoing_capabilities()
+                    .union(felix_wire::internal::PeerCapabilities::RAFT_CONTROL_PORT),
+                None => self.config.outgoing_capabilities(),
+            },
             self.config.streams_per_conn,
             self.config.handshake_timeout,
             self.cert_expiry.as_ref(),
@@ -596,6 +927,19 @@ pub trait PeerRequester: Sync {
         message: InternalMessage,
     ) -> impl std::future::Future<Output = std::result::Result<InternalMessage, PeerError>> + Send;
 
+    /// [`Self::request`] for a message that may take a Raft control
+    /// connection ([`PeerPool::request_control`]). Without one it is
+    /// [`Self::request`].
+    fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> impl std::future::Future<Output = std::result::Result<InternalMessage, PeerError>> + Send
+    {
+        self.request(node_id, addr, message)
+    }
+
     /// What `node_id` said it can do, reaching it if need be. A requester
     /// that cannot tell says it can do nothing, which keeps every request
     /// that needs a capability from being sent.
@@ -672,6 +1016,16 @@ impl<T: PeerRequester + Send> PeerRequester for std::sync::Arc<T> {
         T::request(self, node_id, addr, message)
     }
 
+    fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> impl std::future::Future<Output = std::result::Result<InternalMessage, PeerError>> + Send
+    {
+        T::request_control(self, node_id, addr, message)
+    }
+
     fn capabilities(
         &self,
         node_id: &str,
@@ -724,6 +1078,15 @@ impl PeerRequester for PeerPool {
         PeerPool::request(self, node_id, addr, message).await
     }
 
+    async fn request_control(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+        message: InternalMessage,
+    ) -> std::result::Result<InternalMessage, PeerError> {
+        PeerPool::request_control(self, node_id, addr, message).await
+    }
+
     async fn capabilities(
         &self,
         node_id: &str,
@@ -760,6 +1123,24 @@ impl PeerRequester for PeerPool {
     ) -> std::result::Result<(InternalMessage, PeerIdentity), PeerError> {
         PeerPool::request_identified(self, node_id, addr, message).await
     }
+}
+
+fn record<T>(started: Instant, result: &std::result::Result<T, PeerError>) {
+    match result {
+        Ok(_) => metrics::record_request(metrics::OUTCOME_OK, started.elapsed()),
+        Err(err) => metrics::record_request(err.outcome(), started.elapsed()),
+    }
+}
+
+/// Whether `message` is a Raft heartbeat, vote or other message a control
+/// listener carries.
+fn is_raft_control(message: &InternalMessage) -> bool {
+    #[cfg(feature = "raft")]
+    if let InternalMessage::Raft(call) = message {
+        return crate::raft::for_control_listener(&call.body);
+    }
+    let _ = message;
+    false
 }
 
 /// How long the pool waits for `message`'s answer under `config`.

@@ -154,6 +154,11 @@ pub enum RecordMark {
     /// entries that hold no record take no offset. The payload is the
     /// engine's. A record log refuses it.
     OffsetRule,
+    /// A publish of several records stored as one Raft entry: the payload
+    /// packs them in a frame's record layout ([`crate::segment::frame::PackedRecords`])
+    /// and the frame holds them as a data frame of that many records. Only a
+    /// frame log takes one; a record log refuses it.
+    Batch(EntryBatch),
 }
 
 /// An idempotent producer's batch, as its first record describes it.
@@ -175,6 +180,19 @@ pub struct BatchPiece {
     pub position: u32,
     /// Records in the whole batch.
     pub len: u32,
+}
+
+/// What a [`RecordMark::Batch`] record packs: how many records, and the
+/// idempotent producer's batch they are, if `sequenced`. A batch of one
+/// record is never packed, so `count` is at least 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryBatch {
+    pub count: u32,
+    pub sequenced: bool,
+    /// Zero unless `sequenced`.
+    pub producer_id: u64,
+    /// The producer's sequence for the whole batch. Zero unless `sequenced`.
+    pub sequence: u64,
 }
 
 /// A record's place in a conditional batch. A batch of `len` records takes
@@ -211,7 +229,8 @@ impl RecordMark {
             | Self::Continues
             | Self::Piece(_)
             | Self::CondPiece(_)
-            | Self::Commit => true,
+            | Self::Commit
+            | Self::Batch(_) => true,
             Self::GenerationStart
             | Self::Trim { .. }
             | Self::Membership
@@ -234,6 +253,7 @@ impl RecordMark {
                 | Self::CounterCheckpoint
                 | Self::Group
                 | Self::OffsetRule
+                | Self::Batch(_)
         )
     }
 

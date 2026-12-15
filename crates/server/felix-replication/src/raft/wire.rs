@@ -328,6 +328,18 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
     Ok(buf.freeze())
 }
 
+/// Whether a peer's Raft control listener should carry this message, when
+/// there is one: heartbeats, votes, leadership transfers and read indexes,
+/// what keeps leaders and leases in place. Written reports stay with the
+/// appends whose writes wait on them, and snapshots and base pulls with
+/// the bulk traffic.
+pub(crate) fn for_control_listener(body: &[u8]) -> bool {
+    matches!(
+        body.get(1),
+        Some(&(APPEND | VOTE | PRE_VOTE | TRANSFER_LEADER | READ_INDEX | BEATS))
+    )
+}
+
 /// The key a listener orders an append that carries entries by: its group,
 /// re-form epoch and member, the one lane its leader sends on. `None` for
 /// any other message, or one that does not read.
@@ -878,6 +890,17 @@ const ENTRY_COND_PIECE: u8 = 10;
 /// no record. A new tag so a build that predates the rule refuses the
 /// entry rather than store it as an empty record taking an offset.
 const ENTRY_OFFSET_RULE: u8 = 11;
+/// A publish of several records as one entry: the record count (at least
+/// 2), a flags byte ([`BATCH_SEQUENCED`], [`BATCH_EXPECTED`]), the producer
+/// id and sequence when sequenced, the expected offset when conditional,
+/// then laid out as [`ENTRY_RECORD`], the record being the packed records.
+/// Each packed record carries its own publisher and headers, so it is never
+/// wrapped in [`ENTRY_ATTRIBUTED`]. A new tag so a build without it refuses
+/// the entry rather than store the packed records as one record.
+const ENTRY_BATCH: u8 = 12;
+/// [`ENTRY_BATCH`] flags.
+const BATCH_SEQUENCED: u8 = 1;
+const BATCH_EXPECTED: u8 = 2;
 /// [`ENTRY_ATTRIBUTED`] flags.
 const HAS_PUBLISHER: u8 = 1;
 const HAS_HEADERS: u8 = 2;
@@ -895,6 +918,28 @@ fn put_entry(buf: &mut BytesMut, entry: &EntryOf<ShardTypes>) -> io::Result<()> 
             buf.put_u8(ENTRY_OFFSET_RULE);
             buf.put_u64(0);
             buf.put_u32(0);
+        }
+        EntryPayload::Normal(command) if command.packed > 0 => {
+            let batch = super::codec::batch_mark(command)?;
+            buf.put_u8(ENTRY_BATCH);
+            buf.put_u32(batch.count);
+            let flags = if batch.sequenced { BATCH_SEQUENCED } else { 0 }
+                | if command.expected.is_some() {
+                    BATCH_EXPECTED
+                } else {
+                    0
+                };
+            buf.put_u8(flags);
+            if batch.sequenced {
+                buf.put_u64(batch.producer_id);
+                buf.put_u64(batch.sequence);
+            }
+            if let Some(expected) = command.expected {
+                buf.put_u64(expected);
+            }
+            buf.put_u64(command.timestamp_micros);
+            buf.put_u32(len_u32(command.payload.len())?);
+            buf.extend_from_slice(&command.payload);
         }
         EntryPayload::Normal(command) => {
             if command.publisher.is_some() || command.headers.is_some() {
@@ -1070,6 +1115,7 @@ fn take_entry(buf: &mut Bytes) -> io::Result<EntryOf<ShardTypes>> {
         | ENTRY_COMMIT | ENTRY_GROUP | ENTRY_COND_PIECE) => {
             EntryOf::<ShardTypes>::new_normal(log_id, take_command(buf, tag)?)
         }
+        ENTRY_BATCH => EntryOf::<ShardTypes>::new_normal(log_id, take_batch(buf)?),
         ENTRY_OFFSET_RULE => {
             let command = take_command(buf, ENTRY_OFFSET_RULE)?;
             if !command.is_bare_marker() {
@@ -1156,7 +1202,57 @@ fn take_command(buf: &mut Bytes, tag: u8) -> io::Result<Command> {
         headers: None,
         written: None,
         cond,
+        packed: 0,
     })
+}
+
+/// An [`ENTRY_BATCH`] entry's body after its tag. The packed records are
+/// checked here, so a body no frame can hold is refused with the message
+/// rather than at the follower's append.
+fn take_batch(buf: &mut Bytes) -> io::Result<Command> {
+    let count = take_u32(buf)?;
+    let flags = take_u8(buf)?;
+    if flags & !(BATCH_SEQUENCED | BATCH_EXPECTED) != 0 {
+        return Err(invalid(format!("{flags:#x} is not a batch's flags")));
+    }
+    let producer = match flags & BATCH_SEQUENCED {
+        0 => None,
+        _ => Some(ProducerMark {
+            producer_id: take_u64(buf)?,
+            sequence: take_u64(buf)?,
+            position: 0,
+            len: count,
+        }),
+    };
+    let expected = match flags & BATCH_EXPECTED {
+        0 => None,
+        _ => Some(take_u64(buf)?),
+    };
+    let timestamp_micros = take_u64(buf)?;
+    let len = take_u32(buf)? as usize;
+    if buf.remaining() < len {
+        return Err(short());
+    }
+    let payload = buf.split_to(len);
+    felix_storage::segment::frame::check_packed(&payload, count)
+        .map_err(|why| invalid(format!("a batch of {count} records: {why}")))?;
+    let command = Command {
+        offset_rule: false,
+        timestamp_micros,
+        payload,
+        producer,
+        expected,
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: None,
+        cond: None,
+        packed: count,
+    };
+    super::codec::batch_mark(&command)?;
+    Ok(command)
 }
 
 /// A length, then that many bytes: a slice of the frame, not a copy.

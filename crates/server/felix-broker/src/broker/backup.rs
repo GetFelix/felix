@@ -14,10 +14,6 @@ use crate::stream::ReadBound;
 pub struct CommittedOffsets {
     /// The shard's own records, a stream's or a cache's.
     pub records: u64,
-    /// A stream shard's consumer-group cursors, when this broker keeps them.
-    pub group_cursors: Option<u64>,
-    /// A stream shard's dead letters, when this broker keeps them.
-    pub group_dead_letters: Option<u64>,
     /// A cache shard's counters, when this broker keeps them.
     pub counters: Option<u64>,
     /// Which incarnation of the stream or cache the logs belong to. 0 for
@@ -33,9 +29,8 @@ impl Broker {
     /// every other log by `bound`, which the caller answers from its own
     /// marks. `None` when the shard keeps no records on disk here.
     ///
-    /// The sidecar logs are read before the records. A cursor or dead letter
-    /// only ever names a record that already exists, so reading them first
-    /// means nothing in the point refers past the point's records.
+    /// A cache's counter log is read before its records, so nothing in the
+    /// point refers past the point's records.
     ///
     /// [`BrokerError::NotReadable`] when any log has no committed answer here
     /// yet, or this broker may not serve it.
@@ -59,8 +54,6 @@ impl Broker {
         };
         match records {
             LogKind::Stream => {
-                let group_cursors = committed(LogKind::GroupCursors).await?;
-                let group_dead_letters = committed(LogKind::GroupDeadLetters).await?;
                 let handle = self
                     .resolve_stream_handle(tenant_id, namespace, name, shard)
                     .await?;
@@ -75,8 +68,6 @@ impl Broker {
                 )?;
                 Ok(Some(CommittedOffsets {
                     records,
-                    group_cursors,
-                    group_dead_letters,
                     counters: None,
                     incarnation: self
                         .stream_incarnation(tenant_id, namespace, name)
@@ -90,8 +81,6 @@ impl Broker {
                 };
                 Ok(Some(CommittedOffsets {
                     records,
-                    group_cursors: None,
-                    group_dead_letters: None,
                     counters,
                     incarnation: self
                         .cache_incarnation(tenant_id, namespace, name)

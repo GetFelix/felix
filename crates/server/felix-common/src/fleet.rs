@@ -92,14 +92,19 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_MEMORY_SHARDS,
     RAFT_SNAPSHOT_OFFSETS,
     RAFT_REFORM_OFFSETS,
+    RAFT_BATCH_ENTRIES,
 ];
 
 /// What every 0.8 broker reports and uses from the start: every feature in
-/// [`IMPLEMENTED`] but two. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
+/// [`IMPLEMENTED`] but three. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
 /// a version. [`RAFT_WRITTEN_COMMIT`] relaxes durability, so it is on from
 /// the start only in a new cluster: one restored from a backup, or whose
 /// brokers served before, keeps fsyncing on every Raft commit until an
-/// operator finalizes it. There is no upgrade from 0.7, so no member of a 0.8
+/// operator finalizes it. [`RAFT_BATCH_ENTRIES`] is safe only once the
+/// control plane plans re-forms in offsets, so a broker waits for the
+/// control plane's word: it finalizes the feature after
+/// [`RAFT_REFORM_OFFSETS`], once every control-plane member is at metadata
+/// level 63. There is no upgrade from 0.7, so no member of a 0.8
 /// fleet can lack one: the control plane refuses a broker that does not
 /// report them all, and a broker's [`FleetGate`] has them on before any
 /// registration. A feature added after 0.8 goes in [`IMPLEMENTED`] only, and
@@ -196,10 +201,10 @@ pub const PUBLISHER_PRINCIPAL: FleetFeature = FleetFeature::new("publisher_princ
 /// reports it. See `docs/durable-storage.md` ("Deleting a stream").
 pub const STREAM_INCARNATIONS: FleetFeature = FleetFeature::new("stream_incarnations");
 
-/// A consumer group's cursor records the dead-letter log it needs beneath it,
-/// so a cursor left without its dead letters is put back rather than served.
-/// An older build refuses such a cursor value, so it waits for the whole
-/// fleet. See `docs/storage-format.md` ("Consumer-group cursor values").
+/// Has no effect from 0.8 on: nothing reads it. The name stays because older
+/// brokers still report and finalize it. In 0.7 it gated a cursor layout that
+/// recorded the dead-letter log a group needed ("Consumer-group cursor
+/// values" in `docs/storage-format.md`).
 pub const GROUP_CURSOR_DEPENDENCIES: FleetFeature = FleetFeature::new("group_cursor_dependencies");
 
 /// Caches created once this is enabled carry an incarnation, kept in cache
@@ -385,6 +390,18 @@ pub const RAFT_ABANDON: FleetFeature = FleetFeature::new("raft_abandon");
 /// (`docs/raft-batch-entries-design.md`, "The fleet gate for offset bounds").
 pub const RAFT_REFORM_OFFSETS: FleetFeature = FleetFeature::new("raft_reform_offsets");
 
+/// A Raft stream shard's leader proposes a publish of several records as one
+/// entry, so it commits or is cut whole and an idempotent producer's batch
+/// is checked as one. Such an entry is a Raft entry kind a build that
+/// predates this refuses, holding replication to it at that entry, and once
+/// it is in a log an offset can be far above its entry's index. So it waits
+/// for the whole fleet and for [`RAFT_SNAPSHOT_OFFSETS`] and
+/// [`RAFT_REFORM_OFFSETS`]: snapshots and re-forms must already work in
+/// offsets. Until it is finalized a publish is an entry per record, as
+/// before. Every build that reports it applies such entries, whatever its
+/// fleet has finalized (`docs/raft-batch-entries-design.md`).
+pub const RAFT_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_batch_entries");
+
 /// The most features one gate tracks. A report longer than this is cut, which
 /// only ever leaves features off.
 pub const MAX_FEATURES: usize = 64;
@@ -453,6 +470,8 @@ pub fn prerequisites(feature: &str) -> &'static [FleetFeature] {
         &[RECORD_HEADERS]
     } else if feature == RAFT_ATOMIC_COMMIT.name() {
         &[ATOMIC_COMMIT]
+    } else if feature == RAFT_BATCH_ENTRIES.name() {
+        &[RAFT_SNAPSHOT_OFFSETS, RAFT_REFORM_OFFSETS]
     } else if feature == SHARD_RAFT.name() {
         &[GENERATION_START]
     } else if feature == LEASE_FREE_READS.name() || feature == FENCED_CACHES.name() {

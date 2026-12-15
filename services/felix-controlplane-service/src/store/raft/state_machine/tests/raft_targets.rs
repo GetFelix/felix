@@ -1,6 +1,7 @@
 //! A Raft shard's target through the log: what a new member, and a restore,
 //! continue from.
 use super::*;
+use crate::store::MetadataStore;
 use crate::store::contract::raft_targets::switched;
 use crate::store::contract::shards::on_streams_of_its_own;
 
@@ -32,7 +33,8 @@ async fn counter(machine: &MetadataStateMachine, key: &crate::model::ShardKey) -
         .get_shard_assignment(key)
         .await
         .expect("assignment")
-        .raft_target
+        .raft
+        .target()
         .map(|target| target.counter)
 }
 
@@ -42,7 +44,7 @@ async fn counter(machine: &MetadataStateMachine, key: &crate::model::ShardKey) -
 #[tokio::test]
 async fn a_member_built_from_the_log_continues_the_counter() {
     let original = machine();
-    let store: &dyn ControlPlaneStore = original.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(original.store()));
     on_streams_of_its_own(store, async {
         let shard = switched(store).await;
         for (node, id) in [("broker-x", 1), ("broker-y", 2)] {
@@ -72,7 +74,7 @@ async fn a_member_built_from_the_log_continues_the_counter() {
 #[tokio::test]
 async fn a_restore_keeps_the_backups_counter_and_raises_the_incarnation() {
     let machine = machine();
-    let store: &dyn ControlPlaneStore = machine.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(machine.store()));
     on_streams_of_its_own(store, async {
         let shard = switched(store).await;
         for (node, id) in [("broker-x", 1), ("broker-y", 2)] {
@@ -81,11 +83,11 @@ async fn a_restore_keeps_the_backups_counter_and_raises_the_incarnation() {
                 .await
                 .expect("copy id");
         }
-        let backup =
-            crate::store::export::export_state_from(machine.store().as_ref()
-                as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync))
-            .await
-            .expect("export");
+        let backup = crate::store::export::export_state_from(&MetadataStore::standalone(
+            Arc::clone(machine.store()),
+        ))
+        .await
+        .expect("export");
         machine
             .dispatch(copy_id(&machine, &shard.key, "broker-y", 3).await)
             .await
@@ -129,7 +131,7 @@ async fn a_restore_keeps_the_backups_counter_and_raises_the_incarnation() {
 /// Switch a sealed shard through the log; `keep` is what `settle_for_level`
 /// would have set.
 async fn switch(machine: &MetadataStateMachine, keep: bool) -> crate::model::ShardKey {
-    let store: &dyn ControlPlaneStore = machine.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(machine.store()));
     let order = crate::store::contract::switch::sealed(store, 0).await;
     machine
         .dispatch(MetaCommand::AcceptSealReport {
@@ -174,12 +176,15 @@ async fn ordered(
 #[tokio::test]
 async fn a_switch_below_the_level_leaves_the_epoch_unknown() {
     let machine = machine();
-    on_streams_of_its_own(machine.store().as_ref(), async {
-        let key = switch(&machine, false).await;
-        kept(&machine, &key, "broker-x", 1, true).await;
-        kept(&machine, &key, "broker-y", 2, true).await;
-        assert_eq!(ordered(&machine, &key).await, None);
-    })
+    on_streams_of_its_own(
+        &MetadataStore::standalone(Arc::clone(machine.store())),
+        async {
+            let key = switch(&machine, false).await;
+            kept(&machine, &key, "broker-x", 1, true).await;
+            kept(&machine, &key, "broker-y", 2, true).await;
+            assert_eq!(ordered(&machine, &key).await, None);
+        },
+    )
     .await;
 }
 
@@ -187,17 +192,20 @@ async fn a_switch_below_the_level_leaves_the_epoch_unknown() {
 #[tokio::test]
 async fn a_target_written_below_the_level_marks_the_list() {
     let machine = machine();
-    on_streams_of_its_own(machine.store().as_ref(), async {
-        let key = switch(&machine, true).await;
-        kept(&machine, &key, "broker-x", 1, true).await;
-        kept(&machine, &key, "broker-y", 2, true).await;
-        assert_eq!(
-            ordered(&machine, &key).await.map(|sets| sets.len()),
-            Some(1)
-        );
-        kept(&machine, &key, "broker-y", 3, false).await;
-        assert_eq!(ordered(&machine, &key).await, None);
-    })
+    on_streams_of_its_own(
+        &MetadataStore::standalone(Arc::clone(machine.store())),
+        async {
+            let key = switch(&machine, true).await;
+            kept(&machine, &key, "broker-x", 1, true).await;
+            kept(&machine, &key, "broker-y", 2, true).await;
+            assert_eq!(
+                ordered(&machine, &key).await.map(|sets| sets.len()),
+                Some(1)
+            );
+            kept(&machine, &key, "broker-y", 3, false).await;
+            assert_eq!(ordered(&machine, &key).await, None);
+        },
+    )
     .await;
 }
 
@@ -206,18 +214,21 @@ async fn a_target_written_below_the_level_marks_the_list() {
 #[tokio::test]
 async fn a_snapshot_keeps_the_list() {
     let original = machine();
-    on_streams_of_its_own(original.store().as_ref(), async {
-        let key = switch(&original, true).await;
-        kept(&original, &key, "broker-x", 1, true).await;
-        kept(&original, &key, "broker-y", 2, true).await;
-        kept(&original, &key, "broker-y", 3, true).await;
-        let held = ordered(&original, &key).await;
-        assert_eq!(held.as_ref().map(Vec::len), Some(2));
+    on_streams_of_its_own(
+        &MetadataStore::standalone(Arc::clone(original.store())),
+        async {
+            let key = switch(&original, true).await;
+            kept(&original, &key, "broker-x", 1, true).await;
+            kept(&original, &key, "broker-y", 2, true).await;
+            kept(&original, &key, "broker-y", 3, true).await;
+            let held = ordered(&original, &key).await;
+            assert_eq!(held.as_ref().map(Vec::len), Some(2));
 
-        let restored = machine();
-        restored.restore(&original.snapshot().await).await;
-        assert_eq!(ordered(&restored, &key).await, held);
-    })
+            let restored = machine();
+            restored.restore(&original.snapshot().await).await;
+            assert_eq!(ordered(&restored, &key).await, held);
+        },
+    )
     .await;
 }
 
@@ -233,11 +244,12 @@ async fn a_held_set_stays_held_when_a_proposer_sees_a_lower_level() {
         let store = InMemoryStore::new(StoreConfig {
             changes_limit: 100,
             change_retention_max_rows: Some(1_000),
-        });
-        MetadataStateMachine::new(Arc::new(store.with_shard_engine("raft")))
+        })
+        .with_shard_engine("raft");
+        MetadataStateMachine::new(Arc::new(store))
     };
     let machine = on_raft();
-    let store: &dyn ControlPlaneStore = machine.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(machine.store()));
     on_streams_of_its_own(store, async {
         let held = held_set(store).await;
         let mut copy_id = copy_id(&machine, &held.key, "broker-x", 41).await;
@@ -297,8 +309,9 @@ async fn a_finalize_at_level_45_holds_later_sets() {
     let store = InMemoryStore::new(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
-    });
-    let machine = MetadataStateMachine::new(Arc::new(store.with_shard_engine("raft")));
+    })
+    .with_shard_engine("raft");
+    let machine = MetadataStateMachine::new(Arc::new(store));
     let finalize = encode_command(&MetaCommand::FinalizeFleetFeature {
         feature: felix_common::fleet::GENERATION_START.name().to_string(),
         hold_unformed: false,
@@ -311,7 +324,7 @@ async fn a_finalize_at_level_45_holds_later_sets() {
     machine.apply(&finalize).await;
     assert_eq!(machine.join_floor(), 45);
 
-    let store: &dyn ControlPlaneStore = machine.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(machine.store()));
     on_streams_of_its_own(store, async {
         let held = held_set(store).await;
         let mut moved = held.clone();
@@ -362,7 +375,7 @@ async fn a_finalize_at_level_45_holds_later_sets() {
 async fn the_seed_is_kept_only_from_the_level_that_knows_it() {
     for keep_seed in [false, true] {
         let machine = machine();
-        let store: &dyn ControlPlaneStore = machine.store().as_ref();
+        let store = &MetadataStore::standalone(Arc::clone(machine.store()));
         on_streams_of_its_own(store, async {
             let shard = switched(store).await;
             for (node, id) in [("broker-x", 1), ("broker-y", 2), ("broker-y", 3)] {
@@ -395,7 +408,7 @@ async fn the_seed_is_kept_only_from_the_level_that_knows_it() {
 #[tokio::test]
 async fn a_member_restored_from_before_level_57_keeps_the_same_history() {
     let applied = machine();
-    let store: &dyn ControlPlaneStore = applied.store().as_ref();
+    let store = &MetadataStore::standalone(Arc::clone(applied.store()));
     on_streams_of_its_own(store, async {
         let shard = switched(store).await;
         for (node, id) in [("broker-x", 1), ("broker-y", 2)] {

@@ -1373,6 +1373,7 @@ impl Machine {
                 EntryPayload::Normal(command) if command.holds_record_at(base) => {
                     match command.cond {
                         Some(CondPlace { position, len }) => Holds::Piece { position, len },
+                        None if command.packed > 1 => Holds::Records(command.packed),
                         None => Holds::Record,
                     }
                 }

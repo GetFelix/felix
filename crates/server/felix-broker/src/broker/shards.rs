@@ -39,6 +39,19 @@ pub trait EngineLogs: Send + Sync + std::fmt::Debug {
         stream: &'a str,
         through: u64,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    /// [`Self::close_through`] for a cache's shards that the engine keeps in
+    /// memory. The broker forgets the cache once this returns.
+    fn close_cache_through<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        namespace: &'a str,
+        cache: &'a str,
+        through: u64,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let _ = (tenant_id, namespace, cache, through);
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// Asked before a read of a stream on its engine's log. A follower's log
@@ -547,8 +560,7 @@ impl Broker {
     }
 
     /// Let go of everything this broker holds open for a stream shard it no
-    /// longer has any role in: its logs (records, group cursors, dead
-    /// letters) and its in-memory state.
+    /// longer has any role in: its log and its in-memory state.
     ///
     /// Anything still holding a handle fails with a storage error from here
     /// on; the next request for the shard opens it afresh from disk. Readers
@@ -571,24 +583,6 @@ impl Broker {
                     .close_stream(tenant_id, namespace, stream, shard)
                     .await,
             );
-        }
-        if let Some(groups) = &self.consumer_groups {
-            closed = closed.and(
-                groups
-                    .close_shard(tenant_id, namespace, stream, shard)
-                    .await,
-            );
-        }
-        if let Some(reader) = &self.group_reader {
-            closed = closed.and(
-                reader
-                    .dead_letters()
-                    .close_shard(tenant_id, namespace, stream, shard)
-                    .await,
-            );
-            reader
-                .reset_shard(tenant_id, namespace, stream, shard)
-                .await;
         }
         let removed = self
             .topics

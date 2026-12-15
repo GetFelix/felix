@@ -1,8 +1,9 @@
-//! Cache and counter operations on a shard a Raft group runs on this broker.
+//! Cache and counter operations on a shard a Raft group runs on this broker:
+//! a cache group on a disk, or the memory group a broker without a disk runs
+//! each cache as.
 //!
 //! The group's log holds the entries and the counters, and its leader
-//! answers them, so none of the hybrid's fence, store or quorum wait applies.
-//! See `docs/per-shard-raft.md`, "Cache and counters".
+//! answers them. See `docs/per-shard-raft.md`, "Cache and counters".
 
 use std::time::Duration;
 
@@ -56,11 +57,9 @@ impl NotServed {
     }
 }
 
-/// The answer for a cache or counter operation routed here on a broker
-/// whose durable caches all live on Raft groups, when no member of `shard`
-/// is open yet: at startup, or before placement reaches this broker. The
-/// hybrid stores must not take it, since nothing would ever serve what they
-/// wrote. Retryable: the member opens on a later feed pass.
+/// The answer for a cache or counter operation routed here when no group of
+/// `shard` is open yet: at startup, or before placement reaches this broker.
+/// Retryable: the group opens on a later feed pass.
 pub(crate) fn not_open(shard: &ShardKey) -> anyhow::Error {
     use crate::serving::quic::client_error::ClientError;
     ClientError::unavailable(
@@ -73,8 +72,9 @@ pub(crate) fn not_open(shard: &ShardKey) -> anyhow::Error {
     .into()
 }
 
-/// Apply `request` for `key` to `shard`'s Raft group, at the `term` routing
-/// answered. `None` when the hybrid runs the shard.
+/// Apply `request` for `key` to `shard`'s group, at the `term` (or, for a
+/// memory group, the generation) routing answered. `None` when no group of
+/// the shard is open here.
 pub(crate) async fn apply(
     engine: &StreamEngine,
     shard: &ShardKey,
@@ -83,25 +83,61 @@ pub(crate) async fn apply(
     request: &CacheRequest,
     timeout: Duration,
 ) -> Option<Result<Answered, NotServed>> {
-    {
-        let raft = engine.raft(shard)?;
-        // Only the term the operation was routed at, as for a publish. A
-        // member that leads a later term answers once routing has seen it.
-        if engine.raft_term(shard) != Some(term) {
-            return Some(Err(NotServed::Refused(RaftRefusal::NotLeading { term })));
+    let Some(raft) = engine.raft(shard) else {
+        let runtime = engine.memory_runtime(shard)?;
+        return Some(in_memory(runtime, shard, term, key, request));
+    };
+    // Only the term the operation was routed at, as for a publish. A
+    // member that leads a later term answers once routing has seen it.
+    if engine.raft_term(shard) != Some(term) {
+        return Some(Err(NotServed::Refused(RaftRefusal::NotLeading { term })));
+    }
+    Some(on_group(&raft, shard, key, request, timeout).await)
+}
+
+/// [`apply`] on `shard`'s memory group, which checks the generation itself.
+/// Each operation is applied in one step, so a delete reads the value it
+/// removes without the rounds a cache group needs.
+fn in_memory(
+    runtime: &felix_replication::raft::GroupRuntime,
+    shard: &ShardKey,
+    generation: u64,
+    key: &str,
+    request: &CacheRequest,
+) -> Result<Answered, NotServed> {
+    match request {
+        CacheRequest::Delete => Ok(Answered {
+            value: runtime.take_memory_cache(shard, generation, key)?,
+            ..Answered::default()
+        }),
+        CacheRequest::Get => Ok(Answered {
+            value: runtime
+                .read_memory_cache(shard, key)?
+                .map(|(value, _)| value),
+            ..Answered::default()
+        }),
+        CacheRequest::GetVersioned => Ok(versioned(runtime.read_memory_cache(shard, key)?)),
+        CacheRequest::CounterGet => Ok(Answered {
+            sum: runtime.read_memory_counter(shard, key)?,
+            ..Answered::default()
+        }),
+        CacheRequest::Put { .. }
+        | CacheRequest::PutIf { .. }
+        | CacheRequest::DeleteIf { .. }
+        | CacheRequest::CounterAdd { .. } => {
+            let op = write_op(key, request).ok_or_else(|| unexpected_request(request))?;
+            answer_write(
+                shard,
+                request,
+                runtime.write_memory_cache(shard, generation, op)?,
+            )
         }
-        Some(on_group(&raft, shard, key, request, timeout).await)
     }
 }
 
-async fn on_group(
-    raft: &felix_replication::raft::RaftShard,
-    shard: &ShardKey,
-    key: &str,
-    request: &CacheRequest,
-    timeout: Duration,
-) -> Result<Answered, NotServed> {
-    use felix_replication::raft::{CacheCondition, CacheOp, CacheReply};
+/// The group write `request` makes, for the requests that are one write.
+fn write_op(key: &str, request: &CacheRequest) -> Option<felix_replication::raft::CacheOp> {
+    use felix_replication::raft::{CacheCondition, CacheOp};
 
     let put = |value: &Bytes, ttl_ms: u64, condition| CacheOp::Put {
         key: key.to_owned(),
@@ -109,25 +145,8 @@ async fn on_group(
         ttl: (ttl_ms > 0).then(|| Duration::from_millis(ttl_ms)),
         condition,
     };
-    let outcome = |applied, version| Answered {
-        outcome: Some(ForwardCacheOutcome { applied, version }),
-        ..Answered::default()
-    };
-    let unexpected = |reply: CacheReply| match reply {
-        CacheReply::Full => NotServed::Full(format!(
-            "{}/{}/{} shard {}",
-            shard.tenant_id, shard.namespace, shard.stream, shard.shard
-        )),
-        other => NotServed::Unexpected(format!("{other:?}")),
-    };
-    Ok(match request {
-        CacheRequest::Put { value, ttl_ms } => {
-            let op = put(value, *ttl_ms, CacheCondition::None);
-            match raft.write_cache(op, None, timeout).await? {
-                CacheReply::Written { .. } => Answered::default(),
-                other => return Err(unexpected(other)),
-            }
-        }
+    Some(match request {
+        CacheRequest::Put { value, ttl_ms } => put(value, *ttl_ms, CacheCondition::None),
         CacheRequest::PutIf {
             value,
             ttl_ms,
@@ -139,59 +158,106 @@ async fn on_group(
                     CacheCondition::Version(*version)
                 }
             };
-            let op = put(value, *ttl_ms, condition);
-            match raft.write_cache(op, None, timeout).await? {
-                CacheReply::Written { version } => outcome(true, Some(version)),
-                CacheReply::Refused { version } => outcome(false, version),
-                other => return Err(unexpected(other)),
-            }
+            put(value, *ttl_ms, condition)
         }
+        CacheRequest::DeleteIf { version } => CacheOp::Delete {
+            key: key.to_owned(),
+            version: Some(*version),
+        },
+        CacheRequest::CounterAdd { delta } => CacheOp::Add {
+            key: key.to_owned(),
+            delta: *delta,
+        },
+        CacheRequest::Delete
+        | CacheRequest::Get
+        | CacheRequest::GetVersioned
+        | CacheRequest::CounterGet => return None,
+    })
+}
+
+/// What a write's reply answers the client.
+fn answer_write(
+    shard: &ShardKey,
+    request: &CacheRequest,
+    reply: felix_replication::raft::CacheReply,
+) -> Result<Answered, NotServed> {
+    use felix_replication::raft::CacheReply;
+
+    let outcome = |applied, version| Answered {
+        outcome: Some(ForwardCacheOutcome { applied, version }),
+        ..Answered::default()
+    };
+    Ok(match (request, reply) {
+        (_, CacheReply::Full) => {
+            return Err(NotServed::Full(format!(
+                "{}/{}/{} shard {}",
+                shard.tenant_id, shard.namespace, shard.stream, shard.shard
+            )));
+        }
+        (CacheRequest::Put { .. }, CacheReply::Written { .. }) => Answered::default(),
+        (CacheRequest::PutIf { .. }, CacheReply::Written { version }) => {
+            outcome(true, Some(version))
+        }
+        (
+            CacheRequest::PutIf { .. } | CacheRequest::DeleteIf { .. },
+            CacheReply::Refused { version },
+        ) => outcome(false, version),
+        // As the hybrid answers: the key has no live entry after.
+        (CacheRequest::DeleteIf { .. }, CacheReply::Removed { .. }) => outcome(true, None),
+        (CacheRequest::DeleteIf { .. }, CacheReply::Absent) => outcome(false, None),
+        (CacheRequest::CounterAdd { .. }, CacheReply::Sum(sum)) => Answered {
+            sum: Some(sum),
+            ..Answered::default()
+        },
+        (_, other) => return Err(NotServed::Unexpected(format!("{other:?}"))),
+    })
+}
+
+fn versioned(found: Option<(Bytes, u64)>) -> Answered {
+    let version = found.as_ref().map(|(_, version)| *version);
+    Answered {
+        value: found.map(|(value, _)| value),
+        outcome: Some(ForwardCacheOutcome {
+            applied: true,
+            version,
+        }),
+        sum: None,
+    }
+}
+
+fn unexpected_request(request: &CacheRequest) -> NotServed {
+    NotServed::Unexpected(format!("{request:?} is not one write"))
+}
+
+async fn on_group(
+    raft: &felix_replication::raft::RaftShard,
+    shard: &ShardKey,
+    key: &str,
+    request: &CacheRequest,
+    timeout: Duration,
+) -> Result<Answered, NotServed> {
+    Ok(match request {
         CacheRequest::Delete => Answered {
             value: delete(raft, key, timeout).await?,
             ..Answered::default()
         },
-        CacheRequest::DeleteIf { version } => {
-            let op = CacheOp::Delete {
-                key: key.to_owned(),
-                version: Some(*version),
-            };
-            match raft.write_cache(op, None, timeout).await? {
-                // As the hybrid answers: the key has no live entry after.
-                CacheReply::Removed { .. } => outcome(true, None),
-                CacheReply::Refused { version } => outcome(false, version),
-                CacheReply::Absent => outcome(false, None),
-                other => return Err(unexpected(other)),
-            }
-        }
         CacheRequest::Get => Answered {
             value: raft.cache_read(key, timeout).await?.map(|(value, _)| value),
             ..Answered::default()
         },
-        CacheRequest::GetVersioned => {
-            let found = raft.cache_read(key, timeout).await?;
-            let version = found.as_ref().map(|(_, version)| *version);
-            Answered {
-                value: found.map(|(value, _)| value),
-                ..outcome(true, version)
-            }
-        }
-        CacheRequest::CounterAdd { delta } => {
-            let op = CacheOp::Add {
-                key: key.to_owned(),
-                delta: *delta,
-            };
-            match raft.write_cache(op, None, timeout).await? {
-                CacheReply::Sum(sum) => Answered {
-                    sum: Some(sum),
-                    ..Answered::default()
-                },
-                other => return Err(unexpected(other)),
-            }
-        }
+        CacheRequest::GetVersioned => versioned(raft.cache_read(key, timeout).await?),
         CacheRequest::CounterGet => Answered {
             sum: raft.counter_read(key, timeout).await?,
             ..Answered::default()
         },
+        CacheRequest::Put { .. }
+        | CacheRequest::PutIf { .. }
+        | CacheRequest::DeleteIf { .. }
+        | CacheRequest::CounterAdd { .. } => {
+            let op = write_op(key, request).ok_or_else(|| unexpected_request(request))?;
+            let reply = raft.write_cache(op, None, timeout).await?;
+            return answer_write(shard, request, reply);
+        }
     })
 }
 

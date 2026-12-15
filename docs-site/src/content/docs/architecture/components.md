@@ -370,20 +370,19 @@ They travel on the control stream, like publish and subscribe setup.
 
 Implementation characteristics:
 
-- Durable storage is required. A group's position lives in a log, so a
-  broker started without `FELIX_DURABLE_STORAGE_DIR` serves no groups and does
-  not advertise `FEATURE_CONSUMER_GROUP`. A group that forgot its position on
-  restart would redeliver everything it had already finished
-- The cursor is a key → latest-value projection over its own log under
-  `<root>/groups`, monotonic, so a late acknowledgement cannot rewind it
+- A group's state is entries in its shard's Raft log, folded into a table
+  on each member. On a durable stream it survives a restart. On an in-memory
+  stream it lives in memory and goes with the stream's records, so a group that
+  forgot its position would redeliver everything it had finished
+- The cursor is monotonic, so a late acknowledgement cannot rewind it
 - It advances only over a contiguous run of acknowledgements: offset 4 being
   finished while 3 is still in flight leaves the cursor at 3, which is what
   makes it safe to restart from
 - In-flight claims are held in memory with a visibility timeout
   (`FELIX_GROUP_VISIBILITY_TIMEOUT_MS`, 30s). A consumer that stops answering
   does not hold a record for ever
-- Past `FELIX_GROUP_MAX_ATTEMPTS` (5) a record is dead-lettered to a log
-  under `<root>/dead-letters`, so one poison record cannot stall the queue
+- Past `FELIX_GROUP_MAX_ATTEMPTS` (5) a record is dead-lettered in the
+  group's state, so one poison record cannot stall the queue
   behind it. A dead letter is a pointer: the record stays in the stream's
   log at that offset, readable by an ordinary replay
 - Only the shard's leader serves its group, and a poll is refused rather

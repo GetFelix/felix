@@ -5,7 +5,7 @@
 //! types an application consumes.
 
 use bytes::{Bytes, BytesMut};
-use felix_wire::Message;
+use felix_wire::{Message, SkipReason};
 use quinn::RecvStream;
 use tokio::sync::mpsc;
 
@@ -136,6 +136,14 @@ pub struct CacheChange {
     pub offset: u64,
     /// Absolute Unix milliseconds this value expires at; `0` means never.
     pub expires_at_millis: u64,
+    /// How many offsets directly below this change the broker passed over
+    /// because they hold nothing to deliver. Reserved: always `0` today, as the
+    /// broker never passes over a hole in a cache watch (a resume below what a
+    /// member kept ends in a resnapshot or `cache_watch_lagged`).
+    pub skipped_before: u64,
+    /// Why the [`CacheChange::skipped_before`] offsets hold nothing:
+    /// [`SkipReason::Removed`] when none were skipped.
+    pub skip_reason: SkipReason,
 }
 
 /// What a watch yields.
@@ -157,6 +165,30 @@ pub(crate) fn filter_fields(filter: &CacheWatchFilter) -> (Option<String>, Optio
     match filter {
         CacheWatchFilter::Key(key) => (Some(key.clone()), None),
         CacheWatchFilter::Prefix(prefix) => (None, Some(prefix.clone())),
+    }
+}
+
+/// The change a `CacheEvent` frame carries. A frame with no `skipped_reason`
+/// reads as [`SkipReason::Removed`], which `skipped_before` of zero makes moot.
+pub(crate) fn change_of(message: Message) -> CacheChange {
+    let Message::CacheEvent {
+        key,
+        value,
+        offset,
+        expires_at_millis,
+        skipped_before,
+        skipped_reason,
+    } = message
+    else {
+        unreachable!("only a CacheEvent frame is a change")
+    };
+    CacheChange {
+        key,
+        value,
+        offset,
+        expires_at_millis,
+        skipped_before,
+        skip_reason: skipped_reason.unwrap_or_default(),
     }
 }
 
@@ -190,17 +222,7 @@ async fn run_watch_pump(
                 }
             };
         let item = match message {
-            Message::CacheEvent {
-                key,
-                value,
-                offset,
-                expires_at_millis,
-            } => CacheWatchItem::Change(CacheChange {
-                key,
-                value,
-                offset,
-                expires_at_millis,
-            }),
+            message @ Message::CacheEvent { .. } => CacheWatchItem::Change(change_of(message)),
             Message::CacheWatchLagged { resume_from } => CacheWatchItem::Lagged { resume_from },
             Message::ShardMoved {
                 resume_from,

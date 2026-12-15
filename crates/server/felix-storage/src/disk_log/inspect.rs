@@ -36,9 +36,11 @@ pub enum Store {
     Stream,
     /// `caches/`.
     Cache,
-    /// `groups/`: consumer-group positions.
+    /// `groups/`: consumer-group positions the hybrid engine kept. No broker
+    /// opens it; it is listed so what is left there can be inspected.
     Groups,
-    /// `dead-letters/`.
+    /// `dead-letters/`: the hybrid engine's dead letters, listed as `groups/`
+    /// is.
     DeadLetters,
     /// `counters/`.
     Counters,

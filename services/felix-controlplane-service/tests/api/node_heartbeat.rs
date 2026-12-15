@@ -9,8 +9,8 @@ use felix_controlplane_service::api::types::FeatureFlags;
 use felix_controlplane_service::api::{AppState, build_router};
 use felix_controlplane_service::config::NodeLivenessConfig;
 use felix_controlplane_service::model::{Node, NodeCapacity, NodeLifecycle, NodeSpec, NodeStatus};
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use tower::ServiceExt;
 
 use crate::common::baseline_with;
@@ -50,7 +50,7 @@ fn node(node_id: &str) -> Node {
 
 /// A credential covering every node. These tests are about heartbeat
 /// behaviour, not authorisation -- `node_write_auth.rs` covers that.
-async fn fleet_token(store: &InMemoryStore) -> String {
+async fn fleet_token(store: &MetadataStore) -> String {
     let keys = felix_controlplane_service::auth::keys::generate_signing_keys().expect("keys");
     store
         .set_tenant_signing_keys("t1", keys.clone())
@@ -76,7 +76,7 @@ fn authed(bearer: &str, method: &str, uri: &str, body: serde_json::Value) -> Req
     request
 }
 
-async fn app_with(store: Arc<InMemoryStore>) -> axum::routing::RouterIntoService<Body, ()> {
+async fn app_with(store: Arc<MetadataStore>) -> axum::routing::RouterIntoService<Body, ()> {
     let state = AppState {
         region: felix_controlplane_service::api::types::Region {
             region_id: "local".to_string(),
@@ -106,8 +106,8 @@ async fn app_with(store: Arc<InMemoryStore>) -> axum::routing::RouterIntoService
     build_router(state).into_service()
 }
 
-fn store() -> Arc<InMemoryStore> {
-    Arc::new(InMemoryStore::new(StoreConfig {
+fn store() -> Arc<MetadataStore> {
+    Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(1_000),
     }))
@@ -657,7 +657,7 @@ async fn a_malformed_storage_id_is_a_bad_request() {
 }
 
 /// What a new cluster finalizes, in the order the enabled set answers it.
-const NEW_CLUSTER: [&str; 24] = [
+const NEW_CLUSTER: [&str; 25] = [
     "atomic_commit",
     "cache_incarnations",
     "fenced_caches",
@@ -670,6 +670,7 @@ const NEW_CLUSTER: [&str; 24] = [
     "raft_abandon",
     "raft_alone_reform",
     "raft_atomic_commit",
+    "raft_batch_entries",
     "raft_conditional_batches",
     "raft_consumer_groups",
     "raft_follower_read",
@@ -726,7 +727,7 @@ fn orders() -> felix_controlplane_service::model::Stream {
     }
 }
 
-async fn scope(store: &InMemoryStore) {
+async fn scope(store: &MetadataStore) {
     use felix_controlplane_service::model::{Namespace, Tenant};
     store
         .create_tenant(Tenant {
@@ -1070,14 +1071,25 @@ async fn a_heartbeat_reports_the_placement_acknowledgement_and_hears_the_incarna
     assert!(answer.get("placement_incarnation").is_none(), "{answer}");
     assert!(store.placement_acks().await.expect("acks").is_empty());
 
-    // A restore raised it to 2.
-    let mut state =
-        serde_json::to_value(store.export_state().await).expect("exported state serializes");
-    state["placement_incarnation"] = 2.into();
+    // A restore raises it to 2.
+    let mut state = serde_json::to_value(
+        felix_controlplane_service::store::export::export_state_from(&store)
+            .await
+            .expect("export"),
+    )
+    .expect("exported state serializes");
+    // An import lands one above the backup's incarnation.
+    state["placement_incarnation"] = 1.into();
+    let signing = store.get_tenant_signing_keys("t1").await.expect("keys");
     store
-        .import_state(serde_json::from_value(state).expect("state"))
+        .import_state(serde_json::from_value(state).expect("state"), true)
         .await
         .expect("import");
+    // The backup does not carry signing keys.
+    store
+        .set_tenant_signing_keys("t1", signing)
+        .await
+        .expect("keys");
     let answer = beat(serde_json::json!({ "incarnation": 0, "placement_incarnation": 2 })).await;
     assert_eq!(answer["placement_incarnation"], 2, "{answer}");
     let acks = store.placement_acks().await.expect("acks");
@@ -1139,19 +1151,28 @@ async fn a_broker_ahead_of_a_restored_record_is_told_to_register_again() {
 
     // The backup holds the node at incarnation 0; the broker registers twice
     // more before the restore, and runs as incarnation 2.
-    let mut backup =
-        serde_json::to_value(store.export_state().await).expect("exported state serializes");
+    let mut backup = serde_json::to_value(
+        felix_controlplane_service::store::export::export_state_from(&store)
+            .await
+            .expect("export"),
+    )
+    .expect("exported state serializes");
     for _ in 0..2 {
         store
             .register_node(node("broker-a"))
             .await
             .expect("register");
     }
-    backup["placement_incarnation"] = 1.into();
+    backup["placement_incarnation"] = 0.into();
+    let signing = store.get_tenant_signing_keys("t1").await.expect("keys");
     store
-        .import_state(serde_json::from_value(backup).expect("state"))
+        .import_state(serde_json::from_value(backup).expect("state"), true)
         .await
         .expect("import");
+    store
+        .set_tenant_signing_keys("t1", signing)
+        .await
+        .expect("keys");
     assert_eq!(
         store
             .get_node("broker-a")

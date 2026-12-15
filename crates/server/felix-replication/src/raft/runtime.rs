@@ -710,6 +710,8 @@ struct Inner {
     stands_after: OnceLock<CancellationToken>,
     /// See [`GroupRuntime::carry_snapshot_offsets_when`].
     carry_offsets: OnceLock<super::machine::CarryOffsets>,
+    /// See [`GroupRuntime::propose_batch_entries_when`].
+    batch_entries: OnceLock<super::machine::CarryOffsets>,
     /// See [`RuntimeConfig::group_threads`].
     threads: Option<GroupThreads>,
     /// See [`start_cache_threads`].
@@ -750,16 +752,38 @@ impl GroupRuntime {
         config: RuntimeConfig,
         transport: Arc<dyn RaftTransport>,
     ) -> Result<Self, InvalidTimers> {
-        let runtime = Self::without_ticker(broker, config, transport)?;
+        Self::start_on(broker, config, transport, None)
+    }
+
+    /// [`Self::start`], with heartbeats batched and sent on
+    /// `transport_home`, the peer transport's own runtime when it has one.
+    /// Without it they go from the runtime this is called on.
+    pub fn start_on(
+        broker: impl Into<String>,
+        config: RuntimeConfig,
+        transport: Arc<dyn RaftTransport>,
+        transport_home: Option<tokio::runtime::Handle>,
+    ) -> Result<Self, InvalidTimers> {
+        let runtime = Self::without_ticker_on(broker, config, transport, transport_home)?;
         runtime.start_ticker();
         Ok(runtime)
     }
 
     /// The runtime with no ticker: its groups never notice a timeout.
+    #[cfg(test)]
     pub(crate) fn without_ticker(
         broker: impl Into<String>,
         config: RuntimeConfig,
         transport: Arc<dyn RaftTransport>,
+    ) -> Result<Self, InvalidTimers> {
+        Self::without_ticker_on(broker, config, transport, None)
+    }
+
+    fn without_ticker_on(
+        broker: impl Into<String>,
+        config: RuntimeConfig,
+        transport: Arc<dyn RaftTransport>,
+        transport_home: Option<tokio::runtime::Handle>,
     ) -> Result<Self, InvalidTimers> {
         let started = tokio::time::Instant::now();
         Ok(Self {
@@ -782,7 +806,7 @@ impl GroupRuntime {
                 },
                 raft: Arc::new(config.raft(ShardKind::Stream)?),
                 raft_cache: Arc::new(config.raft(ShardKind::Cache)?),
-                transport: super::beats::Beats::for_config(transport, &config),
+                transport: super::beats::Beats::for_config(transport, &config, transport_home),
                 clock: parking_lot::RwLock::new(Arc::new(wall_clock_micros)),
                 registry: Arc::new(Registry {
                     slots: parking_lot::RwLock::default(),
@@ -810,6 +834,7 @@ impl GroupRuntime {
                 admitted_until: parking_lot::Mutex::default(),
                 stands_after: OnceLock::new(),
                 carry_offsets: OnceLock::new(),
+                batch_entries: OnceLock::new(),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
                 cache_threads: start_cache_threads(config.cache_threads),
@@ -865,6 +890,16 @@ impl GroupRuntime {
     /// Only the first call counts.
     pub fn carry_snapshot_offsets_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.inner.carry_offsets.set(Arc::new(gate));
+    }
+
+    /// Stream shard members opened from here on, leading, propose a publish
+    /// of several records as one entry whenever `gate` says so: once the
+    /// fleet has finalized `raft_batch_entries`, which a member that
+    /// predates it would refuse. Until then a publish is an entry per
+    /// record. Every member applies both, whatever `gate` says. Only the
+    /// first call counts.
+    pub fn propose_batch_entries_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.inner.batch_entries.set(Arc::new(gate));
     }
 
     pub(crate) fn start_ticker(&self) {
@@ -1149,6 +1184,7 @@ impl GroupRuntime {
             cache_changes: inner.cache_changes.get().cloned(),
             stands_after: inner.stands_after.get().cloned(),
             carry_offsets: inner.carry_offsets.get().cloned(),
+            batch_entries: inner.batch_entries.get().cloned(),
             thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {

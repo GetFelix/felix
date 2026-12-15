@@ -22,6 +22,11 @@ use quinn::ClientConfig as QuinnClientConfig;
 use rcgen::generate_simple_self_signed;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+#[path = "support/standalone.rs"]
+mod standalone;
 
 const DEMO_PRIVATE_KEY: [u8; 32] = [42u8; 32];
 const CACHE: &str = "metrics";
@@ -38,6 +43,7 @@ struct Running {
     server: Arc<QuicServer>,
     task: tokio::task::JoinHandle<Result<()>>,
     broker: Arc<Broker>,
+    groups: Option<standalone::Standalone>,
 }
 
 fn log_config() -> LogConfig {
@@ -48,26 +54,60 @@ fn log_config() -> LogConfig {
     }
 }
 
+/// A broker with durable storage, whose cache shard, and the counters on it,
+/// run as a Raft group of one, as the binary runs them with a data directory
+/// and no node id.
 async fn start(root: &std::path::Path) -> Result<Running> {
     let cache = LogCache::open(root.join("caches"), log_config()).context("open the cache log")?;
     let counters =
         CounterStore::open(root.join("counters"), log_config()).context("open counters")?;
-    let broker = Arc::new(Broker::new(Box::new(cache)).with_counters(Arc::new(counters)));
-    start_broker(broker).await
+    let storage = felix_broker::DurableStorage::open(root.join("streams"), log_config())
+        .context("open durable storage")?;
+    let broker = Arc::new(
+        Broker::new(Box::new(cache))
+            .with_durable_storage(storage)
+            .with_counters(Arc::new(counters)),
+    );
+    let groups = standalone::Standalone::start(&broker)?;
+    let running = start_broker(broker, Some(groups)).await?;
+    let client = running.client().await?;
+    let probed = standalone::until("the cache's Raft group", Duration::from_secs(30), || {
+        client.counter_get("t1", "default", CACHE, "probe")
+    })
+    .await;
+    drop(client);
+    if let Err(err) = probed {
+        running.stop().await;
+        return Err(err);
+    }
+    Ok(running)
 }
 
 /// A broker with no durable storage: no counter store, and the feature is not
 /// advertised.
 async fn start_ephemeral() -> Result<Running> {
     let broker = Arc::new(Broker::new(felix_storage::EphemeralCache::new().into()));
-    start_broker(broker).await
+    start_broker(broker, None).await
 }
 
-async fn start_broker(broker: Arc<Broker>) -> Result<Running> {
+async fn start_broker(
+    broker: Arc<Broker>,
+    groups: Option<standalone::Standalone>,
+) -> Result<Running> {
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
-        .register_cache("t1", "default", CACHE, CacheMetadata::default())
+        .register_cache(
+            "t1",
+            "default",
+            CACHE,
+            // As the control plane always names it: a Raft group forms only
+            // once placement names as many brokers as this asks for.
+            CacheMetadata {
+                replication_factor: Some(1),
+                ..CacheMetadata::default()
+            },
+        )
         .await?;
 
     let config = felix_broker_service::config::BrokerConfig::from_env()?;
@@ -79,12 +119,30 @@ async fn start_broker(broker: Arc<Broker>) -> Result<Running> {
         TransportConfig::default(),
     )?);
     let addr = server.local_addr()?;
-    let task = tokio::spawn(quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        demo_auth.auth,
-    ));
+    let task = match &groups {
+        Some(groups) => {
+            let limit = quic::ConnectionLimit::new(config.max_client_connections);
+            let limits =
+                felix_broker_service::serving::limits::ListenerLimits::from_config(&config);
+            tokio::spawn(quic::serve_with_shutdown(
+                Arc::clone(&server),
+                Arc::clone(&broker),
+                config,
+                demo_auth.auth,
+                CancellationToken::new(),
+                TaskTracker::new(),
+                groups.cluster(),
+                limit,
+                limits,
+            ))
+        }
+        None => tokio::spawn(quic::serve(
+            Arc::clone(&server),
+            Arc::clone(&broker),
+            config,
+            demo_auth.auth,
+        )),
+    };
 
     Ok(Running {
         addr,
@@ -93,6 +151,7 @@ async fn start_broker(broker: Arc<Broker>) -> Result<Running> {
         server,
         task,
         broker,
+        groups,
     })
 }
 
@@ -111,6 +170,9 @@ impl Running {
         self.task.abort();
         let _ = self.task.await;
         drop(self.server);
+        if let Some(groups) = self.groups {
+            groups.shutdown().await;
+        }
         self.broker
             .shutdown_storage()
             .await
@@ -248,6 +310,37 @@ async fn a_broker_without_durable_storage_does_not_offer_counters() -> Result<()
     );
 
     running.stop().await;
+    Ok(())
+}
+
+/// **`serve` refuses a broker whose counters it cannot serve**, at once,
+/// rather than accepting clients and refusing every counter operation: only a
+/// Raft group serves a counter, and `serve` starts none on durable storage.
+#[tokio::test]
+async fn the_bare_serve_refuses_a_broker_with_counters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache =
+        LogCache::open(dir.path().join("caches"), log_config()).context("open the cache log")?;
+    let counters =
+        CounterStore::open(dir.path().join("counters"), log_config()).context("open counters")?;
+    let broker = Arc::new(Broker::new(Box::new(cache)).with_counters(Arc::new(counters)));
+    let config = felix_broker_service::config::BrokerConfig::from_env()?;
+    let demo_auth = demo_auth_for_tenants(&["t1"], Duration::from_secs(900))?;
+    let (server_config, _) = build_server_config()?;
+    let server = Arc::new(QuicServer::bind(
+        "127.0.0.1:0".parse()?,
+        server_config,
+        TransportConfig::default(),
+    )?);
+    let served = tokio::time::timeout(
+        Duration::from_secs(10),
+        quic::serve(server, Arc::clone(&broker), config, demo_auth.auth),
+    )
+    .await
+    .context("serve kept running")?;
+    let err = served.expect_err("serve accepted a broker with counters");
+    assert!(err.to_string().contains("serve_with_shutdown"), "{err:#}");
+    broker.shutdown_storage().await?;
     Ok(())
 }
 

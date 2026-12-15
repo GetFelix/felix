@@ -119,6 +119,12 @@ pub struct CacheChange {
     pub value: Either<Buffer, Null>,
     pub offset: BigInt,
     pub expires_at_millis: BigInt,
+    /// How many offsets directly below this change the broker passed over
+    /// because they hold nothing to deliver.
+    pub skipped_before: BigInt,
+    /// Why those offsets hold nothing: `"removed"`, `"lost_in_reform"`,
+    /// `"skipped_by_reform"` or `"unknown"`. `"removed"` when none were skipped.
+    pub skip_reason: String,
 }
 
 /// An item from a cache watch: a change, or notice that the watch fell behind.

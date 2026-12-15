@@ -80,3 +80,20 @@ fn a_large_take_waits_for_all_but_the_debt() {
     bucket.take(CAPACITY + DEBT);
     assert_eq!(bucket.tokens(), -i128::from(DEBT));
 }
+
+/// **A batch entry takes an offset per record it holds**, so a leader
+/// that packs publishes is held to the same rate as one that does not.
+/// Trims, group writes and the marker take none.
+#[test]
+fn a_batch_entry_takes_its_records_from_the_bucket() {
+    let record = |packed| {
+        let mut command = Command::offset_rule_marker();
+        command.offset_rule = false;
+        command.packed = packed;
+        command
+    };
+    let mut group = record(0);
+    group.group = true;
+    let commands = [record(0), record(3), group, Command::offset_rule_marker()];
+    assert_eq!(offsets_taken(&commands), 4);
+}

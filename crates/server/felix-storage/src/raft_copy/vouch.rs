@@ -670,6 +670,14 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
     let first_index = first_index.max(line.unwrap_or(0));
     let first_offset = if record.offsets {
         first_offset(record, &copies, floor.as_ref(), line)?
+    } else if alone {
+        // A lone broker cannot tell whether the control plane finalized
+        // the gate. While every entry holds one record no offset bound is
+        // above its index form, so this is the first index. A bound above
+        // it means the copy held batch entries, which only a fleet that
+        // finalized `raft_batch_entries`, and so `raft_reform_offsets`,
+        // proposes: the first index would give their offsets out again.
+        first_index.max(first_offset(record, &copies, floor.as_ref(), line)?)
     } else {
         first_index
     };

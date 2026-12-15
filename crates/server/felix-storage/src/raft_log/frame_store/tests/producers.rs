@@ -280,3 +280,70 @@ async fn forgotten_cuts_are_read_up_to_an_offset() {
     let cuts = store.forgotten_cuts_from(5).await.expect("cuts");
     assert_eq!(cuts.sequence(9), Some(1));
 }
+
+/// Producer 9's batch `sequence` as one batch entry of `payloads`.
+fn batch_entry(sequence: u64, payloads: &[&'static str]) -> AppendRecord {
+    let mut packed = crate::segment::frame::PackedRecords::with_capacity(payloads.len(), 16);
+    for payload in payloads {
+        packed.push(0, payload.as_bytes(), None, None);
+    }
+    let (count, payload) = packed.finish();
+    AppendRecord {
+        payload,
+        timestamp_micros: 0,
+        mark: RecordMark::Batch(crate::log::EntryBatch {
+            count,
+            sequenced: true,
+            producer_id: 9,
+            sequence,
+        }),
+        publisher: None,
+        headers: None,
+    }
+}
+
+/// **A producer's batch entry is held whole from its append**, at the
+/// offsets its records take, with the digest a re-send is checked against,
+/// and an open reads the same back from its frame. Its records go in as
+/// the batch's opening record and its pieces, so the table needs no rule of
+/// its own for them.
+#[tokio::test]
+async fn a_batch_entry_is_held_whole_and_survives_a_reopen() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    write(&store, 0, vec![batch_entry(0, &["a", "b", "c"])]).await;
+    write(&store, 1, vec![batch_entry(1, &["d", "e"])]).await;
+    let digest = |payloads: &[&str]| {
+        crate::log::PayloadDigest::of(
+            payloads
+                .iter()
+                .map(|p| bytes::Bytes::copy_from_slice(p.as_bytes()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let check = |store: &FrameStore| {
+        assert_eq!(
+            store.producer_sequence(9, 0),
+            ProducerSequence::Held {
+                first: 0,
+                last: 2,
+                digest: Some(digest(&["a", "b", "c"])),
+            }
+        );
+        assert_eq!(
+            store.producer_sequence(9, 1),
+            ProducerSequence::Held {
+                first: 3,
+                last: 4,
+                digest: Some(digest(&["d", "e"])),
+            }
+        );
+        assert_eq!(store.producer_sequence(9, 2), ProducerSequence::Next);
+        assert_eq!(store.producer_unfinished(9, 1), None);
+    };
+    check(&store);
+    store.close().await.expect("close");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    check(&store);
+    store.close().await.expect("close");
+}

@@ -174,7 +174,8 @@ impl ShardAssignment {
         let epoch = self.group_epoch();
         let bases = self.epoch_bases()?;
         let floor = self
-            .raft_floor
+            .raft
+            .floor
             .as_ref()
             .filter(|floor| floor.incarnation == self.incarnation);
         Ok(GroupRecord {
@@ -210,7 +211,8 @@ impl ShardAssignment {
         if epoch == 0 {
             return Ok(Vec::new());
         }
-        self.raft_bases
+        self.raft
+            .bases
             .as_ref()
             .filter(|held| {
                 held.incarnation == self.incarnation
@@ -221,7 +223,7 @@ impl ShardAssignment {
     }
 
     fn epoch_seed(&self) -> Option<&RaftSeed> {
-        self.raft_seed.as_ref().filter(|seed| {
+        self.raft.seed.as_ref().filter(|seed| {
             seed.incarnation == self.incarnation
                 && seed.epoch == self.group_epoch()
                 && !seed.members.is_empty()
@@ -238,7 +240,8 @@ impl ShardAssignment {
         }
         let (incarnation, epoch) = (self.incarnation, self.group_epoch());
         let first = self
-            .raft_ordered
+            .raft
+            .ordered
             .as_ref()
             .filter(|ordered| {
                 ordered.incarnation == incarnation
@@ -247,9 +250,9 @@ impl ShardAssignment {
                     && ordered.targets.len() == 1
             })
             .and_then(|ordered| ordered.targets.first())
-            .filter(|first| self.raft_target.as_ref() == Some(*first));
+            .filter(|first| self.raft.target.as_ref() == Some(*first));
         if let Some(first) = first {
-            self.raft_seed = Some(RaftSeed {
+            self.raft.seed = Some(RaftSeed {
                 incarnation,
                 epoch,
                 members: first.members.clone(),
@@ -262,11 +265,11 @@ impl ShardAssignment {
     /// stream incarnation; whatever the caller passed is replaced.
     pub(crate) fn carry_raft_epochs(&mut self, previous: Option<&ShardAssignment>) {
         let incarnation = self.incarnation;
-        self.raft_seed = previous
-            .and_then(|previous| previous.raft_seed.clone())
+        self.raft.seed = previous
+            .and_then(|previous| previous.raft.seed.clone())
             .filter(|seed| seed.incarnation == incarnation);
-        self.raft_bases = previous
-            .and_then(|previous| previous.raft_bases.clone())
+        self.raft.bases = previous
+            .and_then(|previous| previous.raft.bases.clone())
             .filter(|bases| bases.incarnation == incarnation);
     }
 
@@ -298,7 +301,7 @@ impl ShardAssignment {
             start.base,
             start.voters.clone(),
         )?;
-        if let Some(seed) = &mut self.raft_seed {
+        if let Some(seed) = &mut self.raft.seed {
             seed.starts = start.starts.clone();
         }
         Ok(())
@@ -326,7 +329,8 @@ impl ShardAssignment {
             });
         }
         let floor = self
-            .raft_floor
+            .raft
+            .floor
             .as_ref()
             .filter(|floor| floor.incarnation == self.incarnation)
             .map(super::RaftFloor::offsets_end);
@@ -357,8 +361,8 @@ impl ShardAssignment {
     pub(crate) fn started_by(&self, start: &ReformEpochStart) -> bool {
         self.incarnation == start.incarnation
             && self.group_epoch() == start.expected_epoch + 1
-            && self.raft_bases.as_ref().and_then(|held| held.bases.last()) == Some(&start.base)
-            && self.raft_seed.as_ref().is_some_and(|seed| {
+            && self.raft.bases.as_ref().and_then(|held| held.bases.last()) == Some(&start.base)
+            && self.raft.seed.as_ref().is_some_and(|seed| {
                 seed.epoch == start.expected_epoch + 1 && seed.members == start.voters
             })
     }
@@ -392,7 +396,8 @@ impl ShardAssignment {
         let mut bases = self.epoch_bases()?;
         // The same bound the planner reads off `reform_record`.
         let record = self
-            .raft_floor
+            .raft
+            .floor
             .as_ref()
             .filter(|floor| floor.incarnation == self.incarnation);
         let stored = record
@@ -467,11 +472,11 @@ impl ShardAssignment {
         // sit below it. A copy clamps the range to its own log.
         bases.push(base);
         self.placed = Some(placed);
-        self.raft_bases = Some(RaftBases {
+        self.raft.bases = Some(RaftBases {
             incarnation: self.incarnation,
             bases,
         });
-        self.raft_seed = Some(RaftSeed {
+        self.raft.seed = Some(RaftSeed {
             incarnation: self.incarnation,
             epoch: current + 1,
             members: voters,

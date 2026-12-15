@@ -414,6 +414,10 @@ class CacheChange:
     value: bytes | None
     offset: int
     expires_at_millis: int
+    skipped_before: int
+    """Offsets directly below this change the broker passed over because they hold nothing."""
+    skip_reason: str
+    """Why, as for ``Event.skip_reason``; ``"removed"`` when nothing was skipped."""
 
 class CacheWatchLagged:
     """The watch fell behind; re-watch from ``resume_from`` for no gap."""

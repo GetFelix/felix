@@ -3,12 +3,13 @@
 //! What is under test is the refusal, not the ceremony: a client without a
 //! certificate signed by the configured CA must be stopped at the handshake,
 //! before any request — token included — reaches the router.
+use felix_controlplane_service::store::MetadataStore;
 use std::sync::Arc;
 
 use felix_controlplane_service::api::types::{FeatureFlags, Region};
 use felix_controlplane_service::api::{AppState, build_bootstrap_router};
 use felix_controlplane_service::config::BootstrapTlsConfig;
-use felix_controlplane_service::store::{ControlPlaneAuthStore, ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::StoreConfig;
 use tokio_util::sync::CancellationToken;
 
 struct TestPki {
@@ -53,15 +54,15 @@ fn generate_pki() -> TestPki {
 }
 
 fn state_with_token() -> AppState {
-    let store = Arc::new(
-        felix_controlplane_service::store::memory::InMemoryStore::new(StoreConfig {
+    let store = Arc::new(felix_controlplane_service::store::MetadataStore::in_memory(
+        StoreConfig {
             changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
             change_retention_max_rows: Some(
                 felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,
             ),
-        }),
-    );
-    let state_store: Arc<dyn ControlPlaneAuthStore + Send + Sync> = store.clone();
+        },
+    ));
+    let state_store: Arc<MetadataStore> = store.clone();
     AppState {
         region: Region {
             region_id: "local".to_string(),

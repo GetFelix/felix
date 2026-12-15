@@ -5,7 +5,6 @@
 use super::super::raft_leaders::{RAFT_REPLACEMENTS_PER_PASS, single_move_undone};
 use super::*;
 use crate::model::RaftTarget;
-use crate::store::ControlPlaneStore;
 
 pub(super) const ABC: [&str; 3] = ["broker-a", "broker-b", "broker-c"];
 
@@ -23,22 +22,24 @@ pub(super) fn member_of(shard: u32, leader: &str) -> ShardAssignment {
         .map(|node| node.to_string())
         .collect();
     assignment.state = ShardState::Active;
-    assignment.raft_target = Some(RaftTarget {
+    assignment.raft.set_target(Some(RaftTarget {
         counter: 2,
         members: ABC.iter().map(|node| (node.to_string(), 7)).collect(),
-    });
-    assignment.raft_formed = Some(crate::model::RaftFormed {
+    }));
+    assignment.raft.set_formed(Some(crate::model::RaftFormed {
         incarnation: assignment.incarnation,
         epoch: 0,
-    });
+    }));
     // The group applied its target, so one-member swaps go ahead.
-    assignment.raft_voters = Some(crate::model::RaftVoters {
+    assignment.raft.set_voters(Some(crate::model::RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 1,
-        members: assignment.raft_target.as_ref().unwrap().members.clone(),
-    });
-    assignment.raft_copy_ids = assignment.raft_target.as_ref().unwrap().members.clone();
+        members: assignment.raft.target().unwrap().members.clone(),
+    }));
+    assignment
+        .raft
+        .set_copy_ids(assignment.raft.target().unwrap().members.clone());
     assignment
 }
 
@@ -60,7 +61,7 @@ fn leader_writes(plan: &Plan, existing: &[ShardAssignment]) -> Vec<ShardAssignme
             }
             assert!(before.replicas.contains(&written.leader));
             assert_eq!(set_of(written), set_of(before), "the set stays");
-            assert_eq!(written.raft_target, before.raft_target);
+            assert_eq!(written.raft.target(), before.raft.target());
             assert_eq!(written.successor, None);
             assert_eq!(written.joining, None);
             assert_eq!(written.state, before.state);
@@ -238,7 +239,7 @@ fn a_hybrid_move_left_on_a_raft_shard_is_dropped() {
 
     // Before its group forms the drop changes a held set, which the store
     // refuses, so placement waits rather than propose it every pass (#2794).
-    staged.raft_formed = None;
+    staged.raft.set_formed(None);
     let plan = plan_with(
         &streams,
         &[],
@@ -279,7 +280,7 @@ fn an_operator_moves_a_raft_leader_to_a_member_in_one_write() {
     );
     assert_eq!(step.assignment.leader, "broker-b");
     assert_eq!(set_of(&step.assignment), set_of(&existing[0]));
-    assert_eq!(step.assignment.raft_target, existing[0].raft_target);
+    assert_eq!(step.assignment.raft.target(), existing[0].raft.target());
     assert_eq!(step.expected_generation, existing[0].generation);
 }
 
@@ -359,9 +360,9 @@ fn single_on_a() -> ShardAssignment {
     let mut single = member_of(0, "broker-a");
     single.replicas.clear();
     let members: BTreeMap<String, u64> = [("broker-a".to_string(), 7)].into();
-    single.raft_target.as_mut().unwrap().members = members.clone();
-    single.raft_voters.as_mut().unwrap().members = members.clone();
-    single.raft_copy_ids = members;
+    single.raft.target_mut().as_mut().unwrap().members = members.clone();
+    single.raft.voters_mut().as_mut().unwrap().members = members.clone();
+    single.raft.set_copy_ids(members);
     single
 }
 
@@ -372,12 +373,12 @@ fn single_grown(voters: &[&str]) -> ShardAssignment {
     grown.replicas = vec!["broker-b".to_string()];
     let members: BTreeMap<String, u64> =
         [("broker-a".to_string(), 7), ("broker-b".to_string(), 9)].into();
-    grown.raft_target = Some(RaftTarget {
+    grown.raft.set_target(Some(RaftTarget {
         counter: 3,
         members: members.clone(),
-    });
-    grown.raft_copy_ids = members.clone();
-    grown.raft_voters.as_mut().unwrap().members = members
+    }));
+    grown.raft.set_copy_ids(members.clone());
+    grown.raft.voters_mut().as_mut().unwrap().members = members
         .into_iter()
         .filter(|(node, _)| voters.contains(&node.as_str()))
         .collect();
@@ -582,8 +583,8 @@ fn a_move_back_before_the_grown_set_settles_is_unsettled() {
     // As the store leaves the grow: copy ids and target dropped, the voters
     // of the set before kept.
     let mut just_grown = single_grown(&["broker-a"]);
-    just_grown.raft_copy_ids.clear();
-    just_grown.raft_target = None;
+    just_grown.raft.copy_ids_mut().clear();
+    just_grown.raft.set_target(None);
     let existing = vec![just_grown];
     let catalog = Catalog {
         streams: &streams,
@@ -621,7 +622,7 @@ fn a_move_back_before_the_grown_set_settles_is_unsettled() {
 fn an_operator_move_outside_a_raft_set_waits_for_a_settled_serving_set() {
     let streams = vec![replicated_stream("orders", 1, 3)];
     let mut unsettled = member_of(0, "broker-a");
-    unsettled.raft_target = None;
+    unsettled.raft.set_target(None);
     let mut learner = member_of(0, "broker-a");
     learner.learners.insert("broker-d".to_string());
     let mut nodes = live(&["broker-a", "broker-b", "broker-c", "broker-d"]);
@@ -694,9 +695,9 @@ fn seated(stream: &str, shard: u32, leader: &str, followers: &[&str]) -> ShardAs
 /// target stored for the set it names and every copy a reported voter.
 pub(super) fn settle(assignment: &mut ShardAssignment) {
     let members: BTreeMap<String, u64> = assignment.nodes().map(|n| (n.clone(), 7)).collect();
-    assignment.raft_target.as_mut().unwrap().members = members.clone();
-    assignment.raft_voters.as_mut().unwrap().members = members.clone();
-    assignment.raft_copy_ids = members;
+    assignment.raft.target_mut().as_mut().unwrap().members = members.clone();
+    assignment.raft.voters_mut().as_mut().unwrap().members = members.clone();
+    assignment.raft.set_copy_ids(members);
 }
 
 fn pair_of(shard: u32, leader: &str, follower: &str) -> ShardAssignment {
@@ -746,7 +747,7 @@ fn a_raft_leader_balances_onto_a_broker_that_holds_no_seat() {
     );
     assert_eq!(written.leader, "broker-a");
     assert_eq!(written.replicas, vec!["broker-b".to_string()]);
-    assert_eq!(written.raft_target, before.raft_target);
+    assert_eq!(written.raft.target(), before.raft.target());
 
     // Balanced once the write lands: the next pass moves nothing.
     // Settled, so only balance can hold it back, not a stale target.
@@ -772,7 +773,7 @@ fn a_raft_leader_balances_outside_its_set_only_once_the_set_settles() {
     let streams = vec![replicated_stream("orders", 3, 2)];
     let mut existing = drained_a();
     for assignment in &mut existing {
-        assignment.raft_target = None;
+        assignment.raft.set_target(None);
     }
 
     let plan = plan_with(
@@ -904,7 +905,10 @@ fn a_raft_leader_balances_outside_its_set_only_onto_a_set_the_voters_hold() {
     let mut existing = drained_a();
     for assignment in &mut existing {
         // `broker-b`'s copy is not the one the voters reported.
-        assignment.raft_copy_ids.insert("broker-b".to_string(), 8);
+        assignment
+            .raft
+            .copy_ids_mut()
+            .insert("broker-b".to_string(), 8);
     }
 
     let plan = plan_with(
@@ -948,9 +952,9 @@ fn single_of(stream: &str, shard: u32, leader: &str) -> ShardAssignment {
 fn grown_as(written: &ShardAssignment, voters: &[&str]) -> ShardAssignment {
     let mut grown = written.clone();
     let members: BTreeMap<String, u64> = grown.nodes().map(|n| (n.clone(), 7)).collect();
-    grown.raft_target.as_mut().unwrap().members = members.clone();
-    grown.raft_copy_ids = members.clone();
-    grown.raft_voters.as_mut().unwrap().members = members
+    grown.raft.target_mut().as_mut().unwrap().members = members.clone();
+    grown.raft.set_copy_ids(members.clone());
+    grown.raft.voters_mut().as_mut().unwrap().members = members
         .into_iter()
         .filter(|(node, _)| voters.contains(&node.as_str()))
         .collect();
@@ -1050,7 +1054,7 @@ fn a_one_member_raft_shard_balances_only_when_its_set_may_change() {
 
     let mut unsettled = existing.clone();
     for assignment in &mut unsettled {
-        assignment.raft_target = None;
+        assignment.raft.set_target(None);
     }
     let plan = plan_of(&nodes, &unsettled, raft());
     assert!(
@@ -1275,17 +1279,17 @@ fn drained_beside(core: Node) -> (Vec<Stream>, Vec<ShardAssignment>, Vec<Node>) 
         .iter()
         .map(|node| (node.to_string(), 7))
         .collect::<BTreeMap<_, _>>();
-    existing.raft_target = Some(RaftTarget {
+    existing.raft.set_target(Some(RaftTarget {
         counter: 2,
         members: members.clone(),
-    });
-    existing.raft_voters = Some(crate::model::RaftVoters {
+    }));
+    existing.raft.set_voters(Some(crate::model::RaftVoters {
         incarnation: existing.incarnation,
         epoch: 0,
         index: 1,
         members: members.clone(),
-    });
-    existing.raft_copy_ids = members;
+    }));
+    existing.raft.set_copy_ids(members);
     let mut nodes = live(&["a", "b", "c", "d"]);
     nodes[1].status.lifecycle = NodeLifecycle::Draining;
     nodes.push(core);
@@ -1512,7 +1516,7 @@ fn an_operator_moves_a_raft_cache_leader_to_a_member_or_its_seat_outside() {
             to: "broker-b".to_string()
         }
     );
-    assert_eq!(step.assignment.raft_target, existing[0].raft_target);
+    assert_eq!(step.assignment.raft.target(), existing[0].raft.target());
 }
 
 /// [`a_drain_on_a_raft_cluster_finishes_through_the_store`] for a cache.
