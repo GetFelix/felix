@@ -95,7 +95,7 @@ one ticker. The older hybrid protocol is still compiled in the crate but no brok
 ships committed records to each shard's followers, `replica.rs` stores them on a follower,
 `quorum.rs` is what a `Quorum` write waits on, and `reporter.rs` tells the control plane which
 replicas hold the log. What the hybrid needs from the broker service comes in through three
-small traits: `quorum::ShardServing`, `driver::WriteFence` and `reporter::Credential`.
+small traits: `quorum::ShardServing`, `engine::TermHook` and `reporter::Credential`.
 
 ### `felix-broker-service`: a broker node
 

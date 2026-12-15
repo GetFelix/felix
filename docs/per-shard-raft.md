@@ -3465,13 +3465,21 @@ control plane's feed head (the bar a new term's target waits for) is not
 part of the open: it never gated writes, only when the leader is told its
 target, and it stays in `Leading`.
 
-Reads and the engine's own entries (the offset-rule marker, a cache's
-expiries and watch marks) need only the committed log, so they go by the
-started term and do not wait for the hook: a read-index round, a lease read
-and a follower's read-index request are answered from the blank entry's
-commit, as before. A reader still takes the served term first and confirms
-it with `confirm_read`. A re-form survey counts a started term as a live
-leader (`GroupRuntime::started_term`).
+Reads and the offset-rule marker need only the committed log, so they go
+by the started term and do not wait for the hook: a read-index round, a
+lease read and a follower's read-index request are answered from the blank
+entry's commit, as before. A reader still takes the served term first and
+confirms it with `confirm_read`. A re-form survey counts a started term as a
+live leader (`GroupRuntime::started_term`).
+
+A cache's expiries and watch marks are writes, so they wait for the served
+term like any other. The expiry task and the watch-mark ask both check the
+served term before they start: a mark asked for and refused would hold the
+next ask back a whole retry (`MARK_RETRY_MICROS`, 10 s), and a cache's term
+is served one task hop after it starts.
+
+> `crates/server/felix-replication/src/raft/tests/commit.rs`,
+> `a_watch_mark_waits_for_the_served_term`.
 
 > `crates/server/felix-replication/src/raft/lead/tests.rs`,
 > `a_term_is_served_only_once_the_hook_answers` and

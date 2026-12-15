@@ -1,14 +1,18 @@
 //! The terms each broker started its shards at, as the engine told it, and
 //! the check that each one was a term Raft elected that broker in, with its
 //! blank entry committed. This is the check that a host opens only what Raft
-//! elected (`docs/hybrid-retirement.md`, "Gaps", 4). Each member's hook
-//! answers a start a moment later, as the service's does once its stream is
-//! at the committed tail, and a write served at a term before that answer
-//! is a finding: the open gate is the engine's, the same as the service's
-//! (`docs/invariants.md`).
+//! elected (`docs/hybrid-retirement.md`, "Gaps", 4).
+//!
+//! Each member's hook gets a term ready as the service's does: it waits
+//! until the ends of the shard's earlier terms have run, then takes a
+//! moment (sometimes a long one), then answers `false` if the term ended
+//! meanwhile and `true` otherwise. All of it is drawn from the run's seed.
+//! A write or group read served at a term before that start answered
+//! `true` is a finding: the open gate is the engine's, the same as the
+//! service's (`docs/invariants.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -28,6 +32,14 @@ pub(super) struct Open {
     pub(super) term: u64,
 }
 
+/// A term start whose term has not ended: who started it, in which run.
+#[derive(Debug, Clone, Copy)]
+struct Started {
+    member: usize,
+    run: u64,
+    term: u64,
+}
+
 /// Every open of the run, from every start of every member.
 #[derive(Default)]
 pub(super) struct Opens {
@@ -35,8 +47,26 @@ pub(super) struct Opens {
     /// Opens that too few members held an entry of the term for, when the
     /// engine reported them.
     early: Mutex<Vec<String>>,
-    /// The starts each member's hook answered, as (member, shard, term).
-    answered: Mutex<BTreeSet<(usize, u32, u64)>>,
+    /// What the hooks' draws come from, so a seed repeats.
+    seed: u64,
+    /// Counts member runs: each start of a member reports as a new run.
+    runs: AtomicU64,
+    /// Counts the terms started, over every run.
+    next_start: AtomicU64,
+    /// Per (run, shard, term): the term's last start in that run.
+    starts: Mutex<BTreeMap<(u64, u32, u64), u64>>,
+    /// Starts the hook answered `true`.
+    answered: Mutex<BTreeSet<u64>>,
+    /// Starts whose term ended.
+    ended: Mutex<BTreeSet<u64>>,
+    /// Per (run, shard): ended terms whose end has not finished running.
+    ending: Mutex<BTreeMap<(u64, u32), usize>>,
+    /// Per shard: the starts whose term has not ended.
+    live: Mutex<BTreeMap<u32, BTreeMap<u64, Started>>>,
+    /// Starts that waited for an earlier term's end, and starts answered
+    /// `false` because their term ended first.
+    stalled: AtomicUsize,
+    refused: AtomicUsize,
     /// Terms a member served before its hook answered their start.
     unanswered: Mutex<BTreeSet<(usize, u32, u64)>>,
     step_downs: AtomicUsize,
@@ -49,6 +79,26 @@ pub(super) struct Opens {
 }
 
 impl Opens {
+    pub(super) fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            ..Self::default()
+        }
+    }
+
+    /// A new run of a member, for its hook and its group fence.
+    pub(super) fn next_run(&self) -> u64 {
+        self.runs.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Starts that stalled on an earlier term's end, and starts refused.
+    pub(super) fn stalls_and_refusals(&self) -> (usize, usize) {
+        (
+            self.stalled.load(Ordering::Relaxed),
+            self.refused.load(Ordering::Relaxed),
+        )
+    }
+
     pub(super) fn watch(&self, sim: &Arc<Sim>) {
         let _ = self.sim.set(Arc::downgrade(sim));
     }
@@ -109,13 +159,52 @@ impl Opens {
         }
     }
 
-    /// `member` serves `key` at `term` for a write or a group read. The
-    /// engine serves a term only once the hook answered its start.
-    pub(super) fn serving(&self, member: usize, key: &ShardKey, term: u64) {
-        let at = (member, shard_of(key), term);
-        if !self.answered.lock().contains(&at) {
-            self.unanswered.lock().insert(at);
+    /// `member`, in its run `run`, serves `key` at `term` for a write or a
+    /// group read. The engine serves a term only once the hook answered
+    /// that term's start `true`.
+    pub(super) fn serving(&self, run: u64, member: usize, key: &ShardKey, term: u64) {
+        let shard = shard_of(key);
+        let start = self.starts.lock().get(&(run, shard, term)).copied();
+        if !start.is_some_and(|start| self.answered.lock().contains(&start)) {
+            self.unanswered.lock().insert((member, shard, term));
         }
+    }
+
+    /// A draw for `salt` of a term's start, fixed by the seed.
+    fn draw(&self, run: u64, shard: u32, term: u64, salt: u64) -> u64 {
+        let mut x = self.seed
+            ^ run.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(shard).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ term.wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ salt;
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 29;
+        x
+    }
+
+    /// Whether a term of `shard` below `term` has not ended at a member
+    /// still running the run that started it.
+    fn earlier_live(&self, shard: u32, term: u64) -> bool {
+        let Some(sim) = self.sim.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let live = self.live.lock();
+        live.get(&shard).is_some_and(|starts| {
+            starts.values().any(|started| {
+                let holder = sim.at(started.member);
+                started.term < term && holder.run == started.run && !holder.down.is_cancelled()
+            })
+        })
+    }
+
+    /// The shard's earlier terms in `run` whose end is still running.
+    fn ending(&self, run: u64, shard: u32) -> usize {
+        self.ending
+            .lock()
+            .get(&(run, shard))
+            .copied()
+            .unwrap_or_default()
     }
 
     pub(super) fn early(&self) -> Vec<String> {
@@ -139,10 +228,12 @@ impl Opens {
     pub(super) fn reporter(
         self: &Arc<Self>,
         member: usize,
+        run: u64,
         leads: Option<Arc<Leads>>,
     ) -> Arc<Reporter> {
         Arc::new(Reporter {
             member,
+            run,
             leads,
             opens: self.clone(),
         })
@@ -167,17 +258,35 @@ fn shard_of(key: &ShardKey) -> u32 {
         .expect("the simulation names its streams s<n>")
 }
 
-/// How long a member's hook takes to answer a term's start, as the
-/// service's takes to bring its stream to the committed tail. Fixed per
-/// term, so a seed repeats.
-fn getting_ready(shard: u32, term: u64) -> Duration {
-    Duration::from_millis(1 + (term * 7 + u64::from(shard)) % 20)
+/// How long a member's hook takes to get a term ready, as the service's
+/// takes to bring its stream to the committed tail: a few milliseconds, and
+/// one start in four far longer, as a catch-up behind a slow subscriber
+/// takes, so a term can end before it is ready.
+fn getting_ready(draw: u64) -> Duration {
+    match (draw >> 8) % 4 {
+        0 => Duration::from_millis(500 + draw % 2_500),
+        _ => Duration::from_millis(1 + draw % 20),
+    }
 }
 
-/// The broker side of one member: its hook for each term, of which the
-/// start is checked.
+/// How long the end of a term takes to run, as the service's end of its
+/// subscribers does. One end in four takes a while, and the member's next
+/// term of the shard waits for it.
+fn ending_for(draw: u64) -> Duration {
+    match draw % 4 {
+        0 => Duration::from_millis(20 + (draw >> 8) % 80),
+        _ => Duration::ZERO,
+    }
+}
+
+/// The longest a start waits for an earlier leader to see its term end.
+const OLD_END_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The broker side of one run of a member: its hook for each term, of
+/// which the start is checked.
 pub(super) struct Reporter {
     member: usize,
+    run: u64,
     /// The member's group fence, in a run with groups.
     leads: Option<Arc<Leads>>,
     opens: Arc<Opens>,
@@ -193,19 +302,93 @@ impl TermHook for Reporter {
         };
         self.opens.opens.lock().push(open);
         self.opens.held_when_opened(open);
-        let (opens, member) = (Arc::clone(&self.opens), self.member);
+        let start = self.opens.next_start.fetch_add(1, Ordering::Relaxed);
+        self.opens
+            .starts
+            .lock()
+            .insert((self.run, shard, term), start);
+        self.opens.live.lock().entry(shard).or_default().insert(
+            start,
+            Started {
+                member: self.member,
+                run: self.run,
+                term,
+            },
+        );
+        let (opens, run) = (Arc::clone(&self.opens), self.run);
+        let ready = getting_ready(opens.draw(run, shard, term, 0));
+        // One start in four also waits, for a while at most, until the
+        // shard's earlier leader has seen its term end: a slow end there
+        // holds this one, as a slow end here holds the service.
+        let wait_for_old = opens.draw(run, shard, term, 2) % 4 == 0;
         Box::pin(async move {
-            tokio::time::sleep(getting_ready(shard, term)).await;
-            opens.answered.lock().insert((member, shard, term));
+            // As the service waits for a deposed term's subscribers to be
+            // ended before it serves the next term.
+            let give_up = tokio::time::Instant::now() + OLD_END_PATIENCE;
+            let mut stalled = false;
+            while opens.ending(run, shard) > 0
+                || (wait_for_old
+                    && tokio::time::Instant::now() < give_up
+                    && opens.earlier_live(shard, term))
+            {
+                stalled = true;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if stalled {
+                opens.stalled.fetch_add(1, Ordering::Relaxed);
+            }
+            tokio::time::sleep(ready).await;
+            // As the service answers a term that ended meanwhile.
+            if opens.ended.lock().contains(&start) {
+                opens.refused.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            opens.answered.lock().insert(start);
             true
         })
     }
 
     fn term_ended(&self, key: &ShardKey, term: u64) {
-        if let Some(leads) = &self.leads {
+        let shard = shard_of(key);
+        let start = self
+            .opens
+            .starts
+            .lock()
+            .get(&(self.run, shard, term))
+            .copied();
+        let served = start.is_some_and(|start| {
+            self.opens.ended.lock().insert(start);
+            if let Some(live) = self.opens.live.lock().get_mut(&shard) {
+                live.remove(&start);
+            }
+            self.opens.answered.lock().contains(&start)
+        });
+        // Only a served term had groups to step down, as on the service.
+        if served && let Some(leads) = &self.leads {
             leads.step_down(key, term);
             self.opens.step_downs.fetch_add(1, Ordering::Relaxed);
         }
+        let ending = ending_for(self.opens.draw(self.run, shard, term, 1));
+        if ending.is_zero() {
+            return;
+        }
+        *self
+            .opens
+            .ending
+            .lock()
+            .entry((self.run, shard))
+            .or_default() += 1;
+        let (opens, run) = (Arc::clone(&self.opens), self.run);
+        tokio::spawn(async move {
+            tokio::time::sleep(ending).await;
+            let mut ending = opens.ending.lock();
+            if let Some(left) = ending.get_mut(&(run, shard)) {
+                *left -= 1;
+                if *left == 0 {
+                    ending.remove(&(run, shard));
+                }
+            }
+        });
     }
 
     fn handing_over(&self, key: &ShardKey, term: u64, deadline: std::time::Instant) -> HandOver {

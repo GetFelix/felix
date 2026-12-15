@@ -51,6 +51,8 @@ const DRAIN_ROUNDS: usize = 120;
 /// service.
 pub(super) struct Leads {
     member: usize,
+    /// The member's run, as its hook reports it.
+    run: u64,
     opens: Arc<Opens>,
     node: OnceLock<Node>,
 }
@@ -61,9 +63,10 @@ struct Node {
 }
 
 impl Leads {
-    pub(super) fn new(member: usize, opens: Arc<Opens>) -> Self {
+    pub(super) fn new(member: usize, run: u64, opens: Arc<Opens>) -> Self {
         Self {
             member,
+            run,
             opens,
             node: OnceLock::new(),
         }
@@ -88,7 +91,7 @@ impl Leads {
     /// service's group reader takes it. Checked against the hook's answers.
     fn serving(&self, shard: &ShardKey) -> Option<u64> {
         let term = self.node.get()?.engine.shard(shard)?.open_term()?;
-        self.opens.serving(self.member, shard, term);
+        self.opens.serving(self.run, self.member, shard, term);
         Some(term)
     }
 

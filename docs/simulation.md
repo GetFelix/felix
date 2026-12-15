@@ -125,7 +125,7 @@ What a seed checks:
   opened term, and the final log must hold an entry of every term opened
   before it was read: a leader writes its blank entry first, so a committed
   blank leaves its term in the log for good
-  (`crates/testing/felix-sim/src/raft/opens.rs:33` `Opens`).
+  (`crates/testing/felix-sim/src/raft/opens.rs:45` `Opens`).
   The members keep running until the run ends, so a placement hand-over can
   open a later term after the read. That open is held to the other rules but
   not to a log read before it existed
@@ -142,10 +142,16 @@ What a seed checks:
 - A member writes at a term only once its broker's hook answered that term's
   start. The engine serves a term (`RaftShard::open_term`) only after the
   hook answers, as it does for the broker service, whose hook brings the
-  stream to the committed tail first. Each member's hook here answers a few
-  milliseconds after the start, and every publish and group read checks the
-  term it is served at against the answers
-  (`a_term_is_served_only_once_its_hook_answers`).
+  stream to the committed tail first. Each member's hook here takes the
+  service's paths, drawn from the seed: it waits for the member's earlier
+  ends of the shard to finish and sometimes for the earlier leader to see
+  its term end, takes a few milliseconds or a few seconds, and answers
+  `false` if the term ended meanwhile. Every publish and group read checks
+  the term it is served at against that start's answer, so a term started
+  twice needs its own `true` each time
+  (`a_term_is_served_only_once_its_hook_answers`,
+  `hooks_stall_on_an_earlier_end`). The run summary counts the starts that
+  stalled and the ones refused.
 - At most one member passes the leader lease check for a shard at one
   instant. A member that passes it may acknowledge a write on its own log and
   serve a read with no round. Every member is read in one step, before every
@@ -334,7 +340,7 @@ the logs answer writes the device does not hold. The seed must fail.
 ### Clock skew
 
 `FELIX_SIM_CLOCKS=bounded` (`Clocks::Bounded`) gives each member timers that
-run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1059` `timers`). The engine reads no clock except its timers, so this is all that
+run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1069` `timers`). The engine reads no clock except its timers, so this is all that
 clock skew can do to it. Without the variable the timers agree. There are no
 wall clock steps and no unbounded mode. A run whose rates are so far apart
 that the lease outlasts a follower's promise does not judge the lease check,
@@ -403,7 +409,7 @@ RUSTFLAGS="--cfg tokio_unstable" FELIX_SIM_RUNTIME_SEED_START=0 FELIX_SIM_RUNTIM
 
 Each run prints a trace hash: one number over the faults, every operation,
 every delivery, the final reads and the findings
-(`crates/testing/felix-sim/src/raft.rs:344` `trace_hash`). Two runs with the
+(`crates/testing/felix-sim/src/raft.rs:348` `trace_hash`). Two runs with the
 same hash were the same run. This test runs each seed twice and shows the
 first event that differs (`crates/testing/felix-sim/src/run.rs:9` `first_difference`):
 

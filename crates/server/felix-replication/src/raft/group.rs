@@ -2863,6 +2863,11 @@ impl Group {
     }
 
     #[cfg(test)]
+    pub(crate) fn marked_at(&self) -> u64 {
+        self.marked_at.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn watcher_looks(&self) -> u64 {
         self.leadership.looks.load(Ordering::Relaxed)
     }
@@ -3180,7 +3185,10 @@ impl Group {
             return;
         };
         let now = (self.clock)();
-        if self.started_term().is_none() || !cache.read().wants_mark(now) {
+        // The served term, not the started one: the mark is a write, and
+        // one refused before the term is served would hold the next ask
+        // back a whole retry.
+        if self.open_term().is_none() || !cache.read().wants_mark(now) {
             return;
         }
         let last = self.marked_at.load(Ordering::Relaxed);
@@ -3281,7 +3289,9 @@ impl Group {
     /// or this member does not have the shard open.
     async fn expire(&self) -> Option<Duration> {
         let cache = self.cache.as_ref()?;
-        self.started_term()?;
+        // Its deletes are writes. The task wakes again when the term is
+        // served.
+        self.open_term()?;
         let timers = self.pace.timers;
         let due = cache.read().due((self.clock)(), EXPIRE_AT_ONCE);
         if !due.is_empty() {

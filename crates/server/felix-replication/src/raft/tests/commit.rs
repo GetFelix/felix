@@ -1679,6 +1679,38 @@ async fn a_led_term_is_served_only_once_its_hook_answers() {
     cluster.stop().await;
 }
 
+/// **A cache leader asks for a watch mark only once its term is served.**
+/// The mark is a write, refused until then; one asked for and refused would
+/// hold the next ask back a whole retry.
+#[tokio::test]
+async fn a_watch_mark_waits_for_the_served_term() {
+    let (mut cluster, hosts) = hosted();
+    for told in hosts.values() {
+        told.2.send_replace(true);
+    }
+    cluster.form(CACHE).await;
+    let leader = cluster.elected(CACHE).await;
+    let runtime = cluster.runtime(&leader.broker);
+    let group = runtime.group(&shard(CACHE)).expect("group");
+    eventually(|| group.started_term()).await;
+    // A watch ended here, so the group wants a mark.
+    group.cache_watch_ended();
+    assert_eq!(group.open_term(), None);
+    assert_eq!(
+        group.marked_at(),
+        0,
+        "a mark was asked for before the term was served"
+    );
+
+    for told in hosts.values() {
+        told.2.send_replace(false);
+    }
+    eventually(|| group.open_term()).await;
+    group.cache_watch_ended();
+    eventually(|| (group.marked_at() != 0).then_some(())).await;
+    cluster.stop().await;
+}
+
 /// Only the leader reports a floor, and it is the committed log id.
 #[tokio::test]
 async fn only_the_leader_reports_its_committed_log_id() {
