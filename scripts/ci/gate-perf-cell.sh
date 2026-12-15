@@ -103,7 +103,7 @@ if [ "$rf" = standalone ]; then
   LOG_DIR=${UP_LOG_DIR:-} \
     "$(dirname "$0")/standalone-stream-trial.sh" "$bin" "$side-$cell-r$round" "$payload" "$batch" "$secs" "$row"
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "${ENGINE:-}" \
-    '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: false,
+    '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: .cluster,
       forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
       msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
       p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends,

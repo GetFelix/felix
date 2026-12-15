@@ -755,9 +755,12 @@ head.
 
 The named cell `mem-standalone-1k` ingests 1 KiB records, batch 64, into an
 in-memory stream on that same kind of broker
-(`scripts/ci/standalone-stream-trial.sh`), with one connection set and no
-cluster routing. A Raft side counts only if its log shows the stream opened as
-a memory group, and the baseline only if it shows none.
+(`scripts/ci/standalone-stream-trial.sh`). Both sides publish the same way,
+through the loadgen's cluster client or, with the gate's `cluster=off`, plain
+connections, one per publisher. A v0.7.x loadgen and a 0.8 one default to
+different modes, so the trial names the mode and fails unless the loadgen
+reports it. A Raft side counts only if its log shows the stream opened as a
+memory group, and the baseline only if it shows none.
 
 ## RF above 1
 
