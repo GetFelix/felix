@@ -4,6 +4,11 @@ name: Repeat test
 # pass count and the longest "waited" value seen. For chasing a flaky test on
 # a given ref.
 on:
+  # A dispatch needs the file on the default branch; a push to this branch
+  # runs it with the defaults below.
+  push:
+    branches: [ci/repeat-test-3863]
+    paths: [.github/workflows/repeat-test.yml]
   workflow_dispatch:
     inputs:
       refs:
@@ -42,8 +47,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: ${{ fromJSON(inputs.refs) }}
-        profile: ${{ fromJSON(inputs.profiles) }}
+        ref: ${{ fromJSON(inputs.refs || '["856a3e845c78f272a6d0a4a26556b85f8885ed39","fc3ab677c4aa88ba377d602d0ca2bbe4f4654db2"]') }}
+        profile: ${{ fromJSON(inputs.profiles || '["test","coverage"]') }}
     env:
       CARGO_TERM_COLOR: never
     steps:
@@ -63,21 +68,23 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build
+        env:
+          PKG: ${{ inputs.package || 'felix-replication' }}
         run: |
           set -euo pipefail
           git rev-parse HEAD
           if [ "${{ matrix.profile }}" = coverage ]; then
-            cargo llvm-cov --no-report --no-cfg-coverage --skip-functions --all-features -p "${{ inputs.package }}" --lib --no-run
+            cargo llvm-cov --no-report --no-cfg-coverage --skip-functions --all-features -p "${PKG}" --lib --no-run
           else
-            cargo test -p "${{ inputs.package }}" --lib --no-run
+            cargo test -p "${PKG}" --lib --no-run
           fi
 
       - name: Repeat
         env:
-          PKG: ${{ inputs.package }}
-          TEST: ${{ inputs.test }}
-          REPEATS: ${{ inputs.repeats }}
-          PATTERN: ${{ inputs.pattern }}
+          PKG: ${{ inputs.package || 'felix-replication' }}
+          TEST: ${{ inputs.test || 'raft::tests::core_stall::a_paced_leader_spreads_the_wait_and_keeps_answering' }}
+          REPEATS: ${{ inputs.repeats || '50' }}
+          PATTERN: ${{ inputs.pattern || 'longest write ([0-9.]+)(ms|s|µs)' }}
           PROFILE: ${{ matrix.profile }}
         run: |
           set -uo pipefail
