@@ -13,6 +13,11 @@
 # felix-loadgen's cache scenario (standalone-cache-trial.sh). A cache-put-* cell reports
 # the puts, a cache-get-* cell the gets; <batch> and <secs> are ignored.
 #
+# <rf> `standalone` is one standalone broker without storage serving an in-memory stream,
+# driven by the ingest scenario (standalone-stream-trial.sh). A Raft side must have served
+# the stream as a memory group and a baseline must not. CLUSTER and the queue and fanout
+# inputs do not apply: there is one broker and nothing to route to.
+#
 # A queue cell (QUEUE_TOTAL set) drains a durable stream through one consumer group
 # instead: <batch> is the poll batch, and the trial fails unless every record was acked
 # and the group was left with nothing in flight.
@@ -87,6 +92,22 @@ if [ "$rf" = cache ]; then
     '{side: $side, cell: $cell, round: $round, engine: $engine,
       msg_s: .[$op].throughput_op_s, p50_us: .[$op].latency_us.p50, p99_us: .[$op].latency_us.p99,
       n: .[$op].n, concurrency: .concurrency}' "$row" >>"$results"
+  exit 0
+fi
+
+# A standalone cell has no cluster either: one broker without storage, an in-memory stream.
+if [ "$rf" = standalone ]; then
+  [ -z "${QUEUE_TOTAL:-}${FANOUT_TOTAL:-}" ] || { echo "a standalone cell runs the ingest scenario only" >&2; exit 2; }
+  row=$(mktemp)
+  trap 'rm -f "$row"' EXIT
+  LOG_DIR=${UP_LOG_DIR:-} \
+    "$(dirname "$0")/standalone-stream-trial.sh" "$bin" "$side-$cell-r$round" "$payload" "$batch" "$secs" "$row"
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "${ENGINE:-}" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: false,
+      forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
+      msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
+      p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends,
+      failed_send_reasons: .failed_send_reasons, first_failed_send_ms: .first_failed_send_ms}' "$row" >>"$results"
   exit 0
 fi
 

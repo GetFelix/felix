@@ -753,6 +753,12 @@ them as memory groups, logged `memory_group=true` for the measured cache.
 `perf-pr.yml` runs the same trial on every pull request, merge-base against
 head.
 
+The named cell `mem-standalone-1k` ingests 1 KiB records, batch 64, into an
+in-memory stream on that same kind of broker
+(`scripts/ci/standalone-stream-trial.sh`), with one connection set and no
+cluster routing. A Raft side counts only if its log shows the stream opened as
+a memory group, and the baseline only if it shows none.
+
 ## RF above 1
 
 An in-memory stream created with a replication factor above 1 gets one copy

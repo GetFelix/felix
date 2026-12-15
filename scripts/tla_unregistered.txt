@@ -66,3 +66,10 @@ FelixRaftReformMarkerKeptThree  runs past a CI runner's six hours, no violation 
 FelixRaftCondWholeBatch  no result in a CI runner's three hours (2.0M distinct, 738k queued, run 49156029661); run it on a build box
 FelixRaftCondWholeBatchPrecondition  no result in a CI runner's three hours (3.4M distinct, 920k queued, run 49156029661); run it on a build box
 FelixRaftCondWholeBatchPreconditionThreeTerms  no result in a CI runner's three hours (4.6M distinct, 1.2M queued, run 49156029661); run it on a build box
+FelixRaftHorizon  runs past the 60 min job limit (85M distinct at depth 21, no violation, dispatch 49165144454); FelixRaftHorizonSmall is its twin with no client write
+FelixRaftHorizonClean  runs past the 60 min job limit (85M distinct at depth 20, no violation, dispatch 49165144454); FelixRaftHorizonCleanSmall is its twin with no client write
+FelixRaftHorizonMixed  runs past the 60 min job limit (56M distinct at depth 20, no violation, dispatch 49165144454); FelixRaftHorizonMixedSmall is its twin with no client write
+FelixRaftHorizonSlack  runs past the 60 min job limit (76M distinct at depth 18, no violation, dispatch 49165144454); FelixRaftHorizonSlackSmall is its twin with no client write
+FelixRaftPledgeHorizon  runs past the 60 min job limit (47M distinct at depth 17, no violation, dispatch 49175278331); FelixRaftPledgeHorizonSmall is its bounded twin
+FelixRaftHorizonLong  three terms of FelixRaftHorizon; no violation in 60 min at 172M distinct, depth 21, unfinished (dispatch 49387248722)
+FelixRaftHorizonSlackLong  pass twin of IndexOnly (K=1, three terms, one write, PassView); no violation in 60 min at 165M distinct, depth 19, unfinished (dispatch 49387248722)
