@@ -503,13 +503,18 @@ class Workflow(unittest.TestCase):
         (directory / "felix-cluster").write_text(
             '#!/bin/sh\necho "cluster up."\n'
             '[ "${FELIX_SHARD_ENGINE:-}" != raft ] || { mkdir -p "$TMPDIR/s"; echo raft > "$TMPDIR/s/engine"; }\n'
+            # A `--cache NAME` start reports the cache like the real harness, with a Raft marker.
+            'case " $* " in *" --cache "*) echo "cache perfcache: 1 shard(s), replication factor 3"\n'
+            '  [ "${FELIX_SHARD_ENGINE:-}" != raft ] || { mkdir -p "$TMPDIR/caches/perfcache"; echo raft > "$TMPDIR/caches/perfcache/engine"; };; esac\n'
             'echo \'{"tenant_id":"t","namespace":"n","client_token":"x","nodes":[{"client_addr":"127.0.0.1:1"}]}\''
             ' > "$TMPDIR/felix-cluster.json"\nexec sleep 60\n')
         (directory / "felix-loadgen").write_text(
             '#!/bin/sh\ncase "$1" in --help) echo "%s" >&2; exit 2;; esac\n'
             'echo "$@" >> "%s/args"\n'
             'echo \'LOADGEN_JSON {"acked_throughput_msg_s":1,"batch_ack_latency_us":{"p50":1,"p99":2},'
-            '"failed_sends":0,"acked_sends":100,"forwarded_sends":0}\'\n' % (help_text, directory))
+            '"failed_sends":0,"acked_sends":100,"forwarded_sends":0,"concurrency":8,'
+            '"put":{"n":1,"throughput_op_s":1,"latency_us":{"p50":1,"p99":2}},'
+            '"get":{"n":1,"throughput_op_s":1,"latency_us":{"p50":1,"p99":2}}}\'\n' % (help_text, directory))
         for f in directory.iterdir():
             f.chmod(0o755)
 
@@ -591,7 +596,11 @@ class Workflow(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             for side in ("baseline", "head"):
                 calls = (base / side / "args").read_text().splitlines()
-                self.assertTrue(calls and all("--cluster" in c for c in calls), (side, calls))
+                ingest = [c for c in calls if "--scenario cache" not in c]
+                self.assertTrue(ingest and all("--cluster" in c for c in ingest), (side, calls))
+                self.assertEqual(len(calls) - len(ingest), 1, (side, calls))
+            cells = {json.loads(l)["cell"] for l in (base / "results.jsonl").read_text().splitlines()}
+            self.assertLessEqual({"rf3-cache-put-1k", "rf3-cache-get-1k"}, cells)
 
     def test_the_plan_and_result_steps_run_with_cluster_on(self):
         values = {"inputs.engine": "raft", "inputs.baseline_ref": "v0.7.3", "inputs.seconds": "1",
