@@ -2,9 +2,9 @@
 //!
 //! Every publish is a binary batch frame.
 
-use std::sync::atomic::Ordering;
-
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use felix_wire::AckMode;
@@ -15,11 +15,26 @@ use super::writer::PublishRequest;
 use super::{AckOutcome, Publisher};
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
-use crate::telemetry::{maybe_append_publish_ts, maybe_append_publish_ts_batch};
+use crate::telemetry::maybe_append_publish_ts;
 #[cfg(feature = "telemetry")]
 use crate::timings;
 
 impl Publisher {
+    /// `payloads` with the bench send time appended to each, when this
+    /// publisher embeds it. Borrowed otherwise, so a `Client` that may send
+    /// the batch again keeps it without copying every record.
+    pub(super) fn stamped<'a>(&self, payloads: &'a [Vec<u8>]) -> Cow<'a, [Vec<u8>]> {
+        if !self.inner.bench_embed_ts {
+            return Cow::Borrowed(payloads);
+        }
+        Cow::Owned(
+            payloads
+                .iter()
+                .map(|payload| maybe_append_publish_ts(payload.clone(), true))
+                .collect(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn publish_batch_binary_inner(
         &self,
@@ -34,16 +49,7 @@ impl Publisher {
         let worker = self
             .route_by(tenant_id, namespace, stream, key, shard, width)
             .await?;
-        let payloads_with_ts;
-        let payloads = if self.inner.bench_embed_ts {
-            payloads_with_ts = payloads
-                .iter()
-                .map(|payload| maybe_append_publish_ts(payload.clone(), true))
-                .collect::<Vec<_>>();
-            &payloads_with_ts
-        } else {
-            payloads
-        };
+        let payloads = self.stamped(payloads);
         #[cfg(feature = "telemetry")]
         let sample = crate::telemetry::t_should_sample();
         #[cfg(not(feature = "telemetry"))]
@@ -53,7 +59,7 @@ impl Publisher {
         #[cfg(feature = "telemetry")]
         let start = crate::telemetry::t_now_if(sample);
         let (bytes, stats) = felix_wire::binary::encode_publish_batch_bytes_with_stats_keyed(
-            key, tenant_id, namespace, stream, payloads,
+            key, tenant_id, namespace, stream, &payloads,
         )?;
         #[cfg(not(feature = "telemetry"))]
         let _ = stats;
@@ -110,20 +116,20 @@ impl Publisher {
         tenant_id: &str,
         namespace: &str,
         stream: &str,
-        payloads: Vec<Vec<u8>>,
+        payloads: &[Vec<u8>],
         ack: AckMode,
     ) -> AckOutcome {
         if ack == AckMode::None {
             return self
                 .publish_batch_binary_inner(
-                    key, shard, width, tenant_id, namespace, stream, &payloads,
+                    key, shard, width, tenant_id, namespace, stream, payloads,
                 )
                 .await;
         }
         let worker = self
             .route_by(tenant_id, namespace, stream, key, shard, width)
             .await?;
-        let payloads = maybe_append_publish_ts_batch(payloads, self.inner.bench_embed_ts);
+        let payloads = self.stamped(payloads);
         let request_id = worker.request_counter.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "telemetry")]
         let sample = crate::telemetry::t_should_sample();
@@ -184,13 +190,13 @@ impl Publisher {
         namespace: &str,
         stream: &str,
         shard: u32,
-        payloads: Vec<Vec<u8>>,
+        payloads: &[Vec<u8>],
         ack: AckMode,
     ) -> AckOutcome {
         let worker = self
             .route_to_shard(tenant_id, namespace, stream, shard)
             .await?;
-        let payloads = maybe_append_publish_ts_batch(payloads, self.inner.bench_embed_ts);
+        let payloads = self.stamped(payloads);
         let request_id =
             (ack != AckMode::None).then(|| worker.request_counter.fetch_add(1, Ordering::Relaxed));
         let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(

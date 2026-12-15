@@ -204,7 +204,7 @@ impl Publisher {
             tenant_id,
             namespace,
             stream,
-            payloads,
+            &payloads,
             ack,
         )
         .await
@@ -245,7 +245,7 @@ impl Publisher {
         payloads: Vec<Vec<u8>>,
         ack: AckMode,
     ) -> Result<Option<u64>> {
-        self.publish_batch_binary_on_shard(tenant_id, namespace, stream, shard, payloads, ack)
+        self.publish_batch_binary_on_shard(tenant_id, namespace, stream, shard, &payloads, ack)
             .await
             .map(|acked| acked.offset)
     }
@@ -347,7 +347,7 @@ impl Publisher {
         ack: AckMode,
     ) -> Result<Option<u64>> {
         self.publish_batch_binary_acked_inner(
-            None, None, None, tenant_id, namespace, stream, payloads, ack,
+            None, None, None, tenant_id, namespace, stream, &payloads, ack,
         )
         .await
         .map(|acked| acked.offset)
@@ -713,8 +713,14 @@ impl Publisher {
         payload: Vec<u8>,
         ack: AckMode,
     ) -> AckOutcome {
-        self.publish_batch_reporting_owner(tenant_id, namespace, stream, vec![payload], ack)
-            .await
+        self.publish_batch_reporting_owner(
+            tenant_id,
+            namespace,
+            stream,
+            std::slice::from_ref(&payload),
+            ack,
+        )
+        .await
     }
 
     /// [`Self::publish_reporting_owner`] for several unkeyed payloads, which
@@ -724,13 +730,13 @@ impl Publisher {
         tenant_id: &str,
         namespace: &str,
         stream: &str,
-        payloads: Vec<Vec<u8>>,
+        payloads: &[Vec<u8>],
         ack: AckMode,
     ) -> AckOutcome {
         if ack == AckMode::None {
             return self
                 .publish_batch_binary_inner(
-                    None, None, None, tenant_id, namespace, stream, &payloads,
+                    None, None, None, tenant_id, namespace, stream, payloads,
                 )
                 .await;
         }
@@ -755,7 +761,7 @@ impl Publisher {
         key: bytes::Bytes,
         shard: u32,
         width: Option<Arc<Width>>,
-        payloads: Vec<Vec<u8>>,
+        payloads: &[Vec<u8>],
         ack: AckMode,
     ) -> AckOutcome {
         if ack == AckMode::None {
@@ -767,7 +773,7 @@ impl Publisher {
                     tenant_id,
                     namespace,
                     stream,
-                    &payloads,
+                    payloads,
                 )
                 .await;
         }
@@ -792,7 +798,7 @@ impl Publisher {
         namespace: &str,
         stream: &str,
         shard: u32,
-        payloads: Vec<Vec<u8>>,
+        payloads: &[Vec<u8>],
         ack: AckMode,
     ) -> AckOutcome {
         self.publish_batch_binary_on_shard(tenant_id, namespace, stream, shard, payloads, ack)

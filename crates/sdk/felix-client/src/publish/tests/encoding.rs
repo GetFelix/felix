@@ -106,3 +106,15 @@ async fn publish_batch_binary_appends_bench_ts_when_enabled() -> Result<()> {
     publisher.finish().await.expect("finish");
     Ok(())
 }
+
+/// A `Client` keeps a batch it may have to send again, so the publisher
+/// encodes from the caller's records instead of taking or copying them (#3857).
+#[tokio::test]
+async fn a_batch_is_encoded_from_the_callers_records() {
+    let publisher = super::make_publisher(PublishSharding::RoundRobin, 1);
+    let payloads = vec![vec![1u8; 1024]; 64];
+    match publisher.stamped(&payloads) {
+        std::borrow::Cow::Borrowed(borrowed) => assert!(std::ptr::eq(borrowed, &payloads[..])),
+        std::borrow::Cow::Owned(_) => panic!("records were copied without a bench timestamp"),
+    }
+}
