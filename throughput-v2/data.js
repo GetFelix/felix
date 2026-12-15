@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797309004531,
+  "lastUpdate": 1797310576946,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86320,6 +86320,58 @@ window.BENCHMARK_DATA = {
             "range": "34466.54",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1770945.44\nmean: 1782120.68\nstdev: 34466.54\ncv: 1.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bcb742efcc38cea061fec8ff9a203bc7aa9d9bfd",
+          "message": "formal: pledged votes and horizon voting, design and models (#3825) (#3839)\n\n* tla: model pledged votes and horizon voting (#3825)\n\nFelixRaftPledge, FelixRaftHorizon and FelixRaftPledgeHorizon, with a\nconfiguration that drops each rule and witnesses for the paths the design\nrelies on. The design doc states the rules the models check, including four\nplaces where the first draft was unsafe: grants from a pledge with a refresh\nin flight, the ballot and journal tie on restart, clean stops that void the\nonly record of a vote, and leaving horizon mode before the log reaches H.\nFelixRaftHorizonLong is unregistered until it is measured.\n\n* tla: assign every history flag in pledge and horizon actions (#3825)\n\nx' = x \\/ e parses as (x' = x) \\/ e, so a step where e held left x\nunassigned and TLC stopped on it. FelixRaftPledgeHorizonReach commits the\nfirst leader's blank entry instead of a client write, so its search ends.\n\n* tla: GrantDurable compares the stored vote in openraft's order (#3825)\n\nA candidate that takes the append of the leader of its own term stores\nthat leader's committed vote over its self-vote. The committed vote still\nblocks every other grant in the term, so the invariant now asks that the\nstored vote be at least each vote given.\n\n* tla: one-write twins for the horizon pass configs; weights (#3825)\n\nFelixRaftHorizon, Slack, Mixed and Clean ran past the 60 min job limit\nwith no violation (56M to 85M distinct), and FelixRaftPledgeHorizonReach\nfound no trace by then. They move to tla_unregistered.txt; one-write\ntwins take their place. Weights from dispatch 49165144454.\n\n* tla: FromPending drops the durable rule alone; unregister long pass configs (#3825)\n\nWith the settled check on, a grant could never read an unsynced pledge,\nso FelixRaftPledgeFromPending dropped nothing. Without PledgeNeedsDurable\nthe grant now reads the newest written pledge. FelixRaftPledge, Literal\nand SkipSave pass in 17, 18 and 39 min and FelixRaftPledgeHorizon runs\npast the hour (dispatch 49175278331), so they leave the registered set.\n\n* tla: views for the horizon pass configs; trial scopes (#3825)\n\n* tla: horizon twins without a client write; pledge-horizon trial scopes (#3825)\n\n* tla: pledge-horizon boot start, last-term designations, heard in the view; register the recovery witness (#3825)\n\n* tla: register the bounded horizon and pledge-horizon twins and the pledge pass configs (#3825)\n\n* tla: a pass twin for the slack-horizon mutant's scope\n\n* formal: record the horizon configs' real results, add the slack-long pass twin, say what CI checks",
+          "timestamp": "2026-12-15T04:49:01Z",
+          "tree_id": "0d10bc95b580a0234e1a90564a5777cbd9b36f2a",
+          "url": "https://github.com/GetFelix/felix/commit/bcb742efcc38cea061fec8ff9a203bc7aa9d9bfd"
+        },
+        "date": 1797310575819,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 359814.48,
+            "range": "15872.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 359814.48\nmean: 363058.78\nstdev: 15872.11\ncv: 4.37%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 359814.48,
+            "range": "15872.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 359814.48\nmean: 363058.78\nstdev: 15872.11\ncv: 4.37%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84589.1,
+            "range": "684.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84589.10\nmean: 84802.14\nstdev: 684.45\ncv: 0.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 845890.99,
+            "range": "6844.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 845890.99\nmean: 848021.43\nstdev: 6844.53\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
