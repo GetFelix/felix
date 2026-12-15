@@ -228,6 +228,15 @@ record (version `2` above) and replay keeps it. A record of version `1` is its
 own offset's version. A cache on a broker without a disk numbers its writes in
 its memory group and offsets the number by the time the group opened.
 
+On a Raft cache shard a version is the offset of the write in the group's
+log. Once the fleet finalizes `raft_cache_batch_entries`, writes that queue
+while the leader appends go together as one entry, and write `p` of an entry
+takes the entry's base offset plus `p`. A refused write takes its offset too:
+the log gives offsets when the entry is appended, and apply decides later.
+Each write still gets its own answer, its own version, refusal or sum, read
+from what apply recorded for its request id. Versions stay unique and
+growing, and a client must not read anything into the gaps.
+
 **The check and the write are one step.** The condition is checked where the
 write is staged, under the shard lock that claims its offset. That alone is not
 enough: the index only learns of a write after its fsync, so a put staged and
@@ -361,7 +370,9 @@ that resume land exactly where the old watch left off.
 place of the shard's. Every member that knows its leader serves watches,
 follower or leader, from the changes its applied entries make, so a watch
 needs no commit gate and survives a change of leader. The live edge is one
-past the last applied entry, and offsets are entry indexes. Three things
+past the last write applied. Offsets are the writes' versions, so a batch
+of writes in one entry gives several changes, and a refused write's offset
+gives none. Three things
 differ. The edge is the serving member's own, so a watch on a follower that
 is behind can start from a value older than the leader's latest; the newer
 one follows as a change. The group keeps change history only in each

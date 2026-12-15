@@ -183,6 +183,56 @@ async fn an_install_ends_watches_as_lagged_past_the_old_edge() {
     assert_eq!(recorder.offsets(), vec![1, 2, 3, 10]);
 }
 
+/// **Installing a snapshot of a log that holds a batch of writes resumes at
+/// the end its data carries**, not one past its entry's index: the watch
+/// is reset at the old edge, the state is applied through the end, and the
+/// next entry takes the offset after the batch.
+#[tokio::test]
+async fn an_install_of_a_snapshot_past_a_batch_resumes_at_its_end() {
+    use super::super::super::cache::CacheState;
+    use super::super::super::machine::SnapshotData;
+    use openraft::storage::RaftStateMachine;
+    use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf};
+    let dir = tempdir().expect("dir");
+    let recorder = Recorder::new();
+    let (mut machine, cache) = watched_machine(dir.path(), &recorder).await;
+    machine
+        .apply(entries(1, 2, |index| keyed(index, 2)))
+        .await
+        .expect("apply");
+    // The sender's third entry held three writes, at offsets 3 to 5.
+    let mut sent = CacheState::default();
+    for offset in 3..=5 {
+        sent.apply(offset, offset * 10, &keyed(offset, 3));
+    }
+    let data = sent.cut().snapshot(Some(6));
+    assert_eq!(
+        super::super::super::cache::cache_snapshot_end(&data).map(|carried| carried.end),
+        Some(6)
+    );
+    let meta = SnapshotMetaOf::<ShardTypes> {
+        last_log_id: Some(LogIdOf::<ShardTypes>::new(1.into(), 3)),
+        last_membership: Default::default(),
+    };
+    let snapshot = SnapshotData {
+        bytes: data,
+        restored: Some(Box::new(sent)),
+    };
+    machine
+        .install_snapshot(&meta, snapshot)
+        .await
+        .expect("install");
+    assert_eq!(*recorder.resets.lock(), vec![3]);
+    assert_eq!(cache.read().applied(), 5);
+
+    machine
+        .apply(entries(4, 4, |_| keyed(40, 3)))
+        .await
+        .expect("apply");
+    assert_eq!(recorder.offsets(), vec![1, 2, 6]);
+    assert_eq!(cache.read().applied(), 6);
+}
+
 /// **The join is at the applied edge, not the commit index.** A write
 /// committed but not yet applied when the watch joins is in no value the
 /// join hands out, so its change must arrive at or past the edge; with the

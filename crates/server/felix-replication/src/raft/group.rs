@@ -154,8 +154,12 @@ pub(crate) struct Group {
     rule_gate: Option<machine::CarryOffsets>,
     /// Whether the fleet finalized `raft_batch_entries`, which lets this
     /// member, leading a stream shard, propose a publish as one entry. Read
-    /// per publish; apply never reads it.
+    /// per write; apply never reads it.
     batch_gate: Option<machine::CarryOffsets>,
+    /// Whether the fleet finalized `raft_cache_batch_entries`, which lets
+    /// this member, leading a cache shard, propose the writes drained
+    /// together as one entry. Read per write; apply never reads it.
+    cache_batch_gate: Option<machine::CarryOffsets>,
     /// The term this member last proposed the marker in, and when.
     rule_offered: parking_lot::Mutex<Option<(u64, u64)>>,
     #[cfg(test)]
@@ -769,6 +773,9 @@ pub(crate) struct Host {
     /// See [`super::GroupRuntime::propose_batch_entries_when`]. `None` never
     /// proposes them.
     pub(crate) batch_entries: Option<machine::CarryOffsets>,
+    /// See [`super::GroupRuntime::propose_cache_batch_entries_when`]. `None`
+    /// never packs cache writes.
+    pub(crate) cache_batch_entries: Option<machine::CarryOffsets>,
     /// The group thread its tasks run on. `None` runs them on the runtime
     /// the group is opened on.
     pub(crate) thread: Option<Placed>,
@@ -826,6 +833,7 @@ impl Group {
             stands_after,
             carry_offsets,
             batch_entries,
+            cache_batch_entries,
             thread,
         } = host;
         // Leader restore makes a member lead without an election, which a
@@ -1023,6 +1031,7 @@ impl Group {
             clock,
             rule_gate,
             batch_gate: batch_entries,
+            cache_batch_gate: cache_batch_entries,
             rule_offered: parking_lot::Mutex::default(),
             #[cfg(test)]
             gate: Arc::default(),
@@ -2169,7 +2178,7 @@ impl Group {
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
         #[cfg(any(test, feature = "testing"))]
         self.proposed.fetch_add(1, Ordering::Relaxed);
-        let whole = self.batch_gate.as_ref().is_some_and(|gate| gate());
+        let whole = self.batch_entries();
         let split = match self.cache {
             Some(_) => Err(propose::not_a_stream()),
             None => propose::split(batch, whole).map(|(proposal, mut waiting)| {
@@ -2911,6 +2920,18 @@ impl Group {
         })
     }
 
+    /// Whether this member may propose several records as one entry: see
+    /// [`Self::batch_gate`].
+    fn batch_entries(&self) -> bool {
+        self.batch_gate.as_ref().is_some_and(|gate| gate())
+    }
+
+    /// Whether this member may propose several cache writes as one entry:
+    /// see [`Self::cache_batch_gate`].
+    fn cache_batch_entries(&self) -> bool {
+        self.cache_batch_gate.as_ref().is_some_and(|gate| gate())
+    }
+
     fn cache_group(&self) -> Result<&Cache, CommitError> {
         self.cache.as_ref().ok_or(CommitError::LeadershipLost {
             what: "cache request",
@@ -2926,12 +2947,22 @@ impl Group {
         timeout: Duration,
     ) -> Result<(), CommitError> {
         self.cache_group()?;
-        let queued = self.queue(propose::split_cache(writes)).await;
-        // `told` keeps a refusal made before the append distinct, so the
-        // caller can answer it as safe to send again.
-        let written = queued.map_err(propose::Unacknowledged::told)?;
-        // The state machine folds an entry in before it publishes it.
-        self.await_commit(written, timeout).await
+        let queued = self.queue(propose::split_cache(writes, self.cache_batch_entries()));
+        let committed = async {
+            // `told` keeps a refusal made before the append distinct, so the
+            // caller can answer it as safe to send again.
+            let written = queued.await.map_err(propose::Unacknowledged::told)?;
+            // The state machine folds an entry in before it publishes it.
+            self.await_commit(written, timeout).await
+        };
+        // A packed write is answered at its apply, inside `queue`, which
+        // never comes without a majority: the deadline covers that wait too.
+        tokio::time::timeout(timeout, committed)
+            .await
+            .unwrap_or(Err(CommitError::TimedOut {
+                what: "batch",
+                timeout,
+            }))
     }
 
     /// Commit `command` and return what it answered when it was first
@@ -3050,8 +3081,8 @@ impl Group {
         // reads the file nor waits behind a replay.
         if self
             .snapshots
-            .covers()
-            .is_some_and(|id| id.index >= Index::new(from))
+            .covered_end()
+            .is_some_and(|(_, end)| end > from)
         {
             return None;
         }
@@ -3202,7 +3233,7 @@ impl Group {
         }];
         // Queued by the call; nothing waits on it. A mark that does not
         // commit is asked for again.
-        drop(self.queue(propose::split_cache(mark)));
+        drop(self.queue(propose::split_cache(mark, self.cache_batch_entries())));
     }
 
     /// Free the changes a cache group kept for watches once its window has
@@ -3998,8 +4029,7 @@ enum Known {
 }
 
 /// The snapshot store of a group of `kind` in `dir`. A purge through the
-/// snapshot's entry keeps the offset after it, which only a stream
-/// snapshot carries.
+/// snapshot's entry keeps the offset after it, which the snapshot carries.
 pub(crate) fn snapshot_store(
     dir: &std::path::Path,
     kind: ShardKind,
@@ -4009,6 +4039,6 @@ pub(crate) fn snapshot_store(
             dir,
             super::stream_snapshot::StreamSnapshot::next_offset_of,
         ),
-        ShardKind::Cache => SnapshotStore::open(dir),
+        ShardKind::Cache => SnapshotStore::open_reading_ends(dir, super::cache::cache_snapshot_end),
     }
 }

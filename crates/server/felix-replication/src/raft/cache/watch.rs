@@ -1,10 +1,12 @@
 //! Cache watches on a cache shard's group: every member tells the broker's
-//! watch hub of each change its applied entries make, in index order.
+//! watch hub of each change its applied entries make, in offset order.
 //!
 //! An entry is committed before it is applied, so a member hands out only
 //! committed changes, on the leader and on a follower alike, and a watch
 //! keeps going when the group's leader changes. A change's offset is its
-//! entry's index, which is also the version a put writes.
+//! write's, which is also the version a put writes. An entry can hold
+//! several writes and a refused write still takes an offset, so a watch
+//! sees offsets with holes in them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,7 +74,7 @@ impl CacheWatch {
 
     /// Report `change`, and say whether a watch of this shard was there to
     /// take it. Called with the state's write lock still held, so a watch
-    /// that reads the applied index under that lock sees every change below
+    /// that reads the applied offset under that lock sees every change below
     /// it in the state and every change at or above it on its queue.
     pub(crate) fn report(&self, change: &Change) -> bool {
         let taken = self.observer.cache_changed(CacheChange {
@@ -92,7 +94,7 @@ impl CacheWatch {
     }
 
     /// The state was replaced by a snapshot: end every watch as lagged at
-    /// `at`, the first index whose change it was not told of. Re-watching
+    /// `at`, the first offset whose change it was not told of. Re-watching
     /// from there reads the new state.
     pub(crate) fn reset(&self, at: u64) {
         let shard = &self.shard;

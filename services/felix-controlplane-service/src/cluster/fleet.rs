@@ -250,7 +250,7 @@ pub(crate) const ELECTION_METADATA_LEVEL_READY: bool = true;
 /// operator's: it grows every record by its publisher's id and keeps
 /// principal ids in the log, an opt-in a lone broker also leaves off unless
 /// `FELIX_RECORD_PUBLISHERS` asks for it.
-pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 25] = [
+pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 26] = [
     felix_common::fleet::GENERATION_START,
     felix_common::fleet::MAJORITY_ACK,
     felix_common::fleet::LEASE_FREE_READS,
@@ -276,6 +276,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 25] = [
     felix_common::fleet::RAFT_SNAPSHOT_OFFSETS,
     felix_common::fleet::RAFT_REFORM_OFFSETS,
     felix_common::fleet::RAFT_BATCH_ENTRIES,
+    felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES,
 ];
 
 /// The [`NEW_CLUSTER`] features a cluster that is not new leaves to its

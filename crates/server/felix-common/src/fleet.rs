@@ -93,10 +93,11 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_SNAPSHOT_OFFSETS,
     RAFT_REFORM_OFFSETS,
     RAFT_BATCH_ENTRIES,
+    RAFT_CACHE_BATCH_ENTRIES,
 ];
 
 /// What every 0.8 broker reports and uses from the start: every feature in
-/// [`IMPLEMENTED`] but three. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
+/// [`IMPLEMENTED`] but four. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
 /// a version. [`RAFT_WRITTEN_COMMIT`] relaxes durability, so it is on from
 /// the start only in a new cluster: one restored from a backup, or whose
 /// brokers served before, keeps fsyncing on every Raft commit until an
@@ -104,10 +105,10 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
 /// control plane plans re-forms in offsets, so a broker waits for the
 /// control plane's word: it finalizes the feature after
 /// [`RAFT_REFORM_OFFSETS`], once every control-plane member is at metadata
-/// level 63. There is no upgrade from 0.7, so no member of a 0.8
-/// fleet can lack one: the control plane refuses a broker that does not
-/// report them all, and a broker's [`FleetGate`] has them on before any
-/// registration. A feature added after 0.8 goes in [`IMPLEMENTED`] only, and
+/// level 63. [`RAFT_CACHE_BATCH_ENTRIES`] waits for [`RAFT_BATCH_ENTRIES`].
+/// There is no upgrade from 0.7, so no member of a 0.8 fleet can lack one:
+/// the control plane refuses a broker that does not report them all, and a
+/// broker's [`FleetGate`] has them on before any registration. A feature added after 0.8 goes in [`IMPLEMENTED`] only, and
 /// waits for the fleet as before.
 pub const BASELINE: &[FleetFeature] = &[
     GENERATION_START,
@@ -405,6 +406,16 @@ pub const RAFT_REFORM_OFFSETS: FleetFeature = FleetFeature::new("raft_reform_off
 /// fleet has finalized (`docs/raft-batch-entries-design.md`).
 pub const RAFT_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_batch_entries");
 
+/// A Raft cache shard's leader puts the writes that queue while it appends
+/// into one entry. The entry is the batch kind [`RAFT_BATCH_ENTRIES`] adds,
+/// but with cache writes inside, which a build that has only that feature
+/// refuses, so it waits for the whole fleet and for [`RAFT_BATCH_ENTRIES`].
+/// A cache snapshot whose log holds such an entry is written in a layout a
+/// build before it refuses. Until it is finalized each cache write is an
+/// entry of its own. Every build that reports it applies packed entries,
+/// whatever its fleet has finalized (`docs/raft-batch-entries-design.md`).
+pub const RAFT_CACHE_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_cache_batch_entries");
+
 /// The most features one gate tracks. A report longer than this is cut, which
 /// only ever leaves features off.
 pub const MAX_FEATURES: usize = 64;
@@ -475,6 +486,12 @@ pub fn prerequisites(feature: &str) -> &'static [FleetFeature] {
         &[ATOMIC_COMMIT]
     } else if feature == RAFT_BATCH_ENTRIES.name() {
         &[RAFT_SNAPSHOT_OFFSETS, RAFT_REFORM_OFFSETS]
+    } else if feature == RAFT_CACHE_BATCH_ENTRIES.name() {
+        &[
+            RAFT_SNAPSHOT_OFFSETS,
+            RAFT_REFORM_OFFSETS,
+            RAFT_BATCH_ENTRIES,
+        ]
     } else if feature == SHARD_RAFT.name() {
         &[GENERATION_START]
     } else if feature == LEASE_FREE_READS.name() || feature == FENCED_CACHES.name() {

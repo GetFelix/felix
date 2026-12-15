@@ -70,6 +70,7 @@ mod withhold;
 mod write_hold;
 mod written;
 
+pub use cache::cache_snapshot_end;
 pub use deliver::{IdempotentPublish, RaftReads};
 #[cfg(any(test, feature = "testing"))]
 pub use draws::{TimerSeed, seed_timers};

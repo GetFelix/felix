@@ -241,6 +241,7 @@ fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_written_co
         vec![
             PUBLISHER_PRINCIPAL.name(),
             RAFT_BATCH_ENTRIES.name(),
+            RAFT_CACHE_BATCH_ENTRIES.name(),
             RAFT_WRITTEN_COMMIT.name()
         ],
     );
@@ -352,6 +353,8 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         // Off, a leader proposes a publish as an entry per record, which
         // every build applies.
         "raft_batch_entries" => Off::FailsClosed,
+        // Off, a leader writes each cache write as an entry of its own.
+        "raft_cache_batch_entries" => Off::FailsClosed,
         // Read by the control plane, which refuses an abandon until it is
         // finalized.
         "raft_abandon"
@@ -391,6 +394,21 @@ fn raft_batch_entries_need_offsets_in_snapshots_and_reforms() {
     );
     assert!(IMPLEMENTED.contains(&RAFT_BATCH_ENTRIES));
     assert!(!BASELINE.contains(&RAFT_BATCH_ENTRIES));
+}
+
+/// A leader packs cache writes only once batch entries are finalized.
+#[test]
+fn raft_cache_batch_entries_need_batch_entries() {
+    assert_eq!(
+        prerequisites(RAFT_CACHE_BATCH_ENTRIES.name()),
+        [
+            RAFT_SNAPSHOT_OFFSETS,
+            RAFT_REFORM_OFFSETS,
+            RAFT_BATCH_ENTRIES
+        ]
+    );
+    assert!(IMPLEMENTED.contains(&RAFT_CACHE_BATCH_ENTRIES));
+    assert!(!BASELINE.contains(&RAFT_CACHE_BATCH_ENTRIES));
 }
 
 /// Purging a Raft stream shard waits for head trims on both engines.

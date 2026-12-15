@@ -52,6 +52,29 @@ per record, and a conditional or idempotent one of several is refused with
 nothing written. A log or snapshot that holds a piece does not open (see
 "Logs that hold pieces"). `FelixRaftCond` stays, without its piece
 configurations (see "The TLA models").
+Step 9 is built: once the fleet finalizes `raft_cache_batch_entries` (which
+needs `raft_batch_entries`) the cache writes a shard's leader drains
+together go as one entry, and write `p` takes the entry's base offset plus
+`p`, applied or refused. Cache shards never took the offset-rule marker, so
+their versions were still entry indexes until this step. A blank or
+membership entry in a cache log takes one offset, as it always did, so logs
+and snapshots from before the step read the same. A cache snapshot whose
+end is not one past its index carries the end (snapshot version 3).
+`FelixRaftCache` models entries of several writes (`VersionNamesItsWrite`,
+`AppliesWholeEntries`). It does not model the split between an entry's index
+and its offset, so the rule that a snapshot carries its end only when it is
+not index + 1 is checked by the code's tests alone.
+
+Cache packing has its own fleet feature because a build with step 7 but not
+step 9 can already finalize `raft_batch_entries`, and it refuses a packed
+cache entry, which would hold its copies at that entry and lose the shard's
+quorum. A broker reports `raft_cache_batch_entries` only if it applies
+packed cache entries. Every new cluster finalizes it right after
+`raft_batch_entries`; a stream shard's batching stays on the older feature.
+Until it is finalized each cache write is an entry. Once it is finalized, no
+broker may be downgraded to a build that does not report it. A cache
+snapshot is written as version 3 only when the log holds such an entry, so
+it follows from the feature and no other path reads it.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -563,14 +586,21 @@ now. Acknowledged offsets in them are stream offsets and do not change. The
 group record's `skipped_before` keeps counting retention holes and stops
 counting blanks.
 
-**Cache shards.** A cache proposal becomes one entry with one record per
-write, and a write's version is `base_offset + position`. Every write takes
+**Cache shards.** Once `raft_cache_batch_entries` is finalized, the writes
+a leader drains together become one entry with one record per write, and a
+write's version is `base_offset + position`. A packed entry carries no
+written token. After a leader change its writes answer NOT_LEADING or
+ELECTING ("may still be written") even if the entry later commits, and a
+retry is deduplicated by request id. A packed write is answered at its
+apply, so its timeout covers the whole wait: a leader without a majority
+that is never deposed answers it timed out. Until then each write is an entry. Every write takes
 its offset whether it applies or is refused, because the offset is set at
 the append and apply decides later (decided). A watch already treats its offsets as
 sparse (`docs/protocol.md`, cache watches), so a refused write looks like any
-other change it does not match. Blanks and membership no longer take
-versions. The first step keeps one write per entry, so the switch and the
-batching land separately.
+other change it does not match. A blank or membership entry still takes one
+offset: cache shards never take the offset-rule marker, so offset and index
+agree in every log written before batching, and a snapshot carries its end
+only once they differ. A blank's offset is a gap like a refused write's.
 
 ## The TLA models
 
@@ -586,7 +616,7 @@ Each code PR changes its models in the same PR. Step 1's changes to
 | `FelixRaftIdempotent` | Dedupe per batch, not per piece |
 | `FelixRaftReform` | The floor is an offset; the epoch starts at a first index and a first offset, each the maximum of its own bounds; entries hold several records; relaxed fsync, so a power cut takes an entry counted before its fsync; `raft-reserved` in offsets |
 | `FelixRaftPlacement` | `OffsetNeverReused` restated in offsets |
-| `FelixRaftCache` | Version is the write's offset; `FloorCountsBlank` goes |
+| `FelixRaftCache` | Version is the write's offset; a blank takes one offset; entries hold several writes |
 | `FelixRaftGroups`, `FelixHeadTrim`, `FelixRaftStreamPurge` | Trim floor in offsets, purge in indexes, and a purge never removes a batch at or above the floor |
 | `FelixRaftReads`, `FelixRaftWritten` | Read bound and written answer in offsets |
 | `FelixRaftRestore` | A restore point is a frame end |
@@ -620,8 +650,10 @@ The invariants, restated:
 Offsets are still `u64`. Within an epoch, consecutive records have
 consecutive offsets across batches, and a consumer never sees a gap left by
 an internal entry. A Kafka consumer sees dense offsets as Kafka itself gives.
-Publish answers keep their fields. Cache versions get denser, and clients
-already treat them as opaque.
+Publish answers keep their fields. Cache versions are still unique and
+growing, and clients already treat them as opaque. What changes is that
+several writes can share one entry, so a version is the entry's base offset
+plus the write's place, not the entry's index.
 
 The one wire addition is the skip reason. It is part of the 0.8 baseline
 feature set (#3362), not a negotiated feature: 0.8 starts fresh with no 0.7
@@ -740,8 +772,10 @@ its index, so index bounds still cover offsets.
    frame kind with it, and the piece configurations of `FelixRaftCond`,
    `FelixRaftBatch` and `FelixRaftIdempotent`. A log that holds a piece is
    refused (see "Logs that hold pieces").
-9. **Cache shards batch writes per entry.** Versions are already offsets
-   from step 4.
+9. **Cache shards batch writes per entry.** Built, behind
+   `raft_cache_batch_entries`. Cache shards never took
+   the offset-rule marker, so this step is where their versions stop being
+   entry indexes.
 10. **Docs and status**: `docs/durable-storage.md`, `docs/per-shard-raft.md`
    and the docs-site status tables.
 

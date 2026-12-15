@@ -300,6 +300,10 @@ pub(crate) struct Unstamped {
     pub(crate) ttl: u64,
 }
 
+/// The most a cache write's encoding adds to its key and value, and its
+/// record header in a batch entry.
+const CACHE_WRITE_OVERHEAD: usize = 48 + FRAME_RECORD_HEADER_LEN as usize;
+
 impl Unstamped {
     /// At least what the encoded entry holds of the client's bytes.
     fn bytes(&self) -> usize {
@@ -310,6 +314,11 @@ impl Unstamped {
             | CacheCommand::Add { key, .. } => key.len(),
             CacheCommand::Retire { .. } | CacheCommand::Watched => 0,
         }
+    }
+
+    /// At most what the write takes in a batch entry.
+    fn packed_bytes(&self) -> usize {
+        self.bytes() + CACHE_WRITE_OVERHEAD
     }
 
     fn encode(self, at: u64) -> Bytes {
@@ -420,6 +429,9 @@ pub(crate) struct Proposal {
     bytes: usize,
     /// The records the commands hold: a batch entry holds several.
     records: usize,
+    /// A cache shard's writes that go in one entry with the rest of their
+    /// drain ([`split_cache`]).
+    one_entry: bool,
     /// Where openraft applied the batch, or why it did not.
     answer: oneshot::Sender<Result<Span, Unacknowledged>>,
 }
@@ -663,9 +675,25 @@ pub(crate) fn split_marker(term: u64) -> Result<(Proposal, Waiting), CommitError
     )
 }
 
-/// The same for a cache shard's writes. Each is one entry, and the batch
-/// is acknowledged once written: its caller waits for the commit.
-pub(crate) fn split_cache(writes: Vec<Unstamped>) -> Result<(Proposal, Waiting), CommitError> {
+/// The same for a cache shard's writes, whose caller waits for the commit.
+///
+/// With `one_entry`, which only a leader whose fleet finalized
+/// `raft_cache_batch_entries` passes, the writes share one entry with every
+/// other such write drained with them ([`pack_cache`]), so they are
+/// answered when that entry is applied. Without it each write is an entry
+/// and the batch is acknowledged once written. A batch past what one
+/// entry may hold is refused before it takes an index.
+pub(crate) fn split_cache(
+    writes: Vec<Unstamped>,
+    one_entry: bool,
+) -> Result<(Proposal, Waiting), CommitError> {
+    let bytes = writes.iter().map(Unstamped::packed_bytes).sum();
+    if one_entry && writes.len() > 1 && bytes > wire::MAX_RECORD_BYTES {
+        return Err(CommitError::TooLarge {
+            bytes,
+            max: wire::MAX_RECORD_BYTES,
+        });
+    }
     let commands = writes
         .iter()
         .map(|_| Command {
@@ -683,7 +711,44 @@ pub(crate) fn split_cache(writes: Vec<Unstamped>) -> Result<(Proposal, Waiting),
             written: None,
         })
         .collect();
-    queued(commands, writes, None, 0, AckAt::Written)
+    let (mut proposal, mut waiting) = queued(commands, writes, None, bytes, AckAt::Written)?;
+    if one_entry {
+        proposal.one_entry = true;
+        waiting.records = 1;
+        // A packed entry carries no token, so the answer comes at the
+        // apply, which the caller waits for anyway.
+        waiting.heard = Heard::Applied;
+    }
+    Ok((proposal, waiting))
+}
+
+/// A cache shard's stamped writes as one entry: the writes packed in a
+/// frame's record layout, each with its own stamp. Write `p` takes the
+/// entry's base offset plus `p`, applied or refused. Their tokens go: the
+/// writes are answered at the apply.
+fn pack_cache(commands: Vec<Command>) -> Command {
+    let bytes = commands.iter().map(|command| command.payload.len()).sum();
+    let mut packed = PackedRecords::with_capacity(commands.len(), bytes);
+    for command in &commands {
+        packed.push(command.timestamp_micros, &command.payload, None, None);
+    }
+    let (count, payload) = packed.finish();
+    Command {
+        offset_rule: false,
+        packed: count,
+        timestamp_micros: commands
+            .first()
+            .map_or(0, |command| command.timestamp_micros),
+        payload,
+        producer: None,
+        expected: None,
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: None,
+    }
 }
 
 fn queued(
@@ -729,6 +794,7 @@ fn queued(
             term,
             bytes,
             records,
+            one_entry: false,
             answer,
         },
         Waiting {
@@ -768,6 +834,27 @@ pub(super) struct Drain {
     pub(super) expected: Option<u64>,
     /// The batches' payload bytes.
     pub(super) bytes: usize,
+    /// Set when the call is cache writes that go as one entry.
+    pub(super) one_entry: bool,
+}
+
+/// A drain's call as the publish task carries it to the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Plain,
+    /// [`Drain::expected`].
+    Conditional(u64),
+    /// [`Drain::one_entry`].
+    OneEntry,
+}
+
+impl Call {
+    fn expected(self) -> Option<u64> {
+        match self {
+            Self::Conditional(expected) => Some(expected),
+            Self::Plain | Self::OneEntry => None,
+        }
+    }
 }
 
 /// Take `first` and what is queued behind it, up to [`DRAIN_BYTES`] and
@@ -778,13 +865,15 @@ pub(super) struct Drain {
 /// A conditional batch is drained alone. Its precondition covers the whole
 /// call: behind other batches it would be checked before their entries and
 /// land past its offset, and ahead of them a mismatch would refuse them too.
+/// Cache writes that go as one entry are drained only with each other.
 pub(super) fn drain(
     first: Proposal,
     queue: &mut mpsc::UnboundedReceiver<Proposal>,
-    held: &mut Option<Proposal>,
+    held: &mut Option<Box<Proposal>>,
 ) -> Drain {
     let expected = first.expected();
     let term = first.term;
+    let one_entry = first.one_entry;
     let mut bytes = first.bytes;
     let mut records = first.records;
     let mut commands = first.commands;
@@ -795,10 +884,12 @@ pub(super) fn drain(
     {
         if next.expected().is_some()
             || next.term != term
+            || next.one_entry != one_entry
             || bytes + next.bytes > DRAIN_BYTES
             || records + next.records > DRAIN_RECORDS
         {
-            *held = Some(next);
+            // Boxed: the publish task keeps it across every wait.
+            *held = Some(Box::new(next));
             break;
         }
         bytes += next.bytes;
@@ -814,6 +905,7 @@ pub(super) fn drain(
         answers,
         expected,
         bytes,
+        one_entry,
     }
 }
 
@@ -838,10 +930,10 @@ pub(crate) async fn run(
     mut stamper: Option<Stamper>,
     mut log: Box<ProposeLog>,
 ) {
-    let mut held = None;
+    let mut held: Option<Box<Proposal>> = None;
     loop {
         let first = match held.take() {
-            Some(first) => first,
+            Some(first) => *first,
             None => tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
@@ -858,7 +950,14 @@ pub(crate) async fn run(
             answers,
             expected,
             bytes,
+            one_entry,
         } = drain(first, &mut queue, &mut held);
+        // One word across the waits below, which every group's task keeps.
+        let call = match (expected, one_entry) {
+            (Some(expected), _) => Call::Conditional(expected),
+            (None, true) => Call::OneEntry,
+            (None, false) => Call::Plain,
+        };
         felix_storage::hops::mark(felix_storage::hops::Stage::Dequeued);
         // Every entry of a cache shard is a stamped command, and a stream's
         // are raw records. A mix would stamp the wrong entries and append
@@ -942,7 +1041,7 @@ pub(crate) async fn run(
         {
             return;
         }
-        if expected.is_some()
+        if matches!(call, Call::Conditional(_))
             && until_stopped(Box::pin(log.caught_up(&raft, lease.length)), &stop)
                 .await
                 .is_none()
@@ -950,7 +1049,13 @@ pub(crate) async fn run(
             return;
         }
         calls.fetch_add(1, Ordering::Relaxed);
-        let responders = respond(answers, term.is_some());
+        // Packed after the stamps, which each write keeps.
+        let responders = if call == Call::OneEntry && commands.len() > 1 {
+            commands = vec![pack_cache(commands)];
+            respond_shared(answers, term.is_some())
+        } else {
+            respond(answers, term.is_some())
+        };
         // A write cut short by `stop` drops its responders, which answer
         // their batches as stopped.
         let Some(sent) = until_stopped(
@@ -959,7 +1064,7 @@ pub(crate) async fn run(
                 commands,
                 responders,
                 term,
-                expected.map(|expected| (expected, &log.store)),
+                call.expected().map(|expected| (expected, &log.store)),
             )),
             &stop,
         )
@@ -1216,6 +1321,23 @@ pub(super) fn respond(
     responders
 }
 
+/// The one responder of a call that went as one entry: its answer is every
+/// batch's.
+fn respond_shared(
+    answers: Vec<(usize, oneshot::Sender<Result<Span, Unacknowledged>>)>,
+    bound: bool,
+) -> Vec<Respond<ClientWriteResult<ShardTypes>>> {
+    vec![Respond {
+        tally: Tallied::Shared {
+            bound,
+            to: answers.into_iter().map(|(_, to)| to).collect(),
+        },
+        at: 0,
+        outcome: write_outcome,
+        done: false,
+    }]
+}
+
 /// openraft's answer for one record of a call. It goes straight to the
 /// record's batch, on whatever task openraft answers on, which is the
 /// task that applies the entry. A responder dropped unanswered, as a
@@ -1239,6 +1361,11 @@ enum Tallied {
     },
     /// One of several, counted with the rest.
     Many(Arc<Mutex<Tally>>),
+    /// An entry that holds several batches whole: its answer is each one's.
+    Shared {
+        bound: bool,
+        to: Vec<oneshot::Sender<Result<Span, Unacknowledged>>>,
+    },
 }
 
 impl<T> Respond<T> {
@@ -1256,6 +1383,13 @@ impl<T> Respond<T> {
                 let mut tally = tally.lock();
                 let applied = (self.outcome)(result, tally.bound);
                 settle_write(&mut tally, self.at, applied);
+            }
+            Tallied::Shared { bound, to } => {
+                let applied = (self.outcome)(result, *bound);
+                for to in to.drain(..) {
+                    // The writer may have stopped waiting.
+                    let _ = to.send(told(std::iter::once(applied.clone())));
+                }
             }
         }
     }
