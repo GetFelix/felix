@@ -261,3 +261,31 @@ async fn with_the_cache_gate_shut_each_write_is_an_entry() {
     );
     cluster.stop().await;
 }
+
+/// **A packed write without a majority times out.** It is answered at its
+/// apply, which never comes while the leader hears no follower, and the
+/// leader is not deposed when nothing reaches the others either. The
+/// write's own timeout must still end the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_packed_write_without_a_majority_times_out() {
+    let mut cluster = batching().await;
+    let (_, group) = leading(&cluster).await;
+    for broker in BROKERS.iter().filter(|b| **b != &*group.member.broker) {
+        cut_off(&cluster, broker);
+    }
+    let brief = Duration::from_millis(300);
+    let answered = tokio::time::timeout(
+        Duration::from_secs(10),
+        group.cache_write(put("k", b"unheard", 1), 0, brief),
+    )
+    .await
+    .expect("the write's timeout ends its wait");
+    assert_eq!(
+        answered,
+        Err(CommitError::TimedOut {
+            what: "batch",
+            timeout: brief
+        })
+    );
+    cluster.stop().await;
+}

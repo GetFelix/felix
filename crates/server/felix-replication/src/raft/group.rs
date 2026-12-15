@@ -2947,14 +2947,22 @@ impl Group {
         timeout: Duration,
     ) -> Result<(), CommitError> {
         self.cache_group()?;
-        let queued = self
-            .queue(propose::split_cache(writes, self.cache_batch_entries()))
-            .await;
-        // `told` keeps a refusal made before the append distinct, so the
-        // caller can answer it as safe to send again.
-        let written = queued.map_err(propose::Unacknowledged::told)?;
-        // The state machine folds an entry in before it publishes it.
-        self.await_commit(written, timeout).await
+        let queued = self.queue(propose::split_cache(writes, self.cache_batch_entries()));
+        let committed = async {
+            // `told` keeps a refusal made before the append distinct, so the
+            // caller can answer it as safe to send again.
+            let written = queued.await.map_err(propose::Unacknowledged::told)?;
+            // The state machine folds an entry in before it publishes it.
+            self.await_commit(written, timeout).await
+        };
+        // A packed write is answered at its apply, inside `queue`, which
+        // never comes without a majority: the deadline covers that wait too.
+        tokio::time::timeout(timeout, committed)
+            .await
+            .unwrap_or(Err(CommitError::TimedOut {
+                what: "batch",
+                timeout,
+            }))
     }
 
     /// Commit `command` and return what it answered when it was first
