@@ -156,10 +156,17 @@ where
     /// The index is taken and the entries pushed under one lock, so two
     /// direct writes never share an index. Refused, with nothing appended,
     /// unless the log is held for direct writes.
+    ///
+    /// Only the newest `keep` payloads are taken from `payloads` and built
+    /// into entries. The rest would be dropped in this same step, since every
+    /// entry is applied once appended, so they are counted as appended and
+    /// dropped without being built: the log ends in the same state either way.
     pub fn append_direct<I>(&self, payloads: I) -> io::Result<LogIdOf<C>>
     where
         I: IntoIterator<Item = C::Payload>,
+        I::IntoIter: ExactSizeIterator + DoubleEndedIterator,
     {
+        let payloads = payloads.into_iter();
         let mut inner = self.inner.lock();
         if !inner.direct {
             return Err(io::Error::other("memory log: not held for direct writes"));
@@ -167,18 +174,33 @@ where
         let Some(last) = inner.last_log_id() else {
             return Err(io::Error::other("memory log: no leader has written"));
         };
-        let leader = last.leader_id.clone();
-        let mut index = last.index;
-        for payload in payloads {
-            index += 1;
-            inner
-                .entries
-                .push_back(C::Entry::new(LogId::new(leader.clone(), index), payload));
-        }
-        if index == last.index {
+        let count = payloads.len() as u64;
+        if count == 0 {
             return Err(io::Error::other("memory log: a direct write of nothing"));
         }
-        let written = LogId::new(leader, index);
+        let leader = last.leader_id.clone();
+        let built = count.min(inner.keep as u64);
+        let skipped = count - built;
+        if skipped == 0 {
+            for (index, payload) in (last.index + 1..).zip(payloads) {
+                inner
+                    .entries
+                    .push_back(C::Entry::new(LogId::new(leader.clone(), index), payload));
+            }
+        } else {
+            // At least `keep` newer entries follow every held one, all
+            // applied, so none of them would outlive the trim below.
+            inner.entries.clear();
+            inner.purged = Some(LogId::new(leader.clone(), last.index + skipped));
+            let newest = last.index + count;
+            for (index, payload) in (0..built).map(|back| newest - back).zip(payloads.rev()) {
+                inner
+                    .entries
+                    .push_front(C::Entry::new(LogId::new(leader.clone(), index), payload));
+            }
+            inner.shrink();
+        }
+        let written = LogId::new(leader, last.index + count);
         inner.committed = Some(written.clone());
         inner.raise_applied(written.clone());
         inner.trim();

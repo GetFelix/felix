@@ -233,23 +233,31 @@ impl MemoryGroup {
     /// is once they are in the log. `generation` is the one the caller was
     /// routed at; zero takes any. Returns the batch's last entry.
     ///
+    /// The log keeps only its newest entries, so only the records it keeps
+    /// are taken from `records`; a lazy iterator builds no others.
+    ///
     /// The batch is appended on the caller's task, without openraft, at
     /// consecutive indexes in one step, so concurrent batches never
     /// interleave or share an index. Once appended it is committed and
     /// applied; it is acknowledged only if the lease still holds and the
     /// group has not begun to close.
-    pub(crate) async fn write(
+    pub(crate) async fn write<R>(
         &self,
         generation: u64,
-        records: Vec<Record>,
-    ) -> Result<LogPoint, CommitError> {
-        if records.is_empty() {
+        records: R,
+    ) -> Result<LogPoint, CommitError>
+    where
+        R: IntoIterator<Item = Record>,
+        R::IntoIter: ExactSizeIterator + DoubleEndedIterator,
+    {
+        let records = records.into_iter();
+        if records.len() == 0 {
             return Err(not_appended("it held no record"));
         }
         self.admit(generation)?;
         let written = self
             .log
-            .append_direct(records.into_iter().map(payload))
+            .append_direct(records.map(payload))
             .map_err(|_| not_appended("the memory group's log is not held for its writes"))?;
         self.answer()?;
         Ok(LogPoint {
@@ -262,12 +270,17 @@ impl MemoryGroup {
     /// append until the returned [`MemoryWrite`] drops, and without the
     /// answer check: the caller fans the write out under the order, then asks
     /// [`MemoryWrite::answer`] right before it acknowledges.
-    pub(crate) async fn write_in_order(
+    pub(crate) async fn write_in_order<R>(
         self: Arc<Self>,
         generation: u64,
-        records: Vec<Record>,
-    ) -> Result<MemoryWrite, CommitError> {
-        if records.is_empty() {
+        records: R,
+    ) -> Result<MemoryWrite, CommitError>
+    where
+        R: IntoIterator<Item = Record>,
+        R::IntoIter: ExactSizeIterator + DoubleEndedIterator,
+    {
+        let records = records.into_iter();
+        if records.len() == 0 {
             return Err(not_appended("it held no record"));
         }
         // Taken before the admission check, so a close that begins while
@@ -276,7 +289,7 @@ impl MemoryGroup {
         self.admit(generation)?;
         let written = self
             .log
-            .append_direct(records.into_iter().map(payload))
+            .append_direct(records.map(payload))
             .map_err(|_| not_appended("the memory group's log is not held for its writes"))?;
         Ok(MemoryWrite {
             point: LogPoint {
