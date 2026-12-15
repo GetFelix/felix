@@ -13,14 +13,12 @@ use felix_broker::{
     BrokerError, FreshGroups, GroupConsensus, GroupEntry, GroupKey, NotReadable, Proposed,
     RaftGroups, ShardGroups,
 };
-use felix_common::random::HashMap;
 use felix_replication::engine::{CommitError, Written};
 use felix_replication::raft::{
     GroupRuntime, GroupWriteError, MemoryRefusal, RaftEngine, RaftShard,
 };
 use parking_lot::RwLock;
 
-use super::Lead;
 use crate::shards::{ShardKey, ShardKind};
 
 /// The consumer-group reader of this broker's Raft stream shards.
@@ -32,19 +30,13 @@ pub(crate) struct OnRaft {
     /// The same runtime as `engine`'s, for the shards it runs as memory
     /// groups.
     runtime: GroupRuntime,
-    /// The terms this broker serves, as `Leading` keeps them.
-    terms: Arc<parking_lot::Mutex<HashMap<ShardKey, Lead>>>,
 }
 
 impl OnRaft {
-    pub(super) fn new(
-        runtime: GroupRuntime,
-        terms: Arc<parking_lot::Mutex<HashMap<ShardKey, Lead>>>,
-    ) -> Self {
+    pub(super) fn new(runtime: GroupRuntime) -> Self {
         Self {
             engine: RaftEngine::new(runtime.clone()),
             runtime,
-            terms,
         }
     }
 
@@ -70,13 +62,10 @@ impl OnRaft {
     }
 
     /// The term this broker serves `shard` in: led, and its stream at the
-    /// committed tail.
+    /// committed tail. The member answers it, as for a publish.
     fn serving(&self, shard: &ShardKey) -> Result<u64, BrokerError> {
-        self.terms
-            .lock()
-            .get(shard)
-            .filter(|lead| lead.open)
-            .map(|lead| lead.term)
+        self.member(shard)?
+            .open_term()
             .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))
     }
 }

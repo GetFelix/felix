@@ -13,15 +13,17 @@ use tokio_util::sync::CancellationToken;
 use super::super::commit::{Commits, Holds, TermAt};
 use super::super::propose::{Leading, Lost};
 use super::*;
-use crate::engine::{CommitError, EngineHost, Written};
+use crate::engine::{CommitError, TermHook, Written};
 
-/// What a runtime told its host, in order.
+/// What a runtime told its hook, in order.
 #[derive(Default)]
 /// With a group in `.1`, its hand-over steps that group down, as a flush
-/// whose outcome is unknown does.
+/// whose outcome is unknown does. While `.2` is true, a term's start is not
+/// answered.
 struct Told(
     Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>,
     std::sync::OnceLock<Arc<group::Group>>,
+    tokio::sync::watch::Sender<bool>,
 );
 
 /// A hand-over's guard, which notes when it is dropped.
@@ -39,12 +41,14 @@ impl Told {
     }
 }
 
-impl EngineHost for Told {
-    fn opened(&self, _key: &ShardKey, generation: u64) {
+impl TermHook for Told {
+    fn term_starting(&self, _key: &ShardKey, generation: u64) -> crate::engine::TermStart {
         self.0.lock().push(("opened", generation));
+        let mut held = self.2.subscribe();
+        Box::pin(async move { held.wait_for(|held| !held).await.is_ok() })
     }
 
-    fn deposed(&self, _key: &ShardKey, generation: u64) {
+    fn term_ended(&self, _key: &ShardKey, generation: u64) {
         self.0.lock().push(("deposed", generation));
     }
 
@@ -75,7 +79,7 @@ fn hosted_with(timers: RuntimeConfig) -> (Cluster, HashMap<&'static str, Arc<Tol
     let cluster = Cluster::with(timers, true);
     let hosts = BROKERS.map(|broker| {
         let told = Arc::new(Told::default());
-        cluster.runtime(broker).set_host(told.clone());
+        cluster.runtime(broker).report_to(told.clone());
         (broker, told)
     });
     (cluster, hosts.into_iter().collect())
@@ -1640,6 +1644,70 @@ async fn a_term_closed_before_it_opened_is_not_waited_on() {
         engine.shard(&shard(0)).expect("a member here").open_term(),
         None
     );
+    cluster.stop().await;
+}
+
+/// **A led term is served only once its hook answers the start.** The
+/// term's blank entry commits and the hook is told, but until it answers the
+/// member serves no term: `open_term` and `led_term` say none, so no write is
+/// admitted at it. See `docs/invariants.md`.
+#[tokio::test]
+async fn a_led_term_is_served_only_once_its_hook_answers() {
+    let (mut cluster, hosts) = hosted();
+    for told in hosts.values() {
+        told.2.send_replace(true);
+    }
+    cluster.form(0).await;
+    let leader = cluster.elected(0).await;
+    let runtime = cluster.runtime(&leader.broker);
+    let told = &hosts[&*leader.broker];
+    let term = eventually(|| match told.all()[..] {
+        [("opened", term)] => Some(term),
+        _ => None,
+    })
+    .await;
+    let raft = RaftEngine::new(runtime.clone())
+        .shard(&shard(0))
+        .expect("a member here");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(raft.open_term(), None, "served before the hook answered");
+    assert_eq!(runtime.led_term(&shard(0)), None);
+
+    told.2.send_replace(false);
+    eventually(|| (raft.open_term() == Some(term)).then_some(())).await;
+    assert_eq!(runtime.led_term(&shard(0)), Some(term));
+    cluster.stop().await;
+}
+
+/// **A cache leader asks for a watch mark only once its term is served.**
+/// The mark is a write, refused until then; one asked for and refused would
+/// hold the next ask back a whole retry.
+#[tokio::test]
+async fn a_watch_mark_waits_for_the_served_term() {
+    let (mut cluster, hosts) = hosted();
+    for told in hosts.values() {
+        told.2.send_replace(true);
+    }
+    cluster.form(CACHE).await;
+    let leader = cluster.elected(CACHE).await;
+    let runtime = cluster.runtime(&leader.broker);
+    let group = runtime.group(&shard(CACHE)).expect("group");
+    eventually(|| group.started_term()).await;
+    // A watch ended here, so the group wants a mark.
+    group.cache_watch_ended();
+    assert_eq!(group.open_term(), None);
+    assert_eq!(
+        group.marked_at(),
+        0,
+        "a mark was asked for before the term was served"
+    );
+
+    for told in hosts.values() {
+        told.2.send_replace(false);
+    }
+    eventually(|| group.open_term()).await;
+    group.cache_watch_ended();
+    eventually(|| (group.marked_at() != 0).then_some(())).await;
     cluster.stop().await;
 }
 

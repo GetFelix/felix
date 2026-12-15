@@ -61,7 +61,7 @@ flowchart LR
   W -->|await commit| E
   R[Read paths] -->|read bound, confirm read| E
   CP[Control plane placement] -->|replica set| E
-  E -->|opened, deposed, quiesced| H[Engine host: router and write fence]
+  E -->|term starting, term ended| H[Term hook: the service's Leading]
   E -->|reads and writes| S[(DiskLog segment store)]
   E <-->|peer messages| P[Peer transport]
 ```
@@ -80,7 +80,7 @@ as plain methods of `StreamEngine` and `RaftEngine`:
 
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
-| `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `Leading`, `services/felix-broker-service/src/shards/raft.rs` | Is the shard quiet; callbacks for opened and deposed |
+| `engine::TermHook` | `engine/host.rs:30` `TermHook` | `Leading`, `services/felix-broker-service/src/shards/raft.rs` | Gets the broker ready before a term is served, and lets the term go after |
 
 `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
 holds the Raft group runtime and answers the broker's `ReadBounds` trait
@@ -117,7 +117,7 @@ up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:816` `check_acknowledgeable`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:815` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:272` `check_acknowledgeable`
@@ -131,10 +131,13 @@ writes wait on the same commit index (`raft/cache.rs`).
 ### 3. Leadership and fencing
 
 Raft elects the leader, and a term takes the place of the control plane's
-generation. A new leader opens when its blank entry commits. A follower
-refuses a stale leader's messages by term. The engine tells the broker
-through `WriteFence` callbacks (`engine/host.rs:24` `WriteFence`): `opened`, `deposed`
-and `quiesced`.
+generation. A follower refuses a stale leader's messages by term. One module
+answers which term a shard is served in here, `raft/lead.rs`, read through
+`RaftShard::open_term` (`raft/engine.rs:334` `open_term`). A new leader's
+term starts when its blank entry commits; the engine then asks the broker's
+`TermHook` (`engine/host.rs:35` `term_starting`) to get ready, and serves the
+term only once it answers. When the term ends it closes first, then tells the
+hook (`engine/host.rs:40` `term_ended`). See `docs/invariants.md`.
 
 A leader acknowledges on its own log only under a lease that a majority's
 answers keep alive (`raft/lease.rs`). The rules are the ones
@@ -172,7 +175,7 @@ memory group. Callers: `serving/kafka.rs:340` `read_bound`,
 
 ## The interface
 
-`WriteFence` (`crates/server/felix-replication/src/engine/host.rs`) is what
+`TermHook` (`crates/server/felix-replication/src/engine/host.rs`) is what
 replication asks of the broker. What the broker asks of replication are the
 methods of `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs`).
 
@@ -192,18 +195,19 @@ outcome. `CommitError` is what a commit wait refuses with.
 `committed_bound`, the bound the broker core's readers take, is also a method
 of `StreamEngine`, because an in-memory shard's answer still checks the lease.
 
-`WriteFence` has four methods:
+`TermHook` has three methods:
 
 | Method | Meaning |
 | --- | --- |
-| `quiesced(shard)` | The write fence is closed with no write inside |
-| `opened(shard, generation)` | This broker leads the shard and may take writes. The default does nothing |
-| `deposed(shard, generation)` | A newer leader exists: stop taking writes. The default does nothing |
-| `handing_over(shard, generation, deadline)` | A planned transfer is about to close the term: write what is held only in memory (a consumer group's leader-held claims) while the shard is open. The guard it returns is dropped once the term is closed. The default does nothing |
+| `term_starting(shard, term)` | Raft elected this broker at `term` and the term's blank entry committed. The answer, a future, says whether the broker is ready. The term is served once it answers `true`, never if it answers `false` or the term ends first |
+| `term_ended(shard, term)` | A term `term_starting` was called for ended: a newer leader, a transfer, or the member stopped. Called after the engine stopped serving it |
+| `handing_over(shard, term, deadline)` | A planned transfer is about to close the term: write what is held only in memory (a consumer group's leader-held claims) while the shard is served. The guard it returns is dropped once the term is closed. The default does nothing |
 
-The crate's own `EngineHost` trait (`engine/host.rs:49` `EngineHost`) is the
-view the engine uses (`opened`, `deposed` and `handing_over`), and `Host`
-adapts a `WriteFence` to it.
+The service's hook, `Leading`, brings the stream to the committed tail and
+waits for any deposed term's subscribers to be ended before it answers. The
+simulator's (`crates/testing/felix-sim/src/raft/opens.rs`) checks each start
+and answers a moment later, and every write the simulation takes is checked
+against those answers.
 
 ## Per-shard Raft behind the same traits
 
@@ -213,7 +217,8 @@ Reads use a Raft read index or the leader lease.
 
 - `propose` hands the batch to the Raft leader's replication. `await_commit`
   waits on the Raft commit index.
-- `opened` and `deposed` come from Raft's role changes.
+- A term starts and ends with Raft's role changes and the blank entry's
+  commit, and is served once the broker's hook is ready (`raft/lead.rs`).
 - A placement change turns into a Raft membership change toward the new set
   (`raft/membership.rs`), one entry at a time.
 - A read-index round confirms a reader's leadership (`RaftShard::confirm_read`).
@@ -1359,7 +1364,7 @@ leader's lease must satisfy
     lease * (1 + ρ) / (1 - ρ) <= election_timeout_max
 
 so that the leader stops before any follower can vote for someone else. The
-engine sets the lease from `ρ` (`RuntimeConfig::clock_drift_ppm`, `raft/runtime.rs:94` `clock_drift_ppm`). The config refuses a lease that breaks the inequality.
+engine sets the lease from `ρ` (`RuntimeConfig::clock_drift_ppm`, `raft/runtime.rs:93` `clock_drift_ppm`). The config refuses a lease that breaks the inequality.
 
 **openraft settings.** `heartbeat_interval`, `election_timeout_min` and
 `election_timeout_max`, plus the follower-side vote refusal above. With its
@@ -1671,7 +1676,7 @@ to a dedicated runner label so both sides share one machine.
 The work landed as small pull requests, each held to the checks in the table
 below. All of it is done in 0.8.
 
-1. The engine interface (`Engine`, `WriteFence`), with every caller holding
+1. The engine interface (`Engine`, the broker's hook), with every caller holding
    one `StreamEngine`, built once in `node.rs` and handed to `ClusterContext`,
    `BrokerWrites`, `ForwardingHandler`, Kafka, the committed-read bounds and
    the peer handler.

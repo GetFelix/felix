@@ -237,6 +237,8 @@ pub(crate) struct Placing {
     /// No transfer is asked before this.
     backoff: Option<Instant>,
     failures: u32,
+    /// Rounds in a row that no majority answered.
+    unheard: u32,
     /// A permit taken and not used yet.
     pub(crate) ready: Option<OwnedSemaphorePermit>,
     /// The permit of a transfer in flight: its term and when it is given
@@ -244,6 +246,9 @@ pub(crate) struct Placing {
     in_flight: Option<(u64, Instant, OwnedSemaphorePermit)>,
     /// The last reason counted, so a long hold is counted once.
     last_held: Option<&'static str>,
+    /// Every reason counted, in order.
+    #[cfg(test)]
+    pub(crate) counted: Vec<&'static str>,
 }
 
 impl Placing {
@@ -264,9 +269,12 @@ impl Placing {
             asked: None,
             backoff: None,
             failures: 0,
+            unheard: 0,
             ready: None,
             in_flight: None,
             last_held: None,
+            #[cfg(test)]
+            counted: Vec::new(),
         }
     }
 
@@ -278,6 +286,7 @@ impl Placing {
             self.asked = None;
             self.backoff = None;
             self.failures = 0;
+            self.unheard = 0;
             self.last_held = None;
         }
     }
@@ -293,6 +302,7 @@ impl Placing {
         self.caught_up = None;
         self.ready = None;
         self.in_flight = None;
+        self.unheard = 0;
         self.last_held = None;
     }
 
@@ -369,10 +379,44 @@ impl Placing {
             return Decision::Hold((at - now).min(POLL));
         }
         if self.ready.is_none() {
-            self.held("budget");
+            // A cut-off leader waiting out its unheard backoff is one hold.
+            if self.last_held != Some("unheard") {
+                self.held("budget");
+            }
             return Decision::Queue;
         }
         Decision::Transfer(to, self.within)
+    }
+
+    /// No majority answered the leader before a transfer: its permit goes
+    /// back. The target's settle window stands, since nothing says it fell
+    /// behind. Returns when to look again.
+    pub(crate) fn unheard(&mut self) -> Duration {
+        self.release();
+        self.held("unheard");
+        // Doubles from one poll to the failed-transfer backoff, so a leader
+        // that stays cut off stops taking a permit every second.
+        self.unheard = self.unheard.saturating_add(1);
+        let wait = POLL
+            .saturating_mul(1 << (self.unheard - 1).min(16))
+            .min(self.config.backoff);
+        self.backoff = Some(Instant::now() + wait);
+        POLL
+    }
+
+    /// A majority answered the leader before a transfer.
+    pub(crate) fn heard(&mut self) {
+        self.unheard = 0;
+        if self.last_held == Some("unheard") {
+            self.last_held = None;
+        }
+    }
+
+    /// The shard is not open for the leader's term yet: its permit goes
+    /// back and nothing is counted.
+    pub(crate) fn not_open(&mut self) -> Duration {
+        self.release();
+        POLL
     }
 
     /// A transfer was asked in `term`. Its permit is held until the term
@@ -434,6 +478,8 @@ impl Placing {
     fn held(&mut self, why: &'static str) {
         if self.last_held != Some(why) {
             self.last_held = Some(why);
+            #[cfg(test)]
+            self.counted.push(why);
             metrics::counter!(PLACED_TRANSFERS_TOTAL, "outcome" => "held", "why" => why)
                 .increment(1);
         }
