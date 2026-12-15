@@ -106,3 +106,15 @@ async fn publish_batch_binary_appends_bench_ts_when_enabled() -> Result<()> {
     publisher.finish().await.expect("finish");
     Ok(())
 }
+
+/// Without a bench timestamp the publisher borrows the caller's records
+/// (#3857); the client-level copy is pinned in `cluster::tests::batch_copies`.
+#[tokio::test]
+async fn stamped_borrows_records_without_a_bench_timestamp() {
+    let publisher = super::make_publisher(PublishSharding::RoundRobin, 1);
+    let payloads = vec![vec![1u8; 1024]; 64];
+    match publisher.stamped(&payloads) {
+        std::borrow::Cow::Borrowed(borrowed) => assert!(std::ptr::eq(borrowed, &payloads[..])),
+        std::borrow::Cow::Owned(_) => panic!("records were copied without a bench timestamp"),
+    }
+}

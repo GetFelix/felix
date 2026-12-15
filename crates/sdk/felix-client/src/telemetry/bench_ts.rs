@@ -29,7 +29,7 @@ pub(crate) fn maybe_append_publish_ts(mut payload: Vec<u8>, enabled: bool) -> Ve
     payload
 }
 
-#[cfg(not(feature = "telemetry"))]
+#[cfg(all(test, not(feature = "telemetry")))]
 pub(crate) fn maybe_append_publish_ts(payload: Vec<u8>, _enabled: bool) -> Vec<u8> {
     payload
 }

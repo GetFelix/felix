@@ -100,7 +100,9 @@ impl Publisher {
                     .await
             }
             (payloads, Some(blocks)) => self
-                .publish_blocks_reporting_owner(tenant_id, namespace, stream, payloads, blocks, ack)
+                .publish_blocks_reporting_owner(
+                    tenant_id, namespace, stream, &payloads, blocks, ack,
+                )
                 .await
                 .map(|acked| acked.offset),
         }
@@ -113,7 +115,7 @@ impl Publisher {
         tenant_id: &str,
         namespace: &str,
         stream: &str,
-        payloads: Vec<Vec<u8>>,
+        payloads: &[Vec<u8>],
         blocks: Blocks,
         ack: AckMode,
     ) -> AckOutcome {
@@ -131,7 +133,7 @@ impl Publisher {
             tenant_id,
             namespace,
             stream,
-            &payloads,
+            payloads,
             &blocks,
         )?;
         let permit = self.inner.admission.acquire(bytes.len()).await?;

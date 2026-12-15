@@ -436,24 +436,18 @@ impl Client {
             }
         };
         if let Some((owner, node_id)) = routed {
-            let err = match publish_once_to(
-                &owner,
-                shard,
-                payload.to_vec(),
-                routing.clone(),
-                ack,
-                width.clone(),
-            )
-            .await
-            {
-                Ok(acked) => {
-                    if let Some(owner) = acked.forwarded_to {
-                        self.remember_owner(shard.clone(), owner, learned).await;
+            let err =
+                match publish_once_to(&owner, shard, payload, routing.clone(), ack, width.clone())
+                    .await
+                {
+                    Ok(acked) => {
+                        if let Some(owner) = acked.forwarded_to {
+                            self.remember_owner(shard.clone(), owner, learned).await;
+                        }
+                        return Ok(acked.offset);
                     }
-                    return Ok(acked.offset);
-                }
-                Err(err) => err,
-            };
+                    Err(err) => err,
+                };
             let attempt = Attempt {
                 routed: true,
                 ..Attempt::default()
@@ -470,14 +464,7 @@ impl Client {
         }
 
         let client = self.client().await;
-        let sent = publish_once_to(
-            &client,
-            shard,
-            payload.to_vec(),
-            routing.clone(),
-            ack,
-            width.clone(),
-        );
+        let sent = publish_once_to(&client, shard, payload, routing.clone(), ack, width.clone());
         match sent.await {
             Ok(acked) => {
                 if let Some(owner) = acked.forwarded_to {
@@ -552,7 +539,7 @@ async fn publish_once(
 async fn publish_once_to(
     client: &Connection,
     shard: &ShardKey,
-    payload: Vec<Vec<u8>>,
+    payload: &[Vec<u8>],
     routing: Routing,
     ack: AckMode,
     width: Option<Arc<Width>>,
