@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797326144257,
+  "lastUpdate": 1797333957799,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -109824,6 +109824,72 @@ window.BENCHMARK_DATA = {
             "range": "184.95",
             "unit": "us",
             "extra": "trials: 5\nmedian: 499.00\nmean: 558.00\nstdev: 184.95\ncv: 33.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "86b5bcea1ed12b32610779adf613914d8224fa6c",
+          "message": "perf: the cluster client sends a batch without copying its records (#3857) (#3866)\n\n* perf: a standalone in-memory stream cell (#3361)\n\n* ci: an opt-in perf profile of the standalone stream cell's broker\n\n* ci: the standalone stream cell publishes the same way on both sides\n\nv0.7.x's loadgen defaults to plain connections and 0.8's to the cluster\nclient, so the cell compared one shared client against four connections.\nIt now names the mode, following CLUSTER, and fails unless the loadgen\nreports it.\n\n* perf: a memory group builds only the log entries it keeps (#3857)\n\nA memory group's log is read back by nothing, yet a write built, cloned and\nthen dropped one openraft entry per record: about 4% of a standalone\nbroker's CPU on an in-memory stream. The log now takes only the newest\nentries it keeps from a lazy iterator and counts the rest as appended and\ndropped in the same step, which leaves it exactly as before. The broker\nkeeps one entry per group, so a batch costs one entry.\n\n* review: the standalone cell's CLUSTER note, the design doc's kept entry, a check on the payload count\n\n* docs: move the design doc's memory.rs citations to their new lines\n\n* ci: the standalone cell's capture also profiles the loadgen\n\n* ci: profile the broker and the loadgen in one perf session\n\n* perf: the cluster client sends a batch without copying its records (#3857)\n\nClient::publish_to_shard keeps a batch so a refusal that applied nothing can\nbe sent again, and each attempt copied every record into a new Vec for the\npublisher to consume. The publisher now encodes from a borrowed slice, so\nthe batch is encoded straight from the caller's records.\n\n* test: pin that the cluster client sends a batch without copying; stamp with one copy (#3857)\n\n* changelog: the cluster client sends a batch without copying (#3857)",
+          "timestamp": "2026-12-15T03:15:48-08:00",
+          "tree_id": "b174c0e11668e1605f70469c87f2db00f83d37ec",
+          "url": "https://github.com/GetFelix/felix/commit/86b5bcea1ed12b32610779adf613914d8224fa6c"
+        },
+        "date": 1797333911572,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 144,
+            "range": "1.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 144.00\nmean: 144.00\nstdev: 1.22\ncv: 0.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 202,
+            "range": "4.72",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 202.00\nmean: 203.60\nstdev: 4.72\ncv: 2.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 273,
+            "range": "156.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 273.00\nmean: 334.20\nstdev: 156.25\ncv: 46.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 187,
+            "range": "8.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 190.00\nstdev: 8.15\ncv: 4.29%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 381,
+            "range": "520.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 381.00\nmean: 614.80\nstdev: 520.59\ncv: 84.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 587,
+            "range": "992.33",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 587.00\nmean: 1024.60\nstdev: 992.33\ncv: 96.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
