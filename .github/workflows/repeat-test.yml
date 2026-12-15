@@ -74,7 +74,7 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD
           if [ "${{ matrix.profile }}" = coverage ]; then
-            cargo llvm-cov --no-report --no-cfg-coverage --skip-functions --all-features -p "${PKG}" --lib --no-run
+            echo "the first run below builds the instrumented tests"
           else
             cargo test -p "${PKG}" --lib --no-run
           fi
