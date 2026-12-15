@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797309000839,
+  "lastUpdate": 1797310571720,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -109626,6 +109626,72 @@ window.BENCHMARK_DATA = {
             "range": "926.26",
             "unit": "us",
             "extra": "trials: 5\nmedian: 276.00\nmean: 681.40\nstdev: 926.26\ncv: 135.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bcb742efcc38cea061fec8ff9a203bc7aa9d9bfd",
+          "message": "formal: pledged votes and horizon voting, design and models (#3825) (#3839)\n\n* tla: model pledged votes and horizon voting (#3825)\n\nFelixRaftPledge, FelixRaftHorizon and FelixRaftPledgeHorizon, with a\nconfiguration that drops each rule and witnesses for the paths the design\nrelies on. The design doc states the rules the models check, including four\nplaces where the first draft was unsafe: grants from a pledge with a refresh\nin flight, the ballot and journal tie on restart, clean stops that void the\nonly record of a vote, and leaving horizon mode before the log reaches H.\nFelixRaftHorizonLong is unregistered until it is measured.\n\n* tla: assign every history flag in pledge and horizon actions (#3825)\n\nx' = x \\/ e parses as (x' = x) \\/ e, so a step where e held left x\nunassigned and TLC stopped on it. FelixRaftPledgeHorizonReach commits the\nfirst leader's blank entry instead of a client write, so its search ends.\n\n* tla: GrantDurable compares the stored vote in openraft's order (#3825)\n\nA candidate that takes the append of the leader of its own term stores\nthat leader's committed vote over its self-vote. The committed vote still\nblocks every other grant in the term, so the invariant now asks that the\nstored vote be at least each vote given.\n\n* tla: one-write twins for the horizon pass configs; weights (#3825)\n\nFelixRaftHorizon, Slack, Mixed and Clean ran past the 60 min job limit\nwith no violation (56M to 85M distinct), and FelixRaftPledgeHorizonReach\nfound no trace by then. They move to tla_unregistered.txt; one-write\ntwins take their place. Weights from dispatch 49165144454.\n\n* tla: FromPending drops the durable rule alone; unregister long pass configs (#3825)\n\nWith the settled check on, a grant could never read an unsynced pledge,\nso FelixRaftPledgeFromPending dropped nothing. Without PledgeNeedsDurable\nthe grant now reads the newest written pledge. FelixRaftPledge, Literal\nand SkipSave pass in 17, 18 and 39 min and FelixRaftPledgeHorizon runs\npast the hour (dispatch 49175278331), so they leave the registered set.\n\n* tla: views for the horizon pass configs; trial scopes (#3825)\n\n* tla: horizon twins without a client write; pledge-horizon trial scopes (#3825)\n\n* tla: pledge-horizon boot start, last-term designations, heard in the view; register the recovery witness (#3825)\n\n* tla: register the bounded horizon and pledge-horizon twins and the pledge pass configs (#3825)\n\n* tla: a pass twin for the slack-horizon mutant's scope\n\n* formal: record the horizon configs' real results, add the slack-long pass twin, say what CI checks",
+          "timestamp": "2026-12-15T04:49:01Z",
+          "tree_id": "0d10bc95b580a0234e1a90564a5777cbd9b36f2a",
+          "url": "https://github.com/GetFelix/felix/commit/bcb742efcc38cea061fec8ff9a203bc7aa9d9bfd"
+        },
+        "date": 1797310548806,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 148,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 148.00\nmean: 147.40\nstdev: 0.89\ncv: 0.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 214,
+            "range": "12.03",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 214.00\nmean: 214.40\nstdev: 12.03\ncv: 5.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 361,
+            "range": "1079.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 361.00\nmean: 843.60\nstdev: 1079.87\ncv: 128.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 189,
+            "range": "7.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 189.00\nmean: 191.40\nstdev: 7.77\ncv: 4.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 382,
+            "range": "254.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 382.00\nmean: 490.60\nstdev: 254.17\ncv: 51.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 737,
+            "range": "803.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 737.00\nmean: 1121.20\nstdev: 803.77\ncv: 71.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
