@@ -223,9 +223,9 @@ installs snapshots.
   process, which is all the contract can mean here: the vote only has to
   survive as long as the member that cast it, and a memory member dies with
   the process.
-- **Purge** drops entries from the front. The log does it itself, bounded by
-  the ring's capacity, the same newest-records bound in-memory streams keep
-  today, and only at or below the index the state machine reports applied
+- **Purge** drops entries from the front. The log does it itself, keeping
+  only its newest `keep` entries (one, as the broker opens a group), and only
+  at or below the index the state machine reports applied
   (`raft_log/memory.rs` `trim`). Waiting for openraft's purge would mean
   building a snapshot every time the ring fills. openraft's own purge still
   works and is a no-op below what the log already dropped.
@@ -253,11 +253,14 @@ openraft has applied both, the group checks that the membership in force
 names this member alone and holds its log for direct writes
 (`MemLog::hold_for_direct`), which is refused while anything openraft wrote
 is not yet committed and applied. From then on a write is appended on the
-writer's task (`MemLog::append_direct`): one entry per record, built with the
-same calls openraft's leader uses (`Entry::new` with the payload's `normal`),
-under the leader id of the last entry, which is the one openraft's leader
-stamps on everything it writes. The entries are marked committed and
-applied in the same step, since one voter is a majority of itself.
+writer's task (`MemLog::append_direct`): one index per record, under the
+leader id of the last entry, which is the one openraft's leader stamps on
+everything it writes. The entries are marked committed and applied in the
+same step, since one voter is a majority of itself. Only the entries the log
+keeps are built, with the same calls openraft's leader uses (`Entry::new`
+with the payload's `normal`); the rest would be dropped in that same step,
+so they are counted as appended and dropped. With the broker's one kept
+entry, a batch builds one entry.
 
 Indexes stay serialized because there is only ever one writer:
 

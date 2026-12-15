@@ -181,11 +181,13 @@ where
         let leader = last.leader_id.clone();
         let built = count.min(inner.keep as u64);
         let skipped = count - built;
+        let mut pushed = 0;
         if skipped == 0 {
             for (index, payload) in (last.index + 1..).zip(payloads) {
                 inner
                     .entries
                     .push_back(C::Entry::new(LogId::new(leader.clone(), index), payload));
+                pushed += 1;
             }
         } else {
             // At least `keep` newer entries follow every held one, all
@@ -197,9 +199,13 @@ where
                 inner
                     .entries
                     .push_front(C::Entry::new(LogId::new(leader.clone(), index), payload));
+                pushed += 1;
             }
             inner.shrink();
         }
+        // The indexes come from `len`; an iterator that misreports it would
+        // leave a hole or take an index twice.
+        debug_assert_eq!(pushed, built, "the payloads' len was wrong");
         let written = LogId::new(leader, last.index + count);
         inner.committed = Some(written.clone());
         inner.raise_applied(written.clone());
