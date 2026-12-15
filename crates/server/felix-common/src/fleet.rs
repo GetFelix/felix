@@ -105,10 +105,10 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
 /// control plane plans re-forms in offsets, so a broker waits for the
 /// control plane's word: it finalizes the feature after
 /// [`RAFT_REFORM_OFFSETS`], once every control-plane member is at metadata
-/// level 63. [`RAFT_CACHE_BATCH_ENTRIES`] waits for [`RAFT_BATCH_ENTRIES`]. There is no upgrade from 0.7, so no member of a 0.8
-/// fleet can lack one: the control plane refuses a broker that does not
-/// report them all, and a broker's [`FleetGate`] has them on before any
-/// registration. A feature added after 0.8 goes in [`IMPLEMENTED`] only, and
+/// level 63. [`RAFT_CACHE_BATCH_ENTRIES`] waits for [`RAFT_BATCH_ENTRIES`].
+/// There is no upgrade from 0.7, so no member of a 0.8 fleet can lack one:
+/// the control plane refuses a broker that does not report them all, and a
+/// broker's [`FleetGate`] has them on before any registration. A feature added after 0.8 goes in [`IMPLEMENTED`] only, and
 /// waits for the fleet as before.
 pub const BASELINE: &[FleetFeature] = &[
     GENERATION_START,

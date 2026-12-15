@@ -716,10 +716,8 @@ pub(crate) fn split_cache(
     if one_entry {
         proposal.one_entry = true;
         waiting.records = 1;
-        // The packed entry keeps the last write's token, so a leader that
-        // loses its term still learns whether the entry was written. The
-        // first token goes with the packing.
-        waiting.first = None;
+        // A packed entry carries no token, so the answer comes at the
+        // apply, which the caller waits for anyway.
         waiting.heard = Heard::Applied;
     }
     Ok((proposal, waiting))
@@ -727,12 +725,9 @@ pub(crate) fn split_cache(
 
 /// A cache shard's stamped writes as one entry: the writes packed in a
 /// frame's record layout, each with its own stamp. Write `p` takes the
-/// entry's base offset plus `p`, applied or refused. The entry carries the
-/// last write's token, and the others' go with the packing.
-pub(super) fn pack_cache(mut commands: Vec<Command>) -> Command {
-    let written = commands
-        .last_mut()
-        .and_then(|command| command.written.take());
+/// entry's base offset plus `p`, applied or refused. Their tokens go: the
+/// writes are answered at the apply.
+fn pack_cache(commands: Vec<Command>) -> Command {
     let bytes = commands.iter().map(|command| command.payload.len()).sum();
     let mut packed = PackedRecords::with_capacity(commands.len(), bytes);
     for command in &commands {
@@ -753,7 +748,7 @@ pub(super) fn pack_cache(mut commands: Vec<Command>) -> Command {
         group: false,
         publisher: None,
         headers: None,
-        written,
+        written: None,
     }
 }
 

@@ -321,8 +321,8 @@ it: that build refuses the entries and stops replicating its copies.
 that queue while it appends into one entry. It needs `raft_batch_entries`
 first, and it is not in the broker's baseline, so a broker leaves it off
 until the control plane says otherwise; every cluster finalizes it right
-after `raft_batch_entries`. It is separate because a build with only
-`raft_batch_entries` refuses a packed cache entry. Once it is finalized, no
+after `raft_batch_entries`, once no broker that lacks it is serving. It is
+separate because a build with only `raft_batch_entries` refuses a packed cache entry. Once it is finalized, no
 broker may be downgraded to a build that does not report it.
 
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`, `joint_fence` and `replica_election` belonged to 0.7's replication protocol. In 0.8 they are always on, there is nothing to finalize, and their names are never reused for another meaning (`crates/server/felix-common/src/fleet.rs`). The same goes for the report markers `peer_election`, `start_holders`, `fences_every_change` and `non_voting`.
@@ -358,7 +358,7 @@ of it is enabled, and placement does the same before a pass
 a backup, or held shards before, and `raft_batch_entries` and
 `raft_cache_batch_entries` after it. A new
 cluster also finalizes `raft_written_commit` (`cluster::fleet::NEW_CLUSTER`
-is the baseline and those two). A cluster is new when no broker has served it yet and every node
+is the baseline and those three). A cluster is new when no broker has served it yet and every node
 record is at node incarnation 0, which a broker leaves when it registers
 again. No broker has served it when no stream or cache shard was ever
 placed (the assignment feed has never written anything), the store was

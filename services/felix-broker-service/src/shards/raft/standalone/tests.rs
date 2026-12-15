@@ -611,3 +611,18 @@ fn a_fleet_of_one_has_every_raft_feature() {
 
 pub(in crate::shards::raft) mod reform;
 mod serving;
+
+/// Packing cache writes needs `raft_batch_entries` as well: a control plane
+/// that predates the cache feature lets it be finalized alone.
+#[test]
+fn cache_writes_pack_only_with_both_features_finalized() {
+    let with = |names: &[&str]| {
+        let gate = FleetGate::new(fleet::IMPLEMENTED.iter().map(|f| f.name()));
+        gate.restart(names.iter().copied());
+        super::super::packs_cache_writes(&gate)
+    };
+    assert!(!with(&[]));
+    assert!(!with(&["raft_batch_entries"]));
+    assert!(!with(&["raft_cache_batch_entries"]));
+    assert!(with(&["raft_batch_entries", "raft_cache_batch_entries"]));
+}

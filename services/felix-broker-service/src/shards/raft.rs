@@ -343,15 +343,14 @@ impl RaftShards {
             offsets.supports(felix_common::fleet::RAFT_SNAPSHOT_OFFSETS)
         });
         // A member that predates batch entries refuses them, and one that
-        // has them but not packed cache writes refuses those.
+        // has them but not packed cache writes refuses those. See
+        // `packs_cache_writes`.
         let batches = Arc::clone(&fleet);
         runtime.propose_batch_entries_when(move || {
             batches.supports(felix_common::fleet::RAFT_BATCH_ENTRIES)
         });
         let cache_batches = Arc::clone(&fleet);
-        runtime.propose_cache_batch_entries_when(move || {
-            cache_batches.supports(felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES)
-        });
+        runtime.propose_cache_batch_entries_when(move || packs_cache_writes(&cache_batches));
         let memory = memory::EngineMemory::new(
             local.clone(),
             Arc::clone(&broker),
@@ -2866,3 +2865,12 @@ fn proven_epoch(stored: Option<u64>, recorded: Option<u64>) -> Option<u64> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Whether a cache shard's leader may pack writes into one entry: both
+/// features are finalized. A control plane that predates the cache feature
+/// does not know it needs `raft_batch_entries` first, so an operator could
+/// finalize it alone.
+pub(crate) fn packs_cache_writes(fleet: &FleetGate) -> bool {
+    fleet.supports(felix_common::fleet::RAFT_BATCH_ENTRIES)
+        && fleet.supports(felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES)
+}

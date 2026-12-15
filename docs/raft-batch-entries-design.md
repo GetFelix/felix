@@ -588,10 +588,10 @@ counting blanks.
 
 **Cache shards.** Once `raft_cache_batch_entries` is finalized, the writes
 a leader drains together become one entry with one record per write, and a
-write's version is `base_offset + position`. A packed entry carries the last
-write's written token, so a leader that loses its term can still tell the
-entry was written. The first write's token is dropped, and a retry is
-deduplicated by request id as before. Until then each write is an entry. Every write takes
+write's version is `base_offset + position`. A packed entry carries no
+written token. After a leader change its writes answer NOT_LEADING or
+ELECTING ("may still be written") even if the entry later commits, and a
+retry is deduplicated by request id. Until then each write is an entry. Every write takes
 its offset whether it applies or is refused, because the offset is set at
 the append and apply decides later (decided). A watch already treats its offsets as
 sparse (`docs/protocol.md`, cache watches), so a refused write looks like any
