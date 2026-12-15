@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797333962734,
+  "lastUpdate": 1797337444906,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86528,6 +86528,58 @@ window.BENCHMARK_DATA = {
             "range": "55032.72",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 837772.19\nmean: 812895.99\nstdev: 55032.72\ncv: 6.77%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4990b5f0307b5713effc9b06632c659a4f5daed7",
+          "message": "replication: RaftShard owns a shard's served term (#3829) (#3865)\n\n* replication: RaftShard owns a shard's served term (#3829)\n\nThe role watcher in raft/lead.rs is now the one answer to which term a\nbroker takes writes in. It starts a term when the blank entry commits,\nasks the broker's TermHook to get ready (term_starting), and serves the\nterm only once that answers true. It closes the term before it calls\nterm_ended. RaftShard::open_term, GroupRuntime::led_term and the\nservice's StreamEngine::raft_term all read it.\n\nThe service's Leading is the hook: it brings the stream to the committed\ntail and waits for a deposed term's subscribers to be ended before it\nanswers, as its own open did. Its open flag and generation() are gone.\nThe control-plane bar never gated the open and stays in Leading. Reads\nand the engine's own entries keep going by the started term, as before.\n\nThe simulator plugs in its own hook, answers a few ms after each start,\nand checks every publish and group read against those answers, so it\nchecks the same gate as the service.\n\nDeleted: WriteFence (replaced by TermHook), EngineHost, Host, quiesced.\n\nSpec-Unaffected: the served term only gains a wait before it opens, so a term opens later and never earlier; FelixRaftReads' Open guard (an entry of the term applied) still holds wherever the code serves a term, and reads keep their old guard. worker.rs only drops an unused argument.\n\n* replication: cache marks and expiries wait for the served term; sim hook stalls and refuses (#3829)\n\nThe first commit said a cache's expiries and watch marks go by the started\nterm and do not wait for the hook. They do wait: they are writes, and the\nstamper takes the served term. A watch mark asked for in the hop between\nstart and answer was refused and then held back a whole MARK_RETRY_MICROS\n(10 s), so the mark ask and the expiry task now check the served term\nbefore they start. Pinned by a_watch_mark_waits_for_the_served_term.\n\nThe simulator's hook now draws from the seed: it waits for the member's\nearlier ends of the shard and sometimes for the earlier leader to see its\nterm end, takes milliseconds or seconds, and answers false if the term\nended meanwhile. Answers are keyed per start, so a term started twice needs\nits own answer. term_ended steps groups down only for a served term.\n\nCLAUDE.md and ARCHITECTURE.md name engine::TermHook.\n\n* docs: CLAUDE.md names engine::TermHook (#3829)\n\n* replication: a placement transfer waits for a majority to answer (#3829)\n\nThe simulator's a_planned_transfer_flushes_leader_held_claims failed at\nseed 3 once the hook's seed took one more draw from the run's rng. Main\nfails the same way with that one extra draw, so the case was already\nthere. Both failed flushes were placement transfers by a leader that had\nbeen cut off for 1.6 s and 2.1 s: its peers still counted as answering\n(the live window is several seconds, so an idle group's slow heartbeats\ncount), so placement asked a transfer, the hand-over closed the term,\nand the flush could neither propose (lease lapsed) nor commit. The claims\nfell back to redelivery. Every hand-over was at a served term; the\nserved-term change is not involved.\n\nThe driver now asks one leadership round (a read-index round) before a\nplacement transfer, and with no majority answering gives the permit back\nand looks again in a second. A shorter live window would not do: an idle\ngroup's followers answer only every idle heartbeat. Refusing is right for\na planned transfer: nothing is due, and the transfer could not reach its\ntarget anyway. Transfers a membership step needs are unchanged.\n\nPinned by a_leader_no_majority_answers_asks_no_placement_transfer, which\nfails with the round removed.\n\n* replication: back off a cut-off leader's placement rounds; tell silence from a lost term (#3867)",
+          "timestamp": "2026-12-15T12:18:07Z",
+          "tree_id": "dcc58cdca36cdb51b6e20271cef090dd72ed38ec",
+          "url": "https://github.com/GetFelix/felix/commit/4990b5f0307b5713effc9b06632c659a4f5daed7"
+        },
+        "date": 1797337444095,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 646526.75,
+            "range": "71961.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 646526.75\nmean: 647739.67\nstdev: 71961.96\ncv: 11.11%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 646526.75,
+            "range": "71961.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 646526.75\nmean: 647739.67\nstdev: 71961.96\ncv: 11.11%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 160520.39,
+            "range": "6876.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 160520.39\nmean: 157455.79\nstdev: 6876.08\ncv: 4.37%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1605203.92,
+            "range": "68760.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1605203.92\nmean: 1574557.93\nstdev: 68760.76\ncv: 4.37%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
