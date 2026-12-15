@@ -192,9 +192,9 @@ tests for the move:
 Nothing openraft can use. `RaftLog` is a log of records read as an
 openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
 opens on yet (`raft_log.rs:143` `RaftLog`,
-`raft_log/store.rs:75` `RaftStore`). The
+`raft_log/store.rs:73` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
-(`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
+(`felix-storage/src/log.rs:27` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
 
 The memory filesystem the issue names, `fs/mem.rs`, is the simulator's. It
@@ -377,7 +377,7 @@ So a memory group is a **replaceable** group: it may admit or answer a write
 only while the broker's control-plane lease holds. The check moves from the
 fence into the engine, at the two places every Raft write already passes:
 admission into `propose` (next to the term check) and the answer
-(`raft/group.rs:2834` `admit`).
+(`raft/group.rs:2833` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
@@ -699,7 +699,7 @@ few map entries.
 Each member also runs its own tasks: the leadership task
 (`raft/group.rs:983` `lead`), the target driver
 (`raft/group.rs:1073` `driver`), the propose queue
-(`raft/group.rs:2899` `spawn`), and openraft's core and state machine worker.
+(`raft/group.rs:2898` `spawn`), and openraft's core and state machine worker.
 That is five tasks a group, 5,000 at 1,000 memory shards.
 
 A memory group needs less of this, and PR 3 builds it lighter. It has no

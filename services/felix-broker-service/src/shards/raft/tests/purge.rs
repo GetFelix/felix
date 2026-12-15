@@ -419,17 +419,17 @@ async fn a_member_back_after_a_purge_leads_with_no_record_lost_or_offset_reused(
 }
 
 /// **A member restarted after a purge serves as before.** It opens from the
-/// purge snapshot and the log above it: the membership, the consumer-group
-/// table and the cut batches the log forgot come from the snapshot, the floor
-/// from the trim record, and offsets go on past the tail.
+/// purge snapshot and the log above it: the membership and the
+/// consumer-group table come from the snapshot, the floor from the trim
+/// record, and offsets go on past the tail.
 #[tokio::test]
 async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
-    use felix_broker::{CreatedBy, CreationToken, GroupEntry, GroupOp, SequenceReuse};
+    use felix_broker::{CreatedBy, CreationToken, GroupEntry, GroupOp};
 
     let root = tempfile::tempdir().expect("tempdir");
     let orders = key("orders", 0);
-    // Small segments, so the purge drops the ones holding the group and the
-    // cut batch and only the snapshot still has them.
+    // Small segments, so the purge drops the one holding the group and only
+    // the snapshot still has it.
     let small = || LogConfig {
         fsync_mode: FsyncMode::None,
         preallocate_segments: false,
@@ -451,7 +451,7 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
         let term = shards.leading(&orders).expect("term");
         let engine = engine(&shards);
         let raft = shards.shard_for(&orders).expect("raft engine");
-        // A group and a cut batch, both written below the purge point.
+        // A group, written below the purge point.
         let cre = CreationToken {
             term,
             index: 0,
@@ -468,7 +468,6 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
         raft.await_commit(written, std::time::Duration::from_secs(10))
             .await
             .expect("group committed");
-        write_batch(&shards, &orders, 9, 0, 0, 2, &[b"cut"]).await;
         const FILL: &[u8] = &[7; 200];
         for _ in 0..8 {
             publish(&broker, &engine, term, FILL).await;
@@ -535,38 +534,6 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
     let billing = groups.read().table().group("billing").map(|g| g.cursor);
     assert_eq!(billing, Some(3), "the group table came back");
 
-    // The cut batch's records are purged, so only the snapshot still names it.
-    let handle = broker
-        .resolve_stream_handle("t1", "ns", "orders", 0)
-        .await
-        .expect("handle");
-    let turn = broker.producer_turn(&handle, 9).await;
-    let resent = engine
-        .publish_idempotent_on_raft(
-            &broker,
-            &handle,
-            &orders,
-            term,
-            turn,
-            0,
-            SequenceReuse::Refuse,
-            vec![
-                bytes::Bytes::from_static(b"cut"),
-                bytes::Bytes::from_static(b"rest"),
-            ],
-            Default::default(),
-            std::time::Duration::from_secs(10),
-        )
-        .expect("a Raft shard");
-    assert!(
-        matches!(
-            resent,
-            Err(crate::shards::engine::RaftRefusal::Broker(
-                felix_broker::BrokerError::SequenceExpired { sequence: 0 }
-            ))
-        ),
-        "a cut batch the purge dropped was accepted again"
-    );
     let next = publish(&broker, &engine, term, b"r6").await;
     assert!(next >= tail, "offset {next} given out again below {tail}");
     EngineShards::shutdown(&*shards).await;

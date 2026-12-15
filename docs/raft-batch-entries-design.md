@@ -43,15 +43,15 @@ level 63, after `raft_snapshot_offsets` and `raft_reform_offsets`) a stream
 shard's leader proposes a plain, conditional or idempotent publish of
 several records as one entry, a data frame of those records on disk, and
 dedupe holds the batch whole. Apply takes both shapes whatever the gate
-says. A batch of one, a Kafka producer's records and the rest of a batch
-cut as pieces still go as an entry per record, so the piece machinery stays
-until step 8. Once the feature is finalized the control plane blocks a
-re-form plan that cannot use offset bounds. `FelixRaftIdempotent` has the
-whole-batch entry (`WholeFrom`), with snapshots, installs and purges over it.
-`FelixRaftBatch` checks whole entries across snapshots, purges and installs,
-`FelixRaftCond` a conditional batch entry decided once at its base offset, and
-`FelixRaftReform` the reservation and a group of one's re-form bounds in
-offsets, each with a mutant that breaks when its rule is dropped.
+says. A batch of one and a Kafka producer's records (each a batch of one)
+still go as an entry per record. Once the feature is finalized the control
+plane blocks a re-form plan that cannot use offset bounds.
+Step 8 is built: no build writes a piece. Before the fleet finalizes
+`raft_batch_entries` a plain publish of several records is still an entry
+per record, and a conditional or idempotent one of several is refused with
+nothing written. A log or snapshot that holds a piece does not open (see
+"Logs that hold pieces"). `FelixRaftCond` stays, without its piece
+configurations (see "The TLA models").
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -470,13 +470,57 @@ The index line stays for indexes, whose rate the entry count still bounds.
 ## What goes away
 
 On the Raft path: `Piece`, `CondPiece` and the `Continues` refusal;
-`log::conditional` (`resolve`, `read_range`, `read_bound`); `OpenBatch`,
-`Holds::Piece` and the quiet runs in `raft/commit.rs`; the `Skips` table and
-`SkipClaim`; the "send the rest" path for an idempotent batch (`NOT_THE_REST`,
-`position`); and gap segments. The Kafka empty batch that moves a consumer
+`log::conditional` (`resolve`, `read_range`, `read_bound`); `OpenBatch` and
+`Holds::Piece` in `raft/commit.rs`; the "send the rest" path for an
+idempotent batch (`NOT_THE_REST`, `position`) and the producer table's cut
+batches; and gap segments. The quiet runs, the `Skips` table and `SkipClaim`
+stay (below). The Kafka empty batch that moves a consumer
 past a trailing run of offsets with no record stays (`felix-kafka`
 `records.rs`, used from `api/fetch.rs`): internal entries no longer cause
 such a run, but a re-form jump or a trim at the end of a page still does.
+
+**Logs that hold pieces.** A log written before the fleet finalized
+`raft_batch_entries` can hold piece entries: every 0.8 preview before step
+7 wrote a conditional or idempotent batch of several records that way.
+Step 8 deletes their apply path, so no member may ever apply one again.
+Decided: such a log is refused, never read.
+
+- **On disk.** Code 9 stays known to the scan only so it can refuse it. A
+  frame whose header verifies and names code 9 fails the open with an error
+  that names the piece and what to do. It is never repaired as a torn tail,
+  past the durable mark or with `repair_checksum_tail` included, since
+  dropping it would cut a committed entry from one copy. A piece in the tail
+  or active segment fails the open. One inside a sealed segment with a valid
+  index is not decoded at open and fails the first read that reaches it, by
+  entry index or by offset. Neither is ever skipped. A header that does not
+  verify is damage and follows the usual rules.
+- **On the wire.** A peer's append that carries a piece (tags 4 and 10) is
+  refused when it is decoded, so a member never stores one as a plain
+  record. The tags are retired and never reused.
+- **In snapshots.** Producer state that holds a cut batch (one written in
+  part as pieces) is refused when it is read, from a local file or an
+  installed snapshot.
+
+A member either refuses and stops, or never reaches a piece: a copy whose
+purge passed a whole piece batch opens and serves, and whether a producer
+snapshot survived or a sealed segment's index is intact also decides it. None
+applies anything in a piece's place, so members can lose availability but
+never hold different state. The operator path is the alpha
+one: the cluster, or the shard's copies, start again on empty directories.
+A log that only ever held plain publishes, single records and batch entries
+opens as before.
+
+Keeping a decoder and apply for old pieces was the other option. It would
+keep `OpenBatch`, the cut-batch reads and the producer table's cuts alive
+for logs no 0.8 release writes, which is most of what this step deletes.
+
+**The quiet runs and `Skips` stay.** A frame before a log's offset-rule
+marker takes an offset even when it holds no record, every log starts
+before its marker, and a record can be proposed before the marker applies.
+So a run of such offsets can sit just below a record, and `skipped_before`
+still has to count it from the apply. Only the piece parts of the count go.
+The table becomes dead only once every log starts switched, which is a
+format change of its own.
 
 **`skipped_before` stays, with a different job.** It no longer counts
 entries, because no entry that holds no record takes an offset. It counts
@@ -538,7 +582,7 @@ Each code PR changes its models in the same PR. Step 1's changes to
 | --- | --- |
 | `FelixRaft` | Entries carry a count; a member's offsets are the union of `[base, base + count)` over its committed entries. `OffsetsDense` drops `skipped` |
 | `FelixRaftBatch` | Most of it models pieces, cuts and finishing a cut batch. Shrinks to whole-batch dedupe, and its cut knobs go |
-| `FelixRaftCond` | Retired. Its two checks become trivial; the refused entry is checked in `FelixRaft` |
+| `FelixRaftCond` | Not retired: `FelixRaft` does not model conditionals, and the precondition checks back live code. Its piece configurations go, and an `ASSUME` keeps any batch of more than one record a whole entry (`CondWhole`) |
 | `FelixRaftIdempotent` | Dedupe per batch, not per piece |
 | `FelixRaftReform` | The floor is an offset; the epoch starts at a first index and a first offset, each the maximum of its own bounds; entries hold several records; relaxed fsync, so a power cut takes an entry counted before its fsync; `raft-reserved` in offsets |
 | `FelixRaftPlacement` | `OffsetNeverReused` restated in offsets |
@@ -693,8 +737,9 @@ its index, so index bounds still cover offsets.
    batch.
    `FelixRaftBatch`, `FelixRaftIdempotent`. Needs steps 5 and 6 on main.
 8. **Delete the piece machinery** listed in "What goes away", the piece
-   frame kind with it, and retire
-   `FelixRaftCond`.
+   frame kind with it, and the piece configurations of `FelixRaftCond`,
+   `FelixRaftBatch` and `FelixRaftIdempotent`. A log that holds a piece is
+   refused (see "Logs that hold pieces").
 9. **Cache shards batch writes per entry.** Versions are already offsets
    from step 4.
 10. **Docs and status**: `docs/durable-storage.md`, `docs/per-shard-raft.md`
@@ -712,7 +757,11 @@ Every step through 9 lands before v9 freezes. Steps 2, 3 and 5 change bytes
 on disk: the frame (with the reserved stream id), the snapshot's next offset,
 `raft-reserved`, the `raft-epoch` file and the control plane's floor and
 bases. Step 8 removes the piece codes, so the frozen format carries no dead
-codes. Steps 4, 7 and 9 add no new fields but change what stored values mean:
+frame or record codes: frame code 9 is known only to refuse a frame that uses
+it, and the record format's piece bits are unknown flags. Producer snapshot
+v5, `producers.forgotten` and the stream snapshot keep tables and `pieces`
+fields that are always empty, kept so a file with cut state is refused
+(`HoldsCut`) rather than silently rebuilt. Steps 4, 7 and 9 add no new fields but change what stored values mean:
 whether a count-0 entry takes an offset, how many records a frame holds, and
 cache versions in snapshots. A log written before them would read
 differently after, which a frozen format cannot allow.

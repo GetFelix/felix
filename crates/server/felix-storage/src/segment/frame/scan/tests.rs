@@ -2,7 +2,9 @@ use crate::log::Index;
 use tempfile::tempdir;
 
 use super::*;
-use crate::segment::frame::tests::{blank, data, reseal, scan, segment_header, write_segment};
+use crate::segment::frame::tests::{
+    blank, data, reseal, retired_piece, scan, segment_header, write_segment,
+};
 use crate::segment::frame::{Frame, FrameKind, encode_frame};
 
 /// Three frames: a batch, a blank, and a batch of five records whose bytes
@@ -305,4 +307,67 @@ fn a_frame_whose_offsets_would_wrap_is_corruption() {
     std::fs::write(&path, &last_only).expect("write");
     assert!(scan(&path, false).is_err());
     assert_eq!(scan(&path, true).expect("repair").valid_bytes, start);
+}
+
+fn is_retired(err: StorageError) -> bool {
+    matches!(
+        err,
+        StorageError::Corruption(Corruption {
+            kind: CorruptionKind::RetiredPiece { .. },
+            ..
+        })
+    )
+}
+
+/// A piece is a committed entry this build cannot read, so a last frame
+/// that is one is refused under every repair rule: past the durable mark,
+/// with `repair_checksum_tail`, and whatever lies after it.
+#[test]
+fn a_retired_piece_as_the_last_frame_is_never_repaired() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let frames = [data(7, 100, 3), blank(8, 103)];
+    let (mut bytes, spans) = write_segment(&path, segment_header(7, 100), &frames);
+    let start = spans[1].1;
+    bytes.extend_from_slice(&retired_piece(9, 103));
+    std::fs::write(&path, &bytes).expect("write");
+    for unsynced_from in [None, Some(0), Some(start)] {
+        for checksum_tail in [false, true] {
+            let repair = TailRepair {
+                checksum_tail,
+                unsynced_from,
+            };
+            let err = scan_frames(&path, 0, "t", 64, repair).expect_err("a piece");
+            assert!(is_retired(err), "{repair:?}");
+        }
+    }
+    // Its body cut short, as a torn write would leave it: still a piece.
+    let mut cut = bytes.clone();
+    cut.truncate(cut.len() - 3);
+    std::fs::write(&path, &cut).expect("write");
+    let repair = TailRepair {
+        checksum_tail: true,
+        unsynced_from: Some(start),
+    };
+    let err = scan_frames(&path, 0, "t", 64, repair).expect_err("a cut piece");
+    assert!(is_retired(err));
+    // The scan reads only.
+    assert_eq!(std::fs::read(&path).expect("read"), cut);
+}
+
+#[test]
+fn a_retired_piece_inside_a_segment_is_refused() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let (bytes, spans) = write_segment(&path, segment_header(7, 100), &[data(7, 100, 3)]);
+    let mut more = bytes[..spans[0].1 as usize].to_vec();
+    more.extend_from_slice(&retired_piece(8, 103));
+    let mut after = Vec::new();
+    encode_frame(&mut after, &data(9, 104, 2));
+    more.extend_from_slice(&after);
+    std::fs::write(&path, &more).expect("write");
+    for checksum_tail in [false, true] {
+        let err = scan(&path, checksum_tail).expect_err("a piece");
+        assert!(is_retired(err));
+    }
 }

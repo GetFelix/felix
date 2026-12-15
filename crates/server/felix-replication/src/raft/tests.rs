@@ -233,15 +233,26 @@ struct Net {
     /// gives them (`peer/order.rs`), in the order they are handed over.
     in_turn: std::sync::atomic::AtomicBool,
     order: Arc<crate::peer::Order>,
-    /// While set, every other append that carries entries to a broker is held
-    /// until the one after it has been handled, or 50 ms, so the later one
-    /// gets there first unless it waits for its turn.
+    /// While set, every other append that carries entries to a member is held
+    /// until the one after it has been handled or waits for its turn behind
+    /// it, so the later one gets there first unless it waits for its turn.
+    /// One with no append after it in 100 ms goes on alone.
     swap_pairs: std::sync::atomic::AtomicBool,
-    /// Appends that carry entries handed over, by broker, while swapping,
-    /// and what the held one waits on.
-    swapped: parking_lot::Mutex<HashMap<String, (u64, Arc<tokio::sync::Notify>)>>,
+    /// Appends that carry entries to each member while swapping, by turn key.
+    swapped: parking_lot::Mutex<HashMap<u64, Swapped>>,
+    /// Held appends that the one after them overtook.
+    overtaken: std::sync::atomic::AtomicU64,
     /// Appends refused for a missing previous entry, while `swap_pairs` is set.
     refusals: std::sync::atomic::AtomicU64,
+}
+
+/// One member's appends that carry entries while `swap_pairs` is set.
+#[derive(Default)]
+struct Swapped {
+    /// How many have been handed over.
+    sent: u64,
+    /// The number of the latest one answered.
+    handled: u64,
 }
 
 /// A vote or pre-vote request and its answer.
@@ -271,6 +282,31 @@ impl Net {
 }
 
 impl Net {
+    /// Holds the `nth` append that carries entries to `key` until the one
+    /// after it has been handled, or waits for its turn behind it.
+    async fn hold_for_next(&self, key: u64, nth: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = tokio::time::Instant::now();
+        loop {
+            let (sent, handled) = self
+                .swapped
+                .lock()
+                .get(&key)
+                .map_or((false, false), |pair| (pair.sent > nth, pair.handled > nth));
+            if sent && (handled || self.order.waiting(key)) {
+                self.overtaken.fetch_add(1, Relaxed);
+                return;
+            }
+            // Both well inside the leader's deadline, past which it drops
+            // this append and its turn.
+            let limit = Duration::from_millis(if sent { 500 } else { 100 });
+            if start.elapsed() >= limit {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     fn refused_entries(&self, broker: &str) {
         let mut heal = self.heal_after.lock();
         let Some(left) = heal.get_mut(broker) else {
@@ -308,24 +344,26 @@ impl RaftTransport for Net {
         use std::sync::atomic::Ordering::Relaxed;
         // Before anything waits: the order sends start in is the order sent.
         let entries = matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty());
-        let turn = (entries && self.in_turn.load(Relaxed)).then(|| {
+        let key = entries.then(|| {
             use std::hash::{Hash, Hasher};
             let mut key = std::collections::hash_map::DefaultHasher::new();
             (&request.group, request.to()).hash(&mut key);
-            self.order.take(key.finish())
+            key.finish()
         });
+        let turn = key
+            .filter(|_| self.in_turn.load(Relaxed))
+            .map(|key| self.order.take(key));
         let swapping = entries && self.swap_pairs.load(Relaxed);
-        let swap = swapping.then(|| {
+        let swap = key.filter(|_| swapping).map(|key| {
             let mut swapped = self.swapped.lock();
-            let (nth, handled) = swapped.entry(request.to().broker.to_string()).or_default();
-            *nth += 1;
-            (*nth % 2 == 1, Arc::clone(handled))
+            let pair = swapped.entry(key).or_default();
+            pair.sent += 1;
+            (key, pair.sent)
         });
-        if let Some((true, handled)) = &swap {
-            let next = handled.notified();
-            tokio::pin!(next);
-            next.as_mut().enable();
-            let _ = tokio::time::timeout(Duration::from_millis(50), next).await;
+        if let Some((key, nth)) = swap
+            && nth % 2 == 1
+        {
+            self.hold_for_next(key, nth).await;
         }
         self.sent.fetch_add(1, Relaxed);
         if request.beat.alone {
@@ -465,9 +503,6 @@ impl RaftTransport for Net {
             Some(runtime) => runtime.handle_unchecked_in_turn(request, turn).await,
             None => Err(Refused::Unreachable(format!("{broker} is down"))),
         };
-        if let Some((false, handled)) = &swap {
-            handled.notify_waiters();
-        }
         if swapping
             && matches!(
                 &answer,
@@ -477,6 +512,12 @@ impl RaftTransport for Net {
             )
         {
             self.refusals.fetch_add(1, Relaxed);
+        }
+        // After the refusal is counted: the held append goes on at this.
+        if let Some((key, nth)) = swap
+            && let Some(pair) = self.swapped.lock().get_mut(&key)
+        {
+            pair.handled = pair.handled.max(nth);
         }
         if let Some((from, to)) = vote_to {
             let answer = match &answer {
@@ -717,7 +758,6 @@ impl Cluster {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             };
             match member.raft().client_write(command).await {
                 Ok(written) => return written.log_id.index,
@@ -755,7 +795,6 @@ impl Cluster {
                     publisher: None,
                     headers: None,
                     written: None,
-                    cond: None,
                 })
             });
             for written in futures::future::join_all(writes)
@@ -2286,7 +2325,6 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
         payload: Bytes::from_static(b"proposed"),
         producer: None,
         written: Some(token),
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -2344,7 +2382,6 @@ fn a_commands_token_is_not_serialized() {
         payload: Bytes::from_static(b"p"),
         producer: None,
         written: Some(token),
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -2783,7 +2820,6 @@ async fn a_restarted_member_reads_back_publisher_and_headers() {
         publisher: Some(publisher.clone()),
         headers: Some(Box::new(headers.clone())),
         written: None,
-        cond: None,
     };
     let at = member
         .raft()
@@ -2951,7 +2987,6 @@ async fn a_follower_far_behind_catches_up_over_a_gigabit_link() {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         };
         last = member
             .raft()
@@ -3179,7 +3214,6 @@ async fn a_healed_cut_commits_within_about_a_heartbeat() {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         })
         .await
     });
@@ -3701,7 +3735,6 @@ async fn an_entry_waiting_on_dead_brokers_commits_within_about_a_heartbeat_of_on
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         })
         .await
     });
@@ -3834,7 +3867,6 @@ async fn late_open_to_first_commit(wake: bool) -> Duration {
                     publisher: None,
                     headers: None,
                     written: None,
-                    cond: None,
                 })
                 .await
             })
@@ -4139,7 +4171,6 @@ fn a_group_write_round_trips_through_its_record() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let record = ShardCodec.encode_data(&group()).expect("encode");
     assert_eq!(record.mark, felix_storage::log::RecordMark::Group);
@@ -4172,8 +4203,6 @@ fn a_group_write_round_trips_through_its_record() {
     let producer = types::ProducerMark {
         producer_id: 1,
         sequence: 1,
-        position: 0,
-        len: 1,
     };
     let refusals: [fn(&mut Command, types::ProducerMark); 6] = [
         |c, _| c.commit = true,
@@ -4220,86 +4249,67 @@ fn a_dropped_tick_is_counted_for_the_broker() {
     );
 }
 
-/// **A conditional piece is kept only at `expected + position`, is stored
-/// with the log's piece mark and reads back as the same place with no
-/// offset.** So every piece of a batch proposed as one run is kept or
-/// every piece blanked, and a piece is never stored with another meaning.
+/// **A conditional record is kept only at its expected offset, and a stored
+/// record of a longer batch is never read back as a command.** A batch of
+/// more than one record is one batch entry, so a log that holds one record
+/// of it alone is refused rather than serve part of a batch as all of it.
 #[test]
-fn a_conditional_piece_round_trips_through_its_record() {
-    use felix_storage::log::{CondPiece, LogRecord, RecordMark};
-    let piece = |expected| Command {
+fn a_stored_batch_record_is_refused_and_a_conditional_record_kept_at_its_offset() {
+    use felix_storage::log::{LogRecord, ProducerBatch, RecordMark};
+    let conditional = Command {
         offset_rule: false,
         packed: 0,
         timestamp_micros: 9,
         payload: Bytes::from_static(b"b"),
         producer: None,
-        expected,
+        expected: Some(10),
         trim: None,
         commit: false,
         group: false,
         publisher: None,
         headers: None,
         written: None,
-        cond: Some(types::CondPlace {
-            position: 1,
+    };
+    assert!(!conditional.blank_at(10));
+    assert!(conditional.blank_at(11));
+    assert!(conditional.blank_at(9));
+    let stored = |mark| LogRecord {
+        offset: 11,
+        timestamp_micros: 9,
+        checksum: 0,
+        payload: Bytes::from_static(b"b"),
+        mark,
+        publisher: None,
+        headers: None,
+        generation: 3,
+    };
+    let pieces = [
+        RecordMark::Opens(ProducerBatch {
+            producer_id: 1,
+            sequence: 1,
             len: 3,
         }),
-    };
-    assert!(!piece(Some(10)).blank_at(11));
-    assert!(piece(Some(10)).blank_at(10));
-    assert!(piece(Some(10)).blank_at(12));
-    assert!(piece(Some(u64::MAX)).blank_at(0));
-    let record = ShardCodec.encode_data(&piece(Some(10))).expect("encode");
+        RecordMark::Continues,
+    ];
+    for mark in pieces {
+        let err = ShardCodec.decode_data(stored(mark)).expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{mark:?}");
+    }
+    // A batch of one keeps its own mark.
+    let one = RecordMark::Opens(ProducerBatch {
+        producer_id: 1,
+        sequence: 1,
+        len: 1,
+    });
+    let read = ShardCodec.decode_data(stored(one)).expect("decode");
     assert_eq!(
-        record.mark,
-        RecordMark::CondPiece(CondPiece {
-            position: 1,
-            len: 3
+        read.producer,
+        Some(types::ProducerMark {
+            producer_id: 1,
+            sequence: 1,
         })
     );
-    let read = ShardCodec
-        .decode_data(LogRecord {
-            offset: 11,
-            timestamp_micros: record.timestamp_micros,
-            checksum: 0,
-            payload: record.payload,
-            mark: record.mark,
-            publisher: None,
-            headers: None,
-            generation: 3,
-        })
-        .expect("decode");
-    assert_eq!(read, piece(None));
-    let refusals: [fn(&mut Command); 6] = [
-        |c| c.commit = true,
-        |c| c.group = true,
-        |c| c.trim = Some(1),
-        |c| {
-            c.producer = Some(types::ProducerMark {
-                producer_id: 1,
-                sequence: 1,
-                position: 1,
-                len: 3,
-            })
-        },
-        |c| {
-            c.cond = Some(types::CondPlace {
-                position: 0,
-                len: 1,
-            })
-        },
-        |c| {
-            c.cond = Some(types::CondPlace {
-                position: 3,
-                len: 3,
-            })
-        },
-    ];
-    for refuse in refusals {
-        let mut command = piece(Some(10));
-        refuse(&mut command);
-        ShardCodec.encode_data(&command).expect_err("refused");
-    }
+    assert_eq!(ShardCodec.encode_data(&read).expect("encode").mark, one);
 }
 
 /// **A leader reports how far it has replicated to each other member**, for

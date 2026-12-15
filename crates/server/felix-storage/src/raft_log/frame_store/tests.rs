@@ -27,6 +27,7 @@ use tempfile::tempdir;
 
 use super::writer::{AppendStep, apply_extensions};
 use super::*;
+use crate::log::RecordMark;
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::{append, append_flushed};
 use crate::raft_log::tests::{Codec, Types, all, blank, frame_config, log_id, normal, open_frames};

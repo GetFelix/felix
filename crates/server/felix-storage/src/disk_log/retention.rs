@@ -377,11 +377,9 @@ impl LogInner {
     /// Take `chosen` off the head of the list, then forget the producer
     /// batches and trim records below the new base.
     ///
-    /// The forgotten batches are saved first, from a pruned copy, because a
-    /// batch forgotten here is in no record once the files go. A failed save
-    /// changes nothing, so the pass can be retried. A producer evicted past
-    /// [`super::producers::MAX_CUTS`] earlier is saved here too, by whichever
-    /// purge comes next: until then only memory refuses its re-send.
+    /// The forgotten producers are saved first, from a pruned copy, because
+    /// a producer forgotten here is in no record once the files go. A failed
+    /// save changes nothing, so the pass can be retried.
     fn remove_head(
         &self,
         segments: &mut super::segments::SegmentSet,
@@ -404,7 +402,7 @@ impl LogInner {
         Ok(removed)
     }
 
-    /// Save the forgotten batches if the file does not have them. Called
+    /// Save the forgotten producers if the file does not have them. Called
     /// holding the `producers` lock.
     pub(super) fn store_forgotten(
         &self,

@@ -2,9 +2,9 @@
 //! retention leave behind, and how much of the log an open has to read.
 
 use super::*;
-use crate::disk_log::{ForgottenCuts, ProducerSequence, UnfinishedBatch, crash_point};
+use crate::disk_log::{ForgottenProducers, ProducerSequence, crash_point};
 use crate::log::Index;
-use crate::log::{BatchPiece, PayloadDigest, ProducerBatch, RecordMark};
+use crate::log::{PayloadDigest, RecordMark};
 
 /// One idempotent batch, marked as the broker marks it.
 fn marked(producer: u64, sequence: u64, payloads: &[&str]) -> Vec<AppendRecord> {
@@ -329,9 +329,12 @@ async fn a_raft_purge_past_a_producer_refuses_its_first_batch_again() {
     let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
     lead(&log).await;
     assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
-    let cuts = log.forgotten_cuts_from(tail).await.expect("cuts");
-    assert_eq!(cuts.sequence(9), Some(0));
-    assert_eq!(ForgottenCuts::decode(&cuts.encode()), Some(cuts.clone()));
+    let forgotten = log.forgotten_producers_from(tail).await.expect("forgotten");
+    assert_eq!(forgotten.sequence(9), Some(0));
+    assert_eq!(
+        ForgottenProducers::decode(&forgotten.encode()),
+        Ok(forgotten.clone())
+    );
     log.shutdown().await.expect("shutdown");
 
     let copy_dir = tempdir().expect("dir");
@@ -339,7 +342,7 @@ async fn a_raft_purge_past_a_producer_refuses_its_first_batch_again() {
         let copy = DiskLog::open(copy_dir.path(), "t/ns/s/0", raft_config()).expect("open");
         copy.reset_to(tail).await.expect("reset");
         assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Unknown);
-        copy.remember_forgotten_cuts(tail, cuts)
+        copy.remember_forgotten_producers(tail, forgotten)
             .await
             .expect("remember");
         assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Retired);
@@ -409,28 +412,6 @@ async fn the_rest_of_a_batch_is_written_only_while_it_is_open_at_the_tail() {
     assert_eq!(log.producer_sequence(4, 0), ProducerSequence::Unknown);
 }
 
-/// The record at `position` of producer 9's batch `sequence` of `len`,
-/// marked as a Raft log marks it.
-fn piece(sequence: u64, position: u32, len: u32, payload: &str) -> AppendRecord {
-    let mark = match position {
-        0 => RecordMark::Opens(ProducerBatch {
-            producer_id: 9,
-            sequence,
-            len,
-        }),
-        _ => RecordMark::Piece(BatchPiece {
-            producer_id: 9,
-            sequence,
-            position,
-            len,
-        }),
-    };
-    AppendRecord {
-        mark,
-        ..record(payload)
-    }
-}
-
 fn raft_config() -> LogConfig {
     LogConfig {
         raft_log: true,
@@ -451,285 +432,19 @@ async fn lead(log: &DiskLog) {
 }
 
 /// The producer state the snapshot file holds and the offset it is as of.
+#[cfg(feature = "raft")]
 fn saved(dir: &TempDir) -> (crate::disk_log::producers::ProducerState, Offset) {
-    crate::disk_log::producers::load(dir.path()).expect("a snapshot")
+    crate::disk_log::producers::load(dir.path())
+        .expect("load")
+        .expect("a snapshot")
 }
 
-/// A batch another record cut is still known after a restart, whether the
-/// open reads it from the snapshot or from the records, and the pieces it
-/// was owed then finish it.
-#[tokio::test]
-async fn a_cut_batch_is_known_again_after_a_restart() {
-    let dir = tempdir().expect("dir");
-    let cut = Some(UnfinishedBatch {
-        first: Some(0),
-        held: 2,
-        len: 3,
-        digest: digest(&["a", "b"]),
-    });
-    {
-        let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
-        lead(&log).await;
-        log.append(&[piece(0, 0, 3, "a"), piece(0, 1, 3, "b")])
-            .await
-            .expect("append");
-        // Enough after the cut to roll, so a snapshot is saved past it.
-        for _ in 0..6 {
-            log.append(&records(FILLED)).await.expect("append");
-        }
-        assert_eq!(log.producer_unfinished(9, 0), cut);
-        log.shutdown().await.expect("shutdown");
-    }
-    let (snapshot, as_of) = saved(&dir);
-    assert!(as_of > 2, "as of {as_of}");
-    assert_eq!(snapshot.unfinished(9, 0), cut);
-    for snapshot in [true, false] {
-        if !snapshot {
-            std::fs::remove_file(snapshot_path(&dir)).expect("remove");
-        }
-        let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-        lead(&log).await;
-        assert_eq!(log.producer_unfinished(9, 0), cut, "snapshot: {snapshot}");
-        assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Unknown);
-        log.shutdown().await.expect("shutdown");
-    }
-
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-    lead(&log).await;
-    let last = log.append(&[piece(0, 2, 3, "c")]).await.expect("append");
-    assert_eq!(log.producer_unfinished(9, 0), None);
-    assert_eq!(
-        log.producer_sequence(9, 0),
-        ProducerSequence::Held {
-            first: 0,
-            last: last.last_offset,
-            digest: digest(&["a", "b", "c"]),
-        }
-    );
-}
-
-/// A log whose head was removed past a cut batch's first record, with a
-/// later record of the batch still in it, knows the batch as one it cannot
-/// finish: a purge, or a copy that starts inside the batch. Forgotten, the
-/// re-send would be taken as a new batch and the records still here
-/// written again. A reopen reads the same from what is left.
-#[tokio::test]
-async fn a_cut_batch_whose_first_record_is_removed_cannot_be_finished() {
-    let dir = tempdir().expect("dir");
+/// Appends producer 9's batch 0 and enough records after it for a purge to
+/// pass it. Returns the log and the last offset written.
+async fn batch_then_filled(dir: &TempDir) -> (DiskLog, Offset) {
     let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
     lead(&log).await;
-    log.append(&[piece(0, 0, 3, "a")]).await.expect("append");
-    // Enough to seal the segment the first record is in.
-    let mut tail = 0;
-    for _ in 0..12 {
-        tail = log
-            .append(&records(FILLED))
-            .await
-            .expect("append")
-            .last_offset;
-    }
-    // Written by a leader that held the first record, as the rest of it.
-    let second = log.append(&[piece(0, 1, 3, "b")]).await.expect("append");
-    // Enough after it to roll, so a snapshot is saved with the piece in it.
-    for _ in 0..6 {
-        log.append(&records(FILLED)).await.expect("append");
-    }
-    assert_eq!(
-        log.producer_unfinished(9, 0),
-        Some(UnfinishedBatch {
-            first: Some(0),
-            held: 2,
-            len: 3,
-            digest: digest(&["a", "b"]),
-        })
-    );
-
-    let removed = log.trim_before(tail).await.expect("trim");
-    assert!(!removed.is_empty());
-    let base = log.base_offset();
-    assert!(0 < base && base <= second.first_offset, "base {base}");
-    let headless = Some(UnfinishedBatch {
-        first: None,
-        held: 2,
-        len: 3,
-        digest: None,
-    });
-    assert_eq!(log.producer_unfinished(9, 0), headless);
-    log.shutdown().await.expect("shutdown");
-    drop(log);
-
-    // The snapshot was saved with the piece, before or after the trim.
-    let (snapshot, as_of) = saved(&dir);
-    assert!(as_of > second.first_offset, "as of {as_of}");
-    assert_eq!(snapshot.unfinished(9, 0).map(|cut| cut.held), Some(2));
-    for snapshot in [true, false] {
-        if !snapshot {
-            std::fs::remove_file(snapshot_path(&dir)).expect("remove");
-        }
-        let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-        lead(&log).await;
-        assert_eq!(
-            log.producer_unfinished(9, 0),
-            headless,
-            "snapshot: {snapshot}"
-        );
-        log.shutdown().await.expect("shutdown");
-    }
-}
-
-/// A purge past every record of a cut first batch leaves its producer
-/// unknown. The re-send of sequence 0 is refused, not taken as new, and a
-/// reopen from the snapshot still refuses it.
-#[tokio::test]
-async fn a_purge_past_a_cut_batch_refuses_its_resend() {
-    let dir = tempdir().expect("dir");
-    let refused = Some(UnfinishedBatch {
-        first: None,
-        held: 0,
-        len: 0,
-        digest: None,
-    });
-    {
-        let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
-        lead(&log).await;
-        log.append(&[piece(0, 0, 3, "a"), piece(0, 1, 3, "b")])
-            .await
-            .expect("append");
-        let mut tail = 0;
-        for _ in 0..12 {
-            tail = log
-                .append(&records(FILLED))
-                .await
-                .expect("append")
-                .last_offset;
-        }
-        let removed = log.trim_before(tail).await.expect("trim");
-        assert!(!removed.is_empty());
-        assert!(log.base_offset() > 1, "base {}", log.base_offset());
-        assert_eq!(log.producer_unfinished(9, 0), refused);
-        assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Expired);
-        // Enough after the trim to roll, so a snapshot is saved past it.
-        for _ in 0..6 {
-            log.append(&records(FILLED)).await.expect("append");
-        }
-        log.shutdown().await.expect("shutdown");
-    }
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-    lead(&log).await;
-    assert_eq!(log.producer_unfinished(9, 0), refused);
-    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Expired);
-    log.shutdown().await.expect("shutdown");
-}
-
-const REFUSED: Option<UnfinishedBatch> = Some(UnfinishedBatch {
-    first: None,
-    held: 0,
-    len: 0,
-    digest: None,
-});
-
-/// A Raft log holding two of the three records of producer 9's batch 0,
-/// purged past both.
-async fn purged_past_a_cut_batch(dir: &TempDir) -> DiskLog {
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
-    lead(&log).await;
-    log.append(&[piece(0, 0, 3, "a"), piece(0, 1, 3, "b")])
-        .await
-        .expect("append");
-    let mut tail = 0;
-    for _ in 0..12 {
-        tail = log
-            .append(&records(FILLED))
-            .await
-            .expect("append")
-            .last_offset;
-    }
-    assert!(!log.trim_before(tail).await.expect("trim").is_empty());
-    assert!(log.base_offset() > 1, "base {}", log.base_offset());
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-    log
-}
-
-/// A truncation discards the snapshot and reads the records again. None of
-/// them has the purged batch, and its re-send is still refused, also when
-/// the producer's next batch was among the records cut.
-#[tokio::test]
-async fn a_truncation_after_a_purge_still_refuses_the_cut_batch() {
-    let dir = tempdir().expect("dir");
-    let log = purged_past_a_cut_batch(&dir).await;
-    let next = log
-        .append(&[piece(1, 0, 2, "c")])
-        .await
-        .expect("append")
-        .last_offset;
-    log.truncate(next).await.expect("truncate");
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Expired);
-    log.truncate(next - 1).await.expect("truncate");
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-    log.shutdown().await.expect("shutdown");
-    drop(log);
-
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-    log.shutdown().await.expect("shutdown");
-}
-
-/// A reset drops every record, the cut batch's with them. Its re-send is
-/// refused after it, and after a reopen.
-#[tokio::test]
-async fn a_reset_still_refuses_a_cut_batch() {
-    let dir = tempdir().expect("dir");
-    {
-        let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
-        lead(&log).await;
-        log.append(&[piece(0, 0, 3, "a"), piece(0, 1, 3, "b")])
-            .await
-            .expect("append");
-        let tail = log
-            .append(&records(FILLED))
-            .await
-            .expect("append")
-            .last_offset
-            + 1;
-        assert!(
-            log.producer_unfinished(9, 0)
-                .is_some_and(|cut| cut.held == 2)
-        );
-        log.reset_to(tail + 10).await.expect("reset");
-        assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-        assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Expired);
-        log.shutdown().await.expect("shutdown");
-    }
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-    log.shutdown().await.expect("shutdown");
-}
-
-/// The snapshot cannot be saved, so a reopen reads the records. The purged
-/// batch is in none of them and is refused all the same.
-#[tokio::test]
-async fn a_purge_refuses_the_cut_batch_without_a_snapshot() {
-    let dir = tempdir().expect("dir");
-    // In the way of the snapshot's temporary file.
-    std::fs::create_dir(snapshot_path(&dir).with_extension("tmp")).expect("blocker");
-    let log = purged_past_a_cut_batch(&dir).await;
-    log.shutdown().await.expect("shutdown");
-    drop(log);
-    assert!(!snapshot_path(&dir).exists());
-
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Expired);
-    log.shutdown().await.expect("shutdown");
-}
-
-/// Appends a cut batch and enough records after it for a purge to pass it.
-/// Returns the log and the last offset written.
-async fn cut_then_filled(dir: &TempDir) -> (DiskLog, Offset) {
-    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
-    lead(&log).await;
-    log.append(&[piece(0, 0, 3, "a"), piece(0, 1, 3, "b")])
+    log.append(&marked(9, 0, &["a", "b"]))
         .await
         .expect("append");
     let mut tail = 0;
@@ -743,6 +458,15 @@ async fn cut_then_filled(dir: &TempDir) -> (DiskLog, Offset) {
     (log, tail)
 }
 
+/// [`batch_then_filled`], purged past producer 9's batch.
+async fn purged_past_a_batch(dir: &TempDir) -> DiskLog {
+    let (log, tail) = batch_then_filled(dir).await;
+    assert!(!log.trim_before(tail).await.expect("trim").is_empty());
+    assert!(log.base_offset() > 1, "base {}", log.base_offset());
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
+    log
+}
+
 async fn reads_from(log: &DiskLog, start: Offset) -> usize {
     log.read_range(ReadRange {
         start,
@@ -754,59 +478,123 @@ async fn reads_from(log: &DiskLog, start: Offset) -> usize {
     .len()
 }
 
+/// A truncation discards the snapshot and reads the records again. None of
+/// them has the purged batch, and its re-send is still refused, also when
+/// the producer's next batch was among the records cut.
+#[tokio::test]
+async fn a_truncation_after_a_purge_still_refuses_the_purged_producer() {
+    let dir = tempdir().expect("dir");
+    let log = purged_past_a_batch(&dir).await;
+    let next = log
+        .append(&marked(9, 1, &["c"]))
+        .await
+        .expect("append")
+        .last_offset;
+    log.truncate(next).await.expect("truncate");
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
+    log.truncate(next - 1).await.expect("truncate");
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
+    log.shutdown().await.expect("shutdown");
+    drop(log);
+
+    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
+    log.shutdown().await.expect("shutdown");
+}
+
+/// The snapshot cannot be saved, so a reopen reads the records. The purged
+/// batch is in none of them and is refused all the same.
+#[tokio::test]
+async fn a_purge_refuses_the_purged_producer_without_a_snapshot() {
+    let dir = tempdir().expect("dir");
+    // In the way of the snapshot's temporary file.
+    std::fs::create_dir(snapshot_path(&dir).with_extension("tmp")).expect("blocker");
+    let log = purged_past_a_batch(&dir).await;
+    log.shutdown().await.expect("shutdown");
+    drop(log);
+    assert!(!snapshot_path(&dir).exists());
+
+    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
+    log.shutdown().await.expect("shutdown");
+}
+
 /// A producer snapshot of an older version is refused, and the open rebuilds
-/// the state from the log, so a cut evicted before the snapshot is still
-/// carried once a purge passes it.
+/// the state from the log.
 #[tokio::test]
 async fn an_older_snapshot_version_is_refused_and_rebuilt() {
-    use crate::disk_log::producers::{self, MAX_CUTS};
+    use crate::disk_log::producers;
 
     let dir = tempdir().expect("dir");
     let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
     lead(&log).await;
-    // One cut more than the table keeps whole: producer 0's is evicted.
-    let cuts: Vec<AppendRecord> = (0..=MAX_CUTS as u64)
-        .flat_map(|producer| {
-            let opens = AppendRecord {
-                mark: RecordMark::for_batch(producer, 0, 3).next().expect("mark"),
-                ..record("a")
-            };
-            [opens, record("f")]
-        })
-        .collect();
-    let mut last_cut = 0;
-    for chunk in cuts.chunks(512) {
-        last_cut = log.append(chunk).await.expect("append").last_offset;
-    }
-    // Past a rollover, so the snapshot is as of a point after every cut and
-    // the reopen reads none of them again.
+    log.append(&marked(9, 0, &["a", "b"]))
+        .await
+        .expect("append");
+    // Past a rollover, so the snapshot is as of a point after the batch.
     for _ in 0..8 {
         log.append(&records(&["p"; 512])).await.expect("append");
     }
     log.shutdown().await.expect("shutdown");
     drop(log);
 
-    let (state, as_of) = producers::load(dir.path()).expect("a snapshot");
-    assert!(as_of > last_cut, "{as_of} <= {last_cut}");
+    let (state, as_of) = producers::load(dir.path())
+        .expect("load")
+        .expect("a snapshot");
+    assert!(as_of > 1, "{as_of}");
     let mut bytes = producers::encode(&state, as_of);
     bytes[4..6].copy_from_slice(&4u16.to_be_bytes());
-    assert_eq!(producers::decode(&bytes), None);
+    assert!(producers::decode(&bytes).is_err());
     std::fs::write(dir.path().join(producers::snapshot_file_name()), &bytes).expect("write");
 
     let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
+    assert!(matches!(
+        log.producer_sequence(9, 0),
+        ProducerSequence::Held { first: 0, .. }
+    ));
     assert!(!log.trim_before(as_of).await.expect("trim").is_empty());
     let base = log.base_offset();
-    let carried = log.forgotten_cuts_from(base).await.expect("cuts");
-    assert_eq!(carried.sequence(0), Some(0));
+    let carried = log.forgotten_producers_from(base).await.expect("carried");
+    assert_eq!(carried.sequence(9), Some(0));
     log.shutdown().await.expect("shutdown");
 }
 
-/// A purge that cannot save the batches it forgets changes nothing, and
+/// An open refuses a producer snapshot that holds a cut batch, which only a
+/// build before batch entries wrote, instead of rebuilding past it.
+#[tokio::test]
+async fn a_snapshot_that_holds_a_cut_fails_the_open() {
+    use crate::disk_log::producers;
+
+    let dir = tempdir().expect("dir");
+    let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
+    lead(&log).await;
+    log.append(&marked(9, 0, &["a", "b"]))
+        .await
+        .expect("append");
+    for _ in 0..8 {
+        log.append(&records(&["p"; 512])).await.expect("append");
+    }
+    log.shutdown().await.expect("shutdown");
+    drop(log);
+
+    let path = dir.path().join(producers::snapshot_file_name());
+    let mut bytes = std::fs::read(&path).expect("a snapshot");
+    // The first cut table's count, after the open batch's flag (none open).
+    let at = producers::SNAPSHOT_HEADER_LEN + 1;
+    bytes[at..at + 4].copy_from_slice(&1u32.to_be_bytes());
+    let crc = crate::segment::format::crc32(&[&bytes[producers::SNAPSHOT_HEADER_LEN..]]);
+    bytes[20..24].copy_from_slice(&crc.to_be_bytes());
+    std::fs::write(&path, &bytes).expect("write");
+    let err = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect_err("refused");
+    assert!(err.to_string().contains("cut by a leader change"), "{err}");
+}
+
+/// A purge that cannot save the producers it forgets changes nothing, and
 /// succeeds once it can.
 #[tokio::test]
 async fn a_purge_that_cannot_save_what_it_forgets_fails() {
     let dir = tempdir().expect("dir");
-    let (log, tail) = cut_then_filled(&dir).await;
+    let (log, tail) = batch_then_filled(&dir).await;
     let temporary = dir
         .path()
         .join(crate::disk_log::producers::forgotten_temporary_name());
@@ -820,15 +608,15 @@ async fn a_purge_that_cannot_save_what_it_forgets_fails() {
     );
     assert_eq!(log.base_offset(), base);
     assert!(reads_from(&log, base).await > 0);
-    assert!(
-        log.producer_unfinished(9, 0)
-            .is_some_and(|cut| cut.held == 2)
-    );
+    assert!(matches!(
+        log.producer_sequence(9, 0),
+        ProducerSequence::Held { .. }
+    ));
 
     std::fs::remove_dir(&temporary).expect("remove blocker");
     assert!(!log.trim_before(tail).await.expect("trim").is_empty());
     assert!(log.base_offset() > base);
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
     log.shutdown().await.expect("shutdown");
 }
 
@@ -863,13 +651,13 @@ async fn a_purge_that_forgets_nothing_does_not_read_the_forgotten_file() {
     }
 }
 
-/// A power loss after the forgotten batches are saved and before the files
-/// go leaves a longer log. The cut batch is still not taken as new, and the
-/// next purge finishes the job.
+/// A power loss after the forgotten producers are saved and before the
+/// files go leaves a longer log. The producer is still not taken as new, and
+/// the next purge finishes the job.
 #[tokio::test]
 async fn a_power_loss_between_the_save_and_the_unlinks_keeps_the_refusal() {
     let dir = tempdir().expect("dir");
-    let (log, tail) = cut_then_filled(&dir).await;
+    let (log, tail) = batch_then_filled(&dir).await;
     let base = log.base_offset();
     log.stop_after_unlinks(0);
     log.trim_before(tail).await.expect_err("stopped");
@@ -889,17 +677,16 @@ async fn a_power_loss_between_the_save_and_the_unlinks_keeps_the_refusal() {
     );
     lead(&log).await;
     assert!(!log.trim_before(tail).await.expect("trim").is_empty());
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
-    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Expired);
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
     log.shutdown().await.expect("shutdown");
 }
 
 /// An open and a truncation's rebuild both refuse a damaged forgotten file:
-/// without it a purged cut batch's re-send would be taken as new.
+/// without it a purged producer's re-send would be taken as new.
 #[tokio::test]
 async fn a_damaged_forgotten_file_fails_the_open_and_the_rebuild() {
     let dir = tempdir().expect("dir");
-    let log = purged_past_a_cut_batch(&dir).await;
+    let log = purged_past_a_batch(&dir).await;
     let forgotten = dir
         .path()
         .join(crate::disk_log::producers::forgotten_file_name());
@@ -918,50 +705,53 @@ async fn a_damaged_forgotten_file_fails_the_open_and_the_rebuild() {
     DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect_err("the open fails");
     std::fs::write(&forgotten, &saved).expect("restore");
     let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-    assert_eq!(log.producer_unfinished(9, 0), REFUSED);
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
     log.shutdown().await.expect("shutdown");
 }
 
-/// Only a Raft log writes batch pieces: the hybrid's replication cannot
-/// carry one.
-#[tokio::test]
-async fn a_batch_piece_is_refused_outside_a_raft_log() {
-    let dir = tempdir().expect("dir");
-    let log = open(&dir, FsyncMode::OnCommit);
-    let refused = log.append(&[piece(0, 1, 3, "b")]).await;
-    assert!(
-        matches!(refused, Err(StorageError::Unsupported(_))),
-        "{refused:?}"
-    );
-}
-
-/// A copy that starts past a cut batch it was never sent refuses its re-send
-/// once it takes in the source's forgotten cuts, and still after a reopen.
+/// A copy that starts past a producer's batches refuses its re-send once it
+/// takes in the source's forgotten producers, and still after a reopen.
 /// Without them it would know nothing of the producer and take sequence 0
-/// as new, writing the start of the batch a second time.
+/// as new, writing the batch a second time.
 #[tokio::test]
-async fn a_copy_past_a_cut_batch_refuses_its_resend_with_the_carried_cuts() {
+async fn a_copy_past_a_batch_refuses_its_resend_with_the_carried_tombstones() {
     let source_dir = tempdir().expect("dir");
-    let (source, tail) = cut_then_filled(&source_dir).await;
-    // The cut batch is still in the source's log, so a copy from its first
-    // record could finish it. One from past it can only refuse it.
+    let (source, tail) = batch_then_filled(&source_dir).await;
+    // The batch is still in the source's log, so a copy from its first
+    // record reads it. One from past it can only refuse it.
     assert!(
         source
-            .forgotten_cuts_from(0)
+            .forgotten_producers_from(0)
             .await
-            .expect("cuts")
+            .expect("forgotten")
             .is_empty()
     );
-    let cuts = source.forgotten_cuts_from(tail).await.expect("cuts");
-    assert_eq!(cuts.sequence(9), Some(0));
-    assert_eq!(ForgottenCuts::decode(&cuts.encode()), Some(cuts.clone()));
+    let forgotten = source
+        .forgotten_producers_from(tail)
+        .await
+        .expect("forgotten");
+    assert_eq!(forgotten.sequence(9), Some(0));
+    assert_eq!(
+        ForgottenProducers::decode(&forgotten.encode()),
+        Ok(forgotten.clone())
+    );
     // Records past the base, here a batch left open at the tail, change
     // nothing: they may be uncommitted and cut back.
-    source.append(&[piece(1, 0, 3, "c")]).await.expect("append");
-    assert_eq!(source.forgotten_cuts_from(tail).await.expect("cuts"), cuts);
+    let open = AppendRecord {
+        mark: RecordMark::for_batch(9, 1, 3).next().expect("mark"),
+        ..record("c")
+    };
+    source.append(&[open]).await.expect("append");
     assert_eq!(
-        source.forgotten_cuts_from(0).await.expect("cuts"),
-        ForgottenCuts::default()
+        source
+            .forgotten_producers_from(tail)
+            .await
+            .expect("forgotten"),
+        forgotten
+    );
+    assert_eq!(
+        source.forgotten_producers_from(0).await.expect("forgotten"),
+        ForgottenProducers::default()
     );
     source.shutdown().await.expect("shutdown");
 
@@ -970,52 +760,35 @@ async fn a_copy_past_a_cut_batch_refuses_its_resend_with_the_carried_cuts() {
         let copy = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
         copy.reset_to(tail).await.expect("reset");
         assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Unknown);
-        copy.remember_forgotten_cuts(tail, cuts)
+        copy.remember_forgotten_producers(tail, forgotten)
             .await
             .expect("remember");
-        assert_eq!(copy.producer_unfinished(9, 0), REFUSED);
-        assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Expired);
+        assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Retired);
         copy.shutdown().await.expect("shutdown");
     }
     let copy = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-    assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Expired);
+    assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Retired);
     copy.shutdown().await.expect("shutdown");
 }
 
-/// A log holding a cut batch of producer 7 that `cuts`' sender never had,
-/// then `rounds` appends of [`FILLED`], which then takes in `cuts` for a
-/// snapshot at `base`, ahead of the reset.
+/// A log holding a batch of producer 7 that `forgotten`' sender never had, then
+/// `rounds` appends of [`FILLED`], which then takes in `forgotten` for a snapshot
+/// at `base`, ahead of the reset.
 async fn installed_over_a_stray_batch(
     dir: &TempDir,
     base: Offset,
-    cuts: &ForgottenCuts,
+    forgotten: &ForgottenProducers,
     rounds: usize,
 ) -> DiskLog {
     let log = DiskLog::open(dir.path(), "t/ns/s/0", raft_config()).expect("open");
     lead(&log).await;
-    let stray = |position: u32, payload: &str| AppendRecord {
-        mark: match position {
-            0 => RecordMark::Opens(ProducerBatch {
-                producer_id: 7,
-                sequence: 0,
-                len: 3,
-            }),
-            _ => RecordMark::Piece(BatchPiece {
-                producer_id: 7,
-                sequence: 0,
-                position,
-                len: 3,
-            }),
-        },
-        ..record(payload)
-    };
-    log.append(&[stray(0, "x"), stray(1, "y")])
+    log.append(&marked(7, 0, &["x", "y"]))
         .await
         .expect("append");
     for _ in 0..rounds {
         log.append(&records(FILLED)).await.expect("append");
     }
-    log.remember_forgotten_cuts(base, cuts.clone())
+    log.remember_forgotten_producers(base, forgotten.clone())
         .await
         .expect("remember");
     log
@@ -1023,22 +796,28 @@ async fn installed_over_a_stray_batch(
 
 /// What a snapshot carries is what the committed records below it say, the
 /// same from every sender. A sender that installed a snapshot over records
-/// of its own, here a cut batch of producer 7 the leader never had, hands
+/// of its own, here a batch of producer 7 the leader never had, hands
 /// on none of them, and the copy it is sent to answers producer 7 the way
 /// the leader does.
 #[tokio::test]
 async fn a_snapshot_carries_nothing_its_sender_alone_held() {
     let leader_dir = tempdir().expect("dir");
-    let (leader, tail) = cut_then_filled(&leader_dir).await;
+    let (leader, tail) = batch_then_filled(&leader_dir).await;
     let base = tail + 1;
-    let cuts = leader.forgotten_cuts_from(base).await.expect("cuts");
-    assert_eq!(cuts.sequence(9), Some(0));
+    let forgotten = leader
+        .forgotten_producers_from(base)
+        .await
+        .expect("forgotten");
+    assert_eq!(forgotten.sequence(9), Some(0));
 
     let sender_dir = tempdir().expect("dir");
-    let sender = installed_over_a_stray_batch(&sender_dir, base, &cuts, 1).await;
+    let sender = installed_over_a_stray_batch(&sender_dir, base, &forgotten, 1).await;
     sender.reset_to(base).await.expect("reset");
-    let carried = sender.forgotten_cuts_from(base).await.expect("cuts");
-    assert_eq!(carried, cuts);
+    let carried = sender
+        .forgotten_producers_from(base)
+        .await
+        .expect("forgotten");
+    assert_eq!(carried, forgotten);
     assert_eq!(
         sender.producer_sequence(7, 0),
         leader.producer_sequence(7, 0)
@@ -1046,11 +825,11 @@ async fn a_snapshot_carries_nothing_its_sender_alone_held() {
 
     let copy_dir = tempdir().expect("dir");
     let copy = DiskLog::open(copy_dir.path(), "t/ns/s/0", raft_config()).expect("open");
-    copy.remember_forgotten_cuts(base, carried)
+    copy.remember_forgotten_producers(base, carried)
         .await
         .expect("remember");
     copy.reset_to(base).await.expect("reset");
-    assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Expired);
+    assert_eq!(copy.producer_sequence(9, 0), ProducerSequence::Retired);
     assert_eq!(copy.producer_sequence(7, 0), leader.producer_sequence(7, 0));
     assert_eq!(copy.producer_sequence(7, 0), ProducerSequence::Unknown);
     for log in [leader, sender, copy] {
@@ -1079,12 +858,15 @@ enum Interrupted {
 #[cfg(feature = "raft")]
 async fn a_reset_cut_short_is_finished_at_open(rounds: usize, interrupted: Interrupted) {
     let leader_dir = tempdir().expect("dir");
-    let (leader, tail) = cut_then_filled(&leader_dir).await;
+    let (leader, tail) = batch_then_filled(&leader_dir).await;
     let base = tail + 1;
-    let cuts = leader.forgotten_cuts_from(base).await.expect("cuts");
+    let forgotten = leader
+        .forgotten_producers_from(base)
+        .await
+        .expect("forgotten");
 
     let sender_dir = tempdir().expect("dir");
-    let sender = installed_over_a_stray_batch(&sender_dir, base, &cuts, rounds).await;
+    let sender = installed_over_a_stray_batch(&sender_dir, base, &forgotten, rounds).await;
     let held = sender.tail_offset().await.expect("tail");
     if let Interrupted::AfterDrop = interrupted {
         assert_eq!(held, base);
@@ -1115,7 +897,13 @@ async fn a_reset_cut_short_is_finished_at_open(rounds: usize, interrupted: Inter
 
     for _ in 0..2 {
         let sender = DiskLog::open(sender_dir.path(), "t/ns/s/0", raft_config()).expect("reopen");
-        assert_eq!(sender.forgotten_cuts_from(base).await.expect("cuts"), cuts);
+        assert_eq!(
+            sender
+                .forgotten_producers_from(base)
+                .await
+                .expect("forgotten"),
+            forgotten
+        );
         assert_eq!(
             sender.producer_sequence(7, 0),
             leader.producer_sequence(7, 0)

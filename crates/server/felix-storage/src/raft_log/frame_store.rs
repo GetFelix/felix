@@ -38,13 +38,13 @@ use super::purged;
 use super::store::{Appended, RaftStore};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{
-    CarriedFloor, ForgottenCuts, FrameHead, FrameProducers, HeadTrim, InlineWrites,
-    ProducerSequence, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
+    CarriedFloor, ForgottenProducers, FrameHead, FrameProducers, HeadTrim, InlineWrites,
+    ProducerSequence, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::Index;
 use crate::log::{
-    AppendRecord, AppendResult, BoxFuture, CondPiece, FsyncMode, LogConfig, LogRecord, Offset,
-    ReadPage, ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
+    ReadRange, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
@@ -68,13 +68,20 @@ use writer::{Ceiling, Pacing};
 const MAX_RECORDS_PER_READ: usize = 10_000;
 
 /// How many entries a read takes from the log at a time, so a read of a long
-/// log stops near its budget. Sized by the entries read so far: 64 entries of
+/// log stops near its budget. Sized by the last step's entries: 64 entries of
 /// one small record are a few KiB, but 64 batch entries can be megabytes,
-/// most of which a page would read, decode and drop.
+/// most of which a page would read, decode and drop. The last step, not the
+/// whole read, so a change in entry size is followed at once.
 #[derive(Default)]
 struct ReadStep {
     bytes: usize,
     entries: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps taken on this thread, one `read_held` each.
+    static STEPS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ReadStep {
@@ -84,6 +91,8 @@ impl ReadStep {
 
     /// The entries to read next, with `left` bytes of the budget to fill.
     fn next(&self, left: usize) -> u64 {
+        #[cfg(test)]
+        STEPS_TAKEN.with(|taken| taken.set(taken.get() + 1));
         if self.entries == 0 {
             return Self::FIRST;
         }
@@ -91,14 +100,11 @@ impl ReadStep {
         (left.div_ceil(per_entry) as u64).clamp(1, Self::MOST)
     }
 
-    /// The entries just read, which the next step is sized by.
-    fn saw(&mut self, frames: &[crate::segment::frame::Frame]) {
-        self.entries += frames.len();
-        self.bytes += frames
-            .iter()
-            .flat_map(|frame| frame.records())
-            .map(|record| record.payload.len())
-            .sum::<usize>();
+    /// `entries` were just read and took `bytes` of the budget, counted as
+    /// the read counts them; the next step is sized by that.
+    fn saw(&mut self, entries: usize, bytes: usize) {
+        self.entries = entries;
+        self.bytes = bytes;
     }
 }
 
@@ -609,14 +615,6 @@ impl FrameStore {
             .classify(producer_id, sequence)
     }
 
-    pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
-        self.inner
-            .producers
-            .lock()
-            .state()
-            .unfinished(producer_id, sequence)
-    }
-
     pub fn producer_next_sequence(&self, producer_id: u64) -> Option<u64> {
         self.inner
             .producers
@@ -633,10 +631,10 @@ impl FrameStore {
         self.inner.producers.lock().state().highest_known(ids)
     }
 
-    /// The cut batches a copy of this log that starts at `base` has to
-    /// refuse by name. Read from the log's oldest record a few entries at a
+    /// The producers a copy of this log that starts at `base` has to refuse
+    /// by name. Read from the log's oldest record a few entries at a
     /// time, so appends go on in between; a purge meanwhile starts it over.
-    pub async fn forgotten_cuts_from(&self, base: Offset) -> Result<ForgottenCuts> {
+    pub async fn forgotten_producers_from(&self, base: Offset) -> Result<ForgottenProducers> {
         self.blocking(move |inner| {
             'scan: loop {
                 let (oldest, mut from, mut at, mut carried) = {
@@ -676,13 +674,17 @@ impl FrameStore {
         .await
     }
 
-    /// Take in the cut batches a snapshot at `base` carries, saved before
+    /// Take in the producers a snapshot at `base` carries, saved before
     /// this returns, ahead of the reset to `base`.
-    pub async fn remember_forgotten_cuts(&self, base: Offset, cuts: ForgottenCuts) -> Result<()> {
+    pub async fn remember_forgotten_producers(
+        &self,
+        base: Offset,
+        carried: ForgottenProducers,
+    ) -> Result<()> {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
-            let installed = inner.producers.lock().install(base, cuts);
-            inner.poison_on_sync_failure("the forgotten cuts", installed)
+            let installed = inner.producers.lock().install(base, carried);
+            inner.poison_on_sync_failure("the forgotten producers", installed)
         })
         .await
     }
@@ -1638,7 +1640,7 @@ impl Inner {
                     break;
                 }
             }
-            steps.saw(&frames);
+            let (read, spent) = (frames.len(), bytes);
             'frames: for frame in frames {
                 from = frame.index.next();
                 // Below the offset-rule marker an entry that holds no record
@@ -1668,6 +1670,7 @@ impl Inner {
                 }
                 seen = seen.max(frame_end);
             }
+            steps.saw(read, bytes - spent);
         }
         Ok((records, seen))
     }
@@ -1697,7 +1700,7 @@ impl Inner {
                     break;
                 }
             }
-            steps.saw(&frames);
+            let (read, spent) = (frames.len(), bytes);
             for frame in frames {
                 from = frame.index.next();
                 let index = frame.index;
@@ -1708,6 +1711,7 @@ impl Inner {
                     return Ok(entries);
                 }
             }
+            steps.saw(read, bytes - spent);
         }
         Ok(entries)
     }
@@ -1978,24 +1982,6 @@ impl RaftStore for FrameStore {
             return Err(StorageError::Closed(self.inner.label.clone()));
         }
         write().map_err(StorageError::Io)
-    }
-
-    fn cond_piece_at(&self, index: Index) -> Result<Option<CondPiece>> {
-        let log = self.inner.log.read();
-        if index < log.oldest_index() || index >= log.next_index() {
-            return Ok(None);
-        }
-        Ok(log
-            .read_held(index, index.next())?
-            .first()
-            .filter(|frame| frame.index == index)
-            .and_then(|frame| match frame.kind {
-                FrameKind::Piece(piece) => match super::entry_frame::mark_of(piece) {
-                    Some(RecordMark::CondPiece(piece)) => Some(piece),
-                    _ => None,
-                },
-                _ => None,
-            }))
     }
 
     fn writer_at(&self, index: Index) -> impl Future<Output = Result<WriterAt>> + Send {

@@ -201,28 +201,28 @@ fn past_the_bound_the_oldest_tombstone_is_dropped() {
 
 #[test]
 fn tombstones_round_trip_in_the_forgotten_file_and_the_snapshot_data() {
-    let mut state = ProducerState::keeping_cuts();
+    let mut state = ProducerState::of_raft_log();
     batch(&mut state, 5, 0, 0, 1);
     batch(&mut state, 6, 0, 1, 1);
     state.prune(2);
     let saved = state.saved();
     assert_eq!(saved.tombstones.len(), 2);
     let file = encode_saved(&saved);
-    assert_eq!(decode_saved(&file), Some(saved.clone()));
+    assert_eq!(decode_saved(&file), Ok(saved.clone()));
 
     let mut restored = ProducerState::default();
-    restored.restore_tombstones(&decode_saved(&file).expect("file"));
+    restored.restore(decode_saved(&file).expect("file"));
     assert_eq!(restored.classify(5, 0), ProducerSequence::Retired);
 
     let carried = state.carried();
     assert_eq!(
-        ForgottenCuts::decode(&carried.encode()),
-        Some(carried.clone())
+        ForgottenProducers::decode(&carried.encode()),
+        Ok(carried.clone())
     );
     // Without tombstones the data is the older layout, byte for byte.
-    let cuts = ForgottenCuts::default();
-    assert_eq!(cuts.encode(), encode_forgotten(&HashMap::default()));
-    let mut installed = ProducerState::keeping_cuts();
+    let none = ForgottenProducers::default();
+    assert_eq!(none.encode(), encode_forgotten(&HashMap::default()));
+    let mut installed = ProducerState::of_raft_log();
     installed.install(2, carried);
     assert_eq!(installed.classify(6, 0), ProducerSequence::Retired);
 }
@@ -292,9 +292,10 @@ fn the_snapshot_round_trips_and_refuses_damage() {
     let mut flipped = bytes.clone();
     let last = flipped.len() - 1;
     flipped[last] ^= 1;
-    assert_eq!(decode(&flipped), None);
-    assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
-    assert_eq!(decode(&[]), None);
+    let unreadable = Err(StateRefused::Unreadable);
+    assert_eq!(decode(&flipped), unreadable);
+    assert_eq!(decode(&bytes[..bytes.len() - 1]), unreadable);
+    assert_eq!(decode(&[]), unreadable);
 }
 
 /// Only the current snapshot version is read. A version 1 file, laid out by
@@ -323,354 +324,22 @@ fn a_snapshot_of_another_version_is_refused() {
     version_1.extend_from_slice(&1u32.to_be_bytes()); // producers
     version_1.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
     version_1.extend_from_slice(&body);
-    assert_eq!(decode(&version_1), None);
+    assert_eq!(decode(&version_1), Err(StateRefused::Unreadable));
 
     let mut state = ProducerState::default();
     batch(&mut state, 7, 0, 0, 2);
     let current = encode(&state, 2);
     assert_eq!(&current[4..6], &SNAPSHOT_VERSION.to_be_bytes());
-    assert!(decode(&current).is_some());
+    assert!(decode(&current).is_ok());
     for version in (1..SNAPSHOT_VERSION).chain([SNAPSHOT_VERSION + 1]) {
         let mut other = current.clone();
         other[4..6].copy_from_slice(&version.to_be_bytes());
-        assert_eq!(decode(&other), None, "version {version}");
+        assert_eq!(
+            decode(&other),
+            Err(StateRefused::Unreadable),
+            "version {version}"
+        );
     }
-}
-
-/// Observe the records of `producer`'s batch `sequence` of `len` at the
-/// given positions and offsets, marked as a Raft log marks them.
-fn pieces(state: &mut ProducerState, producer: u64, sequence: u64, len: u32, at: &[(u32, Offset)]) {
-    let payloads = payloads(producer, sequence, len as usize);
-    for &(position, offset) in at {
-        let mark = match position {
-            0 => RecordMark::Opens(ProducerBatch {
-                producer_id: producer,
-                sequence,
-                len,
-            }),
-            _ => RecordMark::Piece(BatchPiece {
-                producer_id: producer,
-                sequence,
-                position,
-                len,
-            }),
-        };
-        let digest = marked_digest(mark, &payloads[position as usize]);
-        state.observe(offset, mark, digest);
-    }
-}
-
-/// A batch cut by another record is remembered with what the log holds of
-/// it, and the pieces still owed finish it wherever they land. Forgotten,
-/// the batch would read as the producer's next and be written again whole.
-#[test]
-fn a_cut_batch_is_finished_by_the_pieces_it_was_owed() {
-    let mut state = ProducerState::keeping_cuts();
-    batch(&mut state, 3, 0, 0, 1);
-    pieces(&mut state, 3, 1, 3, &[(0, 1), (1, 2)]);
-    state.observe(3, RecordMark::None, 0);
-    assert!(!state.is_open());
-    assert_eq!(
-        state.unfinished(3, 1),
-        Some(UnfinishedBatch {
-            first: Some(1),
-            held: 2,
-            len: 3,
-            digest: Some(PayloadDigest::of(&payloads(3, 1, 3)[..2])),
-        })
-    );
-    assert_eq!(state.unfinished(3, 2), None);
-    assert_eq!(state.unfinished(4, 1), None);
-
-    pieces(&mut state, 3, 1, 3, &[(2, 4)]);
-    assert_eq!(state.unfinished(3, 1), None);
-    assert_eq!(
-        state.classify(3, 1),
-        ProducerSequence::Held {
-            first: 1,
-            last: 4,
-            digest: Some(PayloadDigest::of(payloads(3, 1, 3))),
-        }
-    );
-    assert_eq!(state.classify(3, 2), ProducerSequence::Next);
-}
-
-/// A log that begins inside a cut batch still holds some of its records,
-/// so it must go on knowing the batch is there, as one it cannot finish.
-/// Dropped with its first record, the batch would be taken as new and the
-/// records still here written a second time. A log pruned to a base and a
-/// log read from that base agree.
-#[test]
-fn a_cut_batch_outlives_its_first_record() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 3, &[(0, 1), (1, 2)]);
-    state.observe(3, RecordMark::None, 0);
-
-    state.prune(2);
-    let headless = UnfinishedBatch {
-        first: None,
-        held: 2,
-        len: 3,
-        digest: None,
-    };
-    assert_eq!(state.unfinished(3, 0), Some(headless));
-    let mut suffix = ProducerState::keeping_cuts();
-    pieces(&mut suffix, 3, 0, 3, &[(1, 2)]);
-    suffix.observe(3, RecordMark::None, 0);
-    assert_eq!(state, suffix);
-
-    // A snapshot keeps it.
-    let (mut saved, as_of) = decode(&encode(&state, 4)).expect("decodes");
-    saved.keeps_cuts = true;
-    assert_eq!((saved, as_of), (state.clone(), 4));
-
-    // Once the last record held of it is gone, its re-send is still refused.
-    state.prune(3);
-    assert_refused(&state, 3, 0);
-}
-
-/// The re-send of a refused batch: the stub a forgotten cut leaves.
-const FORGOTTEN: UnfinishedBatch = UnfinishedBatch {
-    first: None,
-    held: 0,
-    len: 0,
-    digest: None,
-};
-
-fn assert_refused(state: &ProducerState, producer: u64, sequence: u64) {
-    assert_eq!(state.unfinished(producer, sequence), Some(FORGOTTEN));
-    assert_eq!(
-        state.classify(producer, sequence),
-        ProducerSequence::Expired
-    );
-}
-
-/// A purge past the last record of a producer's first batch, cut, leaves
-/// the producer unknown. Taken as new, the re-send of sequence 0 would
-/// write the records the log held of it a second time. It is refused,
-/// across a snapshot, until the producer opens a batch again.
-#[test]
-fn a_purge_past_a_cut_first_batch_refuses_its_resend() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 3, &[(0, 0), (1, 1)]);
-    state.observe(2, RecordMark::None, 0);
-    state.prune(3);
-    assert_refused(&state, 3, 0);
-    assert_eq!(state.classify(3, 1), ProducerSequence::Unknown);
-    assert_eq!(state.classify(4, 0), ProducerSequence::Unknown);
-
-    let (mut saved, _) = decode(&encode(&state, 3)).expect("decodes");
-    saved.keeps_cuts = true;
-    assert_eq!(saved, state);
-
-    // A later batch does not lift the refusal while a truncation could
-    // still remove it. A purge past it does: purged records are committed.
-    batch(&mut state, 3, 1, 5, 1);
-    assert_refused(&state, 3, 0);
-    assert_eq!(state.classify(3, 1), held(3, 1, 5, 5));
-    state.prune(6);
-    assert!(state.forgotten().is_empty());
-}
-
-/// A piece of a forgotten batch, written by a leader that still held the
-/// rest, leaves the refusal in place.
-#[test]
-fn a_piece_of_a_forgotten_batch_does_not_lift_the_refusal() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 3, &[(0, 0), (1, 1)]);
-    state.observe(2, RecordMark::None, 0);
-    state.prune(3);
-    pieces(&mut state, 3, 0, 3, &[(2, 3)]);
-    assert_eq!(state.classify(3, 0), ProducerSequence::Expired);
-}
-
-/// Forgotten batches round trip through the snapshot and through their own
-/// file, and a damaged file is refused.
-#[test]
-fn forgotten_batches_round_trip() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 4, 3, &[(0, 0), (1, 1)]);
-    state.observe(2, RecordMark::None, 0);
-    batch(&mut state, 5, 0, 3, 2);
-    state.prune(3);
-    assert_eq!(state.forgotten().get(&3), Some(&4));
-
-    let bytes = encode(&state, 5);
-    assert_eq!(&bytes[4..6], &5u16.to_be_bytes());
-    let (mut read, as_of) = decode(&bytes).expect("decodes");
-    read.keeps_cuts = true;
-    assert_eq!((read, as_of), (state.clone(), 5));
-
-    let mut file = encode_forgotten(state.forgotten());
-    assert_eq!(decode_forgotten(&file).as_ref(), Some(state.forgotten()));
-    *file.last_mut().expect("byte") ^= 1;
-    assert_eq!(decode_forgotten(&file), None);
-
-    // The file also keeps the carried batches and the installed base, and
-    // one written before them carries every batch it forgot.
-    state.install(
-        9,
-        ForgottenCuts {
-            cuts: [(4, 1)].into_iter().collect(),
-            ..ForgottenCuts::default()
-        },
-    );
-    let saved = state.saved();
-    assert_eq!(saved.carried.get(&4), Some(&1));
-    let file = encode_saved(&saved);
-    assert_eq!(decode_saved(&file), Some(saved.clone()));
-    let old = decode_saved(&encode_forgotten(&saved.forgotten)).expect("decodes");
-    assert_eq!(old.carried, saved.forgotten);
-    assert!(old.installed.is_none());
-    assert_eq!(old.forgotten, saved.forgotten);
-}
-
-/// An open batch whose records a purge removed is refused the same way.
-#[test]
-fn a_purge_past_an_open_batch_refuses_its_resend() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 3, &[(0, 0)]);
-    assert!(state.is_open());
-    state.prune(1);
-    assert!(!state.is_open());
-    assert_refused(&state, 3, 0);
-}
-
-/// The same for a batch the log holds whole but for its first record: its
-/// re-send must not be written again while pieces of it are still read.
-#[test]
-fn a_finished_batch_outlives_its_first_record() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 3, &[(0, 1), (1, 2)]);
-    state.observe(3, RecordMark::None, 0);
-    pieces(&mut state, 3, 0, 3, &[(2, 4)]);
-    assert!(matches!(
-        state.classify(3, 0),
-        ProducerSequence::Held {
-            first: 1,
-            last: 4,
-            ..
-        }
-    ));
-
-    state.prune(2);
-    let headless = UnfinishedBatch {
-        first: None,
-        held: 3,
-        len: 3,
-        digest: None,
-    };
-    assert_eq!(state.unfinished(3, 0), Some(headless));
-    let mut suffix = ProducerState::keeping_cuts();
-    pieces(&mut suffix, 3, 0, 3, &[(1, 2)]);
-    suffix.observe(3, RecordMark::None, 0);
-    pieces(&mut suffix, 3, 0, 3, &[(2, 4)]);
-    assert_eq!(state, suffix);
-
-    state.prune(5);
-    assert_refused(&state, 3, 0);
-}
-
-/// Pieces that do not follow one another leave a batch nothing can finish:
-/// a record of it is missing in the middle.
-#[test]
-fn a_batch_missing_a_piece_cannot_be_finished() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 4, &[(0, 0), (2, 1)]);
-    assert_eq!(
-        state.unfinished(3, 0),
-        Some(UnfinishedBatch {
-            first: None,
-            held: 3,
-            len: 4,
-            digest: None,
-        })
-    );
-    pieces(&mut state, 3, 0, 4, &[(3, 2)]);
-    assert_eq!(state.unfinished(3, 0).map(|batch| batch.first), Some(None));
-    assert_eq!(state.classify(3, 0), ProducerSequence::Unknown);
-}
-
-/// A producer that opens a batch again has given up on its cut one.
-#[test]
-fn a_producer_that_starts_over_abandons_its_cut_batch() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 3, 0, 3, &[(0, 0), (1, 1)]);
-    state.observe(2, RecordMark::None, 0);
-    batch(&mut state, 3, 0, 3, 1);
-    assert_eq!(state.unfinished(3, 0), None);
-    assert_eq!(state.classify(3, 0), held(3, 0, 3, 3));
-}
-
-/// Past the bound the oldest cut batch is kept only by name, and its
-/// re-send is refused. Read as the producer's next batch, or as a new
-/// producer's first, it would be written whole after the start that is
-/// still in the log.
-#[test]
-fn past_the_bound_the_oldest_cut_batch_is_still_refused() {
-    let mut state = ProducerState::keeping_cuts();
-    batch(&mut state, 0, 0, 0, 1);
-    let mut offset = 1;
-    for producer in 0..MAX_CUTS as u64 {
-        pieces(&mut state, producer, 1, 2, &[(0, offset)]);
-        state.observe(offset + 1, RecordMark::None, 0);
-        offset += 2;
-    }
-    assert!(state.unfinished(0, 1).is_some());
-    assert_eq!(state.classify(0, 1), ProducerSequence::Next);
-
-    pieces(&mut state, MAX_CUTS as u64, 1, 2, &[(0, offset)]);
-    state.observe(offset + 1, RecordMark::None, 0);
-    assert_refused(&state, 0, 1);
-    assert_eq!(state.classify(0, 0), ProducerSequence::Expired);
-    assert!(state.unfinished(1, 1).is_some());
-}
-
-/// The same for a first batch: a producer the cap forgot is not taken as
-/// new at sequence 0.
-#[test]
-fn past_the_bound_a_cut_first_batch_is_still_refused() {
-    let mut state = ProducerState::keeping_cuts();
-    let mut offset = 0;
-    for producer in 0..=MAX_CUTS as u64 {
-        pieces(&mut state, producer, 0, 2, &[(0, offset)]);
-        state.observe(offset + 1, RecordMark::None, 0);
-        offset += 2;
-    }
-    assert_refused(&state, 0, 0);
-    assert!(
-        state
-            .unfinished(1, 0)
-            .is_some_and(|cut| cut.first.is_some())
-    );
-}
-
-/// Off a Raft log nothing finishes a cut batch, so none is kept.
-#[test]
-fn a_log_that_writes_no_pieces_keeps_no_cut_batch() {
-    let mut state = ProducerState::default();
-    pieces(&mut state, 3, 0, 3, &[(0, 0)]);
-    state.observe(1, RecordMark::None, 0);
-    assert_eq!(state, ProducerState::default());
-}
-
-/// A cut batch evicted past the bound is forgotten at once, but carried only
-/// once a purge passes its records: until then a copy that starts below it
-/// reads them itself.
-#[test]
-fn an_evicted_cut_is_carried_once_purged() {
-    let mut state = ProducerState::keeping_cuts();
-    let mut offset = 0;
-    for producer in 0..=MAX_CUTS as u64 {
-        pieces(&mut state, producer, 0, 3, &[(0, offset)]);
-        state.observe(offset + 1, RecordMark::None, 0);
-        offset += 2;
-    }
-    assert_refused(&state, 0, 0);
-    assert!(state.carried().is_empty());
-    state.prune(1);
-    assert_eq!(state.carried().cuts.get(&0), Some(&0));
-    assert_eq!(state.carried().cuts.len(), 1);
 }
 
 /// A producer past 2^31 records leaves a 64-bit tombstone, and a wrapped
@@ -728,7 +397,7 @@ fn the_known_id_index_matches_a_full_scan_after_any_operations() {
             .wrapping_add(1442695040888963407);
         (seed >> 33) % bound
     };
-    let mut state = ProducerState::keeping_cuts();
+    let mut state = ProducerState::of_raft_log();
     let mut at: Offset = 0;
     let mut sequences = [0u64; 64];
     for step in 0..600 {
@@ -755,7 +424,7 @@ fn the_known_id_index_matches_a_full_scan_after_any_operations() {
             7 => state.forget_before(next(at + 1)),
             8 => {
                 let carried = state.carried();
-                let mut other = ProducerState::keeping_cuts();
+                let mut other = ProducerState::of_raft_log();
                 other.install(at, carried);
                 assert_index_matches(&other, step);
             }
@@ -781,15 +450,149 @@ fn the_known_id_index_follows_an_eviction() {
     assert_index_matches(&state, 0);
 }
 
-/// A purge that removes a producer without a tombstone (its batch is cut
-/// instead) takes it out of the index too.
+/// A snapshot as an earlier build laid it out: an open batch (`has_first`,
+/// `pieces`) when given, the four cut tables with `counts` entries each, and
+/// one producer whose batch has `pieces`.
+fn old_snapshot(open: Option<(u8, u8)>, counts: [u32; 4], pieces: u32) -> Vec<u8> {
+    let in_progress = |body: &mut Vec<u8>, has_first: u8, pieces: u8| {
+        body.extend_from_slice(&1u64.to_be_bytes()); // producer_id
+        body.extend_from_slice(&1u64.to_be_bytes()); // sequence
+        body.extend_from_slice(&3u32.to_be_bytes()); // len
+        body.push(has_first);
+        body.extend_from_slice(&3u64.to_be_bytes()); // first
+        body.extend_from_slice(&1u32.to_be_bytes()); // held
+        body.extend_from_slice(&4u64.to_be_bytes()); // next
+        body.push(pieces);
+        body.extend_from_slice(&[0; 9]); // no digest
+    };
+    let mut body = Vec::new();
+    match open {
+        Some((has_first, pieces)) => {
+            body.push(1);
+            in_progress(&mut body, has_first, pieces);
+        }
+        None => body.push(0),
+    }
+    // Cut batches, then forgotten, evicted and carried ones.
+    for (table, count) in counts.into_iter().enumerate() {
+        body.extend_from_slice(&count.to_be_bytes());
+        for _ in 0..count {
+            match table {
+                0 => in_progress(&mut body, 0, 1),
+                2 => body.extend_from_slice(&[0; 24]),
+                _ => body.extend_from_slice(&[0; 16]),
+            }
+        }
+    }
+    body.extend_from_slice(&7u64.to_be_bytes()); // producer id
+    body.extend_from_slice(&0u64.to_be_bytes()); // last_sequence
+    body.extend_from_slice(&1u16.to_be_bytes()); // batches
+    body.extend_from_slice(&0u64.to_be_bytes()); // first
+    body.extend_from_slice(&1u64.to_be_bytes()); // last
+    body.extend_from_slice(&pieces.to_be_bytes());
+    body.extend_from_slice(&[0; 9]); // no digest
+    let mut out = Vec::new();
+    out.extend_from_slice(&SNAPSHOT_MAGIC.to_be_bytes());
+    out.extend_from_slice(&SNAPSHOT_VERSION.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&4u64.to_be_bytes()); // as_of
+    out.extend_from_slice(&1u32.to_be_bytes()); // producers
+    out.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// **A snapshot that holds a cut batch is refused, never rebuilt past.** A
+/// cut table that is not empty, a batch finished from pieces, or an open
+/// batch without its first record or continued by a piece. The same layout
+/// with every table empty reads as before.
 #[test]
-fn the_known_id_index_follows_a_purge_that_leaves_no_tombstone() {
-    let mut state = ProducerState::keeping_cuts();
-    pieces(&mut state, 7, 0, 2, &[(0, 0), (1, 1)]);
-    assert_eq!(state.highest_known(0..=63), Some(7));
+fn a_snapshot_that_holds_a_cut_is_refused() {
+    let (state, as_of) = decode(&old_snapshot(Some((1, 0)), [0; 4], 0)).expect("no cut");
+    assert_eq!(as_of, 4);
+    assert_eq!(encode(&state, 4), old_snapshot(Some((1, 0)), [0; 4], 0));
+    assert!(matches!(
+        state.classify(1, 1),
+        ProducerSequence::Partial { first: 3, .. }
+    ));
+
+    let mut cut = vec![
+        old_snapshot(Some((0, 0)), [0; 4], 0),
+        old_snapshot(Some((1, 1)), [0; 4], 0),
+        old_snapshot(Some((0, 1)), [0; 4], 0),
+        old_snapshot(None, [0; 4], 3),
+    ];
+    for table in 0..4 {
+        let mut counts = [0; 4];
+        counts[table] = 1;
+        cut.push(old_snapshot(None, counts, 0));
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    for bytes in cut {
+        assert_eq!(decode(&bytes).map(|_| ()), Err(StateRefused::HoldsCut));
+        crate::fs::write(path_in(dir.path()), &bytes).expect("write");
+        let err = load(dir.path()).expect_err("refused");
+        assert!(err.to_string().contains("cut by a leader change"), "{err}");
+    }
+    assert_eq!(
+        decode(&old_snapshot(Some((2, 0)), [0; 4], 0)).map(|_| ()),
+        Err(StateRefused::Unreadable)
+    );
+}
+
+/// **The forgotten file and a snapshot's carried producers refuse a cut
+/// batch**: in the file's first table (alone, as the layout before the
+/// carried table, or with it), or in the carried table.
+#[test]
+fn a_forgotten_file_or_carried_data_that_holds_a_cut_is_refused() {
+    let one: HashMap<u64, u64> = [(7, 3)].into_iter().collect();
+    let none = HashMap::default();
+    let with_tables = |forgotten: &HashMap<u64, u64>, carried: &HashMap<u64, u64>| {
+        let mut out = encode_forgotten(forgotten);
+        let mut body = out.split_off(8);
+        body.extend_from_slice(&encode_forgotten(carried)[8..]);
+        body.extend_from_slice(&u64::MAX.to_be_bytes());
+        out.truncate(4);
+        out.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    };
+    assert_eq!(
+        decode_saved(&with_tables(&none, &none)),
+        Ok(SavedForgotten::default())
+    );
+    assert_eq!(
+        with_tables(&none, &none),
+        encode_saved(&SavedForgotten::default())
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    for bytes in [
+        encode_forgotten(&one),
+        with_tables(&one, &none),
+        with_tables(&none, &one),
+    ] {
+        assert_eq!(decode_saved(&bytes), Err(StateRefused::HoldsCut));
+        crate::fs::write(dir.path().join(forgotten_file_name()), &bytes).expect("write");
+        let err = load_forgotten(dir.path()).expect_err("refused");
+        assert!(err.to_string().contains("cut by a leader change"), "{err}");
+    }
+
+    // What a snapshot carries: the same first table, then tombstones.
+    let mut state = ProducerState::of_raft_log();
+    batch(&mut state, 5, 0, 0, 1);
     state.prune(1);
-    assert_index_matches(&state, 0);
-    assert_eq!(state.next_sequence(7), None);
-    assert_eq!(state.highest_known(0..=63), scanned(&state, 0..=63));
+    let tombstones = state.carried().encode();
+    assert_eq!(ForgottenProducers::decode(&tombstones), Ok(state.carried()));
+    let mut with_cut = encode_forgotten(&one);
+    let mut body = with_cut.split_off(8);
+    body.extend_from_slice(&tombstones[12..]);
+    with_cut.truncate(4);
+    with_cut.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
+    with_cut.extend_from_slice(&body);
+    for bytes in [encode_forgotten(&one), with_cut] {
+        assert_eq!(
+            ForgottenProducers::decode(&bytes),
+            Err(StateRefused::HoldsCut)
+        );
+    }
 }

@@ -2,11 +2,18 @@
 (***************************************************************************)
 (* Idempotent batches of several records on a Raft stream shard.           *)
 (*                                                                         *)
-(* A producer numbers its batches. A batch of N records is N log entries,  *)
-(* and each entry carries a piece mark with the batch's full identity:     *)
-(* producer, sequence, the record's position in the batch and the batch's  *)
+(* A producer numbers its batches. A batch of N records is one log entry   *)
+(* holding every record, with the batch's identity: producer, sequence and *)
 (* length. A producer sends sequence s + 1 only after s was acknowledged,  *)
 (* and re-sends an unacknowledged batch at any time until it is.           *)
+(*                                                                         *)
+(* Builds before batch entries wrote a batch as N entries, pieces, each    *)
+(* with the record's position in the batch, and a change of leader could   *)
+(* cut one. Builds since write one entry and refuse to open a log holding  *)
+(* a piece, so the ASSUME requires every leader to write batch entries     *)
+(* (WholeFrom = 1). The model keeps the piece rules below, but no          *)
+(* configuration reaches them: a cut needs a piece, so TermBoundBatch,     *)
+(* ResendFinishes and AtPurge change nothing.                              *)
 (*                                                                         *)
 (* `log` is every committed entry since the shard was made. `tail` is what *)
 (* the leader holds past it, uncommitted: its own appends, and after a     *)
@@ -112,9 +119,9 @@
 (*                                                                         *)
 (*   WholeFrom -- the first leader (counting changes of leader from 1)     *)
 (*                that writes a new batch as one entry holding every       *)
-(*                record, as a leader does once its fleet finalized batch  *)
-(*                entries. The rest of a batch an earlier leader cut is    *)
-(*                still written as pieces. By default no leader does.      *)
+(*                record. The rest of a batch an earlier leader cut is     *)
+(*                still written as pieces. By default no leader does, and  *)
+(*                the ASSUME allows only 1, so a configuration sets it.    *)
 (*                                                                         *)
 (* An entry takes one offset per record it holds, and a blank none. A      *)
 (* member's snapshot holds the next offset at its base beside the table,   *)
@@ -196,6 +203,9 @@ ASSUME
     /\ InstallKeepsTable \in BOOLEAN
     /\ SaveKeepsTable \in BOOLEAN /\ MaxCrashes \in Nat
     /\ AtPurge \in {"refuse", "keep", "forget"}
+    \* Builds since batch entries write a batch as one entry and refuse to
+    \* open a log holding a piece, so no configuration models pieces.
+    /\ WholeFrom = 1
 
 VARIABLES
     log,       \* history: every committed entry, in order

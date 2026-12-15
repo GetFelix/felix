@@ -135,3 +135,35 @@ fn a_copy_kept_up_to_date_equals_the_log_through_every_change() {
         assert_eq!(copy, log);
     }
 }
+
+/// **A log of batch entries keeps a bounded number of runs**, the newest:
+/// each entry takes 64 offsets and starts a run, so without a bound the
+/// runs grow by one an entry for as long as the log is not purged.
+#[test]
+fn batch_entries_keep_the_newest_runs() {
+    let mut runs = OffsetRuns::starting_at(Index::new(0), 0);
+    let mut copy = runs.clone();
+    let entries = 10 * KEEP_RUNS as u64;
+    // Entry 0 takes one offset, so every batch entry after it starts a run.
+    runs.wrote(Index::new(0), 0, 1);
+    for index in 1..entries {
+        let base = 1 + (index - 1) * 64;
+        runs.wrote(Index::new(index), base, base + 64);
+        copy.copy_from(&runs);
+        assert!(runs.runs.len() < 2 * KEEP_RUNS, "{} runs", runs.runs.len());
+    }
+    assert_eq!(copy, runs);
+    let tail = entries - 1;
+    assert_eq!(runs.offset_at(Index::new(tail)), Some(1 + (tail - 1) * 64));
+    let oldest = runs.known_from().get();
+    assert!(
+        tail - oldest >= KEEP_RUNS as u64 - 1,
+        "keeps {}",
+        tail - oldest
+    );
+    assert_eq!(
+        runs.offset_at(Index::new(oldest)),
+        Some(1 + (oldest - 1) * 64)
+    );
+    assert_eq!(runs.offset_at(Index::new(oldest - 1)), None);
+}

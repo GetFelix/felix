@@ -339,11 +339,14 @@ async fn a_batch_refused_at_its_term_stays_unwritten_and_the_next_is_a_gap() {
     led.cluster.stop().await;
 }
 
-/// **A new batch of several records is written once, whole and in order,
-/// and its re-send is answered with the same offsets.** The batch goes to
-/// the group as one write, so a lapsed lease takes all of it or none.
+/// **Until the fleet finalizes batch entries, an idempotent batch of
+/// several records is refused before anything is proposed.** An entry per
+/// record could commit only its start, so the broker says nothing was
+/// written, and the producer's next batch of one is still sequence 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_batch_of_several_records_is_written_once() {
+async fn a_batch_of_several_records_is_refused_until_batch_entries() {
+    use std::sync::atomic::Ordering::Relaxed;
+
     let mut led = led().await;
     let (broker, handle, _root) = broker_over(&led.cluster, &led.leader, &led.engine).await;
     let producer = Producer {
@@ -353,26 +356,25 @@ async fn a_batch_of_several_records_is_written_once() {
         term: led.term,
     };
     let first = led.committed + 1;
+    let group = led.cluster.runtime(&led.leader.broker).group(&shard(0));
+    let proposed = || group.as_ref().expect("group").proposed.load(Relaxed);
+    let before = proposed();
 
-    let sent = producer
-        .publish(0, &[b"a", b"b", b"c"])
-        .await
-        .expect("committed");
-    assert_eq!(
-        (offsets(&sent), sent.duplicate),
-        ((first, first + 2), false)
+    let refused = producer
+        .propose(0, &[b"a", b"b", b"c"], SequenceReuse::Refuse)
+        .await;
+    assert!(
+        matches!(
+            refused.as_ref().map(|_| ()),
+            Err(BrokerError::NotOnEngineStream { what }) if what.contains("raft_batch_entries")
+        ),
+        "{:?}",
+        refused.map(|_| ())
     );
-    let again = producer
-        .publish(0, &[b"a", b"b", b"c"])
-        .await
-        .expect("answered");
-    assert_eq!(
-        (offsets(&again), again.duplicate),
-        ((first, first + 2), true)
-    );
-    let next = producer.publish(1, &[b"d"]).await.expect("committed");
-    assert_eq!(offsets(&next), (first + 3, first + 3));
-    assert_eq!(log_from(&broker, first).await, ["a", "b", "c", "d"]);
+    assert_eq!(proposed(), before, "nothing proposed");
+    let sent = producer.publish(0, &[b"a"]).await.expect("committed");
+    assert_eq!((offsets(&sent), sent.duplicate), ((first, first), false));
+    assert_eq!(log_from(&broker, first).await, ["a"]);
     led.cluster.stop().await;
 }
 
@@ -386,6 +388,7 @@ async fn a_batch_entry_is_held_whole_and_its_resend_answered() {
 
     let mut led = super::commit::led_batched().await;
     let (broker, handle, _root) = broker_over(&led.cluster, &led.leader, &led.engine).await;
+    broker.allow_raft_batch_entries_when(|| true);
     let producer = Producer {
         engine: &led.engine,
         broker: &broker,
@@ -429,171 +432,7 @@ async fn a_batch_entry_is_held_whole_and_its_resend_answered() {
             "{member}: {:?}",
             log.producer_sequence(PRODUCER, 0)
         );
-        assert_eq!(log.producer_unfinished(PRODUCER, 0), None, "{member}");
     }
-    led.cluster.stop().await;
-}
-
-/// **Every record of a batch is an entry that names the batch and its own
-/// place in it, and reads back out of the log as it went in.** A record
-/// that only says it continues the one before it is refused: entries of
-/// other writers can lie between a batch's records here.
-#[test]
-fn a_record_of_a_batch_names_its_place_in_the_log() {
-    use crate::raft::types::ProducerMark;
-    use felix_storage::log::{BatchPiece, ProducerBatch, RecordMark};
-
-    let opens = RecordMark::Opens(ProducerBatch {
-        producer_id: PRODUCER,
-        sequence: 4,
-        len: 3,
-    });
-    let piece = RecordMark::Piece(BatchPiece {
-        producer_id: PRODUCER,
-        sequence: 4,
-        position: 2,
-        len: 3,
-    });
-    for (mark, position) in [(opens, 0), (piece, 2)] {
-        let read = ProducerMark::of_record(mark).expect("a record of a batch");
-        let expected = ProducerMark {
-            producer_id: PRODUCER,
-            sequence: 4,
-            position,
-            len: 3,
-        };
-        assert_eq!(read, Some(expected));
-        assert_eq!(ProducerMark::record_mark(read), mark);
-    }
-    assert!(ProducerMark::of_record(RecordMark::Continues).is_err());
-    assert_eq!(
-        ProducerMark::of_record(RecordMark::None).expect("plain"),
-        None
-    );
-}
-
-/// **A batch of several records whose leader stopped after only its start
-/// was replicated is finished by the re-send, not written again.** The
-/// next leader's log holds the start, and its own first entry has cut it.
-/// The re-send writes just the records the log does not hold and is
-/// answered from the start's first offset. Written again whole, the start
-/// would be in the stream twice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_batch_cut_by_a_leader_change_is_finished_by_its_resend() {
-    use crate::raft::types::ProducerMark;
-
-    let mut led = led().await;
-    let first = led.committed + 1;
-    {
-        let (broker, handle, _root) = broker_over(&led.cluster, &led.leader, &led.engine).await;
-        let producer = Producer {
-            engine: &led.engine,
-            broker: &broker,
-            handle: &handle,
-            term: led.term,
-        };
-        let sent = producer.publish(0, &[b"a"]).await.expect("committed");
-        assert_eq!(offsets(&sent), (first, first));
-    }
-    // What a leader that stops partway leaves: the first two of batch 1's
-    // four records, as their entries.
-    let group = led.cluster.runtime(&led.leader.broker).group(&shard(0));
-    let group = group.expect("group");
-    for (position, payload) in [b"b", b"c"].into_iter().enumerate() {
-        let command = Command {
-            offset_rule: false,
-            packed: 0,
-            timestamp_micros: 1_700_000_000,
-            payload: Bytes::from_static(payload),
-            producer: Some(ProducerMark {
-                producer_id: PRODUCER,
-                sequence: 1,
-                position: position as u32,
-                len: 4,
-            }),
-            expected: None,
-            trim: None,
-            commit: false,
-            group: false,
-            publisher: None,
-            headers: None,
-            written: None,
-            cond: None,
-        };
-        group.raft().client_write(command).await.expect("written");
-    }
-
-    let old = led.leader.broker.to_string();
-    led.cluster.net.muted.lock().insert(old.clone());
-    *led.cluster.net.cut.lock() = HashSet::from([old]);
-    let theirs = led.cluster.write(0, b"theirs").await;
-    let leader = led.cluster.elected(0).await;
-    assert_ne!(leader, led.leader);
-    let runtime = led.cluster.runtime(&leader.broker);
-    let term = runtime.status(&shard(0)).expect("status").term;
-    let engine = RaftEngine::new(runtime);
-    eventually(|| {
-        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(theirs + 1)).then_some(())
-    })
-    .await;
-
-    let (broker, handle, _root) = broker_over(&led.cluster, &leader, &engine).await;
-    let producer = Producer {
-        engine: &engine,
-        broker: &broker,
-        handle: &handle,
-        term,
-    };
-    // The start has to be the start of this batch, and the batch as long.
-    let other = producer
-        .propose(1, &[b"b", b"x", b"d", b"e"], SequenceReuse::Refuse)
-        .await;
-    assert!(matches!(
-        other.map(|_| ()),
-        Err(BrokerError::SequenceReused { sequence: 1 })
-    ));
-    // Also for a client that is answered a duplicate on a held batch:
-    // finishing b, c with y, z would write a batch nobody sent.
-    let quiet = producer
-        .propose(1, &[b"w", b"x", b"y", b"z"], SequenceReuse::AnswerDuplicate)
-        .await;
-    assert!(matches!(
-        quiet.map(|_| ()),
-        Err(BrokerError::SequenceReused { sequence: 1 })
-    ));
-    assert_eq!(log_from(&broker, first).await, ["a", "b", "c", "theirs"]);
-    let shorter = producer
-        .propose(1, &[b"b", b"c", b"d"], SequenceReuse::Refuse)
-        .await;
-    assert!(matches!(
-        shorter.map(|_| ()),
-        Err(BrokerError::SequenceExpired { sequence: 1 })
-    ));
-
-    let sent = producer.publish(1, &[b"b", b"c", b"d", b"e"]).await;
-    let sent = sent.expect("committed");
-    assert_eq!(
-        (offsets(&sent), sent.duplicate),
-        ((first + 1, theirs + 2), false)
-    );
-    assert_eq!(
-        log_from(&broker, first).await,
-        ["a", "b", "c", "theirs", "d", "e"]
-    );
-
-    let again = producer.publish(1, &[b"b", b"c", b"d", b"e"]).await;
-    let again = again.expect("answered");
-    assert_eq!(
-        (offsets(&again), again.duplicate),
-        ((first + 1, theirs + 2), true)
-    );
-    let next = producer.publish(2, &[b"f"]).await.expect("committed");
-    assert_eq!(offsets(&next), (theirs + 3, theirs + 3));
-    assert_eq!(
-        log_from(&broker, first).await,
-        ["a", "b", "c", "theirs", "d", "e", "f"]
-    );
-    led.heal();
     led.cluster.stop().await;
 }
 
@@ -702,8 +541,6 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
             producer: Some(ProducerMark {
                 producer_id: PRODUCER,
                 sequence,
-                position: 0,
-                len: 1,
             }),
             expected: None,
             trim: None,
@@ -712,7 +549,6 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         };
         group.raft().client_write(command).await.expect("written");
     }
@@ -755,91 +591,6 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
     led.cluster.stop().await;
 }
 
-/// **A re-send that finishes a cut batch stores each record's own headers.**
-/// The records the log holds are dropped from the re-send's headers along
-/// with their payloads; left in, `d` and `e` would be stored under `b`'s and
-/// `c`'s headers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cut_batch_finished_with_headers_keeps_each_records_own() {
-    use crate::raft::types::ProducerMark;
-    use felix_storage::log::{AppendOnlyLog, ReadRange};
-
-    let mut led = led().await;
-    let (broker, handle, _root) = broker_over(&led.cluster, &led.leader, &led.engine).await;
-    broker.record_headers_when(|| true);
-    broker.allow_raft_record_headers_when(|| true);
-    let first = led.committed + 1;
-    let group = led.cluster.runtime(&led.leader.broker).group(&shard(0));
-    let group = group.expect("group");
-    for (position, payload) in [b"b", b"c"].into_iter().enumerate() {
-        let command = Command {
-            offset_rule: false,
-            packed: 0,
-            timestamp_micros: 1_700_000_000,
-            payload: Bytes::from_static(payload),
-            producer: Some(ProducerMark {
-                producer_id: PRODUCER,
-                sequence: 0,
-                position: position as u32,
-                len: 4,
-            }),
-            expected: None,
-            trim: None,
-            commit: false,
-            group: false,
-            publisher: None,
-            headers: None,
-            written: None,
-            cond: None,
-        };
-        group.raft().client_write(command).await.expect("written");
-    }
-
-    let block = |tag: &'static [u8]| Bytes::from([b"\x00\x01k\x00\x01".as_slice(), tag].concat());
-    let attribution = felix_broker::Attribution {
-        publisher: None,
-        headers: Some(vec![
-            Some(block(b"b")),
-            Some(block(b"c")),
-            Some(block(b"d")),
-            Some(block(b"e")),
-        ]),
-    };
-    let turn = broker.producer_turn(&handle, PRODUCER).await;
-    let payloads = [b"b", b"c", b"d", b"e"]
-        .map(|p| Bytes::from_static(p))
-        .to_vec();
-    let proposed = led
-        .engine
-        .shard(&shard(0))
-        .expect("a member here")
-        .publish_idempotent(
-            &broker,
-            &handle,
-            led.term,
-            turn,
-            0,
-            payloads,
-            attribution,
-            SequenceReuse::Refuse,
-            PATIENCE,
-        )
-        .expect("proposed");
-    let sent = proposed.complete().await.expect("committed");
-    assert_eq!(offsets(&sent), (first, first + 3));
-
-    let log = led.cluster.logs[&(led.leader.broker.to_string(), 0)].clone();
-    eventually(|| (log.durable_offset() > first + 3).then_some(())).await;
-    let read = ReadRange {
-        start: first,
-        max_bytes: 1 << 20,
-    };
-    let page = log.read_range(read).await.expect("read");
-    let stored: Vec<_> = page.records.iter().map(|r| r.headers.as_deref()).collect();
-    assert_eq!(stored, [None, None, Some(&block(b"d")), Some(&block(b"e"))]);
-    led.cluster.stop().await;
-}
-
 /// **A batch re-sent to the leader elected after the one that took it is
 /// answered from the new leader's log, and the producer carries on from
 /// there.** The marks are in the entries, so every member that holds a
@@ -859,8 +610,8 @@ async fn a_batch_resent_to_the_next_leader_is_not_written_again() {
         };
         let sent = producer.publish(0, &[b"a"]).await.expect("committed");
         assert_eq!(offsets(&sent), (first, first));
-        let sent = producer.publish(1, &[b"c", b"e"]).await.expect("committed");
-        assert_eq!(offsets(&sent), (first + 1, first + 2));
+        let sent = producer.publish(1, &[b"c"]).await.expect("committed");
+        assert_eq!(offsets(&sent), (first + 1, first + 1));
     }
 
     // The leader is cut off, and the others elect one of themselves.
@@ -887,10 +638,10 @@ async fn a_batch_resent_to_the_next_leader_is_not_written_again() {
         term,
     };
     // The batch whose answer the producer may have lost, and the one before.
-    let again = producer.publish(1, &[b"c", b"e"]).await.expect("answered");
+    let again = producer.publish(1, &[b"c"]).await.expect("answered");
     assert_eq!(
         (offsets(&again), again.duplicate),
-        ((first + 1, first + 2), true)
+        ((first + 1, first + 1), true)
     );
     let again = producer.publish(0, &[b"a"]).await.expect("answered");
     assert_eq!((offsets(&again), again.duplicate), ((first, first), true));
@@ -899,134 +650,7 @@ async fn a_batch_resent_to_the_next_leader_is_not_written_again() {
         (offsets(&next), next.duplicate),
         ((blank + 1, blank + 1), false)
     );
-    assert_eq!(
-        log_from(&broker, first).await,
-        ["a", "c", "e", "theirs", "d"]
-    );
+    assert_eq!(log_from(&broker, first).await, ["a", "c", "theirs", "d"]);
     led.heal();
-    led.cluster.stop().await;
-}
-
-/// **A member that installs a snapshot past a cut batch it was never sent
-/// refuses the batch's re-send, as the members that purged it do.** The
-/// snapshot carries the cut batches its sender refuses by name. Without
-/// them the member, once it leads, knows nothing of the producer and takes
-/// sequence 0 as new, writing the start of the batch a second time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_installed_past_a_cut_batch_refuses_its_resend() {
-    use crate::raft::types::ProducerMark;
-    use openraft::type_config::alias::{LeaderIdOf, VoteOf};
-    use openraft::vote::{RaftLeaderId, RaftVote};
-
-    let mut led = led().await;
-    let behind = *BROKERS
-        .iter()
-        .find(|broker| ***broker != *led.leader.broker)
-        .expect("a follower");
-    led.cluster.net.cut.lock().insert(behind.into());
-
-    // Two of batch 0's four records, then a record that cuts it.
-    let group = led.cluster.runtime(&led.leader.broker).group(&shard(0));
-    let group = group.expect("group");
-    for (position, payload) in [b"a", b"b"].into_iter().enumerate() {
-        let command = Command {
-            offset_rule: false,
-            packed: 0,
-            timestamp_micros: 1_700_000_000,
-            payload: Bytes::from_static(payload),
-            producer: Some(ProducerMark {
-                producer_id: PRODUCER,
-                sequence: 0,
-                position: position as u32,
-                len: 4,
-            }),
-            expected: None,
-            trim: None,
-            commit: false,
-            group: false,
-            publisher: None,
-            headers: None,
-            written: None,
-            cond: None,
-        };
-        group.raft().client_write(command).await.expect("written");
-    }
-    let last = led.cluster.write(0, b"after").await;
-    assert_eq!(led.cluster.elected(0).await, led.leader);
-
-    // Every member that holds the batch purges past it.
-    let holders: Vec<_> = BROKERS.iter().filter(|b| **b != behind).collect();
-    for broker in &holders {
-        led.cluster.snapshot(broker, 0, last).await;
-        let member = led.cluster.runtime(broker).group(&shard(0)).expect("group");
-        member
-            .raft()
-            .trigger()
-            .purge_log(last)
-            .await
-            .expect("purge");
-        let purged = eventually(|| led.cluster.purged(broker, 0).filter(|at| *at >= last));
-        assert_eq!(purged.await, last);
-    }
-
-    // What a leader whose log is purged past a member sends it.
-    let snapshot = group.raft().get_snapshot().await.expect("read");
-    let snapshot = snapshot.expect("snapshot");
-    assert!(snapshot.meta.last_log_id.is_some_and(|id| id.index >= last));
-    let leads = LeaderIdOf::<ShardTypes>::new(group.status().term, led.leader.clone());
-    let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(leads, true);
-    let installing = led.cluster.runtime(behind).group(&shard(0)).expect("group");
-    installing
-        .raft()
-        .install_full_snapshot(vote, snapshot)
-        .await
-        .expect("install");
-    for broker in BROKERS {
-        let log = &led.cluster.logs[&(broker.to_string(), 0)];
-        assert_eq!(
-            log.producer_sequence(PRODUCER, 0),
-            felix_storage::disk_log::ProducerSequence::Expired,
-            "{broker}"
-        );
-    }
-
-    // It leads from the snapshot. Its leader's log is purged past it, and
-    // the snapshot it was sent is refused, so it is not caught up by
-    // appends first: the leader's last entry is the snapshot's.
-    led.heal();
-    let member = MemberId::new(behind, 1);
-    let transfer = group.raft().trigger().transfer_leader(member.clone()).await;
-    transfer.expect("transfer");
-    let runtime = led.cluster.runtime(behind);
-    let leads = || {
-        runtime
-            .status(&shard(0))
-            .filter(|status| status.leader == Some(member.clone()))
-    };
-    let term = eventually(|| leads().map(|status| status.term)).await;
-    let engine = RaftEngine::new(runtime.clone());
-    eventually(|| {
-        engine
-            .shard(&shard(0))
-            .map(|raft| raft.read_bound())
-            .filter(|bound| *bound > last + 1)
-    })
-    .await;
-
-    let (broker, handle, _root) = broker_over(&led.cluster, &member, &engine).await;
-    let producer = Producer {
-        engine: &engine,
-        broker: &broker,
-        handle: &handle,
-        term,
-    };
-    let again = producer
-        .propose(0, &[b"a", b"b", b"c", b"d"], SequenceReuse::Refuse)
-        .await;
-    assert!(matches!(
-        again.map(|_| ()),
-        Err(BrokerError::SequenceExpired { sequence: 0 })
-    ));
-    assert!(log_from(&broker, last + 1).await.is_empty());
     led.cluster.stop().await;
 }

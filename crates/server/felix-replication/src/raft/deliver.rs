@@ -181,9 +181,9 @@ impl RaftShard {
 
     /// [`Self::publish`] for a conditional publish, written only if it lands
     /// at offset `expected`. No record is refused with nothing proposed, and
-    /// so are several until the broker allows conditional batches
-    /// (`Broker::allow_raft_conditional_batches_when`); each record of a batch
-    /// is then a piece kept only at `expected` plus its place.
+    /// so are several until the broker allows batch entries
+    /// (`Broker::allow_raft_batch_entries_when`); a batch is then one entry,
+    /// kept whole only at `expected`.
     ///
     /// The batch is sent as a call of its own, appended only if the leader's
     /// last log id is the entry right before `expected` in the term it is
@@ -467,11 +467,9 @@ impl RaftShard {
     /// the broker stopped leading the term would be missed by the check of
     /// its own re-send.
     ///
-    /// A new batch goes to the group as one write, so a lapsed lease
-    /// refuses all of it or none. One the log already holds the start of,
-    /// which only a leader that stopped partway
-    /// leaves, is finished: the records the log does not hold are written
-    /// as pieces of it, and the answer runs from the start's first offset.
+    /// A batch of several records is one entry, so the log holds all of it
+    /// or none, and it is refused with nothing written until the broker
+    /// allows batch entries (`Broker::allow_raft_batch_entries_when`).
     /// It is answered at its commit, on a `Leader` stream too: never on
     /// the lease.
     #[allow(clippy::too_many_arguments)]
@@ -502,8 +500,6 @@ impl RaftShard {
                 let producer = Sequenced {
                     producer_id,
                     sequence,
-                    position: owed.position,
-                    len: owed.len,
                     per_record: false,
                 };
                 let records = with_headers(owed.payloads, owed.headers, timestamp_micros);
@@ -548,8 +544,6 @@ impl RaftShard {
                 let producer = Sequenced {
                     producer_id,
                     sequence: owed.sequence,
-                    position: 0,
-                    len: 1,
                     per_record: true,
                 };
                 let records = with_headers(owed.payloads, owed.headers, timestamp_micros);

@@ -1787,7 +1787,6 @@ async fn a_poisoned_single_copy_group_comes_back_empty_and_serves_nothing() {
                 publisher: None,
                 headers: None,
                 written: None,
-                cond: None,
             };
             member.raft().client_write(command).await
         }
@@ -2324,7 +2323,6 @@ async fn a_follower_reopens_at_once_after_a_close_under_load() {
                         publisher: None,
                         headers: None,
                         written: None,
-                        cond: None,
                     };
                     let _ = group.raft().client_write(command).await;
                 }

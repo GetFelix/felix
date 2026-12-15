@@ -37,7 +37,6 @@ fn record(index: u64, payload: &'static [u8]) -> EntryOf<ShardTypes> {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         },
     )
 }

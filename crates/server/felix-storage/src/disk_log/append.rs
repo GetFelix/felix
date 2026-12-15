@@ -96,25 +96,16 @@ impl DiskLog {
         // the `segments` write lock every other append waits on.
         let digests: Vec<u64> = if records.iter().any(|r| r.mark != RecordMark::None) {
             // Refused on a stream log, whose replication cannot carry these
-            // kinds. A Raft log writes them: its membership entries are these records, its
-            // producer batches are written as pieces, a conditional batch's
-            // records are conditional pieces, and a consumer group's writes
-            // are entries of its own.
+            // kinds. A Raft log writes them: its membership entries are these
+            // records, and a consumer group's writes are entries of their own.
             let raft_log = inner.config.raft_log;
             if records.iter().any(|r| {
                 r.mark.needs_generation()
-                    && !(raft_log
-                        && matches!(
-                            r.mark,
-                            RecordMark::Membership
-                                | RecordMark::Piece(_)
-                                | RecordMark::CondPiece(_)
-                                | RecordMark::Group
-                        ))
+                    && !(raft_log && matches!(r.mark, RecordMark::Membership | RecordMark::Group))
             }) {
                 return Err(Refused::with(
                     StorageError::Unsupported(
-                        "membership, counter, batch piece, conditional piece and group records are not written yet",
+                        "membership, counter and group records are not written yet",
                     ),
                     records,
                 ));

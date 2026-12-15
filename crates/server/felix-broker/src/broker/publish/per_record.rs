@@ -267,11 +267,6 @@ impl Broker {
         let mut held = 0;
         while held < payloads.len() {
             let sequence = first_sequence + held as u64;
-            // A one-record batch is never unfinished, so this is another
-            // writer's batch of several under the same id.
-            if log.producer_unfinished(producer_id, sequence).is_some() {
-                return Err(BrokerError::SequenceExpired { sequence });
-            }
             match log.producer_sequence(producer_id, sequence) {
                 ProducerSequence::Held {
                     first,

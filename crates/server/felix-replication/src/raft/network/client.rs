@@ -15,12 +15,12 @@
 //! a batched commit would wait out the batch window as well (#3687). See
 //! docs/per-shard-raft.md, "A commit goes on the next append".
 //!
-//! openraft sends heartbeats through here too, each as a stream of one
-//! append. Those are the appends with no entries that are the only append of
-//! a stream, and they still go in a batch. A commit can be the last append of
-//! a longer stream: openraft waits for every answer of a stream before it
-//! opens the next one, so a commit sent in a batch would hold up the next
-//! write for the window.
+//! openraft sends heartbeats through a client of their own
+//! (`new_heartbeat_client`), and only that client's appends go in a batch.
+//! The shape of a stream cannot tell them apart: a commit that reaches an
+//! idle replication task goes as a stream of one append with no entries,
+//! as a heartbeat does, and in a batch it held up the follower's next
+//! write for the window (#3849).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -63,6 +63,10 @@ pub(crate) struct Client {
     pub(super) target: Arc<Target>,
     /// The longest an append with no entries waits for the next one.
     pub(super) hold: Duration,
+    /// openraft's heartbeat client: its appends with no entries are
+    /// heartbeats. Every other client's are commits or probes of where the
+    /// follower's log matches, and go alone.
+    pub(super) heartbeats: bool,
 }
 
 /// One member of one group, which appends go to.
@@ -75,8 +79,8 @@ pub(super) struct Target {
 }
 
 /// Sends one append and waits for its answer. Callers run several at once.
-/// `commit` marks an append with no entries that carries a commit, where the
-/// only append of a stream is a heartbeat.
+/// `commit` marks an append with no entries that carries a commit, not a
+/// heartbeat.
 trait Appender: Send + Sync + 'static {
     fn append(
         &self,
@@ -113,8 +117,15 @@ impl RaftNetworkV2<ShardTypes> for Client {
     where
         S: Stream<Item = Append> + Send + Unpin + 'static,
     {
-        let hold = self.hold;
-        stream_append(Arc::clone(&self.target), input, option, hold, WINDOW)
+        let (hold, heartbeats) = (self.hold, self.heartbeats);
+        stream_append(
+            Arc::clone(&self.target),
+            input,
+            option,
+            hold,
+            WINDOW,
+            heartbeats,
+        )
     }
 
     async fn vote(
@@ -168,8 +179,6 @@ struct Appends<S> {
     /// `input` has ended and must not be polled again.
     ended: bool,
     hold: Duration,
-    /// The appends handed out so far.
-    given: usize,
 }
 
 impl<S: Stream<Item = Append> + Unpin> Appends<S> {
@@ -186,7 +195,6 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
             },
         };
         if !held.entries.is_empty() {
-            self.given += 1;
             return Some(held);
         }
         // Dropping `input.next()` at the deadline loses nothing: the stream
@@ -209,14 +217,7 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
                 }
             }
         }
-        self.given += 1;
         Some(held)
-    }
-
-    /// The append just handed out was the only one of its stream, as
-    /// openraft's heartbeat is.
-    fn only(&self) -> bool {
-        self.ended && self.given == 1 && self.next.is_none()
     }
 }
 
@@ -239,6 +240,8 @@ struct Lane<A, S> {
     target: Arc<A>,
     option: RPCOption,
     window: usize,
+    /// Its appends with no entries are heartbeats (see [`Client::heartbeats`]).
+    heartbeats: bool,
     /// openraft's requests while no pull is under way; `None` while one is,
     /// and once `input` has ended.
     appends: Option<Appends<S>>,
@@ -315,7 +318,7 @@ where
                 (appends, append) = pulled => {
                     self.pulling = None;
                     if let Some(append) = append {
-                        let commit = append.entries.is_empty() && !appends.only();
+                        let commit = append.entries.is_empty() && !self.heartbeats;
                         self.appends = Some(appends);
                         self.take(append, commit);
                     }
@@ -403,6 +406,7 @@ fn stream_append<'s, A, S>(
     option: RPCOption,
     hold: Duration,
     window: usize,
+    heartbeats: bool,
 ) -> BoxFuture<'s, Result<BoxStream<'s, Answer>, RPCError<ShardTypes>>>
 where
     A: Appender,
@@ -412,12 +416,12 @@ where
         target,
         option,
         window: window.max(1),
+        heartbeats,
         appends: Some(Appends {
             input,
             next: None,
             ended: false,
             hold,
-            given: 0,
         }),
         pulling: None,
         sent: FuturesOrdered::new(),
