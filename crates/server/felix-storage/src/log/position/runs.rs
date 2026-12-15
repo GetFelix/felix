@@ -8,13 +8,19 @@
 //! and every entry after it up to the next run takes one more.
 //!
 //! A log of batch entries starts a run at nearly every entry and a stream
-//! shard's log is rarely purged, so the runs grow long. An append and a
-//! copy cost only what they add, never the whole list.
+//! shard's log is rarely purged, so only the newest [`KEEP_RUNS`] are kept.
+//! The marks sit near the tail; an older entry's offset is read from its
+//! frame. An append and a copy cost only what they add, never the whole
+//! list.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::log::Index;
 use crate::log::Offset;
+
+/// The runs kept once there are twice as many, so dropping the oldest
+/// half costs one copy per [`KEEP_RUNS`] appends.
+pub(crate) const KEEP_RUNS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct OffsetRuns {
@@ -118,6 +124,9 @@ impl OffsetRuns {
         } else if self.by_runs(index) != base {
             self.truncate_from(index);
             self.runs.push((index, base));
+            if self.runs.len() >= 2 * KEEP_RUNS {
+                self.forget_below(self.runs[self.runs.len() - KEEP_RUNS].0);
+            }
         }
     }
 
@@ -142,7 +151,8 @@ impl OffsetRuns {
         self.next = (next_index, next_offset);
     }
 
-    /// Forget entries below `oldest`, which the log no longer holds.
+    /// Forget entries below `oldest`: the log no longer holds them, or
+    /// their offsets are read from their frames.
     pub(crate) fn forget_below(&mut self, oldest: Index) {
         if oldest <= self.known_from() {
             return;
