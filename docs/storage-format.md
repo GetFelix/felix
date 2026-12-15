@@ -1267,8 +1267,9 @@ derived from the segments. One of any other version is refused and rebuilt
 from its log, never trusted.
 
 Frame segments (flag bit 1) are a version 9 layout too: one batch frame per
-Raft entry, written by every Raft stream and cache group (the control plane's
-metadata log stays a record log).
+Raft entry, written by every durable Raft stream and cache group (the control plane's
+metadata log stays a record log; a memory group runs on an in-memory log, where
+offsets equal indexes and no frame is written).
 
 Version 9 is frozen. The frame, the offset rule and the snapshot, reservation
 and epoch files that carry offsets are final, so a change to what any of them

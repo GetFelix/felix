@@ -3663,7 +3663,7 @@ Builds before batch entries wrote a batch as N entries, pieces, each with
 its position and the batch's length. A change of leader could commit a
 strict prefix, a cut batch, and readers had to skip it; `Hide` and
 `PieceRule` chose the read rule for pieces. Since #3359 step 8 no build
-writes a piece and a log holding one is refused at open, so the model's
+writes a piece and a log holding one is refused when the open or a read reaches the piece, so the model's
 ASSUME requires `CondWhole` for any batch of more than one record. Those
 knobs are still in the model but no configuration reaches them, and the
 configurations that checked them are gone.

@@ -663,8 +663,8 @@ version 9 segment once their feature is enabled.
 
 Format 9 is frozen for 0.8. A Raft log from an earlier 0.8 preview that holds a
 piece entry (one record of a conditional or idempotent batch, written before
-batch entries) is refused at open, never read: start such a shard on an empty
-data directory.
+batch entries) is refused when the open or a read reaches the piece: start such a shard on
+an empty data directory.
 
 ### A recreated control plane
 

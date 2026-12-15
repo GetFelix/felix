@@ -597,7 +597,9 @@ one.
 
 `skipped_before` is how many offsets directly below this record the broker
 settled without delivering: generation-start records, which are not a client's,
-and records retention removed before the group reached them. A gap in the
+records retention removed before the group reached them, and offsets a re-form
+lost or skipped. Past a Raft shard's offset-rule marker, the shard's own entries take
+no offset and add nothing. A gap in the
 offsets a consumer receives that this count covers will never fill, and one it
 does not cover is a record still to come. It is sent only to a client that
 offered `FEATURE_GROUP_SKIPPED` in `Auth`, and left out when it is `0`, so any
@@ -1717,7 +1719,7 @@ are always sent. Every field of `detail` is optional. See [Error codes](#error-c
   between consecutive delivered offsets is a drop unless the batch's
   `skipped_before` (bit `0x0800`, see Event batch offsets) accounts for it. A
   client that did not negotiate `0x0800` also sees a gap at every
-  generation-start record, which is not a drop.
+  generation-start record below a Raft shard's offset-rule marker, which is not a drop.
 
 ### Idempotent producers
 
@@ -2833,7 +2835,7 @@ mark can cover the records it inherited: after a promotion, at either end of a
 move, and when a cancelled move hands the shard back. A replicated leader that
 opens a shard again at a generation it already led, as after a restart,
 appends another. Each step of a move is a new generation, so a move can leave
-several in a row. A record takes the next
+several in a row. Below a Raft shard's offset-rule marker a record takes the next
 offset like any other and is never delivered, not to a subscription, a
 consumer group, or a Kafka fetch. A subscriber therefore sees `N-1` and then
 `N+1` across a generation start at `N`. A trim record, the membership and

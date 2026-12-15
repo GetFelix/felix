@@ -353,7 +353,7 @@ and the producer snapshot are derived from the segments, so one of another
 version is refused and rebuilt.
 
 Version 9 is frozen for 0.8. A Raft log from an earlier preview that holds a
-batch piece is refused at open, never read.
+batch piece is refused when the open or a read reaches the piece.
 
 Each kind and part is described in full in
 [`docs/storage-format.md`](https://github.com/GetFelix/felix/blob/main/docs/storage-format.md).

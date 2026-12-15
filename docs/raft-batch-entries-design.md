@@ -1,7 +1,7 @@
 # Raft entries as record batches: design
 
 Status: built. Steps 1 to 10 shipped (#3359), and format v9 is frozen. The
-notes below record what each step did. The storage frame (step 2) is built. Of step 3, the log of
+notes below record what each step did. Of step 3, the log of
 frame segments and the entry-to-frame mapping are built
 (`raft_log::frame_log`, `raft_log::entry_frame`), and the frame log takes a
 re-form epoch's start past its base. `RaftLog` runs over a storage trait
@@ -50,7 +50,7 @@ plane blocks a re-form plan that cannot use offset bounds.
 Step 8 is built: no build writes a piece. Before the fleet finalizes
 `raft_batch_entries` a plain publish of several records is still an entry
 per record, and a conditional or idempotent one of several is refused with
-nothing written. A log or snapshot that holds a piece does not open (see
+nothing written. A log or snapshot that holds a piece is refused when the open or a read reaches it (see
 "Logs that hold pieces"). `FelixRaftCond` stays, without its piece
 configurations (see "The TLA models").
 Step 9 is built: once the fleet finalizes `raft_cache_batch_entries` (which
@@ -508,7 +508,7 @@ such a run, but a re-form jump or a trim at the end of a page still does.
 `raft_batch_entries` can hold piece entries: every 0.8 preview before step
 7 wrote a conditional or idempotent batch of several records that way.
 Step 8 deletes their apply path, so no member may ever apply one again.
-Decided: such a log is refused, never read.
+Decided: such a log is refused when the open or a read reaches a piece.
 
 - **On disk.** Code 9 stays known to the scan only so it can refuse it. A
   frame whose header verifies and names code 9 fails the open with an error
