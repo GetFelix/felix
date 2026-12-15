@@ -15,8 +15,8 @@ use felix_controlplane_service::api::types::{FeatureFlags, Region};
 use felix_controlplane_service::api::{AppState, build_router};
 use felix_controlplane_service::config::NodeLivenessConfig;
 use felix_controlplane_service::model::NodeLifecycle;
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use reqwest::{Client, redirect::Policy};
 use tokio_util::sync::CancellationToken;
 
@@ -30,7 +30,7 @@ const LIVENESS: NodeLivenessConfig = NodeLivenessConfig {
 
 struct Cluster {
     base_url: String,
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     client: Client,
     /// A credential scoped to `broker-a`, which is the broker these tests are.
     token: String,
@@ -48,7 +48,7 @@ impl Cluster {
     }
 
     async fn start() -> Self {
-        let store = Arc::new(InMemoryStore::new(StoreConfig {
+        let store = Arc::new(MetadataStore::in_memory(StoreConfig {
             changes_limit: 1000,
             change_retention_max_rows: Some(1000),
         }));
@@ -79,8 +79,7 @@ impl Cluster {
                 tiered_storage: false,
                 bridges: false,
             },
-            store: Arc::clone(&store)
-                as Arc<dyn felix_controlplane_service::store::ControlPlaneAuthStore + Send + Sync>,
+            store: Arc::clone(&store),
             oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(
             ),
             bootstrap_enabled: false,

@@ -1,6 +1,7 @@
 //! Individual commands through the apply loop: what each publishes, what
 //! it refuses, and how it survives the envelope.
 use super::*;
+use crate::store::MetadataStore;
 
 /// The heartbeat rule crosses the command layer intact: liveness updates,
 /// and the changefeed does not move.
@@ -164,9 +165,9 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
         now_secs: 1_000,
     };
     source.dispatch(claim("used")).await.expect("claim");
-    let exported = crate::store::export::export_state_from(
-        source.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
-    )
+    let exported = crate::store::export::export_state_from(&MetadataStore::standalone(Arc::clone(
+        source.store(),
+    )))
     .await
     .expect("export");
     let source_head = source
@@ -284,9 +285,9 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
 #[tokio::test]
 async fn an_import_raises_the_placement_incarnation_past_both_sides() {
     let machine = machine();
-    let backup = crate::store::export::export_state_from(
-        machine.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
-    )
+    let backup = crate::store::export::export_state_from(&MetadataStore::standalone(Arc::clone(
+        machine.store(),
+    )))
     .await
     .expect("export");
     assert_eq!(backup.placement_incarnation, 0);
@@ -348,9 +349,9 @@ async fn after_a_restore_the_gate_waits_for_every_broker() {
             .await
             .expect("register");
     }
-    let backup = crate::store::export::export_state_from(
-        machine.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
-    )
+    let backup = crate::store::export::export_state_from(&MetadataStore::standalone(Arc::clone(
+        machine.store(),
+    )))
     .await
     .expect("export");
     let brokers = ["broker-a".to_string(), "broker-b".to_string()];
@@ -410,9 +411,9 @@ async fn after_a_restore_the_gate_waits_for_every_broker() {
 #[tokio::test]
 async fn an_import_at_the_incarnation_limit_is_refused() {
     let machine = machine();
-    let mut backup = crate::store::export::export_state_from(
-        machine.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
-    )
+    let mut backup = crate::store::export::export_state_from(&MetadataStore::standalone(
+        Arc::clone(machine.store()),
+    ))
     .await
     .expect("export");
     backup.placement_incarnation = u64::MAX;
@@ -906,9 +907,9 @@ async fn an_import_keeps_the_audit_records() {
         })
         .await
         .expect("record");
-    let exported = crate::store::export::export_state_from(
-        source.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
-    )
+    let exported = crate::store::export::export_state_from(&MetadataStore::standalone(Arc::clone(
+        source.store(),
+    )))
     .await
     .expect("export");
     machine

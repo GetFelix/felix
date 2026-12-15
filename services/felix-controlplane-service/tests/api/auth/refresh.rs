@@ -19,9 +19,7 @@ use felix_controlplane_service::auth::oidc::UpstreamOidcValidator;
 use felix_controlplane_service::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use felix_controlplane_service::auth::refresh;
 use felix_controlplane_service::model::Tenant;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneStore, StoreConfig, memory::InMemoryStore,
-};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use jsonwebtoken::Algorithm;
 use tower::ServiceExt;
 
@@ -36,8 +34,8 @@ const FELIX_PRIVATE_KEY: [u8; 32] = [9u8; 32];
 /// The store is returned alongside the state so a test can reach past the API
 /// to revoke or inspect — an operator action and an assertion, neither of which
 /// has an endpoint here yet.
-async fn fixture() -> (AppState, Arc<InMemoryStore>) {
-    let store = InMemoryStore::new(StoreConfig {
+async fn fixture() -> (AppState, Arc<MetadataStore>) {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 200,
         change_retention_max_rows: Some(200),
     });
@@ -127,7 +125,7 @@ async fn fixture() -> (AppState, Arc<InMemoryStore>) {
 /// Going through exchange would mean standing up a JWKS server and an upstream
 /// IdP for every case here, and none of these are about the OIDC path — that is
 /// `auth_exchange.rs`, which round-trips a real exchange into a real refresh.
-async fn issue_into(store: &InMemoryStore, groups: Vec<String>) -> String {
+async fn issue_into(store: &MetadataStore, groups: Vec<String>) -> String {
     let (record, presented) = refresh::issue(
         TENANT,
         PRINCIPAL,
@@ -258,7 +256,7 @@ async fn replaying_a_spent_token_ends_the_whole_chain() {
 }
 
 /// Mint a refresh token for a named principal.
-async fn issue_for(store: &InMemoryStore, principal: &str, groups: Vec<String>) -> String {
+async fn issue_for(store: &MetadataStore, principal: &str, groups: Vec<String>) -> String {
     let (record, presented) = refresh::issue(
         TENANT,
         principal,

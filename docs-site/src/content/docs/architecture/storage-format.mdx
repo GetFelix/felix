@@ -94,8 +94,7 @@ component like `..` cannot be represented at all.
 
 A stream created after the fleet finalized `stream_incarnations` has an
 incarnation, higher for every creation of its name, and its directories end
-in `-` and the incarnation as 16 hex digits, under `groups/` and
-`dead-letters/` too. A stream deleted and created again therefore never opens
+in `-` and the incarnation as 16 hex digits. A stream deleted and created again therefore never opens
 the old one's directories. Incarnation 0, every stream from before, keeps the
 name above. A deleted stream's directories are renamed into `.deleted/` and
 removed from there by one background thread per store; being dotted, it is
@@ -547,8 +546,8 @@ partial = producer_id u64, sequence u64, len u32,
 digest  = present u8, value u64
 ```
 
-This is version 5. The four tables and the `pieces` fields held batches cut
-short by a leader change, which builds before batch entries kept. They are
+This is version 5. The four tables and the `pieces` fields held batches that
+builds before batch entries wrote as pieces, cut by a leader change or not. They are
 always written empty or 0, and a snapshot with anything else there fails the
 open. A producer a purge forgot completely keeps a tombstone, its newest
 sequence, so its re-send is refused. Tombstones are in no record, so they are

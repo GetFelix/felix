@@ -51,7 +51,7 @@ async fn raft_voters(cluster: &Cluster) -> Vec<String> {
         .expect("assignments")
         .into_iter()
         .find(|assignment| assignment.key.stream == STREAM)
-        .and_then(|assignment| assignment.raft_voters)
+        .and_then(|assignment| assignment.raft.voters().cloned())
         .map(|voters| voters.members.into_keys().collect())
         .unwrap_or_default()
 }
@@ -389,16 +389,7 @@ async fn a_shard_learned_only_from_a_snapshot_serves() {
             readmitted: Default::default(),
             placed: None,
             switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_target_counter: 0,
-            raft_floor: None,
-            raft_formed: None,
-            raft_voters: None,
-            raft_seed: None,
-            raft_bases: None,
-            raft_leader: None,
-            raft_ordered: None,
+            raft: Default::default(),
         })
         .await
         .expect("assign the new shard");

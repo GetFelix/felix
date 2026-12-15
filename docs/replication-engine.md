@@ -166,8 +166,8 @@ core's readers take it through `StreamEngine::committed_bound`
 reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
-lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:340` `read_bound`,
-`serving/group_ops.rs:283` `confirm_read_leader` and `:437` `confirm_read_leader`,
+lease and has no caller left: an in-memory shard's group reads go through its
+memory group. Callers: `serving/kafka.rs:340` `read_bound`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
@@ -1143,7 +1143,7 @@ skip the record the way they skip a generation-start record.
 
 **Performance.** The skip is one check of the record's mark, made on records
 already decoded for the read. That check sits at several read sites:
-`crates/server/felix-broker/src/durable.rs:772` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:389` `is_data`,
+`crates/server/felix-broker/src/durable.rs:772` `is_data`, `crates/server/felix-broker/src/queue/raft.rs:480` `is_data`,
 and in the Kafka layer at `felix-kafka/src/records.rs:44` `is_data` and
 `api/list_offsets.rs:139` `is_data`. One predicate on `RecordMark` (in
 `crates/server/felix-storage/src/log.rs`) replaces those checks, so a new kind
@@ -1298,7 +1298,7 @@ different points after a failover.
    does not use it: the read bound is the commit index, and a state read
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard
-   (`shards/engine/local.rs:115` `committed_bound`, `:135` `confirm_read`,
+   (`shards/engine/local.rs:105` `committed_bound`,
    `serving/forward/owner.rs` `check_ownership`).
 2. **One delivery rule.** Readers receive only committed records, on
    `Leader` streams as well as `Quorum` ones, through every read path. A

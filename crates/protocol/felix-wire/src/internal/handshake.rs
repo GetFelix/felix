@@ -45,6 +45,20 @@ pub struct HelloOk {
     /// after the incarnation, lowest then highest. Must be `None` without
     /// the bit.
     pub raft_layouts: Option<RaftLayouts>,
+    /// The responder's listener for Raft heartbeats and votes, when the
+    /// capability bits include [`PeerCapabilities::RAFT_CONTROL_PORT`]: four
+    /// bytes after the layouts. Must be `None` without the bit.
+    pub raft_control: Option<RaftControl>,
+}
+
+/// Where a responder takes Raft heartbeats and votes: `port`, on the address
+/// that reached `listener`, the port its first listener bound. A caller that
+/// dialled another port went through something that maps ports, which would
+/// not carry the second one, and keeps to the first listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RaftControl {
+    pub listener: u16,
+    pub port: u16,
 }
 
 /// An inclusive range of Raft body layouts, as a peer states it in its

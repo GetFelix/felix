@@ -2,16 +2,16 @@
 //! per stream incarnation and reform epoch, and decided entry by entry so
 //! one stale report never costs the batch (`docs/per-shard-raft.md`,
 //! "Offset floor").
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use super::raft_targets::switched;
 use super::shards::{clear, on_streams_of_its_own};
 use super::switch::{both, read};
 use crate::model::{RaftFloorReport, ShardAssignment, ShardKey};
-use crate::store::ControlPlaneStore;
 
-pub(crate) async fn run_raft_floor_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_raft_floor_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     on_streams_of_its_own(store, async {
         the_floor_only_rises(store).await;
         a_bad_entry_skips_only_itself(store).await;
@@ -34,21 +34,22 @@ pub(crate) fn entry(a: &ShardAssignment, index: u64, term: u64) -> RaftFloorRepo
     }
 }
 
-async fn raise(store: &dyn ControlPlaneStore, floors: Vec<RaftFloorReport>) -> u32 {
+async fn raise(store: &MetadataStore, floors: Vec<RaftFloorReport>) -> u32 {
     store
         .record_raft_floors("broker-x", floors)
         .await
         .expect("floors")
 }
 
-async fn floor(store: &dyn ControlPlaneStore, key: &ShardKey) -> Option<(u64, u64)> {
+async fn floor(store: &MetadataStore, key: &ShardKey) -> Option<(u64, u64)> {
     read(store, key)
         .await
-        .raft_floor
+        .raft
+        .floor()
         .map(|floor| (floor.index, floor.term))
 }
 
-async fn the_floor_only_rises(store: &dyn ControlPlaneStore) {
+async fn the_floor_only_rises(store: &MetadataStore) {
     let shard = switched(store).await;
     for (id, node) in (1..).zip(shard.raft_set()) {
         let process = store.get_node(&node).await.expect("node").status;
@@ -67,7 +68,7 @@ async fn the_floor_only_rises(store: &dyn ControlPlaneStore) {
     }
     // Each report carries voters from a target member. The floor does not
     // decide whose voters count, since any broker raises it (#2909).
-    let copy = read(store, &shard.key).await.raft_copy_ids["broker-x"];
+    let copy = read(store, &shard.key).await.raft.copy_ids()["broker-x"];
     let entry = |index: u64, term: u64| RaftFloorReport {
         voters: Some([("broker-x".to_string(), copy)].into()),
         ..entry(&shard, index, term)
@@ -87,12 +88,12 @@ async fn the_floor_only_rises(store: &dyn ControlPlaneStore) {
         );
     }
     let after = read(store, &shard.key).await;
-    assert_eq!(after.raft_floor, held.raft_floor);
-    assert_eq!(after.raft_voters.map(|voters| voters.index), Some(12));
+    assert_eq!(after.raft.floor(), held.raft.floor());
+    assert_eq!(after.raft.voters().map(|voters| voters.index), Some(12));
 
     assert_eq!(raise(store, vec![entry(15, 3)]).await, 1);
     assert_eq!(floor(store, &shard.key).await, Some((15, 3)));
-    let voters = read(store, &shard.key).await.raft_voters;
+    let voters = read(store, &shard.key).await.raft.voters().cloned();
     assert_eq!(voters.map(|voters| voters.index), Some(15));
     clear(store).await;
 }
@@ -100,7 +101,7 @@ async fn the_floor_only_rises(store: &dyn ControlPlaneStore) {
 /// A missing shard, a hybrid shard, another incarnation and a reform epoch
 /// the shard has not reached are each skipped, and the good entry in the
 /// same batch still raises its floor.
-async fn a_bad_entry_skips_only_itself(store: &dyn ControlPlaneStore) {
+async fn a_bad_entry_skips_only_itself(store: &MetadataStore) {
     let shard = switched(store).await;
     // `sealed` would clear the switched shard, so the hybrid one is written
     // after it.
@@ -130,13 +131,13 @@ async fn a_bad_entry_skips_only_itself(store: &dyn ControlPlaneStore) {
     ];
     assert_eq!(raise(store, batch).await, 1);
     assert_eq!(floor(store, &shard.key).await, Some((5, 1)));
-    assert_eq!(read(store, &hybrid.key).await.raft_floor, None);
+    assert_eq!(read(store, &hybrid.key).await.raft.floor(), None);
     assert!(store.get_shard_assignment(&missing).await.is_err());
     clear(store).await;
 }
 
 /// A seal report sent again and a copy id report leave the floor as it is.
-async fn other_writes_keep_the_floor(store: &dyn ControlPlaneStore) {
+async fn other_writes_keep_the_floor(store: &MetadataStore) {
     let shard = switched(store).await;
     raise(store, vec![entry(&shard, 8, 1)]).await;
     store
@@ -160,13 +161,13 @@ async fn other_writes_keep_the_floor(store: &dyn ControlPlaneStore) {
     clear(store).await;
 }
 
-async fn an_empty_batch_raises_nothing(store: &dyn ControlPlaneStore) {
+async fn an_empty_batch_raises_nothing(store: &MetadataStore) {
     assert_eq!(raise(store, Vec::new()).await, 0);
 }
 
 /// Each floor report names its reporter as the broker the group elected,
 /// at the highest term, and only from a broker in the set (#3041).
-async fn a_report_names_the_elected_broker(store: &dyn ControlPlaneStore) {
+async fn a_report_names_the_elected_broker(store: &MetadataStore) {
     let shard = switched(store).await;
     let set: Vec<String> = shard.raft_set().into_iter().collect();
     let [first, second, ..] = set.as_slice() else {
@@ -185,8 +186,9 @@ async fn a_report_names_the_elected_broker(store: &dyn ControlPlaneStore) {
     let leader = || async {
         read(store, &shard.key)
             .await
-            .raft_leader
-            .map(|l| (l.node, l.term))
+            .raft
+            .leader()
+            .map(|l| (l.node.clone(), l.term))
     };
 
     report(first, 10, 2).await;

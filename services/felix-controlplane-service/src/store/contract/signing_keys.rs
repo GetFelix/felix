@@ -1,8 +1,9 @@
 //! Signing-key behaviour every backend must satisfy.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::model::Tenant;
-use crate::store::{ControlPlaneAuthStore, StoreError};
+use crate::store::StoreError;
 
 const TENANT: &str = "signing-t";
 /// Several rounds, because the race needs the callers to overlap between
@@ -10,7 +11,7 @@ const TENANT: &str = "signing-t";
 const ROUNDS: usize = 5;
 const CALLERS: usize = 24;
 
-pub(crate) async fn run_signing_key_contract(store: Arc<dyn ControlPlaneAuthStore>) {
+pub(crate) async fn run_signing_key_contract(store: Arc<MetadataStore>) {
     concurrent_ensures_agree_on_one_stored_key(Arc::clone(&store)).await;
     a_rotation_stages_activates_and_retires(store.as_ref()).await;
 }
@@ -18,7 +19,7 @@ pub(crate) async fn run_signing_key_contract(store: Arc<dyn ControlPlaneAuthStor
 /// Callers racing to ensure a tenant has keys must all get the key set that
 /// ends up stored. A caller handed keys that a later write replaced would
 /// sign tokens nothing can verify.
-async fn concurrent_ensures_agree_on_one_stored_key(store: Arc<dyn ControlPlaneAuthStore>) {
+async fn concurrent_ensures_agree_on_one_stored_key(store: Arc<MetadataStore>) {
     for round in 0..ROUNDS {
         let tenant_id = format!("{TENANT}-{round}");
         store
@@ -66,7 +67,7 @@ async fn concurrent_ensures_agree_on_one_stored_key(store: Arc<dyn ControlPlaneA
 /// Stage, activate, retire: the staged key verifies before it signs, the old
 /// key keeps verifying after it stops signing, and the signing key can never
 /// be retired out from under the tenant.
-async fn a_rotation_stages_activates_and_retires(store: &dyn ControlPlaneAuthStore) {
+async fn a_rotation_stages_activates_and_retires(store: &MetadataStore) {
     let tenant_id = format!("{TENANT}-rotate");
     store
         .create_tenant(Tenant {

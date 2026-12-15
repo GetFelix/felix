@@ -12,8 +12,8 @@ use felix_controlplane_service::cluster::membership::spawn_expiry_sweep;
 use felix_controlplane_service::config::NodeLivenessConfig;
 use felix_controlplane_service::model::{Node, NodeCapacity, NodeLifecycle, NodeSpec, NodeStatus};
 use felix_controlplane_service::raft::LeadershipGate;
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use tokio_util::sync::CancellationToken;
 
 const STEP_MS: i64 = 60_000;
@@ -54,7 +54,7 @@ fn node(node_id: &str, port: u16, now: u64) -> Node {
     }
 }
 
-async fn lifecycle(store: &InMemoryStore, node_id: &str) -> NodeLifecycle {
+async fn lifecycle(store: &MetadataStore, node_id: &str) -> NodeLifecycle {
     store.get_node(node_id).await.expect("get").status.lifecycle
 }
 
@@ -67,7 +67,7 @@ async fn a_clock_stepped_back_still_expires_a_broker_that_goes_silent() {
     let fault = dir.path().join("clock");
     felix_common::clock::fault::follow(&fault);
 
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     }));
@@ -103,7 +103,7 @@ async fn a_clock_stepped_back_still_expires_a_broker_that_goes_silent() {
         })
     };
     let sweep = spawn_expiry_sweep(
-        Arc::clone(&store) as Arc<dyn ControlPlaneStore + Send + Sync>,
+        Arc::clone(&store) as Arc<MetadataStore>,
         liveness(),
         LeadershipGate::Always,
         shutdown.clone(),

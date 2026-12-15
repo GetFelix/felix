@@ -15,10 +15,8 @@ use felix_controlplane_service::auth::felix_token::{TenantSigningKeys, mint_toke
 use felix_controlplane_service::auth::keys::generate_signing_keys;
 use felix_controlplane_service::config::NodeLivenessConfig;
 use felix_controlplane_service::model::{Node, NodeCapacity, NodeLifecycle, NodeSpec, NodeStatus};
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneAuthStore, ControlPlaneStore, StoreConfig,
-};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use tower::ServiceExt;
 
 const LIVENESS: NodeLivenessConfig = NodeLivenessConfig {
@@ -31,8 +29,8 @@ const LIVENESS: NodeLivenessConfig = NodeLivenessConfig {
 
 type App = axum::routing::RouterIntoService<Body, ()>;
 
-async fn setup() -> (App, Arc<InMemoryStore>, TenantSigningKeys) {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+async fn setup() -> (App, Arc<MetadataStore>, TenantSigningKeys) {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: 1000,
         change_retention_max_rows: Some(1000),
     }));
@@ -53,7 +51,7 @@ async fn setup() -> (App, Arc<InMemoryStore>, TenantSigningKeys) {
             tiered_storage: false,
             bridges: false,
         },
-        store: Arc::clone(&store) as Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+        store: Arc::clone(&store) as Arc<MetadataStore>,
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
@@ -103,7 +101,7 @@ fn registration(node_id: &str, port: u16) -> serde_json::Value {
     })
 }
 
-async fn seed_node(store: &InMemoryStore, node_id: &str, port: u16) {
+async fn seed_node(store: &MetadataStore, node_id: &str, port: u16) {
     store
         .register_node(Node {
             node_id: node_id.to_string(),
@@ -366,7 +364,7 @@ async fn registration_authorises_the_identity_in_the_body() {
 }
 
 /// Seed a tenant, namespace, stream and a shard assignment naming `leader`.
-async fn seed_shard(store: &InMemoryStore, leader: &str, generation: u64) {
+async fn seed_shard(store: &MetadataStore, leader: &str, generation: u64) {
     use felix_controlplane_service::model::{
         ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, ShardAssignment, ShardKey,
         ShardKind, ShardState, Stream, StreamKind, Tenant,
@@ -433,16 +431,7 @@ async fn seed_shard(store: &InMemoryStore, leader: &str, generation: u64) {
                 readmitted: Default::default(),
                 placed: None,
                 switch: None,
-                raft_copy_ids: Default::default(),
-                raft_target: None,
-                raft_target_counter: 0,
-                raft_floor: None,
-                raft_formed: None,
-                raft_voters: None,
-                raft_seed: None,
-                raft_bases: None,
-                raft_leader: None,
-                raft_ordered: None,
+                raft: Default::default(),
             })
             .await
             .expect("assign");

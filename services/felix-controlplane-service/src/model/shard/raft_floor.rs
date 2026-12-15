@@ -154,7 +154,8 @@ impl ShardAssignment {
             });
         }
         let held = self
-            .raft_floor
+            .raft
+            .floor
             .as_ref()
             .filter(|held| held.incarnation == report.incarnation);
         let offset_floor = match held {
@@ -179,7 +180,7 @@ impl ShardAssignment {
             // None yet, or one from an earlier incarnation, a different group.
             None => report.index,
         };
-        self.raft_floor = Some(RaftFloor {
+        self.raft.floor = Some(RaftFloor {
             incarnation: report.incarnation,
             offset_floor,
             epoch: report.epoch,
@@ -198,19 +199,19 @@ impl ShardAssignment {
         if self.key.kind != super::ShardKind::Stream {
             return false;
         }
-        !self.raft_copy_ids.is_empty()
-            || self.raft_target.is_some()
-            || self.raft_formed.is_some()
-            || self.raft_ordered.is_some()
-            || self.raft_floor.is_some()
+        !self.raft.copy_ids.is_empty()
+            || self.raft.target.is_some()
+            || self.raft.formed.is_some()
+            || self.raft.ordered.is_some()
+            || self.raft.floor.is_some()
     }
 
     /// Keep `previous`'s floor when this write is at the same stream
     /// incarnation: a placement write must never drop it. A new incarnation
     /// is a new group, which starts without one.
     pub(crate) fn carry_raft_floor(&mut self, previous: Option<&ShardAssignment>) {
-        self.raft_floor = previous
-            .and_then(|previous| previous.raft_floor.clone())
+        self.raft.floor = previous
+            .and_then(|previous| previous.raft.floor.clone())
             .filter(|floor| floor.incarnation == self.incarnation);
     }
 }

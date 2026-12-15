@@ -6,8 +6,8 @@
 //!
 //! All of it is kept in memory. A member starts from the snapshot in the
 //! group's [`SnapshotStore`] and openraft applies the log above it again.
-//! A stream shard's snapshot holds no records, only the cut batches its log
-//! refuses by name and the group table as of its last entry
+//! A stream shard's snapshot holds no records, only the producers its log
+//! forgot, which it refuses by name, and the group table as of its last entry
 //! ([`StreamSnapshot`]); a cache shard's is its projection as of the
 //! snapshot's last entry.
 
@@ -970,8 +970,8 @@ impl Builder {
         // A panic or JoinError in the encode fails the build, which stops
         // the member. A cache member whose parse fails in `Group::dispatch`
         // refuses the snapshot and keeps running. A stream member parses
-        // in `install_snapshot` and stops: without the refusals it would
-        // write a cut batch again.
+        // in `install_snapshot` and stops: without the forgotten producers it
+        // would accept a re-send it had refused.
         let data = match (self.cut.take(), &self.log) {
             (Some(cut), _) => {
                 let index = self.state.last_applied.map(|id| id.index);
@@ -1145,8 +1145,8 @@ impl Builder {
     }
 }
 
-/// A stream shard's snapshot data: the cut batches a member whose log starts
-/// right after the snapshot's last entry has to refuse by name, and
+/// A stream shard's snapshot data: the forgotten producers a member whose log
+/// starts right after the snapshot's last entry has to refuse by name, and
 /// `groups`, the group table folded up to that entry. A member that
 /// installs the snapshot holds no record below it, so the batches the log
 /// forgot, or would forget once purged there, and the group writes below

@@ -20,7 +20,6 @@ use crate::api::{
 use crate::cluster::{membership, placement};
 use crate::config::ControlPlaneConfig;
 use crate::raft::LeadershipGate;
-use crate::store;
 use drain::Running;
 use state::build_state;
 
@@ -89,7 +88,7 @@ where
         .map(|handle| handle.spawn_metrics(api_shutdown.clone()));
 
     let expiry_task = membership::spawn_expiry_sweep(
-        Arc::clone(&state.store) as Arc<dyn store::ControlPlaneStore + Send + Sync>,
+        Arc::clone(&state.store),
         state.node_liveness.clone(),
         leadership.clone(),
         api_shutdown.clone(),
@@ -99,7 +98,7 @@ where
     // at the same point the listener does. The holder id is per process, so a
     // restarted instance is a new holder and advances the placement token.
     let reconcile_task = placement::spawn_reconciler(
-        Arc::clone(&state.store) as Arc<dyn store::ControlPlaneStore + Send + Sync>,
+        Arc::clone(&state.store),
         state.node_liveness.clone(),
         config.shard_moves.clone(),
         Duration::from_millis(state.node_liveness.shard_reconcile_interval_ms),

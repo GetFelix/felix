@@ -288,19 +288,10 @@ record, and subscribers and consumer groups that ask are told it (see
 
 #### `group_cursor_dependencies`
 
-Once finalized, each consumer-group cursor records the dead letters it passed
-records on, and a broker puts a cursor whose dead letters it no longer has
-back where one stands before it serves the shard. That closes a crash that
-keeps the cursor log's tail and loses the dead-letter log's, which otherwise
-skips a record.
-
-- It is the one-way step for consumer groups. A cursor written this way
-  is 33 bytes, and an older broker refuses to read it: its groups on that
-  shard fail until it is upgraded again. Take a backup first.
-- A single broker writes them from the start.
-- Clients see nothing, unless a crash or failover left a cursor
-  without its dead letter: the group then redelivers from where it last
-  stood instead of skipping.
+Has no effect from 0.8 on. A 0.7 broker used it to gate a consumer-group
+cursor layout that recorded the dead letters it depended on. 0.8 keeps group
+state in the shard's Raft log, so nothing reads or writes that layout. The
+name is still reported and finalized so a mixed fleet agrees on it.
 
 #### `fenced_caches`
 
@@ -640,11 +631,7 @@ version is refused at open, before any record is read, so a data directory an
 older release wrote does not open on this build and nothing in it is cut. 0.8
 starts fresh: move to it with a new data directory. Generation-start records,
 atomic commits, publishers, trims, and keys and headers all go into the same
-version 9 segment once their feature is enabled. Consumer-group cursors are not in the segment format but have a layout
-of their own: a cluster moves to the newer one once
-[`group_cursor_dependencies`](#group_cursor_dependencies) is finalized, and a
-single broker from the start, after which an older build cannot read that
-shard's groups.
+version 9 segment once their feature is enabled.
 
 ### A recreated control plane
 

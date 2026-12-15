@@ -15,7 +15,7 @@ The models are one family per concern: `FelixRaft*` for the Raft engine on the
 segment log (its log, elections, membership, leases, sleep, reads, sessions,
 caches, idempotent and conditional publishes, and re-forming a group),
 `FelixPlacementPacing` for the control plane's placement limits,
-`FelixAtomicCommit`, `FelixGroups` and `FelixHeadTrim` for what a Raft log
+`FelixAtomicCommit` and `FelixHeadTrim` for what a Raft log
 carries on top of its records, and `FelixCrossShardCommit` for commits across
 shards. The hybrid engine's models are deleted; the v0.7.0 tag holds them. See
 [hybrid-retirement.md](../hybrid-retirement.md).
@@ -69,13 +69,6 @@ registered, run by a workflow, nor listed there.
 | `FelixHeadTrimFollowerNoReadIndex.cfg` | a follower serving a read that could start below a floor without first applying the leader's read index | violate `NoReadBelowAckedTrim` |
 | `FelixHeadTrimLeaderNoReadIndex.cfg` | a leader serving such a read without its own read-index round, so a deposed leader that never heard its successor serves below the successor's trim | violate `NoReadBelowAckedTrim` |
 | `FelixHeadTrimTailNoReadIndex.cfg` | a follower behind a trim starting a tail read at its own committed tail without the leader's read index | violate `NoReadBelowAckedTrim` |
-| `FelixGroups.cfg` | `FelixGroups.tla`: two groups' dead-letter and cursor logs on three replicas, flushed separately, across a crash and two promotions; each cursor checked against the dead letters it needs before a shard is served | pass `NoSkip` (66.3M distinct states, 11 min on a CI runner) |
-| `FelixGroupsNoCheck.cfg` | the same with cursors served unchecked | violate `NoSkip` |
-| `FelixGroupsLengthOnly.cfg` | the same with the check comparing the dead-letter log's length only | violate `NoSkip` |
-| `FelixGroupsDropGroup.cfg` | the same with a group that has nothing standing dropped, and recreated at the tail | violate `NoSkip` |
-| `FelixGroupsSplitSources.cfg` | the same with a promotion taking dead letters and cursors from different replicas, cursors replacing its own | pass `NoSkip` (60.5M distinct states, 17 min on a CI runner) |
-| `FelixGroupsSplitSourcesLengthOnly.cfg` | the same with the check comparing lengths only | violate `NoSkip` |
-| `FelixGroupsShipUnsynced.cfg` | `FelixGroups.cfg` with dead letters shipped before they are synced | violate `NoSkip` |
 | `FelixRaft.cfg` | `FelixRaft.tla`: one Raft group on the segment log with the `raft_log` adapter's rules, three brokers, two terms, one write, one crash, the subscriber reading | pass every check in [One engine: Raft on the segment log](#one-engine-raft-on-the-segment-log) (1.2M distinct states) |
 | `FelixRaftCrashes.cfg` | the same with two crashes and no subscriber | pass the same (1.6M distinct states) |
 | `FelixRaftTerms.cfg` | three terms, no write, no crash, no subscriber | pass the same (1.1M distinct states) |
@@ -920,47 +913,6 @@ holder made its fenced write and trimmed past it, and the old one, refused
 as too old, resumed at the floor, saw no newer epoch, wrote at the tail and
 trimmed after it. The design now returns the floor-setting trim's headers,
 where the holder's epoch is, in `CursorTooOld`, and the model passes.
-
-### Group state: two logs per replica
-
-`FelixGroups.tla` models a stream shard's consumer-group state as what it
-is: a dead-letter log and a cursor log on every replica, each flushed on its
-own, each shipped and replaced on its own, with crashes that keep whatever
-each had on disk. A group passes a record by finishing it or by giving up on
-it, which writes a dead letter first. `NoSkip` says that on the serving
-leader every record a group's cursor has passed was finished or is that
-group's dead letter.
-
-Nothing about the order of writes or shipping keeps that on its own: a
-follower's dead letters can be lost in a crash its cursors survive, or
-replaced by a newer leader's before the cursors that relied on them are.
-What keeps it is that each cursor record names the dead letters it needs
-(the log's length at the commit and the generation at that length), the
-leader syncs its dead letters before a cursor that needs them and before it
-ships them, so one generation never puts two different entries at one
-offset where anyone could see both, and every broker checks its cursors
-against the dead letters it holds before it serves, putting a group back to
-its latest standing cursor or its origin, never removing it.
-`FelixGroupsNoCheck.cfg` serves cursors unchecked, `FelixGroupsLengthOnly.cfg`
-checks the length alone (a lost dead letter's offset refilled by another
-group's), `FelixGroupsDropGroup.cfg` drops a group with nothing standing,
-and `FelixGroupsShipUnsynced.cfg` ships dead letters before syncing them (a
-crash loses one a follower holds, and the leader writes another at the same
-offset and generation); TLC finds a skip in each. The last one was found by
-TLC in the model as first written, and is why the leader syncs before it
-ships.
-
-The promotion fences both logs in one round, takes the dead letters of the
-answer furthest ahead and merges that replica's cursors into its own, or
-serves its own pair when the round falls short. `FelixGroupsSplitSources.cfg`
-takes the dead letters from one replica and the cursors from another, and
-passes: with the check in place the pair need not come from one place, and
-taking it from one only keeps more of the groups' progress. With the check
-comparing lengths only, `FelixGroupsSplitSourcesLengthOnly.cfg`, it fails.
-
-The records' log is `FelixRaft.tla`'s; this model takes from it only that a
-promotion fences a majority and a replica refuses a leader older than one it
-accepted.
 
 ### One engine: Raft on the segment log
 

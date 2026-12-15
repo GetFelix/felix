@@ -133,7 +133,7 @@ proposing, with the leader's tail.
 Once offsets part from indexes (a re-form's gap, a snapshot's carried end,
 an empty entry after the offset-rule marker taking no offset), `X - 1` is
 no longer the entry before `X`. The propose task then finds it through the
-leader's log (`crates/server/felix-replication/src/raft/propose.rs:1166` `expected_last`): when the
+leader's log (`crates/server/felix-replication/src/raft/propose.rs:1189` `expected_last`): when the
 log's next offset is `X`, the expected id is the log's last entry. Past the
 log's end it counts one offset for each entry openraft holds that the log
 does not yet, which holds for the single-record entries a leader writes; a
@@ -343,7 +343,7 @@ Appended and then cut, it is answered unknown, as today. Appended and kept,
 it is at `X` on every member, because Raft never moves an entry.
 
 **Client retry after an unknown outcome.** A conditional write cannot be an
-idempotent producer's (`crates/server/felix-replication/src/raft/propose.rs:500` `producer`
+idempotent producer's (`crates/server/felix-replication/src/raft/propose.rs:484` `producer`
 refuses the shape), so there is no producer table to consult. A client that
 resends the same `publish_if` at `X` after an unknown outcome is refused if
 the first landed, so the record is never written twice. The client reads at
@@ -392,9 +392,9 @@ Two broken twins:
   while `commit[i] < Expected[c]`, and the early answer records
   `answer[c].commit < refusedAt[c]`. PR 1 confirms it with TLC.
 
-`FelixRaftCondBatch` gets the same rule for batches. Its cut rules
-(`WholeBatchesOnly`, `ReadsStable`) are unchanged: a leader change can still
-commit a prefix of a kept batch.
+`FelixRaftCondBatch` gets the same rule for batches. Its rules
+(`WholeBatchesOnly`, `ReadsStable`) are unchanged. A batch is one entry, so a
+leader change commits all of it or none of it.
 
 ## Wire and client
 
@@ -402,7 +402,7 @@ No wire change. A refusal is `publish_refused` with `offset_mismatch` and
 `tail`, the frame every client already handles, mapped from
 `CommitError::OffsetMismatch`
 (`crates/server/felix-replication/src/engine.rs:45` `OffsetMismatch`,
-`services/felix-broker-service/src/serving/commit_ops.rs:159` `OffsetMismatch`).
+`services/felix-broker-service/src/serving/commit_ops.rs:158` `OffsetMismatch`).
 No fleet setting is needed: the precondition is the leader's own business,
 and what reaches disk and followers is a plain record, as before.
 

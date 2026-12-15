@@ -1,4 +1,5 @@
 //! The operator's move controls over HTTP.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -8,13 +9,12 @@ use tower::ServiceExt;
 
 use crate::api::build_router;
 use crate::model::{ShardAssignment, ShardState};
-use crate::store::ControlPlaneStore;
-use crate::store::memory::InMemoryStore;
+
 use crate::test_support::{app_state_ready, one_shard_cluster, shard_zero, token};
 
 struct Fixture {
     app: axum::Router,
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     viewer: String,
     operator: String,
 }
@@ -86,16 +86,7 @@ impl Fixture {
                 readmitted: Default::default(),
                 placed: None,
                 switch: None,
-                raft_copy_ids: Default::default(),
-                raft_target_counter: 0,
-                raft_target: None,
-                raft_floor: None,
-                raft_formed: None,
-                raft_voters: None,
-                raft_seed: None,
-                raft_bases: None,
-                raft_leader: None,
-                raft_ordered: None,
+                raft: Default::default(),
             })
             .await
             .expect("assign")

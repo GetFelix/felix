@@ -1,5 +1,10 @@
 //! Consumer groups on this broker's Raft stream shards: the
 //! [`GroupConsensus`] the broker's [`RaftGroups`] reader runs over.
+//!
+//! An in-memory stream shard's memory group keeps a group table too. It has
+//! one voter and applies a group write as it admits it, so its term is the
+//! group's generation, a read needs no read-index round and a write is
+//! applied by the time its proposal returns.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,7 +15,9 @@ use felix_broker::{
 };
 use felix_common::random::HashMap;
 use felix_replication::engine::{CommitError, Written};
-use felix_replication::raft::{GroupWriteError, RaftEngine, RaftShard};
+use felix_replication::raft::{
+    GroupRuntime, GroupWriteError, MemoryRefusal, RaftEngine, RaftShard,
+};
 use parking_lot::RwLock;
 
 use super::Lead;
@@ -22,16 +29,36 @@ pub(crate) type Groups = RaftGroups<OnRaft>;
 /// A shard's groups as its Raft group decides them.
 pub(crate) struct OnRaft {
     engine: RaftEngine,
+    /// The same runtime as `engine`'s, for the shards it runs as memory
+    /// groups.
+    runtime: GroupRuntime,
     /// The terms this broker serves, as `Leading` keeps them.
     terms: Arc<parking_lot::Mutex<HashMap<ShardKey, Lead>>>,
 }
 
 impl OnRaft {
     pub(super) fn new(
-        engine: RaftEngine,
+        runtime: GroupRuntime,
         terms: Arc<parking_lot::Mutex<HashMap<ShardKey, Lead>>>,
     ) -> Self {
-        Self { engine, terms }
+        Self {
+            engine: RaftEngine::new(runtime.clone()),
+            runtime,
+            terms,
+        }
+    }
+
+    /// `shard`'s groups when a memory group runs it here: the generation it
+    /// serves at and its table, or the refusal. `None` for any other shard.
+    fn in_memory(&self, shard: &ShardKey) -> Option<felix_broker::Result<FreshGroups>> {
+        match self.runtime.memory_groups(shard) {
+            Err(MemoryRefusal::NoGroup) => None,
+            served => Some(
+                served
+                    .map(|(term, groups)| FreshGroups { term, groups })
+                    .map_err(|_| BrokerError::StateNotReadable(NotReadable::Refused)),
+            ),
+        }
     }
 
     /// `shard`'s member here, looked up once for the steps of one call. A
@@ -57,6 +84,9 @@ impl OnRaft {
 impl GroupConsensus for OnRaft {
     async fn fresh(&self, key: &GroupKey, deadline: Instant) -> felix_broker::Result<FreshGroups> {
         let shard = shard_of(key);
+        if let Some(served) = self.in_memory(&shard) {
+            return served;
+        }
         let term = self.serving(&shard)?;
         let member = self.member(&shard)?;
         // A read-index round, then this member's apply up to it.
@@ -69,13 +99,20 @@ impl GroupConsensus for OnRaft {
 
     fn leading(&self, key: &GroupKey) -> Option<FreshGroups> {
         let shard = shard_of(key);
+        if let Some(served) = self.in_memory(&shard) {
+            return served.ok();
+        }
         let term = self.serving(&shard).ok()?;
         let groups = self.engine.shard(&shard)?.groups()?;
         Some(FreshGroups { term, groups })
     }
 
     fn folded(&self, key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
-        self.engine.shard(&shard_of(key))?.groups()
+        let shard = shard_of(key);
+        if let Some(served) = self.in_memory(&shard) {
+            return served.ok().map(|served| served.groups);
+        }
+        self.engine.shard(&shard)?.groups()
     }
 
     async fn caught_up(
@@ -85,6 +122,13 @@ impl GroupConsensus for OnRaft {
         deadline: Instant,
     ) -> felix_broker::Result<()> {
         let shard = shard_of(key);
+        // Every write a memory group answered is applied already.
+        if let Some(served) = self.in_memory(&shard) {
+            return match served?.term == term {
+                true => Ok(()),
+                false => Err(BrokerError::StateNotReadable(NotReadable::Refused)),
+            };
+        }
         if self.serving(&shard)? != term {
             return Err(BrokerError::StateNotReadable(NotReadable::Refused));
         }
@@ -98,10 +142,22 @@ impl GroupConsensus for OnRaft {
         term: u64,
         entries: &[GroupEntry],
     ) -> felix_broker::Result<Proposed> {
+        let shard = shard_of(key);
+        if self.runtime.memory_generation(&shard).is_some() {
+            let (generation, index) = self
+                .runtime
+                .write_memory_groups(&shard, term, entries)
+                .map_err(memory_write_error)?;
+            return Ok(Proposed {
+                term: generation,
+                index,
+                end: index,
+            });
+        }
         // Refused by openraft unless this member leads `term`; an append
         // that may have happened closes the term before the error returns.
         let written = self
-            .member(&shard_of(key))?
+            .member(&shard)?
             .propose_groups(term, now_micros(), entries)
             .await
             .map_err(proposal_error)?;
@@ -114,11 +170,21 @@ impl GroupConsensus for OnRaft {
         proposed: Proposed,
         deadline: Instant,
     ) -> felix_broker::Result<()> {
+        let shard = shard_of(key);
+        // Applied when it was proposed. Answered only while the group that
+        // applied it still serves, so nothing is acknowledged once a close
+        // or a lapse has begun.
+        if self.runtime.memory_generation(&shard).is_some() {
+            return match self.in_memory(&shard) {
+                Some(Ok(served)) if served.term == proposed.term => Ok(()),
+                _ => Err(BrokerError::StateNotReadable(NotReadable::Refused)),
+            };
+        }
         let written = written_of(proposed);
         let timeout = deadline.saturating_duration_since(Instant::now());
         // Returns once applied: the machine folds a group entry before the
         // commit table moves past it.
-        self.member(&shard_of(key))?
+        self.member(&shard)?
             .await_commit(written, timeout)
             .await
             .map_err(broker_error)
@@ -185,6 +251,19 @@ fn proposal_error(err: GroupWriteError) -> BrokerError {
     BrokerError::WriteUnsettled {
         timed_out: matches!(err.error, CommitError::TimedOut { .. }),
         detail: err.error.to_string(),
+    }
+}
+
+/// A memory group's group write error. Refused at admission, nothing was
+/// applied and it is retryable; refused at the answer, it was applied and
+/// its outcome is unknown.
+fn memory_write_error(err: CommitError) -> BrokerError {
+    match err {
+        CommitError::NotAppended { .. } => BrokerError::StateNotReadable(NotReadable::Refused),
+        applied => BrokerError::WriteUnsettled {
+            timed_out: false,
+            detail: applied.to_string(),
+        },
     }
 }
 

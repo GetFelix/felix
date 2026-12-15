@@ -43,11 +43,6 @@ impl Broker {
         if let Some(storage) = &self.durable_storage {
             storage.set_stream_incarnation(tenant_id, namespace, stream, incarnation);
         }
-        let key = StreamKey::new(tenant_id, namespace, stream);
-        if incarnation.is_none() {
-            self.keep_groups_for_hybrid(&key, None);
-        }
-        self.set_group_incarnation(&key, incarnation);
     }
 
     /// The incarnation a stream's logs open at on this broker: the registered
@@ -59,13 +54,9 @@ impl Broker {
         namespace: &str,
         stream: &str,
     ) -> Option<u64> {
-        if let Some(storage) = &self.durable_storage {
-            return storage.stream_incarnation(tenant_id, namespace, stream);
-        }
-        if let Some(groups) = &self.consumer_groups {
-            return groups.incarnation(tenant_id, namespace, stream);
-        }
-        None
+        self.durable_storage
+            .as_ref()?
+            .stream_incarnation(tenant_id, namespace, stream)
     }
 
     /// How far this broker has durably recorded the control plane's delete
@@ -262,27 +253,11 @@ impl Broker {
         if registered.is_some_and(|incarnation| incarnation <= through) {
             return Ok(TombstoneWork::Delete);
         }
-        let covered = |held: &u64| *held <= through;
-        if self.incarnations_on_disk(key).await?.iter().any(covered) {
-            return Ok(TombstoneWork::Delete);
-        }
-        let (tenant_id, namespace, stream) = (&key.tenant_id, &key.namespace, &key.stream);
-        if let Some(groups) = &self.consumer_groups
-            && groups
-                .dirs_on_disk(tenant_id, namespace, stream)
-                .await?
-                .iter()
-                .any(|(_, held)| covered(held))
-        {
-            return Ok(TombstoneWork::Delete);
-        }
-        if let Some(reader) = &self.group_reader
-            && reader
-                .dead_letters()
-                .dirs_on_disk(tenant_id, namespace, stream)
-                .await?
-                .iter()
-                .any(|(_, held)| covered(held))
+        if self
+            .incarnations_on_disk(key)
+            .await?
+            .iter()
+            .any(|held| *held <= through)
         {
             return Ok(TombstoneWork::Delete);
         }
@@ -499,14 +474,11 @@ impl Broker {
             deleted,
         };
         // An ephemeral stream from before incarnations keeps nothing a marker
-        // would protect, and writes nothing to disk until a group does.
+        // would protect.
         let needed = metadata.durable || incoming != 0 || marker.is_some();
         if needed && marker.as_ref() != Some(&wanted) {
             self.write_marker(&wanted).await?;
         }
-        // Before the incarnation opens anything. A durable stream's group
-        // state belongs to its shard engine, if this broker has one.
-        self.keep_groups_for_hybrid(key, (!metadata.durable).then_some(incoming));
         self.set_stream_incarnation(&key.tenant_id, &key.namespace, &key.stream, Some(incoming));
         Ok(Some(incoming))
     }
@@ -522,63 +494,28 @@ impl Broker {
                 .close_incarnation(tenant_id, namespace, stream, incarnation)
                 .await?;
         }
-        if let Some(groups) = &self.consumer_groups {
-            groups
-                .close_incarnation(tenant_id, namespace, stream, incarnation)
-                .await?;
-        }
-        if let Some(reader) = &self.group_reader {
-            reader
-                .dead_letters()
-                .close_incarnation(tenant_id, namespace, stream, incarnation)
-                .await?;
-        }
         Ok(())
     }
 
     /// Delete what `marker` records: every incarnation up to its `deleted`,
-    /// or with none, its own incarnation. Every store is tried even when one
-    /// fails, and the first failure returned; the marker then stays retiring,
-    /// so the delete is finished later. Safe to repeat.
+    /// or with none, its own incarnation. On a failure the marker stays
+    /// retiring, so the delete is finished later. Safe to repeat.
     async fn finish_delete(&self, key: &StreamKey, marker: &StreamMarker) -> Result<()> {
         let through = marker.deleted.unwrap_or(marker.incarnation);
         // Before any directory goes: a log an engine still had open would
         // keep writing to deleted files.
         self.close_engine_logs(key, through).await;
-        let (tenant_id, namespace, stream) = (&key.tenant_id, &key.namespace, &key.stream);
-        let mut first_error = None;
-        let mut note = |outcome: Result<()>| {
-            if let Err(err) = outcome {
-                tracing::error!(
-                    tenant_id = %tenant_id,
-                    namespace = %namespace,
-                    stream = %stream,
-                    through,
-                    error = %err,
-                    "could not delete a stream's data; it will be retried",
-                );
-                first_error.get_or_insert(err);
-            }
-        };
-        if let Some(storage) = &self.durable_storage {
-            note(
-                self.retire_through(key, through, Store::Records(storage))
-                    .await,
+        if let Some(storage) = &self.durable_storage
+            && let Err(err) = self.retire_through(key, through, storage).await
+        {
+            tracing::error!(
+                tenant_id = %key.tenant_id,
+                namespace = %key.namespace,
+                stream = %key.stream,
+                through,
+                error = %err,
+                "could not delete a stream's data; it will be retried",
             );
-        }
-        if let Some(groups) = &self.consumer_groups {
-            note(
-                self.retire_through(key, through, Store::Cursors(groups))
-                    .await,
-            );
-        }
-        if let Some(reader) = &self.group_reader {
-            note(
-                self.retire_through(key, through, Store::DeadLetters(reader.dead_letters()))
-                    .await,
-            );
-        }
-        if let Some(err) = first_error {
             return Err(err);
         }
         // Only the marker this delete wrote: a registration since rewrote it.
@@ -601,73 +538,22 @@ impl Broker {
         Ok(())
     }
 
-    /// Retire every incarnation of `key` up to `through` that `store` has
-    /// directories for.
-    async fn retire_through(&self, key: &StreamKey, through: u64, store: Store<'_>) -> Result<()> {
+    /// Retire every incarnation of `key` up to `through` that has
+    /// directories here.
+    async fn retire_through(
+        &self,
+        key: &StreamKey,
+        through: u64,
+        storage: &crate::DurableStorage,
+    ) -> Result<()> {
         let (tenant_id, namespace, stream) = (&key.tenant_id, &key.namespace, &key.stream);
-        let held: std::collections::BTreeSet<u64> = match store {
-            Store::Records(_) => self.incarnations_on_disk(key).await?,
-            Store::Cursors(groups) => groups
-                .dirs_on_disk(tenant_id, namespace, stream)
-                .await?
-                .into_iter()
-                .map(|(_, incarnation)| incarnation)
-                .collect(),
-            Store::DeadLetters(letters) => letters
-                .dirs_on_disk(tenant_id, namespace, stream)
-                .await?
-                .into_iter()
-                .map(|(_, incarnation)| incarnation)
-                .collect(),
-        };
+        let held = self.incarnations_on_disk(key).await?;
         for incarnation in held.into_iter().filter(|held| *held <= through) {
-            match store {
-                Store::Records(storage) => {
-                    storage
-                        .retire_stream(tenant_id, namespace, stream, incarnation)
-                        .await?
-                }
-                Store::Cursors(groups) => {
-                    groups
-                        .retire(tenant_id, namespace, stream, incarnation)
-                        .await?
-                }
-                Store::DeadLetters(letters) => {
-                    letters
-                        .retire(tenant_id, namespace, stream, incarnation)
-                        .await?
-                }
-            }
+            storage
+                .retire_stream(tenant_id, namespace, stream, incarnation)
+                .await?;
         }
         Ok(())
-    }
-
-    /// Which incarnation of `key` the group stores still open once left to
-    /// engines: only an in-memory stream's, which no engine serves.
-    fn keep_groups_for_hybrid(&self, key: &StreamKey, incarnation: Option<u64>) {
-        let (tenant_id, namespace, stream) = (&key.tenant_id, &key.namespace, &key.stream);
-        if let Some(groups) = &self.consumer_groups {
-            groups.keep_for_hybrid(tenant_id, namespace, stream, incarnation);
-        }
-        if let Some(reader) = &self.group_reader {
-            reader
-                .dead_letters()
-                .keep_for_hybrid(tenant_id, namespace, stream, incarnation);
-        }
-    }
-
-    fn set_group_incarnation(&self, key: &StreamKey, incarnation: Option<u64>) {
-        if let Some(groups) = &self.consumer_groups {
-            groups.set_incarnation(&key.tenant_id, &key.namespace, &key.stream, incarnation);
-        }
-        if let Some(reader) = &self.group_reader {
-            reader.dead_letters().set_incarnation(
-                &key.tenant_id,
-                &key.namespace,
-                &key.stream,
-                incarnation,
-            );
-        }
     }
 
     async fn stream_marker(&self, key: &StreamKey) -> Result<MarkerRead> {
@@ -740,12 +626,4 @@ enum TombstoneWork {
     Floor,
     /// A full delete.
     Delete,
-}
-
-/// One of the stores a stream keeps directories in.
-#[derive(Clone, Copy)]
-enum Store<'a> {
-    Records(&'a crate::DurableStorage),
-    Cursors(&'a crate::queue::ConsumerGroups),
-    DeadLetters(&'a crate::queue::DeadLetters),
 }

@@ -3,19 +3,23 @@
 //! A single-member group needs no network, so these run as plain unit tests:
 //! the node elects itself, and every write still travels the full path —
 //! encode, propose, commit, apply, decode — that a three-member group uses.
+use crate::store::MetadataStore;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::*;
+use crate::auth::refresh_token::RefreshToken;
+use crate::model::{Cache, CacheKey, ShardAssignment, ShardKey, Stream, StreamKey, Tenant};
 use crate::raft::{AppStateMachine, RaftHandle, RaftSettings};
-use crate::store::StoreConfig;
+use crate::store::{AssignmentWrite, StoreConfig, StoreError};
 
 /// A formed single-member group with its identity in place, so stream and
 /// cache creates go through. Set on the applied state rather than through the
 /// log: a level-32 entry would hold back the older members many tests add.
-pub(super) async fn single_node_store(dir: &std::path::Path) -> Arc<RaftStore> {
+pub(super) async fn single_node_store(dir: &std::path::Path) -> Arc<MetadataStore> {
     let store = unrecorded_store(dir).await;
     store
+        .member()
         .local()
         .expect("caught up")
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("hybrid"))
@@ -24,7 +28,7 @@ pub(super) async fn single_node_store(dir: &std::path::Path) -> Arc<RaftStore> {
 }
 
 /// A formed single-member group with no identity recorded yet.
-async fn unrecorded_store(dir: &std::path::Path) -> Arc<RaftStore> {
+async fn unrecorded_store(dir: &std::path::Path) -> Arc<MetadataStore> {
     let inner = Arc::new(InMemoryStore::new(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
@@ -58,7 +62,7 @@ async fn unrecorded_store(dir: &std::path::Path) -> Arc<RaftStore> {
         assert!(std::time::Instant::now() < deadline, "no committed leader");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    Arc::new(RaftStore::new(handle, machine))
+    Arc::new(MetadataStore::raft(handle, machine))
 }
 
 /// The same suite memory runs: the Raft backend is a second implementation
@@ -96,6 +100,7 @@ async fn satisfies_the_raft_native_target_contract() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = unrecorded_store(dir.path()).await;
     store
+        .member()
         .local()
         .expect("caught up")
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
@@ -109,6 +114,7 @@ async fn satisfies_the_reform_epoch_contract() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = unrecorded_store(dir.path()).await;
     store
+        .member()
         .local()
         .expect("caught up")
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
@@ -121,6 +127,7 @@ async fn satisfies_the_abandon_epoch_contract() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = unrecorded_store(dir.path()).await;
     store
+        .member()
         .local()
         .expect("caught up")
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
@@ -231,24 +238,27 @@ async fn satisfies_the_revocation_contract() {
 /// decides a fenced write exactly as the replicas that applied the log did.
 #[tokio::test]
 async fn a_snapshot_carries_the_placement_token() {
-    let source = InMemoryStore::new(StoreConfig {
+    let source = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
-    let lease = source.take_placement_lease("leader").await;
-    let restored = InMemoryStore::new(StoreConfig {
+    let lease = source.applied_state().take_placement_lease("leader").await;
+    let restored = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
     restored
-        .import_state(source.export_state().await)
+        .import_state(source.applied_state().export_state().await, false)
         .await
         .expect("import");
     assert_eq!(
         restored.placement_token().await.expect("token"),
         lease.token
     );
-    assert_eq!(restored.placement_holder().await.as_deref(), Some("leader"));
+    assert_eq!(
+        restored.applied_state().placement_holder().await.as_deref(),
+        Some("leader")
+    );
 }
 
 /// Writes travel the log; reads come from applied state — so a write
@@ -357,6 +367,7 @@ async fn the_lease_is_judged_by_the_leader_below_the_soft_state_level() {
     let store = single_node_store(dir.path()).await;
     let addr = stub_member(Arc::new(std::sync::atomic::AtomicU16::new(SILENT))).await;
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
@@ -416,6 +427,7 @@ async fn a_failing_learner_is_not_retried_in_a_loop() {
     );
     tokio::spawn(async move { axum::serve(listener, app).await });
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
@@ -441,10 +453,11 @@ async fn nothing_newer_than_the_oldest_member_is_proposed() {
     use crate::auth::rbac::policy_store::PolicyRule;
     let dir = tempfile::tempdir().expect("tempdir");
     let store = single_node_store(dir.path()).await;
-    let applied = || store.handle.status().last_applied_index;
+    let applied = || store.member().handle.status().last_applied_index;
     let version = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let addr = stub_member(Arc::clone(&version)).await;
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
@@ -524,7 +537,7 @@ async fn nothing_newer_than_the_oldest_member_is_proposed() {
 async fn store_with_member_at(
     dir: &std::path::Path,
     level: u16,
-) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
+) -> (Arc<MetadataStore>, Arc<std::sync::atomic::AtomicU16>) {
     with_member_at(single_node_store(dir).await, level).await
 }
 
@@ -532,9 +545,10 @@ async fn store_with_member_at(
 async fn raft_store_with_member_at(
     dir: &std::path::Path,
     level: u16,
-) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
+) -> (Arc<MetadataStore>, Arc<std::sync::atomic::AtomicU16>) {
     let store = unrecorded_store(dir).await;
     store
+        .member()
         .local()
         .expect("caught up")
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
@@ -543,12 +557,13 @@ async fn raft_store_with_member_at(
 }
 
 async fn with_member_at(
-    store: Arc<RaftStore>,
+    store: Arc<MetadataStore>,
     level: u16,
-) -> (Arc<RaftStore>, Arc<std::sync::atomic::AtomicU16>) {
+) -> (Arc<MetadataStore>, Arc<std::sync::atomic::AtomicU16>) {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(level));
     let addr = stub_member(Arc::clone(&version)).await;
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
@@ -602,7 +617,7 @@ async fn a_jump_hash_stream_waits_for_every_member() {
     use crate::model::StreamRouting;
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), 2).await;
-    let applied = || store.handle.status().last_applied_index;
+    let applied = || store.member().handle.status().last_applied_index;
 
     let before = applied();
     let refused = store
@@ -737,7 +752,7 @@ async fn a_held_new_cluster_finalize_is_retried_once_every_member_can() {
         .iter()
         .map(|feature| feature.name())
         .collect();
-    let shared = Arc::clone(&store) as Arc<dyn crate::store::ControlPlaneStore + Send + Sync>;
+    let shared = Arc::clone(&store);
     let pending = Arc::new(crate::cluster::fleet::NewClusterFinalize::default());
     // What the registration handler does.
     let register = |id: &'static str, port: u16| {
@@ -802,7 +817,7 @@ async fn a_held_new_cluster_finalize_gives_up() {
         .iter()
         .map(|feature| feature.name())
         .collect();
-    let shared = Arc::clone(&store) as Arc<dyn crate::store::ControlPlaneStore + Send + Sync>;
+    let shared = Arc::clone(&store);
     let pending = Arc::new(crate::cluster::fleet::NewClusterFinalize::giving_up_after(
         Duration::from_millis(1500),
     ));
@@ -865,11 +880,11 @@ async fn deleted_names_wait_for_every_member() {
     };
 
     assert!(recreate("old").await.is_ok());
-    assert!(store.machine.levels_used() < 18);
+    assert!(store.member().machine.levels_used() < 18);
 
     version.store(18, std::sync::atomic::Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < 18 {
+    while store.member().group_level().await.unwrap_or(0) < 18 {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -878,7 +893,7 @@ async fn deleted_names_wait_for_every_member() {
         matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("stream_incarnations")),
         "{refused:?}"
     );
-    assert_eq!(store.machine.levels_used(), 18);
+    assert_eq!(store.member().machine.levels_used(), 18);
 }
 
 /// A member before level 17 starts an unincarnated shard at generation 0 and
@@ -927,16 +942,7 @@ async fn shard_renewal_waits_for_every_member() {
                     readmitted: Default::default(),
                     placed: None,
                     switch: None,
-                    raft_copy_ids: Default::default(),
-                    raft_target_counter: 0,
-                    raft_target: None,
-                    raft_floor: None,
-                    raft_formed: None,
-                    raft_voters: None,
-                    raft_seed: None,
-                    raft_bases: None,
-                    raft_leader: None,
-                    raft_ordered: None,
+                    raft: Default::default(),
                 })
                 .await
                 .expect("assign");
@@ -965,19 +971,19 @@ async fn shard_renewal_waits_for_every_member() {
     };
 
     assert_eq!(place("old").await, (0, false));
-    assert!(store.machine.levels_used() < 17);
+    assert!(store.member().machine.levels_used() < 17);
 
     // 17 itself: a member at a later level adds that level's flags.
     version.store(17, std::sync::atomic::Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < 17 {
+    while store.member().group_level().await.unwrap_or(0) < 17 {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (generation, unassigned) = place("new").await;
     assert!(generation > 0, "the first generation is the change seq");
     assert!(unassigned, "the delete unassigns the shard");
-    assert_eq!(store.machine.levels_used(), 17);
+    assert_eq!(store.member().machine.levels_used(), 17);
 }
 
 /// A member before level 10 leaves every shard of a deleted namespace or
@@ -1026,16 +1032,7 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
                     readmitted: Default::default(),
                     placed: None,
                     switch: None,
-                    raft_copy_ids: Default::default(),
-                    raft_target_counter: 0,
-                    raft_target: None,
-                    raft_floor: None,
-                    raft_formed: None,
-                    raft_voters: None,
-                    raft_seed: None,
-                    raft_bases: None,
-                    raft_leader: None,
-                    raft_ordered: None,
+                    raft: Default::default(),
                 })
                 .await
                 .expect("assign");
@@ -1069,7 +1066,7 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
         }
     };
 
-    assert!(!store.deletes_take_shards().await);
+    assert!(!store.member().deletes_take_shards().await);
     assigned("ns", "old-single").await;
     store
         .delete_stream(&delete_stream("ns", "old-single"))
@@ -1092,7 +1089,7 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
         std::sync::atomic::Ordering::SeqCst,
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !store.deletes_take_shards().await {
+    while !store.member().deletes_take_shards().await {
         assert!(
             std::time::Instant::now() < deadline,
             "deletes still leave shard state after every member reported the level"
@@ -1202,16 +1199,7 @@ async fn a_previous_generation_waits_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let assigned = store
         .put_shard_assignment(assignment.clone())
@@ -1307,16 +1295,7 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let first = |shard: u32| {
         let store = Arc::clone(&store);
@@ -1335,7 +1314,7 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
 
     let old = first(0).await;
     assert_eq!(old.placed, None, "not started below its level");
-    assert!(store.machine.join_floor() < PLACED_LEVEL);
+    assert!(store.member().machine.join_floor() < PLACED_LEVEL);
 
     version.store(
         crate::store::raft::command::METADATA_VERSION,
@@ -1356,7 +1335,7 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
     }
     // Every assignment write at the current level carries the hold and
     // the counter flag.
-    assert_eq!(store.machine.join_floor(), TARGET_COUNTER_LEVEL);
+    assert_eq!(store.member().machine.join_floor(), TARGET_COUNTER_LEVEL);
 
     let moved = store
         .put_shard_assignment(set(shard, &["broker-z"]))
@@ -1379,7 +1358,9 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     })));
-    restored.restore(&store.machine.snapshot().await).await;
+    restored
+        .restore(&store.member().machine.snapshot().await)
+        .await;
     assert_eq!(
         restored
             .store()
@@ -1407,7 +1388,7 @@ async fn an_import_is_refused_below_the_placed_level_and_marked_at_it() {
         .create_stream(routed_stream("orders", Default::default()))
         .await
         .expect("stream");
-    let mut exported = store.machine.store().export_state().await;
+    let mut exported = store.member().machine.store().export_state().await;
     // An identity in the export needs level 32 on its own; this is about the mark.
     exported.cluster_identity = None;
     store
@@ -1422,18 +1403,41 @@ async fn an_import_is_refused_below_the_placed_level_and_marked_at_it() {
         lose_ordered: false,
     };
     assert_eq!(import(true).version(), PLACED_LEVEL);
-    let refused = store.propose(import(true)).await;
+    let refused = store.member().propose(import(true)).await;
     assert!(
         matches!(refused, Err(StoreError::Conflict(_))),
         "{refused:?}"
     );
-    let marked = || async { store.machine.store().export_state().await.unplaced.len() };
-    let streams = || async { store.machine.store().export_state().await.streams.len() };
+    let marked = || async {
+        store
+            .member()
+            .machine
+            .store()
+            .export_state()
+            .await
+            .unplaced
+            .len()
+    };
+    let streams = || async {
+        store
+            .member()
+            .machine
+            .store()
+            .export_state()
+            .await
+            .streams
+            .len()
+    };
     // Raw bytes through the peer route skip the store's check; the leader
     // refuses them too, with or without the field, and appends nothing.
     let raw = |mark| crate::store::raft::command::encode_command(&import(mark));
     for mark in [true, false] {
-        let answer = store.handle.write(raw(mark)).await.expect("answered");
+        let answer = store
+            .member()
+            .handle
+            .write(raw(mark))
+            .await
+            .expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
         assert!(
             matches!(&result, Err(MetaError::Conflict(message)) if message.ends_with(crate::store::UPGRADE_HINT)),
@@ -1451,7 +1455,12 @@ async fn an_import_is_refused_below_the_placed_level_and_marked_at_it() {
     while marked().await == 0 {
         // Without the field, as an operator's import arrives: the leader
         // sets it once every member has the level.
-        let _ = store.handle.write(raw(false)).await.expect("raw import");
+        let _ = store
+            .member()
+            .handle
+            .write(raw(false))
+            .await
+            .expect("raw import");
         assert!(
             std::time::Instant::now() < deadline,
             "not marked after every member reported the level"
@@ -1469,10 +1478,10 @@ async fn an_import_is_refused_below_the_placed_level_and_marked_at_it() {
 async fn an_import_carrying_an_identity_waits_for_the_identity_level() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), PLACED_LEVEL).await;
-    let exported = store.machine.store().export_state().await;
+    let exported = store.member().machine.store().export_state().await;
     let identity = exported.cluster_identity.clone().expect("identity");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) != PLACED_LEVEL {
+    while store.member().group_level().await.unwrap_or(0) != PLACED_LEVEL {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -1489,13 +1498,18 @@ async fn an_import_carrying_an_identity_waits_for_the_identity_level() {
         raise_incarnation: false,
         lose_ordered: false,
     };
-    let refused = store.propose(import.clone()).await;
+    let refused = store.member().propose(import.clone()).await;
     assert!(
         matches!(refused, Err(StoreError::Conflict(_))),
         "{refused:?}"
     );
     let raw = crate::store::raft::command::encode_command(&import);
-    let answer = store.handle.write(raw.clone()).await.expect("answered");
+    let answer = store
+        .member()
+        .handle
+        .write(raw.clone())
+        .await
+        .expect("answered");
     let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
     assert!(
         matches!(&result, Err(MetaError::Conflict(message)) if message.contains("version 32")),
@@ -1509,7 +1523,12 @@ async fn an_import_carrying_an_identity_waits_for_the_identity_level() {
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while recorded(&store).await != other {
-        let _ = store.handle.write(raw.clone()).await.expect("raw import");
+        let _ = store
+            .member()
+            .handle
+            .write(raw.clone())
+            .await
+            .expect("raw import");
         assert!(
             std::time::Instant::now() < deadline,
             "not imported after every member reported the level"
@@ -1567,16 +1586,7 @@ async fn under_joint_fence_a_ballot_floor_waits_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let assigned = store
         .put_shard_assignment(assignment.clone())
@@ -1689,16 +1699,7 @@ async fn fence_storage_ids_wait_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
 
     let written = store
@@ -1743,7 +1744,7 @@ async fn pending_sets_wait_for_every_member() {
     use crate::model::{PendingSet, ShardAssignment, ShardKey, ShardKind, ShardState};
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), 20).await;
-    let applied = || store.handle.status().last_applied_index;
+    let applied = || store.member().handle.status().last_applied_index;
     store
         .create_stream(routed_stream("orders", Default::default()))
         .await
@@ -1785,16 +1786,7 @@ async fn pending_sets_wait_for_every_member() {
             readmitted: Default::default(),
             placed: None,
             switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target_counter: 0,
-            raft_target: None,
-            raft_floor: None,
-            raft_formed: None,
-            raft_voters: None,
-            raft_seed: None,
-            raft_bases: None,
-            raft_leader: None,
-            raft_ordered: None,
+            raft: Default::default(),
         })
         .await
         .expect("assign");
@@ -1860,7 +1852,11 @@ async fn pending_sets_wait_for_every_member() {
     // writes that carry the level 45 hold, and the finalize lifts the
     // floor to 50, which a member below refuses.
     let old = stub_member(Arc::new(std::sync::atomic::AtomicU16::new(20))).await;
-    let refused = store.handle.add_learner_without_waiting(3, old).await;
+    let refused = store
+        .member()
+        .handle
+        .add_learner_without_waiting(3, old)
+        .await;
     assert!(
         matches!(&refused, Err(err) if err.to_string().contains("the group is at 50")),
         "a member below level 21 joined: {refused:?}"
@@ -1917,16 +1913,7 @@ async fn learners_wait_for_every_member() {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let assigned = store
         .put_shard_assignment(learning.clone())
@@ -2069,7 +2056,7 @@ async fn identities_are_kept_past_a_peer_that_never_answered() {
 
     // As after a restart with the peer down: it has never answered.
     version.store(SILENT, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
+    store.member().handle.forget_reported_versions();
     let registered = store.register_node(with_id()).await.expect("register");
     assert_eq!(
         registered.status.storage_id,
@@ -2079,7 +2066,7 @@ async fn identities_are_kept_past_a_peer_that_never_answered() {
 
     // A peer that says it is below the level holds it back.
     version.store(11, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
+    store.member().handle.forget_reported_versions();
     let registered = store.register_node(with_id()).await.expect("register");
     assert_eq!(registered.status.storage_id, None);
 }
@@ -2214,7 +2201,7 @@ async fn revocation_cutoffs_are_read_on_the_leader() {
             change_retention_max_rows: Some(1_000),
         },
     ))));
-    let behind = RaftStore::new(leader.handle.clone(), empty);
+    let behind = MetadataStore::raft(leader.member().handle.clone(), empty);
     assert_eq!(
         behind
             .principal_revoked_at("t1", "p:gateway")
@@ -2285,16 +2272,7 @@ async fn confirmed_assignment_head_is_read_on_the_leader() {
             readmitted: Default::default(),
             placed: None,
             switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target_counter: 0,
-            raft_target: None,
-            raft_floor: None,
-            raft_formed: None,
-            raft_voters: None,
-            raft_seed: None,
-            raft_bases: None,
-            raft_leader: None,
-            raft_ordered: None,
+            raft: Default::default(),
         })
         .await
         .expect("assign");
@@ -2304,7 +2282,7 @@ async fn confirmed_assignment_head_is_read_on_the_leader() {
             change_retention_max_rows: Some(1_000),
         },
     ))));
-    let behind = RaftStore::new(leader.handle.clone(), empty);
+    let behind = MetadataStore::raft(leader.member().handle.clone(), empty);
     assert!(matches!(
         behind.get_shard_assignment(&key).await,
         Err(StoreError::NotFound(_))
@@ -2312,6 +2290,7 @@ async fn confirmed_assignment_head_is_read_on_the_leader() {
     // A broker marked down serves again only on routes that reach it, so a
     // lagging member's head would bring back #1955.
     let head = leader
+        .member()
         .local()
         .expect("caught up")
         .shard_assignment_changes(0)
@@ -2320,6 +2299,7 @@ async fn confirmed_assignment_head_is_read_on_the_leader() {
     assert!(head.next_seq > 0);
     assert_eq!(
         behind
+            .member()
             .local()
             .expect("caught up")
             .shard_assignment_changes(0)
@@ -2458,7 +2438,7 @@ async fn a_finalized_group_proposes_incarnations_past_a_peer_that_never_answered
 
     // As after a restart with the peer down: it has never answered.
     version.store(SILENT, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
+    store.member().handle.forget_reported_versions();
     assert!(!store.takes_incarnation_proposals().await);
     let again = create()
         .await
@@ -2473,7 +2453,7 @@ async fn a_finalized_group_proposes_incarnations_past_a_peer_that_never_answered
 
     // A peer that says it is at level 0 holds the incarnated create back.
     version.store(0, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
+    store.member().handle.forget_reported_versions();
     let refused = create().await;
     assert!(
         matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 10")),
@@ -2491,6 +2471,7 @@ async fn an_older_member_joins_a_group_with_nothing_finalized() {
     for (id, level) in [(2, 8), (3, 0)] {
         let addr = stub_member(Arc::new(std::sync::atomic::AtomicU16::new(level))).await;
         store
+            .member()
             .handle
             .add_learner_without_waiting(id, addr)
             .await
@@ -2532,8 +2513,9 @@ async fn a_member_below_a_finalized_level_is_refused() {
         ),
     ] {
         version.store(level, std::sync::atomic::Ordering::SeqCst);
-        let before = store.handle.status().last_applied_index;
+        let before = store.member().handle.status().last_applied_index;
         let refused = store
+            .member()
             .handle
             .add_learner_without_waiting(2, addr.clone())
             .await;
@@ -2542,7 +2524,7 @@ async fn a_member_below_a_finalized_level_is_refused() {
             "member at level {level}: {refused:?}"
         );
         assert_eq!(
-            store.handle.status().last_applied_index,
+            store.member().handle.status().last_applied_index,
             before,
             "the refused join reached the log"
         );
@@ -2553,6 +2535,7 @@ async fn a_member_below_a_finalized_level_is_refused() {
         std::sync::atomic::Ordering::SeqCst,
     );
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
@@ -2574,7 +2557,7 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
         })
         .await
         .expect("tenant");
-    assert!(store.deletes_take_shards().await);
+    assert!(store.member().deletes_take_shards().await);
     store.delete_tenant("t1").await.expect("delete");
     assert!(
         store
@@ -2588,6 +2571,7 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(8));
     let addr = stub_member(Arc::clone(&version)).await;
     let refused = store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr.clone())
         .await;
@@ -2603,6 +2587,7 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
         std::sync::atomic::Ordering::SeqCst,
     );
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
@@ -2675,6 +2660,7 @@ async fn the_leader_holds_a_member_below_the_floor_until_it_reports_it() {
     let addr = listener.local_addr().expect("addr").to_string();
     tokio::spawn(async move { axum::serve(listener, app).await });
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
@@ -2871,7 +2857,7 @@ async fn a_finalized_group_proposes_cache_incarnations_past_a_peer_that_never_an
 
     // As after a restart with the peer down: it has never answered.
     version.store(SILENT, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
+    store.member().handle.forget_reported_versions();
     assert!(!store.takes_cache_incarnation_proposals().await);
     let again = create()
         .await
@@ -2886,7 +2872,7 @@ async fn a_finalized_group_proposes_cache_incarnations_past_a_peer_that_never_an
 
     // A peer that says it is at level 0 holds the incarnated create back.
     version.store(0, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
+    store.member().handle.forget_reported_versions();
     let refused = create().await;
     assert!(
         matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 14")),
@@ -2920,9 +2906,9 @@ async fn cache_entries_are_flagged_only_once_every_member_is_at_14() {
         .expect("create");
     store.delete_cache(&key).await.expect("delete");
     assert!(
-        store.machine.levels_used() < 14,
+        store.member().machine.levels_used() < 14,
         "{}",
-        store.machine.levels_used()
+        store.member().machine.levels_used()
     );
 
     // 14 itself: a member at a later level adds that level's flags.
@@ -2940,7 +2926,7 @@ async fn cache_entries_are_flagged_only_once_every_member_is_at_14() {
         .await
         .expect("create");
     assert_eq!(
-        store.machine.levels_used(),
+        store.member().machine.levels_used(),
         14,
         "the create was not flagged"
     );
@@ -2961,7 +2947,7 @@ async fn cache_entries_are_flagged_only_once_every_member_is_at_14() {
     }
     store.delete_cache(&key).await.expect("delete");
     assert_eq!(
-        store.machine.levels_used(),
+        store.member().machine.levels_used(),
         super::STREAM_FENCE_LEVEL,
         "the delete was not flagged"
     );
@@ -3029,14 +3015,14 @@ async fn a_consistency_change_fences_placement_once_every_member_is_at_19() {
         .await
         .expect("patch");
     assert_eq!(store.placement_token().await.expect("token"), before);
-    assert!(store.machine.levels_used() < super::PATCH_FENCE_LEVEL);
+    assert!(store.member().machine.levels_used() < super::PATCH_FENCE_LEVEL);
 
     version.store(
         crate::store::raft::command::METADATA_VERSION,
         std::sync::atomic::Ordering::SeqCst,
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < super::PATCH_FENCE_LEVEL {
+    while store.member().group_level().await.unwrap_or(0) < super::PATCH_FENCE_LEVEL {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3056,13 +3042,16 @@ async fn a_consistency_change_fences_placement_once_every_member_is_at_19() {
         )
         .await
         .expect("patch");
-    assert!(store.machine.levels_used() < super::PATCH_FENCE_LEVEL);
+    assert!(store.member().machine.levels_used() < super::PATCH_FENCE_LEVEL);
     store
         .patch_stream(&key, patch(crate::model::ConsistencyLevel::Leader))
         .await
         .expect("patch");
     assert_eq!(store.placement_token().await.expect("token"), before + 1);
-    assert_eq!(store.machine.levels_used(), super::PATCH_FENCE_LEVEL);
+    assert_eq!(
+        store.member().machine.levels_used(),
+        super::PATCH_FENCE_LEVEL
+    );
 }
 
 /// A member before level 24 would store a mounted stream unmounted, and
@@ -3095,7 +3084,7 @@ async fn a_mount_waits_for_every_member() {
         .create_stream(routed_stream("plain", Default::default()))
         .await
         .expect("an unmounted stream needs no level");
-    let applied = || store.handle.status().last_applied_index;
+    let applied = || store.member().handle.status().last_applied_index;
     let before = applied();
 
     let err = store
@@ -3117,14 +3106,14 @@ async fn a_mount_waits_for_every_member() {
     assert!(crate::store::upgrade_refusal(&err).is_some(), "{err:?}");
     assert_eq!(applied(), before, "nothing reached the log");
     assert!(store.get_stream(&key("orders")).await.is_err());
-    assert!(store.machine.levels_used() < super::MOUNT_LEVEL);
+    assert!(store.member().machine.levels_used() < super::MOUNT_LEVEL);
 
     version.store(
         crate::store::raft::command::METADATA_VERSION,
         std::sync::atomic::Ordering::SeqCst,
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < super::MOUNT_LEVEL {
+    while store.member().group_level().await.unwrap_or(0) < super::MOUNT_LEVEL {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3133,7 +3122,7 @@ async fn a_mount_waits_for_every_member() {
         .await
         .expect("mounted");
     // A create at 32 also carries the identity flag.
-    assert_eq!(store.machine.levels_used(), super::IDENTITY_LEVEL);
+    assert_eq!(store.member().machine.levels_used(), super::IDENTITY_LEVEL);
     let err = store
         .create_stream(mounted("returns", "orders/returns/"))
         .await
@@ -3142,7 +3131,7 @@ async fn a_mount_waits_for_every_member() {
     assert!(store.get_stream(&key("returns")).await.is_err());
 }
 
-async fn recorded(store: &RaftStore) -> crate::store::identity::ClusterIdentity {
+async fn recorded(store: &MetadataStore) -> crate::store::identity::ClusterIdentity {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let crate::store::identity::GroupIdentity::Recorded(identity) =
@@ -3170,17 +3159,21 @@ async fn a_formed_group_records_one_identity_and_keeps_it() {
     );
 
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let first = store.spawn_identity_recorder("raft".to_string(), shutdown.clone());
+    let first = store
+        .member()
+        .spawn_identity_recorder("raft".to_string(), shutdown.clone());
     let identity = recorded(&store).await;
     assert_eq!(identity.shard_engine, "raft");
     first.await.expect("the recorder stops once it is recorded");
 
     // A second proposer, as a member that has not applied it yet would be.
     store
+        .member()
         .spawn_identity_recorder("hybrid".to_string(), shutdown.clone())
         .await
         .expect("recorder");
     let answer = store
+        .member()
         .propose(MetaCommand::RecordClusterIdentity {
             group_id: "someone-else".to_string(),
             shard_engine: "hybrid".to_string(),
@@ -3203,12 +3196,15 @@ async fn the_identity_recorder_stops_on_shutdown() {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(31));
     let addr = stub_member(Arc::clone(&version)).await;
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
         .expect("add old member");
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let task = store.spawn_identity_recorder("hybrid".to_string(), shutdown.clone());
+    let task = store
+        .member()
+        .spawn_identity_recorder("hybrid".to_string(), shutdown.clone());
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(!task.is_finished(), "recorded past a member below level 32");
     assert_eq!(
@@ -3230,7 +3226,7 @@ async fn creates_wait_for_the_identity() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = unrecorded_store(dir.path()).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < super::IDENTITY_LEVEL {
+    while store.member().group_level().await.unwrap_or(0) < super::IDENTITY_LEVEL {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -3249,7 +3245,7 @@ async fn creates_wait_for_the_identity() {
         })
         .await
         .expect("namespace");
-    let applied = store.handle.status().last_applied_index;
+    let applied = store.member().handle.status().last_applied_index;
     let stream = || routed_stream("orders", crate::model::StreamRouting::Modulo);
     let refusals = [
         store.create_stream(stream()).await.map(drop),
@@ -3265,9 +3261,10 @@ async fn creates_wait_for_the_identity() {
         assert_eq!(api.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(api.body.code, "not_ready");
     }
-    assert_eq!(store.handle.status().last_applied_index, applied);
+    assert_eq!(store.member().handle.status().last_applied_index, applied);
 
     store
+        .member()
         .propose(MetaCommand::RecordClusterIdentity {
             group_id: "g-1".to_string(),
             shard_engine: "hybrid".to_string(),
@@ -3304,23 +3301,24 @@ async fn creates_wait_while_a_member_level_is_unknown() {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(SILENT));
     let addr = stub_member(Arc::clone(&version)).await;
     store
+        .member()
         .handle
         .add_learner_without_waiting(2, addr)
         .await
         .expect("add member");
     // The level read before the member joined is served for a while.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) >= super::IDENTITY_LEVEL {
+    while store.member().group_level().await.unwrap_or(0) >= super::IDENTITY_LEVEL {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(store.handle.cluster_version_if_known().await, None);
+    assert_eq!(store.member().handle.cluster_version_if_known().await, None);
     let stream = |name: &str| routed_stream(name, crate::model::StreamRouting::Modulo);
 
-    let applied = store.handle.status().last_applied_index;
+    let applied = store.member().handle.status().last_applied_index;
     let err = store
         .create_stream(stream("orders"))
         .await
@@ -3328,11 +3326,11 @@ async fn creates_wait_while_a_member_level_is_unknown() {
     let api = crate::api::error::api_internal("failed to create", &err);
     assert_eq!(api.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(api.body.code, "not_ready");
-    assert_eq!(store.handle.status().last_applied_index, applied);
+    assert_eq!(store.member().handle.status().last_applied_index, applied);
 
     version.store(31, std::sync::atomic::Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.handle.cluster_version_if_known().await != Some(31) {
+    while store.member().handle.cluster_version_if_known().await != Some(31) {
         assert!(std::time::Instant::now() < deadline, "never answered");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -3347,6 +3345,7 @@ async fn creates_wait_while_a_member_level_is_unknown() {
 
     version.store(SILENT, std::sync::atomic::Ordering::SeqCst);
     store
+        .member()
         .local()
         .expect("caught up")
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("hybrid"))
@@ -3446,7 +3445,8 @@ async fn an_internal_registration_waits_for_level_44() {
     let (store, version) =
         store_with_member_at(dir.path(), super::command::INTERNAL_ROLE_LEVEL - 1).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) != super::command::INTERNAL_ROLE_LEVEL - 1 {
+    while store.member().group_level().await.unwrap_or(0) != super::command::INTERNAL_ROLE_LEVEL - 1
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -3469,7 +3469,7 @@ async fn an_internal_registration_waits_for_level_44() {
         .expect("an ordinary node still registers");
 
     // A restore carrying the role is held to the same level.
-    let mut state = store.machine.store().export_state().await;
+    let mut state = store.member().machine.store().export_state().await;
     state.nodes.push(("core-a".to_string(), internal.clone()));
     let import = MetaCommand::ImportState {
         state: Box::new(state),
@@ -3479,7 +3479,7 @@ async fn an_internal_registration_waits_for_level_44() {
         lose_ordered: false,
     };
     assert_eq!(import.version(), super::command::INTERNAL_ROLE_LEVEL);
-    let refused = store.propose(import).await;
+    let refused = store.member().propose(import).await;
     assert!(
         matches!(refused, Err(StoreError::Conflict(_))),
         "{refused:?}"
@@ -3507,7 +3507,7 @@ async fn a_diskless_registration_waits_for_level_54() {
     let level = super::command::NO_STORAGE_LEVEL;
     let (store, version) = store_with_member_at(dir.path(), level - 1).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) != level - 1 {
+    while store.member().group_level().await.unwrap_or(0) != level - 1 {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -3529,7 +3529,7 @@ async fn a_diskless_registration_waits_for_level_54() {
         .await
         .expect("a node with storage still registers");
 
-    let mut state = store.machine.store().export_state().await;
+    let mut state = store.member().machine.store().export_state().await;
     state.nodes.push(("bare-a".to_string(), diskless.clone()));
     let import = MetaCommand::ImportState {
         state: Box::new(state),
@@ -3551,18 +3551,6 @@ async fn a_diskless_registration_waits_for_level_54() {
     }
 }
 
-/// The root sequence a group below its level does not keep is logged once
-/// per level, not once per heartbeat.
-#[test]
-fn an_unkept_root_sequence_is_logged_once_per_level() {
-    let logged = OncePerLevel::default();
-    assert!(logged.first_at(32));
-    assert!(!logged.first_at(32));
-    assert!(logged.first_at(31));
-    assert!(logged.first_at(32));
-    assert!(!logged.first_at(32));
-}
-
 /// A member below level 34 would refuse a seal order and keep a hybrid
 /// shard where the others hold a sealed one. So the order, the report and
 /// the give-up are refused before the log while such a member is in the
@@ -3574,7 +3562,7 @@ async fn a_switch_waits_for_every_member_at_its_level() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), SWITCH_LEVEL - 1).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) != SWITCH_LEVEL - 1 {
+    while store.member().group_level().await.unwrap_or(0) != SWITCH_LEVEL - 1 {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -3662,7 +3650,7 @@ async fn a_switch_waits_for_every_member_at_its_level() {
         },
     ] {
         let raw = crate::store::raft::command::encode_command(&command);
-        let answer = store.handle.write(raw).await.expect("answered");
+        let answer = store.member().handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
         assert!(
             matches!(&result, Err(MetaError::Conflict(message)) if message.contains("version 34")),
@@ -3697,7 +3685,7 @@ async fn a_switch_waits_for_every_member_at_its_level() {
 async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), RAFT_TARGET_LEVEL - 1).await;
-    let shared: &dyn ControlPlaneStore = store.as_ref();
+    let shared: &MetadataStore = store.as_ref();
     crate::store::contract::shards::on_streams_of_its_own(shared, async {
         let shard = crate::store::contract::raft_targets::switched(shared).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -3731,7 +3719,7 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
             group_epoch: None,
             keep_seed: false,
         });
-        let answer = store.handle.write(raw).await.expect("answered");
+        let answer = store.member().handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
         assert!(
             matches!(&result, Err(MetaError::Conflict(message)) if message.contains("version 36")),
@@ -3742,7 +3730,8 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft_copy_ids
+                .raft
+                .copy_ids()
                 .get("broker-x"),
             None
         );
@@ -3781,7 +3770,7 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
 async fn a_copy_id_at_epoch_zero_records_below_level_47() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, _version) = store_with_member_at(dir.path(), REFORM_RECORD_LEVEL - 1).await;
-    let shared: &dyn ControlPlaneStore = store.as_ref();
+    let shared: &MetadataStore = store.as_ref();
     crate::store::contract::shards::on_streams_of_its_own(shared, async {
         let shard = crate::store::contract::raft_targets::switched(shared).await;
         let process = shared.get_node("broker-x").await.expect("node").status;
@@ -3820,7 +3809,6 @@ async fn a_copy_id_at_epoch_zero_records_below_level_47() {
 /// store, the HTTP route (409 for the whole batch) and raw peer bytes alike.
 #[tokio::test]
 async fn raft_floors_wait_for_every_member_known_at_level_38() {
-    use crate::store::AuthStore;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -3832,7 +3820,7 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
         .set_tenant_signing_keys("t1", keys.clone())
         .await
         .expect("keys");
-    let shared: &dyn ControlPlaneStore = store.as_ref();
+    let shared: &MetadataStore = store.as_ref();
     crate::store::contract::shards::on_streams_of_its_own(shared, async {
         let shard = crate::store::contract::raft_targets::switched(shared).await;
         let floors = vec![crate::store::contract::raft_floors::entry(&shard, 4, 1)];
@@ -3884,7 +3872,7 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
             note_leader: false,
             native_floor: false,
         });
-        let answer = store.handle.write(raw).await.expect("answered");
+        let answer = store.member().handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
         assert!(
             matches!(&result, Err(MetaError::Conflict(message)) if message.contains("version 38")),
@@ -3895,7 +3883,8 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft_floor,
+                .raft
+                .floor(),
             None
         );
 
@@ -3919,7 +3908,8 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft_floor
+                .raft
+                .floor()
                 .map(|floor| floor.index),
             Some(4)
         );
@@ -3933,7 +3923,7 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
 async fn a_floor_keeps_the_next_offset_only_at_level_60() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), RAFT_OFFSET_FLOOR_LEVEL - 1).await;
-    let shared: &dyn ControlPlaneStore = store.as_ref();
+    let shared: &MetadataStore = store.as_ref();
     crate::store::contract::shards::on_streams_of_its_own(shared, async {
         let shard = crate::store::contract::raft_targets::switched(shared).await;
         let report = |index| crate::model::RaftFloorReport {
@@ -3945,7 +3935,8 @@ async fn a_floor_keeps_the_next_offset_only_at_level_60() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft_floor
+                .raft
+                .floor()
                 .map(|floor| (floor.index, floor.next_offset))
         };
         shared
@@ -3988,12 +3979,13 @@ async fn a_shard_started_on_raft_keeps_its_floor_only_at_level_62() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = unrecorded_store(dir.path()).await;
     store
+        .member()
         .local()
         .expect("caught up")
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
         .await;
     let (store, version) = with_member_at(store, RAFT_NATIVE_FLOOR_LEVEL - 1).await;
-    let shared: &dyn ControlPlaneStore = store.as_ref();
+    let shared: &MetadataStore = store.as_ref();
     crate::store::contract::shards::on_streams_of_its_own(shared, async {
         let shard = crate::store::contract::raft_targets::held_set(shared).await;
         let report = |index| crate::store::contract::raft_floors::entry(&shard, index, 1);
@@ -4002,7 +3994,8 @@ async fn a_shard_started_on_raft_keeps_its_floor_only_at_level_62() {
                 .get_shard_assignment(&shard.key)
                 .await
                 .expect("read")
-                .raft_floor
+                .raft
+                .floor()
                 .map(|floor| floor.index)
         };
         shared
@@ -4038,7 +4031,7 @@ async fn a_reform_base_keeps_its_offsets_only_at_level_61() {
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
-        let shared: &dyn ControlPlaneStore = store.as_ref();
+        let shared: &MetadataStore = store.as_ref();
         crate::store::contract::shards::on_streams_of_its_own(shared, async {
             let shard = crate::store::contract::raft_targets::held_set(shared).await;
             shared.delete_node("broker-z").await.expect("deregister");
@@ -4049,7 +4042,7 @@ async fn a_reform_base_keeps_its_offsets_only_at_level_61() {
                 .start_reformed_epoch(&shard.key, start)
                 .await
                 .expect("epoch 1");
-            let base = written.raft_bases.expect("bases").bases[0];
+            let base = written.raft.bases().expect("bases").bases[0];
             let offsets = (base.first_offset, base.lost_end);
             if kept {
                 assert_eq!(offsets, (Some(10), Some(9)), "at {level}");
@@ -4074,7 +4067,6 @@ async fn satisfies_the_declared_dead_contract() {
 /// in a snapshot, and every member refuses the dead directory's registration.
 #[tokio::test]
 async fn a_dead_declaration_waits_for_level_42_and_travels_in_snapshots() {
-    use crate::store::AuthStore;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -4102,7 +4094,7 @@ async fn a_dead_declaration_waits_for_level_42_and_travels_in_snapshots() {
     let raw = crate::store::raft::command::encode_command(&MetaCommand::DeclareNodeDead {
         node_id: "gone".to_string(),
     });
-    let answer = store.handle.write(raw).await.expect("answered");
+    let answer = store.member().handle.write(raw).await.expect("answered");
     let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
     assert!(
         matches!(&result, Err(MetaError::Conflict(message)) if message.contains("version 42")),
@@ -4148,12 +4140,12 @@ async fn a_dead_declaration_waits_for_level_42_and_travels_in_snapshots() {
         Err(StoreError::Conflict(_))
     ));
 
-    let restored = InMemoryStore::new(StoreConfig {
+    let restored = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
     restored
-        .import_state(store.machine.store().export_state().await)
+        .import_state(store.member().machine.store().export_state().await, false)
         .await
         .expect("import");
     assert_eq!(
@@ -4168,7 +4160,7 @@ async fn a_dead_declaration_waits_for_level_42_and_travels_in_snapshots() {
 
 /// An export holding one tenant, as an operator would restore it.
 async fn one_tenant_export() -> crate::store::export::ExportedState {
-    let seed = InMemoryStore::new(StoreConfig {
+    let seed = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
@@ -4178,7 +4170,7 @@ async fn one_tenant_export() -> crate::store::export::ExportedState {
     })
     .await
     .expect("tenant");
-    seed.export_state().await
+    seed.applied_state().export_state().await
 }
 
 /// The operator's import is written by the leader and refused over a store
@@ -4189,20 +4181,19 @@ async fn the_leader_takes_an_operator_import() {
     let store = unrecorded_store(dir.path()).await;
     let state = one_tenant_export().await;
     assert_eq!(
-        ControlPlaneStore::import_state(&*store, state.clone(), false)
+        store
+            .import_state(state.clone(), false)
             .await
             .expect("import"),
         crate::store::ImportOutcome::Imported
     );
     assert!(store.tenant_exists("restored").await.expect("read"));
     assert!(matches!(
-        ControlPlaneStore::import_state(&*store, state.clone(), false).await,
+        store.import_state(state.clone(), false).await,
         Err(StoreError::Conflict(_))
     ));
     assert_eq!(
-        ControlPlaneStore::import_state(&*store, state, true)
-            .await
-            .expect("overwrite"),
+        store.import_state(state, true).await.expect("overwrite"),
         crate::store::ImportOutcome::Imported
     );
 }
@@ -4215,15 +4206,16 @@ async fn an_operator_import_makes_the_store_not_new() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = unrecorded_store(dir.path()).await;
     assert!(
-        crate::cluster::fleet::never_placed(&*store)
+        crate::cluster::fleet::never_placed(&store)
             .await
             .expect("read")
     );
-    ControlPlaneStore::import_state(&*store, one_tenant_export().await, false)
+    store
+        .import_state(one_tenant_export().await, false)
         .await
         .expect("import");
     assert!(
-        !crate::cluster::fleet::never_placed(&*store)
+        !crate::cluster::fleet::never_placed(&store)
             .await
             .expect("read"),
         "a restored store reads as new"
@@ -4256,10 +4248,11 @@ async fn a_member_that_does_not_lead_refuses_an_import() {
     let handle = RaftHandle::start(settings, Arc::clone(&machine) as Arc<dyn AppStateMachine>)
         .await
         .expect("start raft");
-    let store = Arc::new(RaftStore::new(handle, machine));
+    let store = Arc::new(MetadataStore::raft(handle, machine));
     let started = std::time::Instant::now();
     assert_eq!(
-        ControlPlaneStore::import_state(&*store, one_tenant_export().await, false)
+        store
+            .import_state(one_tenant_export().await, false)
             .await
             .expect("answered"),
         crate::store::ImportOutcome::NotLeader { leader: None }
@@ -4386,30 +4379,8 @@ async fn a_self_reform_is_refused_below_level_55() {
     );
 }
 
-/// **A leader that cannot read delete fences answers "none" only below
-/// level 57** (#3433). Below it every delete was proposed without a fence,
-/// so there is none to wait on; from 57 a delete must not be answered from
-/// a guess.
-#[test]
-fn a_leader_without_the_fence_read_means_no_fence_only_below_57() {
-    assert!(
-        super::fences_from(None, super::STREAM_FENCE_LEVEL - 1)
-            .expect("an older leader")
-            .is_empty()
-    );
-    assert!(super::fences_from(None, super::STREAM_FENCE_LEVEL).is_err());
-    assert!(
-        super::fences_from(
-            Some(MetaResponse::DeleteFences { fences: Vec::new() }),
-            super::STREAM_FENCE_LEVEL
-        )
-        .expect("answered")
-        .is_empty()
-    );
-}
-
 /// An app state on `store` where `p:user` of `t1` may read.
-async fn refresh_fixture(store: &Arc<RaftStore>) -> crate::api::AppState {
+async fn refresh_fixture(store: &Arc<MetadataStore>) -> crate::api::AppState {
     store.ensure_signing_key_current("t1").await.expect("keys");
     store
         .add_rbac_policy(
@@ -4465,7 +4436,7 @@ async fn refresh_chain(state: &crate::api::AppState, presented: String) -> Strin
     refreshed.refresh_token
 }
 
-async fn chain_record(store: &RaftStore, presented: &str) -> RefreshToken {
+async fn chain_record(store: &MetadataStore, presented: &str) -> RefreshToken {
     let (token_id, _) = crate::auth::refresh_token::split(presented).expect("token");
     store
         .peek_refresh_token("t1", token_id)
@@ -4494,17 +4465,17 @@ async fn an_exchanged_chain_slides_until_every_member_keeps_its_end() {
         "the chain slid"
     );
     assert_eq!(next.chain_expires_at_secs, None);
-    assert!(store.machine.levels_used() < 59);
+    assert!(store.member().machine.levels_used() < 59);
 
     version.store(59, std::sync::atomic::Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < 59 {
+    while store.member().group_level().await.unwrap_or(0) < 59 {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let fixed = chain_record(&store, &exchange_for_chain(&state).await).await;
     assert_eq!(fixed.chain_expires_at_secs, Some(fixed.expires_at_secs));
-    assert_eq!(store.machine.levels_used(), 59);
+    assert_eq!(store.member().machine.levels_used(), 59);
 }
 
 /// **A member that has not answered since this process started does not
@@ -4518,7 +4489,7 @@ async fn a_silent_member_does_not_drop_a_fixed_chain_end() {
     let (store, version) = store_with_member_at(dir.path(), 59).await;
     let state = refresh_fixture(&store).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < 59 {
+    while store.member().group_level().await.unwrap_or(0) < 59 {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -4528,9 +4499,9 @@ async fn a_silent_member_does_not_drop_a_fixed_chain_end() {
 
     // As after a restart with the peer down: it has never answered.
     version.store(SILENT, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
-    assert_eq!(store.handle.cluster_version().await, 0);
-    assert_eq!(store.group_level().await.expect("level"), 59);
+    store.member().handle.forget_reported_versions();
+    assert_eq!(store.member().handle.cluster_version().await, 0);
+    assert_eq!(store.member().group_level().await.expect("level"), 59);
 
     let fixed = chain_record(&store, &exchange_for_chain(&state).await).await;
     assert_eq!(fixed.chain_expires_at_secs, Some(fixed.expires_at_secs));
@@ -4550,15 +4521,15 @@ async fn a_refresh_refused_for_the_level_is_a_conflict_and_keeps_the_token() {
     let (store, version) = store_with_member_at(dir.path(), 59).await;
     let state = refresh_fixture(&store).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await.unwrap_or(0) < 59 {
+    while store.member().group_level().await.unwrap_or(0) < 59 {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let presented = exchange_for_chain(&state).await;
 
     version.store(58, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
-    assert_eq!(store.group_level().await.expect("level"), 58);
+    store.member().handle.forget_reported_versions();
+    assert_eq!(store.member().group_level().await.expect("level"), 58);
     let Err(refused) = crate::auth::refresh::refresh_token_handler(
         axum::extract::Path("t1".to_string()),
         axum::extract::State(state.clone()),
@@ -4580,7 +4551,7 @@ async fn a_refresh_refused_for_the_level_is_a_conflict_and_keeps_the_token() {
     );
 
     version.store(59, std::sync::atomic::Ordering::SeqCst);
-    store.handle.forget_reported_versions();
+    store.member().handle.forget_reported_versions();
     refresh_chain(&state, presented).await;
 }
 
@@ -4592,7 +4563,7 @@ async fn a_group_and_a_standalone_store_apply_the_same_writes_alike() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let group = single_node_store(dir.path()).await;
-    let alone = InMemoryStore::new(StoreConfig {
+    let alone = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });

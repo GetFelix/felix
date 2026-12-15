@@ -359,3 +359,39 @@ async fn a_raft_root_under_an_unregistered_storage_id_stops_the_broker() {
     stop.cancel();
     members.shutdown().await;
 }
+
+/// **Raft heartbeats get a runtime of their own only where stream groups
+/// share the broker runtime and the cache group has a thread of its own, and
+/// only on a broker with peers.** Elsewhere the runtime would cost threads
+/// and help no read (#3808).
+#[test]
+fn the_peer_transport_gets_its_own_runtime_only_where_it_helps() {
+    let threads = |groups, caches| replication::raft::RuntimeConfig {
+        group_threads: groups,
+        cache_threads: caches,
+        ..Default::default()
+    };
+    assert!(needs_raft_control_runtime(&threads(0, 1)));
+    assert!(
+        !needs_raft_control_runtime(&threads(0, 0)),
+        "no cache thread"
+    );
+    assert!(
+        !needs_raft_control_runtime(&threads(2, 1)),
+        "stream group threads"
+    );
+
+    // The test setting sets both, so it never asks for one.
+    let set = |n| {
+        timers(crate::config::RaftSettings {
+            group_threads: Some(n),
+            ..Default::default()
+        })
+    };
+    assert!(!needs_raft_control_runtime(&set(0)));
+    assert!(!needs_raft_control_runtime(&set(4)));
+
+    // A broker with no peers has no transport to move.
+    let standalone = crate::config::RaftSettings::default();
+    assert!(raft_control_runtime(&BrokerConfig::default(), standalone).is_none());
+}

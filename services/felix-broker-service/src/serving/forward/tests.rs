@@ -392,6 +392,7 @@ async fn an_unexpected_answer_is_indeterminate() {
         identity: None,
         incarnation: None,
         raft_layouts: None,
+        raft_control: None,
     }))]);
 
     let err = forward(&owner).await.expect_err("not served");

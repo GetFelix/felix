@@ -6,6 +6,7 @@
 //! are committed through the metadata Raft log, so a member cannot rewrite
 //! what a majority already holds. `docs-site/.../security/audit-log.md` has
 //! the claims and their limits.
+use crate::store::MetadataStore;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,6 @@ use sha2::Digest;
 use crate::api::AppState;
 use crate::api::error::{ApiError, api_internal};
 use crate::auth::cert_binding::PeerCertificates;
-use crate::store::ControlPlaneAuthStore;
 
 /// How many records every member keeps. A constant, not a setting, so every
 /// member trims at the same record.
@@ -340,7 +340,7 @@ async fn record(State(listener): State<Listener>, request: Request, next: Next) 
 /// in with status 0, since the action may have been done anyway.
 struct Pending {
     sink: AuditSink,
-    store: Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+    store: Arc<MetadataStore>,
     entry: Option<AuditEntry>,
     noted: Arc<Mutex<Noted>>,
     write: bool,
@@ -484,7 +484,7 @@ impl AuditSink {
         true
     }
 
-    fn submit(&self, store: &Arc<dyn ControlPlaneAuthStore + Send + Sync>, entry: AuditEntry) {
+    fn submit(&self, store: &Arc<MetadataStore>, entry: AuditEntry) {
         let Ok(mut queue) = self.inner.queue.lock() else {
             dropped("closed", &entry);
             return;
@@ -532,7 +532,7 @@ const MAX_BATCH: usize = 256;
 /// store's write already retries across a leader change under one request
 /// id, and a second id could commit the same records twice.
 async fn commit_batches(
-    store: Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+    store: Arc<MetadataStore>,
     mut receiver: tokio::sync::mpsc::Receiver<AuditEntry>,
 ) {
     let mut batch = Vec::with_capacity(MAX_BATCH);

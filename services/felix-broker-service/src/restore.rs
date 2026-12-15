@@ -285,16 +285,7 @@ impl PointShard {
             PointKind::Cache => LogKind::Cache,
         };
         let mut logs = vec![(records, self.logs.records)];
-        let sidecars = [
-            (LogKind::GroupCursors, self.logs.group_cursors),
-            (LogKind::GroupDeadLetters, self.logs.group_dead_letters),
-            (LogKind::Counters, self.logs.counters),
-        ];
-        logs.extend(
-            sidecars
-                .into_iter()
-                .filter_map(|(kind, offset)| Some((kind, offset?))),
-        );
+        logs.extend(self.logs.counters.map(|offset| (LogKind::Counters, offset)));
         logs
     }
 
@@ -313,13 +304,11 @@ enum PointKind {
     Cache,
 }
 
+/// A point taken from a hybrid broker also names `group_cursors` and
+/// `group_dead_letters`. They are ignored: nothing opens those logs.
 #[derive(Debug, Clone, Deserialize)]
 struct PointLogs {
     records: u64,
-    #[serde(default)]
-    group_cursors: Option<u64>,
-    #[serde(default)]
-    group_dead_letters: Option<u64>,
     #[serde(default)]
     counters: Option<u64>,
 }
@@ -338,8 +327,6 @@ fn log_dir(root: &Path, kind: LogKind, shard: &PointShard) -> PathBuf {
     let store = match kind {
         LogKind::Stream => root.to_path_buf(),
         LogKind::Cache => root.join("caches"),
-        LogKind::GroupCursors => root.join("groups"),
-        LogKind::GroupDeadLetters => root.join("dead-letters"),
         LogKind::Counters => root.join("counters"),
     };
     incarnation_dir(

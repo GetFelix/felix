@@ -67,7 +67,7 @@ the leader's log. See
   committed offset is its leader's acknowledged tail, which a failover could
   have lost; the point captures what the leader held, not what would have
   survived.
-- **Caches, consumer groups and counters compact.** Their logs are rewritten
+- **Caches and counters compact.** Their logs are rewritten
   into a fresh log appended at the tail. A copy taken after a compaction that
   followed the point no longer holds the log as it stood at the point, and the
   restore refuses it (`offset … is outside this log`). Copy those directories
@@ -112,8 +112,6 @@ the leader's log. See
    |---|---|
    | stream records | `<root>/<shard dir>` |
    | cache records | `<root>/caches/<shard dir>` |
-   | consumer-group cursors | `<root>/groups/<shard dir>` |
-   | dead letters | `<root>/dead-letters/<shard dir>` |
    | counters | `<root>/counters/<shard dir>` |
 
    The shard directory is named after the tenant, namespace, name and shard
@@ -125,7 +123,7 @@ the leader's log. See
    than the segments copied after it hold. The copy may run past the point:
    records are never rewritten in place, so the bytes below the point are
    final, and whatever lands after them is cut on restore. A torn last record
-   is repaired when the copy is opened. Copy the cache, group and counter
+   is repaired when the copy is opened. Copy the cache and counter
    directories first, for the compaction reason above.
 
 3. **Store the manifest with the copies.** A copy without its manifest cannot

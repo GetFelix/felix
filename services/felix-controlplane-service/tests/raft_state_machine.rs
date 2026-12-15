@@ -177,10 +177,10 @@ async fn concurrent_bootstraps_are_settled_by_log_order_alone() {
     assert_eq!(exports[0], exports[1]);
     assert_eq!(exports[1], exports[2]);
     for node in &nodes {
-        let held = felix_controlplane_service::store::AuthStore::get_tenant_signing_keys(
-            node.machine.store().as_ref(),
-            "t1",
-        )
+        let held = felix_controlplane_service::store::MetadataStore::standalone(Arc::clone(
+            node.machine.store(),
+        ))
+        .get_tenant_signing_keys("t1")
         .await
         .expect("keys");
         assert_eq!(held.current.kid, winner_kid);

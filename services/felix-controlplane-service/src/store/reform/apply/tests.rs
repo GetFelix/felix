@@ -462,3 +462,228 @@ fn a_stop_that_reads_offsets_past_indexes_does_not_write_an_index_plan() {
     let view = apply_state(&plans, &id, now);
     assert_eq!(view.state, "changed", "{view:?}");
 }
+
+/// A standalone store's port at a chosen metadata level, whose writes can
+/// be made to run out their budget, as a group's do with no quorum.
+struct AtLevel {
+    store: std::sync::Arc<InMemoryStore>,
+    level: u16,
+    no_quorum: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Propose for AtLevel {
+    async fn group_level(&self) -> crate::store::StoreResult<u16> {
+        Ok(self.level)
+    }
+    async fn propose(
+        &self,
+        command: crate::store::raft::command::MetaCommand,
+    ) -> crate::store::StoreResult<crate::store::raft::command::MetaResponse> {
+        self.propose_at(self.level, command).await
+    }
+    async fn propose_at(
+        &self,
+        level: u16,
+        command: crate::store::raft::command::MetaCommand,
+    ) -> crate::store::StoreResult<crate::store::raft::command::MetaResponse> {
+        if self.no_quorum.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::store::StoreError::Unexpected(anyhow::Error::new(
+                crate::raft::NoQuorum::for_test(),
+            )));
+        }
+        Propose::propose_at(&*self.store, level, command).await
+    }
+    async fn needs_identity(&self, level: u16) -> crate::store::StoreResult<bool> {
+        Propose::needs_identity(&*self.store, level).await
+    }
+    async fn cluster_version(&self) -> u16 {
+        self.level
+    }
+    async fn cluster_version_if_known(&self) -> Option<u16> {
+        Some(self.level)
+    }
+    async fn joint_fence(&self) -> crate::store::StoreResult<bool> {
+        Propose::joint_fence(&*self.store).await
+    }
+    fn in_group(&self) -> bool {
+        true
+    }
+    async fn ask_leader(
+        &self,
+        request: crate::store::raft::soft_state::LeaderRequest,
+    ) -> crate::store::StoreResult<Option<crate::store::raft::command::MetaResponse>> {
+        Propose::ask_leader(&*self.store, request).await
+    }
+    fn overlay(&self, node: crate::model::Node) -> crate::model::Node {
+        node
+    }
+    async fn health(&self) -> crate::store::StoreResult<()> {
+        Ok(())
+    }
+    fn is_durable(&self) -> bool {
+        false
+    }
+    fn backend_name(&self) -> &'static str {
+        "at-level"
+    }
+    async fn group_identity(
+        &self,
+    ) -> crate::store::StoreResult<crate::store::identity::GroupIdentity> {
+        Propose::group_identity(&*self.store).await
+    }
+    async fn import_state(
+        &self,
+        state: crate::store::export::ExportedState,
+        overwrite: bool,
+    ) -> crate::store::StoreResult<crate::store::ImportOutcome> {
+        Propose::import_state(&*self.store, state, overwrite).await
+    }
+    async fn waive_lost(
+        &self,
+        members: BTreeSet<u64>,
+        reason: String,
+    ) -> crate::store::StoreResult<()> {
+        Propose::waive_lost(&*self.store, members, reason).await
+    }
+    fn jti_floor(&self) -> i64 {
+        Propose::jti_floor(&*self.store)
+    }
+}
+
+/// A store holding [`shard`] at its stream's incarnation, and a plan for it
+/// applied through the stop round, so its epoch write is due. The plan is
+/// marked (the record names no first voters), so the shard is named.
+async fn due_on_a_store(level: u16, now: Instant) -> (AtLevel, ReformPlans, String, ShardKey) {
+    use crate::model::*;
+    let state = std::sync::Arc::new(InMemoryStore::new(crate::store::StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    }));
+    let store = crate::store::MetadataStore::standalone(std::sync::Arc::clone(&state));
+    let mut shard = shard();
+    let key = shard.key.clone();
+    store
+        .create_tenant(Tenant {
+            tenant_id: key.tenant_id.clone(),
+            display_name: "t".to_string(),
+        })
+        .await
+        .expect("tenant");
+    store
+        .create_namespace(Namespace {
+            tenant_id: key.tenant_id.clone(),
+            namespace: key.namespace.clone(),
+            display_name: "ns".to_string(),
+        })
+        .await
+        .expect("namespace");
+    let stream = store
+        .create_stream(Stream {
+            tenant_id: key.tenant_id.clone(),
+            namespace: key.namespace.clone(),
+            stream: key.stream.clone(),
+            kind: StreamKind::Stream,
+            shards: 1,
+            replication_factor: 3,
+            retention: RetentionPolicy {
+                max_age_seconds: None,
+                max_size_bytes: None,
+            },
+            consistency: ConsistencyLevel::Leader,
+            delivery: DeliveryGuarantee::AtMostOnce,
+            durable: true,
+            region: None,
+            routing: Default::default(),
+            incarnation: 0,
+            mount: None,
+        })
+        .await
+        .expect("stream");
+    for (id, port) in [("a", 7001), ("b", 7002), ("c", 7003)] {
+        store
+            .register_node(crate::store::contract::nodes::node(id, port))
+            .await
+            .expect("register");
+    }
+    let incarnation = stream.incarnation;
+    shard.incarnation = incarnation;
+    shard.raft.seed_mut().as_mut().unwrap().incarnation = incarnation;
+    shard.raft.ordered_mut().as_mut().unwrap().incarnation = incarnation;
+    let shard = store.put_shard_assignment(shard).await.expect("put");
+
+    let read = move |_: &str, probes: &BTreeSet<u64>| {
+        let mut read = copy(&LOG, Some(4), Some(2), probes);
+        read.epoch = Some((incarnation, Vec::new()));
+        read
+    };
+    let plans = ReformPlans::default();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard],
+        &BTreeSet::new(),
+        false,
+        false,
+        now,
+    );
+    answer_all(&plans, now, SurveyKind::Survey, read);
+    assert_eq!(plans.apply(&id, std::slice::from_ref(&key), now), Ok(1));
+    answer_all(&plans, now, SurveyKind::Stop, read);
+    let port = AtLevel {
+        store: state,
+        level,
+        no_quorum: Default::default(),
+    };
+    (port, plans, id, key)
+}
+
+/// Below the level that keeps a base's offsets the write leaves them out.
+/// A request dropped after that write committed hands it back, and the
+/// retry, refused because the epoch moved, still reads it as written.
+#[tokio::test]
+async fn a_retried_write_below_the_offsets_level_reads_as_written() {
+    let now = Instant::now();
+    let level = crate::store::raft::RAFT_EPOCH_OFFSETS_LEVEL - 1;
+    let (port, plans, id, key) = due_on_a_store(level, now).await;
+    let first = plans.take_due();
+    assert!(
+        first[0].start.base.first_offset.is_some(),
+        "the plan has offsets to leave out"
+    );
+    writes::start_reformed_epoch(&port, &key, first[0].start.clone())
+        .await
+        .expect("the first write commits");
+    drop(first);
+
+    write_due(&plans, &port.store, &port).await;
+    let view = apply_state(&plans, &id, now);
+    assert_eq!(
+        (view.state.as_str(), view.epoch),
+        ("starting", Some(1)),
+        "{view:?}"
+    );
+}
+
+/// A write that ran out its budget may still commit, so it is not failed:
+/// the next request writes it again.
+#[tokio::test]
+async fn a_write_with_an_unknown_outcome_is_due_again() {
+    let now = Instant::now();
+    let (port, plans, id, _) = due_on_a_store(u16::MAX, now).await;
+    port.no_quorum
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    write_due(&plans, &port.store, &port).await;
+    let view = apply_state(&plans, &id, now);
+    assert_eq!(view.state, "writing", "{view:?}");
+
+    port.no_quorum
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    write_due(&plans, &port.store, &port).await;
+    let view = apply_state(&plans, &id, now);
+    assert_eq!(
+        (view.state.as_str(), view.epoch),
+        ("starting", Some(1)),
+        "{view:?}"
+    );
+}

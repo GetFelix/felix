@@ -1024,7 +1024,7 @@ short or corrupt `epochs` file reads as empty, and no record is lost with it.
 
 **New directories are flushed into their parent.** A new directory entry is
 only durable once its parent directory is synced. The store roots (streams,
-`groups/`, `dead-letters/`, `caches/`, `counters/`) and each shard directory are
+`caches/`, `counters/`) and each shard directory are
 created with every new path component synced into its parent. Without that, a
 power loss on a fresh node could drop a whole root, and the acknowledged records
 in it, before anything else happened to sync the storage directory. Opening an
@@ -1260,8 +1260,8 @@ segment lock; the lock is held only to drop them from the list.
 
 ### Opening and closing shards
 
-The stream provider (`DiskLogProvider`), the cache (`LogCache`, which also
-holds group cursors and dead letters) and the counters (`CounterStore`) each
+The stream provider (`DiskLogProvider`), the cache (`LogCache`) and the
+counters (`CounterStore`) each
 keep one open log per shard. Two opens of the same shard coalesce into one,
 because two writers over one directory would corrupt it. Opens of *different*
 shards do not wait on each other: the store's map lock is held only to find a
@@ -1272,8 +1272,7 @@ A shard is closed when the assignment feed shows this broker has no role left
 in it: not a voter of its group, not the destination of a move, or its stream
 is gone. The close runs in the same pass as the Raft engine's take, so its
 tail is already flushed and its readers ended. It closes
-the stream log and the shard's group cursor and dead-letter logs, or a cache
-shard's log and its counters, and drops the broker's in-memory `StreamState`.
+the stream log, or a cache shard's log and its counters, and drops the broker's in-memory `StreamState`.
 `DiskLog::close` flushes, then fences the files:
 
 - A handle given out earlier fails every read, append and flush with
@@ -1423,8 +1422,7 @@ before.
 plane gives every stream it creates an incarnation, higher than any earlier
 one of the same name (see `docs/control-plane.md`). The catalog carries it,
 and each shard assignment stores the one of the stream it was written for.
-The stream's shard directories, and its `groups/` and `dead-letters/`
-directories, end in the incarnation (see `docs/storage-format.md`), and every
+The stream's shard directories end in the incarnation (see `docs/storage-format.md`), and every
 store caches open logs per shard and incarnation. A stream created before the
 finalize is incarnation 0 and keeps the directory names it always had, so
 upgrading moves nothing.
@@ -1458,8 +1456,9 @@ data stays until a delete covers it
 data on a `Deleted` change carrying `deleted_through` (or, without it, a
 payload naming a non-zero incarnation), a tombstone in the catalog snapshot,
 or an operator's or tool's `Broker::remove_stream`. Each names an
-incarnation, and every incarnation of the name up to it goes from every store:
-records, group cursors and dead letters.
+incarnation, and every incarnation of the name up to it goes from the stream
+store. A stream's consumer groups are entries in its own log, so they go with
+it.
 
 The order is fixed. The broker first writes the marker with `retiring 1` and
 the deleted incarnation; that write is the commit point. If the registered
@@ -2329,8 +2328,7 @@ broker applies it when it registers the stream, before any shard opens, and
 again on every update, which reaches logs already open: `DiskLog::set_retention`
 swaps the bounds the next sweep uses and starts the timer if it was not
 running. The control plane refuses a zero bound, which no log could meet.
-Group cursor and dead-letter logs keep the broker's bounds. A shard that runs on
-Raft takes the same bounds, but its leader enforces them with a head trim to
+A shard that runs on Raft takes the same bounds, but its leader enforces them with a head trim to
 where a sweep would start the log, so the records are hidden on every member.
 Once the cluster finalizes `raft_stream_purge`, each member then frees the
 disk below that floor by purging its Raft log, as below. See

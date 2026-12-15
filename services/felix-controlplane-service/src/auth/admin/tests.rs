@@ -1,19 +1,18 @@
+use crate::store::MetadataStore;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::http::{HeaderMap, HeaderValue};
 
 use super::*;
-use crate::store::AuthStore;
-use crate::store::memory::InMemoryStore;
 
-async fn fixture() -> (AppState, Arc<InMemoryStore>) {
+async fn fixture() -> (AppState, Arc<MetadataStore>) {
     let (store, _keys) = crate::test_support::one_shard_cluster().await;
     (crate::test_support::app_state_ready(store.clone()), store)
 }
 
 /// A tenant and cluster operator's credential.
-async fn operator(store: &InMemoryStore) -> HeaderMap {
+async fn operator(store: &MetadataStore) -> HeaderMap {
     let keys = store.get_tenant_signing_keys("t1").await.expect("keys");
     let token = crate::test_support::token(
         &keys,
@@ -113,7 +112,11 @@ async fn a_removal_and_its_revocation_succeed_or_fail_together() {
         .await
         .expect("policy");
 
-    store.faults.revocation_writes.store(1, Ordering::SeqCst);
+    store
+        .applied_state()
+        .faults
+        .revocation_writes
+        .store(1, Ordering::SeqCst);
     let err = remove().await.expect_err("the write failed");
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
     let policies = store.list_rbac_policies("t1").await.expect("policies");

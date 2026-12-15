@@ -1,5 +1,6 @@
 //! What a minted refresh token looks like before it reaches a store.
 use super::*;
+use crate::store::MetadataStore;
 
 #[test]
 fn a_new_chain_gets_its_own_family() {
@@ -88,12 +89,11 @@ fn refresh_refusals_are_counted() {
 
     use axum::extract::{Path, State};
 
-    use crate::store::memory::InMemoryStore;
-    use crate::store::{AuthStore, StoreConfig};
+    use crate::store::StoreConfig;
 
     let recorder = crate::test_support::CountingRecorder::default();
     recorder.run(async {
-        let store = Arc::new(InMemoryStore::new(StoreConfig {
+        let store = Arc::new(MetadataStore::in_memory(StoreConfig {
             changes_limit: crate::config::DEFAULT_CHANGES_LIMIT,
             change_retention_max_rows: Some(crate::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS),
         }));
@@ -197,7 +197,6 @@ fn a_refresh_honours_only_groups_from_trusted_issuers() {
 /// A state where `p:user` may read, holding one 100-second refresh chain
 /// for it, with a fixed end or not. Returns the token to present.
 async fn chain(fixed_end: bool) -> (AppState, String, i64) {
-    use crate::store::AuthStore;
     let (store, _keys) = crate::test_support::one_shard_cluster().await;
     store
         .add_rbac_policy(

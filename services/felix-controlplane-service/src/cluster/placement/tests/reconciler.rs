@@ -2,11 +2,11 @@
 //! stream.
 use super::*;
 use crate::model::{Namespace, NodeCapacity as Cap, Tenant};
-use crate::store::memory::InMemoryStore;
-use crate::store::{ControlPlaneStore, StoreConfig};
+use crate::store::MetadataStore;
+use crate::store::StoreConfig;
 
-pub(super) async fn cluster(node_ids: &[&str]) -> InMemoryStore {
-    let store = InMemoryStore::new(StoreConfig {
+pub(super) async fn cluster(node_ids: &[&str]) -> MetadataStore {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 1000,
         change_retention_max_rows: Some(1000),
     });

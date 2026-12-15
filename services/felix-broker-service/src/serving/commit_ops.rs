@@ -14,7 +14,6 @@ use felix_wire::StateChange;
 
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;
-use crate::shards::lifecycle::fence;
 use crate::shards::routing::{Dispatch, RaftRefusal, Reason, dispatch, dispatch_write};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -435,32 +434,6 @@ async fn state_get_on_raft(
         .state_get(&handle, key)
         .await
         .map_err(|err| ClientError::from_broker(&err, "state read not served"))
-}
-
-/// Refuse a read of shard-local state up front when the lease has lapsed.
-pub(crate) fn refuse_read_without_lease(publish_ctx: &PublishContext) -> Result<(), ClientError> {
-    if publish_ctx
-        .ingress
-        .as_deref()
-        .is_some_and(|ingress| !ingress.lease_valid())
-    {
-        return Err(ClientError::from(fence::Fenced::LeaseLapsed));
-    }
-    Ok(())
-}
-
-/// Confirm, after a read of shard-local state took its value, that this
-/// broker still leads `shard`, by the lease. A deposed leader would answer
-/// from stale state.
-pub(crate) async fn confirm_read_leader(
-    publish_ctx: &PublishContext,
-    shard: &ShardKey,
-) -> Result<(), ClientError> {
-    publish_ctx
-        .engine
-        .confirm_read(shard)
-        .await
-        .map_err(|err| ClientError::from_anyhow(&err))
 }
 
 fn shard_key(
