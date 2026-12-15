@@ -1,6 +1,7 @@
 mod ack_durability;
 mod auth_failure;
 mod batch;
+mod batch_copies;
 mod cache_routing;
 mod cancelled_producer;
 mod conditional_outcome;

@@ -107,10 +107,10 @@ async fn publish_batch_binary_appends_bench_ts_when_enabled() -> Result<()> {
     Ok(())
 }
 
-/// A `Client` keeps a batch it may have to send again, so the publisher
-/// encodes from the caller's records instead of taking or copying them (#3857).
+/// Without a bench timestamp the publisher borrows the caller's records
+/// (#3857); the client-level copy is pinned in `cluster::tests::batch_copies`.
 #[tokio::test]
-async fn a_batch_is_encoded_from_the_callers_records() {
+async fn stamped_borrows_records_without_a_bench_timestamp() {
     let publisher = super::make_publisher(PublishSharding::RoundRobin, 1);
     let payloads = vec![vec![1u8; 1024]; 64];
     match publisher.stamped(&payloads) {

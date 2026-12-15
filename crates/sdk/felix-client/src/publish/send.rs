@@ -15,6 +15,7 @@ use super::writer::PublishRequest;
 use super::{AckOutcome, Publisher};
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
+#[cfg(feature = "telemetry")]
 use crate::telemetry::maybe_append_publish_ts;
 #[cfg(feature = "telemetry")]
 use crate::timings;
@@ -24,15 +25,21 @@ impl Publisher {
     /// publisher embeds it. Borrowed otherwise, so a `Client` that may send
     /// the batch again keeps it without copying every record.
     pub(super) fn stamped<'a>(&self, payloads: &'a [Vec<u8>]) -> Cow<'a, [Vec<u8>]> {
-        if !self.inner.bench_embed_ts {
-            return Cow::Borrowed(payloads);
+        // Without telemetry nothing is appended, so there is nothing to copy for.
+        #[cfg(feature = "telemetry")]
+        if self.inner.bench_embed_ts {
+            return Cow::Owned(
+                payloads
+                    .iter()
+                    .map(|payload| {
+                        let mut stamped = Vec::with_capacity(payload.len() + 8);
+                        stamped.extend_from_slice(payload);
+                        maybe_append_publish_ts(stamped, true)
+                    })
+                    .collect(),
+            );
         }
-        Cow::Owned(
-            payloads
-                .iter()
-                .map(|payload| maybe_append_publish_ts(payload.clone(), true))
-                .collect(),
-        )
+        Cow::Borrowed(payloads)
     }
 
     #[allow(clippy::too_many_arguments)]
