@@ -218,6 +218,61 @@ async fn a_log_held_for_direct_writes_refuses_openraft() {
     assert_eq!(indexes(&mut log).await, vec![0, 1, 2, 3, 4]);
 }
 
+/// A direct write of more payloads than the log keeps builds only the
+/// entries it keeps, and leaves the log as appending them all and trimming
+/// would: the newest `keep` held, the rest purged, the marks at the last.
+#[tokio::test]
+async fn a_direct_write_past_keep_builds_only_what_the_log_keeps() {
+    let mut log = MemLog::<Types>::new(keep(3));
+    log.append([blank(0, 0), blank(1, 1)], IOFlushed::noop())
+        .await
+        .expect("append");
+    log.save_committed(Some(log_id(1, 1)))
+        .await
+        .expect("commit");
+    log.applied(log_id(1, 1));
+    log.hold_for_direct().expect("held");
+
+    // Fewer than `keep`: the older entries make up the rest.
+    let written = log
+        .append_direct([EntryPayload::Normal("a".into())])
+        .expect("direct");
+    assert_eq!(written, log_id(1, 2));
+    assert_eq!(indexes(&mut log).await, vec![0, 1, 2]);
+
+    let built = std::cell::Cell::new(0);
+    let payloads = (0..10).map(|n| {
+        built.set(built.get() + 1);
+        EntryPayload::Normal(format!("r{n}"))
+    });
+    let written = log.append_direct(payloads).expect("direct");
+    assert_eq!(written, log_id(1, 12));
+    assert_eq!(built.get(), 3, "built entries the log does not keep");
+    assert_eq!(indexes(&mut log).await, vec![10, 11, 12]);
+    let entries = log.try_get_log_entries(10..13).await.expect("read");
+    assert_eq!(
+        entries,
+        vec![
+            normal(1, 10, "r7"),
+            normal(1, 11, "r8"),
+            normal(1, 12, "r9")
+        ]
+    );
+    let state = log.get_log_state().await.expect("state");
+    assert_eq!(state.last_purged_log_id, Some(log_id(1, 9)));
+    assert_eq!(state.last_log_id, Some(written));
+    assert_eq!(
+        log.read_committed().await.expect("committed"),
+        Some(written)
+    );
+    assert_eq!(log.last_applied(), Some(written));
+
+    // Exactly `keep`: nothing skipped, the older entries all go.
+    log.append_direct((0..3).map(|n| EntryPayload::Normal(format!("s{n}"))))
+        .expect("direct");
+    assert_eq!(indexes(&mut log).await, vec![13, 14, 15]);
+}
+
 /// Writers on many threads at once each get their own run of indexes, with
 /// no gap and no index taken twice.
 #[test]

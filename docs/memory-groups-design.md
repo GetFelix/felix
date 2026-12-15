@@ -71,13 +71,13 @@ that goes to the old shard lifecycle.
 `shards/raft/memory.rs`) served a shard when the assignment names this broker
 as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
-(`shards/raft/memory.rs:322` `in_memory_at`). It opened the shard's write
+(`shards/raft/memory.rs:324` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:467` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:469` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
 owner if one is known (`shards/raft/memory.rs:385` `close`,
-`shards/raft/memory.rs:482` `handoff`). A new owner starts empty.
+`shards/raft/memory.rs:484` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -223,9 +223,9 @@ installs snapshots.
   process, which is all the contract can mean here: the vote only has to
   survive as long as the member that cast it, and a memory member dies with
   the process.
-- **Purge** drops entries from the front. The log does it itself, bounded by
-  the ring's capacity, the same newest-records bound in-memory streams keep
-  today, and only at or below the index the state machine reports applied
+- **Purge** drops entries from the front. The log does it itself, keeping
+  only its newest `keep` entries (one, as the broker opens a group), and only
+  at or below the index the state machine reports applied
   (`raft_log/memory.rs` `trim`). Waiting for openraft's purge would mean
   building a snapshot every time the ring fills. openraft's own purge still
   works and is a no-op below what the log already dropped.
@@ -253,11 +253,14 @@ openraft has applied both, the group checks that the membership in force
 names this member alone and holds its log for direct writes
 (`MemLog::hold_for_direct`), which is refused while anything openraft wrote
 is not yet committed and applied. From then on a write is appended on the
-writer's task (`MemLog::append_direct`): one entry per record, built with the
-same calls openraft's leader uses (`Entry::new` with the payload's `normal`),
-under the leader id of the last entry, which is the one openraft's leader
-stamps on everything it writes. The entries are marked committed and
-applied in the same step, since one voter is a majority of itself.
+writer's task (`MemLog::append_direct`): one index per record, under the
+leader id of the last entry, which is the one openraft's leader stamps on
+everything it writes. The entries are marked committed and applied in the
+same step, since one voter is a majority of itself. Only the entries the log
+keeps are built, with the same calls openraft's leader uses (`Entry::new`
+with the payload's `normal`); the rest would be dropped in that same step,
+so they are counted as appended and dropped. With the broker's one kept
+entry, a batch builds one entry.
 
 Indexes stay serialized because there is only ever one writer:
 
@@ -350,10 +353,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:467` `continues_to`),
+(`shards/raft/memory.rs:469` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does (`shards/raft/memory.rs:160` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:162` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -755,9 +758,12 @@ head.
 
 The named cell `mem-standalone-1k` ingests 1 KiB records, batch 64, into an
 in-memory stream on that same kind of broker
-(`scripts/ci/standalone-stream-trial.sh`), with one connection set and no
-cluster routing. A Raft side counts only if its log shows the stream opened as
-a memory group, and the baseline only if it shows none.
+(`scripts/ci/standalone-stream-trial.sh`). Both sides publish the same way,
+through the loadgen's cluster client or, with the gate's `cluster=off`, plain
+connections, one per publisher. A v0.7.x loadgen and a 0.8 one default to
+different modes, so the trial names the mode and fails unless the loadgen
+reports it. A Raft side counts only if its log shows the stream opened as a
+memory group, and the baseline only if it shows none.
 
 ## RF above 1
 

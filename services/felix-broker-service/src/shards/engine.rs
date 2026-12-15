@@ -422,17 +422,17 @@ impl StreamEngine {
                 detail: "the write names no shard",
             });
         };
-        // Nothing reads these records back, so they carry no time.
-        let timestamp_micros = 0;
-        let mut headers = headers.into_iter().flatten();
-        let records = payloads
-            .iter()
-            .map(|payload| felix_replication::raft::Record {
-                timestamp_micros,
-                payload: payload.clone(),
-                headers: headers.next().cloned().flatten(),
-            })
-            .collect();
+        // Nothing reads these records back, so they carry no time. Built
+        // lazily: the group's log keeps only its newest few, and a record it
+        // does not keep is never built.
+        let records = (0..payloads.len()).map(|at| felix_replication::raft::Record {
+            timestamp_micros: 0,
+            payload: payloads[at].clone(),
+            headers: headers
+                .and_then(|headers| headers.get(at))
+                .cloned()
+                .flatten(),
+        });
         if raft.memory().serves(shard) {
             let write = raft
                 .runtime()

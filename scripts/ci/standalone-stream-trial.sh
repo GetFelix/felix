@@ -16,7 +16,16 @@
 #   ENGINE=raft            as in gate-perf-cell.sh
 #   IN_FLIGHT=N            one publisher with N batches outstanding (default 4 publishers x 8)
 #   BROKER_ENV="K=V ..."   exported for the broker only, as in gate-perf-cell.sh
+#   CLUSTER=on|off         as in gate-perf-cell.sh, default on: each side publishes through its
+#                          loadgen's cluster client (--cluster), or with off through plain
+#                          connections, one per publisher. The two sides' loadgens default to
+#                          different modes, so the mode is always named, and the trial fails
+#                          unless the loadgen reports the one asked for.
 #   LOG_DIR=<dir>          keeps the broker's and the control plane's logs, gzipped
+#   CAPTURE_DIR=<dir>      opt-in profile: a 6 s `perf record` of the broker mid-trial (frame-pointer
+#                          call graphs, so build with -C force-frame-pointers=yes), its flat and
+#                          inclusive reports, folded stacks, and a /metrics scrape at the end, in
+#                          <dir>/<label>/. Off when unset, so normal runs change nothing.
 set -euo pipefail
 
 bin=${1:?bin dir}; label=${2:?label}; payload=${3:?payload bytes}; batch=${4:?batch}
@@ -43,6 +52,19 @@ done
 for b in felix-controlplane felix-broker felix-loadgen; do
   [ -x "$bin/$b" ] || { echo "no $b in $bin" >&2; exit 2; }
 done
+# v0.7.x's loadgen defaults to plain connections and 0.8's to the cluster client.
+cluster_mode=${CLUSTER:-on}
+loadgen_help=$("$bin/felix-loadgen" --help 2>&1 || true)
+case "$cluster_mode" in
+  on)
+    grep -q -- '--cluster' <<<"$loadgen_help" \
+      || { echo "::error::$label: this felix-loadgen has no --cluster" >&2; exit 2; }
+    mode=(--cluster) want_cluster=true ;;
+  off)
+    mode=() want_cluster=false
+    ! grep -q -- '--no-cluster' <<<"$loadgen_help" || mode=(--no-cluster) ;;
+  *) echo "CLUSTER must be on or off" >&2; exit 2 ;;
+esac
 
 tenant=perf ns=default stream=perf boot_token=stream-trial-bootstrap-only
 work=$(mktemp -d)
@@ -140,8 +162,46 @@ sleep 3
 "$bin/felix-loadgen" --brokers "127.0.0.1:$quic_port" --tenant "$tenant" --namespace "$ns" \
   --token-file "$work/client.jwt" --stream "$stream" --payload-bytes "$payload" --batch "$batch" \
   --scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs" \
-  --environment "$label" >"$work/loadgen.log" 2>&1 \
-  || { tail -20 "$work/loadgen.log" >&2; echo "loadgen failed" >&2; exit 1; }
+  --environment "$label" "${mode[@]+"${mode[@]}"}" >"$work/loadgen.log" 2>&1 &
+loadgen_pid=$!
+profile_pid=
+if [ -n "${CAPTURE_DIR:-}" ] && command -v perf >/dev/null; then
+  # Mid-trial, clear of the connect and the tail.
+  (sleep $(( secs > 20 ? 10 : secs / 3 )); perf record -F 999 --call-graph fp --no-buildid --no-buildid-cache \
+    -p "$broker_pid" -o "$work/perf.data" -- sleep 6 >/dev/null 2>&1 || true) &
+  profile_pid=$!
+fi
+wait "$loadgen_pid" || { tail -20 "$work/loadgen.log" >&2; echo "loadgen failed" >&2; exit 1; }
+[ -z "$profile_pid" ] || wait "$profile_pid" || true
+if [ -n "${CAPTURE_DIR:-}" ]; then
+  cap=$CAPTURE_DIR/$label
+  mkdir -p "$cap"
+  curl -s --max-time 2 "http://127.0.0.1:$broker_metrics/metrics" | grep '^felix_' > "$cap/metrics.txt" || true
+  if [ -s "$work/perf.data" ]; then
+    # --no-inline: resolving inlined frames walks DWARF per sample and takes minutes.
+    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --no-children --sort comm \
+      --percent-limit 0.5 > "$cap/perf-threads.txt" 2>/dev/null || true
+    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --no-children --sort sym \
+      --percent-limit 0.2 > "$cap/perf-self.txt" 2>/dev/null || true
+    timeout 180 perf report -i "$work/perf.data" --stdio --no-inline -g none --children --sort sym \
+      --percent-limit 1 > "$cap/perf-inclusive.txt" 2>/dev/null || true
+    # comm;root;...;leaf count, flamegraph.pl input.
+    timeout 240 perf script -i "$work/perf.data" --no-inline 2>/dev/null | awk '
+      function flush(   s, i) {
+        if (have) { s = comm; for (i = n; i >= 1; i--) s = s ";" fr[i]; cnt[s]++ }
+        have = 0; n = 0
+      }
+      /^[^ \t]/ { flush(); comm = $1; have = 1; next }
+      /^[ \t]+[0-9a-f]+ / {
+        line = $0
+        sub(/^[ \t]+[0-9a-f]+ /, "", line); sub(/ \([^)]*\)$/, "", line)
+        sub(/\+0x[0-9a-f]+$/, "", line); gsub(/;/, ":", line)
+        fr[++n] = line; next
+      }
+      /^$/ { flush() }
+      END { flush(); for (s in cnt) print s, cnt[s] }' | gzip -6 > "$cap/perf-folded.txt.gz" || true
+  fi
+fi
 
 # How the broker served the stream, from its own log; a trial that cannot show it fails.
 log=$(sed 's/\x1b\[[0-9;]*m//g' "$work/broker.log")
@@ -159,3 +219,5 @@ esac
 grep '^LOADGEN_JSON ' "$work/loadgen.log" | head -1 | cut -d' ' -f2- > "$out"
 jq -e '.acked_sends > 0 and ((.acked_throughput_msg_s // .throughput_msg_s) > 0)' "$out" >/dev/null \
   || { echo "::error::$label: no ingest row from the loadgen" >&2; tail -20 "$work/loadgen.log" >&2; exit 1; }
+jq -e --argjson want "$want_cluster" '.cluster == $want' "$out" >/dev/null \
+  || { echo "::error::$label: asked for cluster=$want_cluster but the loadgen ran cluster=$(jq -c .cluster "$out")" >&2; exit 1; }
