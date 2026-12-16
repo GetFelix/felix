@@ -361,7 +361,14 @@ impl FrameStore {
             extension_due: AtomicBool::new(false),
             records_written: AtomicU64::new(0),
             records_flushed: AtomicU64::new(0),
-            pacing: Pacing::new(config.fsync_mode, overshoot),
+            pacing: Pacing::new(
+                if std::env::var("FELIX_DIAG_PACING").is_ok_and(|v| v == "off") {
+                    FsyncMode::None
+                } else {
+                    config.fsync_mode
+                },
+                overshoot,
+            ),
             ceiling: Ceiling::new(),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
@@ -389,6 +396,12 @@ impl FrameStore {
             #[cfg(test)]
             fail_seal_sync: AtomicBool::new(false),
         });
+        if let Some(ms) = std::env::var("FELIX_DIAG_CEILING_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            inner.ceiling.set_wait(Duration::from_millis(ms));
+        }
         build_spare(&inner);
         if let FsyncMode::Periodic { interval } = config.fsync_mode
             && !sync_every(Arc::downgrade(&inner), interval)
