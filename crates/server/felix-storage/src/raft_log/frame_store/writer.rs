@@ -23,14 +23,16 @@ use crate::{StorageError, metrics_names};
 /// it once rather than on every append. A follower does not wait at all.
 pub(super) const APPEND_WAIT: Duration = Duration::from_millis(100);
 
-/// The most a leader's proposer holds new writes, in all, for one seal its
+/// The most a leader's proposer holds one drain of writes for a seal its
 /// appends have written past the ceiling for. Writes that go on while the
 /// disk is that far behind only make the seal's flush longer: on a slow
 /// disk it never finished, the kernel throttled every write instead, and
 /// those stalls landed on the Raft core. Held here, off the core, the disk
-/// catches up and heartbeats carry on. Kept well under a publish's quorum
-/// timeout.
-pub(super) const SEAL_HOLD: Duration = Duration::from_secs(2);
+/// catches up and heartbeats carry on. Each drain waits at most this, under
+/// a publish's 5 s quorum timeout, and the next drain waits again while the
+/// seal is still pending, so a hold that runs out lets only a trickle
+/// through.
+pub(super) const SEAL_HOLD: Duration = Duration::from_secs(3);
 
 /// The longest one sleep of a paced write. The wait is rechecked after
 /// each, so a rate sample far too low cannot hold a write once a sync has
@@ -268,11 +270,9 @@ pub(super) struct Ceiling {
     wait: AtomicU64,
     /// The seal a leader's appends last waited on at the ceiling, and how
     /// long they have waited on it in all.
-    spent: Spent,
+    spent: parking_lot::Mutex<(u64, Duration)>,
     /// [`SEAL_HOLD`], which a test may change (nanoseconds).
     hold: AtomicU64,
-    /// The seal a leader's proposer last held writes for, and how long.
-    held: Spent,
     /// The log's settled seal, as [`FrameLog::settled`] last said.
     settled: AtomicU64,
     /// The pending seal an append has written past the ceiling for, or
@@ -290,9 +290,8 @@ impl Ceiling {
         Self {
             leading: AtomicBool::new(true),
             wait: AtomicU64::new(APPEND_WAIT.as_nanos() as u64),
-            spent: Spent::default(),
+            spent: parking_lot::Mutex::new((0, Duration::ZERO)),
             hold: AtomicU64::new(SEAL_HOLD.as_nanos() as u64),
-            held: Spent::default(),
             settled: AtomicU64::new(0),
             passed: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -315,15 +314,20 @@ impl Ceiling {
     /// How long a leader's append at the ceiling may still wait for `seal`:
     /// what is left of the budget for that seal.
     pub(super) fn left(&self, seal: u64) -> Duration {
-        self.spent.left(
-            seal,
-            Duration::from_nanos(self.wait.load(Ordering::Relaxed)),
-        )
+        let budget = Duration::from_nanos(self.wait.load(Ordering::Relaxed));
+        let mut spent = self.spent.lock();
+        if spent.0 != seal {
+            *spent = (seal, Duration::ZERO);
+        }
+        budget.saturating_sub(spent.1)
     }
 
     /// Charge `waited` to `seal`'s budget.
     pub(super) fn waited(&self, seal: u64, waited: Duration) {
-        self.spent.charge(seal, waited);
+        let mut spent = self.spent.lock();
+        if spent.0 == seal {
+            spent.1 += waited;
+        }
     }
 
     pub(super) fn set_hold(&self, hold: Duration) {
@@ -331,23 +335,15 @@ impl Ceiling {
     }
 
     /// A seal appends have written past the ceiling for that has not
-    /// settled, and what is left of the proposer's hold for it. Two
-    /// relaxed loads on the common path.
-    pub(super) fn overdue(&self) -> Option<(u64, Duration)> {
+    /// settled. Two atomic loads.
+    pub(super) fn overdue(&self) -> Option<u64> {
         let passed = self.passed.load(Ordering::Acquire);
-        if passed == u64::MAX || passed <= self.settled.load(Ordering::Acquire) {
-            return None;
-        }
-        let left = self.held.left(
-            passed,
-            Duration::from_nanos(self.hold.load(Ordering::Relaxed)),
-        );
-        (!left.is_zero()).then_some((passed, left))
+        (passed != u64::MAX && passed > self.settled.load(Ordering::Acquire)).then_some(passed)
     }
 
-    /// Charge `held` to the proposer's hold for `seal`.
-    pub(super) fn held(&self, seal: u64, held: Duration) {
-        self.held.charge(seal, held);
+    /// How long the proposer holds one drain for an overdue seal.
+    pub(super) fn hold(&self) -> Duration {
+        Duration::from_nanos(self.hold.load(Ordering::Relaxed))
     }
 
     /// The log's seals up to `seal` have settled.
@@ -377,28 +373,6 @@ impl Ceiling {
     }
 }
 
-/// Time spent waiting on one seal, against a budget per seal.
-#[derive(Default)]
-struct Spent(parking_lot::Mutex<(u64, Duration)>);
-
-impl Spent {
-    /// What is left of `budget` for `seal`. A new seal starts afresh.
-    fn left(&self, seal: u64, budget: Duration) -> Duration {
-        let mut spent = self.0.lock();
-        if spent.0 != seal {
-            *spent = (seal, Duration::ZERO);
-        }
-        budget.saturating_sub(spent.1)
-    }
-
-    fn charge(&self, seal: u64, waited: Duration) {
-        let mut spent = self.0.lock();
-        if spent.0 == seal {
-            spent.1 += waited;
-        }
-    }
-}
-
 impl FrameStore {
     /// Wait, before a leader proposes `bytes` more, while its log is ahead of
     /// the disk: far enough ahead that syncing would take a while. Each write then
@@ -407,16 +381,15 @@ impl FrameStore {
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
     ///
     /// Once its appends have written past a pending seal's ceiling, the
-    /// leader first holds new writes until that seal lands, for at most
-    /// [`SEAL_HOLD`] in all per seal.
+    /// leader first holds the write until that seal lands, for at most
+    /// [`SEAL_HOLD`].
     pub async fn admit(&self, bytes: u64) {
-        if let Some((seal, left)) = self.inner.ceiling.overdue() {
+        if let Some(seal) = self.inner.ceiling.overdue() {
             let began = tokio::time::Instant::now();
-            let _ = tokio::time::timeout(left, self.wait_settled(seal)).await;
-            let held = began.elapsed();
-            self.inner.ceiling.held(seal, held);
+            let hold = self.inner.ceiling.hold();
+            let _ = tokio::time::timeout(hold, self.wait_settled(seal)).await;
             metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS)
-                .record(held.as_secs_f64());
+                .record(began.elapsed().as_secs_f64());
         }
         if !self.paced() {
             return;
@@ -474,7 +447,7 @@ impl FrameStore {
         self.inner.ceiling.set_wait(wait);
     }
 
-    /// Set the most a leader's proposer holds writes for one overdue seal.
+    /// Set the most a leader's proposer holds one drain for an overdue seal.
     /// For tests, in this crate and outside.
     #[doc(hidden)]
     pub fn set_seal_hold_for_tests(&self, hold: Duration) {
