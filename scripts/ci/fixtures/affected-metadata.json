@@ -113,6 +113,26 @@
    ]
   },
   {
+   "dependencies": [],
+   "id": "felix-keys",
+   "manifest_path": "crates/server/felix-keys/Cargo.toml",
+   "name": "felix-keys",
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "src_path": "crates/server/felix-keys/src/lib.rs"
+    },
+    {
+     "kind": [
+      "test"
+     ],
+     "src_path": "crates/server/felix-keys/tests/suite1_vector.rs"
+    }
+   ]
+  },
+  {
    "dependencies": [
     {
      "name": "felix-common",
@@ -1288,6 +1308,7 @@
   "felix-mqtt-wire",
   "felix-common",
   "felix-authz",
+  "felix-keys",
   "felix-router",
   "felix-storage",
   "felix-broker",
