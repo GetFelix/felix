@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797349871266,
+  "lastUpdate": 1797461916262,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -110022,6 +110022,72 @@ window.BENCHMARK_DATA = {
             "range": "189.63",
             "unit": "us",
             "extra": "trials: 5\nmedian: 259.00\nmean: 342.60\nstdev: 189.63\ncv: 55.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5242ce47eb18584b7ae039986ebba176793cbbfc",
+          "message": "chore: version 0.9.0-preview.0 (#3877)\n\nMain is the 0.9 line now that 0.8 has its own branch (release/0.8). Moves every version field from 0.8.0-preview.4 to 0.9.0-preview.0, the same 32 files as #3805. Every changed line is a version number.",
+          "timestamp": "2026-12-16T14:42:07-08:00",
+          "tree_id": "450a8e49ee67ad54f10314b46cfc7a3222c739ea",
+          "url": "https://github.com/GetFelix/felix/commit/5242ce47eb18584b7ae039986ebba176793cbbfc"
+        },
+        "date": 1797461870368,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 148,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 148.00\nmean: 147.40\nstdev: 0.89\ncv: 0.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 209,
+            "range": "14.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 209.00\nmean: 217.40\nstdev: 14.36\ncv: 6.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 553,
+            "range": "1016.28",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 553.00\nmean: 1035.20\nstdev: 1016.28\ncv: 98.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 190,
+            "range": "10.18",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 190.00\nmean: 194.80\nstdev: 10.18\ncv: 5.23%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 383,
+            "range": "170.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 383.00\nmean: 459.00\nstdev: 170.21\ncv: 37.08%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 531,
+            "range": "542.37",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 531.00\nmean: 803.00\nstdev: 542.37\ncv: 67.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
