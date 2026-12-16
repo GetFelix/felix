@@ -3,7 +3,8 @@
 //! A frame decoder sees bytes from disk and, once Raft logs store frames,
 //! from replication peers. It must never panic, never allocate on an
 //! unverified length, and accept only bytes it would itself have written.
-//! A scan of a frame segment must keep only whole frames.
+//! A scan of a frame segment must keep only whole frames. A frame segment
+//! header, plaintext or sealed, and a sealed frame face the same bytes.
 
 #![no_main]
 
@@ -15,6 +16,8 @@ use felix_storage::segment::frame::scan::scan_frames;
 use felix_storage::segment::frame::{FRAME_SEGMENT_HEADER_LEN, decode_frame, encode_frame};
 
 fuzz_target!(|data: &[u8]| {
+    felix_storage::fuzzing::sealed_frame(data);
+
     // Property 1: a decoded frame re-encodes to exactly the bytes it used.
     if let Ok((frame, used)) = decode_frame(data) {
         assert!(used as usize <= data.len());

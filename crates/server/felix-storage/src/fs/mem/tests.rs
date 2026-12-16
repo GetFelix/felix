@@ -864,6 +864,7 @@ fn a_cut_reports_where_the_whole_frames_end() {
     use crate::segment::scan::TailRepair;
 
     let header = FrameSegmentHeader {
+        seal: None,
         base_offset: 0,
         first_index: Index::new(0),
         created_at_micros: 7,

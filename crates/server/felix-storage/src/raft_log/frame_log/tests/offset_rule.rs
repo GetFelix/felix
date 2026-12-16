@@ -161,6 +161,7 @@ fn a_segment_that_takes_the_rule_back_is_refused_at_open() {
     // The empty segment right after the marker, rewritten to say the
     // marker is not behind it.
     let header = FrameSegmentHeader {
+        seal: None,
         switched: false,
         base_offset: 4,
         first_index: Index::new(5),

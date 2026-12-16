@@ -107,3 +107,43 @@ pub fn raft_purged(dir: &std::path::Path, bytes: &[u8]) {
 pub fn raft_snapshot(dir: &std::path::Path, bytes: &[u8]) {
     crate::raft_log::fuzzing::snapshot(dir, bytes);
 }
+
+/// Read `bytes` as a frame segment header, and as a frame of a sealed
+/// segment at a position its first byte picks, under one fixed key. A header
+/// that decodes re-encodes to exactly the bytes it took. A sealed frame that
+/// opens re-encodes and seals to exactly its bytes, so nothing opens but
+/// what the key sealed there; with a key no input knows, the open must fail
+/// and must not panic.
+pub fn sealed_frame(bytes: &[u8]) {
+    use std::sync::OnceLock;
+
+    use crate::encryption::{Keyring, OpenKeyring, SALT_LEN, SegmentKey, SegmentSalt};
+    use crate::segment::frame::{
+        FrameSegmentHeader, decode_sealed_frame, encode_frame, seal_frame,
+    };
+
+    if let Ok(header) = FrameSegmentHeader::decode(bytes) {
+        let encoded = header.encode();
+        assert_eq!(encoded.as_slice(), &bytes[..encoded.len()]);
+    }
+
+    static KEY: OnceLock<SegmentKey> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+        let keys: OpenKeyring = Keyring::create(b"fuzz", tenant.public_key(), 0)
+            .expect("keyring")
+            .1;
+        let id = keys.newest().0;
+        SegmentKey::derive(&keys, id, 0, &SegmentSalt::from_bytes([0; SALT_LEN]))
+            .expect("segment key")
+    });
+    let position = u64::from(bytes.first().copied().unwrap_or(0));
+    if let Ok((frame, used)) = decode_sealed_frame(bytes, position, key) {
+        let mut again = Vec::new();
+        encode_frame(&mut again, &frame);
+        seal_frame(&mut again, 0, position, key).expect("reseal");
+        // Under one key and position sealing is deterministic, so the
+        // bytes must come back exactly.
+        assert_eq!(again.as_slice(), &bytes[..used as usize]);
+    }
+}

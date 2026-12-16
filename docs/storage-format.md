@@ -97,6 +97,7 @@ a segment, should be rejected on its first four bytes rather than misparsed.
     head                                     ← trim records' head entries, written at every rollover
     offload.manifest                         ← segments copied to the object store, once offload has run
     keys.idx                                 ← a cache shard's key index, once compaction has run
+    keyring                                  ← the shard's wrapped data keys, once encryption at rest is on
   acme_default_orders_0-0d3aed4b998d2798-0006411a0ccf2e40/
                                              ← the same shard of a stream with incarnation 0x6411a0ccf2e40
   .deleted/                                  ← directories of deleted streams, waiting to be removed
@@ -734,6 +735,34 @@ frame reader refuses a segment without it.
 The header is synced, with its directory entry, before any frame is
 written. Damage to it is always an error.
 
+### Sealed frame segment header (60 bytes)
+
+A sealed frame segment holds the same frames with their bodies encrypted
+(see [Sealed frames](#sealed-frames)). It is version 10 with flag bit 3
+(`SEALED_FLAG`) set as well as `FRAMES_FLAG`, so a build that reads only
+version 9 refuses it as `SegmentVersion` before it reads anything else.
+Plaintext segments stay version 9, byte for byte, so one log can hold both,
+older segments first. The design is in
+[`encryption-at-rest-design.md`](encryption-at-rest-design.md).
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
+| 4 | 2 | `version` | `10` |
+| 6 | 2 | `flags` | `10` (`FRAMES_FLAG` and `SEALED_FLAG`), or `14` with `SEGMENT_SWITCHED_FLAG`; any other value is rejected |
+| 8 | 8 | `base_offset` | as in version 9 |
+| 16 | 8 | `created_at_micros` | as in version 9 |
+| 24 | 8 | `first_index` | as in version 9 |
+| 32 | 4 | `data_key_id` | the [`keyring`](#keyring-a-shards-wrapped-data-keys) entry the segment's key derives from |
+| 36 | 2 | `suite` | `1`: AES-256-GCM under a key derived with HKDF-SHA-384; any other value is `SealSuite` |
+| 38 | 2 | `reserved` | `0`; any other value is `SealSuite` |
+| 40 | 16 | `salt` | random, one per segment |
+| 56 | 4 | `header_crc` | CRC-32 (IEEE) over bytes `0..56` |
+
+Version 9 with `SEALED_FLAG`, or version 10 without it, is `SegmentFlags`.
+A reader reads the version first and then the whole header the version
+names. The header is synced before any frame, as in version 9.
+
 ### Frame
 
 | Offset | Size | Field | Value |
@@ -834,6 +863,34 @@ kind allows. A frame for a stream other than 0 is refused, since its
 offsets would read as this stream's. From frame to frame the index rises by
 exactly one, the base offset never falls below the end of the frame before
 it (it may jump forward, as at a re-form), and the generation never falls.
+
+### Sealed frames
+
+In a sealed segment every frame keeps its plaintext header, and its body is
+replaced by the body's AES-256-GCM ciphertext followed by the 16-byte tag.
+The length word counts the tag, so a sealed frame is 16 bytes longer than
+the same frame in a plaintext segment, and the 64 MiB limit applies to the
+sealed length. Scans, indexes and recovery read headers only, so they
+need no key.
+
+- The key is `HKDF-SHA-384(DEK, salt = segment salt, info = "felix segment
+  key v1" ‖ keyring id ‖ data_key_id ‖ first_index)`, all integers big
+  endian, where `DEK` is the keyring entry the segment header names.
+- The nonce is the frame's byte position in the segment as a big-endian
+  `u64`, then four zero bytes. Each position holds one frame for the life
+  of the segment's key: a segment cut by recovery or truncation is never
+  appended to again, and the next frame goes into a new segment with a new
+  salt.
+- The associated data is the frame's header up to its `header_crc`: the
+  length word, index, generation, base offset, count, stream word and kind
+  tag. A frame whose header was changed, or that moved to another position
+  or segment, does not open.
+- `header_crc` and `checksum` are taken as in version 9, over the bytes on
+  disk, so the checksum covers the ciphertext and the tag. A frame is
+  checked against its checksum first, so damage reads as it does in a
+  plaintext segment, and recovery treats it the same way. A frame whose
+  checksum holds and whose body does not open is `BodyAuthentication`,
+  never repaired: it is either the wrong key or a deliberate change.
 
 ### Frame index
 
@@ -1252,7 +1309,8 @@ encode_record(offset = 7, timestamp = 9, trim payload = "hi", trim floor = 5):
 
 ## Versions
 
-This build reads segment version 9 only and index version 3 only.
+This build reads segment version 9 and, for sealed frame segments only,
+version 10. It reads index version 3 only.
 
 A segment of any other version is refused at open with
 `CorruptionKind::SegmentVersion`, naming the shard, the segment and the
@@ -2589,6 +2647,40 @@ A directory that also holds a `raft-copy` file is not opened this way. The
 open is refused and `poisoned` stays, and the copy root moves the directory
 aside and starts a new copy (`docs/per-shard-raft.md`, "A poisoned log"
 under "Group and member identity").
+
+## `keyring`: a shard's wrapped data keys
+
+One file in a shard directory, written once encryption at rest is on for
+the shard. It holds the shard's data keys, each wrapped to the tenant's
+hybrid key, so the file alone opens nothing:
+
+```text
+ 0   4  magic          u32  "FLKR"
+ 4   2  version        u16  1
+ 6   2  flags          u16  0
+ 8  16  id                  the keyring id, random, bound into every key it holds
+24  16  tenant_key_id       the tenant hybrid key the entries are wrapped to
+40   2  count          u16  1 to 1024 entries
+42      entries, oldest first:
+         0   4  id          u32  rising, never reused
+         4   8  created_ms  u64
+        12   2  wrapped_len u16
+        14      wrapped     a felix-keys wrapped key ("FLWK")
+ end-4   4  crc            u32  crc32 over everything before it
+```
+
+Each entry's wrap context is `"felix keyring key v1"`, the length of the
+shard's scope as a `u32` and the scope, the keyring id and the entry id, so
+an entry copied into another shard's keyring, or under another id, does not
+unwrap. New segments use the newest entry. An entry may be removed only
+once no segment names it, and the newest entry is never removed.
+
+Written to `keyring.tmp`, synced, renamed over `keyring` and the directory
+synced, so a crash leaves the old file or the new one. A file that does not
+decode, or that names another tenant key than the shard's, is refused and
+never rebuilt, since the segments cannot be read without it. The
+code is in
+[`encryption/keyring.rs`](../crates/server/felix-storage/src/encryption/keyring.rs).
 
 ## `storage-id`: the data directory's identity
 

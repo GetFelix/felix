@@ -45,6 +45,7 @@ pub(super) fn blank(index: u64, base_offset: Offset) -> Frame {
 
 pub(super) fn segment_header(first_index: u64, base_offset: Offset) -> FrameSegmentHeader {
     FrameSegmentHeader {
+        seal: None,
         switched: false,
         base_offset,
         first_index: Index::new(first_index),
@@ -425,6 +426,7 @@ fn a_frame_after_the_marker_keeps_its_bit_and_takes_only_its_records() {
 #[test]
 fn a_switched_segment_keeps_its_flag_and_an_unknown_one_is_refused() {
     let header = FrameSegmentHeader {
+        seal: None,
         switched: true,
         ..segment_header(5, 40)
     };
@@ -437,11 +439,333 @@ fn a_switched_segment_keeps_its_flag_and_an_unknown_one_is_refused() {
     let mut unknown = header;
     unknown.switched = false;
     let mut bytes = unknown.encode();
-    bytes[6..8].copy_from_slice(&(FRAMES_FLAG | 1 << 3).to_be_bytes());
+    bytes[6..8].copy_from_slice(&(FRAMES_FLAG | 1 << 4).to_be_bytes());
     let crc = crc32(&[&bytes[0..32]]);
     bytes[32..36].copy_from_slice(&crc.to_be_bytes());
     assert!(matches!(
         FrameSegmentHeader::decode(&bytes).expect_err("flag").kind,
         CorruptionKind::SegmentFlags { .. }
     ));
+}
+
+mod sealed {
+    use felix_keys::HybridPrivateKey;
+
+    use super::*;
+    use crate::encryption::{Keyring, OpenKeyring};
+
+    const SCOPE: &[u8] = b"cluster-a/tenant-1";
+
+    fn keyring() -> OpenKeyring {
+        let tenant = HybridPrivateKey::generate().unwrap();
+        Keyring::create(SCOPE, tenant.public_key(), 0).unwrap().1
+    }
+
+    fn seal_of(keys: &OpenKeyring, byte: u8) -> SegmentSeal {
+        SegmentSeal {
+            key_id: keys.newest().0,
+            salt: SegmentSalt::from_bytes([byte; SALT_LEN]),
+        }
+    }
+
+    fn key_for(keys: &OpenKeyring, seal: SegmentSeal, first: u64) -> SegmentKey {
+        SegmentKey::derive(keys, seal.key_id, first, &seal.salt).unwrap()
+    }
+
+    fn sealed_header(keys: &OpenKeyring) -> FrameSegmentHeader {
+        FrameSegmentHeader {
+            seal: Some(seal_of(keys, 9)),
+            ..segment_header(5, 40)
+        }
+    }
+
+    /// Encode `frame` at byte `position` of a segment and seal it.
+    fn sealed_frame(frame: &Frame, position: u64, key: &SegmentKey) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        encode_frame(&mut bytes, frame);
+        let len = seal_frame(&mut bytes, 0, position, key).expect("seal");
+        assert_eq!(len, bytes.len() as u64);
+        assert_eq!(len, frame.encoded_len() + SEAL_TAG_LEN);
+        bytes
+    }
+
+    fn rewrite_crc(bytes: &mut [u8], at: usize) {
+        let crc = crc32(&[&bytes[0..at]]);
+        bytes[at..at + 4].copy_from_slice(&crc.to_be_bytes());
+    }
+
+    #[test]
+    fn a_sealed_header_round_trips_and_takes_sixty_bytes() {
+        let keys = keyring();
+        let header = sealed_header(&keys);
+        let bytes = header.encode();
+        assert_eq!(bytes.len() as u64, SEALED_FRAME_SEGMENT_HEADER_LEN);
+        assert_eq!(header.encoded_len(), SEALED_FRAME_SEGMENT_HEADER_LEN);
+        assert_eq!(
+            u16::from_be_bytes([bytes[4], bytes[5]]),
+            SEALED_FORMAT_VERSION
+        );
+        assert_eq!(
+            u16::from_be_bytes([bytes[6], bytes[7]]),
+            FRAMES_FLAG | SEALED_FLAG
+        );
+        assert_eq!(FrameSegmentHeader::len_of(&bytes), Ok(60));
+        assert_eq!(FrameSegmentHeader::decode(&bytes), Ok(header));
+        let switched = FrameSegmentHeader {
+            switched: true,
+            ..header
+        };
+        assert_eq!(FrameSegmentHeader::decode(&switched.encode()), Ok(switched));
+    }
+
+    #[test]
+    fn a_plaintext_header_is_still_version_nine_byte_for_byte() {
+        let header = segment_header(5, 40);
+        let bytes = header.encode();
+        assert_eq!(bytes.len() as u64, FRAME_SEGMENT_HEADER_LEN);
+        assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), FORMAT_VERSION);
+        assert_eq!(FrameSegmentHeader::len_of(&bytes), Ok(36));
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&SEGMENT_MAGIC.to_be_bytes());
+        expected.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
+        expected.extend_from_slice(&FRAMES_FLAG.to_be_bytes());
+        expected.extend_from_slice(&40u64.to_be_bytes());
+        expected.extend_from_slice(&7u64.to_be_bytes());
+        expected.extend_from_slice(&5u64.to_be_bytes());
+        let crc = crc32(&[&expected]);
+        expected.extend_from_slice(&crc.to_be_bytes());
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn a_sealed_header_that_does_not_fit_its_version_is_refused() {
+        let keys = keyring();
+        let good = sealed_header(&keys).encode();
+        let refused = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = good.clone();
+            edit(&mut bytes);
+            FrameSegmentHeader::decode(&bytes)
+                .expect_err("refused")
+                .kind
+        };
+
+        // The sealed flag on a version 9 header.
+        let mut plain = segment_header(5, 40).encode();
+        plain[6..8].copy_from_slice(&(FRAMES_FLAG | SEALED_FLAG).to_be_bytes());
+        rewrite_crc(&mut plain, 32);
+        assert!(matches!(
+            FrameSegmentHeader::decode(&plain).expect_err("flag").kind,
+            CorruptionKind::SegmentFlags { .. }
+        ));
+        // Version 10 without the sealed flag.
+        assert!(matches!(
+            refused(&|b| {
+                b[6..8].copy_from_slice(&FRAMES_FLAG.to_be_bytes());
+                rewrite_crc(b, 56);
+            }),
+            CorruptionKind::SegmentFlags { .. }
+        ));
+        // A suite this build does not know, or reserved bytes set.
+        assert!(matches!(
+            refused(&|b| {
+                b[36..38].copy_from_slice(&2u16.to_be_bytes());
+                rewrite_crc(b, 56);
+            }),
+            CorruptionKind::SealSuite { found: 2, .. }
+        ));
+        assert!(matches!(
+            refused(&|b| {
+                b[39] = 1;
+                rewrite_crc(b, 56);
+            }),
+            CorruptionKind::SealSuite { reserved: 1, .. }
+        ));
+        // Any changed byte without a new checksum.
+        for at in 0..56 {
+            let mut bytes = good.clone();
+            bytes[at] ^= 0x10;
+            assert!(FrameSegmentHeader::decode(&bytes).is_err(), "flip at {at}");
+        }
+        // Every prefix.
+        for len in 0..good.len() {
+            assert!(
+                FrameSegmentHeader::decode(&good[..len]).is_err(),
+                "len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_kind_of_frame_opens_where_it_was_sealed() {
+        let keys = keyring();
+        let seal = seal_of(&keys, 3);
+        let key = key_for(&keys, seal, 5);
+        let opaque = |kind| Frame {
+            switched: false,
+            kind,
+            index: Index::new(9),
+            generation: 4,
+            base_offset: 30,
+            body: FrameBody::Opaque(Bytes::from_static(b"engine bytes")),
+        };
+        let frames = [
+            data(1, 10, 5),
+            Frame {
+                kind: FrameKind::Data {
+                    producer: Some(ProducerTag {
+                        producer_id: 77,
+                        first_sequence: 1 << 40,
+                    }),
+                },
+                ..data(2, 15, 3)
+            },
+            Frame {
+                kind: FrameKind::Commit,
+                ..data(3, 18, 1)
+            },
+            Frame {
+                body: FrameBody::Packed {
+                    records: vec![record(1), record(2), record(3)],
+                    bytes: pack_records(&[record(1), record(2), record(3)]),
+                },
+                ..data(4, 1, 0)
+            },
+            blank(5, 21),
+            opaque(FrameKind::Membership),
+            opaque(FrameKind::Trim { floor: 12 }),
+            Frame {
+                switched: true,
+                ..data(6, 40, 2)
+            },
+        ];
+        let mut position = SEALED_FRAME_SEGMENT_HEADER_LEN;
+        for frame in &frames {
+            let bytes = sealed_frame(frame, position, &key);
+            // The header stays readable without the key.
+            let header = decode_frame_header(&bytes).expect("header");
+            assert_eq!(header.index, frame.index);
+            assert_eq!(header.base_offset, frame.base_offset);
+            assert_eq!(header.total_len, bytes.len() as u64);
+            // And a plaintext read of the body does not decode.
+            let expected = decode_frame(&{
+                let mut plain = Vec::new();
+                encode_frame(&mut plain, frame);
+                plain
+            })
+            .expect("plain")
+            .0;
+            let (opened, used) = decode_sealed_frame(&bytes, position, &key).expect("open");
+            assert_eq!(opened, expected);
+            assert_eq!(used, bytes.len() as u64);
+            position += used;
+        }
+    }
+
+    #[test]
+    fn records_are_not_left_in_the_clear() {
+        let keys = keyring();
+        let key = key_for(&keys, seal_of(&keys, 3), 5);
+        let bytes = sealed_frame(&data(1, 10, 3), 60, &key);
+        let needle = b"payload-10";
+        assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+    }
+
+    #[test]
+    fn a_moved_or_changed_frame_does_not_open() {
+        let keys = keyring();
+        let seal = seal_of(&keys, 3);
+        let key = key_for(&keys, seal, 5);
+        let frame = data(1, 10, 3);
+        let good = sealed_frame(&frame, 60, &key);
+        let body_auth = |result: DecodeResult<(Frame, u64)>| {
+            matches!(
+                result.expect_err("refused").kind,
+                CorruptionKind::BodyAuthentication { .. }
+            )
+        };
+
+        assert!(body_auth(decode_sealed_frame(&good, 61, &key)));
+        // Another salt, or the same salt for another segment.
+        assert!(body_auth(decode_sealed_frame(
+            &good,
+            60,
+            &key_for(&keys, seal_of(&keys, 4), 5)
+        )));
+        assert!(body_auth(decode_sealed_frame(
+            &good,
+            60,
+            &key_for(&keys, seal, 6)
+        )));
+        // The index, generation or base offset changed, with both checksums
+        // taken again.
+        for at in [11, 19, 27] {
+            let mut bytes = good.clone();
+            bytes[at] ^= 1;
+            reseal(&mut bytes);
+            assert!(
+                body_auth(decode_sealed_frame(&bytes, 60, &key)),
+                "byte {at}"
+            );
+        }
+        // Any changed bit, with or without the checksums taken again, and
+        // any prefix.
+        for at in 0..good.len() {
+            for bit in [0, 7] {
+                let mut bytes = good.clone();
+                bytes[at] ^= 1 << bit;
+                assert!(decode_sealed_frame(&bytes, 60, &key).is_err(), "{at}:{bit}");
+                // Taking the checksums again puts a changed checksum back.
+                let checksums = FRAME_HEADER_LEN as usize - 8..FRAME_HEADER_LEN as usize;
+                if !checksums.contains(&at)
+                    && header_len_of(read_u32(&bytes, 0)).is_ok_and(|len| len == FRAME_HEADER_LEN)
+                {
+                    reseal(&mut bytes);
+                    assert!(
+                        decode_sealed_frame(&bytes, 60, &key).is_err(),
+                        "{at}:{bit} resealed"
+                    );
+                }
+            }
+        }
+        for len in 0..good.len() {
+            assert!(
+                decode_sealed_frame(&good[..len], 60, &key).is_err(),
+                "len {len}"
+            );
+        }
+        // A changed body byte with the checksums taken again.
+        let mut bytes = good.clone();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        reseal(&mut bytes);
+        assert!(body_auth(decode_sealed_frame(&bytes, 60, &key)));
+        // Without a new checksum the frame fails its checksum first, as any
+        // damaged frame does.
+        let mut bytes = good.clone();
+        bytes[last] ^= 1;
+        assert!(matches!(
+            decode_sealed_frame(&bytes, 60, &key).expect_err("sum").kind,
+            CorruptionKind::FrameChecksum { .. }
+        ));
+    }
+
+    #[test]
+    fn a_frame_too_large_to_seal_is_refused_before_anything_changes() {
+        let keys = keyring();
+        let key = key_for(&keys, seal_of(&keys, 3), 5);
+        let body = vec![0u8; MAX_FRAME_BYTES as usize - 40 - 8];
+        let frame = Frame {
+            switched: false,
+            kind: FrameKind::Membership,
+            index: Index::new(9),
+            generation: 4,
+            base_offset: 30,
+            body: FrameBody::Opaque(Bytes::from(body)),
+        };
+        let mut bytes = Vec::new();
+        encode_frame(&mut bytes, &frame);
+        let before = bytes.clone();
+        assert!(seal_frame(&mut bytes, 0, 60, &key).is_err());
+        assert_eq!(bytes, before);
+    }
 }

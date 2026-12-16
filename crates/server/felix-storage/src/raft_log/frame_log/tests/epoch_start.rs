@@ -232,6 +232,7 @@ fn an_entry_inside_a_segment_off_its_derived_base_fails_the_open() {
     // Written past the log's own checks: the segment format allows a frame
     // past its predecessor's end, and only the Raft log refuses it.
     let header = FrameSegmentHeader {
+        seal: None,
         switched: false,
         base_offset: 1,
         first_index: Index::new(1),

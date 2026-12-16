@@ -239,6 +239,12 @@ pub enum CorruptionKind {
         detail: &'static str,
         found: u64,
     },
+    /// A sealed segment header names a cipher suite this build does not
+    /// know, or sets its reserved bytes.
+    SealSuite {
+        found: u16,
+        reserved: u16,
+    },
     /// A shard's `keyring`, or a file sealed under it, is not the shape this
     /// build writes. Never rebuilt: the keys it held cannot be.
     Keyring {
@@ -380,6 +386,10 @@ impl fmt::Display for CorruptionKind {
             CorruptionKind::CounterRecord { detail, found } => {
                 write!(f, "counter record {detail} ({found})")
             }
+            CorruptionKind::SealSuite { found, reserved } => write!(
+                f,
+                "sealed segment names cipher suite {found} with reserved bytes {reserved:#06x}; this build reads suite 1 with them zero"
+            ),
             CorruptionKind::Keyring { detail } => write!(f, "keyring {detail}"),
             CorruptionKind::BodyAuthentication { len } => write!(
                 f,
