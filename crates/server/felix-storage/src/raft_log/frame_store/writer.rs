@@ -23,6 +23,15 @@ use crate::{StorageError, metrics_names};
 /// it once rather than on every append. A follower does not wait at all.
 pub(super) const APPEND_WAIT: Duration = Duration::from_millis(100);
 
+/// The most a leader's proposer holds new writes, in all, for one seal its
+/// appends have written past the ceiling for. Writes that go on while the
+/// disk is that far behind only make the seal's flush longer: on a slow
+/// disk it never finished, the kernel throttled every write instead, and
+/// those stalls landed on the Raft core. Held here, off the core, the disk
+/// catches up and heartbeats carry on. Kept well under a publish's quorum
+/// timeout.
+pub(super) const SEAL_HOLD: Duration = Duration::from_secs(2);
+
 /// The longest one sleep of a paced write. The wait is rechecked after
 /// each, so a rate sample far too low cannot hold a write once a sync has
 /// caught the log up.
@@ -83,6 +92,26 @@ pub(super) struct Pacing {
     /// [`FrameLog::overshoot_bytes`] as of the last append, so admission
     /// takes no lock on the log.
     overshoot: AtomicU64,
+    /// The sync now running, for [`Self::seal_eta`].
+    running: parking_lot::Mutex<Option<RunningSync>>,
+}
+
+/// A sync in progress: when it began, the bytes written as of its point,
+/// and whether it finishes a seal.
+#[derive(Clone, Copy)]
+struct RunningSync {
+    began: std::time::Instant,
+    target: u64,
+    seal: bool,
+}
+
+/// Clears [`Pacing::running`] when the sync it was made for returns.
+pub(super) struct SyncRunning<'a>(&'a Pacing);
+
+impl Drop for SyncRunning<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock() = None;
+    }
 }
 
 impl Pacing {
@@ -95,6 +124,7 @@ impl Pacing {
             admit_at: parking_lot::Mutex::new(None),
             fixed_backlog: AtomicU64::new(0),
             overshoot: AtomicU64::new(overshoot),
+            running: parking_lot::Mutex::new(None),
         }
     }
 
@@ -133,6 +163,35 @@ impl Pacing {
             let during = self.written().saturating_sub(began_at);
             self.behind.store(during >= covered, Ordering::Relaxed);
         }
+    }
+
+    /// Note a sync starting at `target` bytes written, until the guard drops.
+    pub(super) fn sync_began(&self, target: u64, seal: bool) -> SyncRunning<'_> {
+        *self.running.lock() = Some(RunningSync {
+            began: std::time::Instant::now(),
+            target,
+            seal,
+        });
+        SyncRunning(self)
+    }
+
+    /// About how long until a pending seal settles, with `durable` bytes
+    /// synced: the bytes its flush still has to sync at the measured rate,
+    /// less what the running sync has done. When the running sync is not
+    /// the seal's, the seal's flush waits its turn and then syncs about
+    /// everything written. `None` until a rate is measured.
+    pub(super) fn seal_eta(&self, durable: u64) -> Option<Duration> {
+        let rate = self.rate();
+        if rate <= 0.0 {
+            return None;
+        }
+        let (target, done) = match *self.running.lock() {
+            Some(sync) if sync.seal => (sync.target, sync.began.elapsed()),
+            Some(sync) => (self.written(), sync.began.elapsed()),
+            None => (self.written(), Duration::ZERO),
+        };
+        let owed = target.saturating_sub(durable) as f64 / rate;
+        Some(Duration::from_secs_f64(owed).saturating_sub(done))
     }
 
     fn fold_rate(&self, sample: f64) {
@@ -209,7 +268,13 @@ pub(super) struct Ceiling {
     wait: AtomicU64,
     /// The seal a leader's appends last waited on at the ceiling, and how
     /// long they have waited on it in all.
-    spent: parking_lot::Mutex<(u64, Duration)>,
+    spent: Spent,
+    /// [`SEAL_HOLD`], which a test may change (nanoseconds).
+    hold: AtomicU64,
+    /// The seal a leader's proposer last held writes for, and how long.
+    held: Spent,
+    /// The log's settled seal, as [`FrameLog::settled`] last said.
+    settled: AtomicU64,
     /// The pending seal an append has written past the ceiling for, or
     /// `u64::MAX`. Later appends go past it inline until that seal settles:
     /// stopping each at the ceiling cost every one a flush request and a
@@ -225,7 +290,10 @@ impl Ceiling {
         Self {
             leading: AtomicBool::new(true),
             wait: AtomicU64::new(APPEND_WAIT.as_nanos() as u64),
-            spent: parking_lot::Mutex::new((0, Duration::ZERO)),
+            spent: Spent::default(),
+            hold: AtomicU64::new(SEAL_HOLD.as_nanos() as u64),
+            held: Spent::default(),
+            settled: AtomicU64::new(0),
             passed: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             stops: AtomicU64::new(0),
@@ -247,20 +315,44 @@ impl Ceiling {
     /// How long a leader's append at the ceiling may still wait for `seal`:
     /// what is left of the budget for that seal.
     pub(super) fn left(&self, seal: u64) -> Duration {
-        let budget = Duration::from_nanos(self.wait.load(Ordering::Relaxed));
-        let mut spent = self.spent.lock();
-        if spent.0 != seal {
-            *spent = (seal, Duration::ZERO);
-        }
-        budget.saturating_sub(spent.1)
+        self.spent.left(
+            seal,
+            Duration::from_nanos(self.wait.load(Ordering::Relaxed)),
+        )
     }
 
     /// Charge `waited` to `seal`'s budget.
     pub(super) fn waited(&self, seal: u64, waited: Duration) {
-        let mut spent = self.spent.lock();
-        if spent.0 == seal {
-            spent.1 += waited;
+        self.spent.charge(seal, waited);
+    }
+
+    pub(super) fn set_hold(&self, hold: Duration) {
+        self.hold.store(hold.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// A seal appends have written past the ceiling for that has not
+    /// settled, and what is left of the proposer's hold for it. Two
+    /// relaxed loads on the common path.
+    pub(super) fn overdue(&self) -> Option<(u64, Duration)> {
+        let passed = self.passed.load(Ordering::Acquire);
+        if passed == u64::MAX || passed <= self.settled.load(Ordering::Acquire) {
+            return None;
         }
+        let left = self.held.left(
+            passed,
+            Duration::from_nanos(self.hold.load(Ordering::Relaxed)),
+        );
+        (!left.is_zero()).then_some((passed, left))
+    }
+
+    /// Charge `held` to the proposer's hold for `seal`.
+    pub(super) fn held(&self, seal: u64, held: Duration) {
+        self.held.charge(seal, held);
+    }
+
+    /// The log's seals up to `seal` have settled.
+    pub(super) fn settled(&self, seal: u64) {
+        self.settled.fetch_max(seal, Ordering::AcqRel);
     }
 
     /// Whether appends go past the ceiling for `sealing`, the log's pending
@@ -285,13 +377,47 @@ impl Ceiling {
     }
 }
 
+/// Time spent waiting on one seal, against a budget per seal.
+#[derive(Default)]
+struct Spent(parking_lot::Mutex<(u64, Duration)>);
+
+impl Spent {
+    /// What is left of `budget` for `seal`. A new seal starts afresh.
+    fn left(&self, seal: u64, budget: Duration) -> Duration {
+        let mut spent = self.0.lock();
+        if spent.0 != seal {
+            *spent = (seal, Duration::ZERO);
+        }
+        budget.saturating_sub(spent.1)
+    }
+
+    fn charge(&self, seal: u64, waited: Duration) {
+        let mut spent = self.0.lock();
+        if spent.0 == seal {
+            spent.1 += waited;
+        }
+    }
+}
+
 impl FrameStore {
     /// Wait, before a leader proposes `bytes` more, while its log is ahead of
     /// the disk: far enough ahead that syncing would take a while. Each write then
     /// waits its share, `bytes` over the rate syncs measured, so writes go
     /// at the disk's pace and each pays a little instead of a few paying a
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
+    ///
+    /// Once its appends have written past a pending seal's ceiling, the
+    /// leader first holds new writes until that seal lands, for at most
+    /// [`SEAL_HOLD`] in all per seal.
     pub async fn admit(&self, bytes: u64) {
+        if let Some((seal, left)) = self.inner.ceiling.overdue() {
+            let began = tokio::time::Instant::now();
+            let _ = tokio::time::timeout(left, self.wait_settled(seal)).await;
+            let held = began.elapsed();
+            self.inner.ceiling.held(seal, held);
+            metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS)
+                .record(held.as_secs_f64());
+        }
         if !self.paced() {
             return;
         }
@@ -319,12 +445,14 @@ impl FrameStore {
             .record(began.elapsed().as_secs_f64());
     }
 
-    /// Whether [`Self::admit`] would pace a write now: the log is far enough
-    /// ahead of its disk. A few relaxed loads and no lock, for a caller to
-    /// skip [`Self::admit`] on the common path.
+    /// Whether [`Self::admit`] would hold or pace a write now: a seal is
+    /// overdue, or the log is far enough ahead of its disk. A few relaxed
+    /// loads and no lock, for a caller to skip [`Self::admit`] on the
+    /// common path.
     pub fn paced(&self) -> bool {
         let inner = &self.inner;
-        inner.pacing.paced(inner.durable.bytes()) && inner.pacing.rate() > 0.0
+        inner.ceiling.overdue().is_some()
+            || (inner.pacing.paced(inner.durable.bytes()) && inner.pacing.rate() > 0.0)
     }
 
     /// Say whether this log's member leads its group. Only a leader's
@@ -344,6 +472,13 @@ impl FrameStore {
     #[doc(hidden)]
     pub fn set_ceiling_wait_for_tests(&self, wait: Duration) {
         self.inner.ceiling.set_wait(wait);
+    }
+
+    /// Set the most a leader's proposer holds writes for one overdue seal.
+    /// For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub fn set_seal_hold_for_tests(&self, hold: Duration) {
+        self.inner.ceiling.set_hold(hold);
     }
 
     /// Fix the sync rate and the backlog at which [`Self::admit`] paces.
@@ -398,12 +533,19 @@ impl FrameStore {
                     // At the ceiling. The core awaits this append, so only a
                     // leader waits, as a backstop to its pacing, and only
                     // for what is left of the seal's budget; a follower
-                    // writes on at once. The wait holds no lock and no
-                    // blocking worker: the flush that settles the seal needs
-                    // both. A seal still pending lets the segment grow.
+                    // writes on at once. A seal the disk cannot finish in
+                    // that time is not waited for either: the wait would
+                    // stall every in-flight ack and the segment grows anyway.
+                    // The wait holds no lock and no blocking worker: the
+                    // flush that settles the seal needs both.
                     self.request_flush();
                     let left = self.inner.ceiling.left(seal);
-                    let settled = if self.inner.ceiling.is_leading() && !left.is_zero() {
+                    let in_time = self
+                        .inner
+                        .pacing
+                        .seal_eta(self.inner.durable.bytes())
+                        .is_none_or(|eta| eta <= left);
+                    let settled = if self.inner.ceiling.is_leading() && !left.is_zero() && in_time {
                         let began = tokio::time::Instant::now();
                         let settled = tokio::time::timeout(left, self.wait_settled(seal))
                             .await

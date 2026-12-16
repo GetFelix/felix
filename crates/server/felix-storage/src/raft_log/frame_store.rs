@@ -1433,6 +1433,7 @@ impl Inner {
         self.positions
             .moved(log.oldest_index(), log.offset_runs(), log.oldest_offset());
         let settled = log.settled();
+        self.ceiling.settled(settled);
         self.sealed.send_if_modified(|at| {
             let raised = settled > *at;
             *at = (*at).max(settled);
@@ -1473,6 +1474,7 @@ impl Inner {
                 self.pacing.written(),
             )
         };
+        let _running = self.pacing.sync_began(bytes, point.seal().is_some());
         #[cfg(test)]
         self.gates.hold_fsync();
         let started = std::time::Instant::now();
