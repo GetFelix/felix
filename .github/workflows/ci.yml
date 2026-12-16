@@ -1,8 +1,10 @@
 name: CI
 
 on:
+  # A release branch (release/0.8) is checked like main: fixes land there
+  # until the tag, and the release is built from its tip.
   push:
-    branches: ["main"]
+    branches: ["main", "release/**"]
   # No path filter here: the changes job skips the work for docs alone, so the
   # run still reports `CI ok`. The TLA+ specs under docs/formal count as code.
   # ready_for_review: heavy jobs skip a draft PR (see `changes`), so marking it
@@ -26,12 +28,13 @@ on:
         default: ""
 
 concurrency:
-  # A manual model-check run stands alone. Main pushes share one group with
-  # cancel-in-progress off: the running commit finishes, only the newest queued
-  # one runs next, and the older queued ones are dropped (#906). The newest
-  # commit validates everything beneath it; a red tip is bisected by reverting.
+  # A manual model-check run stands alone. Pushes to main or a release branch
+  # share one group per branch with cancel-in-progress off: the running commit
+  # finishes, only the newest queued one runs next, and the older queued ones
+  # are dropped (#906). The newest commit validates everything beneath it; a
+  # red tip is bisected by reverting.
   group: ci-${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}', github.ref, github.run_id) || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 permissions:
   contents: read
@@ -1299,11 +1302,12 @@ jobs:
     needs: [changes, formal-plan]
     if: needs.formal-plan.outputs.count != '0'
     name: TLA+ model (${{ matrix.shard }}/${{ needs.formal-plan.outputs.count }})
-    # Only main's full set is heavy (a shard can run for hours). One run per
-    # shard at a time on main; a newer pending one replaces an older one.
-    # Pull requests and manual runs get a group of their own.
+    # Only a pushed branch's full set is heavy (a shard can run for hours). One
+    # run per shard at a time on each of main and a release branch; a newer
+    # pending one replaces an older one. Pull requests and manual runs get a
+    # group of their own.
     concurrency:
-      group: ${{ github.event_name == 'push' && format('tla-heavy-main-{0}', matrix.shard) || format('tla-{0}-{1}', github.run_id, matrix.shard) }}
+      group: ${{ github.event_name == 'push' && format('tla-heavy-{0}-{1}', github.ref_name, matrix.shard) || format('tla-{0}-{1}', github.run_id, matrix.shard) }}
       cancel-in-progress: false
     # TLC runs a worker per core.
     runs-on: ${{ github.event_name != 'pull_request' && vars.FELIX_SELF_HOSTED_RUNNERS != 'false' && fromJSON('["self-hosted","felix-azure"]') || vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
@@ -1486,9 +1490,9 @@ jobs:
       - env:
           NEEDS: ${{ toJSON(needs) }}
           DRAFT: ${{ github.event.pull_request.draft }}
-          ON_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          ON_MAIN: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
         run: |
-          # Main's superseded TLA+ shards are cancelled by design (see formal), so only there a cancelled formal is fine.
+          # A pushed branch's superseded TLA+ shards are cancelled by design (see formal), so only there a cancelled formal is fine.
           RESULTS=$(jq -c --arg main "$ON_MAIN" '[to_entries[] | select(.key != "formal" or $main != "true" or .value.result != "cancelled") | .value.result]' <<< "$NEEDS")
           echo "$RESULTS"
           # A draft skips the heavy jobs, so a pass here would sit on the SHA
