@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797461922016,
+  "lastUpdate": 1797463726491,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86684,6 +86684,58 @@ window.BENCHMARK_DATA = {
             "range": "7459.03",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 842093.07\nmean: 840909.79\nstdev: 7459.03\ncv: 0.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1a10ed6e55c52b535d16db4fb1978dfc305c7034",
+          "message": "ci: check release branches like main (#3875)\n\n0.8 fixes now land on release/0.8 while main moves to 0.9, so a push to a\nrelease branch runs CI and coverage the way a push to main does: one queue\nper branch that never cancels the running commit, its own TLA+ shard\ngroups, and the same allowance for superseded formal shards. Only main\npublishes the coverage badge.\n\nThe release gate doc says where the 0.8.0 gate is dispatched.",
+          "timestamp": "2026-12-16T14:42:33-08:00",
+          "tree_id": "5316acc863c5462beeaf8deaf99a34ce768d3b2e",
+          "url": "https://github.com/GetFelix/felix/commit/1a10ed6e55c52b535d16db4fb1978dfc305c7034"
+        },
+        "date": 1797463725494,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 366923.19,
+            "range": "17413.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 366923.19\nmean: 364124.86\nstdev: 17413.69\ncv: 4.78%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 366923.19,
+            "range": "17413.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 366923.19\nmean: 364124.86\nstdev: 17413.69\ncv: 4.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84452.22,
+            "range": "5230.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84452.22\nmean: 82195.96\nstdev: 5230.91\ncv: 6.36%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 844522.23,
+            "range": "52309.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 844522.23\nmean: 821959.57\nstdev: 52309.06\ncv: 6.36%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
