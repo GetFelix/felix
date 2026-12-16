@@ -42,6 +42,10 @@ metrics = { workspace = true }
 parking_lot = { workspace = true }
 object_store = { workspace = true }
 openraft = { workspace = true, optional = true }
+# Encryption at rest: the hybrid key wrap, and AES-GCM and HKDF for bodies.
+felix-keys = { path = "../felix-keys" }
+aws-lc-rs = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

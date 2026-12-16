@@ -35,6 +35,8 @@
 //!   left half done. `incarnation` picks which incarnation of a stream a store
 //!   opens, retires a deleted one's directories, and measures the shard
 //!   directories a Raft rotation kept aside.
+//! - [`encryption`]: a shard's `keyring` of data keys and the keys segment
+//!   bodies and whole files are sealed under, for encryption at rest.
 //! - [`storage_identity`]: the random id a data directory keeps, so peers can
 //!   tell a restarted disk from a wiped one. [`run_state`] gives it a new one
 //!   when a crash may have lost what it acknowledged. [`controlplane_view`]
@@ -65,6 +67,7 @@ mod compaction;
 pub mod controlplane_view;
 pub mod counter_log;
 pub mod disk_log;
+pub mod encryption;
 mod error;
 #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
 pub mod fault;

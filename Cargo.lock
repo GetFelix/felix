@@ -1353,10 +1353,12 @@ name = "felix-storage"
 version = "0.8.0-preview.4"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "crc",
  "crc32fast",
  "felix-common",
+ "felix-keys",
  "felix-storage",
  "futures-util",
  "io-uring",
@@ -1371,6 +1373,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
