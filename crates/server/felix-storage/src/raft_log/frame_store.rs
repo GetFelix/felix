@@ -109,7 +109,7 @@ impl ReadStep {
 }
 
 /// How a [`FrameStore`] lays out and syncs its log.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FrameStoreConfig {
     pub frames: FrameLogConfig,
     pub fsync_mode: FsyncMode,
@@ -125,6 +125,7 @@ impl From<&LogConfig> for FrameStoreConfig {
                 index_spacing_bytes: config.index_spacing_bytes,
                 preallocate: config.preallocate_segments,
                 repair_checksum_tail: config.repair_checksum_tail,
+                keys: None,
             },
             fsync_mode: config.fsync_mode,
         }
@@ -329,8 +330,15 @@ impl FrameStore {
         // segments below the purged id nor restarts past it: the Raft log
         // above decides that on its next purge or append, as it does over
         // a record log (see `removal.rs`).
-        let mut log =
-            FrameLog::open_with_gaps(dir, label, config.frames, start, switched, None, &epochs)?;
+        let mut log = FrameLog::open_with_gaps(
+            dir,
+            label,
+            config.frames.clone(),
+            start,
+            switched,
+            None,
+            &epochs,
+        )?;
         if let Some(purged) = purged {
             log.hide_through(purged);
         }
@@ -341,6 +349,7 @@ impl FrameStore {
         let (producers, head) = tables_of(dir, &log)?;
         let tail = log.next_index();
         let overshoot = log.overshoot_bytes();
+        let fsync_mode = config.fsync_mode;
         let inner = Arc::new(Inner {
             label: label.to_owned(),
             dir: dir.to_path_buf(),
@@ -361,7 +370,7 @@ impl FrameStore {
             extension_due: AtomicBool::new(false),
             records_written: AtomicU64::new(0),
             records_flushed: AtomicU64::new(0),
-            pacing: Pacing::new(config.fsync_mode, overshoot),
+            pacing: Pacing::new(fsync_mode, overshoot),
             ceiling: Ceiling::new(),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
@@ -390,7 +399,7 @@ impl FrameStore {
             fail_seal_sync: AtomicBool::new(false),
         });
         build_spare(&inner);
-        if let FsyncMode::Periodic { interval } = config.fsync_mode
+        if let FsyncMode::Periodic { interval } = inner.config.fsync_mode
             && !sync_every(Arc::downgrade(&inner), interval)
         {
             return Err(StorageError::Unsupported(
@@ -961,7 +970,7 @@ impl FrameStore {
 
     /// The settings this log was opened with.
     pub fn config(&self) -> FrameStoreConfig {
-        self.inner.config
+        self.inner.config.clone()
     }
 
     /// The first index of every segment on disk, oldest first.

@@ -96,6 +96,18 @@ impl SegmentKey {
             .expect("AES-GCM seals any body a segment holds");
     }
 
+    /// [`Self::seal`] of a body already in place, for a caller that has
+    /// room after it: encrypts `body` and returns the tag to put after it.
+    pub fn seal_in_place(&self, position: u64, header: &[u8], body: &mut [u8]) -> [u8; TAG_LEN] {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(position_nonce(position), Aad::from(header), body)
+            .expect("AES-GCM seals any body a segment holds");
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
+
     /// Open a body sealed at `position` under `header`, in place. Returns the
     /// plaintext, which is `sealed` without its tag.
     pub fn open<'a>(

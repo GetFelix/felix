@@ -119,7 +119,7 @@ pub fn sealed_frame(bytes: &[u8]) {
 
     use crate::encryption::{Keyring, OpenKeyring, SALT_LEN, SegmentKey, SegmentSalt};
     use crate::segment::frame::{
-        FrameSegmentHeader, decode_sealed_frame, encode_frame, seal_frame,
+        FrameSegmentHeader, decode_sealed_frame, encode_frame, encode_sealed_frame, seal_frame,
     };
 
     if let Ok(header) = FrameSegmentHeader::decode(bytes) {
@@ -145,5 +145,8 @@ pub fn sealed_frame(bytes: &[u8]) {
         // Under one key and position sealing is deterministic, so the
         // bytes must come back exactly.
         assert_eq!(again.as_slice(), &bytes[..used as usize]);
+        let mut once = Vec::new();
+        encode_sealed_frame(&mut once, &frame, position, key).expect("seal");
+        assert_eq!(once, again);
     }
 }

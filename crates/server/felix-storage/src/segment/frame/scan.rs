@@ -14,8 +14,9 @@ use crate::log::{Index, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::{
-    FRAME_HEADER_LEN, FRAME_LEN_MASK, FRAME_SEGMENT_HEADER_LEN, FrameHeader, FrameSegmentHeader,
-    decode_frame_after, decode_frame_header, header_len_of,
+    FRAME_HEADER_LEN, FRAME_LEN_MASK, FrameHeader, FrameSegmentHeader,
+    SEALED_FRAME_SEGMENT_HEADER_LEN, decode_frame_after, decode_frame_header, header_len_of,
+    verify_sealed_frame,
 };
 use crate::segment::scan::{TailRepair, TornTail, is_zero_filled_tail};
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -79,15 +80,20 @@ pub fn scan_frames(
         )
     };
     // The header is synced with the segment's creation, before any frame.
-    // Damage to it is never a torn tail.
-    let header = FrameSegmentHeader::decode(cursor.slice_at(0, FRAME_SEGMENT_HEADER_LEN as usize)?)
-        .map_err(|err| fail(err, 0))?;
+    // Damage to it is never a torn tail. Its version says how long it is.
+    let header =
+        FrameSegmentHeader::decode(cursor.slice_at(0, SEALED_FRAME_SEGMENT_HEADER_LEN as usize)?)
+            .map_err(|err| fail(err, 0))?;
+    // A sealed segment's bodies need its key to open. The checksum covers the
+    // bytes on disk, so whether a frame is whole is decided without it, and
+    // what a body holds is checked when it is read.
+    let sealed = header.seal.is_some();
 
     let mut scan = FrameScan {
         header,
         next_index: header.first_index,
         next_offset: header.base_offset,
-        valid_bytes: FRAME_SEGMENT_HEADER_LEN,
+        valid_bytes: header.encoded_len(),
         frame_count: 0,
         index: FrameIndex::new(&header),
         torn_tail: None,
@@ -148,7 +154,12 @@ pub fn scan_frames(
             let available = bytes.len();
             return Ok(scan.torn(file_len, truncated(total, available)));
         }
-        if let Err(err) = decode_frame_after(frame, bytes) {
+        let verified = if sealed {
+            verify_sealed_frame(&frame, bytes).map(drop)
+        } else {
+            decode_frame_after(frame, bytes).map(drop)
+        };
+        if let Err(err) = verified {
             return damaged(err, Some(total), scan);
         }
         if frame.index != scan.next_index {

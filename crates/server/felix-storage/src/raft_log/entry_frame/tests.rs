@@ -202,7 +202,7 @@ fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
         );
         let (mut want, mut got) = (Vec::new(), Vec::new());
         encode_frame(&mut want, &built);
-        borrowed.encode(&mut got);
+        borrowed.encode(&mut got, None);
         assert_eq!(got, want, "{mark:?} bare {bare}");
     }
 }
@@ -255,7 +255,7 @@ fn a_batch_entry_is_one_data_frame_of_its_records() {
         assert_eq!(built.kind, FrameKind::Data { producer });
         let (mut want, mut got) = (Vec::new(), Vec::new());
         encode_frame(&mut want, &built);
-        borrowed.encode(&mut got);
+        borrowed.encode(&mut got, None);
         assert_eq!(got, want, "sequenced {sequenced}");
 
         let back = record_from_frame(built.clone()).expect("record");

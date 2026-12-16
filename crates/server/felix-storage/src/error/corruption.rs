@@ -239,6 +239,12 @@ pub enum CorruptionKind {
         detail: &'static str,
         found: u64,
     },
+    /// A sealed segment names a data key this open cannot use: the shard has
+    /// no keyring open, or its keyring does not hold the key.
+    SegmentKey {
+        key_id: u32,
+        detail: &'static str,
+    },
     /// A sealed segment header names a cipher suite this build does not
     /// know, or sets its reserved bytes.
     SealSuite {
@@ -385,6 +391,9 @@ impl fmt::Display for CorruptionKind {
             }
             CorruptionKind::CounterRecord { detail, found } => {
                 write!(f, "counter record {detail} ({found})")
+            }
+            CorruptionKind::SegmentKey { key_id, detail } => {
+                write!(f, "sealed segment names data key {key_id}: {detail}")
             }
             CorruptionKind::SealSuite { found, reserved } => write!(
                 f,

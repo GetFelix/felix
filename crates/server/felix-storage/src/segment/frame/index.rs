@@ -14,7 +14,7 @@ use crate::Result;
 use crate::fs::{File, OpenOptions};
 use crate::log::{Index, Offset};
 use crate::segment::format::{FORMAT_VERSION, INDEX_HEADER_LEN, INDEX_MAGIC};
-use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAMES_FLAG, FrameSegmentHeader};
+use crate::segment::frame::{FRAMES_FLAG, FrameSegmentHeader};
 
 /// Bytes in one entry of a frame index.
 pub const FRAME_INDEX_ENTRY_LEN: u64 = 24;
@@ -56,6 +56,8 @@ impl FrameIndexEntry {
 pub struct FrameIndex {
     base_offset: Offset,
     first_index: Index,
+    /// Where the segment's first frame starts: no entry points below it.
+    header_len: u64,
     entries: Vec<FrameIndexEntry>,
 }
 
@@ -64,6 +66,7 @@ impl FrameIndex {
         Self {
             base_offset: segment.base_offset,
             first_index: segment.first_index,
+            header_len: segment.encoded_len(),
             entries: Vec::new(),
         }
     }
@@ -113,7 +116,7 @@ impl FrameIndex {
     /// like any other, and a bad entry must not send a read somewhere that
     /// is not a frame boundary.
     pub fn push(&mut self, entry: FrameIndexEntry) {
-        if entry.position < FRAME_SEGMENT_HEADER_LEN
+        if entry.position < self.header_len
             || entry.index < self.first_index
             || entry.base_offset < self.base_offset
         {
