@@ -722,7 +722,8 @@ fn a_leader_waits_at_the_ceiling_once_per_seal() {
 /// holds new writes instead (below).
 #[test]
 fn a_leader_append_at_the_ceiling_writes_on_at_once() {
-    let (waited, _) = at_the_ceiling("ceiling-leader", true, None);
+    // The test stores wait 10 s at the ceiling; zero is a log's default.
+    let (waited, _) = at_the_ceiling("ceiling-leader", true, Some(Duration::ZERO));
     assert!(
         waited < Duration::from_millis(50),
         "a leader's append waited {waited:?} on a pending seal"
@@ -746,6 +747,7 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
         let sim = Sim::new("seal-hold", 0);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
+        store.set_ceiling_wait_for_tests(Duration::ZERO);
         store.set_seal_hold_for_tests(BOUND);
         let _release = Releasing(store.clone());
         let written = history(0..80);
@@ -793,7 +795,7 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
 
 /// Roll with the seal's sync held, append past the ceiling twice on a log
 /// that leads (or not) and waits at most `budget` per seal, and return how
-/// long each append took. `budget` replaces the default wait. Checks they
+/// long each append took. `budget` replaces the test stores' wait. Checks they
 /// synced nothing and rolled no second time, that only the first stopped at
 /// the ceiling, and that the log reads back whole once the seal lands.
 fn at_the_ceiling(name: &str, leading: bool, budget: Option<Duration>) -> (Duration, Duration) {
