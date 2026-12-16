@@ -214,17 +214,23 @@ because the receiver has its own keys.
 The root key is behind one trait in `felix-keys`:
 
 ```rust
-trait KeyCustody {
+pub trait KeyCustody: Send + Sync {
     fn root_id(&self) -> KeyId;
-    fn wrap(&self, key: &SecretKey, context: &[u8]) -> Result<WrappedKey>;
-    fn unwrap(&self, wrapped: &WrappedKey, context: &[u8]) -> Result<SecretKey>;
+    fn wrap(&self, key: &SecretKey, context: &[u8]) -> Result<Vec<u8>, KeyError>;
+    fn unwrap(&self, wrapped: &[u8], context: &[u8]) -> Result<SecretKey, KeyError>;
 }
 ```
+
+The wrapped form is opaque bytes, because a KMS returns its own format and
+Felix only stores it. The calls are synchronous: they happen when a tenant
+or shard opens, never on the read or write path, and a backend that talks to
+a network service blocks on its own client.
 
 The backends, in the order they ship:
 
 - **Local file.** A hybrid key pair (ML-KEM-1024 and P-384) in a file
-  readable by the broker's user only, like the other secret files. `wrap`
+  readable by the broker's user only; Felix refuses to load it if group
+  or other users can read it. `wrap`
   needs only the public half, so a member that never opens anything can be
   given only that.
 - **OpenBao or Vault transit.** An `aes256-gcm96` key, called with the
