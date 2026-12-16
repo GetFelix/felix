@@ -1,5 +1,6 @@
-//! A cache shard a Raft group runs answers every cache and counter operation
-//! as the hybrid's store does.
+//! A cache shard a Raft group runs answers every cache operation as a memory
+//! group does on a broker without a disk, and counters as a counter store
+//! would.
 
 use std::time::Duration;
 
@@ -11,6 +12,48 @@ use crate::shards::raft::tests as fixture;
 use crate::shards::routing::EngineShards;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A broker without a disk, its caches run as memory groups, with `CACHE`
+/// registered. Stop the token to stop its feed.
+pub(super) async fn diskless() -> (
+    std::sync::Arc<felix_broker::Broker>,
+    crate::node::StandaloneEngine,
+    tokio_util::sync::CancellationToken,
+) {
+    let broker = std::sync::Arc::new(felix_broker::Broker::new(Box::new(
+        crate::node::storage::MemoryGroupCaches,
+    )));
+    broker.register_tenant(TENANT).await.expect("tenant");
+    broker
+        .register_namespace(TENANT, NAMESPACE)
+        .await
+        .expect("namespace");
+    let metadata = felix_broker::CacheMetadata {
+        incarnation: fixture::INCARNATION,
+        ..Default::default()
+    };
+    broker
+        .register_cache(TENANT, NAMESPACE, CACHE, metadata)
+        .await
+        .expect("cache");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let started = crate::node::start_memory_only_engine(
+        &broker,
+        &stop,
+        &tokio_util::task::TaskTracker::new(),
+    )
+    .expect("engine");
+    (broker, started, stop)
+}
+
+/// The script's cache lines, without the counter lines a broker without a
+/// disk refuses.
+fn cache_lines(said: &[String]) -> Vec<String> {
+    said.iter()
+        .filter(|line| !line.starts_with("add:") && !line.starts_with("sum:"))
+        .cloned()
+        .collect()
+}
 
 /// Versions differ between the engines; the order they were first seen in
 /// does not.
@@ -47,7 +90,6 @@ async fn script(
     let mut said = Vec::new();
     let cache = |request: CacheRequest| async move {
         apply_cache_request(
-            broker,
             (engine, TIMEOUT),
             ingress,
             None,
@@ -76,7 +118,7 @@ async fn script(
             request,
         )
         .await
-        .expect("served")
+        .map_err(|err| format!("{err:#}"))
     };
     let put_if = |value: &'static [u8], condition| CacheRequest::PutIf {
         value: Bytes::from_static(value),
@@ -139,14 +181,18 @@ async fn script(
     said
 }
 
-/// **Every cache and counter operation answers on a Raft cache shard as it
-/// does on the hybrid's store**: values, applied flags, which version a
-/// refusal names, the value a plain delete removed, and counter sums.
+/// **Every cache operation answers on a Raft cache shard as it does on a
+/// memory group**: values, applied flags, which version a refusal names and
+/// the value a plain delete removed. Counters add up, and a broker without a
+/// disk refuses them for good.
 #[tokio::test]
-async fn a_raft_cache_shard_answers_as_the_hybrid_does() {
-    let hybrid_root = tempfile::tempdir().expect("tempdir");
-    let hybrid = fixture::cache_broker(hybrid_root.path(), CACHE).await;
-    let on_hybrid = script(&hybrid, &StreamEngine::default(), None).await;
+async fn a_raft_cache_shard_answers_as_a_memory_group_does() {
+    let (memory, started, memory_stop) = diskless().await;
+    let on_memory = script(&memory, &started.engine, None).await;
+    assert!(
+        started.engine.serves_in_memory(&cache_key(0)),
+        "the cache did not run as a memory group"
+    );
 
     let root = tempfile::tempdir().expect("tempdir");
     let broker = fixture::cache_broker(root.path(), CACHE).await;
@@ -159,7 +205,24 @@ async fn a_raft_cache_shard_answers_as_the_hybrid_does() {
     let ingress = fixture::ingress(&shards);
     let on_raft = script(&broker, &engine, Some(&ingress)).await;
 
-    assert_eq!(on_raft, on_hybrid);
+    assert_eq!(cache_lines(&on_raft), cache_lines(&on_memory));
+    let counter = |line: &&String| line.starts_with("add:") || line.starts_with("sum:");
+    assert!(
+        on_raft
+            .iter()
+            .filter(counter)
+            .all(|line| !line.contains("Err")),
+        "{on_raft:?}"
+    );
+    assert!(
+        on_memory
+            .iter()
+            .filter(counter)
+            .all(|line| line.contains("no durable storage for counters")),
+        "{on_memory:?}"
+    );
+    memory_stop.cancel();
+    started.shutdown().await;
     assert!(
         engine.on_raft(&key),
         "the cache shard did not run on its Raft group"
@@ -201,9 +264,7 @@ async fn a_raft_cache_write_at_another_term_is_refused() {
     let term = shards.leading(&key).expect("led");
 
     let refused = apply_cache_local(
-        &broker,
         (&engine, TIMEOUT),
-        None,
         TENANT,
         NAMESPACE,
         CACHE,
@@ -220,7 +281,6 @@ async fn a_raft_cache_write_at_another_term_is_refused() {
 
     let ingress = fixture::ingress(&shards);
     let found = apply_cache_request(
-        &broker,
         (&engine, TIMEOUT),
         Some(&ingress),
         None,
@@ -310,17 +370,18 @@ async fn a_cache_shard_with_hybrid_counters_is_refused() {
     );
 }
 
-/// **A standalone broker answers every cache and counter operation as the
-/// hybrid's store does**, routed at the term its group of one leads with no
-/// ingress router, and a value put with a TTL stops being read once it
-/// lapses. The hybrid's expiry pass never opens the Raft cache.
+/// **A standalone broker answers every cache operation as a broker without a
+/// disk does**, routed at the term its group of one leads with no ingress
+/// router, and a value put with a TTL stops being read once it lapses. The
+/// cache store never opens the Raft cache.
 #[tokio::test]
-async fn a_standalone_raft_cache_answers_as_the_hybrid_does() {
+async fn a_standalone_raft_cache_answers_as_a_memory_group_does() {
     use crate::shards::raft::standalone::tests::standalone;
 
-    let hybrid_root = tempfile::tempdir().expect("tempdir");
-    let hybrid = fixture::cache_broker(hybrid_root.path(), CACHE).await;
-    let on_hybrid = script(&hybrid, &StreamEngine::default(), None).await;
+    let (memory, started, memory_stop) = diskless().await;
+    let on_memory = script(&memory, &started.engine, None).await;
+    memory_stop.cancel();
+    started.shutdown().await;
 
     let root = tempfile::tempdir().expect("tempdir");
     let broker = fixture::cache_broker(root.path(), CACHE).await;
@@ -328,11 +389,10 @@ async fn a_standalone_raft_cache_answers_as_the_hybrid_does() {
     let key = cache_key(0);
     fixture::until("the term is served", || shards.leading(&key).is_some()).await;
     let on_raft = script(&broker, &engine, None).await;
-    assert_eq!(on_raft, on_hybrid);
+    assert_eq!(cache_lines(&on_raft), cache_lines(&on_memory));
     assert!(engine.on_raft(&key), "the cache did not run on its group");
 
     apply_cache_request(
-        &broker,
         (&engine, TIMEOUT),
         None,
         None,
@@ -346,10 +406,8 @@ async fn a_standalone_raft_cache_answers_as_the_hybrid_does() {
     )
     .await
     .expect("put");
-    crate::node::cache_expiry::expire_once(&broker, None).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let read = apply_cache_request(
-        &broker,
         (&engine, TIMEOUT),
         None,
         None,
@@ -385,9 +443,7 @@ async fn a_cache_write_before_its_member_opens_is_refused() {
     let engine = fixture::engine(&shards);
 
     let put = apply_cache_local(
-        &broker,
         (&engine, TIMEOUT),
-        None,
         TENANT,
         NAMESPACE,
         CACHE,
@@ -459,7 +515,6 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
     let credential = ForwardCredential::from("");
     let cache = |request: CacheRequest, wait: Duration| {
         apply_cache_request(
-            &broker,
             (&engine, wait),
             Some(&ingress),
             None,

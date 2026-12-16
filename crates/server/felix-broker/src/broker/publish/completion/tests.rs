@@ -161,3 +161,34 @@ async fn a_publish_superseded_by_a_reset_is_not_applied() {
         Some(0)
     );
 }
+
+/// **A batch read past a re-form's gap says the re-form skipped those
+/// offsets; one past a record that is never delivered says removed.** This
+/// is the pass a broker that does not lead runs, and the catch-up a full
+/// subscriber runs, so both tell a reader the same reason replay does.
+#[cfg(feature = "raft")]
+#[tokio::test]
+async fn a_batch_past_a_reform_gap_is_skipped_by_the_reform() {
+    use felix_wire::SkipReason;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = crate::durable::tests::frames::reformed(dir.path()).await;
+    let page = log.read_data_from(0, 1 << 20).await.expect("read");
+    let mut skip_from = 0;
+    let batches: Vec<_> = super::group_records(&log, page, &mut skip_from)
+        .into_iter()
+        .map(|batch| {
+            let batch = batch.batch;
+            (batch.first_offset, batch.skipped_before, batch.skip_reason)
+        })
+        .collect();
+    assert_eq!(
+        batches,
+        [
+            (0, 0, SkipReason::Removed),
+            (2, 1, SkipReason::Removed),
+            (20, 17, SkipReason::SkippedByReform),
+        ]
+    );
+    assert_eq!(skip_from, 21);
+}

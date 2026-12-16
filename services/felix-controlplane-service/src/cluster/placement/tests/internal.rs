@@ -73,25 +73,27 @@ fn an_operator_cannot_move_a_shard_onto_an_internal_node() {
 /// marked internal after the group formed.
 fn raft_member_of_internal() -> Vec<ShardAssignment> {
     let mut assignment = assigned("orders", "a", &["b", "core"]);
-    assignment.raft_target = Some(crate::model::RaftTarget {
+    assignment.raft.set_target(Some(crate::model::RaftTarget {
         counter: 2,
         members: ["a", "b", "core"]
             .iter()
             .map(|node| (node.to_string(), 7))
             .collect(),
-    });
-    assignment.raft_formed = Some(crate::model::RaftFormed {
+    }));
+    assignment.raft.set_formed(Some(crate::model::RaftFormed {
         incarnation: assignment.incarnation,
         epoch: 0,
-    });
+    }));
     // The group applied its target, so one-member swaps go ahead.
-    assignment.raft_voters = Some(crate::model::RaftVoters {
+    assignment.raft.set_voters(Some(crate::model::RaftVoters {
         incarnation: assignment.incarnation,
         epoch: 0,
         index: 1,
-        members: assignment.raft_target.as_ref().unwrap().members.clone(),
-    });
-    assignment.raft_copy_ids = assignment.raft_target.as_ref().unwrap().members.clone();
+        members: assignment.raft.target().unwrap().members.clone(),
+    }));
+    assignment
+        .raft
+        .set_copy_ids(assignment.raft.target().unwrap().members.clone());
     vec![assignment]
 }
 
@@ -119,13 +121,13 @@ fn a_raft_member_set_with_an_internal_node_gets_a_replacement_in_one_pass() {
 
     // Once the target is settled for the new set nothing more is written.
     let mut after = written.clone();
-    after.raft_target = Some(crate::model::RaftTarget {
+    after.raft.set_target(Some(crate::model::RaftTarget {
         counter: 3,
         members: ["a", "b", "c"]
             .iter()
             .map(|node| (node.to_string(), 7))
             .collect(),
-    });
+    }));
     let again = plan_with(&streams, &[], &nodes, &[after], &NothingCaughtUp, raft());
     assert_eq!(again.kept(), 1, "{again:?}");
 }
@@ -158,7 +160,7 @@ fn a_raft_set_change_waits_for_the_target_of_the_current_set() {
     nodes.push(internal("core"));
     let streams = vec![replicated_stream("orders", 1, 3)];
     let mut existing = raft_member_of_internal();
-    existing[0].raft_target = None;
+    existing[0].raft.set_target(None);
 
     let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft());
 
@@ -272,25 +274,27 @@ fn an_internal_leader_moves_before_its_internal_follower_is_swapped() {
     nodes.push(internal("core2"));
     let streams = vec![replicated_stream("orders", 1, 3)];
     let mut existing = assigned("orders", "core", &["a", "core2"]);
-    existing.raft_target = Some(crate::model::RaftTarget {
+    existing.raft.set_target(Some(crate::model::RaftTarget {
         counter: 2,
         members: ["core", "a", "core2"]
             .iter()
             .map(|node| (node.to_string(), 7))
             .collect(),
-    });
-    existing.raft_formed = Some(crate::model::RaftFormed {
+    }));
+    existing.raft.set_formed(Some(crate::model::RaftFormed {
         incarnation: existing.incarnation,
         epoch: 0,
-    });
+    }));
     // The group applied its target, so one-member swaps go ahead.
-    existing.raft_voters = Some(crate::model::RaftVoters {
+    existing.raft.set_voters(Some(crate::model::RaftVoters {
         incarnation: existing.incarnation,
         epoch: 0,
         index: 1,
-        members: existing.raft_target.as_ref().unwrap().members.clone(),
-    });
-    existing.raft_copy_ids = existing.raft_target.as_ref().unwrap().members.clone();
+        members: existing.raft.target().unwrap().members.clone(),
+    }));
+    existing
+        .raft
+        .set_copy_ids(existing.raft.target().unwrap().members.clone());
     // The leader leads from a member that is live; only core2 is internal
     // among the followers, but the leader is internal too.
     let first = plan_with(
@@ -309,7 +313,7 @@ fn an_internal_leader_moves_before_its_internal_follower_is_swapped() {
 
     // Next pass: the leader is a, its follower core is still a member.
     let mut next = written.clone();
-    next.raft_target = existing.raft_target.clone();
+    next.raft.set_target(existing.raft.target().cloned());
     let second = plan_with(&streams, &[], &nodes, &[next], &NothingCaughtUp, raft());
     let (_, step, _) = second.moves().next().expect("a swap");
     assert!(matches!(step, MoveStep::RaftReplace { .. }), "{step:?}");

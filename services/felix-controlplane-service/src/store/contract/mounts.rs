@@ -1,5 +1,6 @@
 //! MQTT mounts every backend must satisfy: a prefix belongs to one stream of
 //! a tenant, and no two prefixes of a tenant overlap, however the writes race.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::model::mount;
@@ -7,13 +8,13 @@ use crate::model::{
     ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, Stream, StreamKey, StreamKind,
     StreamPatchRequest, Tenant,
 };
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
 const TENANT: &str = "mount-t";
 const OTHER_TENANT: &str = "mount-other";
 const NAMESPACES: [&str; 2] = ["floor", "yard"];
 
-pub(crate) async fn run_mount_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_mount_contract(store: Arc<MetadataStore>) {
     for tenant in [TENANT, OTHER_TENANT] {
         store
             .create_tenant(Tenant {
@@ -44,7 +45,7 @@ pub(crate) async fn run_mount_contract(store: Arc<dyn ControlPlaneStore>) {
 
 /// Overlapping mount writes at once, whether two creates, a create and a
 /// patch, or two patches: exactly one wins.
-pub(crate) async fn run_mount_race_contract(store: Arc<dyn ControlPlaneStore>, rounds: usize) {
+pub(crate) async fn run_mount_race_contract(store: Arc<MetadataStore>, rounds: usize) {
     for round in 0..rounds {
         let tenant = format!("race-t{round}");
         store
@@ -141,7 +142,7 @@ fn exactly_one_wins<T: std::fmt::Debug>(
 }
 
 async fn unmounted(
-    store: &Arc<dyn ControlPlaneStore>,
+    store: &Arc<MetadataStore>,
     tenant: &str,
     namespace: &str,
     name: &str,
@@ -167,7 +168,7 @@ fn mount_patch(prefix: &str) -> StreamPatchRequest {
     }
 }
 
-async fn a_mount_is_stored_and_travels_with_the_stream(store: &dyn ControlPlaneStore) {
+async fn a_mount_is_stored_and_travels_with_the_stream(store: &MetadataStore) {
     let before = store.stream_snapshot().await.unwrap().next_seq;
     let created = store
         .create_stream(stream("plant", Some("plant/")))
@@ -196,7 +197,7 @@ async fn a_mount_is_stored_and_travels_with_the_stream(store: &dyn ControlPlaneS
     assert_eq!(plain.mount, None);
 }
 
-async fn overlapping_mounts_of_a_tenant_are_refused(store: &dyn ControlPlaneStore) {
+async fn overlapping_mounts_of_a_tenant_are_refused(store: &MetadataStore) {
     // "plant/" is mounted on floor/plant.
     for (name, prefix) in [
         ("same", "plant/"),
@@ -235,7 +236,7 @@ async fn overlapping_mounts_of_a_tenant_are_refused(store: &dyn ControlPlaneStor
         .expect("another tenant may use the same prefix");
 }
 
-async fn a_retried_create_is_not_taken_for_an_overlap(store: &dyn ControlPlaneStore) {
+async fn a_retried_create_is_not_taken_for_an_overlap(store: &MetadataStore) {
     let err = store
         .create_stream(stream("plant", Some("plant/")))
         .await
@@ -244,7 +245,7 @@ async fn a_retried_create_is_not_taken_for_an_overlap(store: &dyn ControlPlaneSt
     assert!(mount::refusal(&err).is_none(), "{err:?}");
 }
 
-async fn only_a_durable_stream_can_be_mounted(store: &dyn ControlPlaneStore) {
+async fn only_a_durable_stream_can_be_mounted(store: &MetadataStore) {
     let mut wanted = stream("volatile", Some("volatile/"));
     wanted.durable = false;
     let err = store.create_stream(wanted).await.expect_err("refused");
@@ -257,7 +258,7 @@ async fn only_a_durable_stream_can_be_mounted(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn deleting_a_stream_frees_its_mount(store: &dyn ControlPlaneStore) {
+async fn deleting_a_stream_frees_its_mount(store: &MetadataStore) {
     store
         .create_stream(stream("temp", Some("temp/")))
         .await
@@ -274,7 +275,7 @@ async fn deleting_a_stream_frees_its_mount(store: &dyn ControlPlaneStore) {
         .expect("the prefix is free");
 }
 
-async fn a_patch_sets_changes_and_clears_a_mount(store: &dyn ControlPlaneStore) {
+async fn a_patch_sets_changes_and_clears_a_mount(store: &MetadataStore) {
     let patch = |mount: Option<Option<&str>>, durable: Option<bool>| StreamPatchRequest {
         retention: None,
         consistency: None,
@@ -338,7 +339,7 @@ async fn a_patch_sets_changes_and_clears_a_mount(store: &dyn ControlPlaneStore) 
         .expect("freed by the clear");
 }
 
-async fn a_batch_is_refused_whole_for_an_overlap(store: &dyn ControlPlaneStore) {
+async fn a_batch_is_refused_whole_for_an_overlap(store: &MetadataStore) {
     let against_stored = store
         .create_resources(
             vec![

@@ -240,6 +240,11 @@ fn judge(
     file_len: u64,
     repair: TailRepair,
 ) -> Result<std::result::Result<FrameScan, Corruption>> {
+    // A verified piece header is a committed entry, never damage: dropping
+    // it would cut the entry from this copy alone.
+    if matches!(err.kind, CorruptionKind::RetiredPiece { .. }) {
+        return Ok(Err(err));
+    }
     let position = scan.valid_bytes;
     // Past the durable mark nothing was reported synced, so damage there is
     // a write the device did not finish.

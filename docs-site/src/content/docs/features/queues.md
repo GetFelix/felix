@@ -80,9 +80,10 @@ fast producer.
 
 ## Holes that will not fill
 
-Some offsets are settled by the broker and never delivered: generation-start
-records a new leader writes, and records retention removed before the group got
-to them. A record says how many offsets directly below it went that way
+Some offsets are settled by the broker and never delivered: records retention
+removed before the group got to them, offsets a re-form lost or skipped, and
+the generation-start records a leader writes below a Raft shard's offset-rule
+marker. A record says how many offsets directly below it went that way
 (`skipped_before`; `skippedBefore` in Node). A consumer that applies records in
 offset order can wait for a missing offset unless this count covers it. The
 count is negotiated (`FEATURE_GROUP_SKIPPED`), and the Felix clients offer it,
@@ -177,7 +178,7 @@ A dead letter is a pointer to the record, not a copy. The record stays in the
 stream's log at that offset, readable by an ordinary replay.
 
 A redrive resets the record's attempt count and makes it owed again. It does
-**not** move the group's cursor backwards, so finished records stay finished. The redrive is durable: it is written to the dead-letter log before
+**not** move the group's cursor backwards, so finished records stay finished. The redrive is durable: it is an entry in the shard's log, applied before
 the broker answers, so a leader lost before the record is finished leaves the
 next leader owing it. It stays owed until a consumer acknowledges it, or until
 it fails its attempts again and goes back on the list. An acknowledgement of a
@@ -199,7 +200,7 @@ groups it runs. See [Authentication and RBAC](/security/authentication/#rbac-mod
 > `a_record_is_given_up_on_after_the_attempt_bound`,
 > `a_redriven_record_is_handed_out_again`,
 > `a_redriven_record_gets_its_attempts_back`,
-> `a_redriven_record_is_still_owed_after_a_restart`.
+> `keep_redriven_a_redriven_record_stays_owed_until_finished`.
 
 ### Limits
 
@@ -215,31 +216,28 @@ groups it runs. See [Authentication and RBAC](/security/authentication/#rbac-mod
   of payload, whatever `max_records` asks for. The rest stay owed for the next
   poll.
 - A group untouched for ten minutes (or twice the visibility timeout, if that
-  is longer) has its in-memory state dropped and rebuilt from disk on its next
+  is longer) has its tracker dropped and rebuilt from the shard's group table on its next
   request. That redelivers anything it still had in flight and restarts attempt
   counts, the same as a leader change. A group with a claim or a delayed nack
   still standing is kept until it lapses. On a Raft shard a group that counts
   a delivery of a record not yet finished is kept too.
 
-Group state survives a leader failover. The position and the dead-letter list
-replicate beside the shard's records, so a promoted leader resumes where the
-group had got to, lists the records that were set aside, serves a redrive, and
-still owes any record an operator redrove before the failover.
+Group state survives a leader failover. On a durable stream every group write
+(an ack, a dead letter, a redrive, a seek) is an entry in the shard's own Raft
+log, and every member folds those entries into the same group table. A new
+leader serves the group from exactly what the old one committed: it resumes
+where the group had got to, lists the records that were set aside, serves a
+redrive, and still owes any record an operator redrove before the failover. A
+group write is answered once this member has applied it. Claims are the leader's memory
+unless the group is set `durable`, so a failover hands claimed, unacknowledged
+records out again.
 
-A replica never holds a group's position past a record without the dead letter
-for it: dead letters are shipped first, and a position goes only to a replica
-that already has every dead letter written before it. So a failover at any
-point either redelivers a record or lists it as dead, never neither. Before it
-serves, a promoted leader takes the position and the dead-letter list
-together from the replica whose copy of the pair is most complete among a
-majority of the shard's replicas, never one from one replica and one from
-another. Group writes are acknowledged once they are durable on the
-leader, so a failover can still lose the newest ack and redeliver that record.
+Reading group state, with `group_describe` or the dead-letter list, first
+confirms the leader's term with a read index, so a deposed leader refuses
+instead of answering from state its successor has moved past.
 
-Reading group state, with `group_describe` or the dead-letter list, is checked
-the same way: a broker answers only while its lease holds or, in a fleet that
-reads by round, after a majority confirms it still leads. A deposed leader
-refuses instead of answering from state its successor has moved past.
+An in-memory stream's groups live in its memory group, beside its records,
+and are lost with them on a restart or a move.
 
 ## Long work, backoff, and giving up yourself
 
@@ -307,8 +305,8 @@ attempt as usual.
 To give up yourself, call `group_dead_letter` when the consumer knows a record
 will never succeed. It lists the record as a dead letter of the group and
 finishes it, exactly as the broker does at `FELIX_GROUP_MAX_ATTEMPTS`. It is
-written to the dead-letter log first, so a crash in between leaves it listed and
-owed rather than gone. `group_redrive` and `group_discard` work on it as on any other.
+one entry in the shard's log, so the record is listed and finished together or
+not at all. `group_redrive` and `group_discard` work on it as on any other.
 A record already finished is refused and not listed.
 
 All three need `group.consume`, like an ack, and like an ack they are taken for
@@ -329,7 +327,7 @@ claim for its own timeout without a word.
 > `an_extend_after_the_record_was_handed_out_again_is_refused`,
 > `a_delayed_nack_is_redelivered_after_the_delay`,
 > `a_consumer_dead_letter_is_listed_finished_and_redrivable`,
-> `a_tracker_with_a_standing_claim_is_not_evicted`,
+> `slots_are_evicted`,
 > `a_consumer_extends_delays_and_dead_letters_its_claims`.
 
 ## Creating, moving and deleting a group
@@ -362,8 +360,7 @@ A seek voids every claim standing when it lands. An ack for a record the group
 now owes is refused as `stale_claim`, and the record is delivered again from
 the new position; an ack below the new position is a harmless duplicate.
 Dead letters below the new position are kept; those at or above it are
-cleared and delivered again. The fleet does this once it has finalized
-`group_cursor_dependencies`; until then a seek keeps them all. The in-flight and owed counts are the
+cleared and delivered again. The in-flight and owed counts are the
 leader's memory, so they start again from zero when the shard changes leader.
 
 These calls work on one shard. On `Client`, `group_create_stream`,
@@ -376,7 +373,7 @@ broker that advertises `FEATURE_GROUP_ADMIN`.
 
 > `a_seek_backwards_replays_what_the_group_finished`,
 > `an_ack_for_a_claim_from_before_a_seek_is_refused`,
-> `an_ack_racing_a_seek_does_not_move_the_new_cursor`,
+> `a_dropped_advance_retires_the_tracker`,
 > `a_group_is_created_moved_described_and_deleted`.
 
 ## What a queue does not promise

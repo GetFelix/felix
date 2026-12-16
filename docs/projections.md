@@ -105,7 +105,8 @@ The in-memory part is deliberately not durable. A leader that dies loses it and
 the group resumes from its committed position, so those records are delivered
 again. That is at-least-once, the guarantee a queue offers anyway.
 
-> `a_position_survives_a_restart`: the committed position is durable.
+> `a_consumer_group_position_survives_a_restart`: the committed position is
+> durable.
 > `an_offset_in_flight_is_not_handed_out_again`: one consumer holds a record at
 > a time.
 > `a_lapsed_claim_is_handed_out_again`: a consumer that stops answering does

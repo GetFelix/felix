@@ -17,9 +17,9 @@ pub use frame_counters::{
     FrameCountersSnapshot, frame_counters_snapshot, publishes_forwarded, reset_frame_counters,
 };
 
-pub(crate) use bench_ts::{
-    maybe_append_publish_ts, maybe_append_publish_ts_batch, record_e2e_latency,
-};
+#[cfg(any(test, feature = "telemetry"))]
+pub(crate) use bench_ts::maybe_append_publish_ts;
+pub(crate) use bench_ts::{maybe_append_publish_ts_batch, record_e2e_latency};
 pub(crate) use decode_log::log_decode_error;
 #[cfg(feature = "telemetry")]
 pub(crate) use frame_counters::frame_counters;

@@ -157,13 +157,11 @@ pub(super) async fn authenticate(
                                 }
                                 None => 0,
                             }
-                            // Only when there is somewhere to keep a
-                            // group's position. Without durable
-                            // storage a group would restart from the
-                            // beginning on every reconnect, so
+                            // Only with durable storage. Without it
+                            // the broker refuses every group op, so
                             // offering the feature would invite work
-                            // this broker cannot do.
-                            | match broker.group_reader() {
+                            // it will not do.
+                            | match broker.group_settings() {
                                 Some(_) => {
                                     felix_wire::FEATURE_CONSUMER_GROUP
                                         | felix_wire::FEATURE_GROUP_CONSUMER

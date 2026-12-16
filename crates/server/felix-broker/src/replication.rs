@@ -436,9 +436,9 @@ pub fn headers_to_wire(records: &[felix_storage::log::LogRecord]) -> Option<Vec<
     )
 }
 
-/// A record's mark as it travels between brokers. `None` for the v9
-/// batch piece, conditional piece, membership, counter, group and offset-rule kinds, which the replication wire does not carry
-/// yet: a leader must hold a follower before such a record, never send it
+/// A record's mark as it travels between brokers. `None` for the
+/// membership, counter, group, offset-rule and batch-entry kinds, which the
+/// replication wire does not carry yet: a leader must hold a follower before such a record, never send it
 /// with another mark.
 pub fn mark_to_wire(mark: RecordMark) -> Option<ProducerMark> {
     Some(match mark {
@@ -452,13 +452,12 @@ pub fn mark_to_wire(mark: RecordMark) -> Option<ProducerMark> {
         RecordMark::GenerationStart => ProducerMark::GenerationStart,
         RecordMark::Commit => ProducerMark::Commit,
         RecordMark::Trim { floor } => ProducerMark::Trim { floor },
-        RecordMark::Piece(_)
-        | RecordMark::CondPiece(_)
-        | RecordMark::Membership
+        RecordMark::Membership
         | RecordMark::CounterDelta
         | RecordMark::CounterCheckpoint
         | RecordMark::Group
-        | RecordMark::OffsetRule => {
+        | RecordMark::OffsetRule
+        | RecordMark::Batch(_) => {
             return None;
         }
     })

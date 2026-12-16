@@ -7,6 +7,7 @@
 //! it or taking a slot that step took; the caller re-reads and decides again.
 //! That is how a request on any instance keeps to the same limits as the
 //! lease holder's placement.
+use crate::store::MetadataStore;
 use std::collections::BTreeSet;
 
 use super::moves::MovePolicy;
@@ -551,7 +552,7 @@ pub fn abandons_on_raft(catalog: &Catalog<'_>, key: &ShardKey) -> bool {
     super::raft_leaders::on_raft(existing, durable)
 }
 
-/// [`abandon_log`] for a shard on Raft: the command that gives up its
+/// `abandon_shard_log` for a shard on Raft: the command that gives up its
 /// group's log and starts the next epoch empty, above every offset the lost
 /// group can have given out (`docs/per-shard-raft.md`, "Abandoning a lost
 /// group").
@@ -600,6 +601,8 @@ pub fn abandon_raft_log(
         leader,
         planned_at_millis,
         offset_gap: felix_storage::raft_copy::DEFAULT_OFFSET_GAP,
+        // The store sets it at the write, from the members' level.
+        offsets: false,
     };
     match existing.abandon_epoch(&start, dead) {
         Ok(_) => Ok(start),
@@ -709,7 +712,7 @@ pub enum OperatorError {
 /// that raced a cut-over then finds nothing to cancel, rather than handing
 /// the shard back to a leader that no longer has every acknowledged write.
 pub async fn run_operator(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
     wakes: &super::PlacementWakes,
@@ -744,7 +747,7 @@ pub async fn run_operator(
 /// Decide an operator's request against a fresh read without writing it:
 /// what [`run_operator`] would write if nothing changed in between.
 pub async fn preview_operator(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     liveness: &crate::config::NodeLivenessConfig,
     policy: MovePolicy,
     decide: impl Fn(&Catalog<'_>) -> Result<OperatorStep, Refused>,
@@ -768,7 +771,7 @@ pub(super) enum OperatorWrite {
 /// Write one decided step, only at the token and generation it was decided
 /// from.
 pub(super) async fn write_operator_step(
-    store: &dyn crate::store::ControlPlaneStore,
+    store: &MetadataStore,
     fenced: &FencedStep,
 ) -> crate::store::StoreResult<OperatorWrite> {
     let decided = &fenced.step;

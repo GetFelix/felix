@@ -472,8 +472,10 @@ the group had acknowledged on B (#685).
 
 The lifecycle now marks an open as a new term when the broker was not serving
 the shard just before: released, fenced, or failed. Before that open, the
-shard's trackers are dropped (`GroupReader::reset_shard`), and the next group
-operation rebuilds them from the cursor log that came back with the shard.
+shard's trackers are dropped, and the next group operation rebuilds them from
+the group state that came back with the shard. On Raft a tracker belongs to
+one term, so a new term rebuilds it from the shard's group table
+(`a_step_down_forgets_the_terms_trackers`).
 Reopening a shard the broker is still serving keeps them. Every assignment
 write bumps the generation, so that covers staging a replica, and the fence
 itself, which reaches the old leader as a new draining generation rather than

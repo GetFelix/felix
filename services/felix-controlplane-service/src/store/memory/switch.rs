@@ -10,7 +10,7 @@ use super::shards::{SwitchWrite, get_shard_assignment, write_shard_assignment};
 use crate::model::{SealReport, ShardAssignmentChangeOp, ShardKey, ShardKind};
 use crate::store::{AssignmentWrite, StoreError, StoreResult};
 
-/// [`crate::store::ControlPlaneStore::seal_shard`].
+/// [`crate::store::MetadataStore::seal_shard`].
 pub(super) async fn seal_shard(
     store: &InMemoryStore,
     key: &ShardKey,
@@ -19,7 +19,7 @@ pub(super) async fn seal_shard(
     rewrite(store, key, expected_generation, SwitchWrite::Order).await
 }
 
-/// [`crate::store::ControlPlaneStore::give_up_seal`].
+/// [`crate::store::MetadataStore::give_up_seal`].
 pub(super) async fn give_up_seal(
     store: &InMemoryStore,
     key: &ShardKey,
@@ -60,7 +60,7 @@ async fn rewrite(
     .await
 }
 
-/// [`crate::store::ControlPlaneStore::accept_seal_report`]. Deterministic,
+/// [`crate::store::MetadataStore::accept_seal_report`]. Deterministic,
 /// as a Raft apply must be: decided from the assignment this store holds.
 pub(super) async fn accept_seal_report(
     store: &InMemoryStore,
@@ -127,6 +127,7 @@ pub(crate) struct FloorRules {
     pub(crate) mark_formed: bool,
     pub(crate) vouched_voters: bool,
     pub(crate) note_leader: bool,
+    pub(crate) native_floor: bool,
 }
 
 /// What a copy id report carries from level 41: the stream or cache
@@ -138,7 +139,7 @@ pub(super) struct NativeShard {
     raft_streams: bool,
 }
 
-/// [`crate::store::ControlPlaneStore::record_raft_copy_id`]. Deterministic,
+/// [`crate::store::MetadataStore::record_raft_copy_id`]. Deterministic,
 /// as a Raft apply must be: decided from the record and acknowledgements
 /// this store holds.
 #[allow(clippy::too_many_arguments)]
@@ -262,14 +263,14 @@ pub(super) async fn record_raft_copy_id(
             group_epoch.unwrap_or(0)
         )));
     }
-    if existing.raft_copy_ids.get(node_id) == Some(&copy_id) {
+    if existing.raft.copy_ids().get(node_id) == Some(&copy_id) {
         return Ok(false);
     }
     let mut stored = existing.clone();
     if started_on_raft && keep_ordered {
         stored.start_native_raft_ordered();
     }
-    stored.raft_copy_ids.insert(node_id.to_string(), copy_id);
+    stored.record_raft_copy_id(node_id, copy_id);
     let moved = stored
         .settle_raft_target(hold_formed)
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
@@ -295,7 +296,7 @@ pub(super) async fn record_raft_copy_id(
     Ok(true)
 }
 
-/// [`crate::store::ControlPlaneStore::record_raft_floors`]. Deterministic:
+/// [`crate::store::MetadataStore::record_raft_floors`]. Deterministic:
 /// each entry is decided from the record it lands on alone.
 ///
 /// A raise is written in place and records no change: leaders report every
@@ -313,6 +314,9 @@ pub(super) async fn record_raft_copy_id(
 /// `note_leader`: each report also records its reporter as the broker the
 /// group elected ([`crate::model::ShardAssignment::note_raft_leader`]), in
 /// place like the floor; false below level 52.
+///
+/// `native_floor`: a shard that started on Raft keeps a floor too, not only
+/// one that switched; false below level 62.
 pub(super) async fn record_raft_floors(
     store: &InMemoryStore,
     node_id: &str,
@@ -323,6 +327,7 @@ pub(super) async fn record_raft_floors(
         mark_formed,
         vouched_voters,
         note_leader,
+        native_floor,
     } = rules;
     let mut state = store.shards.write().await;
     let mut raised = 0;
@@ -338,10 +343,10 @@ pub(super) async fn record_raft_floors(
         };
         // Only a leader reports, so a member of the target leads a group at
         // this incarnation and epoch. Before the floor, which a shard started
-        // on Raft does not keep.
+        // on Raft keeps only from level 62.
         let in_target = record
-            .raft_target
-            .as_ref()
+            .raft
+            .target()
             .is_some_and(|target| target.members.contains_key(node_id));
         if mark_formed && in_target {
             record.mark_raft_formed(report.incarnation, report.epoch);
@@ -354,10 +359,10 @@ pub(super) async fn record_raft_floors(
             Some(voters) => {
                 voters.contains_key(node_id)
                     && (in_target
-                        || (record.raft_target.is_none()
+                        || (record.raft.target().is_none()
                             && record
-                                .raft_voters
-                                .as_ref()
+                                .raft
+                                .voters()
                                 .is_some_and(|held| held.members.contains_key(node_id))))
             }
             None => false,
@@ -365,7 +370,7 @@ pub(super) async fn record_raft_floors(
         if note_leader {
             record.note_raft_leader(node_id, report);
         }
-        let floor = record.raise_raft_floor(report);
+        let floor = record.raise_raft_floor(report, native_floor);
         // Only a proposer at level 46 leaves voters in. Below 48 they count
         // only in a report the floor took; from 48 the reporter gate alone
         // decides, since any broker can push the floor past honest reports.
@@ -412,20 +417,23 @@ pub(super) async fn record_raft_floors(
     raised
 }
 
-/// [`crate::store::ControlPlaneStore::start_reformed_epoch`]. Decided from
+/// [`crate::store::MetadataStore::start_reformed_epoch`]. Decided from
 /// the record and the command alone, so every member writes the same epoch.
 pub(super) async fn start_reformed_epoch(
     store: &InMemoryStore,
     key: &ShardKey,
     start: &crate::model::ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
+    // Nodes, then shards, as a node delete takes them. The fleet's
+    // features are read under the same locks as the write.
+    let nodes = store.nodes.read().await;
     let mut state = store.shards.write().await;
     let Some(existing) = state.records.get(key) else {
         return Err(StoreError::NotFound("shard assignment".into()));
     };
     let mut stored = existing.clone();
     stored
-        .start_reform(start)
+        .start_reform(start, reform_offsets_finalized(&nodes))
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
     // In place, like a copy id: the generation of a switched shard is the
     // base its voters started from.
@@ -434,7 +442,7 @@ pub(super) async fn start_reformed_epoch(
     Ok(stored)
 }
 
-/// [`crate::store::ControlPlaneStore::start_alone_epoch`]. The aloneness
+/// [`crate::store::MetadataStore::start_alone_epoch`]. The aloneness
 /// checks and the epoch compare and swap are one decision under the shard
 /// lock, so a placement write cannot land between them. A request already
 /// written answers the record without a second write.
@@ -478,6 +486,7 @@ pub(super) async fn start_alone_epoch(
             .filter(|(incarnation, _)| *incarnation == existing.incarnation)
             .map(|(_, factor)| factor),
         declared_dead: nodes.dead.iter().any(|dead| dead.node_id == node_id),
+        offsets: reform_offsets_finalized(&nodes),
     };
     let mut stored = existing.clone();
     let written = stored
@@ -490,7 +499,7 @@ pub(super) async fn start_alone_epoch(
     Ok(stored)
 }
 
-/// [`crate::store::ControlPlaneStore::abandon_raft_epoch`]. Decided from the
+/// [`crate::store::MetadataStore::abandon_raft_epoch`]. Decided from the
 /// store's records and the command alone, so every member writes the same
 /// epoch.
 pub(super) async fn abandon_raft_epoch(
@@ -516,6 +525,14 @@ pub(super) async fn abandon_raft_epoch(
     state.records.insert(key.clone(), stored.clone());
     state.record(ShardAssignmentChangeOp::Updated, key, Some(stored.clone()));
     Ok(stored)
+}
+
+/// Whether the fleet finalized `raft_reform_offsets`, from the node state
+/// the caller holds across the write it decides.
+fn reform_offsets_finalized(nodes: &super::NodeState) -> bool {
+    nodes
+        .fleet_enabled
+        .contains(felix_common::fleet::RAFT_REFORM_OFFSETS.name())
 }
 
 /// Only the node a seal was ordered from reports it or gives it up.

@@ -8,10 +8,11 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    CarriedFrom, ForgottenCuts, ProducerState, SavedForgotten, load_forgotten, marked_digest,
+    CarriedFrom, ForgottenProducers, ProducerState, SavedForgotten, load_forgotten, marked_digest,
     store_forgotten,
 };
-use crate::log::{AppendRecord, LogRecord, Offset, RecordMark};
+use crate::log::{AppendRecord, LogRecord, Offset, ProducerBatch, RecordMark};
+use crate::segment::frame::packed_payloads;
 
 pub(crate) struct FrameProducers {
     dir: PathBuf,
@@ -32,7 +33,7 @@ impl FrameProducers {
     ) -> crate::Result<Self> {
         let saved = load_forgotten(dir)?;
         let mut state = ProducerState {
-            keeps_cuts: true,
+            raft: true,
             ..ProducerState::default()
         };
         state.restore(saved.clone());
@@ -57,24 +58,74 @@ impl FrameProducers {
 
     /// The digests [`Self::observe`] takes, worked out before the log's
     /// lock is taken. None when no record is marked, as on a record log.
+    /// A producer's batch entry gives one digest per record it packs, in
+    /// order, after the digests of the records before it.
     pub(crate) fn digests(records: &[AppendRecord]) -> Vec<u64> {
         if records.iter().all(|record| record.mark == RecordMark::None) {
             return Vec::new();
         }
-        records
-            .iter()
-            .map(|record| marked_digest(record.mark, &record.payload))
-            .collect()
+        let mut digests = Vec::with_capacity(records.len());
+        for record in records {
+            match record.mark {
+                RecordMark::Batch(batch) if batch.sequenced => {
+                    // The frame check refuses a body that does not unpack,
+                    // before anything is observed.
+                    match packed_payloads(&record.payload, batch.count) {
+                        Ok(payloads) => digests.extend(payloads.map(crate::log::record_digest)),
+                        Err(_) => digests.push(0),
+                    }
+                }
+                mark => digests.push(marked_digest(mark, &record.payload)),
+            }
+        }
+        digests
     }
 
-    /// Account for `records`, just written from `first`. An unmarked
-    /// record is skipped unless a batch is open, as a record log skips it.
-    pub(crate) fn observe(&mut self, first: Offset, records: &[AppendRecord], digests: &[u64]) {
-        for (at, (offset, record)) in (first..).zip(records).enumerate() {
+    /// Account for `records`, just written one per entry, each at its
+    /// entry's base offset in `offsets`. An unmarked record is skipped
+    /// unless a batch is open, as a record log skips it. A producer's batch
+    /// entry is observed as the records a read of its frame returns: the
+    /// batch's opening record and the records that continue it, at
+    /// consecutive offsets.
+    pub(crate) fn observe(
+        &mut self,
+        offsets: impl IntoIterator<Item = Offset>,
+        records: &[AppendRecord],
+        digests: &[u64],
+    ) {
+        let mut digests = digests.iter().copied();
+        let mut next_digest = || digests.next().unwrap_or(0);
+        for (offset, record) in offsets.into_iter().zip(records) {
+            if let RecordMark::Batch(batch) = record.mark {
+                if !batch.sequenced {
+                    // Holds no producer's records: it ends an open batch, as
+                    // an unmarked record does.
+                    next_digest();
+                    if self.state.is_open() {
+                        self.state.observe(offset, RecordMark::None, 0);
+                    }
+                    continue;
+                }
+                for position in 0..batch.count {
+                    let mark = if position == 0 {
+                        RecordMark::Opens(ProducerBatch {
+                            producer_id: batch.producer_id,
+                            sequence: batch.sequence,
+                            len: batch.count,
+                        })
+                    } else {
+                        RecordMark::Continues
+                    };
+                    let digest = next_digest();
+                    self.state
+                        .observe(offset + u64::from(position), mark, digest);
+                }
+                continue;
+            }
+            let digest = next_digest();
             if record.mark == RecordMark::None && !self.state.is_open() {
                 continue;
             }
-            let digest = digests.get(at).copied().unwrap_or(0);
             self.state.observe(offset, record.mark, digest);
         }
     }
@@ -105,14 +156,18 @@ impl FrameProducers {
         self.save_current()
     }
 
-    /// Take in the cut batches a snapshot at `base` carries, ahead of the
+    /// Take in the producers a snapshot at `base` carries, ahead of the
     /// reset to `base`.
-    pub(crate) fn install(&mut self, base: Offset, cuts: ForgottenCuts) -> crate::Result<()> {
-        self.state.install(base, cuts);
+    pub(crate) fn install(
+        &mut self,
+        base: Offset,
+        carried: ForgottenProducers,
+    ) -> crate::Result<()> {
+        self.state.install(base, carried);
         self.save_current()
     }
 
-    /// Where [`crate::DiskLog::forgotten_cuts_from`]'s read starts from.
+    /// Where [`crate::DiskLog::forgotten_producers_from`]'s read starts from.
     pub(crate) fn carried_from(&self) -> CarriedFrom {
         CarriedFrom::new(self.state.carried())
     }

@@ -680,3 +680,150 @@ async fn a_group_whose_only_other_copy_was_lost_re_forms_from_the_copy_left() {
     holds_every_ack(&cluster, &leader, &sent, &probes).await;
     cluster.shutdown().await;
 }
+
+/// **A subscriber is told which offsets a re-form lost.** `kept` is stopped
+/// after it holds the first records; the leader and `wiped` then commit
+/// more, and the leader reports that commit to the control plane. Both of
+/// their disks are wiped, so the only copy left ends below records the
+/// control plane saw committed. The re-form from `kept` loses them, and a
+/// subscriber reading across the epoch's start gets a skip that says
+/// `lost_in_reform`, not one a reader could take for padding or retention.
+#[tokio::test]
+#[serial]
+async fn a_subscriber_is_told_the_records_a_re_form_lost() {
+    if !opted_in() {
+        return;
+    }
+    let mut cluster = Cluster::start(raft_cluster()).await.expect("start cluster");
+    let nodes = cluster.node_ids();
+    voters_become(&cluster, &nodes, ELECTED_WITHIN).await;
+    let leader = leader_among(&cluster, &nodes).await;
+    let others: Vec<String> = nodes.iter().filter(|n| **n != leader).cloned().collect();
+    let (kept, wiped) = (others[0].clone(), others[1].clone());
+    let mut sent = Sent::default();
+    publish_before(&cluster, &leader, "kept", &mut sent).await;
+    felix_cluster::wait::until(
+        ELECTED_WITHIN,
+        "kept's log to reach the leader's",
+        || async {
+            let last = |raft: Option<felix_wire::InspectedRaft>| raft.and_then(|r| r.last_index);
+            let at_leader = last(cluster.raft_member(&leader, STREAM).await);
+            let at_kept = last(cluster.raft_member(&kept, STREAM).await);
+            at_leader.is_some() && at_kept >= at_leader
+        },
+    )
+    .await
+    .expect("kept catches up");
+    cluster.stop_node(&kept).await.expect("stop kept");
+
+    let mut lost = Sent::default();
+    publish_before(&cluster, &leader, "lost", &mut lost).await;
+    let lost_offsets: Vec<u64> = lost.acked.iter().map(|(offset, _)| *offset).collect();
+    let highest_lost = *lost_offsets.iter().max().expect("records to lose");
+    // The re-form records the lost range up to the next offset the leader
+    // reported with its commit, so wait for that report to cover them.
+    let floor = || async {
+        cluster
+            .control_plane
+            .as_ref()
+            .expect("control plane running")
+            .store
+            .list_shard_assignments()
+            .await
+            .expect("assignments")
+            .into_iter()
+            .find(|a| a.key.stream == STREAM && a.key.shard == 0)
+            .expect("shard 0 is placed")
+            .raft
+            .floor()
+            .cloned()
+    };
+    let reported = felix_cluster::wait::until(
+        ELECTED_WITHIN,
+        "the floor's next offset to pass the lost records",
+        || async {
+            floor()
+                .await
+                .and_then(|floor| floor.next_offset)
+                .is_some_and(|end| end > highest_lost)
+        },
+    )
+    .await;
+    if let Err(err) = reported {
+        panic!(
+            "{err:#}; highest lost offset {highest_lost}, floor {:?}",
+            floor().await
+        );
+    }
+
+    for node in [&leader, &wiped] {
+        cluster.stop_node(node).await.expect("stop a broker");
+        let storage = cluster.node(node).expect("node").storage_dir();
+        std::fs::remove_dir_all(&storage).expect("wipe its storage");
+    }
+    for node in &nodes {
+        cluster.restart_node(node).await.expect("restart a broker");
+    }
+    let mut probes = Vec::new();
+    closed_for(
+        &cluster,
+        &nodes,
+        "with the leader's and a follower's disks wiped",
+        &mut probes,
+    )
+    .await;
+
+    let (voters, planned) = plan_and_apply(&cluster).await;
+    assert_eq!(
+        voters,
+        std::slice::from_ref(&kept),
+        "the only copy left is the new epoch's voter"
+    );
+    let plan = planned.plan.as_ref().expect("a reform shard has a plan");
+    let mut after = Sent::default();
+    let (first_after, _) = publish_tried(&cluster, &kept, "after", &mut after).await;
+    assert!(
+        first_after > highest_lost,
+        "the new epoch gave out {first_after}, at or below the lost {highest_lost}: {plan:?}"
+    );
+
+    let client = felix_cluster::wait::until_some(ELECTED_WITHIN, "a client on kept", || async {
+        cluster.client_on(&kept).await.ok()
+    })
+    .await
+    .expect("connect to kept");
+    let mut subscription = client
+        .subscribe_from(
+            &cluster.tenant_id,
+            &cluster.namespace,
+            STREAM,
+            Some(felix_client::StartPosition::Offset(0)),
+        )
+        .await
+        .expect("subscribe");
+    let mut seen = Vec::new();
+    let skip = loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), subscription.next_event())
+            .await
+            .expect("an event in time")
+            .expect("the subscription stays up")
+            .expect("an event");
+        let offset = event.offset.expect("a durable stream delivers offsets");
+        seen.push((offset, event.skipped_before, event.skip_reason));
+        if offset >= first_after {
+            break (offset, event.skipped_before, event.skip_reason);
+        }
+    };
+    let (offset, skipped, reason) = skip;
+    assert_eq!(
+        reason,
+        felix_client::SkipReason::LostInReform,
+        "the epoch's first record skips the lost records; saw {seen:?}, plan {plan:?}"
+    );
+    let from = offset - skipped;
+    assert!(
+        lost_offsets.iter().all(|o| (from..offset).contains(o)),
+        "the skip from {from} to {offset} covers every lost offset {lost_offsets:?}"
+    );
+    cluster.shutdown().await;
+}

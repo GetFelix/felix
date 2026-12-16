@@ -117,7 +117,7 @@ Bit field for optional features:
 | 8   | 0x0100 | Batch carries an idempotent producer's id and sequence (modifier on bit 3) |
 | 9   | 0x0200 | A failed ack carries an error code and retry class (modifier on bit 4) |
 | 10  | 0x0400 | A failed ack's code is followed by its `detail`: reason and suggested wait (modifier on bit 9) |
-| 11  | 0x0800 | Event batch also carries `skipped_before`: offsets just before it that hold no event (modifier on bit 5) |
+| 11  | 0x0800 | Event batch also carries `skipped_before` and `skip_reason`: offsets just before it that hold no event, and why (modifier on bit 5) |
 | 12  | 0x1000 | A successful ack ends with the offset of the batch's first record; offered by a client, it also adds `offset` to `publish_ok` (modifier on bit 4) |
 | 13  | 0x2000 | Event batch carries the principal that published its events (modifier on bits 1/2) |
 | 14  | 0x4000 | Each event in the batch is preceded by its record's append time (modifier on bits 1/2) |
@@ -434,7 +434,9 @@ One cache change on a watch's event stream.
   "key": "string",
   "value": "base64-encoded-bytes | absent",
   "offset": "number",
-  "expires_at_millis": "number | absent"
+  "expires_at_millis": "number | absent",
+  "skipped_before": "number | absent",
+  "skipped_reason": "string | absent"
 }
 ```
 
@@ -443,6 +445,10 @@ One cache change on a watch's event stream.
 - `offset` is the change's cache-log offset; checkpoint `offset + 1` to resume
 - Offsets are sparse on a filtered watch, so a gap between them is not a drop
   signal; `cache_watch_lagged` is
+- `skipped_before` and `skipped_reason` (as in Skip reasons) are reserved for
+  offsets the watch passes over. The broker never passes over a hole in a cache
+  watch today, so the count is 0 and both are left out. They would go only to a
+  client that offered `0x0800`
 
 #### CacheWatchLagged
 
@@ -686,6 +692,9 @@ Binary batches can achieve 30-40% higher throughput, especially with large paylo
 - tenant_id, namespace, stream limited to 65535 bytes each
 - count limited to 2^32 - 1 payloads per batch
 - Each payload limited to 2^32 - 1 bytes
+- A durable stream on a Raft shard takes at most 2,097,152 (2^21) payloads in
+  one batch. A batch with more is refused with `invalid_request` (`fatal`)
+  and nothing is written. Send them as several batches.
 
 ## Acked Binary PublishBatch
 
@@ -925,12 +934,14 @@ per-subscriber `subscription_id` entirely.
 
 With event offsets negotiated (`0x0020`), a `u64 base_offset` comes first, the
 offset of the batch's first event. With `0x0800` as well (`FLAG_EVENT_BATCH_SKIPPED`),
-a `u64 skipped_before` follows it on the one batch that comes right after
-offsets holding no event, such as a promoted leader's generation-start record:
+a `u64 skipped_before` and a `u8 skip_reason` follow it on the one batch that
+comes right after offsets holding no event, such as a promoted leader's
+generation-start record or a re-form's jump:
 
 ```
 u64 base_offset       # 0x0020: offset of the first payload
 u64 skipped_before    # 0x0800: offsets just below base_offset that hold no event
+u8  skip_reason       # 0x0800: why (see Skip reasons)
 u32 count
 repeated count times:
   u32 payload_len
@@ -939,6 +950,29 @@ repeated count times:
 
 Payload `i` is at `base_offset + i`. Every other batch omits `skipped_before`,
 and a frame with `0x0800` but not `0x0020` is rejected.
+
+### Skip reasons
+
+`skip_reason` is part of the 0.8 layout of `0x0800`, not a bit of its own:
+every 0.8 client offers `0x0800`, so every 0.8 peer reads the byte. Group
+records and cache watch changes carry the same reason as `skipped_reason`, a
+string, whenever `skipped_before` is not 0.
+
+| Code | Name | What the skipped offsets were |
+| --- | --- | --- |
+| 0 | `removed` | Records retention or a trim removed, or records the broker never delivers (a generation start, a shard's first entries) |
+| 1 | `lost_in_reform` | Acknowledged records a re-form lost: the control plane saw them committed and the copy the group re-formed from did not hold them |
+| 2 | `skipped_by_reform` | Offsets a re-form started past to stay clear of anything an earlier epoch handed out. The broker cannot tell whether any held a record |
+| 255 | `unknown` | Not sent by a broker today. A reader reports any code it does not know under this name |
+
+A reader accepts a code it does not know and reports it as `unknown`, never as
+`removed`, which would hide a loss. Refusing the frame would end every
+subscription when a later release adds a reason. A new code needs no flag bit,
+because the byte is always there and the layout does not change. When one count covers runs of two reasons, the batch carries the
+more serious one. The broker reads where a re-form's lost range ends from
+the epoch's record, and reports the rest of the jump as `skipped_by_reform`.
+A re-form that recorded no end reports its whole jump as
+`skipped_by_reform`, so treat both re-form reasons as a possible loss.
 
 With `0x2000` (`FLAG_EVENT_BATCH_PUBLISHER`), the principal that published the
 batch follows the offset fields, as a `u8` length and its bytes, before
@@ -949,6 +983,7 @@ changes, and sets the bit only on a batch that has one:
 ```
 u64 base_offset       # 0x0020
 u64 skipped_before    # 0x0800
+u8  skip_reason       # 0x0800
 u8  publisher_len     # 0x2000
 u8[publisher_len] publisher
 u32 count
@@ -1190,7 +1225,7 @@ Felix uses a different QUIC stream pattern for each kind of work:
 
 **Backpressure / resource exhaustion**:
 - Apply QUIC flow control (stop granting credits)
-- A slow subscriber may drop events. Delivered records carry log offsets for a durable stream, so a jump between consecutive offsets is a drop and the client can see it. The one exception is a promoted leader's generation-start record, which takes an offset and is never delivered: a client that negotiated `0x0800` is told how many offsets before a batch hold no event, so `offset - previous - 1 - skipped_before` events were dropped; an older client reads that one-offset gap as a drop
+- A slow subscriber may drop events. Delivered records carry log offsets for a durable stream, so a jump between consecutive offsets is a drop and the client can see it. The one exception is offsets that hold no event, such as records retention removed or a re-form skipped: a client that negotiated `0x0800` is told how many offsets before a batch hold no event, so `offset - previous - 1 - skipped_before` events were dropped; an older client reads that gap as a drop
 
 ## Conformance Testing
 

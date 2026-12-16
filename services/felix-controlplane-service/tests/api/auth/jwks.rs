@@ -20,16 +20,14 @@ use felix_controlplane_service::api::types::{FeatureFlags, Region};
 use felix_controlplane_service::api::{AppState, build_router};
 use felix_controlplane_service::auth::keys::generate_signing_keys;
 use felix_controlplane_service::auth::oidc::UpstreamOidcValidator;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneStore, StoreConfig, memory::InMemoryStore,
-};
+use felix_controlplane_service::store::{MetadataStore, StoreConfig};
 use tower::ServiceExt;
 
 use crate::common::read_json;
 
 #[tokio::test]
 async fn jwks_endpoint_returns_keys_for_tenant() {
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(
             felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,
@@ -99,7 +97,7 @@ async fn jwks_endpoint_returns_keys_for_tenant() {
 
 #[tokio::test]
 async fn jwks_endpoint_missing_tenant_returns_404() {
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(
             felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,

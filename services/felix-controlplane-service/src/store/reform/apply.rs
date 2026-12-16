@@ -6,14 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use felix_storage::raft_copy::{
-    BrokerReport, PlanView, SurveyStep, WireStart, plan_starts, survey_step,
+    BrokerReport, GroupRecord, PlanView, SurveyStep, WireStart, plan_starts, survey_step,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::{ROUND_TIMEOUT, ReformAnswer, ReformPlans, ReformSurvey, ShardSurvey, SurveyKind};
 use crate::model::{RaftEpochBase, RaftLogId, ReformEpochStart, ShardKey};
-use crate::store::ControlPlaneStore;
+use crate::store::memory::InMemoryStore;
+use crate::store::propose::Propose;
+use crate::store::writes;
 
 /// One shard's line of an applied plan.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -45,6 +47,9 @@ pub(super) struct ShardApply {
 enum Phase {
     Stopping {
         reports: BTreeMap<String, BrokerReport<String>>,
+        /// Brokers whose stop answer says they have
+        /// `raft_reform_offsets`.
+        offsets_from: BTreeSet<String>,
         started: Instant,
     },
     /// The compare passed; the next request writes it.
@@ -207,11 +212,12 @@ impl ReformPlans {
                 shard.round += 1;
                 Phase::Stopping {
                     reports: BTreeMap::new(),
+                    offsets_from: BTreeSet::new(),
                     started: now,
                 }
             };
             shard.apply = Some(ShardApply {
-                planned: planned.clone(),
+                planned: (**planned).clone(),
                 accepted,
                 starts: BTreeMap::new(),
                 phase,
@@ -338,15 +344,23 @@ pub(super) fn record(
         return false;
     }
     let taken = match (&mut apply.phase, answer.kind) {
-        (Phase::Stopping { reports, .. }, SurveyKind::Stop) if !reports.contains_key(node) => {
-            match BrokerReport::try_from(answer.report) {
-                Ok(report) => {
-                    reports.insert(node.to_string(), report);
-                    true
+        (
+            Phase::Stopping {
+                reports,
+                offsets_from,
+                ..
+            },
+            SurveyKind::Stop,
+        ) if !reports.contains_key(node) => match BrokerReport::try_from(answer.report) {
+            Ok(report) => {
+                reports.insert(node.to_string(), report);
+                if answer.features.contains(super::OFFSETS) {
+                    offsets_from.insert(node.to_string());
                 }
-                Err(_) => false,
+                true
             }
-        }
+            Err(_) => false,
+        },
         (Phase::Starting { started, .. }, SurveyKind::Start) => started.insert(node.to_string()),
         _ => false,
     };
@@ -362,7 +376,11 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
     let Some(apply) = &shard.apply else { return };
     let mut starts = None;
     let next = match &apply.phase {
-        Phase::Stopping { reports, started } => {
+        Phase::Stopping {
+            reports,
+            offsets_from,
+            started,
+        } => {
             let missing: Vec<&str> = shard
                 .asked_brokers
                 .iter()
@@ -370,9 +388,20 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
                 .map(String::as_str)
                 .collect();
             if missing.is_empty() {
-                let mut next = compare(shard, &apply.planned, reports);
+                // Offsets again from the post-stop answers: a broker rolled
+                // back since the survey would start from its first index.
+                let record = shard.planned_record(offsets_from, reports);
+                let mut next = if shard.index_plan_refused(offsets_from, reports) {
+                    ended(
+                        "changed",
+                        "after the stop, batch entries may exist and a broker did not answer \
+                         that it plans re-forms in offsets; plan again",
+                    )
+                } else {
+                    compare(shard, record.as_ref(), &apply.planned, reports)
+                };
                 if let Phase::Due(due) = &mut next
-                    && let Some(record) = &shard.record
+                    && let Some(record) = &record
                 {
                     starts = plan_starts(record, reports, apply.accepted);
                     due.starts = starts.clone().unwrap_or_default();
@@ -413,14 +442,15 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
 /// operator read is written: nothing is done that the operator did not see.
 fn compare(
     shard: &ShardSurvey,
+    record: Option<&GroupRecord<String>>,
     planned: &PlanView,
     reports: &BTreeMap<String, BrokerReport<String>>,
 ) -> Phase {
-    let Some(record) = &shard.record else {
+    let Some(record) = record else {
         return ended("failed", "the shard has no record to re-form from");
     };
     match survey_step(record, reports, &shard.probes) {
-        SurveyStep::Planned(now) if &now == planned => {
+        SurveyStep::Planned(now) if *now == *planned => {
             let planned_floor = [record.floor.map(|f| f.index), record.offset_floor]
                 .into_iter()
                 .flatten()
@@ -436,6 +466,8 @@ fn compare(
                         term,
                     }),
                     first_index: now.first_index,
+                    first_offset: now.first_offset,
+                    lost_end: now.lost_end,
                 },
                 voters: now.voters.iter().cloned().collect(),
                 dead: record.dead.clone(),
@@ -459,18 +491,30 @@ fn compare(
     }
 }
 
-/// Commit every due epoch write and move its shard to the start round.
-pub(super) async fn write_due(plans: &ReformPlans, store: &dyn ControlPlaneStore) {
+/// Commit every due epoch write through `port` and move its shard to the
+/// start round. `store` is the applied state the write lands in.
+pub(super) async fn write_due(plans: &ReformPlans, store: &InMemoryStore, port: &dyn Propose) {
     for due in plans.take_due() {
-        let written = match store
-            .start_reformed_epoch(&due.key, due.start.clone())
-            .await
-        {
+        let written = match writes::start_reformed_epoch(port, &due.key, due.start.clone()).await {
             Ok(shard) => Ok(shard.group_epoch()),
             // A write committed for a request that was dropped before it
-            // answered is refused the second time: the group moved on.
+            // answered is refused the second time: the group moved on. The
+            // record holds the start as it was proposed, which leaves the
+            // base's offsets out below the level that keeps them.
             Err(err) => match store.get_shard_assignment(&due.key).await {
-                Ok(shard) if shard.started_by(&due.start) => Ok(shard.group_epoch()),
+                Ok(shard)
+                    if shard.started_by(&due.start)
+                        || shard.started_by(&writes::without_base_offsets(due.start.clone())) =>
+                {
+                    Ok(shard.group_epoch())
+                }
+                // It may still commit: hand it back, so a later request
+                // writes it again or finds it written.
+                _ if err.may_have_committed() => {
+                    tracing::warn!(shard = ?due.key, error = %err, "a re-form's epoch write may not have committed; retrying");
+                    drop(due);
+                    continue;
+                }
                 _ => Err(err.to_string()),
             },
         };

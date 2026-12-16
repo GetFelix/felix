@@ -10,7 +10,6 @@ use felix_wire::internal::{ForwardCacheOutcome, ForwardLease};
 use crate::serving::forward::{CacheRequest, ForwardCredential, ForwardKey, ForwardTarget};
 use crate::serving::lease::LeaseMint;
 use crate::serving::quic::client_error::ClientError;
-use crate::shards::lifecycle::fence;
 use crate::shards::routing::{Dispatch, IngressRouter, StreamEngine, shard_for};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -43,8 +42,10 @@ pub(crate) async fn resolve_cache_route(
     key: &str,
 ) -> CacheRoute {
     let Some(router) = ingress else {
-        // A standalone broker's durable cache is a Raft group of one, written
-        // at the term it leads.
+        // A standalone broker's cache is a Raft group of one, written at the
+        // term it leads, or, without a disk, a memory group at its
+        // generation. A cache registered since the feed's last pass has its
+        // memory group opened here.
         let shard_key = ShardKey {
             tenant_id: tenant_id.to_string(),
             namespace: namespace.to_string(),
@@ -52,7 +53,11 @@ pub(crate) async fn resolve_cache_route(
             shard: 0,
             kind: ShardKind::Cache,
         };
-        let generation = match engine.and_then(|engine| engine.standalone_dispatch(&shard_key)) {
+        let dispatch = match engine {
+            Some(engine) => engine.standalone_dispatch_write(&shard_key).await,
+            None => None,
+        };
+        let generation = match dispatch {
             Some(Dispatch::Local { generation }) => generation,
             Some(Dispatch::Unavailable(reason)) => return CacheRoute::Refused(reason),
             Some(Dispatch::Forward { .. }) | None => 0,
@@ -75,7 +80,7 @@ pub(crate) async fn resolve_cache_route(
         kind: ShardKind::Cache,
     };
 
-    let dispatched = router.dispatch_write(&shard_key).await;
+    let dispatched = router.dispatch_write(&shard_key);
     match dispatched {
         Dispatch::Local { generation } => CacheRoute::Local { shard, generation },
         Dispatch::Forward {
@@ -115,7 +120,6 @@ pub(crate) async fn resolve_cache_route(
 // it, and the publish handlers carry the same allow for the same reason.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_op(
-    broker: &felix_broker::Broker,
     // Read by a write to a `Quorum` cache, which is not acknowledged until a
     // majority of the shard's replicas hold it.
     quorum: (&StreamEngine, std::time::Duration),
@@ -131,7 +135,7 @@ pub(crate) async fn apply_cache_op(
     request: CacheRequest,
 ) -> anyhow::Result<Option<Bytes>> {
     apply_cache_request(
-        broker, quorum, ingress, peers, credential, tenant_id, namespace, cache, key, request, None,
+        quorum, ingress, peers, credential, tenant_id, namespace, cache, key, request, None,
     )
     .await
     .map(|answer| answer.value)
@@ -156,7 +160,6 @@ pub(crate) struct CacheAnswer {
 /// cache's guarantee.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_request(
-    broker: &felix_broker::Broker,
     quorum: (&StreamEngine, std::time::Duration),
     ingress: Option<&IngressRouter>,
     peers: Option<&felix_replication::peer::PeerPool>,
@@ -174,8 +177,7 @@ pub(crate) async fn apply_cache_request(
     match resolve_cache_route(ingress, Some(quorum.0), tenant_id, namespace, cache, key).await {
         CacheRoute::Local { shard, generation } => {
             apply_cache_local(
-                broker, quorum, ingress, tenant_id, namespace, cache, key, request, lease, shard,
-                generation,
+                quorum, tenant_id, namespace, cache, key, request, lease, shard, generation,
             )
             .await
         }
@@ -233,13 +235,13 @@ pub(crate) async fn apply_cache_request(
 
 /// Apply a cache operation to a shard this broker owns, at `generation`.
 ///
-/// What [`apply_cache_request`] does once routing says the key is local: the
-/// lease check, then the store.
+/// What [`apply_cache_request`] does once routing says the key is local. The
+/// shard's group checks the lease and the term or generation; with no group
+/// open here the operation is refused, as retryable unless the engine runs no
+/// groups at all.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_local(
-    broker: &felix_broker::Broker,
     quorum: (&StreamEngine, std::time::Duration),
-    ingress: Option<&IngressRouter>,
     tenant_id: &str,
     namespace: &str,
     cache: &str,
@@ -249,7 +251,14 @@ pub(crate) async fn apply_cache_local(
     shard: u32,
     generation: u64,
 ) -> anyhow::Result<CacheAnswer> {
-    let cache_store = broker.cache();
+    if matches!(
+        request,
+        CacheRequest::CounterAdd { .. } | CacheRequest::CounterGet
+    ) {
+        return Err(
+            ClientError::internal("not a cache operation: counters route separately").into(),
+        );
+    }
     let written = ShardKey {
         tenant_id: tenant_id.to_string(),
         namespace: namespace.to_string(),
@@ -258,148 +267,31 @@ pub(crate) async fn apply_cache_local(
         kind: ShardKind::Cache,
     };
     let (engine, quorum_timeout) = quorum;
-    let counter = matches!(
-        request,
-        CacheRequest::CounterAdd { .. } | CacheRequest::CounterGet
-    );
-    if !counter {
-        // Taken before the write, as below.
-        let entry_expires_at = match &request {
-            CacheRequest::PutIf { ttl_ms, .. } if *ttl_ms > 0 => {
-                Some(felix_common::clock::system_time() + std::time::Duration::from_millis(*ttl_ms))
-            }
-            _ => None,
-        };
-        let on_raft = raft::apply(engine, &written, generation, key, &request, quorum_timeout);
-        let on_raft = on_raft.await;
-        if on_raft.is_none() && engine.runs_raft() && cache_store.as_log_cache().is_some() {
-            return Err(raft::not_open(&written));
+    // Taken before the write, so a token never outlives the entry the group
+    // expires from its own later stamp.
+    let entry_expires_at = match &request {
+        CacheRequest::PutIf { ttl_ms, .. } if *ttl_ms > 0 => {
+            Some(felix_common::clock::system_time() + std::time::Duration::from_millis(*ttl_ms))
         }
-        if let Some(answered) = on_raft {
-            let answered = answered.map_err(raft::NotServed::into_anyhow)?;
-            let lease = lease.map(|mint| match answered.outcome {
-                Some(ForwardCacheOutcome {
-                    applied: true,
-                    version: Some(version),
-                }) => mint.mint(version, entry_expires_at),
-                _ => ForwardLease::NotMinted,
-            });
-            return Ok(CacheAnswer {
-                value: answered.value,
-                outcome: answered.outcome,
-                lease,
-            });
-        }
-    }
-    let write = || fence::enter(ingress, Some(&written)).map_err(ClientError::from);
-    let writes = !matches!(request, CacheRequest::Get | CacheRequest::GetVersioned);
-    let answer = match request {
-        CacheRequest::Put { value, ttl_ms } => {
-            let ttl = (ttl_ms > 0).then(|| std::time::Duration::from_millis(ttl_ms));
-            write()?;
-            cache_store
-                .put(tenant_id, namespace, cache, shard, key, value, ttl)
-                .await
-                .map_err(storage)?;
-            CacheAnswer::default()
-        }
-        CacheRequest::Get => {
-            // A read follows the lease.
-            refuse_read_on_lapse(ingress)?;
-            let value = cache_store
-                .get(tenant_id, namespace, cache, shard, key)
-                .await
-                .map_err(storage)?;
-            CacheAnswer {
-                value,
-                outcome: None,
-                lease: None,
-            }
-        }
-        CacheRequest::Delete => {
-            write()?;
-            let removed = cache_store
-                .delete(tenant_id, namespace, cache, shard, key)
-                .await
-                .map_err(storage)?;
-            CacheAnswer {
-                value: removed,
-                outcome: None,
-                lease: None,
-            }
-        }
-        CacheRequest::PutIf {
-            value,
-            ttl_ms,
-            condition,
-        } => {
-            let ttl = (ttl_ms > 0).then(|| std::time::Duration::from_millis(ttl_ms));
-            // Taken before the write, so a token never outlives the
-            // entry the store expires from its own later clock.
-            let entry_expires_at = ttl.map(|ttl| felix_common::clock::system_time() + ttl);
-            write()?;
-            let written_if = cache_store
-                .put_if(
-                    tenant_id, namespace, cache, shard, key, value, ttl, condition,
-                )
-                .await
-                .map_err(storage)?;
-            let lease = lease.map(|mint| match written_if {
-                felix_storage::ConditionalWrite {
-                    applied: true,
-                    version: Some(version),
-                } => mint.mint(version, entry_expires_at),
-                _ => ForwardLease::NotMinted,
-            });
-            CacheAnswer {
-                value: None,
-                outcome: Some(outcome(written_if)),
-                lease,
-            }
-        }
-        CacheRequest::DeleteIf { version } => {
-            write()?;
-            let deleted = cache_store
-                .delete_if(tenant_id, namespace, cache, shard, key, version)
-                .await
-                .map_err(storage)?;
-            CacheAnswer {
-                value: None,
-                outcome: Some(outcome(deleted)),
-                lease: None,
-            }
-        }
-        CacheRequest::GetVersioned => {
-            refuse_read_on_lapse(ingress)?;
-            let found = cache_store
-                .get_versioned(tenant_id, namespace, cache, shard, key)
-                .await
-                .map_err(storage)?;
-            let version = found.as_ref().map(|found| found.version);
-            CacheAnswer {
-                value: found.map(|found| found.value),
-                outcome: Some(ForwardCacheOutcome {
-                    applied: true,
-                    version,
-                }),
-                lease: None,
-            }
-        }
-        // Counter operations go through `apply_counter_op`, which owns the
-        // counter store; routing them here would answer from the wrong
-        // seam.
-        CacheRequest::CounterAdd { .. } | CacheRequest::CounterGet => {
-            return Err(
-                ClientError::internal("not a cache operation: counters route separately").into(),
-            );
-        }
+        _ => None,
     };
-    // The write is in the store, but a broker whose lease lapsed since the
-    // check may already have been replaced by an owner that lacks it.
-    if writes {
-        fence::answer_lease(ingress)?;
-    }
-    Ok(answer)
+    let on_group = raft::apply(engine, &written, generation, key, &request, quorum_timeout).await;
+    let Some(answered) = on_group else {
+        return Err(not_open(engine, &written));
+    };
+    let answered = answered.map_err(raft::NotServed::into_anyhow)?;
+    let lease = lease.map(|mint| match answered.outcome {
+        Some(ForwardCacheOutcome {
+            applied: true,
+            version: Some(version),
+        }) => mint.mint(version, entry_expires_at),
+        _ => ForwardLease::NotMinted,
+    });
+    Ok(CacheAnswer {
+        value: answered.value,
+        outcome: answered.outcome,
+        lease,
+    })
 }
 
 /// Apply a counter operation wherever the key belongs.
@@ -426,6 +318,16 @@ pub(crate) async fn apply_counter_op(
 ) -> anyhow::Result<Option<i64>> {
     match resolve_cache_route(ingress, Some(quorum.0), tenant_id, namespace, cache, key).await {
         CacheRoute::Local { shard, generation } => {
+            // A sum any restart resets is worse than refusing to count, so a
+            // broker without durable storage refuses counters, though its
+            // caches run as memory groups.
+            if broker.counters().is_none() {
+                return Err(ClientError::internal(
+                    "this broker has no durable storage for counters",
+                )
+                .with_retry(felix_wire::RetryClass::Fatal)
+                .into());
+            }
             let (engine, quorum_timeout) = quorum;
             // A counter lives on its cache's shard, so it is checked against it.
             let shard_key = ShardKey {
@@ -444,45 +346,10 @@ pub(crate) async fn apply_counter_op(
                 &request,
                 quorum_timeout,
             );
-            let on_raft = on_raft.await;
-            if on_raft.is_none() && engine.runs_raft() && broker.counters().is_some() {
-                return Err(raft::not_open(&shard_key));
-            }
-            if let Some(answered) = on_raft {
-                return Ok(answered.map_err(raft::NotServed::into_anyhow)?.sum);
-            }
-            let Some(counters) = broker.counters() else {
-                return Err(ClientError::internal(
-                    "this broker has no durable storage for counters",
-                )
-                .with_retry(felix_wire::RetryClass::Fatal)
-                .into());
+            let Some(answered) = on_raft.await else {
+                return Err(not_open(engine, &shard_key));
             };
-            match request {
-                CacheRequest::CounterAdd { delta } => {
-                    fence::enter(ingress, Some(&shard_key)).map_err(ClientError::from)?;
-                    let (sum, _) = counters
-                        .add(tenant_id, namespace, cache, shard, key, delta)
-                        .await
-                        .map_err(storage)?;
-                    // As for a cache write: see `apply_cache_local`.
-                    fence::answer_lease(ingress)?;
-                    Ok(Some(sum))
-                }
-                CacheRequest::CounterGet => {
-                    refuse_read_on_lapse(ingress)?;
-                    let sum = counters
-                        .get(tenant_id, namespace, cache, shard, key)
-                        .await
-                        .map_err(storage)?;
-                    Ok(sum)
-                }
-                // The counter path never builds these; reaching here is a bug
-                // in this file, not in the caller.
-                other => {
-                    Err(ClientError::internal(format!("not a counter operation: {other:?}")).into())
-                }
-            }
+            Ok(answered.map_err(raft::NotServed::into_anyhow)?.sum)
         }
         CacheRoute::Forward {
             key: forward_key,
@@ -528,28 +395,29 @@ pub(crate) mod raft;
 #[cfg(test)]
 mod tests;
 
-/// A read of a shard this broker leads is refused while its lease has
-/// lapsed: another broker may be leading it, with writes this one never saw.
-fn refuse_read_on_lapse(ingress: Option<&IngressRouter>) -> Result<(), ClientError> {
-    if ingress.is_some_and(|ingress| !ingress.lease_valid()) {
-        use crate::cluster::lease::metrics;
-        metrics::record_refusal(metrics::BOUNDARY_READ);
-        return Err(ClientError::from(fence::Fenced::LeaseLapsed));
+/// Why no group answered for `shard`. On an engine that runs groups, the
+/// shard's has not opened yet, which a retry outlives. A bare engine runs
+/// none and never will: the node starts one for every broker that has a
+/// cache, so only a broker served without it lands here, and retrying would
+/// loop forever.
+fn not_open(engine: &StreamEngine, shard: &ShardKey) -> anyhow::Error {
+    if engine.runs_raft() {
+        return raft::not_open(shard);
     }
-    Ok(())
+    tracing::error!(
+        tenant_id = %shard.tenant_id,
+        namespace = %shard.namespace,
+        cache = %shard.stream,
+        "a cache operation reached a broker that runs no shard groups"
+    );
+    ClientError::internal(
+        "this broker runs no shard groups, so it serves no caches or counters; \
+         serve it with the engine `node` starts",
+    )
+    .with_retry(felix_wire::RetryClass::Fatal)
+    .into()
 }
 
 fn refused(reason: &crate::shards::routing::Reason) -> anyhow::Error {
     ClientError::unavailable(reason, reason.to_string()).into()
-}
-
-fn outcome(written: felix_storage::ConditionalWrite) -> ForwardCacheOutcome {
-    ForwardCacheOutcome {
-        applied: written.applied,
-        version: written.version,
-    }
-}
-
-fn storage(err: impl std::fmt::Display) -> anyhow::Error {
-    ClientError::new(felix_wire::ErrorCode::Storage, err.to_string()).into()
 }

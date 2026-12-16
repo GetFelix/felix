@@ -22,10 +22,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use felix_storage::log::LogRecord;
+use felix_wire::SkipReason;
 
 use super::{ClaimedDurable, ClaimedPublish, PublishOutcome};
 use crate::broker::shards::StreamHandle;
 use crate::commit::{CommitRecord, StateOp};
+use crate::durable::StreamLog;
 use crate::error::{BrokerError, Result};
 use crate::stream::{
     DeliveryEnvelope, HeldBatch, HeldBytes, Pass, QueuedDelivery, StreamState, SubQueuePolicy,
@@ -63,6 +65,8 @@ pub(super) struct Completion {
     /// Offsets just below a released batch that hold no record, as its
     /// engine counted them.
     skipped_before: u64,
+    /// Why those offsets hold no record.
+    skip_reason: SkipReason,
 }
 
 /// A batch in the ring, part way through its fanout.
@@ -125,6 +129,7 @@ impl Completion {
             delivery: None,
             released_at: None,
             skipped_before: 0,
+            skip_reason: SkipReason::Removed,
         }
     }
 
@@ -146,6 +151,7 @@ impl Completion {
             delivery: None,
             released_at: Some(batch.first_offset),
             skipped_before: batch.skipped_before,
+            skip_reason: batch.skip_reason,
         }
     }
 
@@ -223,6 +229,7 @@ impl Completion {
             trim: self.trim,
             ring_applied: self.ring_applied.take(),
             skipped_before: 0,
+            skip_reason: SkipReason::Removed,
             gap: false,
             gap_end: None,
             blanks: 0,
@@ -380,6 +387,8 @@ impl Completion {
             .ok_or(BrokerError::PublishSuperseded {
                 first_offset: first_offset.unwrap_or_default(),
             })?;
+        // The ring counts only records that are never delivered, a removal,
+        // so a count from the engine keeps its own reason.
         let skipped_before = skipped_before.max(self.skipped_before);
         // A commit's state updates are in the view now.
         if let Some(applied) = self.ring_applied.take() {
@@ -395,7 +404,7 @@ impl Completion {
         let envelope = DeliveryEnvelope::published(
             &self.payloads,
             first_offset,
-            skipped_before,
+            (skipped_before, self.skip_reason),
             self.publisher.clone(),
             self.timestamp_micros,
             self.record_headers.clone(),
@@ -870,7 +879,7 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
         if page.is_empty() {
             break;
         }
-        for LogBatch { batch, is_commit } in group_records(page, &mut skip_from) {
+        for LogBatch { batch, is_commit } in group_records(log, page, &mut skip_from) {
             // Committed, so it cannot be cut: a trim may rely on it.
             if is_commit {
                 state.commits.seen.store(true, Ordering::Release);
@@ -901,9 +910,9 @@ struct LogBatch {
 /// contiguous records with one append time and one publisher. A commit is a
 /// batch of its own, its event going to readers (one that does not decode
 /// goes out as it is, as `client_record` returns it). Each batch reports the
-/// offsets from `skip_from` up to it as holding no record, and `skip_from`
-/// ends past the last.
-fn group_records(page: Vec<LogRecord>, skip_from: &mut u64) -> Vec<LogBatch> {
+/// offsets from `skip_from` up to it as holding no record, with the reason
+/// `log` gives for them, and `skip_from` ends past the last.
+fn group_records(log: &StreamLog, page: Vec<LogRecord>, skip_from: &mut u64) -> Vec<LogBatch> {
     let mut batches = Vec::new();
     let mut records = page.into_iter().peekable();
     while let Some(first) = records.next() {
@@ -927,6 +936,7 @@ fn group_records(page: Vec<LogRecord>, skip_from: &mut u64) -> Vec<LogBatch> {
             trim: None,
             ring_applied: None,
             skipped_before: first.offset.saturating_sub(*skip_from),
+            skip_reason: log.skip_reason(*skip_from..first.offset),
             gap: false,
             gap_end: None,
             blanks: 0,

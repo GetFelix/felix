@@ -6,12 +6,13 @@
 //!
 //! All of it is kept in memory. A member starts from the snapshot in the
 //! group's [`SnapshotStore`] and openraft applies the log above it again.
-//! A stream shard's snapshot holds no records, only the cut batches its log
-//! refuses by name and the group table as of its last entry
+//! A stream shard's snapshot holds no records, only the producers its log
+//! forgot, which it refuses by name, and the group table as of its last entry
 //! ([`StreamSnapshot`]); a cache shard's is its projection as of the
 //! snapshot's last entry.
 
 use felix_storage::log::Index;
+use felix_storage::log::position::one_per_entry;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
@@ -33,11 +34,11 @@ use openraft::{EntryPayload, OptionalSend};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 
-use super::cache::{CacheCommand, CacheState, CacheWatch, Cut};
+use super::cache::{CacheState, CacheWatch, Cut, Writes, cache_snapshot_end};
 use super::codec::{ShardCodec, StoredMembership, invalid};
-use super::commit::{self, Commits, Holds, OpenBatch, Skips};
+use super::commit::{self, Commits, Holds, Skips};
 use super::stream_snapshot::StreamSnapshot;
-use super::types::{CondPlace, ShardTypes};
+use super::types::{Command, ShardTypes};
 use crate::ShardKind;
 
 /// A cache group's projection, shared by its state machine, which writes
@@ -157,27 +158,33 @@ impl Machine {
             None => State::default(),
         };
         let data = stored.map(|stored| stored.data).unwrap_or_default();
-        let mut snapshot_end = None;
+        let snapshot_end;
         let mut snapshot_rule = false;
         let (cache, groups) = match kind {
             // The table as of the snapshot's last entry; openraft applies
             // the group entries above it again.
             ShardKind::Stream => {
                 let carried = StreamSnapshot::decode(&data)?;
-                snapshot_end = state.last_applied.map(|id| carried.end_after(id.index));
+                snapshot_end = state
+                    .last_applied
+                    .map(|id| carried.end_after(id.index))
+                    .transpose()?;
                 snapshot_rule = carried.switched;
                 let mut groups = ShardGroups::default();
                 groups.reset(carried.groups);
                 (None, Some(Arc::new(parking_lot::RwLock::new(groups))))
             }
             ShardKind::Cache => {
+                snapshot_end = state
+                    .last_applied
+                    .map(|id| snapshot_end_of(&data, id.index + 1));
                 let mut restored = restore(data, state.last_applied.is_some()).await?;
-                restored.restored_through(state.last_applied.map_or(0, |id| id.index));
+                restored.restored_through(snapshot_end.map_or(0, |end| end.saturating_sub(1)));
                 (Some(Arc::new(parking_lot::RwLock::new(restored))), None)
             }
         };
         let applied = state.last_applied.as_ref().map(point);
-        let end = applied_end(log, applied, snapshot_end)?;
+        let end = applied_end(log, applied, snapshot_end, kind)?;
         let switched = match (log.filter(|_| matches!(kind, ShardKind::Stream)), applied) {
             (Some(log), Some(at)) => log
                 .switched_after(at.index)
@@ -185,8 +192,7 @@ impl Machine {
                 .unwrap_or(snapshot_rule),
             _ => snapshot_rule,
         };
-        let commits = Commits::resumed(applied, end, switched)
-            .in_batch(open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), end).await?);
+        let commits = Commits::resumed(applied, end, switched);
         let (published, watched) = watch::channel(commits.clone());
         let applied = Queue::new();
         let waiters = applied.waiters();
@@ -249,20 +255,80 @@ impl Machine {
 /// snapshot's end: that comes from the stream snapshot, `snapshot_end`, or
 /// for a cache shard from the index. A log that holds the entry and cannot
 /// read it fails the open: resuming at a guessed offset would set this
-/// member apart.
-fn applied_end(
+/// member apart. So does a stream with neither: the snapshot it applied
+/// from always gives one.
+pub(super) fn applied_end(
     log: Option<&FrameStore>,
     applied: Option<LogPoint>,
     snapshot_end: Option<u64>,
+    kind: ShardKind,
 ) -> io::Result<u64> {
     let Some(at) = applied else { return Ok(0) };
     let held = match log {
         Some(log) => log.next_offset_after(at.index).map_err(io::Error::other)?,
         None => None,
     };
-    Ok(held
-        .or(snapshot_end)
-        .unwrap_or_else(|| commit::end_without_marker(at.index)))
+    match (held.or(snapshot_end), kind) {
+        (Some(end), _) => Ok(end),
+        (None, ShardKind::Cache) => Ok(commit::end_without_marker(at.index)),
+        (None, ShardKind::Stream) => Err(invalid(format!(
+            "a stream applied through entry {} has no end in its log or snapshot",
+            at.index
+        ))),
+    }
+}
+
+/// The offset after a cache snapshot whose last entry is `index` - 1, `from`
+/// being the entry after it: what its data carries, else one past that
+/// index.
+fn snapshot_end_of(data: &[u8], from: u64) -> u64 {
+    cache_snapshot_end(data).map_or(from, |carried| carried.end)
+}
+
+/// The end a cache snapshot at the entry `index` ending at `end` carries:
+/// none when it is one past the index, as every cache log's was before
+/// batches of writes, so such a snapshot reads the same to any build.
+fn carried_cache_end(index: Option<u64>, end: u64) -> Option<u64> {
+    let implied = index.map_or(0, |index| commit::end_without_marker(Index::new(index)));
+    (end != implied).then_some(end)
+}
+
+/// A cache log's offsets, counted entry by entry as [`Commits`] counts
+/// them. A cache log never holds the offset-rule marker, so an entry takes
+/// one offset per write and one if it holds none.
+struct CacheOffsets {
+    next: u64,
+    /// Set once an entry or a snapshot set where offsets start.
+    started: bool,
+}
+
+impl CacheOffsets {
+    /// Counting from a snapshot that ends at `end`, or from the log's first
+    /// entry.
+    fn after(end: Option<u64>) -> Self {
+        Self {
+            next: end.unwrap_or(0),
+            started: end.is_some(),
+        }
+    }
+
+    /// The base offset of the entry at `index`, which holds `command` or
+    /// is a blank or a membership change, and count past it.
+    fn take(&mut self, index: u64, command: Option<&Command>) -> u64 {
+        let base = match self.started {
+            true => self.next,
+            false => self.next.max(one_per_entry::offset_at(Index::new(index))),
+        };
+        let taken = command.map_or(1, |command| u64::from(command.records()));
+        self.started = true;
+        self.next = base + taken;
+        base
+    }
+
+    /// The offset after the last entry counted.
+    fn end(&self) -> u64 {
+        self.next
+    }
 }
 
 /// The next offset a stream snapshot at the entry `index` ending at `end`
@@ -312,63 +378,6 @@ fn rule_after(log: &FrameStore, snapshots: &SnapshotStore, index: Option<u64>) -
             log.label()
         ))),
     }
-}
-
-/// The conditional batch a stream shard's log holds the applied entries
-/// inside, read back from the log the way a disk read resolves it. `end`
-/// is the offset after the last applied entry. Apply keeps it in memory, so
-/// only a member that resumes there asks. `None` when the log no longer
-/// holds the entries (a purge or an install dropped them): its reads then
-/// see the rest of the batch the same way.
-async fn open_batch(log: Option<&FrameStore>, end: u64) -> io::Result<Option<OpenBatch>> {
-    use felix_storage::log::{AppendOnlyLog, ReadRange, RecordMark, conditional};
-    // The last record below `end`.
-    let (Some(log), Some(at)) = (log, end.checked_sub(1)) else {
-        return Ok(None);
-    };
-    let last = log
-        .read_range_with_trims(ReadRange {
-            start: at.max(log.base_offset()),
-            max_bytes: 1,
-        })
-        .await
-        .map_err(io::Error::other)?;
-    let Some(RecordMark::CondPiece(piece)) = last
-        .first()
-        .filter(|record| record.offset == at)
-        .map(|record| record.mark)
-    else {
-        return Ok(None);
-    };
-    let from = at
-        .saturating_sub(u64::from(piece.position))
-        .max(log.base_offset());
-    let mut records = Vec::new();
-    let mut next = from;
-    while next < end {
-        let page = log
-            .read_range_with_trims(ReadRange {
-                start: next,
-                max_bytes: 1 << 20,
-            })
-            .await
-            .map_err(io::Error::other)?;
-        let Some(last) = page.last() else { break };
-        next = last.offset + 1;
-        records.extend(page.into_iter().filter(|record| record.offset < end));
-    }
-    let resolved = conditional::resolve(records, end, end);
-    let (Some(first), Some(last)) = (resolved.pending.first(), resolved.pending.last()) else {
-        return Ok(None);
-    };
-    Ok(match last.mark {
-        RecordMark::CondPiece(piece) => Some(OpenBatch {
-            first: first.offset,
-            next: piece.position + 1,
-            len: piece.len,
-        }),
-        _ => None,
-    })
 }
 
 /// A state machine as [`Machine::open`] opened it, and what the member's
@@ -580,7 +589,9 @@ pub(crate) fn base_snapshot(
 /// stored snapshot of the copy in `dir` with every entry after it through
 /// `base` applied, and `voters` as the membership, held at `gap_end`. The
 /// log must end at `base`. Every voter holds the same base, so every voter
-/// folds the same state whatever snapshot it starts from.
+/// folds the same state whatever snapshot it starts from. The gap's end
+/// comes with the epoch's first offset as its base records it, `None` to
+/// derive it from the base.
 ///
 /// A stored snapshot past `base` is refused: it holds entries the re-form
 /// drops. The one exception is this fold itself, stored by a start that
@@ -591,7 +602,7 @@ pub(crate) async fn gap_snapshot(
     kind: ShardKind,
     voters: &std::collections::BTreeSet<super::types::MemberId>,
     base: Option<LogPoint>,
-    gap_end: LogPoint,
+    (gap_end, first_offset): (LogPoint, Option<u64>),
     carry_offsets: bool,
 ) -> io::Result<StoredSnapshot> {
     let label = dir.display().to_string();
@@ -629,7 +640,16 @@ pub(crate) async fn gap_snapshot(
         None => 0,
     };
     let data = stored.map(|stored| stored.data).unwrap_or_default();
-    let data = fold_through(log, kind, data, from, base, gap_end, carry_offsets).await?;
+    let data = fold_through(
+        log,
+        kind,
+        data,
+        from,
+        base,
+        (gap_end, first_offset),
+        carry_offsets,
+    )
+    .await?;
     Ok(StoredSnapshot { last, meta, data })
 }
 
@@ -650,7 +670,16 @@ pub(crate) async fn gap_snapshot_in(
         felix_storage::raft_log::FrameStoreConfig::from(config),
     )
     .map_err(io::Error::other)?;
-    let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end, carry_offsets).await;
+    let folded = gap_snapshot(
+        dir,
+        &log,
+        kind,
+        voters,
+        base,
+        (gap_end, None),
+        carry_offsets,
+    )
+    .await;
     log.close().await.map_err(io::Error::other)?;
     folded
 }
@@ -663,12 +692,13 @@ async fn fold_through(
     data: Bytes,
     from: u64,
     base: Option<LogPoint>,
-    gap_end: LogPoint,
+    (gap_end, first_offset): (LogPoint, Option<u64>),
     carry_offsets: bool,
 ) -> io::Result<Bytes> {
     let applied = from > 0;
     let mut groups = ShardGroups::default();
     let mut cache = None;
+    let mut offsets = CacheOffsets::after(applied.then(|| snapshot_end_of(&data, from)));
     match kind {
         ShardKind::Stream => groups.reset(StreamSnapshot::decode(&data)?.groups),
         ShardKind::Cache => cache = Some(restore(data, applied).await?),
@@ -692,13 +722,19 @@ async fn fold_through(
                 )));
             }
             for entry in entries {
-                let EntryPayload::Normal(command) = &entry.payload else {
+                let command = match &entry.payload {
+                    EntryPayload::Normal(command) => Some(command),
+                    _ => None,
+                };
+                let base = offsets.take(entry.log_id.index, command);
+                let Some(command) = command else {
                     continue;
                 };
-                let index = entry.log_id.index;
                 if let Some(cache) = &mut cache {
-                    let decoded = CacheCommand::decode(&command.payload)?;
-                    cache.apply(index, command.timestamp_micros, &decoded);
+                    let writes = Writes::of(command)?;
+                    for (offset, (stamp, write)) in (base..).zip(writes.as_slice()) {
+                        cache.apply(offset, *stamp, write);
+                    }
                 } else if command.group {
                     let decoded = GroupEntry::decode(&command.payload)
                         .map_err(|err| invalid(format!("a group entry does not decode: {err}")))?;
@@ -709,10 +745,11 @@ async fn fold_through(
             next = end + 1;
         }
     }
+    let end = gap_end_offset(log, base, gap_end, first_offset)?;
     if let Some(mut cache) = cache {
-        return cpu(move || cache.cut().snapshot()).await;
+        let end = carried_cache_end(Some(gap_end.index.get()), end);
+        return cpu(move || cache.cut().snapshot(end)).await;
     }
-    let end = gap_end_offset(log, base, gap_end)?;
     // The gap carries the base's rule over, as the re-form's purged id does.
     let switched = log
         .epoch_switched(base.map(|base| base.index))
@@ -723,8 +760,8 @@ async fn fold_through(
                 log.label()
             ))
         })?;
-    let cuts = log
-        .forgotten_cuts_from(end)
+    let forgotten = log
+        .forgotten_producers_from(end)
         .await
         .map_err(io::Error::other)?;
     let purge = log
@@ -736,7 +773,7 @@ async fn fold_through(
             headers: trim.headers,
         });
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups: groups.table().clone(),
         purge,
         next_offset: carried_end(carry_offsets, switched, Some(gap_end.index.get()), end)?,
@@ -746,11 +783,17 @@ async fn fold_through(
 }
 
 /// The offset after a re-form's gap: where the epoch's first entry starts,
-/// as the frame log derives it from the base's end. A member that installs
-/// the gap snapshot and one that keeps the base must agree on it.
-fn gap_end_offset(log: &FrameStore, base: Option<LogPoint>, gap_end: LogPoint) -> io::Result<u64> {
+/// the first offset its base records or, without one, as the frame log
+/// derives it from the base's end. A member that installs the gap snapshot
+/// and one that keeps the base must agree on it.
+fn gap_end_offset(
+    log: &FrameStore,
+    base: Option<LogPoint>,
+    gap_end: LogPoint,
+    first_offset: Option<u64>,
+) -> io::Result<u64> {
     let base = base.map(|base| base.index);
-    log.epoch_first_offset(base, gap_end.index.next())
+    log.epoch_first_offset(base, gap_end.index.next(), first_offset)
         .map_err(io::Error::other)?
         .ok_or_else(|| {
             invalid(format!(
@@ -763,8 +806,10 @@ fn gap_end_offset(log: &FrameStore, base: Option<LogPoint>, gap_end: LogPoint) -
 /// Every change in `[from, tail)` that `keep` takes, in offset order, made
 /// by folding the log above the stored snapshot into a copy of its state.
 /// Apply is deterministic, so the copy makes the changes the live state
-/// made. `tail` is one past the live state's applied index, read after the
-/// watch registered, so only applied and so committed entries are read.
+/// made. `tail` is the live state's edge, one past the last offset it
+/// applied, read after the watch registered, so only applied and so
+/// committed entries are folded: an entry is folded only when it starts
+/// below `tail`.
 ///
 /// `None` when the snapshot already covers `from`, or the log no longer
 /// holds every entry above it: those changes are compacted away, as a
@@ -779,18 +824,14 @@ pub(crate) async fn replay_from_log(
     // A purge after the snapshot was read leaves the log short of it, and
     // the snapshot that let the purge happen is read on the next try.
     'fold: for _ in 0..3 {
-        // The covered index is kept in memory: a resume the snapshot covers
+        // The covered end is kept in memory: a resume the snapshot covers
         // is answered without reading the file.
-        if snapshots
-            .covers()
-            .is_some_and(|id| id.index >= Index::new(from))
-        {
+        if snapshots.covered_end().is_some_and(|(_, end)| end > from) {
             return Ok(None);
         }
         let (start, data) = match snapshots.open_current().await? {
             Some(reader) => {
                 let start = match reader.last() {
-                    Some(id) if id.index >= Index::new(from) => return Ok(None),
                     Some(id) => id.index.next().get(),
                     None => 0,
                 };
@@ -798,10 +839,15 @@ pub(crate) async fn replay_from_log(
             }
             None => (0, Bytes::new()),
         };
-        let mut state = restore(data, start > 0).await?;
-        if let Some(index) = start.checked_sub(1) {
-            state.restored_through(index);
+        let restored_end = (start > 0).then(|| snapshot_end_of(&data, start));
+        if restored_end.is_some_and(|end| end > from) {
+            return Ok(None);
         }
+        let mut state = restore(data, start > 0).await?;
+        if let Some(end) = restored_end {
+            state.restored_through(end.saturating_sub(1));
+        }
+        let mut offsets = CacheOffsets::after(restored_end);
         let changes = parking_lot::Mutex::new(Vec::new());
         let report = |change: &super::cache::Change| {
             if change.offset >= from && keep(&change.key) {
@@ -809,8 +855,11 @@ pub(crate) async fn replay_from_log(
             }
             false
         };
+        // Every entry takes at least one offset, so the entry that starts
+        // at an offset is at or below that index: reading up to `tail` by
+        // index reads every entry below it.
         let mut next = start;
-        while next < tail {
+        'read: while next < tail {
             let end = tail.min(next.saturating_add(FOLD_READ));
             let Ok(entries) = reader.try_get_log_entries(next..end).await else {
                 continue 'fold;
@@ -819,17 +868,22 @@ pub(crate) async fn replay_from_log(
                 if entry.log_id.index != next {
                     continue 'fold;
                 }
+                if offsets.end() >= tail {
+                    break 'read;
+                }
                 next += 1;
-                let EntryPayload::Normal(command) = &entry.payload else {
+                let command = match &entry.payload {
+                    EntryPayload::Normal(command) => Some(command),
+                    _ => None,
+                };
+                let base = offsets.take(entry.log_id.index, command);
+                let Some(command) = command else {
                     continue;
                 };
-                let decoded = CacheCommand::decode(&command.payload)?;
-                state.apply_reporting(
-                    entry.log_id.index,
-                    command.timestamp_micros,
-                    &decoded,
-                    Some(&report),
-                );
+                let writes = Writes::of(command)?;
+                for (offset, (stamp, write)) in (base..).zip(writes.as_slice()) {
+                    state.apply_reporting(offset, *stamp, write, Some(&report));
+                }
             }
             if next < end {
                 break;
@@ -916,10 +970,14 @@ impl Builder {
         // A panic or JoinError in the encode fails the build, which stops
         // the member. A cache member whose parse fails in `Group::dispatch`
         // refuses the snapshot and keeps running. A stream member parses
-        // in `install_snapshot` and stops: without the refusals it would
-        // write a cut batch again.
+        // in `install_snapshot` and stops: without the forgotten producers it
+        // would accept a re-send it had refused.
         let data = match (self.cut.take(), &self.log) {
-            (Some(cut), _) => cpu(move || cut.snapshot()).await?,
+            (Some(cut), _) => {
+                let index = self.state.last_applied.map(|id| id.index);
+                let end = carried_cache_end(index, self.applied_end);
+                cpu(move || cut.snapshot(end)).await?
+            }
             (None, Some(log)) => {
                 let groups = self.groups.take().unwrap_or_default();
                 let index = self.state.last_applied.map(|id| id.index);
@@ -1054,15 +1112,15 @@ impl Builder {
                 }
             }
         };
-        let cuts = log
-            .forgotten_cuts_from(end)
+        let forgotten = log
+            .forgotten_producers_from(end)
             .await
             .map_err(io::Error::other)?;
         let trim = log
             .head_trim()
             .ok_or_else(|| io::Error::other("the floor a purge snapshot carries is gone"))?;
         let data = StreamSnapshot {
-            cuts,
+            forgotten,
             groups: groups.table().clone(),
             purge: Some(CarriedFloor {
                 offset: trim.offset,
@@ -1087,8 +1145,8 @@ impl Builder {
     }
 }
 
-/// A stream shard's snapshot data: the cut batches a member whose log starts
-/// right after the snapshot's last entry has to refuse by name, and
+/// A stream shard's snapshot data: the forgotten producers a member whose log
+/// starts right after the snapshot's last entry has to refuse by name, and
 /// `groups`, the group table folded up to that entry. A member that
 /// installs the snapshot holds no record below it, so the batches the log
 /// forgot, or would forget once purged there, and the group writes below
@@ -1108,8 +1166,8 @@ async fn stream_data(
     switched: bool,
     groups: GroupTable,
 ) -> io::Result<Bytes> {
-    let cuts = log
-        .forgotten_cuts_from(base)
+    let forgotten = log
+        .forgotten_producers_from(base)
         .await
         .map_err(io::Error::other)?;
     // Only a member that keeps a carried floor names one, and then the
@@ -1123,7 +1181,7 @@ async fn stream_data(
             headers: trim.headers,
         });
     Ok(StreamSnapshot {
-        cuts,
+        forgotten,
         groups,
         purge,
         next_offset,
@@ -1279,11 +1337,14 @@ impl Machine {
                     break;
                 }
             };
+            // Decided at the entry's base offset, which every member counts
+            // the same from the entries below it.
+            let base = self.commits.base_of(entry.log_id.index);
             if let (Some(cache), EntryPayload::Normal(command)) = (&self.cache, &entry.payload) {
                 // An entry this build cannot read stops the member. Skipping
                 // it would leave this member's state unlike the others'.
-                let command = match CacheCommand::decode(&command.payload) {
-                    Ok(decoded) => (command.timestamp_micros, decoded),
+                let writes = match Writes::of(command) {
+                    Ok(writes) => writes,
                     Err(err) => {
                         applied = Err(err);
                         break;
@@ -1292,22 +1353,15 @@ impl Machine {
                 // Before the commit table moves, so a write that waits on
                 // its commit finds its answer.
                 let mut state = cache.write();
-                match &self.watch {
-                    Some(watch) if watch.watching() => {
-                        let report = |change: &_| watch.report(change);
-                        state.apply_reporting(
-                            entry.log_id.index,
-                            command.0,
-                            &command.1,
-                            Some(&report),
-                        );
-                    }
-                    _ => {
-                        state.apply_reporting(entry.log_id.index, command.0, &command.1, None);
-                    }
+                let watch = self.watch.as_ref().filter(|watch| watch.watching());
+                let report =
+                    |change: &super::cache::Change| watch.is_some_and(|watch| watch.report(change));
+                let report = watch.map(|_| &report as &dyn Fn(&super::cache::Change) -> bool);
+                for (offset, (stamp, write)) in (base..).zip(writes.as_slice()) {
+                    state.apply_reporting(offset, *stamp, write, report);
                 }
                 drop(state);
-                written += 1;
+                written += writes.as_slice().len();
             }
             if let (Some(groups), EntryPayload::Normal(command)) = (&self.groups, &entry.payload)
                 && command.group
@@ -1329,15 +1383,12 @@ impl Machine {
             // openraft applies entries read back from the log, where a
             // conditional publish off its offset is already a blank. Checked
             // again in case one ever reaches apply as the command.
-            // Decided at the entry's base offset, which every member counts
-            // the same from the entries below it.
-            let base = self.commits.base_of(entry.log_id.index);
             let holds = match &entry.payload {
                 EntryPayload::Normal(command) if command.offset_rule => Holds::Marker,
                 EntryPayload::Normal(command) if command.holds_record_at(base) => {
-                    match command.cond {
-                        Some(CondPlace { position, len }) => Holds::Piece { position, len },
-                        None => Holds::Record,
+                    match command.packed {
+                        packed if packed > 1 => Holds::Records(packed),
+                        _ => Holds::Record,
                     }
                 }
                 _ => Holds::Nothing,
@@ -1474,7 +1525,7 @@ impl Machine {
             (
                 Some(log),
                 Some(StreamSnapshot {
-                    cuts,
+                    forgotten,
                     groups,
                     purge,
                     next_offset,
@@ -1489,7 +1540,7 @@ impl Machine {
                 // there would lower the floor of a member installing it.
                 if rewrite {
                     data = StreamSnapshot {
-                        cuts: cuts.clone(),
+                        forgotten: forgotten.clone(),
                         groups: groups.clone(),
                         purge: log.carried_floor(),
                         next_offset,
@@ -1497,22 +1548,34 @@ impl Machine {
                     }
                     .encode();
                 }
-                debug_assert!(next_offset.is_some() || !switched, "FLSW carries its end");
-                let base = meta.last_log_id.map_or(0, |id| {
-                    next_offset.unwrap_or_else(|| commit::end_without_marker(Index::new(id.index)))
-                });
+                let base = match (meta.last_log_id, next_offset) {
+                    (None, _) => 0,
+                    (Some(_), Some(end)) => end,
+                    (Some(id), None) if switched => {
+                        return Err(invalid(format!(
+                            "a stream snapshot at entry {} is past the offset-rule marker and carries no end",
+                            id.index
+                        )));
+                    }
+                    (Some(id), None) => commit::end_without_marker(Index::new(id.index)),
+                };
                 installed_end = Some(base);
                 installed_rule = switched;
-                log.remember_forgotten_cuts(base, cuts)
+                log.remember_forgotten_producers(base, forgotten)
                     .await
                     .map_err(io::Error::other)?;
                 Some(groups)
             }
             _ => None,
         };
+        if self.cache.is_some() {
+            installed_end = meta
+                .last_log_id
+                .map(|id| snapshot_end_of(&data, id.index + 1));
+        }
         store(&self.snapshots, meta, data).await?;
         if let (Some(cache), Some(mut restored)) = (&self.cache, restored) {
-            restored.restored_through(meta.last_log_id.map_or(0, |id| id.index));
+            restored.restored_through(installed_end.map_or(0, |end| end.saturating_sub(1)));
             let mut state = cache.write();
             // Under the lock, so no watch reads the new state as its own.
             if let Some(watch) = &self.watch {
@@ -1532,15 +1595,24 @@ impl Machine {
         self.report_applied();
         // Only the snapshot's last entry is known by term now.
         let applied = meta.last_log_id.as_ref().map(point);
-        // A stream snapshot's end is the one it carries, as the forgotten
-        // cuts' base above is. A cache shard's offsets are its indexes.
-        let end = installed_end
-            .unwrap_or_else(|| applied.map_or(0, |at| commit::end_without_marker(at.index)));
+        // A snapshot's end is the one it carries, as the forgotten
+        // producers' base above is, else one past its index.
+        let end = match (installed_end, applied) {
+            (Some(end), _) => end,
+            (None, None) => 0,
+            // One past the index holds only below the marker.
+            (None, Some(at)) if self.commits.switched() => {
+                return Err(invalid(format!(
+                    "a snapshot through entry {} is past the offset-rule marker and carries no end",
+                    at.index
+                )));
+            }
+            (None, Some(at)) => commit::end_without_marker(at.index),
+        };
         // By index: past the marker, entries that hold no record take no
         // offset, so a snapshot can be ahead at the same end.
         if applied.map(|at| at.index) > self.commits.applied().map(|at| at.index) {
-            let batch = open_batch(self.log.as_ref(), end).await?;
-            self.commits = Commits::resumed(applied, end, installed_rule).in_batch(batch);
+            self.commits = Commits::resumed(applied, end, installed_rule);
             self.quiet = 0..0;
             if self.publish() {
                 self.wake();

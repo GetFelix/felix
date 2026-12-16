@@ -49,7 +49,7 @@ enum Feed {
 
 /// What [`Feed::next`] produced.
 enum Item {
-    Record(u32, Event),
+    Record(u32, Box<Event>),
     /// A shard's owner stopped answering; a sharded subscription re-establishes it.
     ShardLost,
     Other,
@@ -65,7 +65,7 @@ impl Feed {
             Feed::One(sub) => single(sub.next_event().await),
             Feed::Direct(sub) => single(sub.next_event().await),
             Feed::All(sub) => Ok(match sub.next().await {
-                Some(ShardEvent::Record { shard, event }) => Item::Record(shard, event),
+                Some(ShardEvent::Record { shard, event }) => Item::Record(shard, Box::new(event)),
                 Some(ShardEvent::ShardLost { .. }) => Item::ShardLost,
                 Some(_) => Item::Other,
                 None => Item::Ended,
@@ -79,7 +79,7 @@ impl Feed {
 /// run, not a failure of it.
 fn single(next: Result<Option<Event>>) -> Result<Item> {
     match next {
-        Ok(Some(event)) => Ok(Item::Record(0, event)),
+        Ok(Some(event)) => Ok(Item::Record(0, Box::new(event))),
         Ok(None) => Ok(Item::Ended),
         Err(err) if err.chain().any(|cause| cause.is::<SubscriptionDropped>()) => Ok(Item::Dropped),
         Err(err) => Err(err),

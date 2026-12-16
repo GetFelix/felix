@@ -6,6 +6,7 @@
 //! Run with `cargo test -p felix-cluster --test failures written_commit::`.
 use felix_cluster::{Cluster, ClusterConfig, StreamSpec};
 use serial_test::serial;
+use std::time::Duration;
 
 const STREAM: &str = "orders";
 const PUBLISHES: usize = 20;
@@ -66,7 +67,13 @@ async fn leaves_the_fsync_to_the_tick(extra_env: Vec<(String, String)>) {
     })
     .await
     .expect("start");
-    let owner = cluster.owner(STREAM).await.expect("owner");
+    // Placement names an owner before its Raft group has elected one, and a
+    // publish there in that gap is refused as not ready. Publish through the
+    // member that leads.
+    let owner = cluster
+        .serving_leader(STREAM, Duration::from_secs(30))
+        .await
+        .expect("leader");
     let strict_before = summed(&cluster, "felix_storage_sync_batch_appends_count").await;
     let syncs_before = summed(&cluster, "felix_storage_sync_total").await;
     for i in 0..PUBLISHES {

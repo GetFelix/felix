@@ -1,0 +1,448 @@
+# Encryption at rest: design
+
+Status: decided, being built for 0.9.0. The decisions are collected at the
+end. This replaces the "Envelope encryption per region and tenant" line in
+[`design.md`](design.md) with a concrete design, and closes the "No
+encryption at rest" gap on the
+[threat model page](../docs-site/src/content/docs/security/threat-model.md).
+It complements [`tenant-key-custody-design.md`](tenant-key-custody-design.md),
+which keeps signing seeds away from members that do not need them. This
+design keeps every byte Felix stores unreadable to someone who reads the disk,
+a backup or an offloaded object without the keys.
+
+## Why post-quantum now
+
+In late November and early December 2026 three things landed together.
+Anthropic published lattice cryptanalysis describing a theoretical quantum
+attack on the problem under ML-KEM and ML-DSA. The UK NCSC said on 1
+December that it is no threat to the standardised algorithms and that
+migration should continue on schedule with cryptographic agility built in.
+On 2 December the NSA, CISA and ONCD said that weaknesses AI labs had found
+affect "some cryptography currently in use" without an immediate,
+widespread threat, and pushed for faster migration to post-quantum
+algorithms. The NSA advisory lists CNSA 2.0 parameters: ML-KEM-1024,
+AES-256 and SHA-384. Symmetric ciphers and hashes are not affected.
+
+Three consequences for Felix:
+
+- The bulk cipher is not the problem. AES-256-GCM over stored data keeps
+  about 128 bits of security against a quantum attacker.
+- The exposure is every place a key crosses a public-key boundary: a data
+  key wrapped to a public key, and any channel that carries key material or
+  decrypted data, protected by a key exchange. Data written to disk today
+  and copied by an attacker can be opened years later if that wrap or that
+  key exchange breaks. This is the "harvest now, decrypt later" case, and it
+  is the reason to use post-quantum wrapping from the first release that
+  encrypts anything.
+- Neither family of public-key math is beyond doubt right now: lattices got
+  new theoretical analysis, and the agencies say some classical
+  cryptography is weakened. So every public-key step is hybrid, ML-KEM and
+  an elliptic curve together, and opening a key needs both to be broken.
+  Every wrapped key also names its suite, so a suite can be retired without
+  a new format.
+
+## What is stored today
+
+Everything goes through `crates/server/felix-storage/src/io.rs` and
+`fs.rs`. There is no mmap and no zero-copy path from disk to the network:
+every read decodes and checks a record before it is copied into a
+`LogRecord`. That is what makes an encryption layer inside the record and
+frame codecs practical.
+
+| File | Holds | Written |
+| --- | --- | --- |
+| `<id>.frames` | Every Raft stream and cache shard's log, which is also its data: payloads, keys, headers, publishers, cache values | Appended; a Raft conflict cuts the tail |
+| `<id>.log` | Record segments: non-Raft streams, caches and counters, and the control plane's metadata log, which carries signing seeds | Appended; recovery may cut a torn tail |
+| `raft-snapshot` | A stream shard's consumer groups and producers, or a cache shard's whole state | Replaced whole |
+| `keys.idx` | Every live cache key | Replaced whole after each compaction pass |
+| `head` | Trim records, with their headers | Replaced whole |
+| `producers`, `producers.forgotten` | Producer ids, sequences, digests | Replaced whole |
+| `store/raft-snapshot` (control plane) | The whole metadata store as JSON, with signing seeds and refresh-token hashes | Replaced whole |
+| Offloaded `.segment` objects | Sealed `.log` segments, byte for byte | Uploaded once |
+| Indexes, marks, epochs, ballots, identity and marker files | Offsets, indexes, terms, ids | Replaced or rewritten |
+
+The indexes are derived and never trusted, and the marks and markers hold
+numbers. They stay plaintext.
+
+## Key hierarchy
+
+Four levels. Each wraps the one below it, so rotating a level rewrites only
+the small things that level wraps.
+
+| Key | What it is | Where it lives | Wraps |
+| --- | --- | --- | --- |
+| Root key | A KMS key, or a hybrid key pair in a local file | The custody backend (see "The custody seam") | Tenant key private halves |
+| Tenant key | A hybrid key pair per tenant per cluster | Public half in the metadata store; private half in the metadata store, wrapped to the root key | Shard data keys |
+| Data key (DEK) | 32 random bytes | The shard's `keyring` file, wrapped to the tenant key | Nothing; segment keys derive from it |
+| Segment key | HKDF-SHA-384 of the DEK, the keyring's id, the segment's first index or offset and a random salt in the segment header | Never stored | The segment's frames or records |
+
+A cluster is one region in 0.9, so "per region and tenant" from
+`design.md` is "per cluster and tenant" here. Cluster-scoped data (the
+control plane's store, internal streams) uses a cluster tenant key, held the
+same way.
+
+Data keys never leave the node that made them. Each replica of a Raft group
+has its own keyring and its own data keys, and entries cross between
+replicas decoded, inside the peer QUIC connection. Losing one replica's
+keyring therefore loses that replica's copy only, and the group repairs it
+the way it repairs a lost disk: the member is replaced and copied from a
+peer.
+
+A segment key derives from the keyring's own random id, not from the shard
+directory's name. Same-node copies (`raft_log/frame_copy.rs`, the staging
+in `raft_copy/`, a re-form's base pull) move segment files to another
+directory; they carry the keyring with them, and the segments still open.
+
+## The hybrid wrap
+
+A key is wrapped to a public key with one suite in 0.9:
+
+| | |
+| --- | --- |
+| Suite id | 1 |
+| KEM | ML-KEM-1024 (FIPS 203) and ECDH on P-384 |
+| KDF | HKDF-SHA-384 |
+| AEAD | AES-256-GCM |
+
+The parameters are the `MLKEM1024-P384` KEM of the IETF draft
+`draft-ietf-hpke-pq-05`, with the KDF and AEAD that draft's test vectors use
+for it. ML-KEM-1024 and AES-256 are the CNSA 2.0 choices, and P-384 the
+CNSA 1.0 curve, so the pair satisfies both while the agencies allow hybrids.
+
+Wrapping a 32-byte key `k` to a recipient with ML-KEM encapsulation key
+`pk_m` and P-384 public key `pk_e`:
+
+1. Encapsulate to `pk_m`, giving ciphertext `ct_m` and secret `ss_m`.
+2. Make an ephemeral P-384 key pair `(e, E)` and compute `ss_e = ECDH(e, pk_e)`.
+3. `wrap_key = HKDF-SHA-384(salt = "felix-wrap suite 1", ikm = ss_m ‖ ss_e,
+   info = SHA-384(pk_m ‖ pk_e) ‖ ct_m ‖ E ‖ context)`, 32 bytes.
+4. `sealed = AES-256-GCM(wrap_key, nonce = 0, aad = context, k)`.
+
+The wrapped key on disk is the suite id, the recipient key's 16-byte id,
+`ct_m` (1568 bytes), `E` (97 bytes) and `sealed` (48 bytes). Each wrap uses
+a fresh encapsulation and a fresh ephemeral key, so `wrap_key` is used once
+and a zero nonce is safe.
+
+Both shared secrets go into the KDF, so recovering `k` needs both ML-KEM
+and P-384 broken. Hashing the recipient's public keys and including both
+ciphertexts binds the result to this recipient and this encapsulation,
+which is the same reason X-Wing and the hybrid KEM drafts include them.
+`context` names what the key is for: the cluster id, the tenant id, the
+keyring id and the key's id inside the keyring. A wrapped key copied into
+another shard's keyring, another tenant or another cluster does not open.
+
+This is Felix's own combiner, not HPKE. The hybrid KEM drafts are still
+moving (the generic combiner draft is at revision 12) and Felix only ever
+opens what Felix wrapped, so nothing needs to interoperate yet. When the
+HPKE post-quantum RFC is final, suite 2 is that RFC exactly, checked
+against its test vectors, and suite 1 stays readable.
+
+Every primitive comes from `aws-lc-rs`, which is already in the tree under
+rustls. Felix adds no new cryptography crate, and a FIPS build swaps in
+`aws-lc-fips-sys` without code changes.
+
+## Encrypting frames and records
+
+A frame keeps its header in the clear and encrypts its body:
+
+- The segment header becomes a version 10 header with `ENCRYPTED_FLAG`.
+  It adds the data key's id in the keyring, the suite and a 16-byte random
+  salt. A plaintext segment stays version 9, so a log can hold both, oldest
+  first.
+- The frame body (its records, or the opaque body of a membership or offset
+  rule frame) is replaced by its AES-256-GCM ciphertext and 16-byte tag. The
+  length bits count the tag.
+- The AEAD's associated data is the frame header, bytes `0..36+t`, so the
+  index, generation, base offset, count and kind are authenticated with the
+  body they describe.
+- The nonce is the frame's byte position in the file, 8 bytes big-endian,
+  then 4 zero bytes.
+- `header_crc` and `checksum` are computed as now, over the ciphertext.
+
+Records in a record segment work the same way: the 36-byte header and the
+producer or trim tag stay in the clear, the body (key and headers, payload,
+publisher) is encrypted, and the record header is the associated data.
+
+What stays readable on disk: offsets, Raft indexes, generations, record
+counts, kinds, lengths, timestamps, producer ids and sequences, and the
+directory names, which carry stream and cache names. Those are what recovery
+needs, and hiding the names is a later change (see Questions).
+
+### Why the position is a safe nonce
+
+AES-GCM fails badly if a key ever seals two different plaintexts under one
+nonce. A segment key is used for one file, and the position is unique in
+that file only if no position is written twice. Records are never rewritten,
+but a log can cut its tail and append again over the cut: recovery cuts a
+torn tail, and a Raft conflict cuts the entries a new leader replaces. The
+cut bytes may have reached the disk, and the new bytes differ.
+
+So an encrypted log never appends after a cut in the same file. After any
+cut, the segment is sealed at the cut and the next append opens a new
+segment, with a new salt and so a new key. The rule costs a short segment
+after a crash or a conflict, both rare. With it every byte position under a
+segment key is written at most once, and the nonce needs no state and no
+space.
+
+### What recovery needs
+
+Recovery reads headers only: lengths, CRCs, indexes and offsets are all in
+the clear, and the CRC covers the ciphertext. The torn tail rules in
+[`storage-format.md`](storage-format.md) apply unchanged, and a scan never
+needs a key. Opening a shard for reads needs its keyring unwrapped, and so
+does any open that reads bodies, such as a cache shard rebuilding its
+state.
+
+## Encrypting whole files
+
+Files replaced whole (`keys.idx`, `head`, `producers`,
+`producers.forgotten`) are sealed as one AEAD message under a key derived
+from the shard's newest data key, with a random 96-bit nonce stored in front
+and the file's name and the keyring id as associated data. They are written
+through `state_file::store` as today.
+
+Snapshots can be large and are streamed to peers, so `raft-snapshot` and the
+control plane's snapshot are sealed in 64 KiB chunks. Chunk *i* uses nonce
+*i*, and the associated data names the snapshot's index and generation and
+whether the chunk is the last. A cut or reordered snapshot fails to open,
+and a reader can stream it chunk by chunk. A snapshot sent to a peer is
+opened by the sender and sealed again by the receiver as it writes `.recv`,
+because the receiver has its own keys.
+
+## The custody seam
+
+The root key is behind one trait in `felix-keys`:
+
+```rust
+pub trait KeyCustody: Send + Sync {
+    fn root_id(&self) -> KeyId;
+    fn wrap(&self, key: &SecretKey, context: &[u8]) -> Result<Vec<u8>, KeyError>;
+    fn unwrap(&self, wrapped: &[u8], context: &[u8]) -> Result<SecretKey, KeyError>;
+}
+```
+
+The wrapped form is opaque bytes, because a KMS returns its own format and
+Felix only stores it. The calls are synchronous: they happen when a tenant
+or shard opens, never on the read or write path, and a backend that talks to
+a network service blocks on its own client.
+
+The backends, in the order they ship:
+
+- **Local file.** A hybrid key pair (ML-KEM-1024 and P-384) in a file
+  readable by the broker's user only; Felix refuses to load it if group
+  or other users can read it. `wrap`
+  needs only the public half, so a member that never opens anything can be
+  given only that.
+- **OpenBao or Vault transit.** An `aes256-gcm96` key, called with the
+  context as the transit context. The wrap inside the KMS is symmetric, so
+  it is already quantum-safe. The data key crosses the network on the way in
+  and out, so the TLS connection to the KMS must negotiate a hybrid
+  post-quantum group; Felix refuses a classical one unless the operator
+  says otherwise (see "Channels that carry keys").
+- **AWS KMS**, with the context as the encryption context, under the same
+  TLS rule.
+- **PKCS#11**, later, for HSMs.
+
+An unwrapped tenant key is held in memory for as long as the node serves
+the tenant, and data keys for as long as the shard is open. Unwrapping
+happens at open, not per read.
+
+## Rotation and re-encryption
+
+- **Data keys** rotate per shard after 7 days or 256 GiB written, whichever
+  is first, and on request. The new key is added to the keyring and the next
+  segment uses it. An old key is removed from the keyring once the last
+  segment that names it is deleted by retention, a Raft purge or compaction.
+  Deleting data therefore destroys its key soon after.
+- **Tenant keys** rotate on request. The control plane adds a new version,
+  every node rewraps its keyrings for that tenant (a small file each) and
+  reports the version it holds, and the old private half is destroyed once
+  every keyring reports the new one. No data is rewritten.
+- **The root key** rotates by rewrapping each tenant key's private half, one
+  metadata command per tenant.
+- **Re-encryption** is only needed when a data key itself is believed
+  exposed. Rotating the key stops new data using it, and retention ages out
+  the old data. For a stream that keeps data for a long time,
+  `felixctl storage reencrypt` rewrites its sealed segments into new files
+  under a new key and swaps them in by rename, the way a frame copy does,
+  then drops the old key.
+- **Turning encryption on** for a node that already has data writes new
+  segments encrypted and leaves the old ones as they are, readable, until
+  retention or `reencrypt` removes them. A gauge counts plaintext segments
+  so the operator can see when none are left.
+- **Erasing a tenant** destroys its tenant key: the metadata command removes
+  the wrapped private half and every node drops its copy. Copies of the
+  wrapped private half in old metadata log entries, snapshots and backups
+  are still wrapped to the root key, so with one shared root key the erase
+  is complete only after a root rotation and a purge. A KMS backend can give
+  each tenant its own root key, and deleting that KMS key completes the
+  erase at once.
+
+## Crash and recovery
+
+The ordering rules, each enforced where the write happens:
+
+1. A data key is in the keyring, synced, before any segment header names
+   it.
+2. A segment header is synced before its first frame, as today.
+3. A key leaves the keyring only after every segment naming it is unlinked
+   and the directory synced.
+4. After any cut, the next append opens a new segment.
+5. A rewrap replaces the keyring whole through `state_file::store`, so a
+   crash leaves the old keyring or the new one, and both open.
+
+A keyring that is missing or does not decode while a segment names it is
+damage, refused at open like interior corruption. It is never rebuilt,
+because the keys cannot be. A segment whose body fails to authenticate is
+damage too, reported with the shard, segment and position. Neither is
+treated as a torn tail.
+
+When the custody backend cannot be reached at startup, the broker opens
+nothing that needs a key and stays unready, naming the backend, rather than
+serving some shards and not others. A KMS outage after startup does not
+affect open shards: their keys are in memory.
+
+A pre-0.9 build cannot read version 10 segments. The first encrypted write
+leaves an `encrypted-storage` marker at the durable root, as `record-headers`
+does, and older builds refuse to start on it rather than taking an encrypted
+segment for a damaged one.
+
+## Channels that carry keys
+
+The data on disk is only as safe as the key exchanges that protect the same
+data and keys in flight:
+
+- Peer connections carry decoded entries and snapshots. Felix's rustls
+  provider already offers `X25519MLKEM768` first, but falls back to a
+  classical group if the peer does not offer it. With encryption at rest on,
+  the peer listener and dialer offer hybrid groups only.
+- The connection to a KMS carries data keys. It must negotiate a hybrid
+  group unless the operator opts out by name.
+- Client connections carry payloads, which are the client's to protect.
+  They keep offering the hybrid group first and still accept classical
+  clients, with a setting to require hybrid.
+
+## Performance budget
+
+Measured on the build machine for this design (4 vCPUs, Intel Xeon at
+2.3 GHz with AES-NI and VAES, aws-lc-rs 1.19):
+
+| Operation | Time |
+| --- | --- |
+| AES-256-GCM seal, 128 bytes | 125 ns |
+| AES-256-GCM seal, 1 KiB | 196 ns |
+| AES-256-GCM seal, 16 KiB | 1.26 µs (13 GB/s) |
+| AES-256-GCM seal, 64 KiB | 4.47 µs (14.7 GB/s) |
+| AES-256-GCM open, 1 KiB | 229 ns |
+| ML-KEM-1024 encapsulate / decapsulate | 16 µs / 20 µs |
+| P-384 key generation and ECDH | 235 µs |
+
+The record log on the same machine, before this change (`felix-log-tool
+bench`, `--fsync none`, concurrency 1, 200,000 records, a fresh directory
+per run):
+
+| Payload | Batch | Records/s | p50 | p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 B | 1 | 34,382 | 26 µs | 62 µs |
+| 128 B | 16 | 249,515 | 49 µs | 98 µs |
+| 1 KiB | 1 | 22,608 | 41 µs | 90 µs |
+| 1 KiB | 16 | 172,539 | 54 µs | 92 µs |
+
+At 1 KiB a seal is 0.5% of a batch-1 append there, and 3.4% of the 5.8 µs
+each record costs at batch 16, where every record is sealed on its own. A
+frame is sealed once for the whole batch, so a 16-record frame of 1 KiB
+records costs 1.26 µs, or 1.4% per record. This machine's disk path is
+slower than the Mac Studio's in `storage-performance.md`, so the shares
+there will be larger; the gate cells below are what decide.
+
+A wrap costs about 250 µs and an unwrap about 140 µs, once per shard open
+or key rotation. Ten thousand shards opening at startup cost about 1.4 s of
+CPU for unwraps, spread over the open pool.
+
+On the data path a frame costs one seal on the append thread and one open
+per disk read (reads from the replay ring and the Raft tail cache are
+already plaintext in memory). Against the release gate in
+[`release-gate.md`](release-gate.md):
+
+- With encryption off, nothing changes: segments are version 9 and the
+  path is the same code. The existing cells hold at their 0.97 throughput
+  and 1.10 p99 rules.
+- Encryption on gets its own cells, cell 1 and cell 2 rerun with
+  encryption on. The budget is 0.95 of the unencrypted throughput and 1.05
+  of its p99 at 1 KiB, batch 1, and 0.93 throughput at 64 KiB, batch 64.
+  The tightest storage budget is 300k records/s at batch 1, or 3.3 µs per
+  record, and a 1 KiB seal is about 6% of that. On `on_commit` the seal
+  runs before the write and the fsync wait dwarfs it.
+- Each frame or record grows by its 16-byte tag. At 1 KiB that is 1.6% more
+  bytes written.
+
+`felix-log-tool bench` gains an `--encrypt` switch, so the record log's
+cost can be measured with the rest of the storage budgets.
+
+## Decisions
+
+- **AES-256-GCM for data, hybrid ML-KEM-1024 and P-384 for every wrap.**
+  The data cipher is already quantum-safe. Hybrid wrapping means neither a
+  lattice break nor a classical break alone opens a key, which is the right
+  stance after this month's news.
+- **ML-KEM-1024, not 768.** CNSA 2.0 names 1024, the cost is a few
+  microseconds per shard open, and a wrapped key is written once. The TLS
+  side stays on `X25519MLKEM768`, which is what browsers, rustls and KMS
+  endpoints negotiate.
+- **Felix's own combiner as suite 1, the HPKE RFC as suite 2.** The drafts
+  are still changing; a suite id in every wrapped key keeps the format
+  agile.
+- **Encrypt inside the frame and record codecs, headers in the clear.**
+  Recovery keeps working without keys and the torn tail rules do not change.
+  Block-level encryption under `fs.rs` was considered and rejected: a
+  length-preserving cipher has no integrity, and an authenticated one breaks
+  the positions the indexes and recovery depend on.
+- **Position nonces with a new segment after every cut.** No nonce bytes on
+  disk, no counter to persist, and no nonce reuse even when a cut tail had
+  reached the disk.
+- **Data keys per shard per replica, never sent anywhere.** Replication and
+  snapshots move decoded data inside post-quantum TLS. A lost keyring costs
+  one replica's copy.
+- **Keys in a `keyring` file beside the segments, not in segment headers.**
+  Rotating a tenant key rewrites small files; segments are never rewritten.
+- **A new crate, `felix-keys`, holds the suites, key types and custody
+  backends.** Both the broker and the control plane need them, and keeping
+  the cryptography in one small crate with one dependency makes it easy to
+  review and fuzz. It is not published.
+- **Off by default in 0.9.0.** It is a new format with a downgrade marker,
+  so turning it on should be an operator's choice until a release has run
+  it.
+
+## Questions
+
+1. **Directory names.** Shard directories carry stream and cache names in
+   the clear. Hashing them with a cluster key would hide them, but every
+   tool that reads a data directory by name would change. Recommended: a
+   0.10 change, with `felixctl` doing the mapping.
+2. **Memory.** Payloads are plaintext in the replay ring, the Raft tail
+   cache and the cache engine. Swap can write them out. Recommended: say so
+   in the operator docs and recommend encrypted swap; no code change.
+3. **End-to-end encryption**, where the broker only routes ciphertext, is a
+   client feature and separate from this design.
+
+## Next steps
+
+Each is a branch with its own tests, smallest first.
+
+1. `felix-keys`: suite 1 wrap and unwrap, key types, the wrapped-key
+   encoding, the custody trait and the local-file backend, with a fuzz
+   target for the decoder.
+2. `felix-storage`: the `keyring` file, segment key derivation and the body
+   cipher, with crash-point tests for the ordering rules.
+3. Frame segments version 10: writer, scan, reader, the new-segment-after-cut
+   rule and the downgrade marker.
+4. Record segments version 10, which covers the control plane's metadata
+   log.
+5. Snapshot chunk sealing, and whole-file sealing for `keys.idx`, `head`
+   and the producer files.
+6. Tenant keys in the metadata store (a new metadata level), broker
+   configuration and the custody wiring.
+7. Hybrid-only peer TLS, and the OpenBao transit backend.
+8. Rotation commands, `felixctl storage reencrypt`, metrics, the gate cells
+   and `--encrypt` on the bench.
+9. Offload: upload a copy of the keyring beside the segments it covers.

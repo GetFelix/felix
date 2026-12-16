@@ -159,6 +159,11 @@ pub struct RaftFloor {
     pub epoch: u64,
     pub index: u64,
     pub term: u64,
+    /// The offset after the entry at `index`. Left out when the log cannot
+    /// say, and a control plane that predates it ignores it; either way it
+    /// keeps `index + 1`, which is never below it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
     /// The group's voters, copy id by broker, when its membership is
     /// committed at `index` and not joint. Left out otherwise, which is what
     /// a control plane that predates it sends and reads.

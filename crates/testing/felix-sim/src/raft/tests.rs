@@ -599,3 +599,47 @@ fn a_planned_transfer_flushes_leader_held_claims() {
     assert!(fence.hand_overs > 0, "no planned transfer ran");
     assert_eq!(fence.hand_over_flush_failures, 0, "{fence:?}");
 }
+
+/// **A member serves a term only once its hook answered the term's start,**
+/// as the service's does once its stream is at the committed tail. Each
+/// member's hook here takes a moment to answer, and every publish and group
+/// read checks the term it is served at against the answers. With groups,
+/// so the group reader's term is checked too.
+#[test]
+fn a_term_is_served_only_once_its_hook_answers() {
+    let config = RaftSimConfig {
+        groups: Some(ClaimsSetting::Leader),
+        nemesis: Duration::from_secs(20),
+        ..RaftSimConfig::default()
+    };
+    let outcome = run_seed(1, config);
+    let early: Vec<_> = outcome
+        .findings
+        .iter()
+        .filter(|finding| finding.contains("before its hook answered"))
+        .collect();
+    assert!(early.is_empty(), "{early:?}");
+    assert!(outcome.terms_opened > 1, "{outcome}");
+    assert!(outcome.passed(), "{}", outcome.first_failure());
+}
+
+/// **The simulator's hooks take the service's slow path:** some starts wait
+/// for an earlier term's end before they answer, and no term is served
+/// before its answer. A start whose term ends first is answered `false`;
+/// that needs a fault inside the wait, so a seed sweep counts it (the run
+/// summary prints both) rather than this test.
+#[test]
+fn hooks_stall_on_an_earlier_end() {
+    let mut stalls = 0;
+    for seed in [3, 8] {
+        let config = RaftSimConfig {
+            groups: Some(ClaimsSetting::Leader),
+            nemesis: Duration::from_secs(20),
+            ..RaftSimConfig::default()
+        };
+        let outcome = run_seed(seed, config);
+        assert!(outcome.passed(), "seed {seed}: {}", outcome.first_failure());
+        stalls += outcome.start_stalls;
+    }
+    assert!(stalls > 0, "no start waited for an earlier term's end");
+}

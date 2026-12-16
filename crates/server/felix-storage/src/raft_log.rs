@@ -235,7 +235,7 @@ struct Shared<K, S: RaftStore = DiskLog> {
     written_commit: bool,
     /// The copy's reservation (`raft-reserved`): no callback fires for an
     /// entry above it.
-    reserved: tokio::sync::Mutex<Option<Index>>,
+    reserved: tokio::sync::Mutex<Option<reserved::Reservation>>,
     /// The root's head-trim marker is known to be on disk.
     trim_marked: std::sync::atomic::AtomicBool,
     /// The root's record-headers marker is known to be on disk.
@@ -410,21 +410,34 @@ where
             adopted::remove(dir)?;
         }
         let shown_from = (adopted && purged.is_none()).then(|| log.tail_index_now());
-        let mut reserved = reserved::load(dir)?;
+        let mut reserved = reserved::load_reservation(dir)?;
         // Raft counts every entry it finds at start as flushed, so the
         // reservation covers them before the log is handed over, in every
         // fsync mode. A copy written by a build that reserved only under
         // written commit can hold entries above it.
         let tail = log.tail_index_now();
-        if let Some(last) = tail.prev()
-            && reserved.is_none_or(|reserved| reserved < last)
-        {
-            let next = last.forward(reserved::STEP);
-            // A blocking synced write, like the loads above: this
-            // constructor is not async and runs once per open, before
-            // the log takes any traffic.
-            reserved::store(dir, next)?;
-            reserved = Some(next);
+        if let Some(last) = tail.prev() {
+            // The offset after the last entry: a batch entry takes many,
+            // and the reservation has to cover every one of them. A log
+            // whose entries were all purged holds none above the reservation
+            // that covered them when they were written.
+            let end = match log.next_offset_after(last) {
+                Ok(end) => end,
+                Err(crate::StorageError::Trimmed { .. }) => last.get().saturating_add(1),
+                Err(err) => return Err(io::Error::other(err)),
+            };
+            let held = reserved::Reservation {
+                index: last,
+                next_offset: end,
+            };
+            if !reserved.is_some_and(|reserved| reserved.covers(held)) {
+                let next = raised(reserved, held);
+                // A blocking synced write, like the loads above: this
+                // constructor is not async and runs once per open, before
+                // the log takes any traffic.
+                reserved::store(dir, next)?;
+                reserved = Some(next);
+            }
         }
         Ok(Self {
             shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<K, S>>| {
@@ -756,13 +769,18 @@ impl<K, S: RaftStore> Shared<K, S> {
     }
 
     /// Raise the reservation, synced, to [`reserved::STEP`] past `index`
-    /// unless it already covers `index`. Never lowered.
-    async fn reserve_through(&self, index: Index) -> io::Result<()> {
+    /// and past `end`, the offset after that entry, unless it already
+    /// covers both. Never lowered.
+    async fn reserve_through(&self, index: Index, end: Offset) -> io::Result<()> {
         let mut reserved = self.reserved.lock().await;
-        if reserved.is_some_and(|reserved| reserved >= index) {
+        let held = reserved::Reservation {
+            index,
+            next_offset: end,
+        };
+        if reserved.is_some_and(|reserved| reserved.covers(held)) {
             return Ok(());
         }
-        let next = index.forward(reserved::STEP);
+        let next = raised(*reserved, held);
         let dir = self.dir().to_path_buf();
         felix_common::blocking::spawn(move || reserved::store(&dir, next))
             .await
@@ -837,6 +855,25 @@ fn term_at(writer: WriterAt, index: Index) -> io::Result<u64> {
         WriterAt::Absent => Err(invalid(format!("the log holds no entry at index {index}"))),
         WriterAt::Generation(generation) => term_of(generation, index),
     }
+}
+
+/// The reservation a raise for `needed` writes over `held`: [`reserved::STEP`]
+/// entries past its index and `STEP` offsets past its end, so one entry of
+/// many records never outruns its own raise. The offset bound also stays at
+/// or above the index form, which older reservations used. Neither number
+/// is lowered.
+fn raised(
+    held: Option<reserved::Reservation>,
+    needed: reserved::Reservation,
+) -> reserved::Reservation {
+    let by_index = reserved::Reservation::through_index(needed.index.forward(reserved::STEP));
+    let next = reserved::Reservation {
+        index: by_index.index,
+        next_offset: by_index
+            .next_offset
+            .max(needed.next_offset.saturating_add(reserved::STEP)),
+    };
+    held.map_or(next, |held| held.max(next))
 }
 
 fn invalid(message: String) -> io::Error {

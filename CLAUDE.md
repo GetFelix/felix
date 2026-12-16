@@ -129,7 +129,7 @@ exchange byte-identical frames.
 `crates/server/felix-replication/` owns the broker-to-broker transport (`peer/`) and log
 replication (`driver/`, `replica.rs`, `quorum.rs`, `reporter.rs`). It does not depend on the
 broker service: the service hands in its ingress router, shard fence and node credential
-through `quorum::ShardServing`, `driver::WriteFence` and `reporter::Credential`, and
+through `quorum::ShardServing`, `engine::TermHook` and `reporter::Credential`, and
 `services/felix-broker-service/src/node/cluster.rs` wires it up.
 
 ### Control plane and startup ordering

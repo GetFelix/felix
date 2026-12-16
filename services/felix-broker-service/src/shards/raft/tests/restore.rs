@@ -169,6 +169,8 @@ async fn replan(
             gap: DEFAULT_OFFSET_GAP,
             planned_at_millis: PLANNED_AT,
         }),
+        next_offset: None,
+        offsets: false,
     };
     let mut asked = first_probes(&record);
     let mut reports = BTreeMap::new();
@@ -186,7 +188,7 @@ async fn replan(
             SurveyStep::Planned(view) => {
                 // The wiped copies' votes are unknown: the operator accepts.
                 let starts = plan_starts(&record, &parsed, true).expect("starts");
-                return (view, starts);
+                return (*view, starts);
             }
             SurveyStep::Ask(next) => {
                 asked = next;
@@ -328,12 +330,10 @@ async fn a_cache_group_restored_at_a_backup_point_re_forms_at_it() {
     .await;
     let leader = leader.expect("a leader");
     let cache = |member: &Member, name: &'static str, request: CacheRequest| {
-        let broker = Arc::clone(&member.broker);
         let engine = Arc::clone(&member.engine);
         let ingress = ingress(&member.shards);
         async move {
             apply_cache_request(
-                &broker,
                 (&engine, Duration::from_secs(10)),
                 Some(&ingress),
                 None,

@@ -149,6 +149,19 @@ async fn a_drain_wakes_the_publish_task_once() {
     let member = cluster.runtime(&leader.broker).group(&shard(0));
     let member = member.expect("group");
     let gate = Arc::clone(&member.gate);
+    // A new leader's first publish waits on its offset bucket, which is a
+    // poll of its own; one publish first pays that debt.
+    let warm = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"warm"], AckAt::Flushed))
+        .await;
+    assert!(warm.is_ok(), "{warm:?}");
+    let committed = committed + 1;
+    cluster.committed_everywhere(0, committed).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let polled_before = gate.polls.load(Relaxed);
+    let writes_before = status(&cluster, &leader).client_writes;
     let held = hold_group_thread(&member).await;
 
     let queued: Vec<_> = (0..16)
@@ -181,8 +194,12 @@ async fn a_drain_wakes_the_publish_task_once() {
             break;
         }
     }
-    assert_eq!(status(&cluster, &leader).client_writes, 1);
-    assert_eq!(gate.polls.load(Relaxed), 1, "polls of the publish task");
+    assert_eq!(status(&cluster, &leader).client_writes, writes_before + 1);
+    assert_eq!(
+        gate.polls.load(Relaxed) - polled_before,
+        1,
+        "polls of the publish task"
+    );
     cluster.stop().await;
 }
 
@@ -472,12 +489,16 @@ fn a_drain_stops_at_its_bounds() {
         let (queue, mut queued) = mpsc::unbounded_channel();
         let mut waiting = Vec::new();
         for batch in batches {
-            let (proposal, wait) = split(batch).expect("split");
+            let (proposal, wait) = split(batch, false).expect("split");
             assert!(queue.send(proposal).is_ok(), "not queued");
             waiting.push(wait);
         }
         let (mut held, mut drains) = (None, Vec::new());
-        while let Some(first) = held.take().or_else(|| queued.try_recv().ok()) {
+        while let Some(first) = held
+            .take()
+            .map(|first: Box<_>| *first)
+            .or_else(|| queued.try_recv().ok())
+        {
             drains.push(drain(first, &mut queued, &mut held).answers.len());
         }
         drains
@@ -724,6 +745,7 @@ async fn a_token_does_not_leave_with_an_append() {
     let (token, written) = WrittenToken::channel();
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -732,7 +754,6 @@ async fn a_token_does_not_leave_with_an_append() {
         payload: Bytes::from_static(b"p"),
         producer: None,
         written: Some(token),
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -772,8 +793,8 @@ fn a_record_no_append_can_carry_is_refused_before_the_log() {
         });
         sized
     };
-    assert!(split(sized(MAX_RECORD_BYTES)).is_ok());
-    let refused = split(sized(MAX_RECORD_BYTES + 1)).err();
+    assert!(split(sized(MAX_RECORD_BYTES), false).is_ok());
+    let refused = split(sized(MAX_RECORD_BYTES + 1), false).err();
     assert!(
         matches!(refused, Some(CommitError::TooLarge { bytes, max }) if bytes == MAX_RECORD_BYTES + 1 && max == MAX_RECORD_BYTES),
         "{refused:?}"
@@ -788,11 +809,123 @@ fn a_record_no_append_can_carry_is_refused_before_the_log() {
             ttl: 0,
         }]
     };
-    assert!(split_cache(expire(MAX_RECORD_BYTES)).is_ok());
+    assert!(split_cache(expire(MAX_RECORD_BYTES), false).is_ok());
     assert!(matches!(
-        split_cache(expire(MAX_RECORD_BYTES + 1)).err(),
+        split_cache(expire(MAX_RECORD_BYTES + 1), false).err(),
         Some(CommitError::TooLarge { .. })
     ));
+    // Writes that share one entry are bounded together: alone each fits,
+    // two of them would not.
+    let half = MAX_RECORD_BYTES / 2;
+    let two = || [expire(half), expire(half)].concat();
+    assert!(split_cache(two(), false).is_ok());
+    assert!(split_cache(expire(half), true).is_ok());
+    assert!(matches!(
+        split_cache(two(), true).err(),
+        Some(CommitError::TooLarge { .. })
+    ));
+}
+
+/// A batch of more records than the offset bucket holds is refused before
+/// it is queued: each record takes an offset, and a take past the capacity
+/// would leave the bucket deeper in debt than a new leader pays back. Empty
+/// records make such a batch small enough for one wire frame.
+#[test]
+fn a_batch_of_more_records_than_the_bucket_holds_is_refused() {
+    use super::super::offset_bucket::{CAPACITY, DEBT};
+    use super::super::propose::{MAX_BATCH_RECORDS, within_records};
+    assert_eq!(MAX_BATCH_RECORDS as u64, CAPACITY);
+    let empty = |count: usize| {
+        let mut batch = batch(&[], AckAt::Flushed);
+        batch.records = vec![
+            Record {
+                timestamp_micros: 1,
+                payload: Bytes::new(),
+                headers: None,
+            };
+            count
+        ];
+        batch
+    };
+    for count in [MAX_BATCH_RECORDS + 1, (CAPACITY + DEBT + 1) as usize] {
+        let refused = split(empty(count), false).err();
+        assert!(
+            matches!(refused, Some(CommitError::TooManyRecords { records, max }) if records == count && max == MAX_BATCH_RECORDS),
+            "{count}: {refused:?}"
+        );
+    }
+    assert!(within_records(MAX_BATCH_RECORDS).is_ok());
+    assert!(split(empty(DRAIN_RECORDS + 1), false).is_ok());
+}
+
+/// **With batch entries, a publish of several records is one command**
+/// holding them packed, plain, conditional or numbered as a whole batch. A
+/// batch of one and a Kafka producer's records stay an entry per record. A
+/// packed batch past one append is refused before it takes an index,
+/// though each record would fit alone.
+#[test]
+fn a_batch_entry_is_one_command_only_where_it_may_be() {
+    use super::super::propose::{Sequenced, split};
+    use super::super::wire::MAX_RECORD_BYTES;
+    let commands = |batch: Batch, whole: bool| {
+        let (proposal, _) = split(batch, whole).expect("split");
+        proposal
+            .commands()
+            .iter()
+            .map(|command| command.packed)
+            .collect::<Vec<_>>()
+    };
+    let three = || batch(&[b"a", b"b", b"c"], AckAt::Flushed);
+    let sequenced = |per_record| Sequenced {
+        producer_id: 7,
+        sequence: 1,
+        per_record,
+    };
+    assert_eq!(commands(three(), true), [3]);
+    assert_eq!(commands(batch(&[b"a"], AckAt::Flushed), true), [0]);
+    let conditional = Batch {
+        expected: Some(4),
+        term: Some(2),
+        ..three()
+    };
+    assert_eq!(commands(conditional, true), [3]);
+    let numbered = |producer| Batch {
+        producer: Some(producer),
+        ..three()
+    };
+    assert_eq!(commands(numbered(sequenced(false)), true), [3]);
+    for whole in [true, false] {
+        let kafka = Batch {
+            producer: Some(sequenced(true)),
+            ..batch(&[b"a", b"b", b"c"], AckAt::Flushed)
+        };
+        let (proposal, _) = split(kafka, whole).expect("split");
+        let sequences: Vec<_> = proposal
+            .commands()
+            .iter()
+            .map(|command| (command.packed, command.producer.map(|mark| mark.sequence)))
+            .collect();
+        assert_eq!(sequences, [(0, Some(1)), (0, Some(2)), (0, Some(3))]);
+    }
+
+    let half = |n: usize| {
+        let mut big = batch(&[], AckAt::Flushed);
+        big.records = vec![
+            Record {
+                timestamp_micros: 1,
+                payload: Bytes::from(vec![7u8; MAX_RECORD_BYTES / 2]),
+                headers: None,
+            };
+            n
+        ];
+        big
+    };
+    assert!(split(half(3), false).is_ok());
+    let refused = split(half(3), true).err();
+    assert!(
+        matches!(refused, Some(CommitError::TooLarge { max, .. }) if max == MAX_RECORD_BYTES),
+        "{refused:?}"
+    );
 }
 
 /// Takes as long as a message's records take on a 1 Gbit/s link.
@@ -853,6 +986,7 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
     // 240 ms on the link, past a 200 ms heartbeat.
     let command = Command {
         offset_rule: false,
+        packed: 0,
         expected: None,
         trim: None,
         commit: false,
@@ -861,7 +995,6 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
         payload: Bytes::from(vec![7u8; 30_000_000]),
         producer: None,
         written: None,
-        cond: None,
         headers: None,
         publisher: None,
     };
@@ -1017,6 +1150,7 @@ pub(super) async fn cut_after_first(
     use super::super::propose::write;
     let command = |payload: &&'static [u8]| Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,
@@ -1027,7 +1161,6 @@ pub(super) async fn cut_after_first(
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
     let (first, rest) = payloads.split_first().expect("a record");
     let (to, told) = oneshot::channel();
@@ -1103,6 +1236,7 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
     let raft = member.expect("group").raft().clone();
     let command = |payload: &'static [u8]| Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,
@@ -1113,7 +1247,6 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     };
 
     // The writers run only while the drain is handed over, which is when a
@@ -1183,16 +1316,80 @@ fn a_drain_takes_batches_admitted_at_one_term() {
             producer: None,
             ..batch(&[b"r"], AckAt::Written)
         };
-        let (proposal, wait) = split(one).expect("split");
+        let (proposal, wait) = split(one, false).expect("split");
         assert!(queue.send(proposal).is_ok(), "not queued");
         waiting.push(wait);
     }
     let (mut held, mut drains) = (None, Vec::new());
-    while let Some(first) = held.take().or_else(|| queued.try_recv().ok()) {
+    while let Some(first) = held
+        .take()
+        .map(|first: Box<_>| *first)
+        .or_else(|| queued.try_recv().ok())
+    {
         let drain = drain(first, &mut queued, &mut held);
         drains.push((drain.term, drain.answers.len()));
     }
     assert_eq!(drains, [(Some(4), 2), (Some(5), 1), (None, 2)]);
+}
+
+/// **Until the fleet finalizes batch entries, a conditional or idempotent
+/// batch of several records is refused with nothing written**, since an
+/// entry per record could commit only some of them. A plain batch still
+/// goes as an entry per record with no mark, and a batch of one is taken.
+#[test]
+fn a_conditional_or_idempotent_batch_is_refused_without_batch_entries() {
+    use super::super::propose::{Sequenced, split};
+    let two = || batch(&[b"a", b"b"], AckAt::Flushed);
+    let producer = Sequenced {
+        producer_id: 7,
+        sequence: 1,
+        per_record: false,
+    };
+    let conditional = Batch {
+        expected: Some(4),
+        term: Some(2),
+        ..two()
+    };
+    let idempotent = Batch {
+        producer: Some(producer),
+        ..two()
+    };
+    for refused in [conditional, idempotent] {
+        let refused = split(refused, false).err();
+        assert!(
+            matches!(
+                &refused,
+                Some(CommitError::NotAppended { detail, .. })
+                    if detail.contains("raft_batch_entries")
+                        && detail.contains("nothing was written")
+            ),
+            "{refused:?}"
+        );
+    }
+
+    let (proposal, _) = split(two(), false).expect("split");
+    let commands = proposal.commands();
+    assert_eq!(commands.len(), 2);
+    for command in commands {
+        assert_eq!(command.packed, 0);
+        assert_eq!(command.producer, None);
+        assert_eq!(command.expected, None);
+        assert_eq!(
+            ShardCodec.encode_data(command).expect("encode").mark,
+            felix_storage::log::RecordMark::None
+        );
+    }
+    let one_conditional = Batch {
+        expected: Some(4),
+        term: Some(2),
+        ..batch(&[b"a"], AckAt::Flushed)
+    };
+    assert!(split(one_conditional, false).is_ok());
+    let one_idempotent = Batch {
+        producer: Some(producer),
+        ..batch(&[b"a"], AckAt::Flushed)
+    };
+    assert!(split(one_idempotent, false).is_ok());
 }
 
 /// **A conditional batch is a call of its own.** openraft checks its
@@ -1212,12 +1409,16 @@ fn a_conditional_batch_is_drained_alone() {
             expected,
             ..batch(&[b"r"], AckAt::Written)
         };
-        let (proposal, wait) = split(one).expect("split");
+        let (proposal, wait) = split(one, false).expect("split");
         assert!(queue.send(proposal).is_ok(), "not queued");
         waiting.push(wait);
     }
     let (mut held, mut drains) = (None, Vec::new());
-    while let Some(first) = held.take().or_else(|| queued.try_recv().ok()) {
+    while let Some(first) = held
+        .take()
+        .map(|first: Box<_>| *first)
+        .or_else(|| queued.try_recv().ok())
+    {
         let drain = drain(first, &mut queued, &mut held);
         drains.push((drain.expected, drain.answers.len()));
     }
@@ -1244,7 +1445,7 @@ fn a_conditional_batch_with_no_term_is_not_proposed() {
         expected: Some(3),
         ..batch(&[b"r"], AckAt::Written)
     };
-    let refused = split(one).err().expect("refused");
+    let refused = split(one, false).err().expect("refused");
     assert!(
         matches!(
             Unacknowledged::from(refused).told(),
@@ -1722,7 +1923,6 @@ fn only_an_unappended_refusal_is_told_as_not_appended() {
         assert_eq!(told(detail, Some(4)), lost(detail));
     }
     for detail in [
-        "the records are not the rest of the producer's batch, so nothing was written",
         "a conditional publish or a trim cannot carry a producer, and a trim or a commit is one record, so nothing was written",
         "the batch was written at a later term than it was admitted at",
         "this broker does not lead the shard",
@@ -1780,4 +1980,24 @@ async fn an_applied_write_ends_where_the_machine_says() {
             last: ends,
         })
     );
+}
+
+/// **A new leader's first publish waits on its offset bucket**, which
+/// starts in debt by what a predecessor may have left unpaid. Started
+/// empty, a leader change would forgive that debt and add it to the burst
+/// the restore time line has to cover.
+#[tokio::test]
+async fn a_new_leaders_first_publish_waits_on_its_offset_bucket() {
+    let (mut cluster, leader, engine, _) = led().await;
+    let member = cluster.runtime(&leader.broker).group(&shard(0));
+    let member = member.expect("group");
+    assert_eq!(member.offsets_paced(), 0);
+    let written = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(&[b"one"], AckAt::Flushed))
+        .await;
+    assert!(written.is_ok(), "{written:?}");
+    assert!(member.offsets_paced() >= 1);
+    cluster.stop().await;
 }

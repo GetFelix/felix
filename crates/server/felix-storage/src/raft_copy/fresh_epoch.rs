@@ -65,7 +65,7 @@ pub fn write_fresh_epoch(
     if let Some(held) = epoch_file::load(dir)? {
         let behind = held.incarnation == incarnation
             && held.bases.len() < bases.len()
-            && bases.starts_with(&held.bases);
+            && EpochBase::same_epochs(&held.bases, &bases[..held.bases.len()]);
         if !behind {
             return Ok(FreshEpoch::Named);
         }
@@ -93,12 +93,11 @@ pub fn abandon_start_due(
     if bases.last().is_none_or(|base| base.base_last.is_some()) {
         return Ok(false);
     }
-    let want = EpochFile {
-        incarnation,
-        bases: bases.to_vec(),
-    };
-    if epoch_file::load(dir)?.as_ref() != Some(&want)
-        || copy_file::load(dir)?.map(|held| held.copy) != Some(copy)
+    // The epochs, not the offsets: a copy written by a build that predates
+    // them holds none.
+    if !epoch_file::load(dir)?.is_some_and(|held| {
+        held.incarnation == incarnation && EpochBase::same_epochs(&held.bases, bases)
+    }) || copy_file::load(dir)?.map(|held| held.copy) != Some(copy)
     {
         return Ok(false);
     }

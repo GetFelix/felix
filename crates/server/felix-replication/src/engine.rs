@@ -1,16 +1,12 @@
 //! What the broker and the Raft engine exchange: the errors a commit wait
-//! refuses with, where a write landed, and the fence the broker gives the
-//! engine. See `docs/replication-engine.md`.
+//! refuses with, where a write landed, and the hook the broker gets ready
+//! for a term through. See `docs/replication-engine.md`.
 
 use std::time::Duration;
 
 mod host;
 
-#[cfg(feature = "raft")]
-pub(crate) use host::EngineHost;
-#[cfg(feature = "raft")]
-pub(crate) use host::Host;
-pub use host::{HandOver, WriteFence};
+pub use host::{HandOver, TermHook, TermStart};
 
 /// Why the engine cannot say a write is committed. Unless the variant says
 /// otherwise the leader may have written it, so the client is told the
@@ -49,6 +45,13 @@ pub enum CommitError {
         "a record of {bytes} bytes is larger than a Raft shard takes ({max}); nothing was written"
     )]
     TooLarge { bytes: usize, max: usize },
+    /// A batch of more records than one Raft proposal takes, refused before
+    /// anything was proposed. Sending it again cannot succeed; sent as
+    /// smaller batches it can.
+    #[error(
+        "a batch of {records} records is more than a Raft shard takes in one write ({max}); nothing was written"
+    )]
+    TooManyRecords { records: usize, max: usize },
 }
 
 /// Why a read bound is unavailable for a `Quorum` shard.

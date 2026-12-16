@@ -52,8 +52,7 @@ pub struct LogCache {
     /// Whether each cache's logs are held at the commit offset, keyed by
     /// tenant, namespace and cache. See [`StorageApi::set_retention_hold`].
     holds: SyncMutex<felix_common::random::HashMap<(String, String, String), bool>>,
-    /// Which incarnation of each name to open: a cache's own, or for
-    /// consumer-group state and dead letters, their stream's.
+    /// Which incarnation of each cache to open.
     incarnations: crate::incarnation::Incarnations,
     dirs: Arc<crate::incarnation::DirIndex>,
     /// Markers and floors under `.streams/` in this store's root, for a
@@ -61,9 +60,6 @@ pub struct LogCache {
     markers: Arc<crate::incarnation::marker::MarkerFiles>,
     /// Set by [`Self::leave_to_engines`].
     engines_only: std::sync::atomic::AtomicBool,
-    /// The names a store left to engines still opens, at one incarnation
-    /// each. See [`Self::keep_for_hybrid`].
-    hybrid: SyncMutex<felix_common::random::HashMap<(String, String, String), u64>>,
 }
 
 impl LogCache {
@@ -83,7 +79,6 @@ impl LogCache {
             config,
             shards: ShardSlots::new(),
             engines_only: Default::default(),
-            hybrid: Default::default(),
             incarnations: Default::default(),
             dirs: Default::default(),
             compactor: Arc::new(Compactor::from_env()),
@@ -644,25 +639,6 @@ impl LogCache {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// On a store left to engines, still open `name`'s shards at
-    /// `incarnation`, or stop with `None`. A name not kept this way stays
-    /// refused, so a store holding consumer-group state for both kinds of
-    /// stream opens only the ones no shard engine serves (in-memory).
-    pub fn keep_for_hybrid(
-        &self,
-        tenant: &str,
-        namespace: &str,
-        name: &str,
-        incarnation: Option<u64>,
-    ) {
-        let key = (tenant.to_string(), namespace.to_string(), name.to_string());
-        let mut hybrid = self.hybrid.lock();
-        match incarnation {
-            Some(incarnation) => hybrid.insert(key, incarnation),
-            None => hybrid.remove(&key),
-        };
-    }
-
     /// The log backing one cache shard.
     ///
     /// For replication, which ships a shard's records to followers and needs
@@ -1180,13 +1156,7 @@ impl LogCache {
                 if self.incarnations.resolve(tenant, namespace, cache) != Some(incarnation) {
                     return Err(StorageError::Closed(layout::shard_label(&key)));
                 }
-                if self.engines_only.load(std::sync::atomic::Ordering::Acquire)
-                    && self.hybrid.lock().get(&(
-                        tenant.to_string(),
-                        namespace.to_string(),
-                        cache.to_string(),
-                    )) != Some(&incarnation)
-                {
+                if self.engines_only.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(StorageError::Closed(layout::shard_label(&key)));
                 }
                 let dir = layout::incarnation_dir(&self.root, &key, incarnation);

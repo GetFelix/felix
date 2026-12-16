@@ -14,10 +14,8 @@ use felix_controlplane_service::model::{
     ConsistencyLevel, DeliveryGuarantee, Namespace, Node, NodeCapacity, NodeLifecycle, NodeSpec,
     NodeStatus, RetentionPolicy, ShardAssignment, ShardKey, ShardState, Stream, StreamKind, Tenant,
 };
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{
-    AuthStore, ControlPlaneAuthStore, ControlPlaneStore, StoreConfig,
-};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use tower::ServiceExt;
 
 use crate::common::read_json;
@@ -32,8 +30,8 @@ const LIVENESS: NodeLivenessConfig = NodeLivenessConfig {
 
 type App = axum::routing::RouterIntoService<Body, ()>;
 
-async fn setup() -> (App, Arc<InMemoryStore>, TenantSigningKeys) {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+async fn setup() -> (App, Arc<MetadataStore>, TenantSigningKeys) {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: 1000,
         change_retention_max_rows: Some(1000),
     }));
@@ -54,7 +52,7 @@ async fn setup() -> (App, Arc<InMemoryStore>, TenantSigningKeys) {
             tiered_storage: false,
             bridges: false,
         },
-        store: Arc::clone(&store) as Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+        store: Arc::clone(&store) as Arc<MetadataStore>,
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
@@ -385,7 +383,7 @@ async fn the_node_view_exposes_no_secrets() {
     }
 }
 
-async fn seed_shards(store: &InMemoryStore) {
+async fn seed_shards(store: &MetadataStore) {
     store
         .create_tenant(Tenant {
             tenant_id: "t1".to_string(),
@@ -457,16 +455,7 @@ async fn seed_shards(store: &InMemoryStore) {
                 readmitted: Default::default(),
                 placed: None,
                 switch: None,
-                raft_copy_ids: Default::default(),
-                raft_target: None,
-                raft_target_counter: 0,
-                raft_floor: None,
-                raft_formed: None,
-                raft_voters: None,
-                raft_seed: None,
-                raft_bases: None,
-                raft_leader: None,
-                raft_ordered: None,
+                raft: Default::default(),
             })
             .await
             .expect("assign");
@@ -600,16 +589,7 @@ async fn shard_assignments_carry_the_streams_routing() {
                 readmitted: Default::default(),
                 placed: None,
                 switch: None,
-                raft_copy_ids: Default::default(),
-                raft_target: None,
-                raft_target_counter: 0,
-                raft_floor: None,
-                raft_formed: None,
-                raft_voters: None,
-                raft_seed: None,
-                raft_bases: None,
-                raft_leader: None,
-                raft_ordered: None,
+                raft: Default::default(),
             })
             .await
             .expect("assign");
@@ -667,7 +647,7 @@ fn send(method: &str, path: &str, bearer: &str, body: Option<serde_json::Value>)
         .expect("request")
 }
 
-async fn lifecycle(store: &InMemoryStore, node_id: &str) -> NodeLifecycle {
+async fn lifecycle(store: &MetadataStore, node_id: &str) -> NodeLifecycle {
     store.get_node(node_id).await.expect("get").status.lifecycle
 }
 

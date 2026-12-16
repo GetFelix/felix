@@ -85,6 +85,31 @@ fn without_a_node_only_the_shards_present_are_restored() {
     );
 }
 
+/// **A point naming group logs restores the records alone**: its
+/// `group_cursors` and `group_dead_letters` are ignored, so no copy of them
+/// is required.
+#[test]
+fn a_point_naming_group_logs_cuts_only_the_records() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "format_version": 1,
+        "name": "older",
+        "shards": [{
+            "tenant_id": "t", "namespace": "ns", "name": "orders", "shard": 0,
+            "kind": "stream", "leader": "broker-0", "generation": 3,
+            "logs": { "records": 10, "group_cursors": 5, "group_dead_letters": 2 }
+        }]
+    }))
+    .expect("manifest");
+    place(root.path(), LogKind::Stream, &manifest, 0);
+
+    let plan = manifest.plan(Some("broker-0"), root.path()).expect("plan");
+    assert_eq!(
+        cuts(&plan),
+        vec![("t/ns/orders/0".to_string(), LogKind::Stream, 10)]
+    );
+}
+
 #[test]
 fn a_manifest_of_another_format_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -380,4 +405,20 @@ async fn restore_point_checks_its_arguments_and_the_point_first() {
         .await
         .expect_err("another format");
     assert!(format!("{err:#}").contains("format version 999"), "{err:#}");
+}
+
+/// **A cache copy's snapshot says where it ends in its own layout.** A log
+/// that holds a batch of writes has a snapshot whose next offset is not one
+/// past its index, and the cut must read it or take the snapshot to end
+/// below the point it covers.
+#[test]
+fn a_cache_copys_snapshot_end_is_read_from_its_data() {
+    // Version 3: the version byte, then the offset after the last entry.
+    let mut data = vec![3u8];
+    data.extend_from_slice(&41u64.to_le_bytes());
+    data.extend_from_slice(&[0; 16]);
+    let end = snapshot_end_reader(PointKind::Cache)(&data).map(|carried| carried.end);
+    assert_eq!(end, Some(41));
+    // Version 2, as before batches of writes, carries none.
+    assert_eq!(snapshot_end_reader(PointKind::Cache)(&[2u8; 24]), None);
 }

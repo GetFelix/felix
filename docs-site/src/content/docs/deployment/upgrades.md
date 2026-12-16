@@ -179,8 +179,9 @@ and to features added after 0.8.
 #### The 0.8 baseline
 
 Every 0.8 broker reports the same baseline of fleet features: everything it
-implements except `publisher_principal` and `raft_written_commit`, and uses
-them from its own start.
+implements except `publisher_principal`, `raft_written_commit`,
+`raft_batch_entries` and `raft_cache_batch_entries`, and uses them from its
+own start.
 No setting removes one. The control plane refuses a broker that does not
 report the whole baseline at registration with 409 (`below_baseline`),
 because such a broker predates 0.8:
@@ -288,19 +289,10 @@ record, and subscribers and consumer groups that ask are told it (see
 
 #### `group_cursor_dependencies`
 
-Once finalized, each consumer-group cursor records the dead letters it passed
-records on, and a broker puts a cursor whose dead letters it no longer has
-back where one stands before it serves the shard. That closes a crash that
-keeps the cursor log's tail and loses the dead-letter log's, which otherwise
-skips a record.
-
-- It is the one-way step for consumer groups. A cursor written this way
-  is 33 bytes, and an older broker refuses to read it: its groups on that
-  shard fail until it is upgraded again. Take a backup first.
-- A single broker writes them from the start.
-- Clients see nothing, unless a crash or failover left a cursor
-  without its dead letter: the group then redelivers from where it last
-  stood instead of skipping.
+Has no effect from 0.8 on. A 0.7 broker used it to gate a consumer-group
+cursor layout that recorded the dead letters it depended on. 0.8 keeps group
+state in the shard's Raft log, so nothing reads or writes that layout. The
+name is still reported and finalized so a mixed fleet agrees on it.
 
 #### `fenced_caches`
 
@@ -530,16 +522,9 @@ broker allows them from the start.
 
 #### `raft_conditional_batches`
 
-Once finalized, a stream shard that runs on Raft accepts a conditional publish
-(`publish_if`) of several records, written whole at its expected offset or
-refused whole. Until then a broker in a cluster refuses such a batch with
-`invalid_request` and proposes nothing; a conditional publish of one record
-needs no setting. Each record of a batch is an entry and a record kind a
-broker built before it refuses, so replication to that broker would stop at
-the entry, and a broker downgraded to such a build cannot read a log that
-holds one. A single broker allows them from the start.
-
-- A new cluster starts with it finalized.
+Part of the 0.8 baseline, so it gates nothing in 0.8: every broker reports it
+and uses it from its own start. The name stays because brokers report it by
+name. A conditional batch of several records waits on `raft_batch_entries`.
 
 #### `raft_consumer_groups`
 
@@ -575,6 +560,40 @@ the whole fleet. Until then snapshots keep the older layout, which is right
 while every entry takes one offset. A single broker allows it from the start.
 
 - A new cluster starts with it finalized.
+
+#### `raft_reform_offsets`
+
+Once finalized, a re-formed Raft epoch starts at the first offset its base
+records, not at one derived from the first index, and the re-form survey
+reports each copy's next offset. It is part of the 0.8 baseline, but a
+finalize needs the control plane at metadata level 61. Until then a re-form
+starts the epoch's offsets at its first index, which an older broker derives
+by itself.
+
+#### `raft_batch_entries`
+
+Once finalized, a stream shard's leader on Raft proposes a publish of several
+records as one entry, so a leader change commits all of the batch or cuts all
+of it, and an idempotent producer's batch is checked as one. Until then a plain
+publish of several records is an entry per record, and a conditional or
+idempotent publish of several is refused with nothing written. It needs
+`raft_snapshot_offsets` and `raft_reform_offsets` first, and the control plane
+at metadata level 63. It is not in the baseline: a broker waits for the control
+plane to finalize it, and every new cluster does after registration. Once it is
+finalized, a broker built before it is refused at registration, since it would
+refuse the entries and stop replicating its copies. A single broker allows it
+from the start.
+
+#### `raft_cache_batch_entries`
+
+Once finalized, a Raft cache shard's leader puts the writes that queue while it
+appends into one entry. It needs `raft_batch_entries` first, and every new
+cluster finalizes it right after that one. A build with only
+`raft_batch_entries` refuses a packed cache entry, so this is a feature of its
+own. Until it is finalized each cache write is an entry. A broker built before
+it is refused at registration once it is finalized.
+
+- A new cluster starts with both finalized.
 
 A control plane older than fleet features sends none, so brokers keep them
 all off. Under the Raft backend a broker's features are kept, and a feature
@@ -640,11 +659,12 @@ version is refused at open, before any record is read, so a data directory an
 older release wrote does not open on this build and nothing in it is cut. 0.8
 starts fresh: move to it with a new data directory. Generation-start records,
 atomic commits, publishers, trims, and keys and headers all go into the same
-version 9 segment once their feature is enabled. Consumer-group cursors are not in the segment format but have a layout
-of their own: a cluster moves to the newer one once
-[`group_cursor_dependencies`](#group_cursor_dependencies) is finalized, and a
-single broker from the start, after which an older build cannot read that
-shard's groups.
+version 9 segment once their feature is enabled.
+
+Format 9 is frozen for 0.8. A Raft log from an earlier 0.8 preview that holds a
+piece entry (one record of a conditional or idempotent batch, written before
+batch entries) is refused when the open or a read reaches the piece: start such a shard on
+an empty data directory.
 
 ### A recreated control plane
 

@@ -27,6 +27,7 @@ use tempfile::tempdir;
 
 use super::writer::{AppendStep, apply_extensions};
 use super::*;
+use crate::log::RecordMark;
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::{append, append_flushed};
 use crate::raft_log::tests::{Codec, Types, all, blank, frame_config, log_id, normal, open_frames};
@@ -305,9 +306,12 @@ async fn a_truncation_below_the_first_index_is_refused() {
 async fn positions_are_reported_as_indexes_and_as_offsets() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    // Every entry takes one offset, so each pair is equal. Checked at each
-    // step so a form that lags one move shows.
+    // Every entry takes one offset, so each pair is equal, but for a
+    // commit a reset left below the log: its offset form stops at the
+    // oldest offset. Checked at each step so a form that lags one move
+    // shows.
     let check = |tail: u64, base: u64, committed: u64, durable: u64| {
+        let committed_offset = committed.max(base);
         assert_eq!(
             RaftStore::tail_index_now(&store),
             Index::new(tail),
@@ -325,7 +329,11 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
             Index::new(committed),
             "committed index"
         );
-        assert_eq!(store.committed_offset(), committed, "committed offset");
+        assert_eq!(
+            store.committed_offset(),
+            committed_offset,
+            "committed offset"
+        );
         assert_eq!(
             store.durable_next_index(),
             Index::new(durable),
@@ -334,7 +342,7 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
         assert_eq!(store.durable_offset(), durable, "durable offset");
         assert_eq!(
             store.saved_committed_offset(),
-            store.saved_committed_next_index().get()
+            store.saved_committed_next_index().get().max(base)
         );
     };
     check(0, 0, 0, 0);
@@ -481,7 +489,10 @@ async fn an_offset_read_after_a_purge_finds_the_entry_gone() {
         "the purge dropped nothing"
     );
     assert_eq!(store.inner.read_offset(Index::new(12)).expect("read"), None);
-    assert_eq!(store.inner.next_offset_at(Index::new(12)), 12);
+    assert_eq!(
+        store.inner.next_offset_at(Index::new(12)),
+        store.base_offset()
+    );
 }
 
 /// **A truncation below the commit is refused**, as a record log refuses
@@ -1323,4 +1334,62 @@ async fn a_restore_point_is_bounded_by_the_logs_indexes() {
         .expect("the first index is in the log");
     assert_eq!(store.tail_index_now(), Index::new(4));
     store.close().await.expect("close");
+}
+
+/// **A wait for a record offset to be durable syncs the entry holding it.**
+/// Past the offset-rule marker entries that hold no record take no offset,
+/// so the offset read as an index names an entry far below the record's,
+/// one an earlier sync already covered.
+#[tokio::test]
+async fn a_durable_wait_past_the_marker_syncs_the_records_entry() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    let marks = std::iter::once(RecordMark::OffsetRule)
+        .chain((0..20).map(|_| RecordMark::Trim { floor: 0 }))
+        .map(|mark| AppendRecord {
+            payload: bytes::Bytes::new(),
+            timestamp_micros: 0,
+            mark,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    store
+        .append_pending_at_timed(Index::new(10), marks, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append")
+        .expect("followed the log");
+    store.sync().await.expect("sync");
+    assert_eq!(store.durable_next_index(), Index::new(31));
+    put(&store, 31, 10).await;
+    let last = store
+        .next_offset_after(Index::new(40))
+        .expect("read")
+        .expect("held");
+    assert!(last < 31, "offsets run behind indexes: {last}");
+
+    store.ensure_durable(last).await.expect("durable");
+    assert_eq!(store.durable_next_index(), Index::new(41));
+}
+
+/// **A durable wait for a record a reset left below the log answers at
+/// once.** The snapshot the reset installed holds the record, so no sync is
+/// owed for it, and the entry after the log's end is not one to wait for.
+#[tokio::test]
+async fn a_durable_wait_below_a_reset_log_answers_at_once() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    store
+        .reset_to_at_for_tests(Index::new(60), 40)
+        .await
+        .expect("reset");
+    store.ensure_durable(5).await.expect("below the log");
+    store.ensure_durable(40).await.expect("below the log");
 }

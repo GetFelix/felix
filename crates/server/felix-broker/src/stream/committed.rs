@@ -412,6 +412,8 @@ pub(crate) struct HeldBatch {
     /// Offsets just below the batch that hold no record, which subscribers
     /// are told were skipped.
     pub(crate) skipped_before: u64,
+    /// Why those offsets hold no record.
+    pub(crate) skip_reason: felix_wire::SkipReason,
     /// Holds no records: it stands where a batch with an unknown outcome
     /// would have been, and the replay ring restarts there.
     pub(crate) gap: bool,
@@ -444,6 +446,7 @@ impl HeldBatch {
             trim: None,
             ring_applied: None,
             skipped_before: 0,
+            skip_reason: felix_wire::SkipReason::Removed,
             gap: true,
             gap_end: written_end,
             blanks: 0,

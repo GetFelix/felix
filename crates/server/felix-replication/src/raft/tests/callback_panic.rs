@@ -26,6 +26,7 @@ async fn a_panic_in_apply_stops_the_member() {
         .expect("group");
     let write = member.raft().client_write(Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"panics"),
         producer: None,
@@ -36,7 +37,6 @@ async fn a_panic_in_apply_stops_the_member() {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     });
     // The core stops mid-apply, so the write never answers.
     let _ = tokio::time::timeout(PATIENCE, write).await;

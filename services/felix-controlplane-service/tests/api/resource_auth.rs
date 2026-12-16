@@ -10,8 +10,8 @@ use axum::http::{Request, StatusCode};
 use felix_controlplane_service::api::types::{FeatureFlags, Region};
 use felix_controlplane_service::api::{AppState, build_router};
 use felix_controlplane_service::model::{Namespace, Tenant};
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use tower::ServiceExt;
 
 use crate::common::{
@@ -20,14 +20,14 @@ use crate::common::{
 
 pub(crate) struct Harness {
     pub(crate) app: axum::routing::RouterIntoService<Body, ()>,
-    pub(crate) store: Arc<InMemoryStore>,
+    pub(crate) store: Arc<MetadataStore>,
     pub(crate) credentials: Credentials,
 }
 
 /// A control plane with tenant `t1`, holding namespaces `payments` and
 /// `billing`, bound to the test keys.
 pub(crate) async fn harness() -> Harness {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(
             felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,
@@ -63,8 +63,7 @@ pub(crate) async fn harness() -> Harness {
             tiered_storage: false,
             bridges: false,
         },
-        store: Arc::clone(&store)
-            as Arc<dyn felix_controlplane_service::store::ControlPlaneAuthStore + Send + Sync>,
+        store: Arc::clone(&store) as Arc<felix_controlplane_service::store::MetadataStore>,
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),

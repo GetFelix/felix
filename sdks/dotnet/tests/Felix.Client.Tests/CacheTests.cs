@@ -151,6 +151,20 @@ public class CacheMarshalTests
     }
 
     [Fact]
+    public async Task AChangeCarriesTheSkipCountAndReasonTheLibraryReported()
+    {
+        var got = (await Deliver(
+            new NativeWatchItem { Kind = 1, Offset = 30, SkippedBefore = 4, SkippedReason = 1 },
+            "k"u8.ToArray()))!;
+        Assert.Equal(4, got.SkippedBefore);
+        Assert.Equal(SkipReason.LostInReform, got.SkippedReason);
+
+        var plain = (await Deliver(new NativeWatchItem { Kind = 1 }, "k"u8.ToArray()))!;
+        Assert.Equal(0, plain.SkippedBefore);
+        Assert.Equal(SkipReason.Removed, plain.SkippedReason);
+    }
+
+    [Fact]
     public async Task ADeleteHasNoValueAndAnEmptyValueIsNotADelete()
     {
         var deleted = (await Deliver(new NativeWatchItem { Kind = 1 }, "k"u8.ToArray()))!;

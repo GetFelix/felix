@@ -11,8 +11,8 @@ ingress router, not the fence. The fence's gates, its shard guard and the
 servable set are deleted too; `fence::enter` and `fence::answer` stay as the
 mapping from a memory group's lease answer to a refusal. A standalone broker
 runs its in-memory streams as memory groups too, and one without a disk runs
-the memory-only runtime (see "Brokers without a disk"). The move hold and the
-non-Raft serving branches are not deleted yet. The
+the memory-only runtime (see "Brokers without a disk"). The move hold is
+deleted; the non-Raft serving branches are not deleted yet. The
 release in "Moving a live owner's shard" runs on the engine
 ([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
 is still only planned. Tracks
@@ -61,23 +61,23 @@ and says how to build it. Three findings shape it:
 On a Raft broker every shard assignment passes through one feed. The Raft
 engine takes the durable stream shards and every cache shard first. For a
 stream, `durable_rf` reads the stream's registration and answers `Durable::No`
-for one that is not durable (`shards/raft.rs:1022` `durable_rf`,
-`shards/raft.rs:1041` `Durable`), and `take` skips it
-(`shards/raft.rs:1690` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1111` `in_memory`), and anything left after
+for one that is not durable (`shards/raft.rs:1055` `durable_rf`,
+`shards/raft.rs:1074` `Durable`), and `take` skips it
+(`shards/raft.rs:1723` `Durable`). The in-memory path then takes every stream
+shard left (`shards/routing.rs:970` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
 `shards/raft/memory.rs`) served a shard when the assignment names this broker
 as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
-(`shards/raft/memory.rs:314` `in_memory_at`). It opened the shard's write
+(`shards/raft/memory.rs:324` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:431` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:469` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
-owner if one is known (`shards/raft/memory.rs:360` `close`,
-`shards/raft/memory.rs:446` `handoff`). A new owner starts empty.
+owner if one is known (`shards/raft/memory.rs:385` `close`,
+`shards/raft/memory.rs:484` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -117,38 +117,38 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
-(`shards/routing.rs:219` `require_lease`). The lease is bound to the
-ingress router at startup (`felix-broker-service/src/node.rs:283` `bind_lease`),
+(`shards/routing.rs:210` `require_lease`). The lease is bound to the
+ingress router at startup (`felix-broker-service/src/node.rs:282` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
 (`shards/lifecycle.rs:90` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
-(`publish/route.rs:139` `looks_valid`), or wait when it is about to run
+(`publish/route.rs:137` `looks_valid`), or wait when it is about to run
 out (`handlers/publish.rs:248` `must_wait_for_write`). Reads are refused on a
 lapse (`handlers/redirect.rs:195` `lease_valid`).
 
 The control plane places an in-memory shard with its own step: one owner from
 `choose`, kept while live, placed again in the same pass otherwise
-(`placement/in_memory.rs:34` `in_memory_step`). Every placement write is a new
-assignment at the next generation (`model/shard.rs:823` `next_generation`),
+(`placement/in_memory.rs:35` `in_memory_step`). Every placement write is a new
+assignment at the next generation (`model/shard.rs:753` `next_generation`),
 and generations stay monotonic across a metadata restore because the first
 one is seeded from the restore incarnation and the change sequence
-(`model/shard.rs:808` `first_generation`).
+(`model/shard.rs:738` `first_generation`).
 
 ### Who else uses this path
 
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
 | `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
-| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:137-138` `reader_and_log`, `serving/group_ops.rs:715` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2358` `head`, `shards/raft.rs:2376` `placement`) | Kept, reduced (see "The fence") |
+| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:141` `on_raft`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2391` `head`, `shards/raft.rs:2409` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
 
-The servable set is gone. The routing feed still keeps the move hold for
-these shards.
+The servable set and the move hold are gone: a write to a released shard is
+refused as `moving` and the client retries.
 
 ### What in-memory streams guarantee now
 
@@ -164,7 +164,7 @@ These are documented, and every one is kept:
 - A cut-off owner refuses writes and ends its readers once its lease runs out.
 - Idempotent producer sequences last as long as the owner.
 - A replication factor above 1 is accepted and ignored: the shard has one
-  copy (`placement/plan.rs:755-761` `replication_factor`, and the stream API
+  copy (`placement/plan.rs:747-753` `replication_factor`, and the stream API
   skips the live-broker check for it, `api/streams.rs:194` `durable`).
 - Waiting for the control plane: with it down, a lost owner is not replaced.
 
@@ -192,9 +192,9 @@ tests for the move:
 Nothing openraft can use. `RaftLog` is a log of records read as an
 openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
 opens on yet (`raft_log.rs:143` `RaftLog`,
-`raft_log/store.rs:75` `RaftStore`). The
+`raft_log/store.rs:73` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
-(`felix-storage/src/log.rs:28` `AppendOnlyLog`), and `RaftLog` holds the
+(`felix-storage/src/log.rs:27` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
 
 The memory filesystem the issue names, `fs/mem.rs`, is the simulator's. It
@@ -223,9 +223,9 @@ installs snapshots.
   process, which is all the contract can mean here: the vote only has to
   survive as long as the member that cast it, and a memory member dies with
   the process.
-- **Purge** drops entries from the front. The log does it itself, bounded by
-  the ring's capacity, the same newest-records bound in-memory streams keep
-  today, and only at or below the index the state machine reports applied
+- **Purge** drops entries from the front. The log does it itself, keeping
+  only its newest `keep` entries (one, as the broker opens a group), and only
+  at or below the index the state machine reports applied
   (`raft_log/memory.rs` `trim`). Waiting for openraft's purge would mean
   building a snapshot every time the ring fills. openraft's own purge still
   works and is a no-op below what the log already dropped.
@@ -253,11 +253,14 @@ openraft has applied both, the group checks that the membership in force
 names this member alone and holds its log for direct writes
 (`MemLog::hold_for_direct`), which is refused while anything openraft wrote
 is not yet committed and applied. From then on a write is appended on the
-writer's task (`MemLog::append_direct`): one entry per record, built with the
-same calls openraft's leader uses (`Entry::new` with the payload's `normal`),
-under the leader id of the last entry, which is the one openraft's leader
-stamps on everything it writes. The entries are marked committed and
-applied in the same step, since one voter is a majority of itself.
+writer's task (`MemLog::append_direct`): one index per record, under the
+leader id of the last entry, which is the one openraft's leader stamps on
+everything it writes. The entries are marked committed and applied in the
+same step, since one voter is a majority of itself. Only the entries the log
+keeps are built, with the same calls openraft's leader uses (`Entry::new`
+with the payload's `normal`); the rest would be dropped in that same step,
+so they are counted as appended and dropped. With the broker's one kept
+entry, a batch builds one entry.
 
 Indexes stay serialized because there is only ever one writer:
 
@@ -326,7 +329,7 @@ that carry offsets" says how the paths that would show one are kept shut.
 ### The ordering key is the generation, not the term
 
 Clients order owners by generation. A Raft shard's dispatch reports its term
-as the generation (`shards/raft.rs:2212` `generation`), and the client keeps a
+as the generation (`shards/raft.rs:2245` `generation`), and the client keeps a
 cached owner unless a newer answer has a higher generation
 (`felix-client/src/cluster/routing.rs:164-171` `replaces`). A new memory group
 on another broker starts again at term 1, so its term would lose to a dead
@@ -350,10 +353,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:431` `continues_to`),
+(`shards/raft/memory.rs:469` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does (`shards/raft/memory.rs:150` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:162` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -374,18 +377,18 @@ So a memory group is a **replaceable** group: it may admit or answer a write
 only while the broker's control-plane lease holds. The check moves from the
 fence into the engine, at the two places every Raft write already passes:
 admission into `propose` (next to the term check) and the answer
-(`raft/group.rs:2818` `admit`).
+(`raft/group.rs:2841` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
-answer `Leads` and so `Local` (`shards/raft.rs:2212` `Leads`) and report that
+answer `Leads` and so `Local` (`shards/raft.rs:2245` `Leads`) and report that
 it serves reads while it hears its own leader
-(`shards/raft.rs:2243-2244` `serves_reads`), so a new subscribe would be
+(`shards/raft.rs:2276-2277` `serves_reads`), so a new subscribe would be
 accepted and then hang. For a memory group both answers read the lease: on a
 lapse dispatch answers unavailable with the lease reason, `serves_reads` is
 false, and a new subscribe gets the same `LeaseLapsed` refusal it gets today.
 Existing subscribers are ended the way the engine ends a leaderless member's
-(`shards/raft.rs:1657` `end_deposed_subscriptions`), naming no owner. As
+(`shards/raft.rs:1690` `end_deposed_subscriptions`), naming no owner. As
 built, the group serves again as soon as the lease holds. Checking that the
 assignment still names this broker at its generation, and closing the group
 if it does not, is the broker's job and is not built yet.
@@ -430,7 +433,7 @@ such a shard elsewhere in one write, and the old and new owners act on it
 independently (see "The lease and the generation"). The Raft engine would
 make that worse, not better: `RaftShards::take` keeps leading a group whose
 placement names another broker and only counts it
-(`shards/raft.rs:2192-2196` `LED_OFF_PLACEMENT`), so the old group would admit
+(`shards/raft.rs:2229-2233` `LED_OFF_PLACEMENT`), so the old group would admit
 beside the new one until something closed it. A memory group is therefore
 moved in two control-plane writes, with a report from the old owner between
 them.
@@ -441,7 +444,7 @@ them.
    same leader, the next generation, and `successor` naming the chosen
    broker. No broker opens a group from a release. Today a `successor` on an
    in-memory assignment is a hybrid leftover that `hybrid_leftovers` clears
-   (`placement/in_memory.rs:244` `hybrid_leftovers`); that rule changes with
+   (`placement/in_memory.rs:245` `hybrid_leftovers`); that rule changes with
    it.
 2. **Close.** The old owner's engine, on reading the release, stops
    admitting at once. It waits for writes already admitted, up to
@@ -563,26 +566,35 @@ or returns offsets. Today's documented behaviour is kept for each one:
 
 | Request | Today on an in-memory stream | Raft path it would reach | Decision |
 | --- | --- | --- | --- |
-| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:190-191` `None`) | `serving/group_ops/raft.rs:52` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
+| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out | `serving/group_ops/raft.rs:61` `raft_groups` | Keep the empty answer. The memory group keeps the shard's group table (`raft/memory_group/groups.rs`), and a poll of a shard with no log waits out its wait and answers empty without touching it (`serving/group_ops/raft.rs` `wait_out`). Every offset a group sees is 0 |
 | Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:304-308` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
 | Atomic commit | Refused (`CommitNeedsDurableStream`) | `serving/commit_ops.rs` `commit_on_raft` | Refuse with the same error before dispatching |
-| Trim | Not available without a log | `serving/commit_ops.rs:300` `trim_at_on_raft` | Refuse |
+| Trim | Not available without a log | `serving/commit_ops.rs` `trim_at_on_raft` | Refuse with `TrimNeedsDurableStream` before dispatching |
 | Replay, bounded subscribe, `offset_for_time` | Refused: needs a durable stream (`docs/protocol.md`) | Raft log reads | Refuse |
 
 The engine gets one question for these, whether the shard has a durable log,
 asked before `on_raft`; `on_raft` keeps meaning "this engine runs it". A
 failing-first test, `a_memory_group_refuses_every_offset_bearing_request`,
-drives each row. A conditional publish or commit that takes the path
-for shards not on Raft (`serving/commit_ops.rs` `leader_write`) is refused
-before its dispatch, which on a standalone broker would open the stream's
-memory group (`a_conditional_write_to_an_in_memory_stream_never_reaches_its_group`).
+drives each row. A conditional publish, commit, trim or state read to an
+in-memory stream is refused before its write dispatch (`serving/commit_ops.rs`
+`refuse_in_memory`), which on a standalone broker would open the stream's
+memory group
+(`an_offset_bearing_request_to_an_in_memory_stream_never_reaches_its_group`).
+The refusal is final only on the broker that serves the shard. Any other
+cluster member answers from routing, because its registration of the stream
+may be stale: `not_leader` naming the owner, or `shard_unavailable` while the
+owner is unknown or unreachable
+(`an_in_memory_stream_led_elsewhere_answers_not_leader`). One to a durable
+stream goes to the shard's Raft group, and a broker with no group for it
+answers from routing: `not_leader` naming the leader, or not ready
+(`a_durable_shard_without_a_raft_group_here_takes_no_write`).
 
 ## The control plane
 
 The control plane already has the rule an in-memory shard needs: one owner,
 kept while live, placed again at once on loss
-(`placement/in_memory.rs:34` `in_memory_step`). It stays, because a durable
+(`placement/in_memory.rs:35` `in_memory_step`). It stays, because a durable
 RF 1 shard must never be placed again while its only copy may live, and a
 memory shard must be. It gains the release step above. What changes on the
 broker is that the Raft engine takes the shard instead of `MemoryShards`.
@@ -636,8 +648,8 @@ feed's next pass, and a write to the new incarnation meanwhile would pass
 through the old group and be dropped when the pass closed it
 (`a_recreated_stream_keeps_what_it_acknowledged_before_the_next_pass`). The
 delete has already ended the old incarnation's subscribers; the new one
-starts empty at offset 0. A broker built
-without the `raft` feature has no groups and keeps the old in-memory path.
+starts empty at offset 0. Every broker build has memory groups: the service
+always builds the Raft engine.
 
 ## Cost
 
@@ -685,9 +697,9 @@ members toward the 5,000 gate. Today the same shards cost their ring and a
 few map entries.
 
 Each member also runs its own tasks: the leadership task
-(`raft/group.rs:969` `lead`), the target driver
-(`raft/group.rs:1058` `driver`), the propose queue
-(`raft/group.rs:2877` `spawn`), and openraft's core and state machine worker.
+(`raft/group.rs:991` `lead`), the target driver
+(`raft/group.rs:1082` `driver`), the propose queue
+(`raft/group.rs:2918` `spawn`), and openraft's core and state machine worker.
 That is five tasks a group, 5,000 at 1,000 memory shards.
 
 A memory group needs less of this, and PR 3 builds it lighter. It has no
@@ -734,6 +746,24 @@ trial: the harness prints the stream it created, and a broker logs
 `memory_group=true` when it serves an in-memory shard as a group, so a Raft
 side with no such line, or a baseline with one, fails the trial. No ratio
 from two different runs is quoted anywhere in this work.
+
+Two more named cells, `cache-put-1k` and `cache-get-1k`, measure the caches of
+a standalone broker without storage: a control plane, one broker with no node
+id and no storage directory, and `felix-loadgen --scenario cache` with 1 KiB
+values (`scripts/ci/standalone-cache-trial.sh`). A trial counts only if the
+broker logged that its caches have no storage behind them and, where it runs
+them as memory groups, logged `memory_group=true` for the measured cache.
+`perf-pr.yml` runs the same trial on every pull request, merge-base against
+head.
+
+The named cell `mem-standalone-1k` ingests 1 KiB records, batch 64, into an
+in-memory stream on that same kind of broker
+(`scripts/ci/standalone-stream-trial.sh`). Both sides publish the same way,
+through the loadgen's cluster client or, with the gate's `cluster=off`, plain
+connections, one per publisher. A v0.7.x loadgen and a 0.8 one default to
+different modes, so the trial names the mode and fails unless the loadgen
+reports it. A Raft side counts only if its log shows the stream opened as a
+memory group, and the baseline only if it shows none.
 
 ## RF above 1
 
@@ -836,9 +866,11 @@ Counted at ebbd6ae31, tests included:
 | `shards/lifecycle/` lifecycle, open path, stores and their tests | About 5,900 lines | Done |
 | `shards/lifecycle/` fence gates and shard guard | 397 lines, 215 left | Done (#3361) |
 | `shards/routing/` servable set | part of 3,540 in 5 files | Done (#3361) |
-| `shards/routing/` move hold, `dispatch_in`, the lifecycle and memory feed arms | part of 3,540 in 5 files | PR 6 |
+| `shards/routing/` `dispatch_in` and the memory feed arm | part of 3,540 in 5 files | PR 6; the move hold and `settle` are gone (#3361) |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
-| Non-Raft branches of `publish/worker.rs`, `serving/cache_routing.rs`, `serving/commit_ops.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6 |
+| Non-Raft branches of `publish/worker.rs` and `serving/commit_ops.rs` | | Done (#3361) |
+| Non-Raft branches of `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs` | to count in PR 6 | PR 6 |
+| Non-Raft branches of `serving/cache_routing.rs`, `node/cache_expiry.rs` | | Done (#3361): a cache without logs runs as a memory group |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |
 
 The control plane loses nothing: `in_memory_step` and the generation stay.

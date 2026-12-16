@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{MetaCommand, MetaResponse, RaftStore};
+use super::{MetaCommand, MetaResponse, RaftGroup};
 use crate::store::identity::{ClusterIdentity, GroupIdentity};
 
 const RETRY_FIRST: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 
-impl RaftStore {
+impl RaftGroup {
     /// Propose a fresh identity for `shard_engine` until the group has one,
     /// then stop. Proposals are refused until every member reports the level
     /// that knows the command, and before a leader exists, so this retries

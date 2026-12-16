@@ -26,7 +26,7 @@ use openraft::{EntryPayload, LogId, StoredMembership, Vote};
 use super::codec::invalid;
 use super::membership::TargetVersion;
 use super::network::{Addressee, Ask, Beat, RaftReply, RaftRequest, Refused, Reply, Request};
-use super::types::{Command, CondPlace, GroupId, MemberId, Membership, ProducerMark, ShardTypes};
+use super::types::{Command, GroupId, MemberId, Membership, ProducerMark, ShardTypes};
 use crate::{ShardKey, ShardKind};
 
 /// The first byte of every body. A reader refuses any other, so a peer
@@ -326,6 +326,18 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
         Request::ReadIndex | Request::Watched => {}
     }
     Ok(buf.freeze())
+}
+
+/// Whether a peer's Raft control listener should carry this message, when
+/// there is one: heartbeats, votes, leadership transfers and read indexes,
+/// what keeps leaders and leases in place. Written reports stay with the
+/// appends whose writes wait on them, and snapshots and base pulls with
+/// the bulk traffic.
+pub(crate) fn for_control_listener(body: &[u8]) -> bool {
+    matches!(
+        body.get(1),
+        Some(&(APPEND | VOTE | PRE_VOTE | TRANSFER_LEADER | READ_INDEX | BEATS))
+    )
 }
 
 /// The key a listener orders an append that carries entries by: its group,
@@ -833,11 +845,10 @@ const ENTRY_RECORD: u8 = 1;
 /// A record that is an idempotent producer's batch: the producer id and the
 /// sequence come before the record.
 const ENTRY_SEQUENCED: u8 = 3;
-/// A record of an idempotent producer's batch of several: the producer id,
-/// the sequence, the record's position and the batch's length come before
-/// the record. A batch of one keeps [`ENTRY_SEQUENCED`], so its frames are
-/// the ones a build without this tag reads.
-const ENTRY_PIECE: u8 = 4;
+/// Retired: a record of an idempotent producer's batch of several, one
+/// entry each, which builds before batch entries sent. Refused by name and
+/// never reused, so such an entry is never stored as a plain record.
+const RETIRED_PIECE: u8 = 4;
 /// A conditional publish's record: the offset it must be written at comes
 /// before the record. Never an idempotent producer's. openraft replicates
 /// entries read back from the log, which hold only the outcome, so none is
@@ -867,17 +878,25 @@ const ENTRY_COMMIT: u8 = 8;
 /// a build without it refuses the entry rather than store the write as a
 /// client record that no group table folds.
 const ENTRY_GROUP: u8 = 9;
-/// A record of a conditional batch of more than one record: a flag byte
-/// (1 when the batch's expected offset follows, 0 for a piece read back
-/// from the log), the offset, then the piece's position and the batch's
-/// length, each a u32, then laid out as [`ENTRY_RECORD`]. A new tag so a
-/// build without it refuses the entry rather than store a piece as a plain
-/// record its readers would show apart from the rest of its batch.
-const ENTRY_COND_PIECE: u8 = 10;
+/// Retired: a record of a conditional batch of several, one entry each, as
+/// builds before batch entries sent it. Refused and never reused, as
+/// [`RETIRED_PIECE`].
+const RETIRED_COND_PIECE: u8 = 10;
 /// The offset-rule marker: laid out as [`ENTRY_RECORD`] with no time and
 /// no record. A new tag so a build that predates the rule refuses the
 /// entry rather than store it as an empty record taking an offset.
 const ENTRY_OFFSET_RULE: u8 = 11;
+/// A publish of several records as one entry: the record count (at least
+/// 2), a flags byte ([`BATCH_SEQUENCED`], [`BATCH_EXPECTED`]), the producer
+/// id and sequence when sequenced, the expected offset when conditional,
+/// then laid out as [`ENTRY_RECORD`], the record being the packed records.
+/// Each packed record carries its own publisher and headers, so it is never
+/// wrapped in [`ENTRY_ATTRIBUTED`]. A new tag so a build without it refuses
+/// the entry rather than store the packed records as one record.
+const ENTRY_BATCH: u8 = 12;
+/// [`ENTRY_BATCH`] flags.
+const BATCH_SEQUENCED: u8 = 1;
+const BATCH_EXPECTED: u8 = 2;
 /// [`ENTRY_ATTRIBUTED`] flags.
 const HAS_PUBLISHER: u8 = 1;
 const HAS_HEADERS: u8 = 2;
@@ -895,6 +914,28 @@ fn put_entry(buf: &mut BytesMut, entry: &EntryOf<ShardTypes>) -> io::Result<()> 
             buf.put_u8(ENTRY_OFFSET_RULE);
             buf.put_u64(0);
             buf.put_u32(0);
+        }
+        EntryPayload::Normal(command) if command.packed > 0 => {
+            let batch = super::codec::batch_mark(command)?;
+            buf.put_u8(ENTRY_BATCH);
+            buf.put_u32(batch.count);
+            let flags = if batch.sequenced { BATCH_SEQUENCED } else { 0 }
+                | if command.expected.is_some() {
+                    BATCH_EXPECTED
+                } else {
+                    0
+                };
+            buf.put_u8(flags);
+            if batch.sequenced {
+                buf.put_u64(batch.producer_id);
+                buf.put_u64(batch.sequence);
+            }
+            if let Some(expected) = command.expected {
+                buf.put_u64(expected);
+            }
+            buf.put_u64(command.timestamp_micros);
+            buf.put_u32(len_u32(command.payload.len())?);
+            buf.extend_from_slice(&command.payload);
         }
         EntryPayload::Normal(command) => {
             if command.publisher.is_some() || command.headers.is_some() {
@@ -925,34 +966,6 @@ fn put_entry(buf: &mut BytesMut, entry: &EntryOf<ShardTypes>) -> io::Result<()> 
             }
             // A record of no producer's batch keeps the layout it always had.
             match (command.producer, command.expected) {
-                _ if let Some(cond) = command.cond => {
-                    if command.group
-                        || command.commit
-                        || command.trim.is_some()
-                        || command.producer.is_some()
-                    {
-                        return Err(invalid(
-                            "a conditional piece names a group, a commit, a trim or a producer"
-                                .to_string(),
-                        ));
-                    }
-                    if cond.len < 2 || cond.position >= cond.len {
-                        return Err(invalid(format!(
-                            "piece {} of {} is no conditional batch's",
-                            cond.position, cond.len
-                        )));
-                    }
-                    buf.put_u8(ENTRY_COND_PIECE);
-                    match command.expected {
-                        Some(expected) => {
-                            buf.put_u8(1);
-                            buf.put_u64(expected);
-                        }
-                        None => buf.put_u8(0),
-                    }
-                    buf.put_u32(cond.position);
-                    buf.put_u32(cond.len);
-                }
                 _ if command.group
                     && (command.commit
                         || command.trim.is_some()
@@ -995,29 +1008,12 @@ fn put_entry(buf: &mut BytesMut, entry: &EntryOf<ShardTypes>) -> io::Result<()> 
                     Some(ProducerMark {
                         producer_id,
                         sequence,
-                        position: 0,
-                        len: 1,
                     }),
                     None,
                 ) => {
                     buf.put_u8(ENTRY_SEQUENCED);
                     buf.put_u64(producer_id);
                     buf.put_u64(sequence);
-                }
-                (
-                    Some(ProducerMark {
-                        producer_id,
-                        sequence,
-                        position,
-                        len,
-                    }),
-                    None,
-                ) => {
-                    buf.put_u8(ENTRY_PIECE);
-                    buf.put_u64(producer_id);
-                    buf.put_u64(sequence);
-                    buf.put_u32(position);
-                    buf.put_u32(len);
                 }
             }
             buf.put_u64(command.timestamp_micros);
@@ -1050,26 +1046,20 @@ fn take_entry(buf: &mut Bytes) -> io::Result<EntryOf<ShardTypes>> {
                 _ => Some(Box::new(take_block(buf)?)),
             };
             let tag = take_u8(buf)?;
-            if !matches!(
-                tag,
-                ENTRY_RECORD
-                    | ENTRY_SEQUENCED
-                    | ENTRY_PIECE
-                    | ENTRY_CONDITIONAL
-                    | ENTRY_COMMIT
-                    | ENTRY_COND_PIECE
-            ) {
-                return Err(invalid(format!("{tag} is not a record a publisher names")));
+            match tag {
+                ENTRY_RECORD | ENTRY_SEQUENCED | ENTRY_CONDITIONAL | ENTRY_COMMIT => {}
+                RETIRED_PIECE | RETIRED_COND_PIECE => return Err(retired_piece(tag)),
+                _ => return Err(invalid(format!("{tag} is not a record a publisher names"))),
             }
             let mut command = take_command(buf, tag)?;
             command.publisher = publisher;
             command.headers = headers;
             EntryOf::<ShardTypes>::new_normal(log_id, command)
         }
-        tag @ (ENTRY_RECORD | ENTRY_SEQUENCED | ENTRY_PIECE | ENTRY_CONDITIONAL | ENTRY_TRIM
-        | ENTRY_COMMIT | ENTRY_GROUP | ENTRY_COND_PIECE) => {
-            EntryOf::<ShardTypes>::new_normal(log_id, take_command(buf, tag)?)
-        }
+        tag @ (ENTRY_RECORD | ENTRY_SEQUENCED | ENTRY_CONDITIONAL | ENTRY_TRIM | ENTRY_COMMIT
+        | ENTRY_GROUP) => EntryOf::<ShardTypes>::new_normal(log_id, take_command(buf, tag)?),
+        tag @ (RETIRED_PIECE | RETIRED_COND_PIECE) => return Err(retired_piece(tag)),
+        ENTRY_BATCH => EntryOf::<ShardTypes>::new_normal(log_id, take_batch(buf)?),
         ENTRY_OFFSET_RULE => {
             let command = take_command(buf, ENTRY_OFFSET_RULE)?;
             if !command.is_bare_marker() {
@@ -1091,31 +1081,18 @@ fn take_entry(buf: &mut Bytes) -> io::Result<EntryOf<ShardTypes>> {
     })
 }
 
+/// Why an entry tagged `tag`, a retired piece tag, is refused.
+fn retired_piece(tag: u8) -> io::Error {
+    invalid(format!(
+        "{tag} is a piece entry from a build before batch entries, which this build does not take"
+    ))
+}
+
 /// A record entry's body after its tag `tag`.
 fn take_command(buf: &mut Bytes, tag: u8) -> io::Result<Command> {
-    let (expected, cond) = match tag {
-        ENTRY_CONDITIONAL => (Some(take_u64(buf)?), None),
-        ENTRY_COND_PIECE => {
-            let expected = match take_u8(buf)? {
-                0 => None,
-                1 => Some(take_u64(buf)?),
-                other => return Err(invalid(format!("{other} is not a piece's offset flag"))),
-            };
-            let cond = CondPlace {
-                position: take_u32(buf)?,
-                len: take_u32(buf)?,
-            };
-            // The same shape the log's codec stores, so a frame no leader
-            // sends is refused here rather than at the follower's append.
-            if cond.len < 2 || cond.position >= cond.len {
-                return Err(invalid(format!(
-                    "piece {} of {} is no conditional batch's",
-                    cond.position, cond.len
-                )));
-            }
-            (expected, Some(cond))
-        }
-        _ => (None, None),
+    let expected = match tag {
+        ENTRY_CONDITIONAL => Some(take_u64(buf)?),
+        _ => None,
     };
     let trim = match tag {
         ENTRY_TRIM => Some(take_u64(buf)?),
@@ -1125,14 +1102,6 @@ fn take_command(buf: &mut Bytes, tag: u8) -> io::Result<Command> {
         ENTRY_SEQUENCED => Some(ProducerMark {
             producer_id: take_u64(buf)?,
             sequence: take_u64(buf)?,
-            position: 0,
-            len: 1,
-        }),
-        ENTRY_PIECE => Some(ProducerMark {
-            producer_id: take_u64(buf)?,
-            sequence: take_u64(buf)?,
-            position: take_u32(buf)?,
-            len: take_u32(buf)?,
         }),
         _ => None,
     };
@@ -1155,8 +1124,54 @@ fn take_command(buf: &mut Bytes, tag: u8) -> io::Result<Command> {
         publisher: None,
         headers: None,
         written: None,
-        cond,
+        packed: 0,
     })
+}
+
+/// An [`ENTRY_BATCH`] entry's body after its tag. The packed records are
+/// checked here, so a body no frame can hold is refused with the message
+/// rather than at the follower's append.
+fn take_batch(buf: &mut Bytes) -> io::Result<Command> {
+    let count = take_u32(buf)?;
+    let flags = take_u8(buf)?;
+    if flags & !(BATCH_SEQUENCED | BATCH_EXPECTED) != 0 {
+        return Err(invalid(format!("{flags:#x} is not a batch's flags")));
+    }
+    let producer = match flags & BATCH_SEQUENCED {
+        0 => None,
+        _ => Some(ProducerMark {
+            producer_id: take_u64(buf)?,
+            sequence: take_u64(buf)?,
+        }),
+    };
+    let expected = match flags & BATCH_EXPECTED {
+        0 => None,
+        _ => Some(take_u64(buf)?),
+    };
+    let timestamp_micros = take_u64(buf)?;
+    let len = take_u32(buf)? as usize;
+    if buf.remaining() < len {
+        return Err(short());
+    }
+    let payload = buf.split_to(len);
+    felix_storage::segment::frame::check_packed(&payload, count)
+        .map_err(|why| invalid(format!("a batch of {count} records: {why}")))?;
+    let command = Command {
+        offset_rule: false,
+        timestamp_micros,
+        payload,
+        producer,
+        expected,
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: None,
+        packed: count,
+    };
+    super::codec::batch_mark(&command)?;
+    Ok(command)
 }
 
 /// A length, then that many bytes: a slice of the frame, not a copy.

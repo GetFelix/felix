@@ -17,6 +17,11 @@ use super::{Fields, invalid, put_key};
 /// Version 2 added the mark's end after the log's time. Version 1 is still
 /// read, as a snapshot with no live mark.
 const VERSION: u8 = 2;
+/// Version 3 is version 2 with the offset after the snapshot's last entry
+/// right after the version byte, where the snapshot store reads it
+/// ([`cache_snapshot_end`]). Written only when that offset is not one past
+/// the entry's index, which a log that holds a batch of writes makes so.
+const VERSION_WITH_END: u8 = 3;
 
 const WRITTEN: u8 = 0;
 const REMOVED: u8 = 1;
@@ -90,8 +95,24 @@ pub(crate) fn restores_of(data: &[u8]) -> usize {
     RESTORED.lock().get(&digest(data)).copied().unwrap_or(0)
 }
 
-/// The bytes of a state with time `time` and maps `maps`.
-pub(super) fn encode(time: u64, marked_until: u64, maps: Layers<'_>) -> Bytes {
+/// The offset after the last entry of a cache snapshot whose data starts
+/// with `data`, if it carries one: the
+/// [`felix_storage::raft_log::SnapshotEnd`] of a cache group's store. Data
+/// without one predates batches of writes, so one past the entry's index
+/// is its end.
+pub fn cache_snapshot_end(data: &[u8]) -> Option<felix_storage::raft_log::CarriedEnd> {
+    if *data.first()? != VERSION_WITH_END {
+        return None;
+    }
+    Some(felix_storage::raft_log::CarriedEnd {
+        end: u64::from_le_bytes(data.get(1..9)?.try_into().ok()?),
+        switched: false,
+    })
+}
+
+/// The bytes of a state with time `time` and maps `maps`, carrying `end`
+/// when it is set.
+pub(super) fn encode(end: Option<u64>, time: u64, marked_until: u64, maps: Layers<'_>) -> Bytes {
     #[cfg(test)]
     ENCODED.with(|encoded| encoded.set(encoded.get() + 1));
     // An expired value is left out. No write or read can tell: each
@@ -112,11 +133,20 @@ pub(super) fn encode(time: u64, marked_until: u64, maps: Layers<'_>) -> Bytes {
         .producers()
         .map(|(_, known)| size::PRODUCER + known.answers().count() as u64 * size::ANSWER)
         .sum::<u64>();
+    if end.is_some() {
+        len += 8;
+    }
     let len = len as usize;
     // Sized up front: growing a buffer of hundreds of megabytes remaps it,
     // which stalls page faults on every other thread, apply's included.
     let mut buf = BytesMut::with_capacity(len);
-    buf.put_u8(VERSION);
+    match end {
+        Some(end) => {
+            buf.put_u8(VERSION_WITH_END);
+            buf.put_u64_le(end);
+        }
+        None => buf.put_u8(VERSION),
+    }
     buf.put_u64_le(time);
     buf.put_u64_le(marked_until);
     buf.put_u64_le(count);
@@ -151,7 +181,7 @@ impl CacheState {
     /// [`super::Cut`] instead.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Bytes {
-        encode(self.time, self.marked_until, self.view())
+        encode(None, self.time, self.marked_until, self.view())
     }
 
     /// The state a snapshot holds. `applied` says whether the snapshot is
@@ -176,8 +206,12 @@ impl CacheState {
             rest: &mut rest,
         };
         let version = fields.u8()?;
-        if version != VERSION && version != 1 {
+        if !matches!(version, 1 | VERSION | VERSION_WITH_END) {
             return Err(invalid(format!("a cache snapshot has version {version}")));
+        }
+        // Read by the store through `cache_snapshot_end`.
+        if version == VERSION_WITH_END {
+            fields.u64()?;
         }
         let time = fields.u64()?;
         let marked_until = match version {

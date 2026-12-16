@@ -112,7 +112,8 @@ The in-memory part is deliberately not durable. A leader that dies loses it and
 the group resumes from its committed position, so those records are delivered
 again. That is at-least-once, the guarantee a queue offers anyway.
 
-> `a_position_survives_a_restart`: the committed position is durable.
+> `a_consumer_group_position_survives_a_restart`: the committed position is
+> durable.
 > `an_offset_in_flight_is_not_handed_out_again`: one consumer holds a record at
 > a time.
 > `a_lapsed_claim_is_handed_out_again`: a consumer that stops answering does
@@ -156,8 +157,3 @@ The claims above are the ones with tests. These are the known gaps:
 - Retention outranks a group. A record trimmed before a group reached it is
   skipped, and the group moves past. A retention window shorter than a group is
   allowed to fall behind loses work.
-- Dead letters in a per-group log do not travel. Dead letters ship in one
-  log per stream shard, which the replication driver walks. A per-`(stream,
-  group)` dead-letter log is still read and still discardable, but the driver
-  cannot enumerate those logs, so it never ships them. On a shard carrying one,
-  a failover keeps the group's cursor and loses those set-aside records.

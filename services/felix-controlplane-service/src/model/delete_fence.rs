@@ -136,11 +136,11 @@ impl StreamDeleteFence {
 /// formed mark reported, and no epoch base or seed, none ever was.
 fn never_formed(assignment: &ShardAssignment, issued: &[BTreeSet<String>]) -> bool {
     issued.is_empty()
-        && assignment.raft_target.is_none()
-        && assignment.raft_voters.is_none()
-        && assignment.raft_formed.is_none()
-        && assignment.raft_bases.is_none()
-        && assignment.raft_seed.is_none()
+        && assignment.raft.target().is_none()
+        && assignment.raft.voters().is_none()
+        && assignment.raft.formed().is_none()
+        && assignment.raft.bases().is_none()
+        && assignment.raft.seed().is_none()
 }
 
 /// Every set of voters a shard's group could be running: the placed set, the
@@ -171,12 +171,12 @@ fn voter_sets(
         .filter(|node| !node.is_empty())
         .collect();
     let target = assignment
-        .raft_target
-        .as_ref()
+        .raft
+        .target()
         .map(|target| target.members.keys().cloned().collect());
     let committed = assignment
-        .raft_voters
-        .as_ref()
+        .raft
+        .voters()
         .map(|voters| voters.members.keys().cloned().collect());
     let mut sets: Vec<BTreeSet<String>> = Vec::new();
     for set in std::iter::once(placed)

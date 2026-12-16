@@ -2,9 +2,9 @@
 use super::*;
 use crate::config::NodeLivenessConfig;
 use crate::model::NodeLifecycle;
+use crate::store::MetadataStore;
+use crate::store::StoreConfig;
 use crate::store::contract::nodes::node;
-use crate::store::memory::InMemoryStore;
-use crate::store::{ControlPlaneStore, StoreConfig};
 
 const INTERVAL_MS: u64 = 1_000;
 const TIMEOUT_MS: u64 = 3_000;
@@ -22,8 +22,8 @@ fn liveness() -> NodeLivenessConfig {
     }
 }
 
-async fn store_with_node() -> InMemoryStore {
-    let store = InMemoryStore::new(StoreConfig {
+async fn store_with_node() -> MetadataStore {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
@@ -179,7 +179,7 @@ async fn a_departed_node_is_not_swept() {
 /// wrap and expire every node in the cluster.
 #[tokio::test]
 async fn a_clock_near_the_epoch_expires_nothing() {
-    let store = InMemoryStore::new(StoreConfig {
+    let store = MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
@@ -267,7 +267,7 @@ fn losing_the_store_or_leadership_restarts_the_window() {
 /// sweep. Without the grace this one expires the node at once.
 #[tokio::test(start_paused = true)]
 async fn a_restarted_sweep_waits_a_window_before_expiring() {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     }));
@@ -278,7 +278,7 @@ async fn a_restarted_sweep_waits_a_window_before_expiring() {
 
     let shutdown = CancellationToken::new();
     let sweep = spawn_expiry_sweep(
-        Arc::clone(&store) as Arc<dyn ControlPlaneStore + Send + Sync>,
+        Arc::clone(&store),
         liveness(),
         crate::raft::LeadershipGate::Always,
         shutdown.clone(),
@@ -467,7 +467,7 @@ fn a_stall_is_a_gap_past_twice_the_interval() {
 /// counted as silence; a broker that stays silent after it is expired as usual.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_sweep_does_not_expire_a_broker_whose_heartbeats_are_queued() {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     }));
@@ -488,7 +488,7 @@ async fn a_stalled_sweep_does_not_expire_a_broker_whose_heartbeats_are_queued() 
 
     let shutdown = CancellationToken::new();
     let sweep = spawn_expiry_sweep(
-        Arc::clone(&store) as Arc<dyn ControlPlaneStore + Send + Sync>,
+        Arc::clone(&store),
         liveness(),
         crate::raft::LeadershipGate::Always,
         shutdown.clone(),

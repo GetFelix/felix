@@ -196,7 +196,7 @@ async fn a_raft_leader_reports_its_tail() {
     let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
     fixture::take_formed(&shards, assigned).await;
     fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
-    let at = fixture::write_batch(&shards, &orders, 1, 0, 0, 1, &[b"one"]).await;
+    let at = fixture::write_batch(&shards, &orders, 1, 0, b"one").await;
     let publish_ctx = build_publish_context(
         Arc::clone(&broker),
         &BrokerConfig::default(),

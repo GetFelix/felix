@@ -26,6 +26,7 @@ fn record(index: u64, payload: &'static [u8]) -> EntryOf<ShardTypes> {
         log_id(2, index),
         Command {
             offset_rule: false,
+            packed: 0,
             timestamp_micros: 7,
             payload: Bytes::from_static(payload),
             producer: None,
@@ -36,7 +37,6 @@ fn record(index: u64, payload: &'static [u8]) -> EntryOf<ShardTypes> {
             publisher: None,
             headers: None,
             written: None,
-            cond: None,
         },
     )
 }
@@ -71,6 +71,8 @@ fn base() -> Option<EpochBase> {
             term: 2,
         }),
         first_index: 20,
+        first_offset: None,
+        lost_end: None,
     })
 }
 
@@ -140,6 +142,8 @@ async fn a_pull_past_the_base_or_without_one_is_refused() {
     let empty = Some(EpochBase {
         base_last: None,
         first_index: 20,
+        first_offset: None,
+        lost_end: None,
     });
     let empty = serve(&mut reader, |_| 0, at_index, empty, 0, u32::MAX, u32::MAX).await;
     assert!(empty.expect_err("refused").contains("no re-form base"));

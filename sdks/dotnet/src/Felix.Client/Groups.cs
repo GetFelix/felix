@@ -14,6 +14,7 @@ namespace Felix;
 /// <param name="Payload">The record's bytes as published.</param>
 /// <param name="Publisher">The principal that published it; see <see cref="FelixClientOptions.Publishers"/>.</param>
 /// <param name="TimestampMicros">When the broker appended it, in microseconds since the Unix epoch; see <see cref="FelixClientOptions.Timestamps"/>.</param>
+/// <param name="SkippedReason">Why the <paramref name="SkippedBefore"/> offsets hold nothing; <see cref="SkipReason.Removed"/> when none were skipped.</param>
 public sealed record GroupRecord(
     uint Shard,
     long Offset,
@@ -21,7 +22,8 @@ public sealed record GroupRecord(
     long SkippedBefore,
     ReadOnlyMemory<byte> Payload,
     string? Publisher,
-    long? TimestampMicros)
+    long? TimestampMicros,
+    SkipReason SkippedReason = SkipReason.Removed)
 {
     /// <summary><see cref="TimestampMicros"/> as a time; null when it is absent or out of range.</summary>
     public DateTimeOffset? Timestamp => Time.FromMicros(TimestampMicros);

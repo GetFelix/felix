@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use felix_broker::Broker;
+use felix_wire::SkipReason;
 
 use crate::observability::tenants::TenantDelivery;
 use crate::serving::revocation::Revocable;
@@ -132,6 +133,7 @@ pub(super) async fn write_replay<S: EventSink>(
             (None, None) => backlog_start,
         },
         skipped: 0,
+        skip_reason: SkipReason::Removed,
     };
 
     if let Some(range) = history {
@@ -287,6 +289,7 @@ pub(super) async fn write_history<S: EventSink>(
         format,
         next: from,
         skipped: 0,
+        skip_reason: SkipReason::Removed,
     };
     replay.history_until(end).await
 }
@@ -311,6 +314,8 @@ struct Replay<'a, S> {
     /// How many offsets just below `next` hold no event, since the last one
     /// delivered. Reported on the next record if it lands exactly at `next`.
     skipped: u64,
+    /// Why those offsets hold no event.
+    skip_reason: SkipReason,
 }
 
 impl<S: EventSink> Replay<'_, S> {
@@ -330,12 +335,41 @@ impl<S: EventSink> Replay<'_, S> {
     }
 
     /// Account for delivering the record at `offset`, returning how many
-    /// offsets immediately before it are known to hold no event.
-    fn deliver(&mut self, offset: u64) -> u64 {
-        let skipped = if offset == self.next { self.skipped } else { 0 };
+    /// offsets immediately before it are known to hold no event, and why.
+    fn deliver(&mut self, offset: u64) -> (u64, SkipReason) {
+        let skipped = match offset == self.next {
+            true => (self.skipped, self.skip_reason),
+            false => (0, SkipReason::Removed),
+        };
         self.next = offset + 1;
         self.skipped = 0;
+        self.skip_reason = SkipReason::Removed;
         skipped
+    }
+
+    /// Every offset from `next` up to `until` holds no event: count it as
+    /// skipped, with the reason the shard's log gives for it.
+    async fn pass_over(&mut self, until: u64) -> Result<()> {
+        if until <= self.next {
+            return Ok(());
+        }
+        // A failed lookup must not fail the replay over a label: the gap is
+        // real, so say its cause is unknown rather than guess a removal.
+        let reason = self
+            .broker
+            .skip_reason(
+                self.tenant_id,
+                self.namespace,
+                self.stream,
+                self.shard,
+                self.next..until,
+            )
+            .await
+            .unwrap_or(SkipReason::Unknown);
+        self.skip_reason = self.skip_reason.max(reason);
+        self.skipped += until - self.next;
+        self.next = until;
+        Ok(())
     }
 
     /// Write `[next, until)` from disk.
@@ -373,12 +407,10 @@ impl<S: EventSink> Replay<'_, S> {
                 if record.offset >= until {
                     // Everything from `next` up to here held no event. Without
                     // moving `next` the loop would read the same page forever.
-                    self.skipped += until - self.next;
-                    self.next = until;
+                    self.pass_over(until).await?;
                     break;
                 }
-                self.skipped += record.offset - self.next;
-                self.next = record.offset;
+                self.pass_over(record.offset).await?;
                 let skipped = self.deliver(record.offset);
                 let publisher = self.publisher(record.publisher);
                 let time = self.timestamp(Some(record.timestamp_micros));
@@ -430,7 +462,7 @@ impl<S: EventSink> Replay<'_, S> {
 struct ReplayBatch {
     payloads: Vec<bytes::Bytes>,
     base_offset: u64,
-    skipped_before: u64,
+    skipped_before: (u64, SkipReason),
     publisher: Option<bytes::Bytes>,
     timestamps: Option<Vec<u64>>,
     /// One block per record once any record has one; `None` until then, so a
@@ -447,7 +479,7 @@ impl ReplayBatch {
         Self {
             payloads: Vec::new(),
             base_offset: 0,
-            skipped_before: 0,
+            skipped_before: (0, SkipReason::Removed),
             publisher: None,
             timestamps: None,
             headers: None,
@@ -463,7 +495,7 @@ impl ReplayBatch {
         &mut self,
         offset: u64,
         payload: bytes::Bytes,
-        skipped_before: u64,
+        skipped_before: (u64, SkipReason),
         publisher: Option<bytes::Bytes>,
         timestamp_micros: Option<u64>,
         headers: Option<bytes::Bytes>,
@@ -472,7 +504,7 @@ impl ReplayBatch {
         let len = payload.len() + headers.as_ref().map_or(0, bytes::Bytes::len);
         let breaks_run = !self.payloads.is_empty()
             && (offset != self.next_offset
-                || skipped_before > 0
+                || skipped_before.0 > 0
                 || publisher != self.publisher
                 || timestamp_micros.is_some() != self.timestamps.is_some());
         let over_bytes = !self.payloads.is_empty() && self.bytes + len > self.max_bytes;
@@ -515,9 +547,11 @@ impl ReplayBatch {
             return None;
         }
         self.bytes = 0;
+        let (skipped_before, skip_reason) = std::mem::take(&mut self.skipped_before);
         Some(ReadyBatch {
             base_offset: self.base_offset,
-            skipped_before: std::mem::take(&mut self.skipped_before),
+            skipped_before,
+            skip_reason,
             publisher: self.publisher.take(),
             timestamps: self.timestamps.take(),
             headers: self.headers.take(),
@@ -532,6 +566,8 @@ pub(super) struct ReadyBatch {
     pub(super) base_offset: u64,
     /// Offsets just before `base_offset` that hold no event.
     pub(super) skipped_before: u64,
+    /// Why they hold no event.
+    pub(super) skip_reason: SkipReason,
     /// Who published every record in it, when the subscriber asked and the
     /// log recorded one.
     pub(super) publisher: Option<bytes::Bytes>,
@@ -571,6 +607,7 @@ pub(super) async fn write_replay_batch<S: EventSink>(
         } else {
             0
         },
+        skip_reason: batch.skip_reason,
         publisher: batch.publisher.as_deref().filter(|_| format.publisher),
         timestamps: batch.timestamps.as_deref().filter(|_| format.timestamps),
         record_headers: batch.headers.as_deref().filter(|_| format.headers),

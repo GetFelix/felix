@@ -33,9 +33,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use felix_controlplane_service::store::export::export_state_from;
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
 
 const CLUSTER_ID: &str = "chaos-cluster";
 const PEER_TOKEN: &str = "chaos-peer-token-chaos-peer-token-chaos";
@@ -494,7 +494,7 @@ fn traffic_loop(
                 // anyone else's write.
                 //
                 // Deliberately not conditioned on the harness having retried.
-                // `RaftStore::write` retries a proposal itself when an attempt
+                // `MetadataStore::write` retries a proposal itself when an attempt
                 // exceeds its cap, so a command that committed just as the cap
                 // expired is re-proposed and answered `409` on the caller's
                 // *first* HTTP attempt — no dead connection, no harness retry.
@@ -621,7 +621,7 @@ fn start_group() -> Group {
         .expect("runtime");
     let keys = seed_keys();
     let exported = runtime.block_on(async {
-        let seed_store = InMemoryStore::new(StoreConfig {
+        let seed_store = MetadataStore::in_memory(StoreConfig {
             changes_limit: 100,
             change_retention_max_rows: Some(1_000),
         });

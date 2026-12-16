@@ -26,8 +26,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub(crate) use recent::WINDOW_MICROS;
 pub(crate) use recent::{Change, MARK_RETRY_MICROS};
 pub(crate) use record::{CacheCommand, Request};
-#[cfg(test)]
 pub(crate) use size::Bound;
+pub use snapshot::cache_snapshot_end;
 #[cfg(test)]
 pub(crate) use snapshot::{ENCODED, restores_of};
 #[cfg(test)]
@@ -36,6 +36,49 @@ pub(crate) use state::{Answer, CacheState, Cut, Read, Watched, stamp};
 pub(crate) use watch::{CacheWatch, WatchSignal};
 
 use super::codec::invalid;
+use super::types::Command;
+
+/// The writes of one cache entry, each with its stamp, in the order they
+/// take the entry's offsets.
+pub(crate) enum Writes {
+    One((u64, CacheCommand)),
+    Batch(Vec<(u64, CacheCommand)>),
+}
+
+impl Writes {
+    /// The writes of `command`, a cache entry: one, or the `packed` writes
+    /// of a batch. Decoded whole before any is applied, so an entry this
+    /// build cannot read changes nothing.
+    pub(crate) fn of(command: &Command) -> io::Result<Self> {
+        if command.packed == 0 {
+            let write = CacheCommand::decode(&command.payload)?;
+            return Ok(Self::One((command.timestamp_micros, write)));
+        }
+        let records =
+            felix_storage::segment::frame::unpack_records(&command.payload, command.packed)
+                .map_err(|err| invalid(format!("a cache batch does not unpack: {err}")))?;
+        records
+            .into_iter()
+            .map(|record| {
+                Ok((
+                    record.timestamp_micros,
+                    CacheCommand::decode(&record.payload)?,
+                ))
+            })
+            .collect::<io::Result<_>>()
+            .map(Self::Batch)
+    }
+
+    /// Write `p` here takes the entry's base offset plus `p`, whether it
+    /// applies or is refused: the log gives the offsets at the append and
+    /// apply decides later.
+    pub(crate) fn as_slice(&self) -> &[(u64, CacheCommand)] {
+        match self {
+            Self::One(write) => std::slice::from_ref(write),
+            Self::Batch(writes) => writes,
+        }
+    }
+}
 
 /// What a put requires of the key. A delete can only name a version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

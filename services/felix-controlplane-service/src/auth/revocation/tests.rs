@@ -43,7 +43,7 @@ fn an_idp_group_names_the_whole_tenant() {
 }
 
 fn state() -> AppState {
-    let store = std::sync::Arc::new(crate::store::memory::InMemoryStore::new(
+    let store = std::sync::Arc::new(crate::store::MetadataStore::in_memory(
         crate::store::StoreConfig {
             changes_limit: 100,
             change_retention_max_rows: None,

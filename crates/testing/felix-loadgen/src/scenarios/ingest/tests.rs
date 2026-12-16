@@ -302,3 +302,26 @@ fn failed_sends_are_counted_by_kind() {
     assert_eq!(a.failed_sends, 25);
     assert_eq!(a.failed_reasons["ShardUnavailable/not_ready"], 24);
 }
+
+/// A publish refused as `moving` during a planned in-memory move wrote
+/// nothing, so the scenarios send it again and count it, not fail the run.
+#[test]
+fn a_moving_refusal_is_retried_and_counted_not_failed() {
+    use felix_client::{BrokerError, RetryClass};
+    use felix_wire::{ErrorCode, ErrorDetail, shard_unavailable_reason};
+
+    let mut moving = BrokerError::new(
+        ErrorCode::ShardUnavailable,
+        RetryClass::RetryAfter,
+        "shard is moving to another broker",
+    );
+    moving.detail = Some(ErrorDetail {
+        reason: Some(shard_unavailable_reason::MOVING.to_string()),
+        retry_after_ms: Some(50),
+        limit_bytes: None,
+    });
+    let err = anyhow::Error::new(moving);
+
+    assert!(super::is_retriable_transient(&err));
+    assert!(retry_reason(&err).contains("ShardUnavailable"));
+}

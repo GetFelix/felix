@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::Group;
 use super::membership::{Basis, Replication, StepError};
 use super::placed::{Decision, Placing};
+use crate::engine::CommitError;
 use crate::raft::lead::Lead;
 use crate::raft::membership::{Config, Step, Target, TargetVersion, Told, View, Wait};
 use crate::raft::types::MemberId;
@@ -116,6 +117,10 @@ pub(crate) trait Member: Send + Sync {
     /// member no longer leads it, and then nothing was asked.
     fn transfer(&self, term: u64, to: MemberId) -> impl Future<Output = Option<u64>> + Send;
 
+    /// Whether a majority answers this member as the leader of `term`
+    /// now: one leadership round.
+    fn heard_by_majority(&self, term: u64) -> impl Future<Output = Heard> + Send;
+
     /// [`Self::transfer`], asked once `to` holds the whole log or `within`
     /// has passed. The shard closes first.
     fn transfer_caught_up(
@@ -169,9 +174,37 @@ impl Member for Arc<Group> {
         self.transfer_in(term, to).await
     }
 
+    async fn heard_by_majority(&self, term: u64) -> Heard {
+        match self.started_term() {
+            // The term has its first entry committed, but the shard is not
+            // open for it yet.
+            None => return Heard::NotOpen,
+            Some(open) if open != term => return Heard::Lost,
+            Some(_) => {}
+        }
+        match self.read_index(term).await {
+            Ok(_) => Heard::Majority,
+            Err(CommitError::TimedOut { .. }) => Heard::Silent,
+            Err(_) => Heard::Lost,
+        }
+    }
+
     async fn transfer_caught_up(&self, term: u64, to: MemberId, within: Duration) -> Option<u64> {
         self.transfer_in_caught_up(term, to, within).await
     }
+}
+
+/// What one leadership round found before a placement transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// A majority answered.
+    Majority,
+    /// No majority answered in time: the leader is cut off.
+    Silent,
+    /// This member no longer leads the term, or is stopping.
+    Lost,
+    /// The shard is not open for the term yet.
+    NotOpen,
 }
 
 /// Where a leadership placement would move stands.
@@ -430,6 +463,23 @@ impl<M: Member> Driver<M> {
             Decision::Hold(again) => Pass::Placed(wait, Placed::Held(again)),
             Decision::Queue => Pass::Placed(wait, Placed::Queued),
             Decision::Transfer(to, within) => {
+                // A leader cut off from its majority can neither write what
+                // its host hands over nor reach `to`, so closing its term
+                // would only cost redeliveries. Its peers can look answering
+                // for seconds after the cut, so ask them.
+                match self.member.heard_by_majority(term).await {
+                    Heard::Majority => self.placing.heard(),
+                    Heard::Silent => {
+                        return Pass::Placed(wait, Placed::Held(self.placing.unheard()));
+                    }
+                    Heard::NotOpen => {
+                        return Pass::Placed(wait, Placed::Held(self.placing.not_open()));
+                    }
+                    Heard::Lost => {
+                        self.placing.not_leading();
+                        return Pass::NotLeading;
+                    }
+                }
                 match self.member.transfer_caught_up(term, to, within).await {
                     Some(term) => {
                         self.transfer = Some(term);

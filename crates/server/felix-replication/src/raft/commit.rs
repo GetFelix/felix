@@ -50,38 +50,22 @@ pub(crate) struct Commits {
     starts: VecDeque<(LogPoint, u64)>,
     /// Runs of offsets taken by applied entries that hold no record (a
     /// leader's blank entry, a membership change), as `start..end`, oldest
-    /// first.
+    /// first. Every log starts with entries that take an offset each,
+    /// records or not, until its offset-rule marker applies, and a record
+    /// can be proposed before it does. So such a run can sit right below a
+    /// record, and [`SkipClaim::skipped_before`] must count it.
     quiet: VecDeque<std::ops::Range<u64>>,
-    /// The conditional batch the applied entries end inside, undecided until
-    /// its last piece or another entry is applied. See `log::conditional`.
-    batch: Option<OpenBatch>,
     /// Whether an applied entry is the offset-rule marker, so the next
     /// entry takes one offset per record it holds: [`offsets::taken`].
     switched: bool,
-}
-
-/// A conditional batch whose pieces from `first` up to the last applied
-/// entry are applied and whose last piece is not. `first` need not be its
-/// first piece: a log that lost the batch's start (a purge, an install)
-/// holds only the rest, and `resolve` reads that rest from where it begins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OpenBatch {
-    /// The offset of the first piece applied.
-    pub(crate) first: u64,
-    /// The position the next piece must have.
-    pub(crate) next: u32,
-    pub(crate) len: u32,
 }
 
 /// What an applied entry holds, as [`Commits::apply`] counts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Holds {
     Record,
-    /// A record of a conditional batch, at `position` of `len`.
-    Piece {
-        position: u32,
-        len: u32,
-    },
+    /// A batch entry's records, at least two, committed whole.
+    Records(u32),
     Nothing,
     /// The offset-rule marker: holds no record, and switches the rule for
     /// the entries after it.
@@ -220,7 +204,6 @@ impl Commits {
             end,
             starts: applied.into_iter().map(|at| (at, end)).collect(),
             quiet: VecDeque::new(),
-            batch: None,
             switched,
         }
     }
@@ -230,29 +213,18 @@ impl Commits {
         self.switched
     }
 
-    /// `self` with the last applied entry inside `batch`, as a member that
-    /// resumes there reads it back from its log.
-    pub(crate) fn in_batch(mut self, batch: Option<OpenBatch>) -> Self {
-        self.batch = batch;
-        self
-    }
-
     pub(crate) fn applied(&self) -> Option<LogPoint> {
         self.applied
     }
 
-    /// How far a reader may go: one past the last applied entry, or the
-    /// first piece of the conditional batch the applied entries end inside,
-    /// so no reader sees part of a batch. This is `log::conditional::bound`
-    /// over the applied log.
+    /// How far a reader may go: one past the last applied entry. Every
+    /// entry is applied whole, so no reader sees part of a batch.
     pub(crate) fn read_bound(&self) -> u64 {
-        self.batch
-            .map_or_else(|| self.applied_end(), |batch| batch.first)
+        self.applied_end()
     }
 
     /// One past the last offset the applied entries took, for a wait on
-    /// this member having applied an offset. A batch holding the read bound
-    /// back must not hold that wait.
+    /// this member having applied an offset.
     pub(crate) fn applied_end(&self) -> u64 {
         self.end
     }
@@ -261,11 +233,6 @@ impl Commits {
     /// below it. `quiet` is the run of entries holding no record that ends
     /// at the last applied record, kept by the caller across runs; a record
     /// with such a run just below it is pushed to `skipped` with its length.
-    ///
-    /// A piece counts as a record only once its batch is whole. A batch cut
-    /// by another entry where its next piece belongs holds no record, so its
-    /// pieces join the run below the next record. Both follow
-    /// `log::conditional::resolve`, which disk reads apply to the same log.
     ///
     /// Answers the entry's base offset and the offset after it, which is
     /// what its write is told. An entry at or below the last applied one
@@ -308,46 +275,8 @@ impl Commits {
         self.switched |= holds == Holds::Marker;
         self.advance(at, offsets::taken(holds, self.switched));
         let end = self.end;
-        if let Some(open) = self.batch.take() {
-            match holds {
-                Holds::Piece { position, len } if len == open.len && position == open.next => {
-                    if position + 1 < len {
-                        self.batch = Some(OpenBatch {
-                            next: position + 1,
-                            ..open
-                        });
-                        return;
-                    }
-                    // Whole: the run below the batch is skipped before its
-                    // first record.
-                    if quiet.end == open.first && !quiet.is_empty() {
-                        skipped.push((open.first, open.first - quiet.start));
-                    }
-                    *quiet = end..end;
-                    return;
-                }
-                _ => {
-                    self.holds_no_record(open.first..base);
-                    if quiet.end != open.first || quiet.is_empty() {
-                        quiet.start = open.first;
-                    }
-                    quiet.end = base;
-                }
-            }
-        }
         let record = match holds {
-            Holds::Record => true,
-            Holds::Piece { position, len } if position + 1 < len => {
-                self.batch = Some(OpenBatch {
-                    first: base,
-                    next: position + 1,
-                    len,
-                });
-                return;
-            }
-            // A last piece with no batch below it is kept, as `resolve`
-            // keeps it. One past its batch's length is no batch's.
-            Holds::Piece { position, len } => position < len,
+            Holds::Record | Holds::Records(_) => true,
             Holds::Nothing | Holds::Marker => false,
         };
         if record {

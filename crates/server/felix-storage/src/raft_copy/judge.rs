@@ -14,7 +14,6 @@ use crate::StorageId;
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::layout::{KEPT_DIR, kept_name, kept_of};
 use crate::disk_log::{crash_point, engine_marker};
-use crate::log::Index;
 use crate::log::LogConfig;
 use crate::raft_log::{FrameStore, FrameStoreConfig, RaftStore, held, reserved, state_file};
 use felix_common::random::HashMap;
@@ -359,11 +358,19 @@ impl CopyRoot {
 /// starts its epoch above it. A reservation that does not decode is an
 /// error, never skipped.
 pub fn highest_reserved(dir: &Path) -> io::Result<Option<u64>> {
-    let mut highest = reserved::load(dir)?;
+    Ok(highest_reservation(dir)?.map(|reservation| reservation.index.get()))
+}
+
+/// [`highest_reserved`] in both numbers, each the highest of its own, so
+/// what a rotation carries covers every reservation it read.
+fn highest_reservation(dir: &Path) -> io::Result<Option<reserved::Reservation>> {
+    let mut highest = reserved::load_reservation(dir)?;
     for kept in kept_copies(dir)? {
-        highest = highest.max(reserved::load(&kept.path)?);
+        if let Some(kept) = reserved::load_reservation(&kept.path)? {
+            highest = Some(highest.map_or(kept, |highest| highest.max(kept)));
+        }
     }
-    Ok(highest.map(Index::get))
+    Ok(highest)
 }
 
 /// The newest `raft-epoch` among the copy in `dir` and every copy
@@ -563,7 +570,7 @@ fn rotate(
     step()?;
     // Read before anything moves. A crash after the move leaves the
     // old reservation in `.kept`, which the next rotation reads again.
-    let carried = highest_reserved(dir)?;
+    let carried = highest_reservation(dir)?;
     // The engine marker goes into `.kept` with the directory, and the
     // new directory is as much a Raft member's as the old one.
     let marked = engine_marker::claimed_for_raft(dir, shard).map_err(io::Error::other)?;
@@ -623,10 +630,10 @@ fn rotate(
     }
     // Synced before the copy file, so a directory with a copy file
     // always carries the reservations it replaced.
-    if let Some(index) = carried {
+    if let Some(reservation) = carried {
         reserved::mark_carried(dir)?;
         step()?;
-        reserved::store(dir, Index::new(index))?;
+        reserved::store(dir, reservation)?;
         step()?;
     }
     copy_file::store(
@@ -748,12 +755,17 @@ pub fn hybrid_log_under(root: &Path) -> io::Result<Option<PathBuf>> {
 
 /// The first shard directory, in any store of the broker data directory
 /// `data_dir`, that holds a log and no copy file: data the hybrid engine
-/// wrote. The stores are the root (streams) and its `caches`, `groups`,
-/// `dead-letters` and `counters` directories. The broker refuses such a root,
-/// and a run begun on one keeps the hybrid's `copy-trust` files, which a
-/// rollback to 0.7 needs.
+/// wrote. The stores are the root (streams) and its `caches` and `counters`
+/// directories. The broker refuses such a root, and a run begun on one keeps
+/// the hybrid's `copy-trust` files, which a rollback to 0.7 needs.
+///
+/// `groups` and `dead-letters` are not checked. Nothing opens them, a hybrid
+/// root's streams are refused by their own directories, and on a Raft root
+/// they can hold only in-memory streams' group state, which is not served
+/// after a restart.
 pub fn hybrid_data_under(data_dir: &Path) -> io::Result<Option<PathBuf>> {
-    for store in crate::disk_log::inspect::Store::ALL {
+    use crate::disk_log::inspect::Store;
+    for store in [Store::Stream, Store::Cache, Store::Counters] {
         if let Some(found) = hybrid_log_under(&store.root(data_dir))? {
             return Ok(Some(found));
         }

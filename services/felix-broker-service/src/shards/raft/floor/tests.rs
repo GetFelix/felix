@@ -292,7 +292,7 @@ fn every_group_is_sent_in_turn_when_more_move_than_one_batch_holds() {
 
 #[test]
 fn a_floor_carries_the_group_epoch_and_a_new_epoch_is_owed_again() {
-    let mut floors = Floors::default();
+    let mut floors = Floors::reading_offsets(Arc::new(|_: &ShardKey, _, index| Some(index - 1)));
     let led = |epoch| Led {
         key: key("a"),
         incarnation: 1,
@@ -304,8 +304,11 @@ fn a_floor_carries_the_group_epoch_and_a_new_epoch_is_owed_again() {
     floors.observe([led(2)]);
     let batch = floors.batch();
     assert_eq!(
-        batch.iter().map(|floor| floor.epoch).collect::<Vec<_>>(),
-        [2]
+        batch
+            .iter()
+            .map(|floor| (floor.epoch, floor.next_offset))
+            .collect::<Vec<_>>(),
+        [(2, Some(4))]
     );
     floors.accepted(&batch);
     floors.observe([led(2)]);
@@ -371,4 +374,34 @@ fn a_marked_group_is_settled_only_with_its_voters_shown() {
         !super::settled(Some(&mark), Some(&fed(3, 1, 7)), 3, 0, Some(&members)),
         "mark for another epoch"
     );
+}
+
+/// The next offset is read only for the groups a batch carries: an idle
+/// group the control plane already took costs no log read.
+#[test]
+fn only_owed_groups_read_their_next_offset() {
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut floors = Floors::reading_offsets({
+        let reads = Arc::clone(&reads);
+        Arc::new(move |key: &ShardKey, _, index| {
+            reads.lock().expect("reads").push(key.stream.clone());
+            Some(index)
+        })
+    });
+    let idle = (key("idle"), 1, at(1, 5));
+    floors.observe([idle.clone(), (key("busy"), 1, at(1, 5))]);
+    let batch = floors.batch();
+    floors.accepted(&batch);
+    reads.lock().expect("reads").clear();
+
+    floors.observe([idle, (key("busy"), 1, at(1, 6))]);
+    let batch = floors.batch();
+    assert_eq!(
+        batch
+            .iter()
+            .map(|floor| (floor.key.stream.as_str(), floor.next_offset))
+            .collect::<Vec<_>>(),
+        [("busy", Some(6))]
+    );
+    assert_eq!(*reads.lock().expect("reads"), ["busy"]);
 }

@@ -1,3 +1,4 @@
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -10,8 +11,7 @@ use super::*;
 use crate::api::AppState;
 use crate::auth::idp_registry::IdpIssuerConfig;
 use crate::config::{DEFAULT_CHANGE_RETENTION_MAX_ROWS, DEFAULT_CHANGES_LIMIT};
-use crate::store::memory::InMemoryStore;
-use crate::store::{AuthStore, ControlPlaneStore, StoreConfig};
+use crate::store::StoreConfig;
 
 #[test]
 fn filters_by_requested_actions() {
@@ -150,7 +150,7 @@ fn dedupes_group_claim_groupings_against_existing_and_duplicates() {
     );
 }
 
-fn test_state(store: Arc<InMemoryStore>) -> AppState {
+fn test_state(store: Arc<MetadataStore>) -> AppState {
     crate::test_support::app_state_ready(store)
 }
 
@@ -189,7 +189,7 @@ fn unsigned_es256_token(issuer: &str, kid: &str) -> String {
 
 #[tokio::test]
 async fn exchange_token_rejects_missing_bearer() {
-    let store = Arc::new(InMemoryStore::new(store_config()));
+    let store = Arc::new(MetadataStore::in_memory(store_config()));
     let state = test_state(store);
     let headers = HeaderMap::new();
     let err = exchange_token(Path("t1".to_string()), State(state), headers, None, None)
@@ -200,7 +200,7 @@ async fn exchange_token_rejects_missing_bearer() {
 
 #[tokio::test]
 async fn exchange_token_rejects_unknown_tenant() {
-    let store = Arc::new(InMemoryStore::new(store_config()));
+    let store = Arc::new(MetadataStore::in_memory(store_config()));
     let state = test_state(store);
     let token = unsigned_es256_token("https://issuer.example", "kid1");
     let headers = bearer_header(&token);
@@ -213,7 +213,7 @@ async fn exchange_token_rejects_unknown_tenant() {
 
 #[tokio::test]
 async fn exchange_token_rejects_when_no_issuers_configured() -> Result<()> {
-    let store = Arc::new(InMemoryStore::new(store_config()));
+    let store = Arc::new(MetadataStore::in_memory(store_config()));
     store
         .create_tenant(crate::model::Tenant {
             tenant_id: "t1".to_string(),
@@ -233,7 +233,7 @@ async fn exchange_token_rejects_when_no_issuers_configured() -> Result<()> {
 
 #[tokio::test]
 async fn exchange_token_rejects_issuer_not_allowed() -> Result<()> {
-    let store = Arc::new(InMemoryStore::new(store_config()));
+    let store = Arc::new(MetadataStore::in_memory(store_config()));
     store
         .create_tenant(crate::model::Tenant {
             tenant_id: "t1".to_string(),
@@ -270,7 +270,7 @@ async fn exchange_token_rejects_issuer_not_allowed() -> Result<()> {
 fn exchange_refusals_are_counted() {
     let recorder = crate::test_support::CountingRecorder::default();
     recorder.run(async {
-        let store = Arc::new(InMemoryStore::new(store_config()));
+        let store = Arc::new(MetadataStore::in_memory(store_config()));
         let state = test_state(store.clone());
         let _ = exchange_token(
             Path("t1".to_string()),

@@ -50,6 +50,8 @@ fn start(role: Role) -> Start {
                     term: 1,
                 }),
                 first_index: 8,
+                first_offset: None,
+                lost_end: None,
             }],
         },
         role,
@@ -230,14 +232,14 @@ fn no_temporaries(dir: &Path) -> bool {
     })
 }
 
-/// Save cuts naming `producer`'s batch `sequence` in the log in `dir`, as
-/// an install or a purge leaves them: in no record.
+/// Save a tombstone naming `producer`'s batch `sequence` in the log in
+/// `dir`, as an install or a purge leaves it: in no record.
 async fn forget(dir: &Path, producer: u64, sequence: u64) {
     let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
     let base = log.base_offset();
-    log.remember_forgotten_cuts(
+    log.remember_forgotten_producers(
         base,
-        crate::disk_log::ForgottenCuts::of([(producer, sequence)]),
+        crate::disk_log::ForgottenProducers::of([(producer, sequence)]),
     )
     .await
     .expect("remember");
@@ -249,8 +251,8 @@ async fn forget(dir: &Path, producer: u64, sequence: u64) {
 /// re-send answers come from these. The kept log's floor comes too.
 #[tokio::test]
 async fn a_voter_from_a_kept_copy_carries_its_forgotten_batches_and_floor() {
+    use crate::disk_log::ProducerSequence;
     use crate::disk_log::carried_floor::{self, CarriedFloor};
-    use crate::disk_log::{ProducerSequence, UnfinishedBatch};
 
     let kept = tempfile::tempdir().expect("kept");
     log_of(kept.path(), 7).await;
@@ -282,22 +284,21 @@ async fn a_voter_from_a_kept_copy_carries_its_forgotten_batches_and_floor() {
 
     assert_eq!(carried_floor::load(dir.path()).expect("load"), Some(floor));
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    let cuts = log.forgotten_cuts_from(8).await.expect("cuts");
+    let forgotten = log.forgotten_producers_from(8).await.expect("forgotten");
     assert_eq!(
-        cuts.sequence(9),
+        forgotten.sequence(9),
         Some(0),
-        "the kept log's cut is not carried"
+        "the kept log's forgotten producer is not carried"
     );
-    assert_eq!(cuts.sequence(7), None, "the voter's own cut is carried");
     assert_eq!(
-        log.producer_unfinished(9, 0),
-        Some(UnfinishedBatch {
-            first: None,
-            held: 0,
-            len: 0,
-            digest: None,
-        }),
-        "a re-send of the kept log's cut batch is not refused"
+        forgotten.sequence(7),
+        None,
+        "the voter's own forgotten producer is carried"
+    );
+    assert_eq!(
+        log.producer_sequence(9, 0),
+        ProducerSequence::Retired,
+        "a re-send of the kept log's forgotten producer is not refused"
     );
     assert_eq!(log.producer_sequence(7, 5), ProducerSequence::Unknown);
     log.close().await.expect("close");
@@ -332,18 +333,18 @@ async fn a_voter_from_a_kept_copy_drops_its_own_forgotten_batches_and_floor() {
 
     assert_eq!(carried_floor::load(dir.path()).expect("load"), None);
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
-    let cuts = log.forgotten_cuts_from(8).await.expect("cuts");
+    let forgotten = log.forgotten_producers_from(8).await.expect("forgotten");
     assert!(
-        cuts.is_empty(),
-        "the voter's own cuts are carried: {cuts:?}"
+        forgotten.is_empty(),
+        "the voter's own forgotten producers are carried: {forgotten:?}"
     );
     log.close().await.expect("close");
 }
 
 /// An emptied learner drops its own forgotten batches and floor, as a voter
-/// rebuilt from a kept copy does: a re-send of a batch only its old log cut
-/// is taken alike on both, not refused on the learner alone. Its cuts
-/// arrive with the snapshot it installs.
+/// rebuilt from a kept copy does: a re-send from a producer only its old
+/// log forgot is taken alike on both, not refused on the learner alone. Its
+/// forgotten producers arrive with the snapshot it installs.
 #[tokio::test]
 async fn an_emptied_learner_drops_its_forgotten_batches_and_floor() {
     use crate::disk_log::ProducerSequence;
@@ -388,13 +389,16 @@ async fn an_emptied_learner_drops_its_forgotten_batches_and_floor() {
         assert_eq!(
             log.producer_sequence(7, 5),
             ProducerSequence::Unknown,
-            "the {name} refuses a re-send of its own old cut"
+            "the {name} refuses a re-send its own old log forgot"
         );
-        let cuts = log
-            .forgotten_cuts_from(log.base_offset())
+        let forgotten = log
+            .forgotten_producers_from(log.base_offset())
             .await
-            .expect("cuts");
-        assert!(cuts.is_empty(), "the {name} carries its own cuts: {cuts:?}");
+            .expect("forgotten");
+        assert!(
+            forgotten.is_empty(),
+            "the {name} carries its own forgotten producers: {forgotten:?}"
+        );
         log.close().await.expect("close");
     }
 }
@@ -462,6 +466,8 @@ fn accept_loss_needs_the_operator_for_a_lossy_plan() {
         voters: Vec::new(),
         learners: Vec::new(),
         first_index: 0,
+        first_offset: 0,
+        lost_end: None,
         offset_gap: None,
         top: (0, 0),
         marked: marked.then_some(crate::raft_copy::Marked::Unknown(
@@ -798,6 +804,8 @@ async fn a_learner_with_records_in_an_earlier_gap_is_emptied() {
                 term: 1,
             }),
             first_index: 8,
+            first_offset: None,
+            lost_end: None,
         },
         EpochBase {
             base_last: Some(EpochLogId {
@@ -806,6 +814,8 @@ async fn a_learner_with_records_in_an_earlier_gap_is_emptied() {
                 term: 1,
             }),
             first_index: 9,
+            first_offset: None,
+            lost_end: None,
         },
     ];
     start_copy(dir.path(), &later, &config())
@@ -924,6 +934,8 @@ fn a_start_from_a_plan_carries_its_floor() {
         voters: Vec::new(),
         learners: Vec::new(),
         first_index: 7,
+        first_offset: 7,
+        lost_end: None,
         offset_gap: None,
         top: (0, 0),
         marked: None,
@@ -955,6 +967,7 @@ impl crate::raft_copy::GapFold for Seen {
         _log: &'a crate::raft_log::FrameStore,
         _base: Option<LogPoint>,
         gap_end: LogPoint,
+        _first_offset: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = std::io::Result<crate::raft_log::StoredSnapshot>>
@@ -1038,6 +1051,8 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
             term: 1,
         }),
         first_index: 16,
+        first_offset: None,
+        lost_end: None,
     });
     start_copy(dir.path(), &second, &config())
         .await
@@ -1148,6 +1163,8 @@ async fn a_read_crosses_an_earlier_gap_below_a_later_purged_id() {
             term: 2,
         }),
         first_index: 16,
+        first_offset: None,
+        lost_end: None,
     });
     start_copy(dir.path(), &second, &config())
         .await
@@ -1199,6 +1216,8 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
                 bases: vec![EpochBase {
                     base_last: Some(last),
                     first_index: 8,
+                    first_offset: None,
+                    lost_end: None,
                 }],
             },
         )
@@ -1294,6 +1313,8 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
             bases: vec![EpochBase {
                 base_last: Some(last),
                 first_index: 8,
+                first_offset: None,
+                lost_end: None,
             }],
         },
     )
@@ -1491,6 +1512,7 @@ impl crate::raft_copy::GapFold for CarriesEnd {
         log: &'a crate::raft_log::FrameStore,
         base: Option<LogPoint>,
         gap_end: LogPoint,
+        first_offset: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = std::io::Result<crate::raft_log::StoredSnapshot>>
@@ -1500,7 +1522,11 @@ impl crate::raft_copy::GapFold for CarriesEnd {
     > {
         Box::pin(async move {
             let end = log
-                .epoch_first_offset(base.map(|base| base.index), gap_end.index.next())
+                .epoch_first_offset(
+                    base.map(|base| base.index),
+                    gap_end.index.next(),
+                    first_offset,
+                )
                 .map_err(std::io::Error::other)?
                 .expect("the base is held");
             Ok(crate::raft_log::StoredSnapshot {

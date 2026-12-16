@@ -1,6 +1,6 @@
 # Refusing a conditional publish before it is appended: design
 
-Status: decided, not built. Tracks
+Status: built (#3555). Tracks
 [#3498](https://github.com/GetFelix/felix/issues/3498). Checked against
 `ad0f52ff3` and the pinned openraft 0.10.2.
 
@@ -16,32 +16,29 @@ it. The append-time blank stays as a backstop that should never fire.
 
 A conditional write carries the offset its first record must land at:
 `Command::expected`
-(`crates/server/felix-replication/src/raft/types.rs:192` `expected`). Each
-record of a batch of several also carries its place in the batch
-(`crates/server/felix-replication/src/raft/types.rs:227` `cond`), which the
-log stores as a `CondPiece` mark
-(`crates/server/felix-replication/src/raft/codec.rs:160` `CondPiece`).
+(`crates/server/felix-replication/src/raft/types.rs:169` `expected`). A batch
+of several records is one batch entry, decided once at its base offset.
 
 **Where the condition is checked.** Only where the leader's log appends the
 entry, at its final place. The Raft log codec asks `blank_at`
-(`crates/server/felix-storage/src/raft_log/codec.rs:143` `blank_at`), which
+(`crates/server/felix-storage/src/raft_log/codec.rs:135` `blank_at`), which
 compares the entry's base offset with `expected` plus the record's place
-(`crates/server/felix-replication/src/raft/types.rs:284` `blank_at`). Off
+(`crates/server/felix-replication/src/raft/types.rs:258` `blank_at`). Off
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
-(`crates/server/felix-replication/src/raft/machine.rs:1337` `holds_record_at`).
+(`crates/server/felix-replication/src/raft/machine.rs:1388` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
-(`crates/server/felix-replication/src/raft/propose.rs:929` `WriteOption::expect_leader`).
+(`crates/server/felix-replication/src/raft/propose.rs:1160` `WriteOption::expect_leader`).
 
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
 `offset_mismatch` with the offset after the blank
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:845` `missed`,
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:794` `missed`,
 `:906` `mismatch`). A conditional answer always waits for the commit, at
 every ack level
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:262` `answer_early`).
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:260` `answer_early`).
 
 **What a refusal costs.** One Raft entry per record, stored as a blank and
 fsynced like any other; one offset per record, which readers skip as
@@ -110,8 +107,9 @@ statement as "the last index is `i`".
 
 ## The mapping from offsets to log ids
 
-While an offset is its entry's index, as it is today and through
-[#3359](https://github.com/GetFelix/felix/issues/3359)'s adapter step, a
+While an offset is its entry's index, as it was before
+[#3359](https://github.com/GetFelix/felix/issues/3359)'s step 4 and still is
+below a shard's offset-rule marker, a
 write expecting offset `X`, admitted at term `T`, lands at `X` exactly when
 the leader's last index is `X - 1`. The propose task sends it with:
 
@@ -121,7 +119,7 @@ WriteOption::expect_leader(T).with_last_log_id(LogId(T, X - 1))
 
 The term alone names the entry's leader because Felix declares openraft's
 `leader_id_std`, whose committed leader id is just the term
-(`crates/server/felix-replication/src/raft/types.rs:659` `leader_id_std`);
+(`crates/server/felix-replication/src/raft/types.rs:622` `leader_id_std`);
 under `leader_id_adv` it would carry the leader's node id too.
 
 By the previous section this is not an approximation: the precondition holds
@@ -136,7 +134,7 @@ proposing, with the leader's tail.
 Once offsets part from indexes (a re-form's gap, a snapshot's carried end,
 an empty entry after the offset-rule marker taking no offset), `X - 1` is
 no longer the entry before `X`. The propose task then finds it through the
-leader's log (`crates/server/felix-replication/src/raft/propose.rs:934` `expected_last`): when the
+leader's log (`crates/server/felix-replication/src/raft/propose.rs:1188` `expected_last`): when the
 log's next offset is `X`, the expected id is the log's last entry. Past the
 log's end it counts one offset for each entry openraft holds that the log
 does not yet, which holds for the single-record entries a leader writes; a
@@ -150,8 +148,8 @@ index `X - 1`. All `n` land at `X .. X + n - 1` or none is appended.
 
 **The propose queue.** One task per group hands every stream write to
 openraft in queue order, and drains several queued batches into one
-`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:692` `drain`,
-`:688` `run`). It does not wait for one call to be answered before
+`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:869` `drain`,
+`:923` `run`). It does not wait for one call to be answered before
 the next; openraft takes calls in the order they are sent. Because RaftCore
 compares at its own append, a conditional write sees every write the task
 sent before it, answered or not. This is the same order the blank rule sees
@@ -176,19 +174,19 @@ offset, and the existing paths would treat it wrongly in two places, so both
 change:
 
 - `settled` sends only `NotAppended` to `ProposalFailed::refused`
-  (`crates/server/felix-replication/src/raft/deliver.rs:835` `NotAppended`).
+  (`crates/server/felix-replication/src/raft/deliver.rs:829` `NotAppended`).
   An `OffsetMismatch` with no written end would fall to `unwritten` and be
   answered after its turn, behind earlier batches. It gets its own arm next
   to `NotAppended`, so it is answered before its turn
-  (`crates/server/felix-broker/src/broker/publish/proposed.rs:829` `refuse`).
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:778` `refuse`).
 - `finish` holds every failed batch as a gap
-  (`crates/server/felix-broker/src/broker/publish/proposed.rs:907` `gap`),
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:857` `gap`),
   and releasing a gap restarts the replay ring
   (`crates/server/felix-broker/src/broker/publish/completion.rs:736` `restart_ring`,
   `crates/server/felix-broker/src/stream/state.rs:330` `clear`). A gap is
   for an unknown outcome. Today a mismatch is held as a blank, which keeps
   the ring
-  (`crates/server/felix-broker/src/stream/committed.rs:457` `blank`). Held
+  (`crates/server/felix-broker/src/stream/committed.rs:460` `blank`). Held
   as a gap, every refused `publish_if` among writers racing for one tail
   would empty the ring and send every resuming reader to the log.
 
@@ -214,7 +212,7 @@ one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
-(`crates/server/felix-replication/src/raft/propose.rs:1210` `DISCARDED`).
+(`crates/server/felix-replication/src/raft/propose.rs:176` `DISCARDED`).
 `PreconditionFailed` gets its own arm before that one and becomes a known
 refusal. The client then sees three distinct answers, all already on the
 wire:
@@ -270,13 +268,13 @@ sequenceDiagram
 ## Once offsets leave indexes (#3359)
 
 `docs/raft-batch-entries-design.md` separates offsets from indexes. Through
-its step 3 (the adapter) every entry still advances the offset by at least
-one, so offset equals index and the mapping above is exact. The adapter moves
-"a conditional's comparison" to offset-typed calls; with this design that
-comparison is one function, the offset-to-expected-log-id mapping, so the
-adapter changes one call site.
+its step 3 (the adapter) every entry still advanced the offset by at least
+one, so offset equalled index and the mapping above was exact. The adapter
+moved "a conditional's comparison" to offset-typed calls; with this design
+that comparison is one function, the offset-to-expected-log-id mapping, so the
+adapter changed one call site.
 
-From step 4, entries with no record (blanks, membership, group writes, trims,
+From step 4, past the offset-rule marker, entries with no record (blanks, membership, group writes, trims,
 refused conditionals) take no offset. "Next offset is `X`" then no longer
 pins one log id: any such entry appended after the last data entry moves the
 last log id and leaves the next offset at `X`. A log-id precondition becomes
@@ -304,16 +302,11 @@ Each resend needs a fresh count-0 entry to land in a gap of microseconds, so
 the bound is rarely reached. The bound keeps a stream with heavy consumer
 group traffic from starving a conditional writer.
 
-**A batch is kept as one run.** Once a missed piece takes no offset, the
-per-piece offset check alone can keep part of a batch: a first piece that
-misses by one takes nothing, so the second sits at `expected + 1` and would
-be kept. So a piece past the first is kept only when the entry right below
-it is the kept piece before it in the same batch; once one piece misses,
-the rest miss too (`Command::misses_its_run`, the codec's `blank_at`). Below
-the offset-rule marker this changes no outcome, because a missed piece
-takes an offset there and no later piece of its batch can land on its own.
-TLA: `FelixRaftCond` with `PieceRule = "run"`. Test:
-`raft::tests::offset_rule::a_conditional_batch_past_the_marker_is_kept_as_one_run`.
+**A batch is kept as one run.** A conditional batch of several records is
+one batch entry, decided once at its base offset, so no part of it can land
+on its own. Until the fleet finalizes `raft_batch_entries` such a batch is
+refused with nothing written. Test:
+`raft::tests::offset_rule::a_conditional_entry_past_the_marker_is_kept_whole_at_its_offset`.
 
 **What is built.** Mapping step 1: `propose::expected_last` reads the
 leader's log, so the precondition compares the offset the log ends at,
@@ -332,7 +325,7 @@ step 4's PR, which already changes how a conditional is decided.
 **Can a `publish_ok` go out for a condition that did not hold?** No. A kept
 record still has to commit, and `finish` still compares the committed first
 offset with `expected` before it answers ok
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:845` `missed`).
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:794` `missed`).
 That check does not change. Behind it, the leader's append keeps `blank_at`,
 so even a precondition that matched wrongly would store a blank, not a
 record off its offset. Three independent checks would have to fail.
@@ -342,7 +335,7 @@ precondition only stops a write before it is appended; it changes nothing
 about what is appended, flushed, replicated or committed, so every ack level
 and fsync mode keeps its current guarantee. A refused write was never in any
 log, and a batch is never proposed twice
-(`crates/server/felix-replication/src/raft/propose.rs:439` `split`), so it cannot
+(`crates/server/felix-replication/src/raft/propose.rs:478` `split`), so it cannot
 surface later under another leader.
 
 **Leader change mid-proposal.** Sent to a member that has lost term `T`, the
@@ -351,7 +344,7 @@ Appended and then cut, it is answered unknown, as today. Appended and kept,
 it is at `X` on every member, because Raft never moves an entry.
 
 **Client retry after an unknown outcome.** A conditional write cannot be an
-idempotent producer's (`crates/server/felix-replication/src/raft/propose.rs:444` `producer`
+idempotent producer's (`crates/server/felix-replication/src/raft/propose.rs:185` `CONDITIONAL_SHAPE`
 refuses the shape), so there is no producer table to consult. A client that
 resends the same `publish_if` at `X` after an unknown outcome is refused if
 the first landed, so the record is never written twice. The client reads at
@@ -400,17 +393,17 @@ Two broken twins:
   while `commit[i] < Expected[c]`, and the early answer records
   `answer[c].commit < refusedAt[c]`. PR 1 confirms it with TLC.
 
-`FelixRaftCondBatch` gets the same rule for batches. Its cut rules
-(`WholeBatchesOnly`, `ReadsStable`) are unchanged: a leader change can still
-commit a prefix of a kept batch.
+`FelixRaftCondBatch` gets the same rule for batches. Its rules
+(`WholeBatchesOnly`, `ReadsStable`) are unchanged. A batch is one entry, so a
+leader change commits all of it or none of it.
 
 ## Wire and client
 
 No wire change. A refusal is `publish_refused` with `offset_mismatch` and
 `tail`, the frame every client already handles, mapped from
 `CommitError::OffsetMismatch`
-(`crates/server/felix-replication/src/engine.rs:45` `OffsetMismatch`,
-`services/felix-broker-service/src/serving/commit_ops.rs:173` `OffsetMismatch`).
+(`crates/server/felix-replication/src/engine.rs:41` `OffsetMismatch`,
+`services/felix-broker-service/src/serving/commit_ops.rs:158` `OffsetMismatch`).
 No fleet setting is needed: the precondition is the leader's own business,
 and what reaches disk and followers is a plain record, as before.
 
@@ -470,10 +463,10 @@ Tests that change: those that blank an entry through the propose path
 with a raw `client_write` instead, so they keep covering the backstop and
 the readers that skip blanks.
 
-**What gets deleted.** Little, and on purpose. `CondPiece` stays: it guards
-a batch against a leader change that commits only its prefix, which has
-nothing to do with the condition, and it goes with #3359's step 8 once a
-batch is one entry. `blank_at` and the apply-time recheck stay as the
+**What gets deleted.** Little, and on purpose. `CondPiece` stayed for the
+time being: it guarded a batch against a leader change that commits only
+its prefix, which has nothing to do with the condition. #3359's step 8
+(#3853) deleted it once a batch was one entry. `blank_at` and the apply-time recheck stay as the
 backstop until #3359's step 4 replaces them with the derived-base decision.
 What goes are the documented costs: a refused conditional write takes no
 offset, entry, fsync or round.

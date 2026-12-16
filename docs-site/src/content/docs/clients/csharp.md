@@ -245,7 +245,11 @@ subscription stays usable and nothing is lost. Enumerating it with `await foreac
 reads until the broker ends the stream, and `CloseReason` then says whether the stream
 ended or was deleted. Only one read may be pending at a time. A `FelixEvent` holds a
 copy of the payload, so it stays valid after the next read. `StartOffset` is where
-the subscription began.
+the subscription began. `SkippedBefore` counts the offsets just below an event that
+hold none, and `SkipReason` says why: `Removed` for records the broker never delivers
+or retention removed, `LostInReform` and `SkippedByReform` after a re-form that lost
+acknowledged records or may have. `Unknown` is a reason a newer broker sent that this
+library does not name.
 
 ### Every shard
 
@@ -560,7 +564,7 @@ foreach (var record in await group.PollAsync(maxRecords: 32, wait: TimeSpan.From
 ```
 
 - `PollAsync` returns up to `maxRecords` as `GroupRecord`s with the offset, `Attempts` (1 is a
-  first delivery), `SkippedBefore`, a copy of the payload and the shard. An empty array is an
+  first delivery), `SkippedBefore` with its `SkippedReason`, a copy of the payload and the shard. An empty array is an
   answer, not an error. `visibility` overrides the broker's claim timeout, `consumer` names the
   member, and `reclaim` takes back what that member held before a restart (it needs a consumer
   name). A zero count, or `reclaim` without a consumer, is an `InvalidArgument` failure. A poll
@@ -673,7 +677,8 @@ await foreach (var item in watch)
 
 - A `WatchItem` is a copy. A deleted key has a null `Value`, which an empty value is not. `Shard` is
   null on a single watch. A filtered watch's offsets are sparse because other keys' changes consume
-  them, so a gap is not a drop; `Lagged` is.
+  them, so a gap is not a drop; `Lagged` is. `SkippedBefore` counts offsets just below a change that
+  hold nothing to deliver, and `SkippedReason` says why, as it does on a group record.
 - Enumerating yields every item, `Lagged` included, and ends when the feed does: after a lag on a single
   watch, and once every shard of a sharded watch has ended. A lag on a sharded watch ends only
   `Shard`; `ShardClosed` reports a shard whose feed ended, and `ShardMoved` that the watch is following

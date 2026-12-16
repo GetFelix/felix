@@ -33,7 +33,6 @@ use crate::store::raft::command::{
     decode_result, encode_command, encode_result,
 };
 use crate::store::raft::state_machine::MetadataStateMachine;
-use crate::store::{AuthStore, ControlPlaneStore};
 
 /// How long a heartbeat waits for a quorum to confirm this member still
 /// leads. Short: a broker retries, and one stuck here holds nothing.
@@ -111,6 +110,8 @@ pub(crate) struct SoftState {
     /// Re-form plans and the term they were made in. A new term starts
     /// with none: a plan is only good while its leader leads.
     reform: Mutex<(u64, Arc<crate::store::reform::ReformPlans>)>,
+    /// This state, for the group port [`Self::group`] builds.
+    me: Weak<Self>,
 }
 
 /// One term's view. Replaced whenever the term moves, so nothing a previous
@@ -149,12 +150,13 @@ impl SoftState {
     /// Register with the handle as its leader service and with the machine
     /// for node resets.
     pub(crate) fn install(handle: RaftHandle, machine: Arc<MetadataStateMachine>) -> Arc<Self> {
-        let state = Arc::new(Self {
+        let state = Arc::new_cyclic(|me| Self {
             handle: handle.clone(),
             machine: Arc::clone(&machine),
             serial: tokio::sync::Mutex::new(()),
             view: Mutex::new(None),
             reform: Mutex::new((0, Default::default())),
+            me: me.clone(),
         });
         // Weak: the machine outlives nothing it points at.
         let weak: Weak<Self> = Arc::downgrade(&state);
@@ -215,8 +217,8 @@ impl SoftState {
         // The lease is judged here at every level: its only write,
         // `TakePlacementLease`, is one every member applies, and the log
         // holds no renewals to judge a take by.
-        // Re-form plans and the proposal level write nothing, so need no
-        // level either.
+        // The proposal level writes nothing, and a re-form's epoch write
+        // checks the level it needs itself.
         let exempt = matches!(
             request,
             LeaderRequest::AcquirePlacementLease { .. }
@@ -307,8 +309,13 @@ impl SoftState {
             }
             LeaderRequest::Reform { request } => {
                 let plans = self.reform_plans(term);
-                let store: &dyn ControlPlaneStore = self.machine.store().as_ref();
-                let reply = crate::store::reform::answer(&plans, store, request).await;
+                let reply = crate::store::reform::answer(
+                    &plans,
+                    self.machine.store(),
+                    &self.group()?,
+                    request,
+                )
+                .await;
                 // Answered from a term that has ended: let the asker find
                 // the leader whose plans these are not.
                 self.leading_in(term)?;
@@ -643,6 +650,17 @@ impl SoftState {
         } else {
             Err(NotLeader)
         }
+    }
+
+    /// This member's group as a write port, for a request that writes as
+    /// any client would: through the log, answered once applied. The
+    /// machine's own store applies in place and would skip the log.
+    fn group(&self) -> Result<crate::store::raft::RaftGroup, NotLeader> {
+        Ok(crate::store::raft::RaftGroup {
+            handle: self.handle.clone(),
+            machine: Arc::clone(&self.machine),
+            soft: self.me.upgrade().ok_or(NotLeader)?,
+        })
     }
 
     /// This term's re-form plans, started empty when the term moved.

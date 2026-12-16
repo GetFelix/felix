@@ -165,7 +165,7 @@ pub(super) fn membership_from_env(
 
 /// What this build implements, unless a debug build's test harness has
 /// asked it to report something else to play an older or newer broker.
-fn reported_features() -> std::collections::BTreeSet<String> {
+pub(crate) fn reported_features() -> std::collections::BTreeSet<String> {
     #[cfg(debug_assertions)]
     if let Ok(names) = std::env::var("FELIX_TEST_FLEET_FEATURES") {
         return names

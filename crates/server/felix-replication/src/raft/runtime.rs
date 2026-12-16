@@ -34,8 +34,7 @@ use super::propose::Clock;
 use super::reach::Reach;
 use super::ticker;
 use super::types::{GroupId, MemberId, ShardTypes};
-use crate::engine::WriteFence;
-use crate::engine::{EngineHost, Host};
+use crate::engine::TermHook;
 use crate::{ShardKey, ShardKind};
 
 mod admission;
@@ -494,6 +493,16 @@ pub enum Role {
     Stopped,
 }
 
+/// What a leader reports to the control plane for one group it leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedReport {
+    pub group: GroupId,
+    /// The committed log id.
+    pub at: LogPoint,
+    /// The voters, when the membership is committed at `at` and not joint.
+    pub voters: Option<BTreeSet<MemberId>>,
+}
+
 /// A member's view of its group, as of its last state change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupStatus {
@@ -673,8 +682,8 @@ struct Inner {
     raft_cache: Arc<Config>,
     transport: Arc<dyn RaftTransport>,
     registry: Arc<Registry>,
-    /// Who is told when a shard opens and closes here.
-    host: OnceLock<Arc<dyn EngineHost>>,
+    /// The broker's part in each shard's terms here.
+    hook: OnceLock<Arc<dyn TermHook>>,
     /// See [`GroupRuntime::report_cache_changes`].
     cache_changes: OnceLock<Arc<dyn felix_storage::CacheObserver>>,
     /// The clock cache shards opened from here on stamp by.
@@ -700,6 +709,10 @@ struct Inner {
     stands_after: OnceLock<CancellationToken>,
     /// See [`GroupRuntime::carry_snapshot_offsets_when`].
     carry_offsets: OnceLock<super::machine::CarryOffsets>,
+    /// See [`GroupRuntime::propose_batch_entries_when`].
+    batch_entries: OnceLock<super::machine::CarryOffsets>,
+    /// See [`GroupRuntime::propose_cache_batch_entries_when`].
+    cache_batch_entries: OnceLock<super::machine::CarryOffsets>,
     /// See [`RuntimeConfig::group_threads`].
     threads: Option<GroupThreads>,
     /// See [`start_cache_threads`].
@@ -740,16 +753,38 @@ impl GroupRuntime {
         config: RuntimeConfig,
         transport: Arc<dyn RaftTransport>,
     ) -> Result<Self, InvalidTimers> {
-        let runtime = Self::without_ticker(broker, config, transport)?;
+        Self::start_on(broker, config, transport, None)
+    }
+
+    /// [`Self::start`], with heartbeats batched and sent on
+    /// `transport_home`, the peer transport's own runtime when it has one.
+    /// Without it they go from the runtime this is called on.
+    pub fn start_on(
+        broker: impl Into<String>,
+        config: RuntimeConfig,
+        transport: Arc<dyn RaftTransport>,
+        transport_home: Option<tokio::runtime::Handle>,
+    ) -> Result<Self, InvalidTimers> {
+        let runtime = Self::without_ticker_on(broker, config, transport, transport_home)?;
         runtime.start_ticker();
         Ok(runtime)
     }
 
     /// The runtime with no ticker: its groups never notice a timeout.
+    #[cfg(test)]
     pub(crate) fn without_ticker(
         broker: impl Into<String>,
         config: RuntimeConfig,
         transport: Arc<dyn RaftTransport>,
+    ) -> Result<Self, InvalidTimers> {
+        Self::without_ticker_on(broker, config, transport, None)
+    }
+
+    fn without_ticker_on(
+        broker: impl Into<String>,
+        config: RuntimeConfig,
+        transport: Arc<dyn RaftTransport>,
+        transport_home: Option<tokio::runtime::Handle>,
     ) -> Result<Self, InvalidTimers> {
         let started = tokio::time::Instant::now();
         Ok(Self {
@@ -772,7 +807,7 @@ impl GroupRuntime {
                 },
                 raft: Arc::new(config.raft(ShardKind::Stream)?),
                 raft_cache: Arc::new(config.raft(ShardKind::Cache)?),
-                transport: super::beats::Beats::for_config(transport, &config),
+                transport: super::beats::Beats::for_config(transport, &config, transport_home),
                 clock: parking_lot::RwLock::new(Arc::new(wall_clock_micros)),
                 registry: Arc::new(Registry {
                     slots: parking_lot::RwLock::default(),
@@ -787,7 +822,7 @@ impl GroupRuntime {
                     #[cfg(test)]
                     trip_ticker: std::sync::atomic::AtomicBool::new(false),
                 }),
-                host: OnceLock::new(),
+                hook: OnceLock::new(),
                 cache_changes: OnceLock::new(),
                 stop: CancellationToken::new(),
                 ticker: parking_lot::Mutex::new(None),
@@ -800,6 +835,8 @@ impl GroupRuntime {
                 admitted_until: parking_lot::Mutex::default(),
                 stands_after: OnceLock::new(),
                 carry_offsets: OnceLock::new(),
+                batch_entries: OnceLock::new(),
+                cache_batch_entries: OnceLock::new(),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
                 cache_threads: start_cache_threads(config.cache_threads),
@@ -808,18 +845,15 @@ impl GroupRuntime {
         })
     }
 
-    /// Tell `fence` when a shard opens for writes here and when it closes:
-    /// `opened(shard, term)` once the blank entry of a term this broker
-    /// leads is committed, `deposed(shard, term)` when it stops leading
-    /// that term. See `docs/per-shard-raft.md`, "When a leader opens".
+    /// Get `hook` ready for each term a shard is served in here, and tell
+    /// it when the term ends: a term is served only once the hook's
+    /// [`TermHook::term_starting`] answers. See `docs/per-shard-raft.md`,
+    /// "When a leader opens".
     ///
     /// Call it before the first [`Self::open_copy`]: a group opened earlier
-    /// reports to nobody. Only the first call counts.
-    pub fn report_to<F>(&self, fence: Arc<F>)
-    where
-        F: WriteFence + ?Sized + 'static,
-    {
-        self.set_host(Arc::new(Host::new(fence)));
+    /// serves its terms with no hook. Only the first call counts.
+    pub fn report_to(&self, hook: Arc<dyn TermHook>) {
+        let _ = self.inner.hook.set(hook);
     }
 
     /// Tell `observer` of every change a cache shard's applied entries make
@@ -832,10 +866,6 @@ impl GroupRuntime {
     #[cfg(test)]
     pub(crate) fn set_clock(&self, clock: Clock) {
         *self.inner.clock.write() = clock;
-    }
-
-    pub(crate) fn set_host(&self, host: Arc<dyn EngineHost>) {
-        let _ = self.inner.host.set(host);
     }
 
     /// Members opened from here on vote and replicate but do not stand,
@@ -855,6 +885,28 @@ impl GroupRuntime {
     /// Only the first call counts.
     pub fn carry_snapshot_offsets_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.inner.carry_offsets.set(Arc::new(gate));
+    }
+
+    /// Members opened from here on, leading a stream shard, propose a
+    /// publish of several records as one entry whenever `gate` says so: once
+    /// the fleet has finalized `raft_batch_entries`, which a member that
+    /// predates it would refuse. Until then each record is an entry. Every
+    /// member applies both, whatever `gate` says. Only the first call counts.
+    pub fn propose_batch_entries_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.inner.batch_entries.set(Arc::new(gate));
+    }
+
+    /// Members opened from here on, leading a cache shard, propose the
+    /// writes drained together as one entry whenever `gate` says so: once the
+    /// fleet has finalized `raft_cache_batch_entries`, which a member that
+    /// has only `raft_batch_entries` would refuse. Until then each write is
+    /// an entry. Every member applies both, whatever `gate` says. Only the
+    /// first call counts.
+    pub fn propose_cache_batch_entries_when(
+        &self,
+        gate: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let _ = self.inner.cache_batch_entries.set(Arc::new(gate));
     }
 
     pub(crate) fn start_ticker(&self) {
@@ -1130,7 +1182,7 @@ impl GroupRuntime {
         let inner = &self.inner;
         let registry = &inner.registry;
         let host = group::Host {
-            engine: inner.host.get().cloned(),
+            hook: inner.hook.get().cloned(),
             clock: Arc::clone(&inner.clock.read()),
             placement: inner.placement.clone(),
             placed_budget: Arc::clone(&inner.placed_budget),
@@ -1139,6 +1191,8 @@ impl GroupRuntime {
             cache_changes: inner.cache_changes.get().cloned(),
             stands_after: inner.stands_after.get().cloned(),
             carry_offsets: inner.carry_offsets.get().cloned(),
+            batch_entries: inner.batch_entries.get().cloned(),
+            cache_batch_entries: inner.cache_batch_entries.get().cloned(),
             thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {
@@ -1733,12 +1787,21 @@ impl GroupRuntime {
         self.group(shard).is_some_and(|group| !group.leads())
     }
 
-    /// The term this broker's member leads `shard` in and has it open,
-    /// if it does.
+    /// The term this broker's member leads `shard` in and serves it in
+    /// (`lead.rs`), if it does.
     pub fn led_term(&self, shard: &ShardKey) -> Option<u64> {
         self.group(shard)
             .filter(|group| group.leads())
             .and_then(|group| group.open_term())
+    }
+
+    /// The term this broker's member leads `shard` in with the term's blank
+    /// entry committed, whether or not it is served yet (`lead.rs`). For
+    /// asking whether a live leader runs here, not whether it takes writes.
+    pub fn started_term(&self, shard: &ShardKey) -> Option<u64> {
+        self.group(shard)
+            .filter(|group| group.leads())
+            .and_then(|group| group.started_term())
     }
 
     /// Before this broker serves a read of `shard` that could start below
@@ -1757,16 +1820,32 @@ impl GroupRuntime {
     /// [`Self::led_commits`], with each group's voters when its membership
     /// is committed and not joint. The control plane checks a set change
     /// against them (`docs/per-shard-raft.md`, "Changing a formed group's set").
-    pub fn led_reports(&self) -> Vec<(GroupId, LogPoint, Option<BTreeSet<MemberId>>)> {
+    pub fn led_reports(&self) -> Vec<LedReport> {
         self.inner
             .registry
             .ticked()
             .iter()
             .filter_map(|group| {
                 let (at, voters) = group.led_report()?;
-                Some((group.id.clone(), at, voters))
+                Some(LedReport {
+                    group: group.id.clone(),
+                    at,
+                    voters,
+                })
             })
             .collect()
+    }
+
+    /// The offset after the entry at `index` in this broker's member of
+    /// `group`, read from its log. `None` when no member of that
+    /// incarnation is open here or the log cannot say. It can read the log,
+    /// so a caller asks only for the groups it is about to report.
+    pub fn offset_after(&self, group: &GroupId, index: u64) -> Option<u64> {
+        let member = self.group(&group.shard)?;
+        if member.id != *group {
+            return None;
+        }
+        member.offset_after_entry(index)
     }
 
     /// The committed log id of every group this broker leads.

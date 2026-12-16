@@ -119,7 +119,6 @@ async fn a_floor_report_with_new_voters_requests_a_pass() {
 #[tokio::test]
 async fn a_reported_release_names_the_successor() {
     use crate::model::{ShardKey, ShardKind, ShardState, Stream};
-    use crate::store::ControlPlaneStore;
 
     let (store, keys) = one_shard_cluster().await;
     let orders = store.list_streams("t1", "ns").await.expect("streams");

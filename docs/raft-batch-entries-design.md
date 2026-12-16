@@ -1,13 +1,81 @@
 # Raft entries as record batches: design
 
-Status: decided. The storage frame (step 2) is built. Of step 3, the log of
+Status: built. Steps 1 to 10 shipped (#3359), and format v9 is frozen. The
+notes below record what each step did. Of step 3, the log of
 frame segments and the entry-to-frame mapping are built
 (`raft_log::frame_log`, `raft_log::entry_frame`), and the frame log takes a
 re-form epoch's start past its base. `RaftLog` runs over a storage trait
 (`raft_log::store`) with two stores, the record log and a frame store
 (`raft_log::frame_store`) that has its own group commit, vote and commit
 id. Every stream and cache group opens on the frame store; only the control
-plane's metadata log stays on the record log (#3567).
+plane's metadata log stays on the record log (#3567). Of step 5, a
+leader's floor report carries its next offset and the control plane keeps
+the highest one (`raft_floor.next_offset`, metadata level 60). From
+metadata level 62 that holds for a shard that started on Raft as well as for
+one that switched. Below 62 a shard that started on Raft keeps no floor, so its re-form
+plans record no lost range and a loss reads as skipped by re-form.
+`raft-reserved` and `raft-epoch` are at version 2 with their offsets, and a
+re-form records its base's first offset and lost range end (metadata level
+61). A copy starts a re-formed epoch at the first offset its base records,
+and once the fleet finalizes `raft_reform_offsets` a control-plane re-form
+takes that offset from the offset bounds (see "The fleet gate for offset
+bounds"). The re-form survey reports each copy's next offset and the
+offset after each probed entry, so the plan reads the base's and each
+copy's next offset from the log. A leader's propose task caps the offset
+rate with the token bucket below. Groups of one and abandons still start
+their offsets at the first index.
+
+Step 6's wire is built: the `u8 skip_reason` in the 0.8 event batch layout
+and `skipped_reason` on group records, surfaced by every client. The broker
+reports a run that overlaps a re-form's gap (the frame log's
+`[base next offset, epoch first offset)`) as skipped by re-form, and every
+other run as removed. A run inside the epoch's lost range,
+`[base next offset, lost_end)` with `lost_end` read from the copy's
+`raft-epoch`, is lost in re-form instead (`FrameLog::reform_skip`), and the
+broker logs the first such run once per log. A run that holds both a removal and a re-form gap carries the more
+serious reason; the split across two batches described below is not built. A cache
+watch change carries `skipped_before` and `skipped_reason` too, reserved for a
+future skip and sent only to a client that offered `0x0800`. The broker never
+passes over a hole in a cache watch today (a resume below what a member kept, a
+re-form gap, a trim or a snapshot install ends in a resnapshot or
+`cache_watch_lagged`), so the count is 0 and neither is sent.
+Step 7 is built: once the fleet finalizes `raft_batch_entries` (metadata
+level 63, after `raft_snapshot_offsets` and `raft_reform_offsets`) a stream
+shard's leader proposes a plain, conditional or idempotent publish of
+several records as one entry, a data frame of those records on disk, and
+dedupe holds the batch whole. Apply takes both shapes whatever the gate
+says. A batch of one and a Kafka producer's records (each a batch of one)
+still go as an entry per record. Once the feature is finalized the control
+plane blocks a re-form plan that cannot use offset bounds.
+Step 8 is built: no build writes a piece. Before the fleet finalizes
+`raft_batch_entries` a plain publish of several records is still an entry
+per record, and a conditional or idempotent one of several is refused with
+nothing written. A log or snapshot that holds a piece is refused when the open or a read reaches it (see
+"Logs that hold pieces"). `FelixRaftCond` stays, without its piece
+configurations (see "The TLA models").
+Step 9 is built: once the fleet finalizes `raft_cache_batch_entries` (which
+needs `raft_batch_entries`) the cache writes a shard's leader drains
+together go as one entry, and write `p` takes the entry's base offset plus
+`p`, applied or refused. Cache shards never took the offset-rule marker, so
+their versions were still entry indexes until this step. A blank or
+membership entry in a cache log takes one offset, as it always did, so logs
+and snapshots from before the step read the same. A cache snapshot whose
+end is not one past its index carries the end (snapshot version 3).
+`FelixRaftCache` models entries of several writes (`VersionNamesItsWrite`,
+`AppliesWholeEntries`). It does not model the split between an entry's index
+and its offset, so the rule that a snapshot carries its end only when it is
+not index + 1 is checked by the code's tests alone.
+
+Cache packing has its own fleet feature because a build with step 7 but not
+step 9 can already finalize `raft_batch_entries`, and it refuses a packed
+cache entry, which would hold its copies at that entry and lose the shard's
+quorum. A broker reports `raft_cache_batch_entries` only if it applies
+packed cache entries. Every new cluster finalizes it right after
+`raft_batch_entries`; a stream shard's batching stays on the older feature.
+Until it is finalized each cache write is an entry. Once it is finalized, no
+broker may be downgraded to a build that does not report it. A cache
+snapshot is written as version 3 only when the log holds such an entry, so
+it follows from the feature and no other path reads it.
 Tracks
 [#3359](https://github.com/GetFelix/felix/issues/3359). Building starts once
 #3351, #3353 and #3329 are on main, and everything that changes bytes on disk
@@ -18,9 +86,10 @@ record count in the batch header. A record's offset and its entry's Raft index
 become separate numbers. Entries that hold no record take no offset, and a
 batch commits or is cut as a unit.
 
-## What the code does today
+## What the code did before
 
-Checked against `7c5f53d`.
+The code as it stood at `7c5f53d`, before step 2. Everything in this section
+is what the change removed.
 
 `felix_storage::raft_log` stores one record per openraft entry, and the
 record's offset is the entry's index (`raft_log.rs` module doc,
@@ -97,7 +166,9 @@ The whole batch lands or none of it does, so the publisher hears one answer.
 
 **A batch is at most one append.** The cap is `MAX_APPEND_BYTES`
 (32 MiB) less framing, as for one record now. A larger publish is refused
-with `TooLarge` before it takes an index. Splitting it into several entries
+with `TooLarge` before it takes an index. A batch is also at most 2^21
+records, the offset bucket's capacity, and one with more is refused with
+`TooManyRecords` (see "The restore time line moves to offsets"). Splitting it into several entries
 would bring back the cuts this design removes. The cap is decided for 0.8;
 seek cost inside a large frame and the replication delay a large entry puts
 on small ones are measured later and may lower it.
@@ -194,7 +265,7 @@ changing the file size, so valid frames still end at EOF.
 
 ## Offsets and indexes
 
-| Operation | Today | With batch entries |
+| Operation | Before | Now |
 | --- | --- | --- |
 | Raft read, append, truncate, purge | by index | by index, unchanged |
 | client read, subscribe, seek to `o` | by offset = index | sparse index to the frame holding `o`, then from `o` inside it |
@@ -264,8 +335,79 @@ epoch-0 death after the election. The broader
 `FelixRaftReformBatchKept{TwoReforms,OldKept}` configs and their NoEarlier
 twins stay unregistered: none finished in six hours.
 
-Three places outside `vouch.rs` fold the two numbers into one today and must
-split them: `offset_floor` and `request`'s planned floor in
+**The fleet gate for offset bounds.** An epoch's first offset is only
+safe below its first index if every member of the group starts the epoch
+there. A broker that predates it derives the start from the first index
+(the gap padding), and one on an older binary may drop the base's offsets
+and write a version 1 `raft-epoch`. Its members would then disagree on
+every offset of the epoch, and `BasesDiffer` would not notice, because it
+matches bases by log id. Metadata level 61 covers only the control plane's
+members.
+
+The gate is the fleet feature `raft_reform_offsets`. A broker reports it
+once it starts an epoch at its base's recorded first offset and reports its
+reservations' offsets in the survey. It is in the 0.8 baseline, so the
+control plane refuses a broker that lacks it, and finalizing it needs level
+61, so a finalized fleet has both. Until it is finalized:
+
+- a re-form plan sets its first offset to its first index, which every
+  broker derives by itself, so the old padding still decides;
+- the control plane refuses to write a base whose first offset differs
+  from its first index (`OffsetsNotFinalized`). It reads the gate from its
+  own replicated state in the same apply as the write, so every member
+  decides alike;
+- an abandon records its offsets only when every member is at level 61,
+  and its first offset is its first index (the time line) either way.
+
+Finalizing skips brokers that are down, and one of them can still be
+running an older build. If its network comes back it can answer a survey
+and start the epoch from its first index. A broker rolled back after
+finalizing is in the same spot: registration refuses it, but a refused
+registration leaves its old node record, feature included, and it still
+answers surveys. So each survey answer lists the features of the build
+that sent it, and a plan uses the offset bounds only when every broker it
+asks, the placed ones not declared dead, answered with the feature. An
+answer without the list, from a build that predates it, counts as lacking
+it. Otherwise the plan keeps the first index. The post-stop compare reads
+the stop answers the same way: if a broker was rolled back between the
+survey and the stop, the plan either starts at the first index or differs
+from the one applied, and then nothing is written.
+
+Once it is finalized and every asked broker answered with it, the plan takes the
+highest of the offset column below, and the write checks that the first
+offset reaches the floor's next offset and every earlier epoch's first
+offset. The survey reports the base's next offset and each copy's next
+offset: a copy's report carries the offset after its last entry
+(`next_offset`) and after each probed entry (`ends`), read from the frames
+or, for the purged id, from `raft-purged`. A broker that predates them
+leaves them out, and the plan reads the index after the entry instead,
+an upper bound while an entry holds at most one record. A
+group of one re-formed by its broker, and a standalone broker, cannot tell
+from `raft_reform_offsets`, a baseline feature, whether the control plane
+finalized it. A clustered one plans in offsets once its fleet finalized
+`raft_batch_entries`, which needs it. Otherwise the plan keeps the first
+offset at the first index unless an offset bound from the copy is higher,
+which only a copy that held batch entries has; the epoch then starts above
+it.
+
+`FelixRaftReform` checks this rule with the offset switch on (`OffsetsGate`,
+the `FelixRaftReformMarkerKept` configurations): the gap takes no offset,
+the epoch can start below where the padding would put it, and no offset is
+given out twice. Without the reservations among the bounds, TLC finds one
+that is. The model has no trims and no restore, so the carried trim floor
+and the restore line are not among its bounds; `FelixRaftRestoreRepeated`
+checks the line in offsets.
+
+The gap padding that remains (`gap_end_offset`) only applies to a base
+that records no first offset, so a base written before level 61 still
+opens.
+
+Three places outside `vouch.rs` folded the two numbers into one. The
+abandon bound now adds the floor's next offset and earlier first offsets
+when it records offsets. The alone-cluster plan carries the floor's next
+offset beside its index floor. The planned floor stays an index check, and
+the write holds the first offset to the floor's next offset itself. The
+three were `offset_floor` and `request`'s planned floor in
 `felix-broker-service` `shards/raft/alone_cluster.rs`, and the abandon bound
 (`floor.index.max(floor.offset_floor)`) in `felix-controlplane-service`
 `model/shard/raft_reform/abandon.rs`.
@@ -282,27 +424,47 @@ restated in offsets, and the rate is enforced instead of assumed:
   millisecond on a monotonic clock, up to a capacity of 2^21 offsets
   (256 ms of the allowance). That is the smallest power of two above one
   maximum entry, so a full bucket takes the largest batch without debt, and
-  it keeps `B` below 2^22. A publish takes its record count. A publish may take the bucket into debt by up to one
-  entry, so a batch that is large but within the cap is never refused for
-  its size; every later publish waits until the bucket is positive again.
+  it keeps `B` below 2^22. A drain of publishes takes its record count. It
+  goes once the bucket is positive and holds all of it past the debt
+  allowance `DEBT` (2^12, the most records one drain of several batches
+  holds), so it leaves the bucket at most `DEBT` short. A batch that is
+  large but within the cap is never refused for its size: it waits for the
+  bucket to cover it. The code is `felix-replication`
+  `raft/offset_bucket.rs`.
+- **No proposal holds more records than the bucket.** Empty records cost
+  the wire 4 bytes each, so one 16 MiB frame can carry about 4.19 million
+  of them, twice the capacity. A take that large would leave the bucket
+  far deeper in debt than a new leader pays back. So a batch of more than
+  2^21 records (`MAX_BATCH_RECORDS`) is refused with `TooManyRecords`
+  before it is queued (`within_records` in `raft/propose.rs`), and the
+  publish worker stops merging publishes into one proposal at the same
+  count. The client gets `invalid_request` (`fatal`) and nothing is
+  written. That makes the model's `MaxBatch - Debt <= Capacity` a fact of
+  the code.
 - **Only at propose, never in the log append.** Blanks, membership changes,
   trims, group writes and the commits that ride on heartbeats take no
   offsets and never wait on the bucket, so the cap cannot stall a leader's
   own entries or an election.
 - **The burst.** Over any span of `t` ms a shard gives out at most
-  `2^13 * t` offsets plus a burst `B`: the bucket's capacity (2^21), one
-  entry's worth (32 MiB over the smallest record frame, 20 bytes: 1,677,721)
-  and, for each relaxed re-form in the span, up to `STEP` (2^20,
-  `raft_log/reserved.rs`) offsets it skips between the last counted entry
-  and the reservation it starts from. With no re-form, `B` is 3,774,873
-  offsets, under 2^22.
-- **A new leader's bucket starts in debt by one maximum entry.** A publish
-  may leave the bucket in debt by up to one entry, and a new leader cannot
-  know how much its predecessor owed. Starting at minus one maximum entry
-  means it pays back the most that can be owed before it proposes, so a
-  leader change, a power cut or a restore adds nothing to `B`. An empty
-  bucket would forgive the debt and add up to one entry at every leader
-  change (`FelixRaftRestoreRepeatedBatchStartsEmpty.cfg`).
+  `2^13 * t` offsets plus a burst `B`: the bucket's capacity (2^21), the
+  debt allowance (2^12) and, for each relaxed re-form in the span, up to
+  `STEP` (2^20, `raft_log/reserved.rs`) offsets it skips between the last
+  counted entry and the reservation it starts from. The bound used below
+  takes one largest entry's worth (32 MiB over the smallest record frame,
+  20 bytes: 1,677,721) in place of the allowance, so with no re-form `B` is
+  at most 3,774,873 offsets, under 2^22.
+- **A new leader's bucket starts in debt by `DEBT`.** A take may leave the
+  bucket that far short, and a new leader cannot know how much its
+  predecessor owed. Starting at minus `DEBT` means it pays back the most
+  that can be owed before it proposes, so a leader change, a power cut or a
+  restore adds nothing to `B`. An empty bucket would forgive the debt and
+  add it at every leader change
+  (`FelixRaftRestoreRepeatedBatchStartsEmpty.cfg`). The allowance is small
+  on purpose: a debt of one largest entry would hold every new leader's
+  first publish back about 205 ms. `FelixRaftRestoreRepeated`'s `Debt`
+  checks the smaller allowance (`...BatchSkewBucketDebt.cfg`), and
+  `...DebtUnchecked.cfg`, which lets a large entry go on any positive
+  bucket, breaks `BucketFloor`.
 - **What absorbs the burst is the restore spacing, not the gap.** Each
   restored epoch starts at the line plus its gap, so between two restores
   with the same gap it cancels. The per-restore check does the work: a
@@ -333,13 +495,57 @@ The index line stays for indexes, whose rate the entry count still bounds.
 ## What goes away
 
 On the Raft path: `Piece`, `CondPiece` and the `Continues` refusal;
-`log::conditional` (`resolve`, `read_range`, `read_bound`); `OpenBatch`,
-`Holds::Piece` and the quiet runs in `raft/commit.rs`; the `Skips` table and
-`SkipClaim`; the "send the rest" path for an idempotent batch (`NOT_THE_REST`,
-`position`); and gap segments. The Kafka empty batch that moves a consumer
+`log::conditional` (`resolve`, `read_range`, `read_bound`); `OpenBatch` and
+`Holds::Piece` in `raft/commit.rs`; the "send the rest" path for an
+idempotent batch (`NOT_THE_REST`, `position`) and the producer table's cut
+batches; and gap segments. The quiet runs, the `Skips` table and `SkipClaim`
+stay (below). The Kafka empty batch that moves a consumer
 past a trailing run of offsets with no record stays (`felix-kafka`
 `records.rs`, used from `api/fetch.rs`): internal entries no longer cause
 such a run, but a re-form jump or a trim at the end of a page still does.
+
+**Logs that hold pieces.** A log written before the fleet finalized
+`raft_batch_entries` can hold piece entries: every 0.8 preview before step
+7 wrote a conditional or idempotent batch of several records that way.
+Step 8 deletes their apply path, so no member may ever apply one again.
+Decided: such a log is refused when the open or a read reaches a piece.
+
+- **On disk.** Code 9 stays known to the scan only so it can refuse it. A
+  frame whose header verifies and names code 9 fails the open with an error
+  that names the piece and what to do. It is never repaired as a torn tail,
+  past the durable mark or with `repair_checksum_tail` included, since
+  dropping it would cut a committed entry from one copy. A piece in the tail
+  or active segment fails the open. One inside a sealed segment with a valid
+  index is not decoded at open and fails the first read that reaches it, by
+  entry index or by offset. Neither is ever skipped. A header that does not
+  verify is damage and follows the usual rules.
+- **On the wire.** A peer's append that carries a piece (tags 4 and 10) is
+  refused when it is decoded, so a member never stores one as a plain
+  record. The tags are retired and never reused.
+- **In snapshots.** Producer state that holds a cut batch (one written in
+  part as pieces) is refused when it is read, from a local file or an
+  installed snapshot.
+
+A member either refuses and stops, or never reaches a piece: a copy whose
+purge passed a whole piece batch opens and serves, and whether a producer
+snapshot survived or a sealed segment's index is intact also decides it. None
+applies anything in a piece's place, so members can lose availability but
+never hold different state. The operator path is the alpha
+one: the cluster, or the shard's copies, start again on empty directories.
+A log that only ever held plain publishes, single records and batch entries
+opens as before.
+
+Keeping a decoder and apply for old pieces was the other option. It would
+keep `OpenBatch`, the cut-batch reads and the producer table's cuts alive
+for logs no 0.8 release writes, which is most of what this step deletes.
+
+**The quiet runs and `Skips` stay.** A frame before a log's offset-rule
+marker takes an offset even when it holds no record, every log starts
+before its marker, and a record can be proposed before the marker applies.
+So a run of such offsets can sit just below a record, and `skipped_before`
+still has to count it from the apply. Only the piece parts of the count go.
+The table becomes dead only once every log starts switched, which is a
+format change of its own.
 
 **`skipped_before` stays, with a different job.** It no longer counts
 entries, because no entry that holds no record takes an offset. It counts
@@ -382,14 +588,21 @@ now. Acknowledged offsets in them are stream offsets and do not change. The
 group record's `skipped_before` keeps counting retention holes and stops
 counting blanks.
 
-**Cache shards.** A cache proposal becomes one entry with one record per
-write, and a write's version is `base_offset + position`. Every write takes
+**Cache shards.** Once `raft_cache_batch_entries` is finalized, the writes
+a leader drains together become one entry with one record per write, and a
+write's version is `base_offset + position`. A packed entry carries no
+written token. After a leader change its writes answer NOT_LEADING or
+ELECTING ("may still be written") even if the entry later commits, and a
+retry is deduplicated by request id. A packed write is answered at its
+apply, so its timeout covers the whole wait: a leader without a majority
+that is never deposed answers it timed out. Until then each write is an entry. Every write takes
 its offset whether it applies or is refused, because the offset is set at
 the append and apply decides later (decided). A watch already treats its offsets as
 sparse (`docs/protocol.md`, cache watches), so a refused write looks like any
-other change it does not match. Blanks and membership no longer take
-versions. The first step keeps one write per entry, so the switch and the
-batching land separately.
+other change it does not match. A blank or membership entry still takes one
+offset: cache shards never take the offset-rule marker, so offset and index
+agree in every log written before batching, and a snapshot carries its end
+only once they differ. A blank's offset is a gap like a refused write's.
 
 ## The TLA models
 
@@ -401,11 +614,11 @@ Each code PR changes its models in the same PR. Step 1's changes to
 | --- | --- |
 | `FelixRaft` | Entries carry a count; a member's offsets are the union of `[base, base + count)` over its committed entries. `OffsetsDense` drops `skipped` |
 | `FelixRaftBatch` | Most of it models pieces, cuts and finishing a cut batch. Shrinks to whole-batch dedupe, and its cut knobs go |
-| `FelixRaftCond` | Retired. Its two checks become trivial; the refused entry is checked in `FelixRaft` |
+| `FelixRaftCond` | Not retired: `FelixRaft` does not model conditionals, and the precondition checks back live code. Its piece configurations go, and an `ASSUME` keeps any batch of more than one record a whole entry (`CondWhole`) |
 | `FelixRaftIdempotent` | Dedupe per batch, not per piece |
 | `FelixRaftReform` | The floor is an offset; the epoch starts at a first index and a first offset, each the maximum of its own bounds; entries hold several records; relaxed fsync, so a power cut takes an entry counted before its fsync; `raft-reserved` in offsets |
 | `FelixRaftPlacement` | `OffsetNeverReused` restated in offsets |
-| `FelixRaftCache` | Version is the write's offset; `FloorCountsBlank` goes |
+| `FelixRaftCache` | Version is the write's offset; a blank takes one offset; entries hold several writes |
 | `FelixRaftGroups`, `FelixHeadTrim`, `FelixRaftStreamPurge` | Trim floor in offsets, purge in indexes, and a purge never removes a batch at or above the floor |
 | `FelixRaftReads`, `FelixRaftWritten` | Read bound and written answer in offsets |
 | `FelixRaftRestore` | A restore point is a frame end |
@@ -439,8 +652,10 @@ The invariants, restated:
 Offsets are still `u64`. Within an epoch, consecutive records have
 consecutive offsets across batches, and a consumer never sees a gap left by
 an internal entry. A Kafka consumer sees dense offsets as Kafka itself gives.
-Publish answers keep their fields. Cache versions get denser, and clients
-already treat them as opaque.
+Publish answers keep their fields. Cache versions are still unique and
+growing, and clients already treat them as opaque. What changes is that
+several writes can share one entry, so a version is the entry's base offset
+plus the write's place, not the entry's index.
 
 The one wire addition is the skip reason. It is part of the 0.8 baseline
 feature set (#3362), not a negotiated feature: 0.8 starts fresh with no 0.7
@@ -487,14 +702,14 @@ its index, so index bounds still cover offsets.
 | 5, 6 | at or below its index | offset | offset | 1 |
 | 7 on | unrelated to its index | offset | offset | 1 or more |
 
-1. **Models.** `FelixRaft`, `FelixRaftReform` and `FelixRaftRestoreRepeated`
+1. **Models** (#3413, #3454). `FelixRaft`, `FelixRaftReform` and `FelixRaftRestoreRepeated`
    with batch entries, the offset map, relaxed-fsync loss, reservations in
    offsets, the propose-time rate cap, `BatchWhole`, `LossReported` and
    `ReservedCovers`, run in Actions.
-2. **Storage frame.** The batch frame in the segment writer, scan,
+2. **Storage frame** (#3521). The batch frame in the segment writer, scan,
    recovery, reader and sparse index, used only by Raft logs; unit tests for
    a torn frame and for reads that start inside one. `docs/storage-format.md`.
-3. **Adapter.** `raft_log` stores an entry as a frame, derives and checks
+3. **Adapter** (#3546, #3556, #3557, #3576). `raft_log` stores an entry as a frame, derives and checks
    the base offset, puts the next offset in snapshots, and serves reads by
    offset. Every entry advances the offset by `max(count, 1)`, so offsets
    still equal indexes and behaviour does not change. Every consumer of a
@@ -519,7 +734,10 @@ its index, so index bounds still cover offsets.
    retention, `felix-log-tool` and the position consumers, and deletes the
    record backend and gap segments for Raft logs. Only 3b(iii) changes what
    serves.
-4. **Offsets leave indexes.** One PR, never split: count-0 entries stop
+4. **Offsets leave indexes** (#3678 and #3685 for the plumbing, #3736
+   through #3768 for the change, #3810 for reads, syncs and cuts past the
+   marker). Planned as one PR, never split; it landed as a sequence that
+   kept every comparison on one side of the switch: count-0 entries stop
    taking offsets, every member decides a conditional from its own derived
    base, and the models swap (`FelixRaftReads`, `FelixRaftWritten`,
    `FelixRaftCache`, `FelixRaftGroups`, `FelixHeadTrim`,
@@ -539,7 +757,7 @@ its index, so index bounds still cover offsets.
    instead of deriving them from the index, every wait on the apply is
    keyed by offset, and a conditional is decided at the entry's base
    offset. The switch itself follows in its own PR.
-5. **Re-form and restore in offsets.** Every bound in "Re-form and restore
+5. **Re-form and restore in offsets** (#3812, #3815, #3816, #3819). Every bound in "Re-form and restore
    start in both numbers": `raft_copy/vouch.rs`, `raft-reserved` in
    offsets, the epoch's first offset and lost range, the restore time line
    in offsets, and the propose-time token bucket. The control plane floor:
@@ -549,19 +767,24 @@ its index, so index bounds still cover offsets.
    in `shards/raft/alone_cluster.rs` (`offset_floor`, `request`) and
    `raft_reform/abandon.rs`. Gap segments are already gone from Raft logs
    (step 3). Needs a metadata level.
-6. **Skip reasons on the wire.** `skip_reason` in the 0.8 event batch layout
+6. **Skip reasons on the wire** (#3813, #3820, #3824). `skip_reason` in the 0.8 event batch layout
    and `skipped_reason` on group records and cache watches, as baseline
    (#3362), the client changes and `docs/protocol.md`. Lands with step 5.
-7. **Propose batches.** A publish is one entry; idempotent dedupe per
+7. **Propose batches** (#3826). A publish is one entry; idempotent dedupe per
    batch.
    `FelixRaftBatch`, `FelixRaftIdempotent`. Needs steps 5 and 6 on main.
-8. **Delete the piece machinery** listed in "What goes away", the piece
-   frame kind with it, and retire
-   `FelixRaftCond`.
-9. **Cache shards batch writes per entry.** Versions are already offsets
-   from step 4.
-10. **Docs and status**: `docs/durable-storage.md`, `docs/per-shard-raft.md`
-   and the docs-site status tables.
+8. **Delete the piece machinery** (#3853) listed in "What goes away", the piece
+   frame kind with it, and the piece configurations of `FelixRaftCond`,
+   `FelixRaftBatch` and `FelixRaftIdempotent`. A log that holds a piece is
+   refused (see "Logs that hold pieces").
+9. **Cache shards batch writes per entry** (#3864). Built, behind
+   `raft_cache_batch_entries`. Cache shards never took
+   the offset-rule marker, so this step is where their versions stop being
+   entry indexes.
+10. **Docs and status**: built. `docs/protocol.md`, `docs/storage-format.md`,
+   `docs/durable-storage.md`, `docs/per-shard-raft.md`, the fleet feature
+   pages and the docs-site status tables say what shipped, and
+   `docs/storage-format.md` records that format v9 is frozen.
 
 Steps 2 to 8 are the large ones and each needs its own adversarial review.
 Step 4 is the one where a missed index-to-offset conversion exposes
@@ -571,11 +794,15 @@ runs on step 7, where the change in openraft entries per record shows.
 
 ## Format v9 freeze
 
-Every step through 9 lands before v9 freezes. Steps 2, 3 and 5 change bytes
+Every step through 9 landed before v9 froze. It is frozen now (step 10). Steps 2, 3 and 5 change bytes
 on disk: the frame (with the reserved stream id), the snapshot's next offset,
 `raft-reserved`, the `raft-epoch` file and the control plane's floor and
 bases. Step 8 removes the piece codes, so the frozen format carries no dead
-codes. Steps 4, 7 and 9 add no new fields but change what stored values mean:
+frame or record codes: frame code 9 is known only to refuse a frame that uses
+it, and the record format's piece bits are unknown flags. Producer snapshot
+v5, `producers.forgotten` and the stream snapshot keep tables and `pieces`
+fields that are always empty, kept so a file with cut state is refused
+(`HoldsCut`) rather than silently rebuilt. Steps 4, 7 and 9 add no new fields but change what stored values mean:
 whether a count-0 entry takes an offset, how many records a frame holds, and
 cache versions in snapshots. A log written before them would read
 differently after, which a frozen format cannot allow.
@@ -596,8 +823,8 @@ differently after, which a frozen format cannot allow.
 - **Large entries can delay small ones** behind them in replication. Pacing
   is by bytes already; check it still bounds the delay.
 - **Throughput and IPM move.** Fewer openraft entries should help;
-  `scripts/perf/ipm-baseline.toml` will need a new baseline, justified by
-  the RF 3 runs.
+  `scripts/perf/ipm-baseline.toml` took a new baseline with step 7 (#3826),
+  justified by the RF 3 runs.
 
 ## Decisions
 

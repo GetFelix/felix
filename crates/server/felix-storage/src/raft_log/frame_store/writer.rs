@@ -13,7 +13,7 @@ use crate::log::{AppendRecord, FsyncMode, Index, Offset, RecordMark, UNKNOWN_WRI
 use crate::raft_log::entry_frame::{frame_from_record, frame_ref};
 use crate::raft_log::frame_log::{FrameLog, Wrote, offset_after};
 use crate::raft_log::store::Appended;
-use crate::segment::frame::{FrameKind, FrameRef, WriteFrame};
+use crate::segment::frame::{FrameRef, WriteFrame};
 use crate::{StorageError, metrics_names};
 
 /// The most a leader's appends wait at the ceiling for one pending seal,
@@ -442,9 +442,10 @@ impl FrameStore {
 
 impl Inner {
     /// Count the records in frames just written, for the group-commit
-    /// fan-in. Blanks, membership changes, trims and group writes hold none.
-    pub(super) fn note_records(&self, kinds: impl Iterator<Item = FrameKind>) {
-        let records = kinds.filter(|kind| kind.holds_records()).count() as u64;
+    /// fan-in. Blanks, membership changes, trims and group writes hold none;
+    /// a batch entry holds several.
+    pub(super) fn note_records(&self, counts: impl Iterator<Item = u32>) {
+        let records = counts.map(u64::from).sum::<u64>();
         self.records_written.fetch_add(records, Ordering::Release);
     }
 
@@ -564,7 +565,6 @@ impl Inner {
         digests: &[u64],
     ) -> std::result::Result<Written, (StorageError, bool)> {
         let first = log.next_index();
-        let first_offset = log.next_offset();
         let sealing = log.sealing();
         let passed = self.ceiling.is_passed(sealing);
         let wrote = match if passed {
@@ -597,7 +597,7 @@ impl Inner {
             Wrote::All => frames.len(),
             Wrote::Until { frames: done, .. } => done,
         };
-        self.note_records(frames[..done].iter().map(|frame| frame.kind));
+        self.note_records(frames[..done].iter().map(WriteFrame::count));
         self.note_bytes(log);
         // The frames a pending seal held back, owned, since the wait for it
         // outlives this borrow of the records.
@@ -628,10 +628,13 @@ impl Inner {
             }
         };
         // The whole append is in the tables from here: a failure writing
-        // the rest of it poisons the log.
-        producers
-            .unwrap_or_else(|| self.producers.lock())
-            .observe(first_offset, records, digests);
+        // the rest of it poisons the log. Each record at its own entry's
+        // base offset: past the marker an entry that holds none takes none.
+        producers.unwrap_or_else(|| self.producers.lock()).observe(
+            frames.iter().map(|frame| frame.base_offset),
+            records,
+            digests,
+        );
         let holds_trim = records
             .iter()
             .any(|record| matches!(record.mark, RecordMark::Trim { .. }));
@@ -683,7 +686,7 @@ impl Inner {
                 Wrote::All => rest.len(),
                 Wrote::Until { frames: done, .. } => done,
             };
-            self.note_records(rest[..done].iter().map(|frame| frame.kind));
+            self.note_records(rest[..done].iter().map(crate::segment::frame::Frame::count));
             self.note_bytes(&mut log);
             self.moved(&log);
             self.note_extensions(&mut log);

@@ -77,6 +77,7 @@ fn message_cache_operations() {
                 payload: Bytes::from_static(b"one"),
                 attempts: 1,
                 skipped_before: 0,
+                skipped_reason: None,
                 publisher: None,
                 timestamp_micros: None,
                 term: None,
@@ -86,6 +87,7 @@ fn message_cache_operations() {
                 payload: Bytes::new(),
                 attempts: 3,
                 skipped_before: 1,
+                skipped_reason: Some(crate::SkipReason::SkippedByReform),
                 publisher: None,
                 timestamp_micros: None,
                 term: None,
@@ -264,6 +266,8 @@ fn cache_watch_messages_round_trip() {
         value: Some(Bytes::from_static(b"online")),
         offset: 12,
         expires_at_millis: 1_700_000_000_000,
+        skipped_before: 0,
+        skipped_reason: None,
     };
     let decoded = Message::decode(put.encode().expect("encode")).expect("decode");
     assert_eq!(put, decoded);
@@ -275,6 +279,8 @@ fn cache_watch_messages_round_trip() {
         value: None,
         offset: 13,
         expires_at_millis: 0,
+        skipped_before: 0,
+        skipped_reason: None,
     };
     let frame = delete.encode().expect("encode");
     let json = std::str::from_utf8(&frame.payload).expect("utf8");
@@ -282,8 +288,45 @@ fn cache_watch_messages_round_trip() {
         !json.contains("value"),
         "absent value must be omitted: {json}"
     );
+    // A change that skipped nothing is byte-identical to the frame an old
+    // client reads: neither field appears.
+    assert!(
+        !json.contains("skipped"),
+        "an unskipped change must carry no skip fields: {json}"
+    );
     let decoded = Message::decode(frame).expect("decode");
     assert_eq!(delete, decoded);
+
+    let skipped = Message::CacheEvent {
+        key: "user:42".to_string(),
+        value: Some(Bytes::from_static(b"online")),
+        offset: 20,
+        expires_at_millis: 0,
+        skipped_before: 3,
+        skipped_reason: Some(crate::SkipReason::LostInReform),
+    };
+    let frame = skipped.encode().expect("encode");
+    let json = std::str::from_utf8(&frame.payload).expect("utf8");
+    assert!(json.contains("\"skipped_before\":3"), "{json}");
+    assert!(
+        json.contains("\"skipped_reason\":\"lost_in_reform\""),
+        "{json}"
+    );
+    assert_eq!(skipped, Message::decode(frame.clone()).expect("decode"));
+
+    // A reason code this reader does not know is `unknown`, never `removed`.
+    let future = r#"{"type":"cache_event","key":"k","offset":5,"skipped_before":2,"skipped_reason":"from_the_future"}"#;
+    match serde_json::from_str::<Message>(future).expect("future reason") {
+        Message::CacheEvent {
+            skipped_before,
+            skipped_reason,
+            ..
+        } => {
+            assert_eq!(skipped_before, 2);
+            assert_eq!(skipped_reason, Some(crate::SkipReason::Unknown));
+        }
+        other => panic!("expected cache_event, got {other:?}"),
+    }
 
     let lagged = Message::CacheWatchLagged { resume_from: 40 };
     let decoded = Message::decode(lagged.encode().expect("encode")).expect("decode");
@@ -415,18 +458,27 @@ fn a_group_record_with_nothing_skipped_omits_the_field() {
         payload: Bytes::from_static(b"one"),
         attempts: 1,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,
     };
     let json = serde_json::to_string(&record).expect("encode");
     assert!(!json.contains("skipped_before"), "{json}");
+    assert!(!json.contains("skipped_reason"), "{json}");
     let skipped = crate::GroupRecord {
         skipped_before: 2,
+        skipped_reason: Some(crate::SkipReason::LostInReform),
         ..record
     };
     let json = serde_json::to_string(&skipped).expect("encode");
     assert!(json.contains("\"skipped_before\":2"), "{json}");
+    assert!(
+        json.contains("\"skipped_reason\":\"lost_in_reform\""),
+        "{json}"
+    );
+    let back: crate::GroupRecord = serde_json::from_str(&json).expect("decode");
+    assert_eq!(back, skipped);
 }
 
 /// A group record without a time is byte for byte the record an older
@@ -438,6 +490,7 @@ fn a_group_record_time_is_left_out_unless_set() {
         payload: Bytes::from_static(b"one"),
         attempts: 1,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,
@@ -889,6 +942,7 @@ fn a_group_record_term_is_left_out_unless_set() {
         payload: Bytes::from_static(b"one"),
         attempts: 1,
         skipped_before: 0,
+        skipped_reason: None,
         publisher: None,
         timestamp_micros: None,
         term: None,
@@ -903,4 +957,23 @@ fn a_group_record_term_is_left_out_unless_set() {
     assert!(json.contains("\"term\":4"), "{json}");
     let back: crate::GroupRecord = serde_json::from_str(&json).expect("decode");
     assert_eq!(back.term, Some(4));
+}
+
+/// A cache change with no skip is the exact frame a client from before the
+/// skip fields reads.
+#[test]
+fn an_unskipped_cache_event_is_byte_identical_to_the_old_frame() {
+    let change = Message::CacheEvent {
+        key: "k".to_string(),
+        value: Some(Bytes::from_static(b"v")),
+        offset: 5,
+        expires_at_millis: 0,
+        skipped_before: 0,
+        skipped_reason: None,
+    };
+    let frame = change.encode().expect("encode");
+    assert_eq!(
+        std::str::from_utf8(&frame.payload).expect("utf8"),
+        r#"{"type":"cache_event","key":"k","value":"dg==","offset":5,"expires_at_millis":0}"#
+    );
 }

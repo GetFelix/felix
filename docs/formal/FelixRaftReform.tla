@@ -244,6 +244,33 @@
 (*                      above it an entry with no record takes no offset.  *)
 (*                      A gap keeps one offset per index. GapZero removes  *)
 (*                      that rule: the gap follows the marker's rule.      *)
+(*   OffsetsGate     -- FALSE, or OffsetsGateOn, with Switch: the fleet    *)
+(*                      finalized raft_reform_offsets. A re-form of more   *)
+(*                      than one broker starts its epoch at the highest of *)
+(*                      the offset bounds raft_copy/vouch.rs reads: the    *)
+(*                      floor's next offset, every reservation's, every    *)
+(*                      earlier first offset and every copy read's next    *)
+(*                      offset, as its survey reports it. Its gap takes no *)
+(*                      offset, and one more gap entry takes the jump to   *)
+(*                      the first offset, as above. A group of one pads as *)
+(*                      before.                                            *)
+(*                      GateNoReserve removes a rule: the reservations are *)
+(*                      not among the bounds.                              *)
+(*   AloneOffsets    -- FALSE, or Yes, with OffsetsGate: a group of one    *)
+(*                      plans its first offset from the offset bounds too, *)
+(*                      as it must once an entry holds several records.    *)
+(*                      Without it a group of one pads one offset per gap  *)
+(*                      index, which is safe only while MaxBatch is 1.     *)
+(*   ReserveStep     -- 0, or ReserveStepOne: a raise of raft-reserved     *)
+(*                      goes that far past the write, and only a write the *)
+(*                      reservation does not cover raises it, in index or  *)
+(*                      in offset (raft_log/reserved.rs STEP). 0 reserves  *)
+(*                      exactly what was written.                          *)
+(*   ReserveFromIndex -- removes a rule, with ReserveStep: the raise takes *)
+(*                      its offset bound from the index, index + STEP, and *)
+(*                      is skipped once the index is covered, as           *)
+(*                      Reservation::through_index does. An entry of more  *)
+(*                      records than the step outruns it.                  *)
 (*                                                                         *)
 (* Three constants are not knobs:                                          *)
 (*                                                                         *)
@@ -396,6 +423,12 @@ EarlierNotBound == FALSE
 Switch == FALSE
 SwitchOn == TRUE
 GapZero == FALSE
+\* The fleet gate for offset bounds, set by override (see the header).
+OffsetsGate == FALSE
+OffsetsGateOn == TRUE
+GateNoReserve == FALSE
+\* A group of one plans in offsets too, set by override (see the header).
+AloneOffsets == FALSE
 
 \* Snapshot purges and a lost list of ordered targets, set by override in a
 \* cfg (see the header).
@@ -447,6 +480,24 @@ NoRes == [i |-> 0, o |-> 1]
 ResAt(l, i) ==
     [i |-> i, o |-> IF OffsetBounds = "index" THEN i + 1 ELSE NextOffOf(SubSeq(l, 1, i))]
 RaiseRes(r, x) == [i |-> Max(r.i, x.i), o |-> Max(r.o, x.o)]
+
+\* The raft-reserved raise a write through entry i of l makes, set by
+\* override (see the header). With ReserveStep 0 it reserves exactly what
+\* was written. Above 0 a raise happens only when the reservation does not
+\* cover the write, and goes ReserveStep past it: past the entry's index
+\* and past its end offset. ReserveFromIndex takes the offset bound from
+\* the index instead, one offset per entry, and raises only for the index.
+ReserveStep == 0
+ReserveStepOne == 1
+ReserveFromIndex == FALSE
+Reserved(r, l, i) ==
+    LET x == ResAt(l, i) IN
+    IF ReserveStep = 0 THEN RaiseRes(r, x)
+    ELSE IF ReserveFromIndex
+    THEN IF r.i >= i THEN r
+         ELSE RaiseRes(r, [i |-> i + ReserveStep, o |-> i + ReserveStep + 1])
+    ELSE IF r.i >= x.i /\ r.o >= x.o THEN r
+         ELSE RaiseRes(r, [i |-> x.i + ReserveStep, o |-> x.o + ReserveStep])
 
 LastKey(l) == IF Len(l) = 0 THEN <<0, 0>> ELSE <<l[Len(l)].e, l[Len(l)].t>>
 KeyLess(k1, k2) == k1[1] < k2[1] \/ (k1[1] = k2[1] /\ k1[2] < k2[2])
@@ -650,7 +701,7 @@ Written(f, new) ==
     /\ synced' = IF Kept THEN [synced EXCEPT ![f] = Min(@, Len(CommonPrefix(log[f], new)))]
                  ELSE synced
     /\ reserve' = IF Kept /\ Reserve = "every"
-                  THEN [reserve EXCEPT ![f] = RaiseRes(@, ResAt(new, Len(new)))]
+                  THEN [reserve EXCEPT ![f] = Reserved(@, new, Len(new))]
                   ELSE reserve
 
 \* What a follower's log is after an append carrying the sender's log. It
@@ -725,7 +776,7 @@ Commit(l, i) ==
                 j \in (commit[l] + 1)..i}
     /\ cpFloor' = IF Floor = "exact" /\ i > cpFloor.i THEN FloorAt(log[l], i) ELSE cpFloor
     /\ reserve' = IF Kept /\ Reserve # "none"
-                  THEN [reserve EXCEPT ![l] = RaiseRes(@, ResAt(log[l], i))] ELSE reserve
+                  THEN [reserve EXCEPT ![l] = Reserved(@, log[l], i)] ELSE reserve
     /\ UNCHANGED <<ep, cid, term, role, log, match, retired, boot, msgs, elected>>
     /\ UNCHANGED <<cpEpoch, cpMem, ordered, placed, everPlaced, dead, plans, forms, lost, counters>>
     /\ UNCHANGED <<keptLogs, synced, cuts, returns, snap>>
@@ -1040,24 +1091,29 @@ Stop(b) ==
 
 Gap(e) == [e |-> e, t |-> 0, k |-> "gap", v |-> 0, n |-> ZeroN]
 
-PadTo(base, n, e) ==
+\* With the gate `g` a gap takes no offset: the epoch's record holds where
+\* its offsets start (EpochGap.first_offset).
+PadTo(base, n, e, g) ==
     IF n <= Len(base) THEN base
-    ELSE base \o [j \in 1..(n - Len(base)) |-> [Gap(e) EXCEPT !.n = GapN(base)]]
+    ELSE base \o [j \in 1..(n - Len(base)) |-> [Gap(e) EXCEPT !.n = IF g THEN 0 ELSE GapN(base)]]
 
 FloorOff == IF Floor = "none" THEN 1 ELSE cpFloor.o
 
 MaxIn(X) == CHOOSE x \in X : \A y \in X : y <= x
 
 \* The base padded to the first index less one, and with Batch to the first
-\* offset: the highest of `offs` and the padded base's next offset.
-StartPad(base, n, offs, e) ==
-    LET p == PadTo(base, n, e)
+\* offset: the highest of `offs` and the padded base's next offset. With
+\* Switch and no gate the padding alone sets the first offset.
+StartPadG(base, n, offs, e, g) ==
+    LET p == PadTo(base, n, e, g)
         first == CASE OffsetBounds = "index" -> Max(Len(p) + 1, NextOffOf(p))
                    [] OffsetBounds = "base" -> NextOffOf(p)
                    [] OTHER -> MaxIn({NextOffOf(p)} \cup offs)
-    IN IF Batch /\ ~Switch /\ first > NextOffOf(p)
+    IN IF Batch /\ (~Switch \/ g) /\ first > NextOffOf(p)
        THEN Append(p, [Gap(e) EXCEPT !.n = first - NextOffOf(p)])
        ELSE p
+
+StartPad(base, n, offs, e) == StartPadG(base, n, offs, e, FALSE)
 
 EarlierBound == FALSE
 EarlierBoundOn == TRUE
@@ -1275,6 +1331,12 @@ ReformKept(p, src) ==
                    Max(IF Floor = "none" THEN 0 ELSE cpFloor.i, MaxOf({c.res.i : c \in R})))
         \* Unmarked, and no vote a majority reached is above every entry read.
         tEntry == ~mk /\ Top(e, R, FALSE) = MaxKey({LastKey(c.log) : c \in R})
+        \* The gate, and what vouch.rs's first_offset adds under it: each
+        \* copy's next offset, as the survey reports it. A group of one
+        \* keeps the padding unless AloneOffsets.
+        gate == OffsetsGate /\ (~one \/ AloneOffsets)
+        resOffs == IF gate /\ GateNoReserve THEN {} ELSE {c.res.o : c \in R}
+        nexts == IF gate THEN {NextOffOf(c.log) : c \in R} ELSE {}
         held == IF tEntry \/ one
                 THEN {x \in acked \ lost : x.e <= e /\ \E c \in R : Has(c.log, x) /\ x.i <= Cap(c.e, e)}
                 ELSE {}
@@ -1287,7 +1349,7 @@ ReformKept(p, src) ==
        /\ ReportNotPromise \/ \A b \in S : ep[b] = e => retired[b]
        /\ \A c \in R : V(c) <= V(src)
        /\ voters # {}
-       /\ WriteForm(e, base, StartPad(base, top, {FloorOff} \cup {c.res.o : c \in R} \cup EarlierOffs, e + 1),
+       /\ WriteForm(e, base, StartPadG(base, top, {FloorOff} \cup resOffs \cup EarlierOffs \cup nexts, e + 1, gate),
                      voters, TRUE, mk, Decided(R, e, T, mk) \cup ReadMisses(e, R), held)
        /\ lost' = lost \cup
             {x \in acked : x.e <= e /\ \A c \in R : ~Has(c.log, x) \/ x.i > V(c)}
@@ -1522,7 +1584,10 @@ RuleIsPrefixFunction ==
         \A l \in {log[b] : b \in Brokers} \cup {f.base : f \in forms} :
             \A j \in 1..Len(l) :
                 CASE l[j].k = "rec" -> l[j].n \in 1..MaxBatch
-                  [] l[j].k = "gap" -> l[j].n = GapN(SubSeq(l, 1, j - 1))
+                  \* Under the gate a gap takes what its epoch's record set.
+                  [] l[j].k = "gap" -> \/ l[j].n = GapN(SubSeq(l, 1, j - 1))
+                                       \/ OffsetsGate /\ \E f \in forms :
+                                            j <= Len(f.base) /\ SubSeq(l, 1, j) = SubSeq(f.base, 1, j)
                   \* The marker counts under the rule it starts.
                   [] l[j].k = "marker" -> l[j].n = 0
                   [] OTHER -> l[j].n = NoRecN(SubSeq(l, 1, j - 1))
@@ -1652,6 +1717,13 @@ NeverPadsByReserve ==
      /\ \E b \in Brokers : \E k \in keptLogs[b] :
             /\ k.by = "power-cut" /\ k.res.i > Len(k.log)
             /\ \E x \in acked : x.e = k.e /\ x.t > 0 /\ x.i = k.res.i
+
+\* Under the gate an epoch starts below where one offset per gap index
+\* would put it.
+NeverStartsBelowPad ==
+    \A f \in forms :
+        f.first >= f.baseNext + Cardinality({j \in (f.end + 1)..Len(f.base) :
+                                                f.base[j].k = "gap" /\ f.base[j].n = 0})
 
 \* The cap of an epoch lowers what a copy of it vouches for.
 NeverCaps == \A f \in forms : "cap" \notin f.why

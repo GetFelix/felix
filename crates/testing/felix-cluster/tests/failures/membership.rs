@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use felix_cluster::{Cluster, ClusterConfig, StreamSpec};
 use felix_controlplane_service::model::NodeLifecycle;
-use felix_controlplane_service::store::ControlPlaneStore;
 use serial_test::serial;
 
 fn config() -> ClusterConfig {
@@ -132,7 +131,7 @@ fn reported(upgraded: bool) -> String {
         .join(",")
 }
 
-fn store(cluster: &Cluster) -> &dyn ControlPlaneStore {
+fn store(cluster: &Cluster) -> &felix_controlplane_service::store::MetadataStore {
     cluster
         .control_plane
         .as_ref()

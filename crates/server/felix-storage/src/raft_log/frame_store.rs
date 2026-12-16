@@ -32,20 +32,19 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
-    EpochGap, FrameLog, FrameLogConfig, LogStart, offset_after, remove_segments,
+    EpochGap, FrameLog, FrameLogConfig, LogStart, ReformSkip, offset_after, remove_segments,
 };
 use super::purged;
 use super::store::{Appended, RaftStore};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{
-    CarriedFloor, ForgottenCuts, FrameHead, FrameProducers, HeadTrim, InlineWrites,
-    ProducerSequence, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
+    CarriedFloor, ForgottenProducers, FrameHead, FrameProducers, HeadTrim, InlineWrites,
+    ProducerSequence, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::Index;
-use crate::log::position::one_per_entry;
 use crate::log::{
-    AppendRecord, AppendResult, BoxFuture, CondPiece, FsyncMode, LogConfig, LogRecord, Offset,
-    ReadPage, ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
+    ReadRange, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
@@ -67,6 +66,47 @@ use writer::{Ceiling, Pacing};
 
 /// The most records one client read returns: a record log's default.
 const MAX_RECORDS_PER_READ: usize = 10_000;
+
+/// How many entries a read takes from the log at a time, so a read of a long
+/// log stops near its budget. Sized by the last step's entries: 64 entries of
+/// one small record are a few KiB, but 64 batch entries can be megabytes,
+/// most of which a page would read, decode and drop. The last step, not the
+/// whole read, so a change in entry size is followed at once.
+#[derive(Default)]
+struct ReadStep {
+    bytes: usize,
+    entries: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps taken on this thread, one `read_held` each.
+    static STEPS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ReadStep {
+    /// Before any entry is read, a few; the most in any step.
+    const FIRST: u64 = 8;
+    const MOST: u64 = 64;
+
+    /// The entries to read next, with `left` bytes of the budget to fill.
+    fn next(&self, left: usize) -> u64 {
+        #[cfg(test)]
+        STEPS_TAKEN.with(|taken| taken.set(taken.get() + 1));
+        if self.entries == 0 {
+            return Self::FIRST;
+        }
+        let per_entry = (self.bytes / self.entries).max(1);
+        (left.div_ceil(per_entry) as u64).clamp(1, Self::MOST)
+    }
+
+    /// `entries` were just read and took `bytes` of the budget, counted as
+    /// the read counts them; the next step is sized by that.
+    fn saw(&mut self, entries: usize, bytes: usize) {
+        self.entries = entries;
+        self.bytes = bytes;
+    }
+}
 
 /// How a [`FrameStore`] lays out and syncs its log.
 #[derive(Debug, Clone, Copy)]
@@ -575,14 +615,6 @@ impl FrameStore {
             .classify(producer_id, sequence)
     }
 
-    pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
-        self.inner
-            .producers
-            .lock()
-            .state()
-            .unfinished(producer_id, sequence)
-    }
-
     pub fn producer_next_sequence(&self, producer_id: u64) -> Option<u64> {
         self.inner
             .producers
@@ -599,19 +631,22 @@ impl FrameStore {
         self.inner.producers.lock().state().highest_known(ids)
     }
 
-    /// The cut batches a copy of this log that starts at `base` has to
-    /// refuse by name. Read from the log's oldest record a few entries at a
+    /// The producers a copy of this log that starts at `base` has to refuse
+    /// by name. Read from the log's oldest record a few entries at a
     /// time, so appends go on in between; a purge meanwhile starts it over.
-    pub async fn forgotten_cuts_from(&self, base: Offset) -> Result<ForgottenCuts> {
+    pub async fn forgotten_producers_from(&self, base: Offset) -> Result<ForgottenProducers> {
         self.blocking(move |inner| {
             'scan: loop {
-                let (oldest, mut from, mut carried) = {
+                let (oldest, mut from, mut at, mut carried) = {
                     let log = inner.log.read();
                     inner.check_usable()?;
                     let carried = inner.producers.lock().carried_from();
-                    (log.oldest_index(), log.oldest_index(), carried)
+                    let oldest = log.oldest_index();
+                    (oldest, oldest, log.oldest_offset(), carried)
                 };
-                while one_per_entry::offset_at(from) < base {
+                // By offset: indexes and offsets part past the marker and
+                // at every batch entry.
+                while at < base {
                     let frames = {
                         let log = inner.log.read();
                         inner.check_usable()?;
@@ -622,6 +657,8 @@ impl FrameStore {
                     };
                     let Some(last) = frames.last() else { break };
                     from = last.index.next();
+                    at = offset_after(last.base_offset, last.count(), last.switched)
+                        .unwrap_or(Offset::MAX);
                     'frames: for frame in frames {
                         for record in records_from_frame(frame).map_err(StorageError::Io)? {
                             if record.offset >= base {
@@ -637,13 +674,17 @@ impl FrameStore {
         .await
     }
 
-    /// Take in the cut batches a snapshot at `base` carries, saved before
+    /// Take in the producers a snapshot at `base` carries, saved before
     /// this returns, ahead of the reset to `base`.
-    pub async fn remember_forgotten_cuts(&self, base: Offset, cuts: ForgottenCuts) -> Result<()> {
+    pub async fn remember_forgotten_producers(
+        &self,
+        base: Offset,
+        carried: ForgottenProducers,
+    ) -> Result<()> {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
-            let installed = inner.producers.lock().install(base, cuts);
-            inner.poison_on_sync_failure("the forgotten cuts", installed)
+            let installed = inner.producers.lock().install(base, carried);
+            inner.poison_on_sync_failure("the forgotten producers", installed)
         })
         .await
     }
@@ -750,6 +791,14 @@ impl FrameStore {
         self.inner.positions.base_offset()
     }
 
+    /// Why a reader passing over `run` got none of it, when any offset of
+    /// it lies in the jump a re-form left between an epoch's base and its
+    /// first entry ([`FrameLog::reform_skip`]). Those offsets never hold a
+    /// record.
+    pub fn reform_skip(&self, run: std::ops::Range<Offset>) -> Option<ReformSkip> {
+        self.inner.log.read().reform_skip(run)
+    }
+
     /// The offset the next record gets.
     pub(crate) fn tail_offset_now(&self) -> Offset {
         self.inner.positions.next().1
@@ -783,14 +832,18 @@ impl FrameStore {
     }
 
     /// The offset of a re-form epoch's first entry, at index `first`, over
-    /// a base whose last entry is `base_last` (`None`: an empty base). The
-    /// re-form's purged id and its gap snapshot both carry this end, so a
-    /// voter and a learner that installs the snapshot start the epoch at
-    /// one offset. `None` when the log no longer holds the base's last entry.
+    /// a base whose last entry is `base_last` (`None`: an empty base):
+    /// `planned`, the first offset the epoch's base records, or by index
+    /// padding without one. The re-form's purged id and its gap snapshot
+    /// both carry this end, so a voter and a learner that installs the
+    /// snapshot start the epoch at one offset. `None` when the log no
+    /// longer holds the base's last entry; an error when `planned` is below
+    /// the base's end, where the epoch would give an offset out again.
     pub fn epoch_first_offset(
         &self,
         base_last: Option<Index>,
         first: Index,
+        planned: Option<Offset>,
     ) -> Result<Option<Offset>> {
         let after = match base_last {
             Some(last) => match self.end_offset_of(last)? {
@@ -805,7 +858,18 @@ impl FrameStore {
                 offset: 0,
             },
         };
-        Ok(Some(super::frame_log::gap_end_offset(after, first)))
+        let offset = super::frame_log::epoch_offset(after, first, planned);
+        if offset < after.offset {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}: the epoch at index {first} starts at offset {offset}, below its base's \
+                     end {}",
+                    self.inner.label, after.offset
+                ),
+            )));
+        }
+        Ok(Some(offset))
     }
 
     /// Whether a re-form epoch after `base_last` comes after the offset-rule
@@ -983,9 +1047,26 @@ impl FrameStore {
         if self.inner.written_commit() {
             return Ok(());
         }
-        // The durable bound counts entries, and `target` is a record offset:
-        // the two agree only below the offset-rule marker.
-        self.sync_through(one_per_entry::entry_at(target)).await
+        // The durable bound counts entries and `target` is a record offset,
+        // so sync through the entry holding the record below it. Past the
+        // offset-rule marker an index is no offset.
+        let Some(last) = target.checked_sub(1) else {
+            return Ok(());
+        };
+        // A reset that discarded every entry at or above the record leaves
+        // it below the log: a snapshot covers it, so nothing is owed.
+        let holding = self
+            .blocking(move |inner| {
+                let log = inner.log.read();
+                let holding = first_index_at(&log, last)?;
+                let below = holding >= log.next_index() && last < log.oldest_offset();
+                Ok((!below).then_some(holding))
+            })
+            .await?;
+        let Some(holding) = holding else {
+            return Ok(());
+        };
+        self.sync_through(holding.next()).await
     }
 }
 
@@ -1028,6 +1109,34 @@ impl FrameStore {
         base_end: Offset,
         first_index: Index,
     ) -> Result<()> {
+        Self::re_form_at_for_tests(dir, base_last, base_end, first_index, None)
+    }
+
+    /// [`Self::re_form_for_tests`] with the epoch's first offset recorded as
+    /// `first_offset`, as a re-form planned in offsets records it. Not an
+    /// API.
+    #[doc(hidden)]
+    pub fn re_form_at_for_tests(
+        dir: &Path,
+        base_last: Index,
+        base_end: Offset,
+        first_index: Index,
+        first_offset: Option<Offset>,
+    ) -> Result<()> {
+        Self::re_form_lost_for_tests(dir, base_last, base_end, first_index, first_offset, None)
+    }
+
+    /// [`Self::re_form_at_for_tests`] with the re-form's lost range ending
+    /// at `lost_end`. Not an API.
+    #[doc(hidden)]
+    pub fn re_form_lost_for_tests(
+        dir: &Path,
+        base_last: Index,
+        base_end: Offset,
+        first_index: Index,
+        first_offset: Option<Offset>,
+        lost_end: Option<Offset>,
+    ) -> Result<()> {
         use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
         epoch_file::store(
             dir,
@@ -1040,6 +1149,8 @@ impl FrameStore {
                         term: 1,
                     }),
                     first_index: first_index.get(),
+                    first_offset,
+                    lost_end,
                 }],
             },
         )?;
@@ -1047,7 +1158,7 @@ impl FrameStore {
             index: base_last.next(),
             offset: base_end,
         };
-        let end = super::frame_log::gap_end_offset(after, first_index);
+        let end = super::frame_log::epoch_offset(after, first_index, first_offset);
         purged::store(
             dir,
             &purged::Purged::ending_at(
@@ -1112,13 +1223,17 @@ impl FrameStore {
     /// an API.
     #[doc(hidden)]
     pub async fn open_epoch_for_tests(&self, first: Index) -> Result<()> {
+        let planned = epochs(&self.inner.dir)?
+            .into_iter()
+            .find(|gap| gap.first == first)
+            .and_then(|gap| gap.first_offset);
         let first_offset = {
             let log = self.inner.log.read();
             let after = LogStart {
                 index: log.next_index(),
                 offset: log.next_offset(),
             };
-            super::frame_log::gap_end_offset(after, first)
+            super::frame_log::epoch_offset(after, first, planned)
         };
         RaftStore::open_gap(self, first, first_offset).await
     }
@@ -1487,7 +1602,9 @@ impl Inner {
         };
         let log = self.log.read();
         if skip {
-            let base = one_per_entry::offset_at(log.oldest_index());
+            // The oldest entry's own offset: past the offset-rule marker
+            // indexes run ahead of offsets, so the index is no offset.
+            let base = log.oldest_offset();
             let mut head = self.head.lock();
             self.apply_head(&mut head);
             let oldest = base.max(head.floor());
@@ -1504,10 +1621,10 @@ impl Inner {
         let mut bytes = 0;
         let mut from = first_index_at(&log, range.start)?;
         let mut seen = range.start;
-        // Some at a time, so a read of a long log stops near its budget.
-        const STEP: u64 = 64;
+        let mut steps = ReadStep::default();
         while from < end && records.len() < cap && (records.is_empty() || bytes < range.max_bytes) {
-            let until = from.forward(STEP).min(end);
+            let step = steps.next(range.max_bytes.saturating_sub(bytes));
+            let until = from.forward(step).min(end);
             let mut frames = log.read_held(from, until)?;
             if frames.is_empty() {
                 // A re-form's gap has no indexes: go on at the first entry
@@ -1516,13 +1633,14 @@ impl Inner {
                 // entries from offset reads, and they are still the
                 // stream's records.
                 match log.next_held_index(until) {
-                    Some(next) => frames = log.read_held(next, next.forward(STEP).min(end))?,
+                    Some(next) => frames = log.read_held(next, next.forward(step).min(end))?,
                     None => break,
                 }
                 if frames.is_empty() {
                     break;
                 }
             }
+            let (read, spent) = (frames.len(), bytes);
             'frames: for frame in frames {
                 from = frame.index.next();
                 // Below the offset-rule marker an entry that holds no record
@@ -1552,6 +1670,7 @@ impl Inner {
                 }
                 seen = seen.max(frame_end);
             }
+            steps.saw(read, bytes - spent);
         }
         Ok((records, seen))
     }
@@ -1566,20 +1685,22 @@ impl Inner {
         // Below the oldest segment there is nothing to read; the caller sees
         // the first index it gets back and decides.
         let mut from = start.max(log.oldest_index());
-        const STEP: u64 = 64;
+        let mut steps = ReadStep::default();
         while from < end && (entries.is_empty() || bytes < max_bytes) {
-            let until = from.forward(STEP).min(end);
+            let step = steps.next(max_bytes.saturating_sub(bytes));
+            let until = from.forward(step).min(end);
             let mut frames = log.read_held(from, until)?;
             if frames.is_empty() {
                 // A re-form's gap has no indexes, as in `read_records`.
                 match log.next_held_index(until) {
-                    Some(next) => frames = log.read_held(next, next.forward(STEP).min(end))?,
+                    Some(next) => frames = log.read_held(next, next.forward(step).min(end))?,
                     None => break,
                 }
                 if frames.is_empty() {
                     break;
                 }
             }
+            let (read, spent) = (frames.len(), bytes);
             for frame in frames {
                 from = frame.index.next();
                 let index = frame.index;
@@ -1590,6 +1711,7 @@ impl Inner {
                     return Ok(entries);
                 }
             }
+            steps.saw(read, bytes - spent);
         }
         Ok(entries)
     }
@@ -1860,24 +1982,6 @@ impl RaftStore for FrameStore {
             return Err(StorageError::Closed(self.inner.label.clone()));
         }
         write().map_err(StorageError::Io)
-    }
-
-    fn cond_piece_at(&self, index: Index) -> Result<Option<CondPiece>> {
-        let log = self.inner.log.read();
-        if index < log.oldest_index() || index >= log.next_index() {
-            return Ok(None);
-        }
-        Ok(log
-            .read_held(index, index.next())?
-            .first()
-            .filter(|frame| frame.index == index)
-            .and_then(|frame| match frame.kind {
-                FrameKind::Piece(piece) => match super::entry_frame::mark_of(piece) {
-                    Some(RecordMark::CondPiece(piece)) => Some(piece),
-                    _ => None,
-                },
-                _ => None,
-            }))
     }
 
     fn writer_at(&self, index: Index) -> impl Future<Output = Result<WriterAt>> + Send {
@@ -2277,6 +2381,8 @@ fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
         .map(|base| EpochGap {
             after: Index::new(base.base_end()),
             first: Index::new(base.first_index),
+            first_offset: base.first_offset,
+            lost_end: base.lost_end,
         })
         .collect())
 }

@@ -161,30 +161,31 @@ async fn an_older_floor_never_lowers_an_installed_one() {
     assert_eq!(built.purge.map(|purge| purge.floor), Some(4));
 }
 
-/// Cut batches as `producers.forgotten` lays them out: producer 7 refused
-/// up to sequence 3.
-fn cuts() -> felix_storage::disk_log::ForgottenCuts {
-    let mut body = Vec::new();
+/// `producers.forgotten` as a purge leaves it: producer 7, forgotten after
+/// its batch 3, whose last record was at offset 2.
+fn forgotten() -> felix_storage::disk_log::ForgottenProducers {
+    let mut body = 0u32.to_be_bytes().to_vec();
     body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&7u64.to_be_bytes());
-    body.extend_from_slice(&3u64.to_be_bytes());
+    for field in [7u64, 3, 2] {
+        body.extend_from_slice(&field.to_be_bytes());
+    }
     let mut bytes = 0x464C_5046u32.to_be_bytes().to_vec();
     bytes.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
     bytes.extend_from_slice(&body);
-    felix_storage::disk_log::ForgottenCuts::decode(&bytes).expect("cut batches")
+    felix_storage::disk_log::ForgottenProducers::decode(&bytes).expect("forgotten")
 }
 
-/// A member that installs a purge snapshot refuses a re-send of a batch the
-/// snapshot cut, though it never held the batch.
+/// A member that installs a purge snapshot refuses a re-send from a
+/// producer the snapshot forgot, though it never held its batches.
 #[tokio::test]
-async fn an_installed_purge_snapshot_refuses_its_cut_batches() {
+async fn an_installed_purge_snapshot_refuses_its_forgotten_producers() {
     use felix_storage::disk_log::ProducerSequence;
 
     let dir = tempfile::tempdir().expect("dir");
     let (mut machine, log) = stream_machine(dir.path()).await;
     assert_eq!(log.producer_sequence(7, 0), ProducerSequence::Unknown);
     let bytes = StreamSnapshot {
-        cuts: cuts(),
+        forgotten: forgotten(),
         purge: Some(CarriedFloor {
             offset: 4,
             floor: 4,
@@ -197,7 +198,8 @@ async fn an_installed_purge_snapshot_refuses_its_cut_batches() {
         .install_snapshot(&meta(1), data(bytes))
         .await
         .expect("install");
-    assert_eq!(log.producer_sequence(7, 0), ProducerSequence::Expired);
+    assert_eq!(log.producer_sequence(7, 3), ProducerSequence::Retired);
+    assert_eq!(log.producer_sequence(7, 4), ProducerSequence::Unknown);
 }
 
 /// A purge build that reads the stored snapshot, then loses the entries it
@@ -563,7 +565,11 @@ async fn an_installed_snapshot_resumes_at_the_offset_it_carries() {
         .expect("build");
     let built = StreamSnapshot::decode(&built.snapshot.bytes).expect("decode");
     assert_eq!(built.next_offset, Some(6));
-    assert_eq!(built.cuts.sequence(7), None, "producer 7 writes above 6");
+    assert_eq!(
+        built.forgotten.sequence(7),
+        None,
+        "producer 7 writes above 6"
+    );
     log.close().await.expect("close");
 }
 
@@ -734,16 +740,16 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
             ShardKind::Stream,
             &voters,
             base,
-            gap_end,
+            (gap_end, None),
             carry,
         )
     };
     let folded = fold(true).await.expect("fold");
     let snapshot = StreamSnapshot::decode(&folded.data).expect("decode");
-    assert_eq!(snapshot.end_after(19), 20);
+    assert_eq!(snapshot.end_after(19).expect("end"), 20);
     let older = fold(false).await.expect("the older layout reads 20 too");
     let older = StreamSnapshot::decode(&older.data).expect("decode");
-    assert_eq!(older.end_after(19), 20);
+    assert_eq!(older.end_after(19).expect("end"), 20);
     log.close().await.expect("close");
 }
 

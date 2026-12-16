@@ -28,8 +28,8 @@ production backend.
 **The broker contract is frozen.** Brokers consume snapshots + change feeds,
 send heartbeats, and receive leases. None of that may change shape: a broker
 must not know or care which backend the control plane runs. The whole design
-is behind `ControlPlaneStore`/`AuthStore`, exactly where the
-backend split already lives.
+is behind `MetadataStore`, whose write port (`Propose`) is exactly where the
+backend split lives.
 
 **Acknowledged metadata writes survive losing a minority.** A rolled-back shard-assignment
 `generation` can be reused for a different owner, and brokers de-duplicate
@@ -95,8 +95,8 @@ sketched since the beginning.
 
 ### The state machine is the in-memory store
 
-`InMemoryStore` already implements every store trait and holds the entire
-metadata state. The Raft state machine is that store plus an `apply(command)`
+`InMemoryStore` already holds the entire metadata state and applies every
+command. The Raft state machine is that store plus an `apply(command)`
 entry point: commands mutate it, snapshots serialize it, and reads are served
 from it directly on whichever instance received them. Reusing the store this way is the
 design's main simplification. The state machine does
@@ -199,7 +199,7 @@ reuses the level it confirmed while the term lasts, so it pays one read-index.
 
 If a write's read-index cannot pass within one attempt (2 s), the attempt is
 forwarded and retried inside the write budget, like any refused proposal, but
-only for callers of `RaftHandle::write` directly. Every `RaftStore` write on a
+only for callers of `RaftHandle::write` directly. Every Raft write on a
 leader that has not confirmed answers a retryable 503 `unavailable`: its
 proposal reads the level through `leader_level`, and the other path goes
 through `group_level`.
@@ -1323,6 +1323,10 @@ the field itself, on every member alike, or refuses the command:
 | `record_stream_stopped`, and `fence` on `delete_stream`, `delete_cache`, `delete_namespace` and `delete_tenant`, and the snapshot's `issued_targets` | 57 | a deleted durable stream's or cache's name is held until a majority of every voter set of its Raft groups reported the member stopped (#3433). Below 57 a delete is proposed without `fence`, as before, and holds nothing. The fence is in the snapshot, so a new leader keeps holding the name |
 | `claim_jti`, and the snapshot's `used_jtis` | 58 | the record of upstream `jti` values accepted from issuers with `single_use_jti` (#2844). The first claim of a `jti` to apply wins and every later one is refused, on every member, and the record rides in the snapshot. The proposer refuses the claim with 409 below 58 and so does the leader, so a token from such an issuer is not exchanged until every member is at 58 |
 | an IdP issuer's `refresh_ttl_seconds`, and a refresh token's `chain_expires_at_secs` | 59 | a member that dropped them would hand out refresh chains the issuer limited or turned off, or let an exchanged chain slide past its end (#3600). Nothing proposes a write that sets the issuer setting, to 0 included, until every member is at level 59. Below 59 a refresh token is written without `chain_expires_at_secs`, so an exchanged chain slides like every other chain until the upgrade finishes. An issuer without the setting applies as before, on every member alike, and keeps the global refresh TTL |
+| `next_offset` on `record_raft_floors` reports and on the shard record's `raft_floor` | 60 | a Raft shard's highest committed next offset beside its offset floor, for re-forms once an entry holds more than one record (#3359). Below 60 the store leaves a report's next offset out and the floor keeps none, which reads as one past `offset_floor`. The first report at 60 keeps the higher of its offset and that |
+| `first_offset` and `lost_end` on a re-form base: `start_reformed_epoch`, `start_alone_epoch` and the shard record's `raft_bases` | 61 | each re-form's first offset and the end of the offsets it lost, which copies keep in `raft-epoch` (#3359). Below 61 the store leaves both out of a start, so the base keeps none and reads as starting its offsets at its first index, as every re-form does until the bounds move to offsets. A record without them is the same bytes as before |
+| `native_floor` on `record_raft_floors` | 62 | a shard that started on Raft keeps an offset floor, as a shard that switched from the old engine already does, so a re-form plan reads the floor's next offset as the end of the range a re-form lost (#3359). The apply decides it from the entry's flag or the join floor, so every member keeps the same floors. Below 62 the store proposes the entry without it and such a shard keeps no floor, as before |
+| finalizing `raft_batch_entries` | 63 | a member that blocks a re-form plan that cannot use offset bounds once a leader may put several records in one entry (#3359), since an offset can then sit far above its index and a plan by index would give offsets out again. Below 63 the finalize is refused, so a broker never proposes a batch entry while a member could plan a re-form by index |
 
 **A member refuses what it would drop.** From level 3 on, a member that
 decodes an entry carrying a non-empty field it does not know answers
@@ -2119,7 +2123,7 @@ is the umbrella.
 | --- | --- | --- |
 | Raft core: seam, log/vote/snapshot store (redb until 0.8), HTTP transport, group lifecycle | [#337](https://github.com/GetFelix/felix/issues/337) | **Landed**: `services/felix-controlplane-service/src/raft/`. The store passes openraft's own storage conformance suite; group tests cover election, replication, restart-as-rejoin, wiped-volume rebuild by snapshot, and learner-first growth. Nothing serves metadata from it yet. |
 | Metadata state machine | [#338](https://github.com/GetFelix/felix/issues/338) | **Landed**: `store/raft/command.rs` (the versioned, API-shaped command set) and `store/raft/state_machine.rs` (`MetadataStateMachine`, the in-memory store behind the seam). The determinism harness applies a full-coverage script to two machines and requires byte-identical snapshots; a real three-node group settles eight concurrent bootstraps by log order alone with byte-identical replicas. Landing it surfaced and fixed real iteration-order leaks: multi-node expiry and cascading deletes published change events in HashMap order. Nothing serves API traffic from it yet. |
-| Store backend, forwarding, read semantics | [#339](https://github.com/GetFelix/felix/issues/339) | **Landed**: `store/raft.rs` (`RaftStore`), the Raft backend behind the store traits: reads from local applied state, writes proposed through the seam with follower→leader forwarding inside it, sweep and placement gated to the leader by a linearizable read-index check, and `StorageBackend::Raft` selectable via `FELIX_RAFT_NODE_ID` / `FELIX_RAFT_DATA_DIR` / `FELIX_RAFT_PEERS`. Passes the same node/shard contract suites as memory; a binary-level test serves the HTTP API with no database and keeps its metadata across a restart. Finding recorded below. Probes are minimal (leader-known) until #341. |
+| Store backend, forwarding, read semantics | [#339](https://github.com/GetFelix/felix/issues/339) | **Landed**: `store/raft.rs` (`RaftGroup`), the Raft adapter behind the store's write port: reads from local applied state, writes proposed through the seam with follower→leader forwarding inside it, sweep and placement gated to the leader by a linearizable read-index check, and `StorageBackend::Raft` selectable via `FELIX_RAFT_NODE_ID` / `FELIX_RAFT_DATA_DIR` / `FELIX_RAFT_PEERS`. Passes the same node/shard contract suites as memory; a binary-level test serves the HTTP API with no database and keeps its metadata across a restart. Finding recorded below. Probes are minimal (leader-known) until #341. |
 | Postgres migration | [#340](https://github.com/GetFelix/felix/issues/340) | **Removed**: the Postgres backend and its export are gone, and Raft is the only production backend. The `ImportState` command (used-store guard, `overwrite`) is the restore path, taken through `POST /internal/bootstrap/import-state` under the operator token. |
 | Probes, packaging, configuration | [#341](https://github.com/GetFelix/felix/issues/341) | **Landed**: readiness answers from consensus state (leader known, apply-lag bounded, and a leader counts only while a quorum has acknowledged it within 5s; a quorumless leader leaves rotation, proven by test); liveness stays process-local. Timings are tunable (`FELIX_RAFT_HEARTBEAT_MS`, `FELIX_RAFT_ELECTION_TIMEOUT_MIN/MAX_MS`, snapshot/write knobs) with unworkable combinations refused at startup. Consensus position ships as `felix_meta_raft_*` gauges plus forwarded-proposal and write-timeout counters. Kubernetes shape documented on the docs-site page. Known fact below. |
 | The segment store, then the only store | [#2230](https://github.com/GetFelix/felix/issues/2230), [#2236](https://github.com/GetFelix/felix/issues/2236) | **Landed in 0.8**: the group runs on `felix-storage`'s metadata store (`raft/store.rs`) with the standard leader id, snapshots streamed in one request to a file with a size cap and one install at a time ([#2364](https://github.com/GetFelix/felix/issues/2364)), and every peer route under `/internal/raft/v2`. It passes openraft's storage suite, the contract suites, `raft_core`, `raft_runtime` and `raft_chaos`. redb, its chunked snapshots and the 0.9 wire forms are gone; a `raft.redb` in the data directory is refused (`tests/raft_runtime.rs` starts this build on a directory v0.7.1 wrote). `scripts/check-openraft-containment.sh` keeps openraft out of `felix-broker`. No conversion tool ([#2234](https://github.com/GetFelix/felix/issues/2234)). |

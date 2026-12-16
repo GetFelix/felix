@@ -1,5 +1,6 @@
 //! Cache incarnations and tombstones, given and recorded the same way on
 //! every backend, for the reasons `incarnations` gives for streams.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use super::nodes::{node, with_features};
@@ -7,14 +8,13 @@ use crate::model::{
     Cache, CacheChange, CacheChangeOp, CacheKey, CacheTombstone, ConsistencyLevel, Namespace,
     NamespaceKey, ShardAssignment, ShardKey, ShardKind, ShardState, Tenant,
 };
-use crate::store::ControlPlaneStore;
 
 const TENANT: &str = "shard-t";
 const NAMESPACE: &str = "shard-ns";
 
 /// Run on a store of its own: it finalizes `cache_incarnations`, which
 /// changes how every later cache is created.
-pub(crate) async fn run_cache_incarnation_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_cache_incarnation_contract(store: Arc<MetadataStore>) {
     super::shards::seed(store.as_ref()).await;
     let s = store.as_ref();
     before_the_finalize_a_cache_is_at_0_and_its_delete_names_nothing(s).await;
@@ -33,9 +33,7 @@ pub(crate) async fn run_cache_incarnation_contract(store: Arc<dyn ControlPlaneSt
 
 /// Before the finalize a create gets 0 whatever it proposed, and a delete
 /// leaves no tombstone and a change exactly as before incarnations.
-async fn before_the_finalize_a_cache_is_at_0_and_its_delete_names_nothing(
-    store: &dyn ControlPlaneStore,
-) {
+async fn before_the_finalize_a_cache_is_at_0_and_its_delete_names_nothing(store: &MetadataStore) {
     let created = store
         .create_cache(cache(NAMESPACE, "early", 7))
         .await
@@ -63,7 +61,7 @@ async fn before_the_finalize_a_cache_is_at_0_and_its_delete_names_nothing(
         .expect("create");
 }
 
-async fn finalize(store: &dyn ControlPlaneStore) {
+async fn finalize(store: &MetadataStore) {
     let feature = felix_common::fleet::CACHE_INCARNATIONS.name();
     for (i, id) in ["broker-x", "broker-y"].iter().enumerate() {
         store
@@ -84,7 +82,7 @@ async fn finalize(store: &dyn ControlPlaneStore) {
 
 /// A create that read the fleet before the finalize proposes nothing, and
 /// still gets an incarnation: the store decides at the write.
-async fn a_create_proposing_nothing_still_gets_an_incarnation(store: &dyn ControlPlaneStore) {
+async fn a_create_proposing_nothing_still_gets_an_incarnation(store: &MetadataStore) {
     let created = store
         .create_cache(cache(NAMESPACE, "racer", 0))
         .await
@@ -115,7 +113,7 @@ async fn a_create_proposing_nothing_still_gets_an_incarnation(store: &dyn Contro
 /// Each create of a name gets a higher incarnation than the last, whatever
 /// it proposed, and each delete records the incarnation it deleted in its
 /// change and in the name's tombstone.
-async fn a_names_incarnations_only_increase(store: &dyn ControlPlaneStore) {
+async fn a_names_incarnations_only_increase(store: &MetadataStore) {
     const NAME: &str = "again";
     let mut last = 0;
     for (round, proposed) in [1_000u64, 5, 1].into_iter().enumerate() {
@@ -172,7 +170,7 @@ async fn a_names_incarnations_only_increase(store: &dyn ControlPlaneStore) {
 
 /// A batch create answers with the caches as stored, a proposal below the
 /// name's tombstone raised.
-async fn a_batch_create_answers_the_incarnation_it_stored(store: &dyn ControlPlaneStore) {
+async fn a_batch_create_answers_the_incarnation_it_stored(store: &MetadataStore) {
     let high = 1 << 60;
     store
         .create_cache(cache(NAMESPACE, "batched", high))
@@ -201,7 +199,7 @@ async fn a_batch_create_answers_the_incarnation_it_stored(store: &dyn ControlPla
 
 /// A cache created before the finalize and deleted after it is deleted
 /// through incarnation 0: nothing can be created at 0 any more.
-async fn a_cache_from_before_the_finalize_is_deleted_through_0(store: &dyn ControlPlaneStore) {
+async fn a_cache_from_before_the_finalize_is_deleted_through_0(store: &MetadataStore) {
     let since = next_seq(store).await;
     store
         .delete_cache(&key(NAMESPACE, "legacy"))
@@ -224,7 +222,7 @@ async fn a_cache_from_before_the_finalize_is_deleted_through_0(store: &dyn Contr
 
 /// Deleting a namespace or a tenant deletes its caches, and each gets its
 /// tombstone and a change naming it.
-async fn cascading_deletes_write_tombstones(store: &dyn ControlPlaneStore) {
+async fn cascading_deletes_write_tombstones(store: &MetadataStore) {
     const DOOMED: &str = "doomed";
     store
         .create_namespace(Namespace {
@@ -294,7 +292,7 @@ async fn cascading_deletes_write_tombstones(store: &dyn ControlPlaneStore) {
 /// An assignment carries the incarnation of the cache it was written for,
 /// whatever the writer passed, and its change keeps it after the cache is
 /// created anew.
-async fn an_assignment_names_the_incarnation_it_was_written_for(store: &dyn ControlPlaneStore) {
+async fn an_assignment_names_the_incarnation_it_was_written_for(store: &MetadataStore) {
     const AGAIN: &str = "assigned";
     let assignment = ShardAssignment {
         // Ignored: the store reads the cache's.
@@ -365,7 +363,7 @@ async fn an_assignment_names_the_incarnation_it_was_written_for(store: &dyn Cont
 /// A cache deleted and created again under the same name starts its shards
 /// above every generation the deleted one reached, so brokers never take the
 /// deleted cache's per-generation state for the new one's.
-async fn a_recreated_cache_never_repeats_a_generation(store: &dyn ControlPlaneStore) {
+async fn a_recreated_cache_never_repeats_a_generation(store: &MetadataStore) {
     const REUSED: &str = "reused";
     let assignment = assignment(REUSED);
     let generation = || async {
@@ -414,9 +412,7 @@ async fn a_recreated_cache_never_repeats_a_generation(store: &dyn ControlPlaneSt
 
 /// An assignment written while its cache is deleted and created again names
 /// the incarnation of the cache it ended up attached to, never the old one.
-async fn an_assignment_racing_a_recreate_names_the_cache_it_landed_on(
-    store: Arc<dyn ControlPlaneStore>,
-) {
+async fn an_assignment_racing_a_recreate_names_the_cache_it_landed_on(store: Arc<MetadataStore>) {
     const RACED: &str = "raced";
     let assignment = assignment(RACED);
     store
@@ -439,7 +435,7 @@ async fn an_assignment_racing_a_recreate_names_the_cache_it_landed_on(
                     .delete_cache(&key(NAMESPACE, RACED))
                     .await
                     .expect("delete");
-                crate::store::contract::shards::stop_deleted_groups(&*store).await;
+                crate::store::contract::shards::stop_deleted_groups(&store).await;
                 store
                     .create_cache(cache(NAMESPACE, RACED, round + 2))
                     .await
@@ -488,29 +484,15 @@ fn assignment(name: &str) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     }
 }
 
-async fn next_seq(store: &dyn ControlPlaneStore) -> u64 {
+async fn next_seq(store: &MetadataStore) -> u64 {
     store.cache_snapshot().await.expect("snapshot").next_seq
 }
 
-async fn change(
-    store: &dyn ControlPlaneStore,
-    since: u64,
-    name: &str,
-    op: CacheChangeOp,
-) -> CacheChange {
+async fn change(store: &MetadataStore, since: u64, name: &str, op: CacheChangeOp) -> CacheChange {
     store
         .cache_changes(since)
         .await
@@ -524,7 +506,7 @@ async fn change(
         .unwrap_or_else(|| panic!("no {op:?} change for {name}"))
 }
 
-async fn cascaded(store: &dyn ControlPlaneStore, since: u64, key: &CacheKey) -> CacheChange {
+async fn cascaded(store: &MetadataStore, since: u64, key: &CacheKey) -> CacheChange {
     let change = store
         .cache_changes(since)
         .await
@@ -537,7 +519,7 @@ async fn cascaded(store: &dyn ControlPlaneStore, since: u64, key: &CacheKey) -> 
     change
 }
 
-async fn tombstones(store: &dyn ControlPlaneStore) -> Vec<CacheTombstone> {
+async fn tombstones(store: &MetadataStore) -> Vec<CacheTombstone> {
     store.cache_tombstones().await.expect("tombstones")
 }
 
@@ -573,7 +555,7 @@ fn cache(namespace: &str, name: &str, proposed: u64) -> Cache {
 
 /// As for streams (`incarnations`): before the finalize a deleted cache name
 /// is not created again, alone or in a batch.
-async fn before_the_finalize_a_deleted_name_is_not_created_again(store: &dyn ControlPlaneStore) {
+async fn before_the_finalize_a_deleted_name_is_not_created_again(store: &MetadataStore) {
     let refused = |result: &Result<Cache, crate::store::StoreError>| {
         matches!(
             result,
@@ -598,7 +580,7 @@ async fn before_the_finalize_a_deleted_name_is_not_created_again(store: &dyn Con
     );
 }
 
-async fn after_the_finalize_a_deleted_name_is_created_again(store: &dyn ControlPlaneStore) {
+async fn after_the_finalize_a_deleted_name_is_created_again(store: &MetadataStore) {
     let again = store
         .create_cache(cache(NAMESPACE, "early", 0))
         .await

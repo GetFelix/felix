@@ -113,19 +113,6 @@ impl ShardReaders {
         }
     }
 
-    /// Forget the consumer groups' in-flight state for a stream shard, so it
-    /// is rebuilt from the cursors that came back with the shard.
-    pub(crate) async fn begin_term(&self, key: &ShardKey) {
-        if key.kind != ShardKind::Stream {
-            return;
-        }
-        if let Some(groups) = self.broker.group_reader() {
-            groups
-                .reset_shard(&key.tenant_id, &key.namespace, &key.stream, key.shard)
-                .await;
-        }
-    }
-
     /// Close everything the broker holds open for the shard.
     pub(crate) async fn close(
         &self,
@@ -236,17 +223,4 @@ pub(crate) fn out_of_files(err: &anyhow::Error) -> bool {
                 Some(felix_broker::BrokerError::OpenFileLimit(_))
             )
     })
-}
-
-/// Whether `key` is a shard of a stream `broker` has registered as in
-/// memory. Such a shard has nothing on disk: opening its log would create
-/// one, and a broker that later found it would serve the stream as durable
-/// (#3136). A stream not registered here yet counts as durable, so an
-/// unknown stream keeps everything a durable one needs.
-pub(crate) async fn in_memory_stream(broker: &felix_broker::Broker, key: &ShardKey) -> bool {
-    key.kind == ShardKind::Stream
-        && broker
-            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
-            .await
-            .is_some_and(|metadata| !metadata.durable)
 }

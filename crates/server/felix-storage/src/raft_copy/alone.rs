@@ -113,6 +113,12 @@ pub struct Alone<'a> {
     /// The highest index the control plane holds as committed in any epoch
     /// of the shard, when it holds one. A restore's line must clear it.
     pub floor: Option<u64>,
+    /// One past the highest offset the control plane holds as committed,
+    /// when it holds one. A restore's line must clear it too.
+    pub next_offset: Option<u64>,
+    /// Plan the first offset from the offset bounds: the fleet finalized
+    /// `raft_reform_offsets`, or there is no fleet ([`GroupRecord::offsets`]).
+    pub offsets: bool,
 }
 
 /// What [`CopyRoot::reform_alone`] did.
@@ -344,6 +350,8 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
         seed: Some(me_voter.clone()),
         ordered: Some(vec![me_voter]),
         restore: None,
+        next_offset: None,
+        offsets: a.offsets,
     };
     let refuse = |why: String| io::Error::other(format!("{}: {why}", a.dir.display()));
     let mut asked = first_probes(&record);
@@ -358,21 +366,40 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                 let start = plan_starts_alone(&record, &reports)
                     .and_then(|mut starts| starts.remove(&me))
                     .ok_or_else(|| refuse("no plan for this broker".into()))?;
-                let last = reports[&me]
-                    .copies
-                    .current
-                    .last
-                    .map(|last| last.index.get());
+                let current = &reports[&me].copies.current;
+                let last = current.last.map(|last| last.index.get());
+                let last_offset = current.next_offset.map(|end| end.saturating_sub(1));
                 let mut base = new_base(&view);
+                // The plan takes offset bounds above the first index only
+                // for a copy that held batch entries, and then this must too.
+                let offsets = a.offsets
+                    || base
+                        .first_offset
+                        .is_some_and(|first| first > base.first_index);
                 if restored {
-                    let given = bases
+                    let mut given = bases
                         .iter()
                         .map(|base| base.first_index)
                         .chain(a.floor)
                         .chain(last)
                         .max();
+                    if offsets {
+                        given = given
+                            .max(bases.iter().map(EpochBase::first_offset).max())
+                            .max(a.next_offset.map(|end| end.saturating_sub(1)))
+                            .max(last_offset);
+                    }
+                    let now = now_millis();
                     base.first_index =
-                        restored_first(base.first_index, given, now_millis()).map_err(refuse)?;
+                        restored_first(base.first_index, given, now).map_err(refuse)?;
+                    // Without the offset bounds offsets start at the first
+                    // index, as in every such plan.
+                    base.first_offset = match (offsets, base.first_offset) {
+                        (true, Some(first)) => {
+                            Some(restored_first(first, given, now).map_err(refuse)?)
+                        }
+                        (_, planned) => planned.map(|_| base.first_index),
+                    };
                     tracing::warn!(
                         shard = a.label,
                         first_index = base.first_index,
@@ -457,6 +484,8 @@ fn new_base(view: &PlanView) -> WireBase {
     WireBase {
         base_last: view.base_last,
         first_index: view.first_index,
+        first_offset: view.first_offset,
+        lost_end: view.lost_end,
     }
 }
 

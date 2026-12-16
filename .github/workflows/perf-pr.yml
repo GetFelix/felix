@@ -26,6 +26,7 @@ on:
       - "crates/testing/felix-loadgen/**"
       - "services/felix-broker-service/**"
       - "scripts/perf/**"
+      - "scripts/ci/standalone-cache-trial.sh"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/config.toml"
@@ -75,7 +76,7 @@ jobs:
   perf-compare:
     # Both sides run in this one job, so the runner never skews the comparison.
     runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v7
@@ -84,7 +85,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.100.0"
           components: rustfmt
@@ -142,16 +143,22 @@ jobs:
       # injection hooks, none of which a release carries.
       # Both binaries are built before any trial runs, so compile time never
       # sits between two measurements and neither side's first trial pays for it.
+      # The cache cell's broker, control plane and loadgen build apart from
+      # latency-demo, so they carry release features and leave its build as it was.
       - name: Build baseline and candidate
         id: build
         if: steps.baseline.outcome == 'success'
         continue-on-error: true
         run: |
           set -euo pipefail
-          (cd /tmp/felix-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
-            cargo build --locked --release --bin latency-demo --features demo)
-          CARGO_TARGET_DIR="$CARGO_TARGET_DIR_CANDIDATE" \
-            cargo build --locked --release --bin latency-demo --features demo
+          cache_bins=(-p felix-broker-service --bin felix-broker -p felix-controlplane-service --bin felix-controlplane
+                      -p felix-loadgen --bin felix-loadgen)
+          (cd /tmp/felix-baseline && export CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
+            && cargo build --locked --release --bin latency-demo --features demo \
+            && cargo build --locked --release "${cache_bins[@]}")
+          export CARGO_TARGET_DIR="$CARGO_TARGET_DIR_CANDIDATE"
+          cargo build --locked --release --bin latency-demo --features demo
+          cargo build --locked --release "${cache_bins[@]}"
 
       - name: Run benchmarks, alternating baseline and candidate
         id: bench
@@ -170,7 +177,7 @@ jobs:
           # One trial of every cell on one side. The harness appends to
           # data/raw/latency_demo_runs.jsonl under the directory it runs in.
           run_side() {
-            local dir="$1" target="$2"
+            local dir="$1" target="$2" side="$3"
             (
               cd "$dir"
               export CARGO_TARGET_DIR="$target"
@@ -183,22 +190,51 @@ jobs:
               # what every subscriber adds to the publisher's round trip.
               python3 scripts/perf/run_latency_matrix.py --trials 1 --config scripts/perf/ci_subset_fanout.yml
             )
+            run_cache "$side" "$target/release"
+          }
+
+          # Cache put and get on a standalone broker without storage, through the
+          # PR's trial script on both sides. A failed trial is an error annotation
+          # and a failed row, which the comparison reports as insufficient data.
+          run_cache() {
+            local side="$1" bins="$2" row=/tmp/felix-perf-results/cache-row.json op
+            local out="/tmp/felix-perf-results/cache-$side.jsonl"
+            if "$GITHUB_WORKSPACE/scripts/ci/standalone-cache-trial.sh" "$bins" "$side-cache-r$round" 1024 "$row"; then
+              for op in put get; do
+                jq -c --arg op "$op" '{broker_profile: "standalone-diskless", preset: ("cache-" + $op),
+                  workload: {batch: 1, payload_bytes: .payload_bytes, binary: "felix-loadgen"},
+                  metrics: {throughput: .[$op].throughput_op_s, p50_us: .[$op].latency_us.p50,
+                            p99_us: .[$op].latency_us.p99, p999_us: .[$op].latency_us.p999},
+                  exit_code: 0}' "$row" >> "$out"
+              done
+            else
+              echo "::error::$side cache trial, round $round, failed"
+              for op in put get; do
+                jq -cn --arg op "$op" '{broker_profile: "standalone-diskless", preset: ("cache-" + $op),
+                  workload: {batch: 1, payload_bytes: 1024, binary: "felix-loadgen"},
+                  exit_code: 1, parse_error: "trial failed"}' >> "$out"
+              done
+            fi
           }
 
           for round in $(seq 1 "$ROUNDS"); do
             echo "::group::Round $round of $ROUNDS"
             if [ $((round % 2)) -eq 1 ]; then
-              run_side /tmp/felix-baseline "$CARGO_TARGET_DIR_BASELINE"
-              run_side "$GITHUB_WORKSPACE" "$CARGO_TARGET_DIR_CANDIDATE"
+              run_side /tmp/felix-baseline "$CARGO_TARGET_DIR_BASELINE" baseline
+              run_side "$GITHUB_WORKSPACE" "$CARGO_TARGET_DIR_CANDIDATE" candidate
             else
-              run_side "$GITHUB_WORKSPACE" "$CARGO_TARGET_DIR_CANDIDATE"
-              run_side /tmp/felix-baseline "$CARGO_TARGET_DIR_BASELINE"
+              run_side "$GITHUB_WORKSPACE" "$CARGO_TARGET_DIR_CANDIDATE" candidate
+              run_side /tmp/felix-baseline "$CARGO_TARGET_DIR_BASELINE" baseline
             fi
             echo "::endgroup::"
           done
 
           cp /tmp/felix-baseline/data/raw/latency_demo_runs.jsonl /tmp/felix-perf-results/baseline.jsonl
           cp data/raw/latency_demo_runs.jsonl /tmp/felix-perf-results/candidate.jsonl
+          for side in baseline candidate; do
+            [ ! -f "/tmp/felix-perf-results/cache-$side.jsonl" ] \
+              || cat "/tmp/felix-perf-results/cache-$side.jsonl" >> "/tmp/felix-perf-results/$side.jsonl"
+          done
 
       - name: Compare baseline vs candidate
         id: compare

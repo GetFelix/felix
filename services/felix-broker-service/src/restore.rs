@@ -118,12 +118,16 @@ pub(crate) async fn restore(
             let term = matches!(cut.kind, LogKind::Stream | LogKind::Cache)
                 .then_some(shard.end_term)
                 .flatten();
-            // Only a stream group's snapshot carries the offset after it.
-            let ends = matches!(shard.kind, PointKind::Stream)
-                .then_some(felix_replication::raft::stream_snapshot_end as SnapshotEnd);
-            restore_copy(&dir, &shard.label(), cut.offset, term, config, ends)
-                .await
-                .with_context(|| format!("restore the Raft copy of {}", shard.label()))?;
+            restore_copy(
+                &dir,
+                &shard.label(),
+                cut.offset,
+                term,
+                config,
+                Some(snapshot_end_reader(shard.kind)),
+            )
+            .await
+            .with_context(|| format!("restore the Raft copy of {}", shard.label()))?;
             println!("{} {:?} (raft): -> {}", shard.label(), cut.kind, cut.offset);
             continue;
         }
@@ -282,16 +286,7 @@ impl PointShard {
             PointKind::Cache => LogKind::Cache,
         };
         let mut logs = vec![(records, self.logs.records)];
-        let sidecars = [
-            (LogKind::GroupCursors, self.logs.group_cursors),
-            (LogKind::GroupDeadLetters, self.logs.group_dead_letters),
-            (LogKind::Counters, self.logs.counters),
-        ];
-        logs.extend(
-            sidecars
-                .into_iter()
-                .filter_map(|(kind, offset)| Some((kind, offset?))),
-        );
+        logs.extend(self.logs.counters.map(|offset| (LogKind::Counters, offset)));
         logs
     }
 
@@ -310,13 +305,11 @@ enum PointKind {
     Cache,
 }
 
+/// A point taken from a hybrid broker also names `group_cursors` and
+/// `group_dead_letters`. They are ignored: nothing opens those logs.
 #[derive(Debug, Clone, Deserialize)]
 struct PointLogs {
     records: u64,
-    #[serde(default)]
-    group_cursors: Option<u64>,
-    #[serde(default)]
-    group_dead_letters: Option<u64>,
     #[serde(default)]
     counters: Option<u64>,
 }
@@ -331,12 +324,18 @@ pub(crate) struct Cut {
 
 /// Where a shard's log of `kind` lives under the durable root; the same
 /// layout `node::storage::open_with` gives each store.
+/// Each kind's snapshot carries the offset after it in its own layout.
+fn snapshot_end_reader(kind: PointKind) -> SnapshotEnd {
+    match kind {
+        PointKind::Stream => felix_replication::raft::stream_snapshot_end,
+        PointKind::Cache => felix_replication::raft::cache_snapshot_end,
+    }
+}
+
 fn log_dir(root: &Path, kind: LogKind, shard: &PointShard) -> PathBuf {
     let store = match kind {
         LogKind::Stream => root.to_path_buf(),
         LogKind::Cache => root.join("caches"),
-        LogKind::GroupCursors => root.join("groups"),
-        LogKind::GroupDeadLetters => root.join("dead-letters"),
         LogKind::Counters => root.join("counters"),
     };
     incarnation_dir(

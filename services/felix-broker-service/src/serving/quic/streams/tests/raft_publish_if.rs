@@ -153,10 +153,9 @@ async fn a_publish_if_to_a_raft_shard_is_written_only_at_its_offset() -> Result<
 }
 
 /// **A `publish_if` of several records to a Raft shard is written whole at
-/// its expected offset, and refused whole off it.** Each record is a piece
-/// the leader keeps only at the expected offset plus its place. A refused
-/// batch appends nothing and takes no offset, and a subscriber gets none of
-/// it.
+/// its expected offset, and refused whole off it.** The batch is one entry
+/// the leader keeps only at the expected offset. A refused batch appends
+/// nothing and takes no offset, and a subscriber gets none of it.
 #[tokio::test]
 async fn a_publish_if_batch_to_a_raft_shard_is_written_or_refused_whole() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -168,8 +167,7 @@ async fn a_publish_if_batch_to_a_raft_shard_is_written_or_refused_whole() -> Res
         felix_storage::log::FsyncMode::None,
     )
     .await;
-    broker.allow_raft_conditional_batches_when(|| true);
-    let shards = fixture::shards(&broker);
+    let shards = fixture::batched_shards(&broker);
     let orders = fixture::key("orders", 0);
     let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
     fixture::take_formed(&shards, assigned).await;

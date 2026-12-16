@@ -7,6 +7,7 @@ use super::*;
 fn command(payload: Bytes) -> Command {
     Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: 1_700_000_000,
         payload,
         producer: None,
@@ -17,7 +18,6 @@ fn command(payload: Bytes) -> Command {
         publisher: None,
         headers: None,
         written: None,
-        cond: None,
     }
 }
 

@@ -113,9 +113,10 @@ durable subscription its `Subscribed` also carries:
 - `live_offset`: the tail when the subscriber registered. Records below it are
   catch-up, records from it on are live.
 
-With offsets on events, a jump in offsets is a drop. One exception: a promoted
-leader writes a generation-start record before it serves. It takes an offset
-and is never delivered. The envelope counts such offsets in `skipped_before`,
+With offsets on events, a jump in offsets is a drop. One exception: offsets that
+hold no event, such as records retention removed, a re-form's jump, or the
+generation-start record a leader writes below a Raft shard's offset-rule
+marker. The envelope counts such offsets in `skipped_before`,
 and a client that also advertised `FLAG_EVENT_BATCH_SKIPPED` gets a batch
 after one with that flag set and a `u64 skipped_before` after the base offset.
 A jump of exactly `skipped_before` is not a drop. Every other batch is

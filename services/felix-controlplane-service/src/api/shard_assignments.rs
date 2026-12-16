@@ -270,19 +270,13 @@ fn routed(
     mut assignment: ShardAssignment,
     incarnation: Option<u64>,
 ) -> RoutedShardAssignment {
-    // Brokers read copy ids from the target's members, so the record's
-    // own are not sent: they would go out before the gate opens.
-    assignment.raft_copy_ids.clear();
     // `placed` stays: a broker reads the group epoch from it, and
-    // `raft_formed` too: a broker stops re-sending a marked group's floor.
-    // No broker reads the floor, the ordered targets or the reported
-    // leader yet.
-    assignment.raft_floor = None;
-    assignment.raft_ordered = None;
-    assignment.raft_leader = None;
+    // `formed` too: a broker stops re-sending a marked group's floor.
+    // The floor stays: a group of one's re-form plans from it, and a plan
+    // below it is refused.
     let target = assignment
-        .raft_target
-        .take()
+        .raft
+        .for_brokers()
         .zip(incarnation)
         .map(|(target, incarnation)| RaftTargetView {
             version: RaftTargetVersion {

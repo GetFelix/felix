@@ -304,7 +304,7 @@ The old owner stops taking writes, closes the shard and says so on its next
 heartbeat, and only then is the new owner named, which starts empty. Two
 brokers never take writes for the shard at once, during a drain, an
 operator move or a change of region or role. A move costs about one
-heartbeat interval, during which publishes are held as below. A write still
+heartbeat interval, during which publishes are refused as below. A write still
 unanswered two seconds after the old owner closed is refused rather than
 acknowledged, though it may already have reached the old owner's
 subscribers, so sent again it can reach a subscriber twice.
@@ -314,12 +314,12 @@ subscribers, so sent again it can reach a subscriber twice.
 
 What follows is what a client sees when an in-memory shard changes owner.
 
-- **A publish is held, not refused.** One that arrives between the release
-  and the new owner taking over waits until the broker's routes show the new owner, then goes
-  there. It is refused as `shard_unavailable` / `moving`, not written, only
-  past `FELIX_SHARD_MOVE_HOLD_MS` or `FELIX_SHARD_MOVE_HOLD_MAX`. Consumer-group
-  operations are held and then redirected to the new owner, which
-  `Client`'s group calls (and the Python, TypeScript, C and C# clients') follow.
+- **A publish in the gap is refused and retried.** One that arrives between
+  the release and the new owner taking over is refused as `shard_unavailable`
+  / `moving` with nothing written. Once the routes name the new owner, the
+  client's retry goes there. Consumer-group operations are redirected to the new owner
+  once it is named, which `Client`'s group calls (and the Python, TypeScript,
+  C and C# clients') follow.
 - **Subscriptions follow.** The old owner ends each after the writes in
   flight have fanned out, and sends `shard_moved` naming the new owner. A
   `Client` subscription resumes there at the new owner's tail.
@@ -410,11 +410,12 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
   > `a_stuck_subscriber_does_not_delay_another`,
   > `a_subscriber_stuck_past_its_bound_ends_where_it_stopped`.
 - **A drop is detectable.** Delivered events on durable streams carry log
-  offsets, so a gap in offsets is a drop. The one gap that is not is a
-  new leader's generation-start record, which takes an offset and is never
-  delivered; a client that negotiated `EVENT_BATCH_SKIPPED` is told about it on
-  the next event (`skipped_before`), and an older client reads it as a drop of
-  one. A gap needs a later event, though, so the broker ends every
+  offsets, so a gap in offsets is a drop. A gap that is not is one the
+  next event's `skipped_before` covers: offsets that hold no event, such as
+  records retention removed or a re-form skipped. On a Raft shard past the
+  offset-rule marker a leader change takes no offset, so it leaves no gap;
+  a generation-start record below it does, and a client that did not negotiate
+  `EVENT_BATCH_SKIPPED` reads that as a drop of one. A gap needs a later event, though, so the broker ends every
   durable-stream subscription at its first drop with `subscription_lagged`,
   naming the offset to resume from. A client cannot keep going past a drop and
   see only a gap. felix-client reports drops in its own queue
@@ -710,8 +711,8 @@ applies the read index, and only then takes its value, so a leader cut off
 from its replicas refuses the read (`leadership_lost`, retryable) and one cut
 off only from the control plane keeps serving. No clock is involved. A cache
 watch that resumes from an offset past the log's end takes the same round
-before it decides the offset was never given out. A shard with no Raft group,
-an in-memory cache, still checks the broker's control-plane lease on a read
+before it decides the offset was never given out. An in-memory shard, a
+memory group's, checks the broker's control-plane lease on a read instead,
 and ends its subscriptions and watches when the lease lapses.
 
 > `crates/testing/felix-cluster/tests/failures/lease_free_reads.rs::a_cut_off_leader_cannot_serve_a_quorum_read_once_a_new_leader_took_writes`,
@@ -812,9 +813,9 @@ Stated because a guarantee without its failure model is a slogan.
   capacity, and the broker cannot know when that is. A poll can ask the broker
   to wait for work, so an idle consumer costs one open request rather than a
   round trip per attempt. A waiting poll is woken by the things that make work
-  available: an append to the shard, an acknowledgement or hand-back in the
-  group, and the earliest standing claim lapsing. It also looks again every
-  100 ms on its own, which is what notices anything that does not signal.
+  available: a commit on the shard, which covers an append and every group
+  entry. It also looks again every 100 ms on its own, which is what notices a
+  hand-back or a claim lapsing.
   Only the broker leading a shard serves its groups, and ownership is re-checked
   while a poll waits. A shard that moves mid-wait ends the wait rather than
   being served by its former owner.
@@ -830,10 +831,11 @@ Stated because a guarantee without its failure model is a slogan.
   > `claims_stop_at_the_in_flight_cap`,
   > `a_group_at_its_in_flight_cap_gets_nothing_more`,
   > `a_poll_at_the_cap_is_woken_by_an_ack`,
-  > `a_waiting_poll_is_woken_by_a_publish`.
+  > `a_waiting_raft_poll_is_woken_by_a_commit`.
 
   The rules are fixed. A group's position on a shard is durable, monotonic, and
-  survives a restart. Above that position the broker tracks what has been handed
+  survives a restart, except on an in-memory stream, whose group state goes
+  with the stream's records. Above that position the broker tracks what has been handed
   out: a record claimed by one consumer is not handed to another while the claim
   stands, a claim that lapses makes the record owed again, and the cursor moves
   only over a contiguous run of acknowledgements and never past a gap, which would
@@ -857,12 +859,11 @@ Stated because a guarantee without its failure model is a slogan.
   own Raft log (`crates/server/felix-broker/src/queue/raft.rs`), so the member
   elected next resumes each group where it had reached,
   lists what it had abandoned, and serves an operator's redrive. A redrive is
-  itself recorded in the dead-letter log before it is acknowledged, so a record
-  redriven before a failover is still owed after it, until a consumer finishes
-  it.
+  itself an entry in that log, answered once it applied, so a record redriven
+  before a failover is still owed after it, until a consumer finishes it.
 
-  > `a_redriven_record_is_still_owed_after_a_restart` and
-  > `a_finished_redrive_is_not_redelivered_after_a_restart` in
+  > `keep_redriven_a_redriven_record_stays_owed_until_finished` and
+  > `a_redriven_ack_above_the_tables_cursor_survives_a_change_of_leader` in
   > `crates/server/felix-broker`.
 
   > `crates/testing/felix-cluster/tests/queues/consumer_groups.rs`, including

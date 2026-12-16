@@ -13,6 +13,7 @@ use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
 use crate::auth::idp_registry::{ClaimMappings, IdpIssuerConfig};
 use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{Narrowing, RefreshToken};
+use crate::model::RaftGroupRecord;
 use crate::model::{
     Cache, CacheChange, CacheChangeOp, CacheKey, CachePatchRequest, ConsistencyLevel,
     DeliveryGuarantee, MoveReason, Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey,
@@ -207,61 +208,65 @@ fn assignment() -> ShardAssignment {
             sealer_copy: Some(s("0123456789abcdef0123456789abcdef")),
             report: Some(seal_report()),
         }),
-        raft_copy_ids: any_map(1),
-        raft_target_counter: 4,
-        raft_target: Some(crate::model::RaftTarget {
-            counter: 1,
-            members: any_map(1),
-        }),
-        raft_floor: Some(crate::model::RaftFloor {
-            incarnation: 1,
-            offset_floor: 1,
-            epoch: 1,
-            index: 1,
-            term: 1,
-        }),
-        raft_formed: Some(crate::model::RaftFormed {
-            incarnation: 1,
-            epoch: 1,
-        }),
-        raft_voters: Some(crate::model::RaftVoters {
-            incarnation: 1,
-            epoch: 1,
-            index: 1,
-            members: any_map(1),
-        }),
-        raft_ordered: Some(crate::model::RaftOrdered {
-            incarnation: 1,
-            epoch: 1,
-            targets: vec![crate::model::RaftTarget {
+        raft: RaftGroupRecord::default()
+            .with_copy_ids(any_map(1))
+            .with_target_counter(4)
+            .with_target(Some(crate::model::RaftTarget {
                 counter: 1,
                 members: any_map(1),
-            }],
-            lost: true,
-        }),
-        raft_seed: Some(crate::model::RaftSeed {
-            incarnation: 1,
-            epoch: 1,
-            members: any_map(1),
-            starts: any_map(wire_start()),
-        }),
-        raft_bases: Some(crate::model::RaftBases {
-            incarnation: 1,
-            bases: vec![crate::model::RaftEpochBase {
-                base_last: Some(crate::model::RaftLogId {
-                    index: 1,
-                    epoch: 1,
-                    term: 1,
-                }),
-                first_index: 1,
-            }],
-        }),
-        raft_leader: Some(crate::model::RaftLeader {
-            incarnation: 1,
-            epoch: 1,
-            term: 1,
-            node: s("leader"),
-        }),
+            }))
+            .with_floor(Some(crate::model::RaftFloor {
+                incarnation: 1,
+                offset_floor: 1,
+                epoch: 1,
+                index: 1,
+                term: 1,
+                next_offset: Some(1),
+            }))
+            .with_formed(Some(crate::model::RaftFormed {
+                incarnation: 1,
+                epoch: 1,
+            }))
+            .with_voters(Some(crate::model::RaftVoters {
+                incarnation: 1,
+                epoch: 1,
+                index: 1,
+                members: any_map(1),
+            }))
+            .with_ordered(Some(crate::model::RaftOrdered {
+                incarnation: 1,
+                epoch: 1,
+                targets: vec![crate::model::RaftTarget {
+                    counter: 1,
+                    members: any_map(1),
+                }],
+                lost: true,
+            }))
+            .with_seed(Some(crate::model::RaftSeed {
+                incarnation: 1,
+                epoch: 1,
+                members: any_map(1),
+                starts: any_map(wire_start()),
+            }))
+            .with_bases(Some(crate::model::RaftBases {
+                incarnation: 1,
+                bases: vec![crate::model::RaftEpochBase {
+                    base_last: Some(crate::model::RaftLogId {
+                        index: 1,
+                        epoch: 1,
+                        term: 1,
+                    }),
+                    first_index: 1,
+                    first_offset: Some(1),
+                    lost_end: Some(1),
+                }],
+            }))
+            .with_leader(Some(crate::model::RaftLeader {
+                incarnation: 1,
+                epoch: 1,
+                term: 1,
+                node: s("leader"),
+            })),
     }
 }
 
@@ -706,6 +711,8 @@ fn commands() -> Vec<MetaCommand> {
                         term: 1,
                     }),
                     first_index: 2,
+                    first_offset: Some(1),
+                    lost_end: Some(1),
                 },
                 voters: any_map(1),
                 dead: BTreeSet::from([s("b")]),
@@ -726,6 +733,8 @@ fn commands() -> Vec<MetaCommand> {
                         term: 1,
                     }),
                     first_index: 2,
+                    first_offset: Some(1),
+                    lost_end: Some(1),
                 },
                 voters: any_map(1),
                 dead: BTreeSet::from([s("b")]),
@@ -747,6 +756,7 @@ fn commands() -> Vec<MetaCommand> {
                 leader: s("b"),
                 planned_at_millis: 1,
                 offset_gap: 1,
+                offsets: false,
             },
         },
         MetaCommand::RecordRaftFloors {
@@ -758,10 +768,12 @@ fn commands() -> Vec<MetaCommand> {
                 index: 1,
                 term: 1,
                 voters: Some(any_map(1)),
+                next_offset: Some(1),
             }],
             mark_formed: true,
             vouched_voters: true,
             note_leader: true,
+            native_floor: true,
         },
         MetaCommand::SealShard {
             key: shard_key(),

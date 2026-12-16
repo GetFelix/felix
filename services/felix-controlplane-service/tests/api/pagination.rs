@@ -10,8 +10,8 @@ use felix_controlplane_service::auth::rbac::policy_store::PolicyRule;
 use felix_controlplane_service::model::{
     ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, Stream, StreamKind, Tenant,
 };
-use felix_controlplane_service::store::memory::InMemoryStore;
-use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::MetadataStore;
+use felix_controlplane_service::store::StoreConfig;
 use tower::ServiceExt;
 
 use crate::common::{Credentials, read_json, request_as, seed_credentials};
@@ -20,13 +20,13 @@ const STREAMS: [&str; 5] = ["s1", "s2", "s3", "s4", "s5"];
 
 struct Harness {
     app: axum::routing::RouterIntoService<Body, ()>,
-    store: Arc<InMemoryStore>,
+    store: Arc<MetadataStore>,
     credentials: Credentials,
 }
 
 /// Tenant `t1` with namespace `payments` holding streams `s1`..`s5`.
 async fn harness() -> Harness {
-    let store = Arc::new(InMemoryStore::new(StoreConfig {
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
         changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
         change_retention_max_rows: Some(
             felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,
@@ -84,8 +84,7 @@ async fn harness() -> Harness {
             tiered_storage: false,
             bridges: false,
         },
-        store: Arc::clone(&store)
-            as Arc<dyn felix_controlplane_service::store::ControlPlaneAuthStore + Send + Sync>,
+        store: Arc::clone(&store) as Arc<felix_controlplane_service::store::MetadataStore>,
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),

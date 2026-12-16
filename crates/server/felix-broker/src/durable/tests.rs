@@ -242,82 +242,6 @@ async fn the_event_end_steps_back_over_membership_and_counter_records() {
     assert_eq!(log.event_end(0, 7).await.expect("end"), 5);
 }
 
-/// `marks` as v9 records, each with its payload.
-async fn append_v9_marked(log: &StreamLog, marks: &[(RecordMark, &'static str)]) {
-    let records: Vec<AppendRecord> = marks
-        .iter()
-        .map(|(mark, payload)| AppendRecord {
-            payload: Bytes::from(*payload),
-            timestamp_micros: 1,
-            mark: *mark,
-            publisher: None,
-            headers: None,
-        })
-        .collect();
-    log.append_at_generation_for_tests(&records, 1)
-        .await
-        .expect("v9 append");
-}
-
-fn cond(position: u32, len: u32) -> RecordMark {
-    RecordMark::CondPiece(felix_storage::log::CondPiece { position, len })
-}
-
-/// **A read never returns part of a conditional batch.** A batch cut by a
-/// blank where its last piece belonged is skipped like the blank, wherever
-/// the read starts; a whole batch reads back whole; a batch the log ends
-/// inside is undecided and not returned. The event end steps back over the
-/// cut and the undecided pieces, so a reader waiting on them does not wait
-/// for records that never come.
-#[tokio::test]
-async fn a_read_skips_a_cut_conditional_batch_and_stops_before_an_undecided_one() {
-    let dir = tempdir().expect("dir");
-    let storage = DurableStorage::open(dir.path(), config()).expect("open");
-    let log = storage
-        .open_stream("t1", "default", "orders", 0)
-        .expect("stream");
-    append_v9_marked(
-        &log,
-        &[
-            (RecordMark::None, "a"),
-            (cond(0, 3), "c0"),
-            (cond(1, 3), "c1"),
-            (RecordMark::GenerationStart, "blank"),
-            (cond(0, 2), "w0"),
-            (cond(1, 2), "w1"),
-            (RecordMark::None, "b"),
-        ],
-    )
-    .await;
-    let seen = |records: Vec<LogRecord>| -> Vec<Offset> {
-        records.into_iter().map(|r| r.offset).collect()
-    };
-    assert_eq!(
-        seen(log.read_from(0, usize::MAX).await.expect("read")),
-        [0, 4, 5, 6]
-    );
-    for start in 1..=4 {
-        assert_eq!(
-            seen(log.read_from(start, 1).await.expect("read")),
-            [4, 5],
-            "from {start}: the whole batch, not the cut one"
-        );
-    }
-    assert_eq!(log.event_end(0, 4).await.expect("end"), 1, "past the cut");
-    assert_eq!(log.event_end(0, 7).await.expect("end"), 7);
-
-    // A batch the log ends inside.
-    append_v9_marked(&log, &[(cond(0, 3), "u0"), (cond(1, 3), "u1")]).await;
-    assert_eq!(
-        seen(log.read_from(0, usize::MAX).await.expect("read")),
-        [0, 4, 5, 6]
-    );
-    assert!(log.read_from(7, usize::MAX).await.expect("read").is_empty());
-    let page = log.read_log_from(6, usize::MAX).await.expect("read");
-    assert_eq!(page.next, 7, "the page stops at the undecided batch");
-    assert_eq!(log.event_end(0, 9).await.expect("end"), 7);
-}
-
 /// **A shard opened at a base begins there, and an existing shard keeps the
 /// base of its own first segment**: a replica receiving a shard trimmed
 /// everywhere starts where the surviving records do, and asking again with
@@ -348,7 +272,7 @@ async fn a_shard_opened_at_a_base_begins_there_and_keeps_it() {
 }
 
 #[cfg(feature = "raft")]
-mod frames {
+pub(crate) mod frames {
     use felix_storage::raft_log::frame_log::FrameLogConfig;
     use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 
@@ -389,6 +313,84 @@ mod frames {
             .await
             .expect("append");
         StreamLog::from_frames(frames)
+    }
+
+    /// [`filled`]'s records, re-formed: the base ends at offset 3, and the
+    /// epoch from index 20 starts at offset 20 with one record, `c`.
+    pub(crate) async fn reformed(dir: &std::path::Path) -> StreamLog {
+        reformed_losing(dir, None).await
+    }
+
+    /// [`reformed`], with the re-form recording that offsets from the base's
+    /// end up to `lost_end` were committed and lost.
+    pub(crate) async fn reformed_losing(dir: &std::path::Path, lost_end: Option<u64>) -> StreamLog {
+        let frames = store(dir);
+        let records = vec![
+            record("a", RecordMark::None),
+            record("gen", RecordMark::GenerationStart),
+            record("b", RecordMark::None),
+        ];
+        frames
+            .append_for_tests(felix_storage::log::Index::ZERO, records, 1)
+            .await
+            .expect("append");
+        frames.close().await.expect("close");
+        drop(frames);
+        let base_last = felix_storage::log::Index::new(2);
+        let first = felix_storage::log::Index::new(20);
+        FrameStore::re_form_lost_for_tests(dir, base_last, 3, first, None, lost_end)
+            .expect("re-form");
+        let frames = store(dir);
+        frames.open_epoch_for_tests(first).await.expect("epoch");
+        frames
+            .append_for_tests(first, vec![record("c", RecordMark::None)], 2)
+            .await
+            .expect("append");
+        StreamLog::from_frames(frames)
+    }
+
+    /// **A run over a re-form's gap is skipped by the re-form; any other run
+    /// is a removal.** A reader is told which, so it can tell the broker's
+    /// own records and retention from offsets a re-form passed over.
+    #[tokio::test]
+    async fn a_run_over_a_reform_gap_is_skipped_by_the_reform() {
+        let dir = tempdir().expect("dir");
+        let log = reformed(dir.path()).await;
+        let seen: Vec<_> = log
+            .read_from(0, 1 << 20)
+            .await
+            .expect("read")
+            .iter()
+            .map(|r| r.offset)
+            .collect();
+        assert_eq!(seen, [0, 2, 20]);
+        assert_eq!(
+            log.skip_reason(3..20),
+            felix_wire::SkipReason::SkippedByReform
+        );
+        assert_eq!(
+            log.skip_reason(1..20),
+            felix_wire::SkipReason::SkippedByReform
+        );
+        assert_eq!(log.skip_reason(1..2), felix_wire::SkipReason::Removed);
+        assert_eq!(log.skip_reason(20..20), felix_wire::SkipReason::Removed);
+    }
+
+    /// **Offsets a re-form lost are reported lost**, the rest of its jump
+    /// skipped. The control plane saw offsets 3 to 9 committed, and the base
+    /// ends at 3: a reader passing over any of them is told acknowledged
+    /// records are gone, not only that a re-form moved past them.
+    #[tokio::test]
+    async fn a_run_over_a_reform_loss_is_lost_in_reform() {
+        let dir = tempdir().expect("dir");
+        let log = reformed_losing(dir.path(), Some(10)).await;
+        assert_eq!(log.skip_reason(3..20), felix_wire::SkipReason::LostInReform);
+        assert_eq!(log.skip_reason(9..10), felix_wire::SkipReason::LostInReform);
+        assert_eq!(
+            log.skip_reason(10..20),
+            felix_wire::SkipReason::SkippedByReform
+        );
+        assert_eq!(log.skip_reason(1..2), felix_wire::SkipReason::Removed);
     }
 
     #[tokio::test]

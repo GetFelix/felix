@@ -25,9 +25,14 @@
 //! appends from then on, so an index is never taken twice, and it keeps
 //! the committed and applied marks openraft reads when it starts, so an
 //! openraft started over the log carries on at the next index.
+//! A cache shard's writes and a stream shard's consumer-group writes are the
+//! exception: they are applied to the group's state and never appended,
+//! since nothing reads them back (`cache.rs`, `groups.rs`).
 //! The design is in `docs/memory-groups-design.md`.
 
 mod alone;
+mod cache;
+mod groups;
 mod machine;
 
 use felix_storage::log::Index;
@@ -42,12 +47,13 @@ use felix_storage::raft_log::memory::MemLog;
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::entry::RaftPayload;
 use openraft::storage::RaftLogStorage;
-use openraft::type_config::alias::PayloadOf;
-use openraft::{Config, Raft, ServerState, SnapshotPolicy};
+use openraft::type_config::alias::{PayloadOf, WatchReceiverOf};
+use openraft::{Config, Raft, RaftMetrics, ServerState, SnapshotPolicy};
 
-use super::propose::Record;
+use super::propose::{Clock, Record};
 use super::runtime::OpenError;
 use super::types::{Command, GroupId, MemberId, ShardTypes};
+use crate::ShardKind;
 use crate::engine::CommitError;
 use alone::{NoPeers, OneVoterLog};
 use machine::MemoryMachine;
@@ -87,6 +93,9 @@ pub(crate) struct MemoryGroup {
     /// write must carry. Never the Raft term.
     generation: AtomicU64,
     raft: Raft<ShardTypes, MemoryMachine>,
+    /// openraft's metrics, kept rather than cloned from `raft` at each
+    /// admission: a clone and its drop are atomics every writer shares.
+    metrics: WatchReceiverOf<ShardTypes, RaftMetrics<ShardTypes>>,
     /// Held for direct writes once the group is open.
     log: MemLog<ShardTypes>,
     #[cfg(test)]
@@ -100,6 +109,10 @@ pub(crate) struct MemoryGroup {
     /// Held by an ordered write from before its append until its fanout is
     /// done, so subscribers see the group's writes in log order.
     order: Arc<tokio::sync::Mutex<()>>,
+    /// A cache shard's state. `None` for a stream shard.
+    cache: Option<cache::MemoryCache>,
+    /// A stream shard's consumer groups. `None` for a cache shard.
+    groups: Option<super::machine::Groups>,
 }
 
 /// An ordered write that is in the group's log: committed and applied.
@@ -136,13 +149,15 @@ impl std::fmt::Debug for MemoryWrite {
 
 impl MemoryGroup {
     /// Form the group from `member` alone and wait until it leads. `keep`
-    /// bounds the applied entries its log holds.
+    /// bounds the applied entries its log holds. A cache shard's group
+    /// stamps its writes by `clock`.
     pub(crate) async fn open(
         id: GroupId,
         member: MemberId,
         generation: u64,
         keep: NonZeroUsize,
         lease: Arc<dyn BrokerLease>,
+        clock: Clock,
     ) -> Result<Self, OpenError> {
         let log = MemLog::new(keep);
         let machine = MemoryMachine::new(log.clone());
@@ -170,9 +185,12 @@ impl MemoryGroup {
             let _ = raft.shutdown().await;
             return Err(OpenError::Raft(err));
         }
+        let cache = (id.shard.kind == ShardKind::Cache).then(|| cache::MemoryCache::new(clock));
+        let groups = (id.shard.kind == ShardKind::Stream).then(super::machine::Groups::default);
         Ok(Self {
             id,
             generation: AtomicU64::new(generation),
+            metrics: raft.metrics(),
             raft,
             log,
             #[cfg(test)]
@@ -182,6 +200,8 @@ impl MemoryGroup {
             lease,
             stopped: AtomicBool::new(false),
             order: Arc::default(),
+            cache,
+            groups,
         })
     }
 
@@ -213,23 +233,31 @@ impl MemoryGroup {
     /// is once they are in the log. `generation` is the one the caller was
     /// routed at; zero takes any. Returns the batch's last entry.
     ///
+    /// The log keeps only its newest entries, so only the records it keeps
+    /// are taken from `records`; a lazy iterator builds no others.
+    ///
     /// The batch is appended on the caller's task, without openraft, at
     /// consecutive indexes in one step, so concurrent batches never
     /// interleave or share an index. Once appended it is committed and
     /// applied; it is acknowledged only if the lease still holds and the
     /// group has not begun to close.
-    pub(crate) async fn write(
+    pub(crate) async fn write<R>(
         &self,
         generation: u64,
-        records: Vec<Record>,
-    ) -> Result<LogPoint, CommitError> {
-        if records.is_empty() {
+        records: R,
+    ) -> Result<LogPoint, CommitError>
+    where
+        R: IntoIterator<Item = Record>,
+        R::IntoIter: ExactSizeIterator + DoubleEndedIterator,
+    {
+        let records = records.into_iter();
+        if records.len() == 0 {
             return Err(not_appended("it held no record"));
         }
         self.admit(generation)?;
         let written = self
             .log
-            .append_direct(records.into_iter().map(payload))
+            .append_direct(records.map(payload))
             .map_err(|_| not_appended("the memory group's log is not held for its writes"))?;
         self.answer()?;
         Ok(LogPoint {
@@ -242,12 +270,17 @@ impl MemoryGroup {
     /// append until the returned [`MemoryWrite`] drops, and without the
     /// answer check: the caller fans the write out under the order, then asks
     /// [`MemoryWrite::answer`] right before it acknowledges.
-    pub(crate) async fn write_in_order(
+    pub(crate) async fn write_in_order<R>(
         self: Arc<Self>,
         generation: u64,
-        records: Vec<Record>,
-    ) -> Result<MemoryWrite, CommitError> {
-        if records.is_empty() {
+        records: R,
+    ) -> Result<MemoryWrite, CommitError>
+    where
+        R: IntoIterator<Item = Record>,
+        R::IntoIter: ExactSizeIterator + DoubleEndedIterator,
+    {
+        let records = records.into_iter();
+        if records.len() == 0 {
             return Err(not_appended("it held no record"));
         }
         // Taken before the admission check, so a close that begins while
@@ -256,7 +289,7 @@ impl MemoryGroup {
         self.admit(generation)?;
         let written = self
             .log
-            .append_direct(records.into_iter().map(payload))
+            .append_direct(records.map(payload))
             .map_err(|_| not_appended("the memory group's log is not held for its writes"))?;
         Ok(MemoryWrite {
             point: LogPoint {
@@ -278,6 +311,9 @@ impl MemoryGroup {
     /// its answer.
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(cache) = &self.cache {
+            cache.stop();
+        }
     }
 
     /// [`Self::stop`], then stop openraft.
@@ -370,8 +406,7 @@ impl MemoryGroup {
     }
 
     fn leads(&self) -> bool {
-        let metrics = self.raft.metrics();
-        let metrics = metrics.borrow_watched();
+        let metrics = self.metrics.borrow_watched();
         metrics.state == ServerState::Leader && metrics.running_state.is_ok()
     }
 }
@@ -443,6 +478,7 @@ pub(super) fn payload(record: Record) -> PayloadOf<ShardTypes> {
 pub(super) fn command(record: Record) -> Command {
     Command {
         offset_rule: false,
+        packed: 0,
         timestamp_micros: record.timestamp_micros,
         payload: record.payload,
         producer: None,
@@ -453,7 +489,6 @@ pub(super) fn command(record: Record) -> Command {
         publisher: None,
         headers: record.headers.map(Box::new),
         written: None,
-        cond: None,
     }
 }
 

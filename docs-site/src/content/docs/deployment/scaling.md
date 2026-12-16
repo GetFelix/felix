@@ -231,14 +231,6 @@ Metrics on the control plane:
 | `felix_placement_writes_fenced_total` | passes and operator requests stopped because another placement write landed after they read the store, which is how the move limits hold across control-plane instances |
 | `felix_placement_lease_held` | 1 on the control-plane instance running placement's timed passes |
 
-Metrics on any broker a publish reaches during the switch-over:
-
-| Metric | Meaning |
-| --- | --- |
-| `felix_broker_shard_move_held_total` | publishes held for the cut-over instead of refused |
-| `felix_broker_shard_move_hold_seconds` | histogram: how long each held publish waited |
-| `felix_broker_shard_move_hold_refused_total{reason}` | publishes refused as `moving`: `timed_out` after `FELIX_SHARD_MOVE_HOLD_MS`, or `full` past `FELIX_SHARD_MOVE_HOLD_MAX` |
-
 Every step is written only if the shard is still at the generation the pass
 planned from, so two control-plane instances running placement at once
 cannot undo each other's steps. A conflict is skipped and re-planned on the
@@ -261,12 +253,9 @@ copy joins as a learner and counts toward no majority until it votes, so a
 
 An in-memory shard has a gap while it changes owner, between its release and
 the successor taking over. A publish that arrives in that window, at the old
-owner or at any other broker, is **held**, before it is accepted, until the
-broker's routes show the new owner, and is then sent there. A publish is
-refused, as `shard_unavailable` with reason `moving`, only if the successor is
-not named within `FELIX_SHARD_MOVE_HOLD_MS` (2 s) or more than
-`FELIX_SHARD_MOVE_HOLD_MAX` publishes are already waiting; it was not written,
-and the client retries. The old owner ends its subscriptions once the writes
+owner or at any other broker, is refused as `shard_unavailable` with reason
+`moving`. It was not written, and the client retries; once the routes name the
+successor the retry goes there. The old owner ends its subscriptions once the writes
 it already admitted are answered, and each is told where to resume. Its last
 frame, `shard_moved`, names the broker taking the shard; a client too old to
 ask for it sees the stream close instead.

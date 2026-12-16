@@ -1,4 +1,5 @@
 //! Shard assignment behaviour every backend must satisfy.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use super::nodes::node;
@@ -7,7 +8,7 @@ use crate::model::{
     ShardAssignment, ShardKey, ShardKind, ShardState, Stream, StreamKey, StreamKind,
     StreamPatchRequest, Tenant,
 };
-use crate::store::{AssignmentWrite, ControlPlaneStore, StoreError};
+use crate::store::{AssignmentWrite, StoreError};
 
 pub(super) const TENANT: &str = "shard-t";
 pub(super) const NAMESPACE: &str = "shard-ns";
@@ -44,7 +45,7 @@ pub(crate) fn next_stream() {
 /// Runs `cases` on streams named apart from the rest of the suite, whose
 /// stream stays put when a case deletes the one it was on.
 pub(crate) async fn on_streams_of_its_own<F: std::future::Future>(
-    store: &dyn ControlPlaneStore,
+    store: &MetadataStore,
     cases: F,
 ) -> F::Output {
     STREAM_EPOCH
@@ -87,26 +88,17 @@ pub(crate) fn assignment(shard: u32, leader: &str) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     }
 }
 
 /// Build the tenant, namespace, stream, and two nodes every case needs.
-pub(crate) async fn seed(store: &dyn ControlPlaneStore) {
+pub(crate) async fn seed(store: &MetadataStore) {
     seed_with_replicas(store, 1).await;
 }
 
 /// [`seed`], with the stream at `replication_factor`.
-pub(crate) async fn seed_with_replicas(store: &dyn ControlPlaneStore, replication_factor: u32) {
+pub(crate) async fn seed_with_replicas(store: &MetadataStore, replication_factor: u32) {
     let _ = store
         .create_tenant(Tenant {
             tenant_id: TENANT.to_string(),
@@ -162,11 +154,11 @@ pub(crate) async fn seed_with_replicas(store: &dyn ControlPlaneStore, replicatio
 
 /// The placement token now, for a write whose fencing is not what the case is
 /// about.
-pub(crate) async fn token(store: &dyn ControlPlaneStore) -> u64 {
+pub(crate) async fn token(store: &MetadataStore) -> u64 {
     store.placement_token().await.expect("placement token")
 }
 
-pub(crate) async fn clear(store: &dyn ControlPlaneStore) {
+pub(crate) async fn clear(store: &MetadataStore) {
     // A switched shard is removed only with its stream.
     let switched: std::collections::HashSet<StreamKey> = store
         .list_shard_assignments()
@@ -199,8 +191,8 @@ pub(crate) async fn clear(store: &dyn ControlPlaneStore) {
     }
 }
 
-pub(crate) async fn run_shard_contract(store: Arc<dyn ControlPlaneStore>) {
-    let store: &dyn ControlPlaneStore = store.as_ref();
+pub(crate) async fn run_shard_contract(store: Arc<MetadataStore>) {
+    let store: &MetadataStore = store.as_ref();
     seed(store).await;
 
     an_assignment_is_readable(store).await;
@@ -271,23 +263,14 @@ fn cache_assignment(shard: u32, leader: &str) -> ShardAssignment {
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     }
 }
 
 /// The collision the kind exists to prevent. Without it these two writes are
 /// the same primary key, and the second silently takes the first's ownership --
 /// so a client would be routed to a broker holding the wrong log entirely.
-async fn a_cache_shard_and_a_stream_shard_of_the_same_name_coexist(store: &dyn ControlPlaneStore) {
+async fn a_cache_shard_and_a_stream_shard_of_the_same_name_coexist(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -312,7 +295,7 @@ async fn a_cache_shard_and_a_stream_shard_of_the_same_name_coexist(store: &dyn C
 /// The shard bound comes from whichever of the two the key names. Shard 3 is
 /// inside the stream and outside the cache, so resolving the bound against the
 /// wrong one would let this through.
-async fn a_cache_shard_is_bounded_by_the_cache_not_the_stream(store: &dyn ControlPlaneStore) {
+async fn a_cache_shard_is_bounded_by_the_cache_not_the_stream(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(SHARDS - 1, "broker-x"))
@@ -326,7 +309,7 @@ async fn a_cache_shard_is_bounded_by_the_cache_not_the_stream(store: &dyn Contro
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
 }
 
-async fn an_unknown_cache_is_rejected(store: &dyn ControlPlaneStore) {
+async fn an_unknown_cache_is_rejected(store: &MetadataStore) {
     clear(store).await;
     let mut orphan = cache_assignment(0, "broker-x");
     orphan.key.stream = "no-such-cache".to_string();
@@ -338,7 +321,7 @@ async fn an_unknown_cache_is_rejected(store: &dyn ControlPlaneStore) {
 }
 
 /// Cases needing an owned handle to share across tasks.
-pub(crate) async fn run_shard_concurrency_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_shard_concurrency_contract(store: Arc<MetadataStore>) {
     seed(store.as_ref()).await;
     concurrent_writes_to_one_shard_serialise(Arc::clone(&store)).await;
     concurrent_conditional_writes_have_one_winner(store).await;
@@ -348,7 +331,7 @@ pub(crate) async fn run_shard_concurrency_contract(store: Arc<dyn ControlPlaneSt
 /// the incarnation of the stream it ended up attached to, or is gone with the
 /// deleted one: never the old incarnation on an assignment of the new stream.
 pub(crate) async fn an_assignment_racing_a_recreate_names_the_stream_it_landed_on(
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<MetadataStore>,
 ) {
     const RACED: &str = "raced";
     let stream = |incarnation| Stream {
@@ -401,16 +384,7 @@ pub(crate) async fn an_assignment_racing_a_recreate_names_the_stream_it_landed_o
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     store.create_stream(stream(1)).await.expect("create");
     for round in 0..50u64 {
@@ -457,7 +431,7 @@ pub(crate) async fn an_assignment_racing_a_recreate_names_the_stream_it_landed_o
 ///
 /// `rounds` is per backend: the window is narrow, so an in-process store
 /// needs thousands to hit it, and a replicated one pays a commit per write.
-pub(crate) async fn run_node_delete_race_contract(store: Arc<dyn ControlPlaneStore>, rounds: u16) {
+pub(crate) async fn run_node_delete_race_contract(store: Arc<MetadataStore>, rounds: u16) {
     seed(store.as_ref()).await;
     for round in 0..rounds {
         clear(store.as_ref()).await;
@@ -504,7 +478,7 @@ pub(crate) async fn run_node_delete_race_contract(store: Arc<dyn ControlPlaneSto
 
 /// Placement instances racing on one shard, each writing against the
 /// generation it read: exactly one lands, whether the shard existed or not.
-async fn concurrent_conditional_writes_have_one_winner(store: Arc<dyn ControlPlaneStore>) {
+async fn concurrent_conditional_writes_have_one_winner(store: Arc<MetadataStore>) {
     const WRITERS: u64 = 8;
 
     clear(store.as_ref()).await;
@@ -543,7 +517,7 @@ async fn concurrent_conditional_writes_have_one_winner(store: Arc<dyn ControlPla
 /// land in, the shard must end with one assignment, and the generation must
 /// count every write rather than two writers both reading generation 0 and both
 /// storing 1 -- which is how a broker gets told its current view is stale.
-async fn concurrent_writes_to_one_shard_serialise(store: Arc<dyn ControlPlaneStore>) {
+async fn concurrent_writes_to_one_shard_serialise(store: Arc<MetadataStore>) {
     const WRITERS: u64 = 8;
 
     clear(store.as_ref()).await;
@@ -594,7 +568,7 @@ async fn concurrent_writes_to_one_shard_serialise(store: Arc<dyn ControlPlaneSto
     );
 }
 
-async fn an_assignment_is_readable(store: &dyn ControlPlaneStore) {
+async fn an_assignment_is_readable(store: &MetadataStore) {
     clear(store).await;
     let stored = store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -614,7 +588,7 @@ async fn an_assignment_is_readable(store: &dyn ControlPlaneStore) {
 
 /// A broker reports against the generation it read. If a caller could choose
 /// one, a stale report could be made to look current.
-async fn the_store_owns_the_generation(store: &dyn ControlPlaneStore) {
+async fn the_store_owns_the_generation(store: &MetadataStore) {
     clear(store).await;
     let first = store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -635,7 +609,7 @@ async fn the_store_owns_the_generation(store: &dyn ControlPlaneStore) {
 
 /// The invariant placement depends on: writing a shard replaces its assignment
 /// rather than adding a second one.
-async fn one_assignment_per_shard(store: &dyn ControlPlaneStore) {
+async fn one_assignment_per_shard(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(1, "broker-x"))
@@ -650,7 +624,7 @@ async fn one_assignment_per_shard(store: &dyn ControlPlaneStore) {
     assert_eq!(all[0].leader, "broker-y");
 }
 
-async fn a_shard_outside_the_stream_is_rejected(store: &dyn ControlPlaneStore) {
+async fn a_shard_outside_the_stream_is_rejected(store: &MetadataStore) {
     clear(store).await;
     let err = store
         .put_shard_assignment(assignment(SHARDS, "broker-x"))
@@ -666,7 +640,7 @@ async fn a_shard_outside_the_stream_is_rejected(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn an_unknown_stream_is_rejected(store: &dyn ControlPlaneStore) {
+async fn an_unknown_stream_is_rejected(store: &MetadataStore) {
     clear(store).await;
     let mut orphan = assignment(0, "broker-x");
     orphan.key.stream = "no-such-stream".to_string();
@@ -679,7 +653,7 @@ async fn an_unknown_stream_is_rejected(store: &dyn ControlPlaneStore) {
 
 /// Checked in the store rather than by a foreign key, because the node
 /// reference deliberately has none.
-async fn an_unknown_node_is_rejected(store: &dyn ControlPlaneStore) {
+async fn an_unknown_node_is_rejected(store: &MetadataStore) {
     clear(store).await;
     let err = store
         .put_shard_assignment(assignment(0, "broker-ghost"))
@@ -696,7 +670,7 @@ async fn an_unknown_node_is_rejected(store: &dyn ControlPlaneStore) {
     assert!(matches!(err, StoreError::NotFound(_)), "got {err:?}");
 }
 
-async fn an_unsupported_state_transition_is_rejected(store: &dyn ControlPlaneStore) {
+async fn an_unsupported_state_transition_is_rejected(store: &MetadataStore) {
     clear(store).await;
     let first = store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -725,7 +699,7 @@ async fn an_unsupported_state_transition_is_rejected(store: &dyn ControlPlaneSto
 /// The steps of a planned move, as the store must carry them: the successor
 /// survives a round trip, a drain at any serving state is accepted, and the
 /// cut-over is a fresh `Assigning` naming the successor.
-async fn a_move_in_progress_is_persisted(store: &dyn ControlPlaneStore) {
+async fn a_move_in_progress_is_persisted(store: &MetadataStore) {
     clear(store).await;
     let first = store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -765,7 +739,7 @@ async fn a_move_in_progress_is_persisted(store: &dyn ControlPlaneStore) {
 
 /// A follower being copied in, and when the move started, survive a round
 /// trip; a joining follower must be one of the replicas.
-async fn a_replacement_in_progress_is_persisted(store: &dyn ControlPlaneStore) {
+async fn a_replacement_in_progress_is_persisted(store: &MetadataStore) {
     clear(store).await;
     let mut replacing = assignment(0, "broker-x");
     replacing.replicas = vec!["broker-y".to_string()];
@@ -796,7 +770,7 @@ async fn a_replacement_in_progress_is_persisted(store: &dyn ControlPlaneStore) {
 }
 
 /// Why a move started survives a round trip, and clearing it does too.
-async fn why_a_move_started_is_persisted(store: &dyn ControlPlaneStore) {
+async fn why_a_move_started_is_persisted(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -827,7 +801,7 @@ async fn why_a_move_started_is_persisted(store: &dyn ControlPlaneStore) {
 
 /// The members' registered identities are read back with the assignment, and
 /// the next write that carries none leaves none behind.
-async fn member_storage_ids_are_persisted_until_the_next_write(store: &dyn ControlPlaneStore) {
+async fn member_storage_ids_are_persisted_until_the_next_write(store: &MetadataStore) {
     clear(store).await;
     let ids: std::collections::BTreeMap<String, String> = [
         ("broker-x".to_string(), "a".repeat(32)),
@@ -855,7 +829,7 @@ async fn member_storage_ids_are_persisted_until_the_next_write(store: &dyn Contr
 
 /// The members held as learners are read back with the assignment, and the
 /// next write that carries none leaves none behind.
-async fn learners_are_persisted_until_the_next_write(store: &dyn ControlPlaneStore) {
+async fn learners_are_persisted_until_the_next_write(store: &MetadataStore) {
     clear(store).await;
     let learners: std::collections::BTreeSet<String> = ["broker-y".to_string()].into();
     let mut placed = assignment(0, "broker-x");
@@ -882,7 +856,7 @@ async fn learners_are_persisted_until_the_next_write(store: &dyn ControlPlaneSto
 /// set, and keeps a broker a later write removed: the trace of the model's
 /// `FelixRaftReformStaleMembershipTwoMovesForgotten.cfg`. A caller's own
 /// record is ignored, and a shard assigned again starts a new one.
-async fn every_broker_placed_in_the_epoch_stays_on_the_record(store: &dyn ControlPlaneStore) {
+async fn every_broker_placed_in_the_epoch_stays_on_the_record(store: &MetadataStore) {
     clear(store).await;
     for (id, port) in [("broker-z", 7502), ("broker-w", 7503)] {
         store.register_node(node(id, port)).await.expect("register");
@@ -949,7 +923,7 @@ async fn every_broker_placed_in_the_epoch_stays_on_the_record(store: &dyn Contro
 
 /// The identities a promotion's assignment names are read back with it, and
 /// the next write that carries none leaves none behind.
-async fn fence_storage_ids_are_persisted_until_the_next_write(store: &dyn ControlPlaneStore) {
+async fn fence_storage_ids_are_persisted_until_the_next_write(store: &MetadataStore) {
     clear(store).await;
     let ids: std::collections::BTreeMap<String, String> =
         [("broker-y".to_string(), "b".repeat(32))].into();
@@ -976,7 +950,7 @@ async fn fence_storage_ids_are_persisted_until_the_next_write(store: &dyn Contro
 /// snapshot and the change feed too, and the next write that carries none
 /// leaves none behind. One naming an unknown node, or the set it would
 /// replace, is refused.
-async fn a_pending_set_is_persisted_until_the_next_write(store: &dyn ControlPlaneStore) {
+async fn a_pending_set_is_persisted_until_the_next_write(store: &MetadataStore) {
     clear(store).await;
     let current = store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -1075,7 +1049,7 @@ async fn a_pending_set_is_persisted_until_the_next_write(store: &dyn ControlPlan
 
 /// Moves start unpaused, and pausing and resuming are read back by the next
 /// reader, repeated or not.
-async fn pausing_moves_is_persisted(store: &dyn ControlPlaneStore) {
+async fn pausing_moves_is_persisted(store: &MetadataStore) {
     assert!(
         !store.moves_paused().await.expect("read"),
         "starts unpaused"
@@ -1091,9 +1065,7 @@ async fn pausing_moves_is_persisted(store: &dyn ControlPlaneStore) {
 /// A placement write with a floor lands on it when it is above the next
 /// generation, and on the next one otherwise; a floor past the election
 /// window is refused, writing nothing (#1951).
-async fn a_write_at_least_a_generation_lands_there_within_the_window(
-    store: &dyn ControlPlaneStore,
-) {
+async fn a_write_at_least_a_generation_lands_there_within_the_window(store: &MetadataStore) {
     clear(store).await;
     let write = |expected: Option<u64>, at_least: u64| async move {
         store
@@ -1140,7 +1112,7 @@ async fn a_write_at_least_a_generation_lands_there_within_the_window(
 /// take that assignment's set as the one right before it (#2024). The store
 /// decides it: a value the caller passes, or one copied forward from the
 /// assignment being replaced, is not kept.
-async fn a_write_past_the_next_generation_names_the_one_it_replaced(store: &dyn ControlPlaneStore) {
+async fn a_write_past_the_next_generation_names_the_one_it_replaced(store: &MetadataStore) {
     clear(store).await;
     let write = |expected: Option<u64>, at_least: u64, previous: Option<u64>| async move {
         store
@@ -1211,7 +1183,7 @@ async fn a_write_past_the_next_generation_names_the_one_it_replaced(store: &dyn 
 /// snapshot can carry the set a reseeded broker's fence leaves (#2024). A
 /// shard with one write lists nothing, and neither does one whose change
 /// before was an unassignment.
-async fn the_assignment_before_the_current_one_is_listed(store: &dyn ControlPlaneStore) {
+async fn the_assignment_before_the_current_one_is_listed(store: &MetadataStore) {
     clear(store).await;
     let previous = || async {
         store
@@ -1253,7 +1225,7 @@ async fn the_assignment_before_the_current_one_is_listed(store: &dyn ControlPlan
 /// A conditional write lands only over the generation it names, or where
 /// there is no assignment when it names none; anything else writes nothing
 /// and publishes nothing.
-async fn a_conditional_write_lands_only_at_the_expected_generation(store: &dyn ControlPlaneStore) {
+async fn a_conditional_write_lands_only_at_the_expected_generation(store: &MetadataStore) {
     clear(store).await;
 
     let first = store
@@ -1346,7 +1318,7 @@ async fn a_conditional_write_lands_only_at_the_expected_generation(store: &dyn C
 /// fence from the same read, one fences and then cuts over, and the other's
 /// fence arrives last. Unconditionally it would hand the shard back to the
 /// old leader after the new one may have acknowledged writes.
-async fn a_fence_planned_before_a_cut_over_is_refused_after_it(store: &dyn ControlPlaneStore) {
+async fn a_fence_planned_before_a_cut_over_is_refused_after_it(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -1399,7 +1371,7 @@ async fn a_fence_planned_before_a_cut_over_is_refused_after_it(store: &dyn Contr
 /// `Quorum` stream lowered to `Leader` serves on its lease while the pass
 /// promotes on its followers' word (#1253), and one raised to `Quorum` acks
 /// by a majority the pass may not keep. Other changes leave the token alone.
-async fn a_consistency_change_fences_placement(store: &dyn ControlPlaneStore) {
+async fn a_consistency_change_fences_placement(store: &MetadataStore) {
     clear(store).await;
     let read = store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -1460,7 +1432,7 @@ async fn a_consistency_change_fences_placement(store: &dyn ControlPlaneStore) {
 }
 
 /// The question placement asks when a node fails or is drained.
-async fn assignments_can_be_listed_by_leader(store: &dyn ControlPlaneStore) {
+async fn assignments_can_be_listed_by_leader(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -1492,7 +1464,7 @@ async fn assignments_can_be_listed_by_leader(store: &dyn ControlPlaneStore) {
     );
 }
 
-async fn missing_assignments_report_not_found(store: &dyn ControlPlaneStore) {
+async fn missing_assignments_report_not_found(store: &MetadataStore) {
     clear(store).await;
     assert!(matches!(
         store.get_shard_assignment(&key(3)).await.expect_err("get"),
@@ -1507,7 +1479,7 @@ async fn missing_assignments_report_not_found(store: &dyn ControlPlaneStore) {
     ));
 }
 
-async fn deleting_leaves_the_shard_unowned(store: &dyn ControlPlaneStore) {
+async fn deleting_leaves_the_shard_unowned(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -1539,7 +1511,7 @@ async fn deleting_leaves_the_shard_unowned(store: &dyn ControlPlaneStore) {
 /// A replica is as much a reference as a leader: an assignment naming a
 /// deleted replica could never be rewritten unchanged, since every write
 /// checks its nodes exist.
-async fn a_node_replicating_a_shard_cannot_be_deleted(store: &dyn ControlPlaneStore) {
+async fn a_node_replicating_a_shard_cannot_be_deleted(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(ShardAssignment {
@@ -1557,7 +1529,7 @@ async fn a_node_replicating_a_shard_cannot_be_deleted(store: &dyn ControlPlaneSt
 }
 
 /// Cascading would delete the only record of where that shard's data lives.
-async fn a_node_leading_a_shard_cannot_be_deleted(store: &dyn ControlPlaneStore) {
+async fn a_node_leading_a_shard_cannot_be_deleted(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -1586,7 +1558,7 @@ async fn a_node_leading_a_shard_cannot_be_deleted(store: &dyn ControlPlaneStore)
         .expect("re-register for later cases");
 }
 
-async fn a_snapshot_and_the_changes_after_it_lose_nothing(store: &dyn ControlPlaneStore) {
+async fn a_snapshot_and_the_changes_after_it_lose_nothing(store: &MetadataStore) {
     clear(store).await;
     store
         .put_shard_assignment(assignment(0, "broker-x"))
@@ -1648,9 +1620,7 @@ async fn a_snapshot_and_the_changes_after_it_lose_nothing(store: &dyn ControlPla
 /// (#1435). The delete puts an unassignment on the shard change log, which
 /// is what a broker follows, and the new stream's first generation is past
 /// every generation of the deleted one, whose logs the brokers keep.
-async fn a_recreated_stream_is_announced_and_starts_past_the_deleted_one(
-    store: &dyn ControlPlaneStore,
-) {
+async fn a_recreated_stream_is_announced_and_starts_past_the_deleted_one(store: &MetadataStore) {
     const RENEWED: &str = "renewed";
     let stream = Stream {
         tenant_id: TENANT.to_string(),
@@ -1739,9 +1709,7 @@ async fn a_recreated_stream_is_announced_and_starts_past_the_deleted_one(
     store.delete_stream(&stream_key).await.expect("clean up");
 }
 
-async fn deleting_a_stream_or_cache_takes_its_shard_assignments_with_it(
-    store: &dyn ControlPlaneStore,
-) {
+async fn deleting_a_stream_or_cache_takes_its_shard_assignments_with_it(store: &MetadataStore) {
     const DOOMED: &str = "doomed";
 
     let stream_key = StreamKey {
@@ -1816,16 +1784,7 @@ async fn deleting_a_stream_or_cache_takes_its_shard_assignments_with_it(
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     for shard in 0..2 {
         store
@@ -1880,10 +1839,10 @@ async fn deleting_a_stream_or_cache_takes_its_shard_assignments_with_it(
 /// A namespace or tenant delete takes its streams' and caches' assignments, as
 /// a stream delete does. Left behind, a stream created again under the name
 /// would be "updated" from the deleted one's assignment.
-async fn a_cascading_delete_takes_shard_assignments(store: &dyn ControlPlaneStore) {
+async fn a_cascading_delete_takes_shard_assignments(store: &MetadataStore) {
     const NAME: &str = "cascaded";
 
-    async fn fill(store: &dyn ControlPlaneStore, tenant: &str, namespace: &str) -> Vec<ShardKey> {
+    async fn fill(store: &MetadataStore, tenant: &str, namespace: &str) -> Vec<ShardKey> {
         let _ = store
             .create_tenant(Tenant {
                 tenant_id: tenant.to_string(),
@@ -1953,7 +1912,7 @@ async fn a_cascading_delete_takes_shard_assignments(store: &dyn ControlPlaneStor
         }
         keys
     }
-    async fn left(store: &dyn ControlPlaneStore, keys: &[ShardKey]) -> usize {
+    async fn left(store: &MetadataStore, keys: &[ShardKey]) -> usize {
         let assignments = store.list_shard_assignments().await.expect("list");
         assignments.iter().filter(|a| keys.contains(&a.key)).count()
     }
@@ -1990,9 +1949,7 @@ async fn a_cascading_delete_takes_shard_assignments(store: &dyn ControlPlaneStor
 /// whatever the writer passed, and its change keeps it after the stream is
 /// created anew: a broker replaying the old change must not take it for the
 /// new stream's.
-pub(crate) async fn an_assignment_names_the_incarnation_it_was_written_for(
-    store: &dyn ControlPlaneStore,
-) {
+pub(crate) async fn an_assignment_names_the_incarnation_it_was_written_for(store: &MetadataStore) {
     const AGAIN: &str = "again";
     let stream = |incarnation| Stream {
         tenant_id: TENANT.to_string(),
@@ -2039,16 +1996,7 @@ pub(crate) async fn an_assignment_names_the_incarnation_it_was_written_for(
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let key = StreamKey {
         tenant_id: TENANT.to_string(),
@@ -2122,7 +2070,7 @@ pub(crate) async fn an_assignment_names_the_incarnation_it_was_written_for(
 /// above every generation the deleted one reached. Brokers keep quorum marks,
 /// follower positions and reports per shard and generation; at a repeated
 /// generation the deleted stream's would count for the new one's records.
-pub(crate) async fn a_recreated_stream_never_repeats_a_generation(store: &dyn ControlPlaneStore) {
+pub(crate) async fn a_recreated_stream_never_repeats_a_generation(store: &MetadataStore) {
     const REUSED: &str = "reused";
     let stream = |incarnation| Stream {
         tenant_id: TENANT.to_string(),
@@ -2168,16 +2116,7 @@ pub(crate) async fn a_recreated_stream_never_repeats_a_generation(store: &dyn Co
         readmitted: Default::default(),
         placed: None,
         switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target_counter: 0,
-        raft_target: None,
-        raft_floor: None,
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: None,
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: None,
+        raft: Default::default(),
     };
     let key = StreamKey {
         tenant_id: TENANT.to_string(),
@@ -2223,7 +2162,7 @@ pub(crate) async fn a_recreated_stream_never_repeats_a_generation(store: &dyn Co
 
 /// Every broker a stream delete's fence names reports its members stopped,
 /// so the deleted names can be created again (#3433).
-pub(crate) async fn stop_deleted_groups(store: &dyn ControlPlaneStore) {
+pub(crate) async fn stop_deleted_groups(store: &MetadataStore) {
     for fence in store.stream_delete_fences().await.expect("fences") {
         let nodes: std::collections::BTreeSet<String> = fence
             .shards

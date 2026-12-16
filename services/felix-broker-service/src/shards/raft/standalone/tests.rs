@@ -509,11 +509,13 @@ async fn a_standalone_write_dispatch_opens_the_group() {
     EngineShards::shutdown(&*shards).await;
 }
 
-/// **A conditional write to an in-memory stream is refused before it is
-/// dispatched**, so it never reaches the stream's memory group: on a
-/// standalone broker the dispatch alone would open the group.
+/// **A conditional write, commit or trim to an in-memory stream is refused
+/// before it is dispatched**, so it never reaches the stream's memory group:
+/// on a standalone broker the write dispatch alone would open the group. A
+/// state read is not here: its dispatch opens nothing, so it was refused the
+/// same way before.
 #[tokio::test]
-async fn a_conditional_write_to_an_in_memory_stream_never_reaches_its_group() {
+async fn an_offset_bearing_request_to_an_in_memory_stream_never_reaches_its_group() {
     let (broker, shards, engine) = alone_in_memory(3).await;
     let ctx = crate::serving::quic::handlers::publish::build_publish_context(
         Arc::clone(&broker),
@@ -552,9 +554,22 @@ async fn a_conditional_write_to_an_in_memory_stream_never_reaches_its_group() {
         None,
     )
     .await;
+    let trimmed = crate::serving::commit_ops::trim_at(
+        &broker,
+        &ctx,
+        "t1",
+        "ns",
+        "scratch",
+        0,
+        1,
+        0,
+        bytes::Bytes::new(),
+    )
+    .await;
     for (what, refused) in [
         ("conditional publish", format!("{published:?}")),
         ("commit", format!("{committed:?}")),
+        ("trim", format!("{:?}", trimmed.map(|_| ()))),
     ] {
         assert!(
             refused.contains("InvalidRequest") && refused.contains("Fatal"),
@@ -596,3 +611,18 @@ fn a_fleet_of_one_has_every_raft_feature() {
 
 pub(in crate::shards::raft) mod reform;
 mod serving;
+
+/// Packing cache writes needs `raft_batch_entries` as well: a control plane
+/// that predates the cache feature lets it be finalized alone.
+#[test]
+fn cache_writes_pack_only_with_both_features_finalized() {
+    let with = |names: &[&str]| {
+        let gate = FleetGate::new(fleet::IMPLEMENTED.iter().map(|f| f.name()));
+        gate.restart(names.iter().copied());
+        super::super::packs_cache_writes(&gate)
+    };
+    assert!(!with(&[]));
+    assert!(!with(&["raft_batch_entries"]));
+    assert!(!with(&["raft_cache_batch_entries"]));
+    assert!(with(&["raft_batch_entries", "raft_cache_batch_entries"]));
+}

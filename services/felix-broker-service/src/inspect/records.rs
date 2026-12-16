@@ -421,23 +421,10 @@ fn kind(mark: &RecordMark) -> String {
         RecordMark::None => "plain".to_string(),
         RecordMark::Opens(_) => "producer-batch-start".to_string(),
         RecordMark::Continues => "producer-batch-continue".to_string(),
-        RecordMark::Piece(piece) => {
-            format!(
-                "producer-batch-piece ({} of {})",
-                piece.position.saturating_add(1),
-                piece.len
-            )
-        }
-        RecordMark::CondPiece(piece) => {
-            format!(
-                "conditional-batch-piece ({} of {})",
-                piece.position.saturating_add(1),
-                piece.len
-            )
-        }
         RecordMark::GenerationStart => "generation-start".to_string(),
         RecordMark::Commit => "commit".to_string(),
         RecordMark::OffsetRule => "offset-rule".to_string(),
+        RecordMark::Batch(batch) => format!("batch ({} records)", batch.count),
         RecordMark::Trim { floor } => format!("trim (floor {floor})"),
         RecordMark::Membership => "membership".to_string(),
         RecordMark::CounterDelta => "counter-delta".to_string(),

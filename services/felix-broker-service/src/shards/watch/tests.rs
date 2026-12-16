@@ -181,6 +181,8 @@ fn reformed(epoch: u64) -> ShardAssignment {
                 .map(|e| RaftEpochBase {
                     base_last: None,
                     first_index: e << 20,
+                    first_offset: None,
+                    lost_end: None,
                 })
                 .collect(),
         }),
@@ -288,6 +290,7 @@ fn floored(incarnation: u64, epoch: u64, index: u64) -> ShardAssignment {
             offset_floor: index,
             epoch,
             index,
+            next_offset: None,
         }),
         ..assignment(0, "broker-a", 3)
     }

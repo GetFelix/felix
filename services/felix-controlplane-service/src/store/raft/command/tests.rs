@@ -329,10 +329,11 @@ async fn an_import_raises_the_incarnation_from_level_35() {
     assert!(settled(restored - 1).get("lose_ordered").is_none());
     assert_eq!(settled(restored)["lose_ordered"], true);
 
-    let mut state = crate::store::memory::InMemoryStore::new(crate::store::StoreConfig {
+    let mut state = crate::store::MetadataStore::in_memory(crate::store::StoreConfig {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     })
+    .applied_state()
     .export_state()
     .await;
     state.placement_incarnation = 3;
@@ -419,10 +420,12 @@ fn a_floor_report_is_refused_below_level_38() {
             index: 1,
             term: 1,
             voters: None,
+            next_offset: None,
         }],
         mark_formed: false,
         vouched_voters: false,
         note_leader: false,
+        native_floor: false,
     });
     let level = super::super::RAFT_FLOOR_LEVEL;
     assert!(METADATA_VERSION >= level);
@@ -655,6 +658,8 @@ fn a_self_reform_epoch_start_is_refused_below_level_55() {
             base: crate::model::RaftEpochBase {
                 base_last: None,
                 first_index: 1,
+                first_offset: None,
+                lost_end: None,
             },
             voters: [("a".to_string(), 7)].into(),
             dead: Default::default(),
@@ -676,6 +681,19 @@ fn a_self_reform_epoch_start_is_refused_below_level_55() {
 
 /// Finalizing `raft_alone_reform` raises the group's floor to the level the
 /// command it enables needs, so no member that cannot apply it stays.
+/// Batch entries let an offset sit far above its index, so their finalize
+/// waits for every member to block re-form plans by index.
+#[test]
+fn finalizing_batch_entries_needs_level_63() {
+    let finalize = MetaCommand::FinalizeFleetFeature {
+        feature: felix_common::fleet::RAFT_BATCH_ENTRIES.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    };
+    assert_eq!(finalize.version(), 63);
+}
+
 #[test]
 fn finalizing_the_self_reform_needs_level_55() {
     let finalize = MetaCommand::FinalizeFleetFeature {
@@ -707,6 +725,7 @@ fn an_abandon_epoch_start_is_refused_below_level_56() {
             leader: "b".to_string(),
             planned_at_millis: 1,
             offset_gap: 1 << 40,
+            offsets: false,
         },
     });
     assert_eq!(op_of(&record).as_deref(), Some(ABANDON_EPOCH_OP));
@@ -742,6 +761,8 @@ fn a_reform_epoch_start_is_refused_below_level_51() {
             base: crate::model::RaftEpochBase {
                 base_last: None,
                 first_index: 1,
+                first_offset: None,
+                lost_end: None,
             },
             voters: [("a".to_string(), 7)].into(),
             dead: Default::default(),
@@ -761,4 +782,39 @@ fn a_reform_epoch_start_is_refused_below_level_51() {
         "{refused:?}"
     );
     assert_eq!(settle_for_level(&record, level), Ok(None));
+}
+
+/// An abandon that records offsets waits for level 61, where a member keeps
+/// a base's offsets; one without stays at 56.
+#[test]
+fn an_abandon_with_offsets_needs_level_61() {
+    let start = |offsets| crate::model::AbandonEpochStart {
+        incarnation: 1,
+        expected_epoch: 0,
+        expected_generation: 1,
+        leader: "a".to_string(),
+        planned_at_millis: 0,
+        offset_gap: felix_storage::raft_copy::DEFAULT_OFFSET_GAP,
+        offsets,
+    };
+    let key = crate::model::ShardKey {
+        tenant_id: "t".to_string(),
+        namespace: "n".to_string(),
+        stream: "s".to_string(),
+        shard: 0,
+        kind: crate::model::ShardKind::Stream,
+    };
+    let command = |offsets| MetaCommand::AbandonRaftEpoch {
+        key: key.clone(),
+        start: start(offsets),
+    };
+    assert_eq!(command(false).version(), 56);
+    assert_eq!(command(true).version(), 61);
+    let finalize = MetaCommand::FinalizeFleetFeature {
+        feature: felix_common::fleet::RAFT_REFORM_OFFSETS.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    };
+    assert_eq!(finalize.version(), 61);
 }

@@ -1,7 +1,6 @@
 //! The log every store in this crate is built on: offsets, records, and the
 //! [`AppendOnlyLog`] trait that [`crate::DiskLog`] implements.
 
-pub mod conditional;
 mod config;
 pub mod position;
 #[cfg(test)]
@@ -98,22 +97,11 @@ pub struct AppendRecord {
 pub enum RecordMark {
     #[default]
     None,
-    /// The first record of a producer's batch.
+    /// The first record of a producer's batch. On a Raft log only a batch of
+    /// one record: a longer one is a [`Self::Batch`] entry.
     Opens(ProducerBatch),
     /// A later record of the batch the record before it belongs to.
     Continues,
-    /// A later record of a producer's batch that names the batch and its
-    /// own place in it, so it belongs to the batch wherever it lies. A Raft
-    /// log writes it in place of [`Self::Continues`]: its batches are an
-    /// entry per record, and a leader change can put other records between
-    /// them. v9 only.
-    Piece(BatchPiece),
-    /// A record of a conditional batch on a Raft log, kept at its expected
-    /// offset. A leader change can commit only a prefix of such a batch, so a
-    /// reader treats the record as data only once the batch's last record is
-    /// in the log; see [`conditional`] and `docs/storage-format.md`,
-    /// "Conditional batches". v9 only.
-    CondPiece(CondPiece),
     /// A leader's first record at its generation, written before it serves.
     /// It is what lets the leader's quorum mark cover records it inherited;
     /// no reader outside replication ever sees it. The payload is the
@@ -154,6 +142,11 @@ pub enum RecordMark {
     /// entries that hold no record take no offset. The payload is the
     /// engine's. A record log refuses it.
     OffsetRule,
+    /// A publish of several records stored as one Raft entry: the payload
+    /// packs them in a frame's record layout ([`crate::segment::frame::PackedRecords`])
+    /// and the frame holds them as a data frame of that many records. Only a
+    /// frame log takes one; a record log refuses it.
+    Batch(EntryBatch),
 }
 
 /// An idempotent producer's batch, as its first record describes it.
@@ -165,34 +158,17 @@ pub struct ProducerBatch {
     pub len: u32,
 }
 
-/// A record of an idempotent producer's batch that is not its first.
+/// What a [`RecordMark::Batch`] record packs: how many records, and the
+/// idempotent producer's batch they are, if `sequenced`. A batch of one
+/// record is never packed, so `count` is at least 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatchPiece {
+pub struct EntryBatch {
+    pub count: u32,
+    pub sequenced: bool,
+    /// Zero unless `sequenced`.
     pub producer_id: u64,
+    /// The producer's sequence for the whole batch. Zero unless `sequenced`.
     pub sequence: u64,
-    /// The record's place in the batch, from zero. Never zero: the first
-    /// record is [`RecordMark::Opens`].
-    pub position: u32,
-    /// Records in the whole batch.
-    pub len: u32,
-}
-
-/// A record's place in a conditional batch. A batch of `len` records takes
-/// consecutive offsets, the record at `position` the batch's first offset
-/// plus `position`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CondPiece {
-    /// The record's place in the batch, from zero.
-    pub position: u32,
-    /// Records in the whole batch. Never zero, and above `position`.
-    pub len: u32,
-}
-
-impl CondPiece {
-    /// Whether this is the batch's last record.
-    pub fn is_last(&self) -> bool {
-        self.position.checked_add(1) == Some(self.len)
-    }
 }
 
 impl RecordMark {
@@ -201,17 +177,10 @@ impl RecordMark {
     /// counter and group records belong to storage and replication, and every client
     /// read skips them. A skipped record keeps its offset, so a reader sees
     /// the gap and can tell it from a drop; see `docs/storage-format.md`,
-    /// "Record kinds". A conditional piece is data only once its batch is
-    /// whole, which takes the records after it: see
-    /// [`conditional`].
+    /// "Record kinds".
     pub fn is_data(&self) -> bool {
         match self {
-            Self::None
-            | Self::Opens(_)
-            | Self::Continues
-            | Self::Piece(_)
-            | Self::CondPiece(_)
-            | Self::Commit => true,
+            Self::None | Self::Opens(_) | Self::Continues | Self::Commit | Self::Batch(_) => true,
             Self::GenerationStart
             | Self::Trim { .. }
             | Self::Membership
@@ -227,13 +196,12 @@ impl RecordMark {
     pub fn needs_generation(&self) -> bool {
         matches!(
             self,
-            Self::Piece(_)
-                | Self::CondPiece(_)
-                | Self::Membership
+            Self::Membership
                 | Self::CounterDelta
                 | Self::CounterCheckpoint
                 | Self::Group
                 | Self::OffsetRule
+                | Self::Batch(_)
         )
     }
 

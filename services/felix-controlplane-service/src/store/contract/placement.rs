@@ -2,34 +2,29 @@
 //!
 //! Each case takes two handles, `a` and `b`, standing for two control-plane
 //! instances. In memory and under Raft they share one store.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::shards::{assignment, clear, key, seed, token};
-use crate::store::{AssignmentWrite, ControlPlaneStore};
+use crate::store::AssignmentWrite;
 
 /// Fencing and the move limits across two writers. Every backend.
-pub(crate) async fn run_placement_contract(
-    a: Arc<dyn ControlPlaneStore>,
-    b: Arc<dyn ControlPlaneStore>,
-) {
+pub(crate) async fn run_placement_contract(a: Arc<MetadataStore>, b: Arc<MetadataStore>) {
     seed(a.as_ref()).await;
     a_placement_write_is_fenced_by_any_placement_write_since_its_read(a.as_ref(), b.as_ref()).await;
 }
 
 /// A lease that expires by the store's clock. Every backend.
-pub(crate) async fn run_expiring_lease_contract(
-    a: Arc<dyn ControlPlaneStore>,
-    b: Arc<dyn ControlPlaneStore>,
-) {
+pub(crate) async fn run_expiring_lease_contract(a: Arc<MetadataStore>, b: Arc<MetadataStore>) {
     seed(a.as_ref()).await;
     the_placement_lease_has_one_holder_until_released(a.as_ref(), b.as_ref()).await;
     an_expired_lease_is_taken_over_and_fences_the_old_holder(a.as_ref(), b.as_ref()).await;
 }
 
 async fn a_placement_write_is_fenced_by_any_placement_write_since_its_read(
-    a: &dyn ControlPlaneStore,
-    b: &dyn ControlPlaneStore,
+    a: &MetadataStore,
+    b: &MetadataStore,
 ) {
     clear(a).await;
     let read = token(a).await;
@@ -83,10 +78,7 @@ async fn a_placement_write_is_fenced_by_any_placement_write_since_its_read(
     assert_eq!(token(a).await, read + 2);
 }
 
-async fn the_placement_lease_has_one_holder_until_released(
-    a: &dyn ControlPlaneStore,
-    b: &dyn ControlPlaneStore,
-) {
+async fn the_placement_lease_has_one_holder_until_released(a: &MetadataStore, b: &MetadataStore) {
     const LONG: u64 = 60_000;
     let before = token(a).await;
     let first = a
@@ -142,8 +134,8 @@ async fn the_placement_lease_has_one_holder_until_released(
 /// An instance that paused past its lease must not write once another has
 /// taken over, even a step it planned while it still held the lease.
 async fn an_expired_lease_is_taken_over_and_fences_the_old_holder(
-    a: &dyn ControlPlaneStore,
-    b: &dyn ControlPlaneStore,
+    a: &MetadataStore,
+    b: &MetadataStore,
 ) {
     clear(a).await;
     let held = a

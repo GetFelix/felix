@@ -91,7 +91,7 @@ Field definitions:
   | `0x0100` | `BINARY_PUBLISH_IDEMPOTENT` | Modifier on `0x0008`: the batch carries an idempotent producer's id and sequence |
   | `0x0200` | `BINARY_PUBLISH_ACK_CODE` | Modifier on `0x0010`: a failed ack carries an error code and retry class |
   | `0x0400` | `BINARY_PUBLISH_ACK_DETAIL` | Modifier on `0x0200`: the code is followed by the error's `detail` (reason, suggested wait) |
-  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event |
+  | `0x0800` | `EVENT_BATCH_SKIPPED` | Modifier on `0x0020`: the batch also carries a `skipped_before` count of offsets before it that hold no event, and a `skip_reason`. A cache watch's `cache_event` carries the same two fields only to a client that offered it |
   | `0x1000` | `BINARY_PUBLISH_ACK_OFFSET` | Modifier on `0x0010`: a successful ack ends with the offset of the batch's first record. Offered by a client, it also lets `publish_ok` carry `offset` |
   | `0x2000` | `EVENT_BATCH_PUBLISHER` | Modifier on `0x0002` or `0x0004`: the batch carries the principal that published its events. See [Event batch publisher](#event-batch-publisher) |
   | `0x4000` | `EVENT_BATCH_TIMESTAMPS` | Modifier on `0x0002` or `0x0004`: each event is preceded by its record's append time. See [Event batch timestamps](#event-batch-timestamps) |
@@ -172,9 +172,9 @@ with no log are refused with `error` (`invalid_request`).
 
 On a stream shard that runs on Raft (`docs/per-shard-raft.md`, "Conditional
 publishes") two things differ. A batch of several records is taken once
-the cluster finalizes `raft_conditional_batches`, as every 0.8 cluster does, and
-refused with `error` (`invalid_request`) until then; it is written whole or
-not at all, and readers never see part of it. And every answer waits for a
+the cluster finalizes `raft_batch_entries`, as every new 0.8 cluster does, and
+refused with `error` (`invalid_request`) until then. A batch is one entry: it
+is written whole or not at all, and readers never see part of it. And every answer waits for a
 commit, whatever the stream's consistency level: `publish_ok` for the
 record's own entry, `offset_mismatch` for the entry the shard's log ended at
 when the leader refused the publish. A refusal appends nothing and consumes
@@ -617,7 +617,8 @@ owed to the group again. Omitted or `0` is the broker's
 ```
 { "type": "group_records",
   "records": [{ "offset": <number>, "payload": "<base64>", "attempts": <number>,
-                "skipped_before": <number>?, "publisher": "<principal>"?,
+                "skipped_before": <number>?, "skipped_reason": "<reason>"?,
+                "publisher": "<principal>"?,
                 "timestamp_micros": <number>? }],
   "request_id": <number> }
 ```
@@ -629,12 +630,20 @@ one.
 
 `skipped_before` is how many offsets directly below this record the broker
 settled without delivering: generation-start records, which are not a client's,
-and records retention removed before the group reached them. A gap in the
+records retention removed before the group reached them, and offsets a re-form
+lost or skipped. Past a Raft shard's offset-rule marker, the shard's own entries take
+no offset and add nothing. A gap in the
 offsets a consumer receives that this count covers will never fill, and one it
 does not cover is a record still to come. It is sent only to a client that
 offered `FEATURE_GROUP_SKIPPED` in `Auth`, and left out when it is `0`, so any
 other client gets the frame it always did. A broker that advertises the bit
 reports it, so for that client an absent field means `0`.
+
+`skipped_reason` says why those offsets hold nothing: `"removed"`,
+`"lost_in_reform"`, `"skipped_by_reform"` or `"unknown"`, as in
+[Skip reasons](#skip-reasons). It is sent whenever `skipped_before` is, and is
+absent with it. A client echoing a record in a settle request may omit it; the
+broker ignores both fields there.
 
 `publisher` is the principal that published the record, when the broker
 stored one (see [Event batch publisher](#event-batch-publisher)). It is sent
@@ -710,8 +719,8 @@ offset 0, as with any new group.
 
 `group_seek` and `group_delete` need `group.manage`; `group_describe` needs
 `group.consume`, like the dead-letter list. Both writes are made under the
-shard's write fence and acknowledged under the same rule as a group ack, and the
-cursor and dead-letter logs they write ship with the shard.
+shard's write fence and acknowledged under the same rule as a group ack. Both
+are entries in the shard's log, so they replicate with it.
 
 `group_describe` and `group_dead_letters` are reads of the leader's state and
 are checked like a `state_get`: refused with `shard_unavailable` when this
@@ -804,8 +813,8 @@ no group table to keep the setting in, and refuses the request with
 
 An offset at or past the shard's log tail was never handed out and is refused
 with `invalid_request`. So is an offset that holds a log entry rather than a
-record: a generation start, a trim record, a piece of a cut batch, or on a
-Raft shard one of the group's own entries. A poll passes over these without
+record: a generation start, a trim record, or on a Raft shard one of the
+group's own entries. A poll passes over these without
 handing them out, so a `group_ack`, `group_nack`, `group_extend` or dead
 letter naming one is refused, never answered `ok` (#2784). The group's in-flight state is kept in memory, so
 after it is evicted (idle for 10 minutes) or the shard moves or fails over, a
@@ -929,6 +938,8 @@ quorum as a plain `cache_put`, applied or not.
 A key's version is the log offset of the put that wrote its value. It is
 unique within the shard, only grows, and is kept when compaction moves the
 value, so the same version read twice means nothing was written in between.
+On a Raft cache shard several writes can share one log entry, each at its
+own offset, so a version is the entry's base offset plus the write's place.
 It says nothing about order across shards. A broker with no durable storage
 keeps its cache in memory and has no log; there a version is a counter that
 starts each run at the wall-clock time in microseconds, so a version read
@@ -1059,16 +1070,28 @@ the same state.
 ### CacheEvent (server -> client)
 ```
 { "type": "cache_event", "key": "<string>", "value": "<base64|absent>",
-  "offset": <u64>, "expires_at_millis": <u64|absent> }
+  "offset": <u64>, "expires_at_millis": <u64|absent>,
+  "skipped_before": <u64|absent>, "skipped_reason": "<reason>"|absent }
 ```
 
 One change on the watch's event stream. An absent `value` means the key was
 deleted. `offset` is the change's cache-log offset, the resume anchor.
 `expires_at_millis` is absolute Unix milliseconds, `0` or absent meaning never.
 
-Offsets on a filtered watch are naturally sparse (other keys' changes consume
-them), so a gap between consecutive offsets is **not** a drop signal here, the
-way it is for a stream subscription. `cache_watch_lagged` is.
+Offsets on a watch are sparse: other keys' changes consume them, and so do
+writes that changed nothing, such as a refused conditional write, which on a
+Raft cache shard still takes its offset. So a gap between consecutive offsets
+is **not** a drop signal here, the way it is for a stream subscription.
+`cache_watch_lagged` is.
+
+`skipped_before` and `skipped_reason` (see [Skip reasons](#skip-reasons)) are
+reserved for offsets the watch passes over. Today the broker never passes over
+a hole in a cache watch: a resume below what a member kept, a re-form gap, a
+trim or a snapshot install ends in a resnapshot (`resnapshot` on
+`cache_watch_started`) or `cache_watch_lagged`, so the count is `0` and both
+fields are left out. They are in the 0.8 format so a later release can report
+a skip without a new flag, and would go only to a client that offered `0x0800`
+in `client_flags`.
 
 ### CacheWatchLagged (server -> client)
 ```
@@ -1729,7 +1752,7 @@ are always sent. Every field of `detail` is optional. See [Error codes](#error-c
   between consecutive delivered offsets is a drop unless the batch's
   `skipped_before` (bit `0x0800`, see Event batch offsets) accounts for it. A
   client that did not negotiate `0x0800` also sees a gap at every
-  generation-start record, which is not a drop.
+  generation-start record below a Raft shard's offset-rule marker, which is not a drop.
 
 ### Idempotent producers
 
@@ -1787,13 +1810,12 @@ contract. The producer id and sequence are in each record's entry, so every
 member's log holds them and a leader elected later answers a re-send from its
 own log. The batch is written exactly once.
 
-On Raft each record is a log entry of its own. A batch goes to the group as one
-write, so a lapsed lease refuses all of it or none. A leader that stops
-partway can leave only the start of a batch in the next leader's log; the
-re-send then writes just the missing records and is answered from the first
-record's original offset. Other records can lie between the two parts, so a
-reader sees the batch's records in order but not always as one run. See
-`docs/per-shard-raft.md`, "Idempotent publishes".
+On Raft, once the cluster finalizes `raft_batch_entries`, a batch is one log
+entry: it is held whole or not at all, and a re-send is answered from it.
+Until then a batch of several records is refused before anything is written,
+so a leader change cannot leave part of one in the log. A re-send that matches
+only part of a held batch is answered `sequence_expired`. See
+`docs/per-shard-raft.md`, "Idempotent publishes" and "Batch entries".
 
 A producer is known while any of its batches is in the log. One whose batches
 retention has removed entirely is forgotten, as is the one whose newest batch
@@ -2036,6 +2058,12 @@ repeated count times:
 This is the encoding for every client publish. There is no JSON form (see
 [Publish and PublishBatch](#publish-and-publishbatch-retired)).
 
+A publish to a durable stream takes one offset per record, and a Raft shard
+takes at most 2,097,152 (2^21) records in one write. A batch with more is
+refused with `invalid_request` (`fatal`) and nothing is written. Only empty
+or very small records get there inside one frame. Send them as several
+batches.
+
 ## Forwarded publish acks
 
 A publish for a shard the receiving broker does not own is **forwarded** to the
@@ -2188,11 +2216,11 @@ last, after the owner if `0x0080` is set too:
 u64 offset
 ```
 
-A batch's offsets are contiguous, so the record at index `i` is at `offset + i`,
-with one exception: on a Raft shard, a re-sent idempotent batch that a leader
-change cut short is answered with its first record's original offset, and other
-records can lie between the part written before the cut and the rest. See
-`docs/per-shard-raft.md`, "Idempotent publishes".
+A batch's offsets are contiguous, so the record at index `i` is at `offset + i`.
+On a Raft shard an idempotent or conditional batch of several records is one
+entry and is never cut; until the cluster finalizes `raft_batch_entries` such a
+batch is refused with nothing written. See `docs/per-shard-raft.md`,
+"Idempotent publishes".
 
 An ack carries an offset only if the broker sent it after the batch was
 written. The broker leaves the bit off when it has no offset to give: the stream
@@ -2540,7 +2568,7 @@ client MUST act on the class it received, not on this table.
 | `forbidden` | `fatal` | 2 | The credential does not grant this operation. | A missing permission, or a tenant other than the token's. Also a forward the owner refused on the client's credential. |
 | `not_found` | `retry_after` | 3 | The tenant, namespace, stream or cache does not exist on this broker. | An unknown stream or cache. Retryable because a broker learns streams from the control plane, and one promoted a moment ago says "not found" for a stream it is about to serve. A publish refused for any other reason keeps that reason's own code and text: an unservable shard is `shard_unavailable`, never "stream not found". |
 | `invalid_request` | `fatal` | 4 | The request can never succeed as sent. | A malformed frame or batch, unknown frame flags, a missing `request_id`, a second `auth`, a bad watch filter or shard. A `trim_before` past its own record (`detail.reason` = `trim_past_tail`) or on an in-memory stream (`not_durable`). |
-| `shard_unavailable` | `retry` | 5 | Nobody can serve the shard right now. `detail.reason` says why: `not_assigned`, `owner_unavailable`, `not_ready`, `stale`, `fenced`, `moving` or `region_not_routable`. | The shard is unassigned, its owner unreachable, still opening, or the routing view is behind; `not_ready` also when a storage error stopped this broker's Raft copy of the shard, and the message says so without the error itself; `fenced` when this broker's lease lapsed, the owner's epoch was superseded, or the shard stopped serving here between admitting a write and claiming its place in the log (nothing was written). `moving` when the shard is being moved to another broker and the move had not cut over within `FELIX_SHARD_MOVE_HOLD_MS`, or too many publishes were already waiting on moving shards; `detail.retry_after_ms` then suggests when to try again. `region_not_routable` when the leader is in a region this broker has no `FELIX_REGION_BRIDGES` bridge to, so it will not forward there; a client routing to the leader directly is not refused. An older client sees the reason as text and treats the error like any other `shard_unavailable`. |
+| `shard_unavailable` | `retry` | 5 | Nobody can serve the shard right now. `detail.reason` says why: `not_assigned`, `owner_unavailable`, `not_ready`, `stale`, `fenced`, `moving` or `region_not_routable`. | The shard is unassigned, its owner unreachable, still opening, or the routing view is behind; `not_ready` also when a storage error stopped this broker's Raft copy of the shard, and the message says so without the error itself; `fenced` when this broker's lease lapsed, the owner's epoch was superseded, or the shard stopped serving here between admitting a write and claiming its place in the log (nothing was written). `moving` when the shard's owner has released it for a move and the successor is not serving yet; `detail.retry_after_ms` then suggests when to try again. `region_not_routable` when the leader is in a region this broker has no `FELIX_REGION_BRIDGES` bridge to, so it will not forward there; a client routing to the leader directly is not refused. An older client sees the reason as text and treats the error like any other `shard_unavailable`. |
 | `not_leader` | `redirect` | 6 | Another broker owns the shard. | Only where the `not_leader` message cannot be sent: to a client without `FEATURE_REDIRECT`, or a publish this broker cannot forward. |
 | `quorum_timeout` | `outcome_unknown` | 7 | A majority did not confirm the batch in time. The leader may have written it, and it may survive. | A write to a `Quorum` stream or cache, or a consumer-group write on a Raft shard, the engine took and did not see commit. |
 | `leadership_lost` | `outcome_unknown` | 8 | Leadership moved after the leader wrote the batch and before a majority held it. | A write to a `Quorum` stream or cache during a move, or a Raft consumer-group write whose leader stopped or was deposed after it queued the write. |
@@ -2559,20 +2587,19 @@ client MUST act on the class it received, not on this table.
 
 `Number` is the `u16` the binary ack carries. `0` is never sent.
 
-A publish that reaches a broker while its shard is moving is not refused at
-once. Between a move's fence and its cut-over nobody serves the shard, so the
-broker holds the publish, before accepting it, until its routes show where the
-shard went and then sends it there, forwarded if that is another broker. A
-client sees a slower acknowledgement, not an error. Only a move that takes
-longer than `FELIX_SHARD_MOVE_HOLD_MS` (2 s by default), or a burst beyond
-`FELIX_SHARD_MOVE_HOLD_MAX` held publishes, is answered with
-`shard_unavailable` / `moving`, whose `message` names the stream and the reason,
-such as `publish to t1/ns/orders refused: shard is moving to another broker`.
-Cache
-and counter operations are held and forwarded the same way, under the same
-bounds. A write that reaches the new owner while it is still opening or
-fencing the shard is held the same way until it serves. A consumer-group operation is held too, and once the move cuts over is
-answered with `NotLeader` naming the new owner (an error with code
+A publish that reaches a broker while an in-memory shard is moving, between
+its owner's release and its successor taking over, is answered with
+`shard_unavailable` / `moving` and nothing is written. The `message` names the
+stream and the reason, such as `publish to t1/ns/orders refused: shard is
+moving to another broker`, and the client retries; once the routes name the
+successor the retry goes there. `Connection::publisher` and the streaming
+publishers do not retry for you, because a resend would reorder the stream, so
+they return the refusal. `Client` retries it. MQTT and Kafka reach only durable
+streams, so a move of an in-memory shard is seen only by QUIC clients, which
+retry `moving`. A write that reaches the new owner while it is still
+opening the shard is refused as `not_ready` the same way. A
+consumer-group operation, once the move cuts over, is answered with
+`NotLeader` naming the new owner (an error with code
 `not_leader` to a client without `FEATURE_REDIRECT`), because group operations
 are served only by the shard's leader and never forwarded. A group poll that
 is waiting for records when its shard moves away answers with no records.
@@ -2843,7 +2870,7 @@ mark can cover the records it inherited: after a promotion, at either end of a
 move, and when a cancelled move hands the shard back. A replicated leader that
 opens a shard again at a generation it already led, as after a restart,
 appends another. Each step of a move is a new generation, so a move can leave
-several in a row. A record takes the next
+several in a row. Below a Raft shard's offset-rule marker a record takes the next
 offset like any other and is never delivered, not to a subscription, a
 consumer group, or a Kafka fetch. A subscriber therefore sees `N-1` and then
 `N+1` across a generation start at `N`. A trim record, the membership and
@@ -2861,11 +2888,12 @@ nothing to `skipped_before`
 the numbers they were given.
 
 When `flags & 0x0800 != 0` (only ever alongside `0x0020`), a `u64 skipped_before`
-follows `base_offset`:
+and a `u8 skip_reason` follow `base_offset`:
 
 ```
 u64 base_offset          # offset of the first payload
 u64 skipped_before       # offsets just below base_offset that hold no event
+u8  skip_reason          # why, see Skip reasons
 u32 count
 ...
 ```
@@ -2886,6 +2914,40 @@ the gap at generation starts as a drop. That is a false drop signal, once per
 leader change, move or leader restart, and only after `generation_start` is
 finalized.
 
+### Skip reasons
+
+`skip_reason` is part of the 0.8 layout of `0x0800`, not a negotiated bit of
+its own. Every 0.8 client offers `0x0800` (it is in the 0.8 baseline), so
+every 0.8 peer reads the byte, and a peer before 0.8 never gets this far: a
+0.8 broker refuses it at the baseline check.
+
+| Code | Name | What the skipped offsets were |
+| --- | --- | --- |
+| `0` | `removed` | Records retention or a trim removed before the reader got there, or records the broker never delivers: a generation start, and a shard's own entries below the offset-rule marker |
+| `1` | `lost_in_reform` | Offsets in `[base next offset, offset_floor)` of a re-form: the control plane saw them committed and the copy the group re-formed from did not hold them, so acknowledged records there were lost (`docs/per-shard-raft.md`, "Re-forming a group") |
+| `2` | `skipped_by_reform` | The rest of a re-form's jump, which it started past to stay clear of every offset an earlier epoch may have handed out. Nobody saw them committed, but a record a copy counted before a power cut may have been there, so a reader must not take them as empty |
+| `255` | `unknown` | Not sent by a broker today. A reader reports any code it does not know under this name |
+
+A reader MUST accept a code it does not know and report it as `unknown`,
+never as `removed`, which would hide a loss. Refusing the frame would end
+every subscription when a later release adds a reason. A new code needs no
+new flag bit, because the byte is always there and the layout does not
+change. Group records and cache watch changes carry the same reason by name, as
+`skipped_reason` (see [GroupRecords](#grouprecords-server---client) and
+[CacheEvent](#cacheevent-server---client)).
+
+When one count covers runs with two reasons, such as records retention
+removed just below a re-form's gap, the batch carries the more serious one:
+`lost_in_reform`, then `skipped_by_reform`, then `removed`.
+
+A broker reads where each re-form's lost range ends from the epoch's record
+in its copy (`raft-epoch`, the base's `lost_end`). A run inside
+`[base next offset, lost_end)` is `lost_in_reform` and the rest of the jump
+is `skipped_by_reform`. A re-form planned before the control plane kept a
+committed next offset records no end, and its whole jump reads as
+`skipped_by_reform`, so a reader should still treat both re-form reasons as
+a possible loss.
+
 ## Event batch publisher
 
 When `flags & 0x2000 != 0`, the batch names the principal that published its
@@ -2896,6 +2958,7 @@ the count:
 ```
 u64 base_offset          # with 0x0020
 u64 skipped_before       # with 0x0800
+u8  skip_reason          # with 0x0800
 u8  publisher_len
 u8[publisher_len] publisher
 u32 count

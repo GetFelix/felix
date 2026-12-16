@@ -298,14 +298,31 @@ pub(crate) fn no_fleet() -> Arc<felix_common::fleet::FleetGate> {
 
 /// [`unbound_shards`] whose data root has not passed the restore gate.
 pub(crate) fn held_shards(broker: &Arc<Broker>) -> Arc<RaftShards> {
+    held_shards_in(broker, no_fleet())
+}
+
+fn held_shards_in(
+    broker: &Arc<Broker>,
+    fleet: Arc<felix_common::fleet::FleetGate>,
+) -> Arc<RaftShards> {
     let runtime =
         GroupRuntime::start("broker-a", timers(), Arc::new(AgreeingPeers)).expect("runtime");
-    RaftShards::new(
-        Arc::clone(broker),
-        runtime,
-        "broker-a".to_string(),
-        no_fleet(),
-    )
+    RaftShards::new(Arc::clone(broker), runtime, "broker-a".to_string(), fleet)
+}
+
+/// [`shards`] whose fleet finalized `raft_batch_entries`, on a broker that
+/// then takes conditional and idempotent batches of several records: each
+/// is one entry.
+pub(crate) fn batched_shards(broker: &Arc<Broker>) -> Arc<RaftShards> {
+    broker.allow_raft_batch_entries_when(|| true);
+    let features = [felix_common::fleet::RAFT_BATCH_ENTRIES.name()];
+    let fleet = Arc::new(felix_common::fleet::FleetGate::seeded(features, features));
+    let shards = held_shards_in(broker, fleet);
+    open_root(broker, &shards);
+    broker.set_read_bounds(Arc::new(crate::shards::routing::CommittedReads::new(
+        Arc::new(engine(&shards)),
+    )));
+    shards
 }
 
 /// Pass `broker`'s data root through the restore gate and let `shards` open
@@ -509,6 +526,8 @@ fn reformed_once() -> crate::shards::watch::RaftBases {
                 term: 1,
             }),
             first_index: 20,
+            first_offset: None,
+            lost_end: None,
         }],
     }
 }
@@ -572,6 +591,8 @@ async fn blank_copy_past_epoch_zero(epoch: u64) {
         bases: vec![RaftEpochBase {
             base_last: None,
             first_index: 1 << 30,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     shards.take(&mut assignments([placed.clone()])).await;
@@ -616,6 +637,8 @@ async fn a_blank_copy_of_an_abandoned_epoch_starts_at_its_first_index() {
         bases: vec![RaftEpochBase {
             base_last: None,
             first_index: FIRST,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     shards.take(&mut assignments([placed.clone()])).await;
@@ -695,6 +718,8 @@ async fn abandoned_copy_returns(epoch: u64) {
         bases: vec![RaftEpochBase {
             base_last: None,
             first_index: 1 << 30,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     abandoned.raft_seed = Some(RaftVoters {
@@ -1425,12 +1450,14 @@ async fn a_term_is_not_served_while_nothing_says_what_committed() {
     take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
     until("the member to lead its group of one", || {
         shards
-            .shard_for(&orders)
-            .is_some_and(|raft| raft.open_term().is_some())
+            .runtime
+            .status(&orders)
+            .is_some_and(|status| status.role == Role::Leader)
     })
     .await;
     tokio::time::sleep(LEAD_RETRY * 10).await;
     assert_eq!(shards.leading(&orders), None);
+    assert_eq!(shards.runtime.led_term(&orders), None);
     shards.runtime.shutdown().await;
 }
 
@@ -2019,67 +2046,21 @@ pub(crate) fn engine(shards: &Arc<RaftShards>) -> crate::shards::routing::Stream
     engine
 }
 
-/// Write `payloads` to `shard`'s group as records `position..` of
-/// `producer_id`'s batch `sequence`, `len` records long, with no check
-/// against the log: what a leader that stops partway leaves. Returns the
-/// first record's offset.
-#[allow(clippy::too_many_arguments)]
+/// Write `payload` to `shard`'s group as `producer_id`'s one-record batch
+/// `sequence`, with no check against the log. Returns its offset.
 pub(crate) async fn write_batch(
     shards: &RaftShards,
     shard: &ShardKey,
     producer_id: u64,
     sequence: u64,
-    position: u32,
-    len: u32,
-    payloads: &[&'static [u8]],
+    payload: &'static [u8],
 ) -> u64 {
-    let records = payloads
-        .iter()
-        .zip(position..)
-        .map(|(payload, at)| {
-            let mark = (producer_id, sequence, at, len);
-            (bytes::Bytes::from_static(payload), Some(mark))
-        })
-        .collect();
-    let written = shards.runtime.write_unchecked(shard, records).await;
+    let record = (
+        bytes::Bytes::from_static(payload),
+        Some((producer_id, sequence)),
+    );
+    let written = shards.runtime.write_unchecked(shard, vec![record]).await;
     written.expect("written")[0]
-}
-
-/// Write `payloads` to `shard`'s group as pieces `position..` of a
-/// conditional batch of `len` records, with no check against the log.
-/// Returns each piece's offset.
-pub(crate) async fn write_cond(
-    shards: &RaftShards,
-    shard: &ShardKey,
-    position: u32,
-    len: u32,
-    payloads: &[&'static [u8]],
-) -> Vec<u64> {
-    let pieces = payloads
-        .iter()
-        .map(|p| bytes::Bytes::from_static(p))
-        .collect();
-    let written = shards
-        .runtime
-        .write_cond_unchecked(shard, position, len, pieces)
-        .await;
-    written.expect("written")
-}
-
-/// Leave `producer_id`'s batch `sequence` cut and then forgotten: its
-/// first record, then the first records of one more cut batch than a log
-/// keeps, each another producer's, so the oldest cut is kept by name only.
-pub(crate) async fn forget_cut(
-    shards: &RaftShards,
-    shard: &ShardKey,
-    producer_id: u64,
-    sequence: u64,
-) {
-    write_batch(shards, shard, producer_id, sequence, 0, 2, &[b"cut"]).await;
-    // The log keeps 4096 cut batches, and the last of these is still open.
-    let others = (1..=4097u64)
-        .map(|other| write_batch(shards, shard, producer_id + other, 0, 0, 2, &[b"other"]));
-    futures::future::join_all(others).await;
 }
 
 /// Routes that ask `shards` first and know every broker's address, with a
@@ -2404,7 +2385,7 @@ async fn shutdown_writes_the_last_batched_log_marks() {
     lead_orders(&shards).await;
     let orders = key("orders", 0);
     for sequence in 0..3 {
-        write_batch(&shards, &orders, 1, sequence, 0, 1, &[b"one"]).await;
+        write_batch(&shards, &orders, 1, sequence, b"one").await;
     }
     let last = written(&shards, &orders);
     let marks = shards.root.get().expect("root").mark_log().clone();
@@ -3265,7 +3246,7 @@ async fn a_deposed_leader_lets_its_subscribers_go() {
     // Served on the term alone: the broker's lease was never granted.
     assert!(stopped_serving(Some(&ingress), &orders).is_none());
 
-    shards.leading.deposed(&orders, term);
+    shards.leading.term_ended(&orders, term);
 
     let ended = tokio::time::timeout(Duration::from_secs(20), receiver.recv()).await;
     assert!(
@@ -3296,9 +3277,10 @@ async fn a_deposed_leader_lets_its_subscribers_go() {
     EngineShards::shutdown(&*shards).await;
 }
 
-/// **A term led again straight after a deposal keeps its own subscribers.**
-/// The deposed term's subscribers are ended by a task; the next term is not
-/// served, so takes no subscriber, until that task is done.
+/// **A term started straight after a deposal keeps its own subscribers.**
+/// The deposed term's subscribers are ended by a task; `Leading` does not
+/// get the next term ready, so the member does not serve it and it takes no
+/// subscriber, until that task is done.
 #[tokio::test]
 async fn a_term_led_again_keeps_its_subscribers() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -3314,20 +3296,17 @@ async fn a_term_led_again_keeps_its_subscribers() {
     };
 
     shards.stall_ends(true);
-    shards.leading.deposed(&orders, term);
-    shards.leading.opened(&orders, term + 1);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        shards.leading(&orders),
-        None,
-        "a term was served before the deposed term's subscribers were ended"
+    shards.leading.term_ended(&orders, term);
+    let mut starting = shards.leading.term_starting(&orders, term + 1);
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut starting).await;
+    assert!(
+        early.is_err(),
+        "a term was ready before the deposed term's subscribers were ended"
     );
 
     shards.stall_ends(false);
-    until("the next term is served", || {
-        shards.leading(&orders) == Some(term + 1)
-    })
-    .await;
+    let ready = tokio::time::timeout(Duration::from_secs(20), starting).await;
+    assert!(ready.expect("ready in time"), "the next term was refused");
     let ended = tokio::time::timeout(Duration::from_secs(20), old.recv()).await;
     assert!(ended.expect("ended in time").is_none());
     let (mut new, _new_guard) = {
@@ -3336,35 +3315,6 @@ async fn a_term_led_again_keeps_its_subscribers() {
     };
     let kept = tokio::time::timeout(Duration::from_millis(300), new.recv()).await;
     assert!(kept.is_err(), "the next term's subscriber was ended");
-    EngineShards::shutdown(&*shards).await;
-}
-
-/// **A tail subscriber is kept only while its term is still in the terms
-/// the deposal clears.** The deposal removes the term, then ends its
-/// subscribers on a task. The member's lead watch can still show the term
-/// after that, so a check on it would keep a subscriber nothing ends.
-#[tokio::test]
-async fn a_tail_subscriber_after_the_deposal_cleared_its_term_is_dropped() {
-    use felix_broker::FollowerReads as _;
-    let root = tempfile::tempdir().expect("tempdir");
-    let broker = broker(root.path()).await;
-    let shards = shards(&broker);
-    let orders = key("orders", 0);
-    take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
-    until("the term is served", || shards.leading(&orders).is_some()).await;
-    let term = shards.leading(&orders).expect("term");
-    let let_through = shards
-        .before_read("t1", "ns", "orders", 0, true)
-        .await
-        .expect("a leader's tail read");
-    assert_eq!(let_through, Some(term));
-
-    shards.stall_ends(true);
-    shards.leading.deposed(&orders, term);
-    assert_eq!(shards.runtime.led_term(&orders), Some(term));
-    let joined = shards.after_tail_join("t1", "ns", "orders", 0, term).await;
-    assert_eq!(joined, Err(felix_broker::NotReadable::Settling));
-    shards.stall_ends(false);
     EngineShards::shutdown(&*shards).await;
 }
 

@@ -54,6 +54,17 @@ impl Order {
         self.lines.lock().len()
     }
 
+    /// Whether a turn of `key` is waiting for an earlier one: a waiter holds
+    /// the line's `moved` until it may go.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    pub(crate) fn waiting(&self, key: u64) -> bool {
+        let lines = self.lines.lock();
+        lines
+            .get(&key)
+            .is_some_and(|line| Arc::strong_count(&line.moved) > 1)
+    }
+
     fn finish(&self, key: u64, number: u64) {
         let mut lines = self.lines.lock();
         let Some(line) = lines.get_mut(&key) else {

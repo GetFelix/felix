@@ -26,8 +26,8 @@ use crate::segment::frame::reader::FrameReader;
 use crate::segment::frame::scan::{FrameScan, scan_frames};
 use crate::segment::frame::writer::{BlankSegment, FrameWriter};
 use crate::segment::frame::{
-    FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameSegmentHeader, PieceTag,
-    WriteFrame, parse_provisional_file_name, provisional_file_name,
+    FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameSegmentHeader, WriteFrame,
+    parse_provisional_file_name, provisional_file_name,
 };
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -78,6 +78,10 @@ pub struct LogStart {
 pub struct EpochStart {
     pub after: LogStart,
     pub first: LogStart,
+    /// Where the offsets the re-form lost end: from `after` up to here the
+    /// control plane saw them committed and the base does not hold them.
+    /// `None` when the re-form recorded no end. Read clamped to the jump.
+    pub lost_end: Option<Offset>,
 }
 
 impl EpochStart {
@@ -96,14 +100,29 @@ impl EpochStart {
     }
 }
 
-/// A re-form epoch as the copy's `raft-epoch` file names it, by index: its
-/// base ends at index `after` and its first entry is at index `first`. The
-/// offsets come from the log, which alone knows where the base ends, so
-/// every member that holds the base derives the same [`EpochStart`].
+/// Why a run of offsets in a re-form's jump holds no record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReformSkip {
+    /// Committed, but the re-form's base did not hold them.
+    Lost,
+    /// Padding above the base no one saw committed.
+    Skipped,
+}
+
+/// A re-form epoch as the copy's `raft-epoch` file names it: its base ends
+/// at index `after` and its first entry is at index `first`. When the file
+/// records the epoch's first offset, the epoch starts there; otherwise the
+/// offsets come from the log, which alone knows where the base ends. Either
+/// way every member that holds the base derives the same [`EpochStart`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpochGap {
     pub after: Index,
     pub first: Index,
+    /// The first offset the re-form planned, from the base's
+    /// `first_offset`. `None` pads by index ([`gap_end_offset`]).
+    pub first_offset: Option<Offset>,
+    /// The base's `lost_end`, see [`EpochStart::lost_end`].
+    pub lost_end: Option<Offset>,
 }
 
 impl EpochGap {
@@ -117,10 +136,19 @@ impl EpochGap {
             after,
             first: LogStart {
                 index: self.first,
-                offset: gap_end_offset(after, self.first),
+                offset: epoch_offset(after, self.first, self.first_offset),
             },
+            lost_end: self.lost_end,
         }
     }
+}
+
+/// Where an epoch at index `first` over a base that ends at `after` starts
+/// its offsets: at `planned`, the first offset the re-form recorded, or by
+/// index padding without one. A planned offset below the base's end is
+/// kept as it is, so [`EpochStart`]'s check refuses it.
+pub fn epoch_offset(after: LogStart, first: Index, planned: Option<Offset>) -> Offset {
+    planned.unwrap_or_else(|| gap_end_offset(after, first))
 }
 
 /// The base offset of a re-form epoch's first entry, at index `first`,
@@ -638,6 +666,26 @@ impl FrameLog {
         self.sealed
             .first()
             .map_or(self.active.header().base_offset, |s| s.header.base_offset)
+    }
+
+    /// Why a reader passing over `run` got none of its offsets, when any of
+    /// them lies in a re-form's jump between an epoch's base and its first
+    /// entry. A run that holds offsets the re-form lost is reported as lost,
+    /// the more serious of the two.
+    pub fn reform_skip(&self, run: std::ops::Range<Offset>) -> Option<ReformSkip> {
+        let overlaps = |from: Offset, to: Offset| from < to && run.start < to && from < run.end;
+        let mut found = None;
+        for epoch in &self.epochs {
+            let (after, first) = (epoch.after.offset, epoch.first.offset);
+            let lost_end = epoch.lost_end.map_or(after, |end| end.clamp(after, first));
+            if overlaps(after, lost_end) {
+                return Some(ReformSkip::Lost);
+            }
+            if overlaps(after, first) {
+                found = Some(ReformSkip::Skipped);
+            }
+        }
+        found
     }
 
     /// The last entry on disk, at or below the purged id too.
@@ -1689,44 +1737,9 @@ impl FrameLog {
     /// start before `offset`; [`Frame::records_from`] gives its records from
     /// there. Entries that hold no record and entries at or below the
     /// purged id are passed over.
-    ///
-    /// A conditional batch stored as pieces is returned only whole: a read
-    /// that starts inside one goes back to its first piece, one that ends
-    /// inside one reads on until its last piece, a batch a leader change cut
-    /// short is never returned, and one whose last piece is not yet in the
-    /// log is held back.
     pub fn read_from_offset(&self, offset: Offset, max_bytes: u64) -> Result<Vec<Frame>> {
         self.check_usable()?;
-        let mut raw = self.read_raw(offset, max_bytes)?;
-        if let Some(first) = raw.first()
-            && let Some(piece) = conditional_piece(first)
-            && piece.position > 0
-        {
-            // Pieces sit at consecutive indexes and take one offset each.
-            let batch_index = first.index.saturating_back(u64::from(piece.position));
-            if batch_index < self.first_index() {
-                // The batch's first pieces were purged, so it can never be
-                // read whole. Its offsets are gone like any purged ones.
-                return Err(StorageError::Trimmed {
-                    requested: offset,
-                    oldest: first.base_offset + u64::from(piece.len - piece.position),
-                    trim_headers: None,
-                });
-            }
-            let start = first.base_offset.saturating_sub(u64::from(piece.position));
-            raw = self.read_raw(start, max_bytes)?;
-        }
-        // A page that ends inside a batch reads the rest of that batch only,
-        // so a read returns at most `max_bytes` and one batch more.
-        if let Some(last) = raw.last()
-            && let Some(piece) = conditional_piece(last)
-            && piece.position + 1 < piece.len
-        {
-            let rest = u64::from(piece.len - 1 - piece.position);
-            let more = self.read_range(last.index.next(), last.index.next().forward(rest))?;
-            raw.extend(more.into_iter().filter(|frame| frame.count() > 0));
-        }
-        let mut frames = whole_batches(raw);
+        let mut frames = self.read_raw(offset, max_bytes)?;
         frames.retain(|frame| frame.end_offset().is_none_or(|end| end > offset));
         Ok(frames)
     }
@@ -1818,43 +1831,6 @@ fn sealed_from(writer: &FrameWriter) -> Sealed {
         end: writer.size_bytes(),
         next_index: writer.next_index(),
     }
-}
-
-/// The piece tag of a conditional batch's record.
-fn conditional_piece(frame: &Frame) -> Option<PieceTag> {
-    match frame.kind {
-        FrameKind::Piece(piece) if piece.conditional() => Some(piece),
-        _ => None,
-    }
-}
-
-/// `frames` with every conditional batch that is not whole taken out: one
-/// cut short by a leader change, and one still waiting for its last piece.
-/// A batch's pieces are at consecutive indexes, in order, with one length.
-fn whole_batches(frames: Vec<Frame>) -> Vec<Frame> {
-    let mut whole = Vec::with_capacity(frames.len());
-    let mut pending: Vec<Frame> = Vec::new();
-    for frame in frames {
-        let Some(piece) = conditional_piece(&frame) else {
-            pending.clear();
-            whole.push(frame);
-            continue;
-        };
-        let follows = pending.last().is_none_or(|before| {
-            before.index.next() == frame.index
-                && conditional_piece(before).is_some_and(|b| b.len == piece.len)
-        });
-        if !follows || piece.position as usize != pending.len() {
-            pending.clear();
-        }
-        if piece.position as usize == pending.len() {
-            pending.push(frame);
-            if piece.position + 1 == piece.len {
-                whole.append(&mut pending);
-            }
-        }
-    }
-    whole
 }
 
 /// Whether the segment at `first` was created but its header never reached

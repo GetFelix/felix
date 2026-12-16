@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use crate::model::RaftGroupRecord;
 use crate::model::{
     PendingSet, PlacedInEpoch, RaftEpochBase, RaftFloor, RaftLogId, RaftOrdered, RaftSeed,
     RaftTarget, ShardKey, ShardKind,
@@ -54,32 +55,29 @@ fn alone() -> ShardAssignment {
             brokers: set(&["a"]),
         }),
         switch: None,
-        raft_copy_ids: copies(&[("a", 11)]),
-        raft_target_counter: 0,
-        raft_target: Some(target(1, &[("a", 11)])),
-        raft_floor: Some(RaftFloor {
-            incarnation: 3,
-            offset_floor: 40,
-            epoch: 0,
-            index: 40,
-            term: 5,
-        }),
-        raft_formed: None,
-        raft_voters: None,
-        raft_seed: Some(RaftSeed {
-            incarnation: 3,
-            epoch: 0,
-            members: copies(&[("a", 11)]),
-            starts: BTreeMap::new(),
-        }),
-        raft_bases: None,
-        raft_leader: None,
-        raft_ordered: Some(RaftOrdered {
-            incarnation: 3,
-            epoch: 0,
-            targets: vec![target(1, &[("a", 11)])],
-            lost: false,
-        }),
+        raft: RaftGroupRecord::default()
+            .with_copy_ids(copies(&[("a", 11)]))
+            .with_target(Some(target(1, &[("a", 11)])))
+            .with_floor(Some(RaftFloor {
+                incarnation: 3,
+                offset_floor: 40,
+                epoch: 0,
+                index: 40,
+                term: 5,
+                next_offset: None,
+            }))
+            .with_seed(Some(RaftSeed {
+                incarnation: 3,
+                epoch: 0,
+                members: copies(&[("a", 11)]),
+                starts: BTreeMap::new(),
+            }))
+            .with_ordered(Some(RaftOrdered {
+                incarnation: 3,
+                epoch: 0,
+                targets: vec![target(1, &[("a", 11)])],
+                lost: false,
+            })),
     }
 }
 
@@ -87,6 +85,7 @@ fn facts() -> AloneFacts {
     AloneFacts {
         replication_factor: Some(1),
         declared_dead: false,
+        offsets: false,
     }
 }
 
@@ -98,6 +97,8 @@ fn base(first_index: u64) -> RaftEpochBase {
             term: 5,
         }),
         first_index,
+        first_offset: None,
+        lost_end: None,
     }
 }
 
@@ -152,10 +153,10 @@ fn a_group_of_one_starts_its_next_epoch() {
     assert_eq!(shard.start_alone("a", facts(), &request()), Ok(true));
     assert_eq!(shard.group_epoch(), 1);
     assert_eq!(
-        shard.raft_bases.as_ref().expect("bases").bases,
+        shard.raft.bases.as_ref().expect("bases").bases,
         vec![base(45)]
     );
-    let seed = shard.raft_seed.as_ref().expect("seed");
+    let seed = shard.raft.seed.as_ref().expect("seed");
     assert_eq!(
         (seed.epoch, &seed.members, &seed.starts),
         (1, &request().voters, &request().starts)
@@ -167,7 +168,7 @@ fn a_group_of_one_starts_its_next_epoch() {
             .map(|placed| (placed.epoch, placed.brokers.clone())),
         Some((1, set(&["a"])))
     );
-    let ordered = shard.raft_ordered.as_ref().expect("ordered");
+    let ordered = shard.raft.ordered.as_ref().expect("ordered");
     assert_eq!((ordered.epoch, ordered.targets.len()), (1, 0));
 }
 
@@ -218,9 +219,9 @@ fn a_group_of_three_with_two_lost_is_refused() {
         epoch: 0,
         brokers: set(&["a", "b", "c"]),
     });
-    shard.raft_seed.as_mut().expect("seed").members = copies(&[("a", 11), ("b", 12), ("c", 13)]);
-    shard.raft_target = Some(target(1, &[("a", 11), ("b", 12), ("c", 13)]));
-    shard.raft_ordered.as_mut().expect("ordered").targets =
+    shard.raft.seed.as_mut().expect("seed").members = copies(&[("a", 11), ("b", 12), ("c", 13)]);
+    shard.raft.target = Some(target(1, &[("a", 11), ("b", 12), ("c", 13)]));
+    shard.raft.ordered.as_mut().expect("ordered").targets =
         vec![target(1, &[("a", 11), ("b", 12), ("c", 13)])];
     let three = AloneFacts {
         replication_factor: Some(3),
@@ -327,19 +328,19 @@ fn another_placed_broker_is_refused() {
 fn a_seed_target_or_list_naming_another_broker_is_refused() {
     let wider = |pairs: &[(&str, u64)]| target(2, pairs);
     let mut seed = alone();
-    seed.raft_seed.as_mut().expect("seed").members = copies(&[("a", 11), ("b", 12)]);
+    seed.raft.seed.as_mut().expect("seed").members = copies(&[("a", 11), ("b", 12)]);
     assert_eq!(
         not_alone(refused(seed, "a", facts(), &request())),
         "the epoch's seed is not this broker alone"
     );
     let mut no_seed = alone();
-    no_seed.raft_seed = None;
+    no_seed.raft.seed = None;
     assert_eq!(
         not_alone(refused(no_seed, "a", facts(), &request())),
         "the epoch's seed is not this broker alone"
     );
     let mut old_seed = alone();
-    old_seed.raft_seed.as_mut().expect("seed").incarnation = 2;
+    old_seed.raft.seed.as_mut().expect("seed").incarnation = 2;
     assert_eq!(
         not_alone(refused(old_seed, "a", facts(), &request())),
         "the epoch's seed is not this broker alone"
@@ -347,7 +348,8 @@ fn a_seed_target_or_list_naming_another_broker_is_refused() {
 
     let mut ordered = alone();
     ordered
-        .raft_ordered
+        .raft
+        .ordered
         .as_mut()
         .expect("ordered")
         .targets
@@ -357,20 +359,20 @@ fn a_seed_target_or_list_naming_another_broker_is_refused() {
         "a target ordered in the epoch names another broker"
     );
     let mut lost = alone();
-    lost.raft_ordered.as_mut().expect("ordered").lost = true;
+    lost.raft.ordered.as_mut().expect("ordered").lost = true;
     assert_eq!(
         not_alone(refused(lost, "a", facts(), &request())),
         "a target ordered in the epoch names another broker"
     );
     let mut no_list = alone();
-    no_list.raft_ordered = None;
+    no_list.raft.ordered = None;
     assert_eq!(
         not_alone(refused(no_list, "a", facts(), &request())),
         "a target ordered in the epoch names another broker"
     );
 
     let mut stored = alone();
-    stored.raft_target = Some(wider(&[("a", 11), ("b", 12)]));
+    stored.raft.target = Some(wider(&[("a", 11), ("b", 12)]));
     assert_eq!(
         not_alone(refused(stored, "a", facts(), &request())),
         "the stored target names another broker"
@@ -400,7 +402,7 @@ fn a_stale_epoch_or_a_raised_floor_is_refused() {
     );
 
     let mut raised = alone();
-    raised.raft_floor.as_mut().expect("floor").offset_floor = 50;
+    raised.raft.floor.as_mut().expect("floor").offset_floor = 50;
     assert_eq!(
         refused(raised, "a", facts(), &request()),
         AloneReformError::Write(ReformWriteError::FloorRaised {

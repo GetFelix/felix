@@ -155,10 +155,16 @@ impl RaftShards {
         all
     }
 
-    /// Every shard of every in-memory stream registered here, each served as
-    /// a memory group led by this broker alone.
+    /// Every shard of every in-memory stream registered here, and every
+    /// cache when the cache store keeps no logs, each served as a memory
+    /// group led by this broker alone.
     async fn standalone_memory_assignments(&self) -> HashMap<ShardKey, ShardAssignment> {
         let mut all = HashMap::default();
+        let mut add = |key: ShardKey, incarnation: u64| {
+            let mut assignment = alone(key.clone(), incarnation, None);
+            assignment.generation = alone_memory_generation(incarnation);
+            all.insert(key, assignment);
+        };
         for tenant in self.broker.tenant_ids().await {
             for (namespace, stream, metadata) in self.broker.tenant_streams(&tenant).await {
                 if metadata.durable {
@@ -172,10 +178,20 @@ impl RaftShards {
                         shard,
                         kind: ShardKind::Stream,
                     };
-                    let mut assignment = alone(key.clone(), metadata.incarnation, None);
-                    assignment.generation = alone_memory_generation(metadata.incarnation);
-                    all.insert(key, assignment);
+                    add(key, metadata.incarnation);
                 }
+            }
+        }
+        if self.broker.cache().as_log_cache().is_none() {
+            for (tenant_id, namespace, cache, metadata) in self.broker.registered_caches().await {
+                let key = ShardKey {
+                    tenant_id,
+                    namespace,
+                    stream: cache,
+                    shard: 0,
+                    kind: ShardKind::Cache,
+                };
+                add(key, metadata.incarnation);
             }
         }
         all
@@ -193,14 +209,11 @@ impl RaftShards {
     }
 
     /// Open `key`'s memory group now, on a standalone broker, if its stream
-    /// is registered here in memory, and return the generation it serves
-    /// at. The feed would open it within a pass; a publish that finds no
-    /// group asks here instead, so the first write to a new stream is
-    /// served rather than refused.
+    /// or cache is registered here in memory, and return the generation it
+    /// serves at. The feed would open it within a pass; a write that finds
+    /// no group asks here instead, so the first write to a new stream or
+    /// cache is served rather than refused.
     pub(crate) async fn serve_alone_in_memory(&self, key: &ShardKey) -> Option<u64> {
-        if key.kind != ShardKind::Stream {
-            return None;
-        }
         self.memory.serve_now(key, alone_memory_generation).await
     }
 
@@ -247,6 +260,12 @@ impl RaftShards {
                 // No control plane holds a floor; the copy and its
                 // bases are all there is.
                 floor: None,
+                next_offset: None,
+                // Offsets start at the first index unless the copy held batch
+                // entries, which the plan then covers in offsets
+                // (`plan_reform_as`). Without them a standalone copy still
+                // opens on an older build.
+                offsets: false,
             })
             .await?;
         if let Aloned::Reformed { epoch } = done {

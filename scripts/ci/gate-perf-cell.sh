@@ -9,6 +9,22 @@
 # brokers served it as memory groups and a baseline's did not; a trial that cannot show
 # it fails instead of reporting.
 #
+# <rf> `cache` is a cache cell: no cluster, one standalone broker without storage, and
+# felix-loadgen's cache scenario (standalone-cache-trial.sh). A cache-put-* cell reports
+# the puts, a cache-get-* cell the gets; <batch> and <secs> are ignored.
+#
+# <rf> `standalone` is one standalone broker without storage serving an in-memory stream,
+# driven by the ingest scenario (standalone-stream-trial.sh). A Raft side must have served
+# the stream as a memory group and a baseline must not. CLUSTER picks the client mode on
+# both sides (see standalone-stream-trial.sh); the queue and fanout inputs do not apply.
+#
+# A cell named <prefix>-cache-<suffix> with a numeric <rf> is a replicated cache: the
+# cluster gets a one-shard durable cache `perfcache` at that factor beside the stream,
+# and felix-loadgen's cache scenario puts then gets 1 KiB values through it. One trial
+# writes two rows, <prefix>-cache-put-<suffix> and <prefix>-cache-get-<suffix>. A Raft
+# side fails unless the cache's directories carry the Raft marker. CACHE_WARMUP,
+# CACHE_TOTAL and CACHE_CONCURRENCY are as in standalone-cache-trial.sh.
+#
 # A queue cell (QUEUE_TOTAL set) drains a durable stream through one consumer group
 # instead: <batch> is the poll batch, and the trial fails unless every record was acked
 # and the group was left with nothing in flight.
@@ -66,6 +82,53 @@ bin=${1:?bin dir}; side=${2:?side}; cell=${3:?cell}; rf=${4:?replication factor}
 payload=${5:?payload bytes}; batch=${6:?batch}; secs=${7:?seconds}; round=${8:?round}
 results=${9:?results file}
 
+# A cache cell (<rf> cache) has no cluster: one standalone broker without storage,
+# measured by standalone-cache-trial.sh. Its row is the put or the get half.
+if [ "$rf" = cache ]; then
+  case "$cell" in
+    cache-put*) op="put" ;;
+    cache-get*) op="get" ;;
+    *) echo "a cache cell is named cache-put-* or cache-get-*, not $cell" >&2; exit 2 ;;
+  esac
+  [ -z "${ENGINE:-}" ] || export FELIX_SHARD_ENGINE=$ENGINE
+  row=$(mktemp)
+  trap 'rm -f "$row"' EXIT
+  LOG_DIR=${UP_LOG_DIR:-} \
+    "$(dirname "$0")/standalone-cache-trial.sh" "$bin" "$side-$cell-r$round" "$payload" "$row"
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "${ENGINE:-}" --arg op "$op" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine,
+      msg_s: .[$op].throughput_op_s, p50_us: .[$op].latency_us.p50, p99_us: .[$op].latency_us.p99,
+      n: .[$op].n, concurrency: .concurrency}' "$row" >>"$results"
+  exit 0
+fi
+
+# A standalone cell has no cluster either: one broker without storage, an in-memory stream.
+if [ "$rf" = standalone ]; then
+  [ -z "${QUEUE_TOTAL:-}${FANOUT_TOTAL:-}" ] || { echo "a standalone cell runs the ingest scenario only" >&2; exit 2; }
+  row=$(mktemp)
+  trap 'rm -f "$row"' EXIT
+  LOG_DIR=${UP_LOG_DIR:-} \
+    "$(dirname "$0")/standalone-stream-trial.sh" "$bin" "$side-$cell-r$round" "$payload" "$batch" "$secs" "$row"
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "${ENGINE:-}" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: .cluster,
+      forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
+      msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
+      p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends,
+      failed_send_reasons: .failed_send_reasons, first_failed_send_ms: .first_failed_send_ms}' "$row" >>"$results"
+  exit 0
+fi
+
+cluster_cache=false
+case "$cell" in *-cache-*) cluster_cache=true ;; esac
+if [ "$cluster_cache" = true ]; then
+  [[ "$rf" =~ ^[1-9]$ ]] || { echo "a replicated cache cell takes a numeric replication factor, not $rf" >&2; exit 2; }
+  [ -z "${QUEUE_TOTAL:-}${FANOUT_TOTAL:-}" ] || { echo "a cache cell runs no queue or fanout" >&2; exit 2; }
+  cache_warmup=${CACHE_WARMUP:-5000}; cache_total=${CACHE_TOTAL:-100000}; cache_workers=${CACHE_CONCURRENCY:-8}
+  for n in "$cache_warmup" "$cache_total" "$cache_workers"; do
+    [[ "$n" =~ ^[0-9]{1,9}$ ]] || { echo "CACHE_WARMUP, CACHE_TOTAL and CACHE_CONCURRENCY must be numbers" >&2; exit 2; }
+  done
+fi
+
 work=$(mktemp -d)
 export TMPDIR=$work
 # Brokers would otherwise reserve full segments up front.
@@ -100,7 +163,7 @@ case "$cluster_mode" in on|off) ;; *) echo "CLUSTER must be on or off" >&2; exit
 # Checked before anything starts. A loadgen from before the flag rejects it, so ask the
 # binary instead of assuming; current builds list --cluster as a no-op (it is their default).
 use_cluster=false
-if [ -z "${FANOUT_TOTAL:-}" ] && [ -z "$queue_total" ] && [ "$cluster_mode" = on ]; then
+if [ -z "${FANOUT_TOTAL:-}" ] && [ -z "$queue_total" ] && [ "$cluster_cache" = false ] && [ "$cluster_mode" = on ]; then
   "$(dirname "$0")/loadgen-supports-cluster.sh" "$bin/felix-loadgen" \
     || { echo "::error::$side's felix-loadgen has no --cluster, so $cell cannot publish to shard leaders" >&2; exit 2; }
   use_cluster=true
@@ -143,6 +206,7 @@ nodes=3
 stream=(--stream perf --replication-factor "$rf")
 [ "$rf" = mem ] && stream=(--stream perf --replication-factor 1 --in-memory)
 [ -z "$queue_total" ] || stream+=(--shards "$queue_shards")
+[ "$cluster_cache" = false ] || stream+=(--cache perfcache)
 env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up --nodes "$nodes" "${stream[@]}" >"$work/up.log" 2>&1 &
 cluster_pid=$!
 for _ in $(seq 1 240); do
@@ -170,6 +234,10 @@ if [ -n "$queue_total" ]; then
   load=(--scenario queue --poll-batch "$batch" --consumers "$queue_consumers" --shards "$queue_shards"
         --warmup $((queue_total / 10)) --total "$queue_total")
   echo "loadgen mode: $side $cell round $round queue: poll batch $batch, $queue_consumers consumer(s) on each of $queue_shards shard(s), $queue_total records, consumers follow shard leaders"
+elif [ "$cluster_cache" = true ]; then
+  load=(--scenario cache --cache perfcache --warmup "$cache_warmup" --total "$cache_total"
+        --concurrency "$cache_workers")
+  echo "loadgen mode: $side $cell round $round cache: $cache_workers workers, $cache_total puts then gets on perfcache"
 elif [ -n "${FANOUT_TOTAL:-}" ]; then
   load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
   if [ -n "${FANOUT_RATE:-}" ]; then
@@ -239,6 +307,17 @@ case "${engine:-default}:$markers" in
   *) echo "asked for ${engine:-the release default} but $markers shard directories carry the raft marker" >&2; exit 1 ;;
 esac
 
+if [ "$cluster_cache" = true ]; then
+  # The stream's directories carry the marker either way, so check the cache's own.
+  cache_markers=$(find "$work" -type f -path '*/caches/*' -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
+  grep -q '^cache perfcache: .*replication factor '"$rf"'$' "$work/up.log" \
+    || { echo "::error::$side $cell round $round: the harness did not create perfcache at replication factor $rf" >&2; exit 1; }
+  echo "cache check: $side $cell round $round: $cache_markers cache directories carry the raft marker"
+  case "${engine:-default}:$cache_markers" in
+    raft:0) echo "::error::asked for raft but no cache directory carries the raft marker" >&2; exit 1 ;;
+  esac
+fi
+
 line=$(grep '^LOADGEN_JSON ' "$work/loadgen.out" | head -1 | cut -d' ' -f2-)
 [ -n "$line" ] || { echo "no LOADGEN_JSON line" >&2; exit 1; }
 # In cluster mode a client sends to the owner, so a forwarded send means it did not.
@@ -287,6 +366,13 @@ if [ -n "$queue_total" ]; then
       published: .published, polls: .polls, redeliveries: .redeliveries, ack_failures: .ack_failures,
       foreign_records: .foreign_records, duplicate_records: .duplicate_records,
       group_tail: .group_tail, drain_msg_s: .drain_throughput_msg_s}' <<<"$line" >>"$results"
+elif [ "$cluster_cache" = true ]; then
+  for op in put get; do
+    jq -c --arg side "$side" --arg cell "${cell/-cache-/-cache-$op-}" --argjson round "$round" --arg engine "$engine" --arg op "$op" \
+      '{side: $side, cell: $cell, round: $round, engine: $engine,
+        msg_s: .[$op].throughput_op_s, p50_us: .[$op].latency_us.p50, p99_us: .[$op].latency_us.p99,
+        n: .[$op].n, concurrency: .concurrency}' <<<"$line" >>"$results"
+  done
 elif [ -n "${FANOUT_TOTAL:-}" ]; then
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
     '{side: $side, cell: $cell, round: $round, engine: $engine,

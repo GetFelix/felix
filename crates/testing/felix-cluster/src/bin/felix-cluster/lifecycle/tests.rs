@@ -1,4 +1,4 @@
-use super::{perf_broker_env, up_stream};
+use super::{perf_broker_env, up_cache, up_stream};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|arg| arg.to_string()).collect()
@@ -60,4 +60,15 @@ fn up_hands_the_engine_and_fsync_choice_to_the_brokers() {
         ]
     );
     assert!(perf_broker_env(|_| None).is_empty());
+}
+
+#[test]
+fn a_cache_is_made_only_when_named_and_takes_the_factor() {
+    assert!(up_cache(&args(&["up"])).unwrap().is_none());
+    let spec = up_cache(&args(&["up", "--cache", "kv", "--replication-factor", "3"]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.name, "kv");
+    assert_eq!((spec.shards, spec.replication_factor), (1, 3));
+    assert_eq!(spec.consistency, "Quorum");
 }

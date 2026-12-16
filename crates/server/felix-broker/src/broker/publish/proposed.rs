@@ -16,7 +16,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use felix_storage::CommitTurn;
 use felix_storage::disk_log::ProducerSequence;
-use felix_storage::log::PayloadDigest;
 use tokio::sync::oneshot;
 
 use super::completion::release_inline;
@@ -162,13 +161,12 @@ impl Broker {
     /// delivered. See `docs/per-shard-raft.md`, "Conditional publishes".
     ///
     /// Several records must land at `expected` and the offsets after it, all
-    /// or none: each is a conditional piece naming its place, so a cut
-    /// prefix is skipped by every reader (`felix_storage::log::conditional`).
+    /// or none, so `propose` must write them as one entry.
     ///
     /// No record is [`BrokerError::EmptyConditionalPublish`], and more than
     /// one is [`BrokerError::NotOnEngineStream`] until
-    /// [`Self::allow_raft_conditional_batches_when`] allows them, with
-    /// `propose` not called.
+    /// [`Self::allow_raft_batch_entries_when`] allows them, with
+    /// `propose` not called and nothing written.
     #[allow(clippy::too_many_arguments)]
     pub fn propose_publish_at<F, E>(
         &self,
@@ -189,7 +187,7 @@ impl Broker {
         if payload.is_empty() {
             return Err(BrokerError::EmptyConditionalPublish);
         }
-        if payload.len() != 1 && !self.raft_conditional_batches_allowed() {
+        if payload.len() != 1 && !self.raft_batch_entries_allowed() {
             return Err(BrokerError::NotOnEngineStream {
                 what: SEVERAL_CONDITIONAL,
             });
@@ -313,25 +311,16 @@ impl Broker {
     /// polled by then.
     ///
     /// `propose` is also given the records to write ([`OwedRecords`]) and
-    /// must store each with the producer's id, the sequence, its place in
-    /// the batch and the batch's length.
+    /// must store the batch as one entry with the producer's id and the
+    /// sequence, so a log holds all of it or none.
     ///
     /// A batch the log already holds is [`IdempotentProposal::Held`], with
     /// nothing handed over. Its record may not be committed yet; the
     /// caller answers once it is.
     ///
-    /// A new batch of several records is handed over whole, so the engine
-    /// admits or refuses it as one write. A leader change can still leave
-    /// only its start in the next leader's log; the re-send finishes it, as
-    /// below.
-    ///
-    /// A batch the log holds part of (a leader stopped partway) is never
-    /// written again whole. A re-send whose start differs from the records
-    /// held is refused with [`BrokerError::SequenceReused`] whatever `reuse`
-    /// is, only the records the log does not hold are handed
-    /// to `propose`, and the answer's first offset is the start's. When
-    /// the log cannot tell what it holds of the batch, the re-send is
-    /// refused with [`BrokerError::SequenceExpired`]. See
+    /// A batch of more than one record is [`BrokerError::NotOnEngineStream`]
+    /// until [`Self::allow_raft_batch_entries_when`] allows it, with
+    /// `propose` not called and nothing written. See
     /// `docs/per-shard-raft.md`, "Idempotent publishes".
     #[allow(clippy::too_many_arguments)]
     pub fn propose_idempotent<F, E>(
@@ -339,8 +328,8 @@ impl Broker {
         handle: &StreamHandle,
         turn: ProducerTurn,
         sequence: u64,
-        mut payloads: Vec<Bytes>,
-        mut attribution: Attribution,
+        payloads: Vec<Bytes>,
+        attribution: Attribution,
         reuse: SequenceReuse,
         stalled_after: Duration,
         propose: impl FnOnce(u64, ProducerTurn, OwedRecords) -> F,
@@ -351,102 +340,60 @@ impl Broker {
             + 'static,
         E: Send + 'static,
     {
+        if payloads.len() > 1 && !self.raft_batch_entries_allowed() {
+            return Err(BrokerError::NotOnEngineStream {
+                what: SEVERAL_IDEMPOTENT,
+            });
+        }
         let Some(log) = &handle.state.durable else {
             return Err(BrokerError::Storage(
                 "an idempotent batch was proposed on a stream with no log".to_string(),
             ));
         };
         let producer_id = turn.producer_id;
-        let len = payloads.len();
-        let mut position = 0;
-        let mut batch_first = None;
-        // Asked first: the log's place for the producer does not count a
-        // batch it holds only part of, and would call this one new.
-        if let Some(unfinished) = log.producer_unfinished(producer_id, sequence) {
-            let held = unfinished.held as usize;
-            let Some(first) = unfinished.first else {
+        match log.producer_sequence(producer_id, sequence) {
+            ProducerSequence::Held {
+                first,
+                last,
+                digest,
+            } => {
+                reuse.check(sequence, digest, &payloads)?;
+                return Ok(IdempotentProposal::Held { first, last });
+            }
+            ProducerSequence::Unknown if sequence != 0 => {
+                return Err(BrokerError::UnknownProducer { producer_id });
+            }
+            ProducerSequence::Gap { expected } => {
+                return Err(BrokerError::SequenceGap { expected });
+            }
+            ProducerSequence::Expired
+            | ProducerSequence::Partial { .. }
+            | ProducerSequence::Retired => {
                 return Err(BrokerError::SequenceExpired { sequence });
-            };
-            if unfinished.len as usize != len || held >= len {
-                return Err(BrokerError::SequenceExpired { sequence });
             }
-            // Whatever `reuse` says: writing the rest of other payloads
-            // after this start would make one batch of two.
-            match unfinished.digest {
-                Some(start) if start == PayloadDigest::of(&payloads[..held]) => {}
-                Some(_) => return Err(BrokerError::SequenceReused { sequence }),
-                None => return Err(BrokerError::SequenceExpired { sequence }),
-            }
-            payloads.drain(..held);
-            if let Some(headers) = &mut attribution.headers {
-                headers.drain(..held.min(headers.len()));
-            }
-            // A rest with no block is stored, and so read back, without any.
-            if attribution
-                .headers
-                .as_ref()
-                .is_some_and(|headers| headers.iter().all(Option::is_none))
-            {
-                attribution.headers = None;
-            }
-            position = unfinished.held;
-            batch_first = Some(first);
-        } else {
-            match log.producer_sequence(producer_id, sequence) {
-                ProducerSequence::Held {
-                    first,
-                    last,
-                    digest,
-                } => {
-                    reuse.check(sequence, digest, &payloads)?;
-                    return Ok(IdempotentProposal::Held { first, last });
-                }
-                ProducerSequence::Unknown if sequence != 0 => {
-                    return Err(BrokerError::UnknownProducer { producer_id });
-                }
-                ProducerSequence::Gap { expected } => {
-                    return Err(BrokerError::SequenceGap { expected });
-                }
-                // An open batch is unfinished, and the producer's turn
-                // keeps one from opening between the two looks.
-                ProducerSequence::Expired | ProducerSequence::Partial { .. } => {
-                    return Err(BrokerError::SequenceExpired { sequence });
-                }
-                ProducerSequence::Retired => {
-                    return Err(BrokerError::SequenceExpired { sequence });
-                }
-                ProducerSequence::Unknown | ProducerSequence::Next => {}
-            }
+            ProducerSequence::Unknown | ProducerSequence::Next => {}
         }
         let owed = OwedRecords {
             payloads: payloads.clone(),
             headers: attribution.headers.clone(),
-            position,
-            len: len as u32,
         };
-        let mut proposed = self.propose_publish_with(
+        let proposed = self.propose_publish_with(
             handle,
             payloads,
             attribution,
             stalled_after,
             |timestamp_micros| propose(timestamp_micros, turn, owed),
         )?;
-        proposed.batch_first = batch_first;
         Ok(IdempotentProposal::Proposed(proposed))
     }
 }
 
-/// The records [`Broker::propose_idempotent`] hands to the engine: a whole
-/// batch, or the rest of one the log holds the start of.
+/// The records [`Broker::propose_idempotent`] hands to the engine: the
+/// whole batch.
 pub struct OwedRecords {
     pub payloads: Vec<Bytes>,
     /// Each record's headers block, when any has one.
     pub headers: Option<Vec<Option<Bytes>>>,
-    /// The first record's place in the producer's batch. Zero for a whole
-    /// batch.
-    pub position: u32,
-    /// Records in the producer's whole batch.
-    pub len: u32,
 }
 
 /// A batch's publisher and each record's key and headers block, for a
@@ -458,8 +405,13 @@ pub struct Attribution {
     pub headers: Option<Vec<Option<Bytes>>>,
 }
 
-/// What [`Broker::propose_publish_at`] refuses.
-const SEVERAL_CONDITIONAL: &str = "conditional publishes of more than one record";
+/// What [`Broker::propose_publish_at`] refuses until the fleet takes batch
+/// entries.
+const SEVERAL_CONDITIONAL: &str =
+    "conditional publishes of more than one record until the fleet finalizes raft_batch_entries";
+/// What [`Broker::propose_idempotent`] refuses until then.
+const SEVERAL_IDEMPOTENT: &str =
+    "idempotent batches of more than one record until the fleet finalizes raft_batch_entries";
 
 /// The offset a conditional publish must land at, and its answer when it
 /// does not.
@@ -570,8 +522,8 @@ pub struct ProposedPublish<E: Send + 'static> {
     answer_early: bool,
     answer_at: Option<oneshot::Receiver<u64>>,
     answer_within: Option<AnswerWithin<E>>,
-    /// Where the batch starts when these records are only the rest of it:
-    /// the first offset of the start an earlier leader wrote.
+    /// Where the answer starts when the log already held the first of the
+    /// records sent: the first held record's offset.
     pub(super) batch_first: Option<u64>,
 }
 
@@ -620,10 +572,7 @@ impl<E: Send + 'static> ProposedPublish<E> {
     /// Wait until the batch is committed and queued for delivery behind
     /// every batch handed over before it, not for its fanout, or until
     /// [`Self::answer_at`] says it may be answered. Reports its offsets and
-    /// no subscribers. The offsets of a batch finished
-    /// after a leader stopped partway run from the start's first record to
-    /// the last one written now, and are not one run: other records lie
-    /// between its pieces.
+    /// no subscribers.
     pub async fn complete(mut self) -> std::result::Result<PublishOutcome, E> {
         self.answer().await
     }
@@ -896,6 +845,7 @@ async fn finish<E>(
             trim: None,
             ring_applied: applied.take(),
             skipped_before: at.skipped_before,
+            skip_reason: felix_wire::SkipReason::Removed,
             gap: false,
             gap_end: None,
             blanks: 0,

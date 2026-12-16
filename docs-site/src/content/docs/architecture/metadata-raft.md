@@ -42,10 +42,10 @@ flowchart LR
 
 - The broker contract is frozen. Snapshots, change feeds, heartbeats and
   leases keep their shape. The design lives entirely behind the store
-  traits where the memory/Raft split already lives, and the same
+  where the memory/Raft split already lives (its write port), and the same
   contract test suites run against both backends.
 - The state machine is the in-memory store. `InMemoryStore` already
-  implements every store trait; Raft puts a command log in front of it.
+  holds all metadata state; Raft puts a command log in front of it.
   Commands are API-shaped (`CreateStream`, `RegisterNode`,
   `BootstrapTenantAuth`), so the log's total ordering closes every check-then-act race.
 - Apply is deterministic. Timestamps are stamped at propose time and

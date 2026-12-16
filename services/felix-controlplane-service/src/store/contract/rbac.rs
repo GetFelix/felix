@@ -1,13 +1,14 @@
 //! RBAC rule removal every backend must satisfy.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::model::Tenant;
-use crate::store::{ControlPlaneAuthStore, StoreError};
+use crate::store::StoreError;
 
 const TENANT: &str = "rbac-t";
 
-pub(crate) async fn run_rbac_contract(store: Arc<dyn ControlPlaneAuthStore>) {
+pub(crate) async fn run_rbac_contract(store: Arc<MetadataStore>) {
     store
         .create_tenant(Tenant {
             tenant_id: TENANT.to_string(),
@@ -27,7 +28,7 @@ fn policy(object: &str) -> PolicyRule {
     }
 }
 
-async fn removing_a_policy_leaves_the_others(store: &dyn ControlPlaneAuthStore) {
+async fn removing_a_policy_leaves_the_others(store: &MetadataStore) {
     let kept = policy("stream:rbac-t/ns/kept");
     let removed = policy("stream:rbac-t/ns/removed");
     store.add_rbac_policy(TENANT, kept.clone()).await.unwrap();
@@ -56,7 +57,7 @@ async fn removing_a_policy_leaves_the_others(store: &dyn ControlPlaneAuthStore) 
     ));
 }
 
-async fn removing_a_grouping_leaves_the_others(store: &dyn ControlPlaneAuthStore) {
+async fn removing_a_grouping_leaves_the_others(store: &MetadataStore) {
     let kept = GroupingRule {
         user: "p:kept".to_string(),
         role: "role:reader".to_string(),

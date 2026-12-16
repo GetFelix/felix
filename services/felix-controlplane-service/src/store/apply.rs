@@ -1,9 +1,9 @@
 //! The one apply function: a decoded [`MetaCommand`] against the applied
 //! state. The Raft state machine runs it for every committed entry and a
 //! standalone store runs it in place of a proposal, so both answer the same.
+use crate::store::AssignmentWrite;
 use crate::store::memory::{Decide, FleetRule, InMemoryStore, ShardCleanup};
 use crate::store::raft::command::{MetaCommand, MetaError, MetaResponse, MetaResult};
-use crate::store::{AssignmentWrite, AuthStore, ControlPlaneStore};
 
 /// What applying a command needs from whoever runs it: the join floor that
 /// settles the flags an entry may leave unsaid, and the bookkeeping kept
@@ -79,6 +79,12 @@ fn vouches_voters(floor: u16, carried: bool) -> bool {
 /// that knows it.
 fn notes_leader(floor: u16, carried: bool) -> bool {
     carried || floor >= crate::store::raft::RAFT_LEADER_LEVEL
+}
+
+/// Whether a floor entry keeps the floor of a shard that started on Raft:
+/// carried by the entry, or the join floor is at the level that knows it.
+fn keeps_native_floor(floor: u16, carried: bool) -> bool {
+    carried || floor >= crate::store::raft::RAFT_NATIVE_FLOOR_LEVEL
 }
 
 /// The set holds an entry applies: the unformed hold as
@@ -465,6 +471,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             mark_formed,
             vouched_voters,
             note_leader,
+            native_floor,
         } => Ok(MetaResponse::Count {
             count: u64::from(
                 store
@@ -475,6 +482,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                             mark_formed: holds_unformed(hooks.join_floor(), mark_formed),
                             vouched_voters: vouches_voters(hooks.join_floor(), vouched_voters),
                             note_leader: notes_leader(hooks.join_floor(), note_leader),
+                            native_floor: keeps_native_floor(hooks.join_floor(), native_floor),
                         },
                     )
                     .await,
@@ -662,15 +670,12 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         MetaCommand::EnsureSigningKeys {
             tenant_id,
             candidate,
-        } => match store.get_tenant_signing_keys(&tenant_id).await {
-            Ok(existing) => Ok(MetaResponse::SigningKeys { keys: existing }),
-            Err(crate::store::StoreError::NotFound(_)) => store
-                .apply_set_tenant_signing_keys(&tenant_id, candidate.clone())
-                .await
-                .map(|()| MetaResponse::SigningKeys { keys: candidate })
-                .map_err(Into::into),
-            Err(err) => Err(err.into()),
-        },
+        } => Ok(MetaResponse::SigningKeys {
+            keys: crate::store::memory::install_signing_keys_if_absent(
+                store, &tenant_id, candidate,
+            )
+            .await,
+        }),
         MetaCommand::SetTenantAuthBootstrapped {
             tenant_id,
             bootstrapped,

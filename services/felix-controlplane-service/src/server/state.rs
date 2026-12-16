@@ -1,4 +1,5 @@
 //! Turning a [`ControlPlaneConfig`] into the [`AppState`] handlers share.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +14,10 @@ use crate::auth::oidc::UpstreamOidcValidator;
 use crate::cluster::placement::PlacementWakes;
 use crate::config::{ControlPlaneConfig, RAFT_ENGINE, RaftBackendConfig, StorageBackend};
 use crate::raft::{AppStateMachine, InitialClusterState, RaftHandle, RaftMember, RaftSettings};
+use crate::store::StoreConfig;
 use crate::store::memory::InMemoryStore;
-use crate::store::raft::RaftStore;
+use crate::store::raft::RaftGroup;
 use crate::store::raft::state_machine::MetadataStateMachine;
-use crate::store::{ControlPlaneAuthStore, StoreConfig};
 
 /// This instance's member of the Raft group, and the listener its peers
 /// reach it on.
@@ -93,17 +94,16 @@ pub(super) async fn build_state(
 async fn open_store(
     config: &ControlPlaneConfig,
     api_shutdown: &CancellationToken,
-) -> anyhow::Result<(
-    Arc<dyn ControlPlaneAuthStore + Send + Sync>,
-    Option<RaftParts>,
-)> {
+) -> anyhow::Result<(Arc<MetadataStore>, Option<RaftParts>)> {
     let store_config = StoreConfig {
         changes_limit: config.changes_limit,
         change_retention_max_rows: config.change_retention_max_rows,
     };
     match config.storage {
         StorageBackend::Memory => Ok((
-            Arc::new(InMemoryStore::new(store_config).with_shard_engine(RAFT_ENGINE)),
+            Arc::new(MetadataStore::standalone(
+                InMemoryStore::new(store_config).with_shard_engine(RAFT_ENGINE),
+            )),
             None,
         )),
         StorageBackend::Raft => {
@@ -131,11 +131,12 @@ async fn open_store(
                     return Err(err);
                 }
             };
-            let store = Arc::new(RaftStore::new(handle.clone(), machine));
+            let group = Arc::new(RaftGroup::new(handle.clone(), machine));
             drop(
-                store.spawn_identity_recorder(RAFT_ENGINE.to_string(), api_shutdown.child_token()),
+                group.spawn_identity_recorder(RAFT_ENGINE.to_string(), api_shutdown.child_token()),
             );
-            drop(store.spawn_target_history_start(api_shutdown.child_token()));
+            drop(group.spawn_target_history_start(api_shutdown.child_token()));
+            let store = Arc::new(MetadataStore::over_group(group));
             let parts = RaftParts {
                 handle,
                 peer_task,

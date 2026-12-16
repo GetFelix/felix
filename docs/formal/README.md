@@ -15,7 +15,7 @@ The models are one family per concern: `FelixRaft*` for the Raft engine on the
 segment log (its log, elections, membership, leases, sleep, reads, sessions,
 caches, idempotent and conditional publishes, and re-forming a group),
 `FelixPlacementPacing` for the control plane's placement limits,
-`FelixAtomicCommit`, `FelixGroups` and `FelixHeadTrim` for what a Raft log
+`FelixAtomicCommit` and `FelixHeadTrim` for what a Raft log
 carries on top of its records, and `FelixCrossShardCommit` for commits across
 shards. The hybrid engine's models are deleted; the v0.7.0 tag holds them. See
 [hybrid-retirement.md](../hybrid-retirement.md).
@@ -69,13 +69,6 @@ registered, run by a workflow, nor listed there.
 | `FelixHeadTrimFollowerNoReadIndex.cfg` | a follower serving a read that could start below a floor without first applying the leader's read index | violate `NoReadBelowAckedTrim` |
 | `FelixHeadTrimLeaderNoReadIndex.cfg` | a leader serving such a read without its own read-index round, so a deposed leader that never heard its successor serves below the successor's trim | violate `NoReadBelowAckedTrim` |
 | `FelixHeadTrimTailNoReadIndex.cfg` | a follower behind a trim starting a tail read at its own committed tail without the leader's read index | violate `NoReadBelowAckedTrim` |
-| `FelixGroups.cfg` | `FelixGroups.tla`: two groups' dead-letter and cursor logs on three replicas, flushed separately, across a crash and two promotions; each cursor checked against the dead letters it needs before a shard is served | pass `NoSkip` (66.3M distinct states, 11 min on a CI runner) |
-| `FelixGroupsNoCheck.cfg` | the same with cursors served unchecked | violate `NoSkip` |
-| `FelixGroupsLengthOnly.cfg` | the same with the check comparing the dead-letter log's length only | violate `NoSkip` |
-| `FelixGroupsDropGroup.cfg` | the same with a group that has nothing standing dropped, and recreated at the tail | violate `NoSkip` |
-| `FelixGroupsSplitSources.cfg` | the same with a promotion taking dead letters and cursors from different replicas, cursors replacing its own | pass `NoSkip` (60.5M distinct states, 17 min on a CI runner) |
-| `FelixGroupsSplitSourcesLengthOnly.cfg` | the same with the check comparing lengths only | violate `NoSkip` |
-| `FelixGroupsShipUnsynced.cfg` | `FelixGroups.cfg` with dead letters shipped before they are synced | violate `NoSkip` |
 | `FelixRaft.cfg` | `FelixRaft.tla`: one Raft group on the segment log with the `raft_log` adapter's rules, three brokers, two terms, one write, one crash, the subscriber reading | pass every check in [One engine: Raft on the segment log](#one-engine-raft-on-the-segment-log) (1.2M distinct states) |
 | `FelixRaftCrashes.cfg` | the same with two crashes and no subscriber | pass the same (1.6M distinct states) |
 | `FelixRaftTerms.cfg` | three terms, no write, no crash, no subscriber | pass the same (1.1M distinct states) |
@@ -186,24 +179,16 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftWrittenReformReplacedHappens.cfg` | witness: the same scope, a re-form after b2 saved the deposed term 1 while term 2 committed | violates `NoDeposedAppend` (184k distinct states, 3 s) |
 | `FelixRaftWrittenReformReplacedFull.cfg` | `FelixRaftWrittenReformReplaced.cfg` without `ReplacedScope` and with reservations | `BaseAgrees`: pass. Not registered, run by dispatch |
 | `FelixRaftWrittenReformReplacedByBroker.cfg` | the same with voters keyed by broker: b2's vote stands in for b1's | violates `BaseAgrees` (#2671): a1 vouches for x at the index where c1 committed f (226k distinct states, depth 19, 7 s) |
-| `FelixRaftBatch.cfg` | `FelixRaftBatch.tla`: two members, two producers with two batches each of two or three records, two changes of leader, two purges, snapshot installs; a purge past a cut batch keeps its sequence and not its count | pass `BatchExactlyOnce`, `BatchInOrder`, `ProducerPlaceAgrees` (8,525,374 distinct states, 42.9M generated, depth 19) |
-| `FelixRaftBatchKeepsCut.cfg` | the same with the count kept at a purge, so a member past the held pieces finishes the batch | pass the same (8,525,374 distinct states, 43.2M generated, depth 20: the same distinct count, re-run to confirm) |
-| `FelixRaftBatchEachRecord.cfg` | each record is its own message with its own term and lease check (#2472; the code now takes the term-bound shape, and this stays as the counterexample twin); no change of leader, no purge | violate `BatchExactlyOnce`: a batch is acknowledged with a record missing |
-| `FelixRaftBatchRewrite.cfg` | the re-send of a cut batch is written whole (#2516) | violate `BatchExactlyOnce`: the held prefix is in the log twice |
-| `FelixRaftBatchRewriteOrder.cfg` | the same, checked for order | violate `BatchInOrder` |
-| `FelixRaftBatchForgetsCut.cfg` | a purge past a cut batch drops it from the table snapshot | violate `BatchExactlyOnce`: the member takes the re-send as new |
-| `FelixRaftBatchForgetsCutPlace.cfg` | the same, checked one step earlier | violate `ProducerPlaceAgrees`: two members place one re-send differently |
-| `FelixRaftBatchInstallWithoutTable.cfg` | a snapshot install gives the base and not the table snapshot (#2562) | violate `BatchExactlyOnce`: a member installed past a cut batch takes the re-send as new |
-| `FelixRaftBatchResetCrash.cfg` | the install taken in the code's two durable steps (save, then drop) with one crash between them, finished at open from the pending-rewind marker (#2574, #2579); one producer, two batches of two or three records, two changes of leader, two purges | pass `BatchExactlyOnce`, `BatchInOrder`, `ProducerPlaceAgrees` (counts from the first Actions run) |
-| `FelixRaftBatchResetCrashDropsTable.cfg` | the save does not keep the carried table | violate `BatchExactlyOnce`: a reset finished after the crash leaves the member with the base and no table |
-| `FelixRaftBatchTableAtApply.cfg` | the leader's table reads committed entries only; no change of leader | violate `BatchExactlyOnce`: a send that arrives while the first is in flight is written too |
-| `FelixRaftBatchHeldBeforeCommit.cfg` | a send is answered as held while its pieces are uncommitted | violate `BatchExactlyOnce`: a batch is acknowledged with nothing committed |
-| `FelixRaftBatchReachFinish.cfg` | witness: a cut batch is finished by its re-send and acknowledged | violate `NeverFinishesACut` |
-| `FelixRaftBatchReachFinishOverTail.cfg` | witness: a new leader finishes a cut batch while the held pieces it took over are uncommitted. The code never does this, since it serves a term only once every earlier entry is applied; the model allows more | violate `NeverFinishesOverTail` |
-| `FelixRaftBatchReachRefusal.cfg` | witness: a member that purged past a cut batch refuses its re-send | violate `NeverRefuses` |
-| `FelixRaftBatchReachInstall.cfg` | witness: a member installs another member's snapshot | violate `NeverInstalls` |
-| `FelixRaftBatchReachHeld.cfg` | witness, every rule on: a send is answered as held from the committed log | violate `NeverAnswersHeld` |
-| `FelixRaftBatchKeepsCutReachSnapshotFinish.cfg` | witness: with the count kept, a leader that retains none of the held pieces finishes the batch from its table snapshot | violate `NeverFinishesFromSnapshot` |
+| `FelixRaftBatchWhole.cfg` | batch entries (`WholeFrom <- WholeFromFirst`): every leader writes a new batch as one entry holding every record, which takes one offset per record. Two members, two producers, two changes of leader, two purges and installs that can fall at or past a batch entry; each snapshot holds the next offset at its base beside the table | pass `BatchExactlyOnce`, `BatchInOrder`, `ProducerPlaceAgrees`, `BatchWhole` (no other entry holds part of a batch written as one entry), `OffsetNeverReused` (two members never give one offset to two records). 474,762 distinct states, 54 s (run 49135603605) |
+| `FelixRaftBatchWholeTrim.cfg` | `FelixRaftBatchWhole.cfg` with one producer, a trim floor that can rise inside a batch entry, and one crash inside an install's reset; a purge removes only entries whose every offset is below the floor | pass the same and `PurgeKeepsFloor` (26,314 distinct states, 4 s, run 49135603605) |
+| `FelixRaftBatchWholeSnapOffByEntry.cfg` | a purge advances the snapshot's next offset by one per record entry | violate `OffsetNeverReused`: past a batch of two, the member numbers the next entry one low |
+| `FelixRaftBatchWholeTrimByIndex.cfg` | a purge reads the trim floor as an index | violate `PurgeKeepsFloor`: a floor inside a batch of two at index 1 removes the whole entry |
+| `FelixRaftBatchWholeInstallWithoutTable.cfg` | an install past a batch entry gives the base and not the table | violate `ProducerPlaceAgrees`: the member places the re-send as new |
+| `FelixRaftBatchWholeReachPurge.cfg` | witness: a member purges or installs past a batch entry | violate `NeverPurgesPastBatch` |
+| `FelixRaftBatchWholeTrimReachInside.cfg` | witness: the trim floor falls inside a batch entry a member holds | violate `NeverTrimsInsideBatch` |
+| `FelixRaftBatchWholeTableAtApply.cfg` | the leader's table reads committed entries only; no change of leader | violate `BatchExactlyOnce`: a send that arrives while the first is in flight is written too (13 distinct states, run 49156029661) |
+| `FelixRaftBatchWholeHeldBeforeCommit.cfg` | a send is answered as held while its batch entry is uncommitted | violate `BatchExactlyOnce`: a batch is acknowledged with nothing committed (4 distinct states, run 49156029661) |
+| `FelixRaftBatchWholeResetCrashDropsTable.cfg` | the install taken in the code's two durable steps with one crash between them, and the save does not keep the carried table | violate `BatchExactlyOnce`: a reset finished after the crash leaves the member with the base and no table, and it writes an unanswered batch again (114 distinct states, run 49156029661) |
 | `FelixRaftGroups.cfg` | `FelixRaftGroups.tla`: two members, one group over two records, one change of leader, four entries; every rule on | pass `NoSkip`, `RedrivenOwed`, `IfNewKeepsServed`, `TrackerHeard`, `AckedStaysSettled` (28,282,982 distinct states, 62.4M generated, 10 minutes on a four-core CI runner) |
 | `FelixRaftGroupsTwoChanges.cfg` | the same with two changes of leader, so a member leads, loses the term and leads again | pass the same (71,877,830 distinct states, 192.0M generated, 26 minutes on a four-core CI runner) |
 | `FelixRaftGroupsNoCreationIndex.cfg` | apply ignores the creation token | violate `NoSkip`: an advance decided before a seek lands after it and moves the cursor over a record the new incarnation never read |
@@ -217,7 +202,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftGroupsTrackerAcrossTerms.cfg` | a member keeps its tracker across terms; two changes of leader | violate `RedrivenOwed`: a member leading again serves from a tracker that misses a redrive committed in between |
 | `FelixRaftGroupsHydrateBeforeApply.cfg` | the leader decides from a prefix of the committed log it has applied | violate `RedrivenOwed`: the tracker misses a committed redrive |
 | `FelixRaftGroupsUserOpsBeforeOwnApply.cfg` | hydrate, redrive and seek do not wait for the leader's own entries in flight | violate `RedrivenOwed`: a seek's tracker misses a redrive the leader proposed just before it |
-| `FelixRaftGroupsLeaderClaims.cfg` | claims on, setting `leader`: two members, two records, one change of leader, one refusal, two ack retries, seeks to 1 or 3, four entries | pass the five above and `OneHolderPerTerm`, `DurableExclusive`, `AttemptsKept`, `DeliveriesBounded`. Not run on pull requests: no violation in three hours on a CI runner (at least 186,356,294 distinct states at depth 23, 64M queued, run 47207121536); the nightly exhaustive job in `tla-walk.yml` runs it |
+| `FelixRaftGroupsLeaderClaims.cfg` | claims on, setting `leader`: two members, two records, one change of leader, one refusal, two ack retries, seeks to 1 or 3, four entries | pass the five above and `OneHolderPerTerm`, `DurableExclusive`, `AttemptsKept`, `DeliveriesBounded`. Not run on pull requests: no violation in three hours on a CI runner (at least 186,356,294 distinct states at depth 23, 64M queued, run 47207121536). It finishes on a 16-core box: pass, 282,847,997 distinct states, depth 39, 1 h 34 min (c2d-highmem-16, 2026-12-13, #3697) |
 | `FelixRaftGroupsLeaderClaimsThreeEntries.cfg` | the same with three entries and one ack retry, the scope pull requests check | pass the same (3,548,633 distinct states, 9.1M generated, 4 minutes on a four-core CI runner). Every refusal stays in scope. A retry answered OK before the first ack is durable does not fit in three entries: it needs a redrive of a record below the cursor, four entries and depth 19, so `AckRetry` checks it |
 | `FelixRaftGroupsDurableClaims.cfg` | `LeaderClaims` with setting `durable` and one ack retry | pass the same (846,589 distinct states, 2.1M generated, 32 seconds) |
 | `FelixRaftGroupsDurableClaimsTwoChanges.cfg` | `durable`, two changes of leader, seek and delete only | pass the same (417,900 distinct states, 35 seconds) |
@@ -305,30 +290,20 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftCondLeaderDecides.cfg` | the leader decides `kept` from its guess of the next index when the publish arrives, and followers copy it | violate `CondKeptAtExpected`: a membership entry lands between the guess and the append, and the record is kept one index past its offset |
 | `FelixRaftCondLeaderDecidesNoMembers.cfg` | the same with no membership entry | pass the same as `FelixRaftCond.cfg` (101,575,424 distinct states, depth 36, 23 minutes with 8 workers on a 32-core machine): the membership entry is what breaks the guess |
 | `FelixRaftCondReachAnswers.cfg` | witness, one term: one conditional publish is answered "ok" and another "mismatch" | violate `NeverOkAndMismatch` |
-| `FelixRaftCondBatch.cfg` | conditional batches: two terms, one membership entry, a batch of three naming offsets 2..4, one record naming 2, a batch of two naming 3..4; readers skip a batch as soon as a committed entry inside its range is not its next piece, and the read bound stops before the batch the commit ends inside (`resolve` and `bound` in `crates/server/felix-storage/src/log/conditional.rs`) | pass `CondKeptAtExpected`, `OneKeptPerOffset`, `MembersAgree`, `AnswersHold`, `WholeBatchesOnly`, `ReadsStable` (1,190,750 distinct states, depth 28, 1 minute on a hosted runner) |
-| `FelixRaftCondBatchThreeTerms.cfg` | the same with three terms | pass the same (10,979,767 distinct states, depth 32, 14 minutes on a hosted runner). Not registered, run by dispatch |
-| `FelixRaftCondBatchNoHide.cfg` | readers see every committed kept piece | violate `WholeBatchesOnly`: a reader sees the first piece of a batch whose last piece is not committed |
-| `FelixRaftCondBatchBoundOnly.cfg` | the read bound stops before the batch the commit ends inside, but nothing skips a cut one | violate `WholeBatchesOnly`: a change of leader commits a cut batch and its blank, the bound passes it, and readers see the cut |
-| `FelixRaftCondBatchAnyLast.cfg` | the skip checks only that the entry at a cut piece's last index is kept, not that it is a last piece of the same length; a batch of three naming 2..4 and one record naming 4 | violate `WholeBatchesOnly`: the batch is cut after its first piece, the record is kept at 4, and readers see the cut piece |
-| `FelixRaftCondBatchReachCut.cfg` | witness: a change of leader commits a strict prefix of a batch | violate `NeverCutCommitted` |
-| `FelixRaftCondBatchReachRead.cfg` | witness: a reader sees a record of a batch of more than one | violate `NeverReadsBatch` |
-| `FelixRaftCondBatchReachEarlyCut.cfg` | witness: a batch is cut, and the read bound passes it, while its last index is still uncommitted | violate `NeverEarlyCut` |
 | `FelixRaftCondPrecondition.cfg` | `Pre = "on"`, backstop off (#3498, `docs/raft-conditional-precondition-design.md`): a conditional publish waits in the leader's queue and, at its head, is appended only if the log ends right before its expected offset in the leader's term, else dropped with nothing appended and answered "mismatch" once the refusing leader has committed the log it checked; two terms, otherwise as `FelixRaftCond.cfg` | pass `CondKeptAtExpected`, `OneKeptPerOffset`, `MembersAgree`, `AnswersHold`, `RefusedNeverAppended`, `RefusedOnlyOnMismatch`, `MismatchCommitted` (145,145,540 distinct states, 2 h 42 min on a CI runner, run 46948651525) |
-| `FelixRaftCondBatchPrecondition.cfg` | `FelixRaftCondBatch.cfg` under the same rule: a batch is one write, appended whole or refused whole | pass the same as `FelixRaftCondBatch.cfg` and `RefusedNeverAppended`, `RefusedOnlyOnMismatch`, `MismatchCommitted` (13,179,335 distinct states, 30 min on a CI runner, run 46948651525) |
 | `FelixRaftCondPreconditionMerged.cfg` | a plain publish queued just ahead of a conditional one shares its write, checked before the plain entry | violate `CondKeptAtExpected`: the plain entry takes the expected offset and the record is kept one past it |
 | `FelixRaftCondPreconditionEarlyAnswer.cfg` | a refusal is answered at once | violate `MismatchCommitted`: a publish expecting 3 is refused behind a new leader's uncommitted blank and answered with the commit index at 0 |
 | `FelixRaftCondPreconditionReachRefused.cfg` | witness, one term: a refusal by the precondition is answered | violate `NeverRefusalAnswered` |
 | `FelixRaftCondPreconditionReachOk.cfg` | witness, one term: a conditional publish is answered "ok" under the precondition | violate `NeverOk` |
 | `FelixRaftCondPreconditionNever.cfg` | the check never matches | violate `RefusedOnlyOnMismatch`: a publish whose log ends right before its offset is refused |
 | `FelixRaftCondPreconditionStale.cfg` | three terms, no `expect_leader`: a leads term 1 with log [b1] and queues a publish expecting 3, b campaigns in term 2, a wins term 3 with log [b1, b3], and the publish is checked against a log id in term 1 | violate `RefusedOnlyOnMismatch`: refused although the log ends right before its offset. It breaks only that invariant: the harm is a wrong refusal, and no record lands off its offset. The queue keeps each write's admission term across a change of term |
-| `FelixRaftCondPreconditionThreeTerms.cfg`, `FelixRaftCondBatchPreconditionThreeTerms.cfg` | `FelixRaftCondPrecondition.cfg` and `FelixRaftCondBatchPrecondition.cfg` with three terms, so a write admitted in term 1 can reach RaftCore after its member wins term 3; no plain publish, no membership entry, logs up to four entries | pass the same: 15,532,381 distinct states in 14 min and 13,831,929 in 20 min on a CI runner (run 47011085189). At five entries with a membership entry the batch config took 4 h 53 min (166,038,934 distinct states) and the single-record one did not finish in 7 h |
-| `FelixRaftCondPreconditionThreeTermsStale.cfg`, `FelixRaftCondBatchPreconditionThreeTermsStale.cfg` | each of the two above at the same size with `Pre = "stale"` | violate `RefusedOnlyOnMismatch`, so the small models still reach a write admitted in term 1 meeting RaftCore in term 3 |
-| `FelixRaftIdempotent.cfg` | `FelixRaftIdempotent.tla`: three members, three terms, logs up to five entries, one producer with two batches of one or two records, the second started once the first is written, either re-sent to any leader at any time; the leader places a send by the producer table read from its whole log. New two-record batches are modelled ahead of the engine, which refuses them today | pass `NoDuplicate`, `AckedWhole`, `InOrder`, `MembersAgree` |
-| `FelixRaftIdempotentTwoTerms.cfg` | the same with two terms: one change of leader | pass the same |
-| `FelixRaftIdempotentMemory.cfg` | the table kept in the leader's memory, started empty when it wins a term | violate `NoDuplicate`: a batch committed under one leader and not yet answered is re-sent to the next, which writes it again |
-| `FelixRaftIdempotentRewrite.cfg` | the re-send of a cut batch written whole, over the pieces the next leader holds | violate `NoDuplicate`: the held piece is committed twice |
-| `FelixRaftIdempotentReachFinish.cfg` | witness: a batch of two records cut by a change of leader is finished by the re-send and acknowledged | violate `NeverFinishesACut` |
+| `FelixRaftCondPreconditionThreeTerms.cfg` | `FelixRaftCondPrecondition.cfg` with three terms, so a write admitted in term 1 can reach RaftCore after its member wins term 3; no plain publish, no membership entry, logs up to four entries | pass the same: 15,532,381 distinct states in 14 min on a CI runner (run 47011085189). At five entries with a membership entry it did not finish in 7 h |
+| `FelixRaftCondPreconditionThreeTermsStale.cfg` | the same size with `Pre = "stale"` | violate `RefusedOnlyOnMismatch`, so the small model still reaches a write admitted in term 1 meeting RaftCore in term 3 |
 | `FelixRaftIdempotentReachHeld.cfg` | witness: a re-send to the next leader is answered as held from the earlier leader's entries | violate `NeverHeldByLaterLeader` |
+| `FelixRaftIdempotentWhole.cfg` | `FelixRaftIdempotent.tla`: three members, three terms, logs up to five entries, one producer with two batches of one or two records, the second started once the first is written, either re-sent to any leader at any time; every leader writes a new batch as one entry (`WholeFrom = 1`) and places a send by the producer table read from its whole log | pass `NoDuplicate`, `AckedWhole`, `InOrder`, `MembersAgree`(32,578,344 distinct states, depth 41, 24 min 52 s, run 49156029661) |
+| `FelixRaftIdempotentWholeMemory.cfg` | `FelixRaftIdempotentWhole.cfg` with the table kept in the leader's memory | violate `NoDuplicate`: whole entries do not make a forgotten table safe |
+| `FelixRaftIdempotentWholeSnapshot.cfg` | `FelixRaftIdempotentWhole.cfg` with two terms and one purge (`MaxPurges <- MaxPurgesOne`): a member purges at or past a batch entry and writes its producer table there, and a leader that purged what a follower needs installs its snapshot, table included | pass the same and `TableFromSnapshot` (each member's table, read from its snapshot and what it holds above it, is the table of its whole committed prefix). 7,892,917 distinct states, 7 min 40 s on a CI runner (run 49135603605) |
+| `FelixRaftIdempotentWholeSnapshotNoTable.cfg` | one term, an install that gives the base and not the table | violate `TableFromSnapshot` |
 | `FelixRaftReads.cfg` | `FelixRaftReads.tla`: `FelixRaft.tla` with one `Quorum` read, three brokers, two terms, one write, one crash; the read takes the open term, a read-index round fixes its bound at max(the term's blank entry, the commit index), the broker applies the bound, then takes its value | pass `NoStaleRead`, `LeaderCompleteness`, `StateMachineSafety` (5.7M distinct states, 8 min) |
 | `FelixRaftReadsWritten.cfg` | the same with writes answered on a written majority before their commit, no crash, one term (two terms passed 83M distinct states without finishing); the read bound also covers the newest answered write | pass `NoStaleRead` (0.1M distinct states, 9 s) |
 | `FelixRaftReadsNoRound.cfg` | the round skipped | violate `NoStaleRead`: a deposed leader answers without its successor's write |
@@ -366,9 +341,53 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftIdentityRootRestoreCaught.cfg` | witness: a restored root is caught and rotated | violate `NeverRotates` |
 | `FelixRaftIdentityRootRestoreSameRunCaught.cfg` | witness: with no restart, a root restored in its own run is caught by the root sequence and rotated | violate `NeverRotates` |
 | `FelixRaftIdentityRootRestoreNoWitnessCaught.cfg` | witness: the same with no run witness, so the control plane's copy of the sequence caught it | violate `NeverRotates` |
+| `FelixRaftPledge.cfg` | `FelixRaftPledge.tla`: three voters, two terms, logs of up to two entries, one unclean and one clean stop, two designations, every rule on | pass `OneLeaderPerTerm`, `OneVotePerTerm`, `GrantDurable`, `NoStaleAppend`, `LeaderCompleteness`, `StateMachineSafety`, `LeaseExclusive` (17 min) |
+| `FelixRaftPledgeSkipSave.cfg` | the same with the committed-vote save skipped; a clean stop writes the vote it holds to the ballot | pass the same (39 min, a job of its own) |
+| `FelixRaftPledgeLiteral.cfg` | a clean stop voids unused pledges and writes no ballot, with the committed-vote save kept | pass the same (18 min) |
+| `FelixRaftPledgeReachGrant.cfg` | witness: a voter grants from its pledge, with no fsync | violate `NeverPledgedGrant` |
+| `FelixRaftPledgeReachFree.cfg` | witness: a leader wins on pledged grants alone | violate `NeverFreeElection` |
+| `FelixRaftPledgeReachAdopt.cfg` | witness: an unclean start adopts a pledge as a vote it gave | violate `NeverAdopts` |
+| `FelixRaftPledgeFromPending.cfg` | a grant rests on a pledge that is written but not synced | violate `GrantDurable` |
+| `FelixRaftPledgeRefreshRace.cfg` | a grant rests on the synced pledge while a refresh naming another successor is still unsynced | violate `GrantDurable` |
+| `FelixRaftPledgeRestartIgnores.cfg` | an unclean start does not adopt its pledge | violate `NoStaleAppend` |
+| `FelixRaftPledgeJournalWinsTie.cfg` | at one term the pledge beats the ballot at a start | violate `OneVotePerTerm` |
+| `FelixRaftPledgeVoidGranted.cfg` | a clean stop voids the pledge its vote came from and writes no ballot | violate `GrantDurable` |
+| `FelixRaftPledgeLiteralSkipSave.cfg` | three terms: a clean stop voids unused pledges and writes no ballot, with the committed-vote save skipped | violate `GrantDurable` |
+| `FelixRaftPledgeIgnoreLease.cfg` | a pledged grant ignores the voter's lease promise | violate `LeaseExclusive` |
+| `FelixRaftPledgeStandAtOnce.cfg` | the successor stands while it still promises its leader | violate `LeaseExclusive` |
+| `FelixRaftPledgeHoldLetsAdopted.cfg` | the start hold lets an adopted pledge's candidate through | violate `LeaseExclusive` |
+| `FelixRaftHorizon.cfg` | `FelixRaftHorizon.tla`: three relaxed voters, two terms, two writes, two power cuts, precise horizons, every rule on | `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `CommittedHeld`, `VouchCovered`, `HorizonNeverLeads`: no violation in 60 min at 85M distinct states, unfinished; not registered |
+| `FelixRaftHorizonSmall.cfg` | the same with no client write, under `PassView`: only each term's blank entry, so no log holds two entries of one term | pass the same (32 s) |
+| `FelixRaftHorizonSlack.cfg` | slack horizons, one entry ahead | the same: no violation in 60 min at 76M distinct states, unfinished; not registered |
+| `FelixRaftHorizonSlackSmall.cfg` | slack horizons with no client write, under `PassView`; gives up what `FelixRaftHorizonSmall.cfg` does | pass the same (7 min) |
+| `FelixRaftHorizonMixed.cfg` | member c strict: it fsyncs before it reports | the same: no violation in 60 min at 56M distinct states, unfinished; not registered |
+| `FelixRaftHorizonMixedSmall.cfg` | member c strict, no client write, under `PassView`; gives up what `FelixRaftHorizonSmall.cfg` does | pass the same (16 s) |
+| `FelixRaftHorizonClean.cfg` | one power cut and one clean stop that lost unsynced data while down | the same: no violation in 60 min at 85M distinct states, unfinished; not registered |
+| `FelixRaftHorizonCleanSmall.cfg` | the clean-stop case with no client write, under `PassView`; gives up what `FelixRaftHorizonSmall.cfg` does | pass the same (48 s) |
+| `FelixRaftHorizonLong.cfg` | three terms, two writes: the pass twin of `FelixRaftHorizonLeaveOnLaterTerm.cfg` | the same: no violation in 60 min at 172M distinct states, unfinished; not registered |
+| `FelixRaftHorizonSlackLong.cfg` | slack horizons (K=1), three terms, one write, under `PassView`: the pass twin of `FelixRaftHorizonIndexOnly.cfg` | the same: no violation in 60 min at 165M distinct states, unfinished; not registered |
+| `FelixRaftHorizonReachEnter.cfg` | witness: a member starts in horizon mode | violate `NeverEntersHorizon` |
+| `FelixRaftHorizonReachLeave.cfg` | witness: a member catches up and leaves horizon mode | violate `NeverLeavesHorizon` |
+| `FelixRaftHorizonReachGrant.cfg` | witness: a member in horizon mode grants a vote | violate `NeverHorizonGrant` |
+| `FelixRaftHorizonReachStale.cfg` | witness: a leader counts a report whose sender has since lost the entry | violate `NeverStaleCount` |
+| `FelixRaftHorizonReachRecover.cfg` | witness: after two of three members lost power, a leader holding every commit is elected with a horizon-mode vote | violate `NeverAutoRecovers` |
+| `FelixRaftHorizonNoHorizon.cfg` | `FelixRaftHorizonSmall.cfg` with no horizons, and no rotation after a power cut | violate `CommittedHeld` |
+| `FelixRaftHorizonAfterReport.cfg` | `FelixRaftHorizonSmall.cfg`, but a member reports before its horizon covers the entry | violate `CommittedHeld` |
+| `FelixRaftHorizonAgainstL.cfg` | `FelixRaftHorizonSmall.cfg`, but a member in horizon mode votes against its log alone | violate `CommittedHeld` |
+| `FelixRaftHorizonMayLead.cfg` | `FelixRaftHorizonSmall.cfg`, but a member in horizon mode may stand | violate `HorizonNeverLeads` |
+| `FelixRaftHorizonCleanNoCheck.cfg` | `FelixRaftHorizonCleanSmall.cfg`, but a start after a clean stop skips the horizon check | violate `CommittedHeld` |
+| `FelixRaftHorizonSlackAgainstL.cfg` | `FelixRaftHorizonSlackSmall.cfg`, but a member in horizon mode votes against its log alone | violate `CommittedHeld` |
+| `FelixRaftHorizonMixedAgainstL.cfg` | `FelixRaftHorizonMixedSmall.cfg`, but a member in horizon mode votes against its log alone | violate `CommittedHeld` |
+| `FelixRaftHorizonIndexOnly.cfg` | three terms: a slack horizon covers by index alone | violate `CommittedHeld` |
+| `FelixRaftHorizonLeaveOnLaterTerm.cfg` | three terms: any append from a later-term leader ends horizon mode | violate `CommittedHeld` |
+| `FelixRaftPledgeHorizon.cfg` | `FelixRaftPledgeHorizon.tla`: both on one journal, three relaxed voters, two terms, one write, two power cuts, one designation, every rule on | `OneLeaderPerTerm`, `OneVotePerTerm`, `GrantDurable`, `NoStaleAppend`, `LeaderCompleteness`, `StateMachineSafety`, `CommittedHeld`, `VouchCovered`, `HorizonNeverLeads`: no violation in 60 min at 47M distinct states, unfinished; not registered |
+| `FelixRaftPledgeHorizonSmall.cfg` | the same with no client write, the first term already won (`BootSpec`), no log fsync (`NoFlush`), under `PassView` | pass the same (7 min) |
+| `FelixRaftPledgeHorizonReach.cfg` | witness: after two of three members lost power, the survivor wins on pledged grants alone, one from a member in horizon mode; constrained to the trace's shape (no flush, cuts after a commit, no second term before both cuts) | violate `NeverPledgedRecovery` |
+| `FelixRaftPledgeHorizonIgnoresHorizon.cfg` | `FelixRaftPledgeHorizonSmall.cfg`, but a member in horizon mode honours its pledge against its log alone | violate `CommittedHeld` |
+| `FelixRaftPledgeHorizonSuccessorStands.cfg` | `FelixRaftPledgeHorizonSmall.cfg`, but a successor in horizon mode stands on its own pledge | violate `HorizonNeverLeads` |
 | `FelixRaftPlacement.cfg` | `FelixRaftPlacement.tla`: three voters and a spare broker, one term, one write, one move by the control plane (a learner entry and a `change_membership` call), no lost disk, every rule on. The change is openraft 0.10's direct one (`Direct`): growing or shrinking the voters is one entry behind the leader's barrier, a seat swap is joint | pass `OneLeaderPerTerm`, `LogMatching`, `LeaderCompleteness`, `StateMachineSafety`, `AckedSurvive`, `AckedOnDisk`, `OffsetNeverReused`, `DeliveredAgree`, `CommitNeverLowers` (439K distinct states, 2.5 minutes on a CI runner). With one term `LeaderCompleteness` has no earlier term to check, and with one write `OffsetNeverReused` has one record |
 | `FelixRaftPlacementFailover.cfg` | the same with two terms and no write: a new leader finishes the move or acts on the target again | pass the election, log and commit checks (7.8M distinct states). With no write the Acked, Offset and Delivered checks have nothing to hold |
-| `FelixRaftPlacementFull.cfg` | the same with two terms and the write | pass the same (39.3M distinct states, 160 minutes on a CI runner); not registered, checked nightly. It still checks every change as joint (`Direct = FALSE`): with the direct change it did not finish in six hours (62.4M distinct states) |
+| `FelixRaftPlacementFull.cfg` | the same with two terms and the write | pass the same (39.3M distinct states, 160 minutes on a CI runner when it was written; 118,259,159 distinct states, depth 48, 3 h 43 min on a c2d-highmem-16, 2026-12-12, #3697); not registered, checked nightly, and the hosted six-hour limit now falls short of it. It still checks every change as joint (`Direct = FALSE`): with the direct change it did not finish in six hours (62.4M distinct states) |
 | `FelixRaftPlacementFullC1.cfg` | `...Full.cfg` with one call instead of two | pass the same (11.3M distinct states, depth 37, 52 min on a CI runner); not registered, checked nightly |
 | `FelixRaftPlacementReseat.cfg` | three brokers, two terms: one directory is wiped, the copy takes a new copy id and the leader swaps it in | pass the same (347K distinct states) |
 | `FelixRaftPlacementShrink.cfg` | three brokers, two terms: a seat is removed, three voters become two, and the removed copy is deleted under the rule | pass the same (314K distinct states) |
@@ -521,7 +540,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftReformTwoReformsTrailingFloorLeaderReserve.cfg` | the same with only the leader reserving | violate `OffsetNeverReused` (396k distinct states, 36 seconds) |
 | `FelixRaftReformTwoReformsTrailingFloorAllDead.cfg` | the same with both copies that counted the record dead: the documented residual of a trailing floor | violate `OffsetNeverReused` (408k distinct states, 31 seconds) |
 | `FelixRaftReformTwoReformsEpochMark.cfg` | witness: an epoch-0 restore and a dead epoch-0 voter leave the second re-form unmarked, and it keeps an epoch-1 record | violate `NeverKeepsAcrossOldRestore` (84k distinct states, 6 seconds) |
-| `FelixRaftReformTwoReformsOldRestore.cfg` | the same bounds as a pass, with a second write so epoch 2 writes too | pass the same as `...TrailingFloor.cfg` (380.6M distinct states, depth 43, 4 h 16 min on a CI runner); not registered for pull requests, runs nightly (`tla-walk.yml`) |
+| `FelixRaftReformTwoReformsOldRestore.cfg` | the same bounds as a pass, with a second write so epoch 2 writes too | pass the same as `...TrailingFloor.cfg` (380.6M distinct states, depth 43, 4 h 16 min on a CI runner when it was written; 444,290,549 distinct states, depth 43, 2 h 45 min on a c2d-highmem-16, 2026-12-13, #3697); not registered for pull requests, runs nightly (`tla-walk.yml`) |
 | `FelixRaftReformTwoReformsOldRestoreCut1.cfg` | the same with one cut instead of two | pass the same (30.5M distinct states, depth 40, 40 min on a CI runner); not registered, checked nightly |
 | `FelixRaftReformAlone.cfg` | `Kept` with `Alone = "whole"`: a standalone broker's group of one, one power cut that rotates the copy as a restore with a saved commit that can lag what was synced, and one self re-form | pass `OneLeaderPerTerm`, `AckedSurvive`, `StateMachineSafety`, `OffsetNeverReused`, `KeptLossBound` |
 | `FelixRaftReformAloneCutToCommit.cfg` | the same with the usual vouch rule, which cuts the base at the lagging saved commit | violate `KeptLossBound` |
@@ -536,6 +555,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftReformBatchAloneIndex.cfg` | step 4's rule with two records per entry | violate `ReservedCovers` (depth 6) |
 | `FelixRaftReformBatchAloneIndexReuse.cfg` | the same, checked for reuse | violate `OffsetNeverReused` (depth 14) |
 | `FelixRaftReformBatchAloneLostNotReported.cfg` | the whole jump reported as skipped by re-form | violate `LossReported` (depth 9) |
+| `FelixRaftReformBatchAloneStep.cfg` | `FelixRaftReformBatchAlone.cfg` with `raft-reserved` raised as the code raises it: only when a write passes the reservation, then `ReserveStep` (here one) past the entry's index and past its end offset | pass the same |
+| `FelixRaftReformBatchAloneStepIndex.cfg` | the same with the offset bound taken from the index, index + STEP, and no raise once the index is covered (`ReserveFromIndex`, as `Reservation::through_index` in `raft_log.rs` `raised` does) | violate `OffsetNeverReused`: a batch of two counted at offsets 3 and 4 under a reservation through offset 3 is cut, and the new epoch gives out offset 4 again |
 | `FelixRaftReformBatchAloneTwoCuts.cfg` | `FelixRaftReformBatchAlone.cfg` with two power cuts, two re-forms, three plans, two writes and one term per epoch | pass the same (8.6M distinct states, depth 28, 7 min) |
 | `FelixRaftReformBatchKept.cfg` | `Batch` with three brokers and kept copies: one term, one write, one late append, one power cut, one re-form | pass the same as `FelixRaftReformBatchAlone.cfg` (34.9M distinct states, depth 32, 48 min on a CI runner) |
 | `FelixRaftReformBatchAbandon.cfg` | `FelixRaftReformAbandon.cfg` with `Batch` and two records per entry | pass the same and `LossReported` (54.1M distinct states, depth 27, 43 min on a CI runner) |
@@ -582,6 +603,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftRestoreRepeatedBatchSkewStep.cfg` | the same with `Step` = 3, the offsets a relaxed re-form skips | violate `OffsetNeverReused` (depth 17) |
 | `FelixRaftRestoreRepeatedBatchSkewBucket.cfg` | the same with a bucket of four, twice the largest entry, that epoch 0 starts full, and `Apart` = 12, twice the bucket plus one entry | pass the same (60.3M distinct states, depth 43, 7 min) |
 | `FelixRaftRestoreRepeatedBatchSkewBucketShort.cfg` | the same with `Apart` = 6, the spacing for a bucket of one: epoch 0 spends its full bucket and a restore on a slow clock starts below it | violate `OffsetNeverReused` (depth 18) |
+| `FelixRaftRestoreRepeatedBatchSkewBucketDebt.cfg` | the bucket of four with entries of up to three and `Debt` = 1, as the code's bucket holds back all but its debt: an entry waits until the bucket can take it with at most one left owing, and a new leader starts one in debt. `Apart` = 14 | pass `OffsetNeverReused`, `ReservedCovers` and `BucketFloor` (111.0M distinct states, depth 41, 9 min) |
+| `FelixRaftRestoreRepeatedBatchSkewBucketDebtUnchecked.cfg` | the same with `DebtUnchecked`: an entry goes on any positive bucket and can leave it two in debt | violate `BucketFloor` (depth 6) |
 | `FelixRaftSwitch.cfg` | `FelixRaftSwitch.tla`: three copies that all hold the log up to `N`, one wipe at any step, two campaigns, one Raft write, every rule on | pass `LeaderCompleteness`, `StateMachineSafety`, `BaseAgree`, `OneBase`, `OneLeaderPerTerm` (2.3M distinct states) |
 | `FelixRaftSwitchLag.cfg` | b may lag: a and c acknowledge, b starts empty as a learner and is promoted; no wipe | pass the same (1.4M distinct states) |
 | `FelixRaftSwitchLagWipe.cfg` | the same with one wipe and no Raft write | pass the same (1.1M distinct states) |
@@ -802,6 +825,9 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftCacheFullNotRecorded.cfg` | a "full" answer is not kept | violate `FullFinal`: a retry after the delete applies the add its first commit refused |
 | `FelixRaftCacheFullSnapshotRawSize.cfg` | the bound counts an expired record no expiry delete removed yet | violate `MembersAgree`: the member that replayed the log answers "full", the one that restored the snapshot applies the add |
 | `FelixRaftCacheFullReachFull.cfg` | witness: a write is answered "full" | violate `NeverFull` |
+| `FelixRaftCacheBatch.cfg` | entries of up to two writes: a put-if-absent, a put and a conditional put, three proposals with retries, one leader change, one crash, one snapshot, one read | pass `VersionNamesItsWrite`, `AppliesWholeEntries`, `CondExact`, `AnswersKept` |
+| `FelixRaftCacheBatchRefusedNoOffset.cfg` | a write that changes nothing gives its offset to the next write | violate `VersionNamesItsWrite`: a put after a refused put-if-absent takes the refused write's offset |
+| `FelixRaftCacheBatchShareVersion.cfg` | every write of an entry takes the entry's first offset | violate `VersionNamesItsWrite`: two writes of one batch share a version |
 | `FelixRaftReplace.cfg` | `FelixRaftReplace.tla`: one in-memory shard on two brokers, drains, operator moves and undrains (two moves), no drift, lease 2 against an expiry of 2, one registration after a down, one write, two messages in flight, four assignment writes; the release, the report by generation, the lease, and the answer check for both the close and the lease | pass `AtMostOneAdmitting`, `GenerationsRise` (186.7M distinct states, depth 45, 1 h 10 min on a CI runner); runs nightly and when the spec changes |
 | `FelixRaftReplaceDrift.cfg` | `FelixRaftReplace.cfg` with clocks gaining 1 or 2 a tick, lease 2 against an expiry of 4, one suspend | not registered: no violation by the six-hour limit (710M distinct, 264M queued) |
 | `FelixRaftReplaceNoReport.cfg` | the successor is placed in the same write that moves a live owner, as before #3526 | violate `AtMostOneAdmitting`: the drain overlap, at depth 5 |
@@ -931,47 +957,6 @@ holder made its fenced write and trimmed past it, and the old one, refused
 as too old, resumed at the floor, saw no newer epoch, wrote at the tail and
 trimmed after it. The design now returns the floor-setting trim's headers,
 where the holder's epoch is, in `CursorTooOld`, and the model passes.
-
-### Group state: two logs per replica
-
-`FelixGroups.tla` models a stream shard's consumer-group state as what it
-is: a dead-letter log and a cursor log on every replica, each flushed on its
-own, each shipped and replaced on its own, with crashes that keep whatever
-each had on disk. A group passes a record by finishing it or by giving up on
-it, which writes a dead letter first. `NoSkip` says that on the serving
-leader every record a group's cursor has passed was finished or is that
-group's dead letter.
-
-Nothing about the order of writes or shipping keeps that on its own: a
-follower's dead letters can be lost in a crash its cursors survive, or
-replaced by a newer leader's before the cursors that relied on them are.
-What keeps it is that each cursor record names the dead letters it needs
-(the log's length at the commit and the generation at that length), the
-leader syncs its dead letters before a cursor that needs them and before it
-ships them, so one generation never puts two different entries at one
-offset where anyone could see both, and every broker checks its cursors
-against the dead letters it holds before it serves, putting a group back to
-its latest standing cursor or its origin, never removing it.
-`FelixGroupsNoCheck.cfg` serves cursors unchecked, `FelixGroupsLengthOnly.cfg`
-checks the length alone (a lost dead letter's offset refilled by another
-group's), `FelixGroupsDropGroup.cfg` drops a group with nothing standing,
-and `FelixGroupsShipUnsynced.cfg` ships dead letters before syncing them (a
-crash loses one a follower holds, and the leader writes another at the same
-offset and generation); TLC finds a skip in each. The last one was found by
-TLC in the model as first written, and is why the leader syncs before it
-ships.
-
-The promotion fences both logs in one round, takes the dead letters of the
-answer furthest ahead and merges that replica's cursors into its own, or
-serves its own pair when the round falls short. `FelixGroupsSplitSources.cfg`
-takes the dead letters from one replica and the cursors from another, and
-passes: with the check in place the pair need not come from one place, and
-taking it from one only keeps more of the groups' progress. With the check
-comparing lengths only, `FelixGroupsSplitSourcesLengthOnly.cfg`, it fails.
-
-The records' log is `FelixRaft.tla`'s; this model takes from it only that a
-promotion fences a majority and a replica refuses a leader older than one it
-accepted.
 
 ### One engine: Raft on the segment log
 
@@ -1184,9 +1169,14 @@ the end of its lost range, and `LossReported` holds it to the floor.
 
 In `FelixRaftRestoreRepeated.tla`, `Batch` replaces the assumed rate with the
 propose-time token bucket: it fills at `Rate` per tick up to `Capacity`, a
-publish takes its count when the bucket is positive and may leave it in debt
-by up to one entry, and a new leader's bucket starts in debt by one maximum
-entry (`MaxBatch`). An entry is counted before it is synced, so an entry past
+publish takes its count when the bucket is positive and holds all of it past
+`Debt`, so it leaves the bucket at most `Debt` short, and a new leader's
+bucket starts `Debt` in debt. With `Debt = MaxBatch` a positive bucket is
+enough, as the design first stated the rule; the code's allowance is
+smaller than its largest entry. The spec assumes `MaxBatch - Debt <=
+Capacity`; the code holds it by refusing a batch of more records than the
+bucket's capacity before it is queued (`within_records` in
+`raft/propose.rs`). An entry is counted before it is synced, so an entry past
 the reservation waits for a raise that is synced first (`Raise`); the raise
 covers the entry and `Step` offsets past it, and a power cut re-forms the
 shard at the higher of its synced end and its reservation. `ReservedCovers`
@@ -1218,9 +1208,10 @@ the design says a bug would hide:
 
 #### What it does not cover yet
 
-`FelixRaftBatch`, `FelixRaftIdempotent`, `FelixRaftCond`, `FelixRaftCache` and
-the read, trim and group models still have the offset equal to the index; the
-design's table says which code step changes each. `FelixRaftReform` with
+`FelixRaftIdempotent`, `FelixRaftCache` and the read, trim and group models
+still have the offset equal to the index; the design's table says which code
+step changes each. `FelixRaftIdempotent` dedupes batch entries but counts
+positions, not offsets. `FelixRaftReform` with
 `Batch` is checked for a group of one with up to two power cuts and two
 re-forms, for three brokers with one term, one write, one late append, one
 power cut and one re-form (`FelixRaftReformBatchKept.cfg`), and for an
@@ -1233,12 +1224,15 @@ checked.
 
 What the model shows about the restore time line:
 
-- **A new leader's bucket starts in debt.** A publish may leave the bucket in
-  debt by one entry. An empty bucket at every leader change forgives that
-  debt, so each leader change adds up to one entry to the burst:
-  `...BatchStartsEmpty.cfg` reuses an offset at a spacing that passes with
-  no leader change. Starting at minus one maximum entry, the leader changes
-  in `...Batch.cfg` add nothing.
+- **A new leader's bucket starts in debt.** A publish may leave the bucket
+  `Debt` short. An empty bucket at every leader change forgives that debt,
+  so each leader change adds it to the burst: `...BatchStartsEmpty.cfg`
+  reuses an offset at a spacing that passes with no leader change. Starting
+  at minus `Debt`, the leader changes in `...Batch.cfg` add nothing. With
+  entries of three and `Debt = 1`, an entry waits until the bucket covers
+  all of it past one (`...BatchSkewBucketDebt.cfg`); letting it go on any
+  positive bucket leaves more debt than a new leader pays back
+  (`...BatchSkewBucketDebtUnchecked.cfg` violates `BucketFloor`).
 - **The gap cancels between two epochs on the line.** Each restored epoch
   starts at the line plus the gap, so what covers the burst between two
   restores is their spacing. With the debt rule, batches need the same five
@@ -1281,6 +1275,14 @@ rule (`+0` above a marker) gives a lost record's offset out again:
 `FelixRaftReformMarkerAloneGapZero.cfg` shows it. Batch entries of more than
 one record need an explicit reservation before they can use this bound.
 
+Once the fleet finalizes `raft_reform_offsets`, a re-form of more than one
+broker records its first offset instead (`OffsetsGate`): the highest of the
+floor's next offset, every reservation's, every earlier first offset and
+every copy's next offset as its survey reports it, as `raft_copy/vouch.rs`
+`first_offset` takes them. The gap then takes no offset, so the epoch can
+start below the padded offset. A group of one keeps the padding. The carried
+trim floor and the restore line are not modelled here.
+
 In `FelixRaft` a mixed-up rule cannot reuse a record's offset: offsets are
 stamped by the leader, and a record always takes its count. What can is a
 carried next offset below a record's end, and the switch makes it worse,
@@ -1309,13 +1311,21 @@ the entry the floor starts at loses a record.
 | `FelixRaftMarkerReachRevert.cfg` | witness: a follower cuts off an uncommitted marker and goes back to the old rule | violate `NeverRevertsRule` |
 | `FelixRaftMarkerReachTwo.cfg` | witness: two markers commit | violate `NeverTwoMarkers` |
 | `FelixRaftMarkerReachZeroBlank.cfg` | witness: a blank above a committed marker takes no offset | violate `NeverZeroBlank` |
-| `FelixRaftMarkerCrash.cfg` | two terms, a crash and a snapshot | pass. Not registered: waits for the compute on 12/21 (#3697) |
+| `FelixRaftMarkerCrash.cfg` | two terms, a crash and a snapshot | no violation, not finished. Not registered: 188,311,428 distinct states at depth 35 with 48,464,565 still queued after the 3 h budget on 16 cores (c2d-highmem-16, 2026-12-12, #3697); the queue was still growing |
 | `FelixRaftMarkerTwoWrites.cfg` | two brokers, two terms, two writes and a membership entry, the subscriber reading: two acknowledged records for `NoOffsetReuse` to compare, and a membership entry above a committed marker | pass every invariant and the four above |
 | `FelixRaftMarkerReachMemberTwoAcked.cfg` | witness: a membership entry above the marker commits and two records are acknowledged | violate `NeverSwitchedMemberTwoAcked` |
 | `FelixRaftMarkerSnapNextIsLast.cfg` | `FelixRaftEntriesSnapNextIsLast.cfg` with the switch: a snapshot above the marker carries its last record's offset as the next one, and the broker that installed it leads | violate `NoOffsetReuse`: its blank takes no offset, so its record lands on an acknowledged record's offset |
 | `FelixRaftReformMarkerAlone.cfg` | `FelixRaftReformBatchAloneIndexOne.cfg` with the switch: a power cut can take a tail holding the marker, or keep it and lose records above it | pass, with `RuleIsPrefixFunction` |
 | `FelixRaftReformMarkerAloneGapZero.cfg` | the gap takes no offset above the marker | violate `NoOffsetReuse` |
 | `FelixRaftReformMarkerAloneReachLost.cfg` | witness: a re-form whose base lost an acknowledged marker | violate `NeverLosesMarker` |
+| `FelixRaftReformMarkerAloneBatch.cfg` | `FelixRaftReformMarkerAlone.cfg` with two records per entry, under the gate, with the group of one planning in offsets (`AloneOffsets`); two writes | pass, with `RuleIsPrefixFunction` and `StartAboveEarlier` |
+| `FelixRaftReformMarkerAloneBatchPads.cfg` | the same with the group of one padding one offset per gap index, as `alone_cluster.rs` plans it (`offsets = false`) | violate `NoOffsetReuse`: a counted batch of two held two offsets where the padding adds one |
+| `FelixRaftReformMarkerKept.cfg` | the switch in a group of two with kept copies, under the gate: one term per epoch, one write and two power cuts, then a re-form | pass, with `RuleIsPrefixFunction` and `StartAboveEarlier` (12,775,265 distinct states, 10 minutes on a CI runner) |
+| `FelixRaftReformMarkerKeptTwoTerms.cfg` | the same with two terms per epoch, so a blank above the marker takes no offset | pass the same. Not registered: no violation at 132M distinct states after two hours on a CI runner |
+| `FelixRaftReformMarkerKeptFull.cfg` | two terms, two writes, a late append and two power cuts | pass the same. Not registered: no violation at 385M distinct states after six hours on a CI runner |
+| `FelixRaftReformMarkerKeptThree.cfg` | a group of three at `FelixRaftReformBatchKept.cfg`'s scope | pass the same. Not registered: no violation at 283M distinct states after six hours on a CI runner |
+| `FelixRaftReformMarkerKeptReachUnpadded.cfg` | witness: both copies lose a tail above the marker, and the reservations start the epoch below the padded offset | violate `NeverStartsBelowPad` |
+| `FelixRaftReformMarkerKeptNoReserve.cfg` | the reservations are not among the bounds | violate `NoOffsetReuse` |
 | `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above (39,188,297 distinct states, depth 43, 36 minutes with 4 workers) |
 | `FelixRaftStreamPurgeMarkerSnapDropsRule.cfg` | the stream snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
 | `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |
@@ -1325,23 +1335,32 @@ the entry the floor starts at loses a record.
 | `FelixRaftStreamPurgeMarkerFloorEntry.cfg` | the purge also takes the entry its floor offset starts at | violate `NoAckedLoss` |
 | `FelixRaftRestoreMarker.cfg` | `FelixRaftRestoreGap.cfg` with blank entries that take no offset and a snapshot in the copy: the point is an offset, and the cut turns it into an index | pass, with `CutEndsAtPoint` |
 | `FelixRaftRestoreMarkerCutFirst.cfg` | `index_at_point` picks the first entry at the point, cutting the blanks after it | violate `RestoresAtPoint`: a copy whose snapshot covers such a blank is refused |
-| `FelixRaftCondMarkerBatch.cfg` | `FelixRaftCondBatch.cfg` with the switch: the leader's blank, a membership entry and a blanked piece take no offset, and readers go by offset | pass |
-| `FelixRaftCondMarkerBatchPrecondition.cfg` | the same with the precondition, which compares the offset the leader's log ends at | pass. Not registered: ran past the 6 h CI job; waits for the compute on 12/21 (#3697) |
-| `FelixRaftCondMarkerPair.cfg` | one leader: a record at offset 1, then a batch of two naming 1..2 | pass |
-| `FelixRaftCondMarkerPairOffset.cfg` | the same with each piece decided by its offset alone: `Command::blank_at` without the run rule `Command::misses_its_run` adds | violate `WholeBatchesOnly` |
 | `FelixRaftCondMarkerPreconditionRetry.cfg` | the precondition past the marker as the code checks it (`RetryRefusal`): a batch whose log ends right before its offset may still be refused, when `ProposeLog::caught_up` gives up and the per-entry guess is wrong, or when a membership entry lands between the read and openraft's check; two terms, one membership entry, two records naming offset 1, backstop off | pass, with `RefusedOnlyOnMismatch` holding for mismatch refusals only and `RetryableAtExpected` for the rest: such a refusal appends nothing and reports the batch's own offset as the tail |
 | `FelixRaftCondMarkerReachRetry.cfg` | witness, one term: such a refusal at the right offset is answered | violate `NeverRetryableRefusalAnswered` |
+| `FelixRaftCondWholeBatch.cfg` | the switch (the leader's blank and a membership entry take no offset), two terms, one membership entry, a batch of three naming offsets 1..3, one record naming 1 and a batch of two naming 2..3, as batch entries (`CondWhole`): a conditional batch is one entry, and every member decides it once, when it stores it, at the offset the entry starts at in its own log. A kept batch takes one offset per record, a blanked one none, and a change of leader keeps the entry whole or drops it | pass expected. No result in three hours on a CI runner: 2,036,550 distinct states, 737,809 left on the queue, no violation (run 49156029661). Not registered |
+| `FelixRaftCondWholeBatchOnePerEntry.cfg` | a member counts one offset per kept entry when it derives where an entry starts | violate `CondKeptAtExpected`: after the batch of three at offset 1, the batch naming offset 2 is kept at offset 4 |
+| `FelixRaftCondWholeBatchReachRead.cfg` | witness: a reader sees a record of a conditional batch entry of more than one record | violate `NeverReadsBatch` |
+| `FelixRaftCondWholeBatchPrecondition.cfg` | `FelixRaftCondWholeBatch.cfg` under the precondition with the backstop off: a batch entry is appended where the leader's log ends at the batch's expected offset, or refused with nothing appended | pass the same and `RefusedNeverAppended`, `RefusedOnlyOnMismatch`, `MismatchCommitted` expected. No result in three hours on a CI runner: 3,434,491 distinct states, 919,698 left on the queue, no violation (run 49156029661). Not registered |
+| `FelixRaftCondWholeBatchPreconditionThreeTerms.cfg` | the same with three terms, no membership entry and logs up to four entries, so a write admitted in term 1 can reach RaftCore after its member wins term 3 | pass the same expected. No result in three hours on a CI runner: 4,561,468 distinct states, 1,178,483 left on the queue, no violation (run 49156029661). Not registered |
+| `FelixRaftCondWholeBatchPreconditionThreeTermsStale.cfg` | the same size with `Pre = "stale"` | violate `RefusedOnlyOnMismatch` (17,625 distinct states, depth 12, 2 s, run 49156029661) |
 
 `index_at_point` takes the last entry that ends at or below the point, so a
 cut keeps the blanks after the last record. Taking the first would refuse a
 copy whose snapshot ends on one of those blanks, though it holds every
 record up to the point.
 
-A conditional batch needs a new rule under the switch. A blanked piece
-takes no offset, so when a batch's first piece misses its offset by one,
-the second piece starts at exactly its own expected offset and is kept:
-part of a batch lands. With the switch a piece past the first is kept only
-right after the kept piece before it (`PieceRule = "run"`).
+No configuration models pieces any more. Builds since #3359 step 8 write a
+multi-record publish as one Raft entry and refuse to open a log or snapshot
+that holds a piece, so each of `FelixRaftCond`, `FelixRaftBatch` and
+`FelixRaftIdempotent` has an ASSUME that rules pieces out. Conditionals of
+one record are `FelixRaftCondTwoTerms.cfg` and the `FelixRaftCondPrecondition`
+configurations; a conditional batch is the `FelixRaftCondWholeBatch`
+configurations; idempotent batches are the `FelixRaftBatchWhole` and
+`FelixRaftIdempotentWhole` configurations. `FelixRaftCond` stays because
+`FelixRaft.tla` does not model conditionals: its precondition checks
+(`RefusedNeverAppended`, `RefusedOnlyOnMismatch`, `RetryableAtExpected`,
+`MismatchCommitted`) back the code that refuses a conditional publish before
+it is appended.
 
 `FelixRaftSwitch` needs no change: its Raft entries all take one offset,
 and the marker is a Raft entry, so it can only come after the base. Its
@@ -1351,7 +1370,7 @@ the numbering after it.
 #### What it does not cover yet
 
 `FelixRaftCond` with the switch starts switched (no marker in the log) and
-checks `Hide = "whole"` and `"none"` only. `FelixRaftRestore` has no other
+checks `Hide = "whole"` only. `FelixRaftRestore` has no other
 leader's entries in the copy, as before.
 
 Two acknowledged records on three brokers across two terms, where a marker
@@ -1412,7 +1431,7 @@ at once (`enable_leader_restore`), and a randomised election timeout.
   connected, the group ends up with a leader among them that none of them has
   outvoted, and keeps it.
 - `EventuallyServes`: under the same condition that leader's blank entry is
-  committed, so the shard is open (`opened` in `raft/lead.rs`), and every
+  committed, so the term starts (`raft/lead.rs`), and every
   member of the majority follows it and holds its log.
 
 Faults are crashes and cuts, a cut being one member that reaches no other.
@@ -1812,6 +1831,58 @@ only for the broker that has a backup, from the backup on: an earlier write
 is in the backup. After a restore the witness is taken to hold the restored
 sequence, where a real one keeps the higher value. No configuration depends
 on that: a second restore of the same root is behind on its incarnation.
+
+### Pledged votes and horizon voting
+
+These three modules check the design in
+[Pledged votes and horizon voting](../pledged-votes-and-horizons-design.md)
+(#3825). Neither mechanism is built yet.
+
+`FelixRaftPledge.tla` keeps a vote in two durable files: the shard's ballot,
+synced as it is written, and the newest pledge in a per-disk journal, synced
+in batches. A grant to the designated successor needs no write when the
+synced pledge names it. An unclean start takes the higher of the two, and the
+ballot wins a tie. The lease is FelixRaftElect's, made explicit: a member's
+promise to its leader, which the leader keeps counting after the member
+crashes.
+`GrantDurable` asks that the vote on disk be at least every vote the member
+gave, in openraft's order. A new leader's committed vote replaces a
+candidate's self-vote of the same term, and it still blocks every other grant
+in that term.
+
+`FelixRaftHorizon.tla` is FelixRaftWritten with written-majority commit and
+no rotation: a power cut takes part of a member's unsynced tail and the member
+keeps its id and vote. A member records a horizon before it vouches for an
+entry, and after a start below its horizon it votes against the horizon and
+does not stand.
+The mutants `FelixRaftHorizonIndexOnly.cfg` and
+`FelixRaftHorizonLeaveOnLaterTerm.cfg` need three terms and a client write
+to go wrong, so their pass twins (`FelixRaftHorizonSlackLong.cfg`,
+`FelixRaftHorizonLong.cfg`) ran 60 minutes without a violation and did not
+finish. CI checks the "fresh horizon each term" and "leave only at the
+horizon" rules only at two terms with no client write.
+With a client write, none of its pass configurations finishes in ten
+minutes, so the registered ones (`FelixRaftHorizonSmall.cfg` and its
+siblings) leave it out: every entry is a new leader's blank one. They check
+under `PassView`, which drops what no step and no checked invariant reads:
+`votedFor`, the witness history, `granted` outside a candidacy, and the
+reports a member that no longer leads still holds. The comment on
+`PassView` argues each one. Each rule's twin and each witness runs at the
+same scope; the witnesses skip the view, since they read the history it
+drops.
+
+`FelixRaftPledgeHorizon.tla` puts both in one journal: one sync makes a
+pledge and a horizon durable together, and a horizon-mode member honours a
+pledge only for a candidate at or above its horizon.
+`FelixRaftPledgeHorizonSmall.cfg` is the registered pass configuration. It
+has no client write, starts from `BootSpec` (the first term already won on
+every member's ballot grant, before any log, horizon or pledge exists),
+takes no log fsync (`NoFlush`: every member is relaxed, so a flush only
+narrows what a power cut may take), and checks under this module's
+`PassView`. Its header says what each cut gives up.
+
+Each rule has a configuration that drops it and must find the violation it
+guards against.
 
 ### Placement, lost disks and the voter set
 
@@ -2907,6 +2978,13 @@ The rules and their checks:
 - A put or a delete may name a version. It applies only to that version, unexpired
   (`CondExact`).
 - Purge goes up to the member's snapshot and no further (`LiveReadable`).
+- An entry holds one or more writes (`MaxBatch`), and a write's version is its offset: the
+  entry's base offset plus its place, whether the write applies or is refused. A blank
+  still takes one offset, since a cache shard's log never holds the offset-rule marker.
+  Members apply and snapshot whole entries (`AppliesWholeEntries`), and the version a key
+  holds names the put that wrote it (`VersionNamesItsWrite`), so a watch resuming there or
+  a conditional write naming it means that write. Giving a refused write's offset to the
+  next one, or one version to a whole batch, breaks it.
 - The table of applied ids is trimmed by entries, never by a member on its own. Each write
   carries its producer's floor, the lowest sequence the producer has no answer for, and
   applying it drops the answers below that floor. A retry below the floor answers
@@ -2946,6 +3024,14 @@ Two trim cases are not modelled either:
 `FelixRaftBatch.tla` models an idempotent batch of several records on a Raft
 stream shard (#2524), which a Raft shard takes. The configurations cite no
 tests; the code's tests are in `crates/server/felix-replication/src/raft/tests/idempotent.rs`.
+
+Most of this section describes pieces, which builds before batch entries
+wrote. Since #3359 step 8 every batch is one entry: the ASSUME
+(`WholeFrom = 1`) rules pieces out, a batch cannot be cut, and the knobs for
+cuts (`TermBoundBatch`, `ResendFinishes`, `AtPurge`) change nothing. The
+configurations check whole-batch dedupe: `FelixRaftBatchWhole.cfg` and
+`FelixRaftBatchWholeTrim.cfg` pass, and the twins for `InstallKeepsTable`,
+`TableAtAppend`, `HeldAfterCommit` and `SaveKeepsTable` fail.
 
 An idempotent batch carries a producer id and a sequence number, and the shard
 must store each of its records once however often the producer sends it. On
@@ -2999,8 +3085,7 @@ What it promises:
 `AtPurge` is what a purge does with a batch that is cut at the new base, and
 two choices are safe. `"refuse"` keeps the sequence and drops the count: the
 member refuses the re-send, and a member that still holds the pieces finishes
-it (`FelixRaftBatch.cfg`). `"keep"` keeps the count too, so any member can
-finish it (`FelixRaftBatchKeepsCut.cfg`). The design uses `"refuse"`, with
+it. `"keep"` keeps the count too, so any member can finish it. The design uses `"refuse"`, with
 the expired-sequence error. The model shows both are safe and does not weigh
 them: it has no record payloads, so it cannot say whether a member without
 the held records can tell that a re-send repeats the same batch. Nor does it
@@ -3047,9 +3132,8 @@ before it is finished.
 A new leader in the model places sends as soon as it leads. The code serves a
 term only once every earlier entry is applied (`raft/deliver.rs`), so it never
 places a send over a tail it took over. The model allows more than the code,
-so its passes still hold for the code. `FelixRaftBatchReachFinishOverTail.cfg`
-and the second case of `FelixRaftBatchTableAtApply.cfg` are behaviour only the
-model has.
+so its passes still hold for the code. A re-send placed over a tail the new
+leader took over is behaviour only the model has.
 
 What the code does to match the model. The model's producer table is the
 code's, on a Raft log:
@@ -3553,62 +3637,38 @@ than the code.
 
 #### Batches of several records
 
-A conditional batch of N records (#2751) cannot be one entry: the offset is
-the Raft index, so N records need N indexes. The model appends a batch as N
-entries in one step, at consecutive indexes, the way the leader writes them
-in one call bound to its term. Each entry carries its position in the batch
-and the batch's length. A member keeps the piece at position p only at index
-`expected + p`, so a batch is kept whole or blanked whole.
-
-The commit is not atomic. A change of leader can commit a strict prefix of a
-batch and put the new leader's blank where the next piece was. That prefix is
-a cut batch: it stays in the log, kept, and must never reach a reader.
-
-A reader on a member decides from that member's log alone:
-
-- The read bound is the commit index, except when the entry at the commit
-  is a kept piece that is not its batch's last. Then the bound stops before
-  that batch's first piece: the batch may still commit whole, or be cut.
-- Below the bound, a kept piece at index i, position p, length n, is a record
-  only if every entry from i + 1 to `i + n - 1 - p` is committed and is a
-  kept piece of length n at the next position. The first committed entry in
-  that range that is anything else cuts the batch at once, before its last
-  index commits, so a quiet stream does not hold the bound. Pieces take
-  consecutive indexes and a cut only takes a tail, so a run that reaches a
-  last piece is one batch. The check reads the marks, not a batch identity,
-  because the stored entries have none.
-
-This is the rule of `resolve` and `bound` in
-`crates/server/felix-storage/src/log/conditional.rs`.
+A conditional batch of N records (#2751) is one entry holding every record
+(`CondWhole`). Every member decides it once, when it stores it, from the
+offset the entry starts at in its own log: kept, it takes N offsets;
+blanked, none. A change of leader keeps the entry whole or drops it, so no
+reader can see part of a batch.
 
 What it adds:
 
 - `WholeBatchesOnly`: every record a reader can see belongs to a batch whose
-  every piece the member holds committed and kept, and the reader sees every
-  piece.
+  every record the member holds committed and kept, and the reader sees them
+  all.
 - `ReadsStable` (a property): a member's read bound never falls, and what a
   reader sees below it never changes.
-- `AnswersHold` now covers every piece: a batch answered "ok" is kept at
-  `expected .. expected + n - 1` on every member that committed those
-  indexes. A cut batch is never answered; its proposer lost its term.
+- `AnswersHold` covers every record: a batch answered "ok" is kept at
+  `expected .. expected + n - 1` on every member that committed it.
 
-`Hide` selects the read rule. `"whole"` is the rule above
-(`FelixRaftCondBatch.cfg`). `"none"` lets a reader see every committed kept
-piece and violates `WholeBatchesOnly` (`FelixRaftCondBatchNoHide.cfg`).
-`"bound"` keeps the bound but drops the skip, and violates it too
-(`FelixRaftCondBatchBoundOnly.cfg`): once the cut and the blank after it
-commit, the bound passes the cut. `"kept"` checks only that the entry at the
-last index is a kept piece and violates it as well
-(`FelixRaftCondBatchAnyLast.cfg`): a record of another publish can be kept
-there, which is why the check compares position and length. Three witnesses
-show the pass is not vacuous: a cut batch does commit
-(`FelixRaftCondBatchReachCut.cfg`), a whole batch is read
-(`FelixRaftCondBatchReachRead.cfg`), and a batch is cut, with the bound past
-it, before its last index commits (`FelixRaftCondBatchReachEarlyCut.cfg`).
+`FelixRaftCondWholeBatch.cfg` checks this, with the precondition in
+`FelixRaftCondWholeBatchPrecondition.cfg` and
+`FelixRaftCondWholeBatchPreconditionThreeTerms.cfg`. None of the three
+finished in a CI runner's three hours, so they are not registered and need a
+build box run; their twins and witnesses are registered.
 
-The single-record configurations set every batch length to one, which is the
-model as it was. Not modelled: a member that predates the rule and would
-deliver a cut prefix. The design keeps such a member out with a fleet gate.
+Builds before batch entries wrote a batch as N entries, pieces, each with
+its position and the batch's length. A change of leader could commit a
+strict prefix, a cut batch, and readers had to skip it; `Hide` and
+`PieceRule` chose the read rule for pieces. Since #3359 step 8 no build
+writes a piece and a log holding one is refused when the open or a read reaches the piece, so the model's
+ASSUME requires `CondWhole` for any batch of more than one record. Those
+knobs are still in the model but no configuration reaches them, and the
+configurations that checked them are gone.
+
+The single-record configurations set every batch length to one.
 `LeaderDecides` is checked with one-record publishes only.
 
 ### Moving an in-memory shard

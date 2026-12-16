@@ -455,7 +455,6 @@ impl LaneWork {
                 raft,
                 &self.broker,
                 handle,
-                shard,
                 term,
                 payloads,
                 attribution,
@@ -548,6 +547,7 @@ impl LaneWork {
         permits: &mut Vec<super::AdmissionPermit>,
     ) {
         let mut bytes = payload_bytes(payloads);
+        let mut records = payloads.len();
         let records_publishers = self.broker.records_publishers();
         let taken = lane.take_more(CLAIM_MAX_JOBS - 1, |next, _| {
             let joins = joins_raft_proposal(
@@ -556,11 +556,12 @@ impl LaneWork {
                 term,
                 publisher,
                 records_publishers,
-                bytes,
+                (bytes, records),
                 &self.waiting,
             );
             if joins {
                 bytes += payload_bytes(&next.payloads);
+                records += next.payloads.len();
             }
             joins
         });
@@ -830,6 +831,10 @@ const CLAIM_MAX_JOBS: usize = 64;
 /// is claimed whatever its size.
 const CLAIM_MAX_BYTES: usize = 1024 * 1024;
 
+/// Most records the publishes joining a claim may bring it to: as many as one
+/// Raft proposal takes. Past it the whole proposal would be refused.
+const CLAIM_MAX_RECORDS: usize = felix_replication::raft::MAX_BATCH_RECORDS;
+
 /// Publishes per Raft proposal. Close to 1 means the lanes are not backing up.
 const PUBLISH_CLAIM_JOBS: &str = "felix_broker_publish_claim_jobs";
 
@@ -875,7 +880,8 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
 }
 
 /// Whether `next`, queued behind a plain publish proposed to a Raft shard,
-/// may join its proposal, which then holds `bytes` of payload. Anything not
+/// may join its proposal, which then holds `bytes` of payload in `records`
+/// records. Anything not
 /// listed here is refused, so a new kind of job is proposed alone until it
 /// is added on purpose. It joins only if:
 ///
@@ -889,7 +895,9 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
 /// - its publisher is the first's, when publishers are recorded: a batch
 ///   stores one publisher on every record.
 /// - the proposal stays within [`CLAIM_MAX_BYTES`], far below the Raft
-///   record limit, so joining cannot make the batch too large.
+///   record limit, and [`CLAIM_MAX_RECORDS`], so joining cannot make the
+///   batch too large. A first publish past either is proposed alone, and
+///   refused alone if the group cannot take it.
 /// - its connection has no idempotent batch waiting for a turn on the
 ///   shard: its later publishes queue behind that batch ([`Waiting`]).
 ///   Lines on the shard open only on its lane, which the caller holds, so
@@ -905,7 +913,7 @@ fn joins_raft_proposal(
     term: u64,
     publisher: Option<&Bytes>,
     records_publishers: bool,
-    bytes: usize,
+    (bytes, records): (usize, usize),
     waiting: &Waiting,
 ) -> bool {
     let PublishTarget::Resolved {
@@ -923,6 +931,7 @@ fn joins_raft_proposal(
         && !next.payloads.is_empty()
         && (!records_publishers || next.publisher.as_ref() == publisher)
         && bytes + payload_bytes(&next.payloads) <= CLAIM_MAX_BYTES
+        && records + next.payloads.len() <= CLAIM_MAX_RECORDS
         && place_of(next).is_none_or(|place| !waiting.holds(place))
 }
 

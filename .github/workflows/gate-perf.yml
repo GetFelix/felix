@@ -7,6 +7,10 @@ name: Gate - performance A/B
 # "The perf gate"); they run only when named. The queue cells drain an RF 3 stream
 # through one consumer group, where each poll and each cursor-moving ack is a Raft
 # entry on the head; queue-p100 runs by default, queue-p1 and queue-p1000 when named.
+# The cache cells, run only when named, put and get 1 KiB values on one standalone
+# broker without storage (scripts/ci/standalone-cache-trial.sh). mem-standalone-1k, also
+# named only, ingests into an in-memory stream on one such broker
+# (scripts/ci/standalone-stream-trial.sh).
 #
 # Both sides run in this job, alternate trial by trial, and the side that goes
 # first flips each round, so runner drift lands on both. A third trial per round
@@ -36,7 +40,7 @@ on:
         type: string
         default: "30"
       cells:
-        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group; fanout-1k, fanout-1k-paced time delivery to 4 subscribers)"
+        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group; fanout-1k, fanout-1k-paced time delivery to 4 subscribers; cache-put-1k, cache-get-1k and mem-standalone-1k are a standalone broker without storage)"
         type: string
         default: ""
       rounds:
@@ -125,14 +129,18 @@ jobs:
           [[ "$SECONDS_PER_TRIAL" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "seconds must be a number"; exit 1; }
           # The one cell table. name:replication factor:payload bytes:batch.
           # RF 1 is one broker. mem is an in-memory stream on three brokers.
-          # A queue cell's batch is its poll batch.
+          # A queue cell's batch is its poll batch. cache is one standalone
+          # broker without storage; its batch is unused. standalone is the same
+          # broker with an in-memory stream.
           table="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
                  rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1
                  mem-1k:mem:1024:64 mem-64k:mem:65536:64 mem-1k-b1:mem:1024:1
                  queue-p1:3:1024:1 queue-p100:3:1024:100 queue-p1000:3:1024:1000
-                 fanout-1k:3:1024:16 fanout-1k-paced:3:1024:16"
+                 fanout-1k:3:1024:16 fanout-1k-paced:3:1024:16
+                 cache-put-1k:cache:1024:1 cache-get-1k:cache:1024:1
+                 mem-standalone-1k:standalone:1024:64"
           # Cells that run only when named.
-          named_only=" mem-1k mem-64k mem-1k-b1 queue-p1 queue-p1000 fanout-1k fanout-1k-paced "
+          named_only=" mem-1k mem-64k mem-1k-b1 queue-p1 queue-p1000 fanout-1k fanout-1k-paced cache-put-1k cache-get-1k mem-standalone-1k "
           # Empty means every other cell. A name outside the table is an error.
           want=${CELLS// /}
           if [ -n "$want" ]; then
@@ -209,7 +217,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.100.0"
 
@@ -231,9 +239,23 @@ jobs:
 
       # Both are built before any trial, so compile time never sits between two
       # measurements. Separate target dirs: the two checkouts share crate names.
+      # A capture profiles the standalone cell's broker with perf, which needs
+      # frame pointers on both sides and perf on the runner.
+      - name: Install perf
+        if: inputs.capture
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq linux-tools-generic || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version || echo "::warning::perf is not available; the capture has no profile"
+
       - name: Build both sides
+        env:
+          SPECS: ${{ needs.plan.outputs.specs }}
+          CAPTURE: ${{ inputs.capture }}
         run: |
           set -euo pipefail
+          [ "$CAPTURE" != true ] || export RUSTFLAGS="-C force-frame-pointers=yes"
           # The baseline starts its own brokers with its own harness: head's
           # waits for Raft leaders a hybrid broker never opens. Releases before
           # `up` took --stream and --replication-factor get them from a patch.
@@ -246,13 +268,16 @@ jobs:
           scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline
           # The paced fanout cell needs the head's pubsub --rate in it too.
           scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline
+          # The cache and standalone cells start their own control plane, so only they need it built.
+          cp_bin=()
+          [[ " $SPECS " != *:cache:* && " $SPECS " != *:standalone:* ]] || cp_bin=(-p felix-controlplane-service --bin felix-controlplane)
           (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
             cargo build --locked --release -p felix-broker-service --bin felix-broker \
-            -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
+            -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen ${cp_bin[@]+"${cp_bin[@]}"})
           CARGO_TARGET_DIR="$CARGO_TARGET_DIR_HEAD" cargo build --locked --release \
             -p felix-broker-service --bin felix-broker \
             -p felix-cluster --bin felix-cluster \
-            -p felix-loadgen --bin felix-loadgen
+            -p felix-loadgen --bin felix-loadgen ${cp_bin[@]+"${cp_bin[@]}"}
           # Each side brings its own cluster harness and load generator. Since
           # the 0.8 wire baseline the 0.8 client refuses a broker that does not
           # advertise it, so head's loadgen cannot drive the baseline release.
@@ -263,6 +288,10 @@ jobs:
           git -C /tmp/felix-gate-baseline rev-parse --short HEAD > /tmp/felix-gate/baseline/loadgen.version
           git rev-parse --short HEAD > /tmp/felix-gate/head/loadgen.version
           cp "$CARGO_TARGET_DIR_HEAD/release/felix-broker" /tmp/felix-gate/head/
+          if [ ${#cp_bin[@]} -gt 0 ]; then
+            cp "$CARGO_TARGET_DIR_BASELINE/release/felix-controlplane" /tmp/felix-gate/baseline/
+            cp "$CARGO_TARGET_DIR_HEAD/release/felix-controlplane" /tmp/felix-gate/head/
+          fi
 
       - name: Run the cells, alternating sides
         id: run

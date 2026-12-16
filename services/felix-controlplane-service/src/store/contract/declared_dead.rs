@@ -1,10 +1,11 @@
 //! Declaring a broker's data directory dead.
+use crate::store::MetadataStore;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::nodes::node;
 use crate::model::{DeclaredDead, Node, NodeLifecycle};
-use crate::store::{ControlPlaneStore, StoreError};
+use crate::store::StoreError;
 
 fn on_disk(node_id: &str, port: u16, storage: char) -> Node {
     let mut node = node(node_id, port);
@@ -19,7 +20,7 @@ fn dead(node_id: &str, storage: char) -> DeclaredDead {
     }
 }
 
-async fn down(store: &Arc<dyn ControlPlaneStore>, node_id: &str) {
+async fn down(store: &Arc<MetadataStore>, node_id: &str) {
     store
         .set_node_lifecycle(node_id, NodeLifecycle::Down)
         .await
@@ -35,7 +36,7 @@ fn names(nodes: &[&str]) -> BTreeSet<String> {
 /// It registers again only under another storage id, then leaves the dead
 /// set; a node delete keeps the record, and a registration without a
 /// storage id is refused once any of the node's directories was declared.
-pub(crate) async fn run_declared_dead_contract(store: Arc<dyn ControlPlaneStore>) {
+pub(crate) async fn run_declared_dead_contract(store: Arc<MetadataStore>) {
     assert!(matches!(
         store.declare_node_dead("dead-a").await,
         Err(StoreError::NotFound(_))

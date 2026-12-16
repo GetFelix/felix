@@ -767,6 +767,18 @@ impl RaftNetworkFactory<ShardTypes> for Network {
     type Network = Client;
 
     async fn new_client(&mut self, target: MemberId, _node: &EmptyNode) -> Self::Network {
+        self.client(target, false)
+    }
+
+    /// The client openraft sends heartbeats and lease probes through. Only
+    /// its appends with no entries go in a heartbeat batch.
+    async fn new_heartbeat_client(&mut self, target: MemberId, _node: &EmptyNode) -> Self::Network {
+        self.client(target, true)
+    }
+}
+
+impl Network {
+    fn client(&self, target: MemberId, heartbeats: bool) -> Client {
         let router = self.router.toward(&target, &self.group);
         Client {
             adapter: GroupNetworkAdapter::new(router.clone(), target.clone(), self.group.clone()),
@@ -777,6 +789,7 @@ impl RaftNetworkFactory<ShardTypes> for Network {
                 group: self.group.clone(),
             }),
             hold: self.commit_hold,
+            heartbeats,
         }
     }
 }

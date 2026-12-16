@@ -311,7 +311,7 @@ Each subscription has its own bounded queue and its own QUIC stream.
   that subscriber only
 - When either fills, new events are **dropped for that subscriber only**
 - Other subscribers continue receiving events normally
-- On a durable stream a drop ends the subscription. The broker delivers what was queued before it, then sends `subscription_lagged` with the first dropped offset, without waiting for another publish; felix-client returns it from `next_event` as a `SubscriptionLagged` error, and does the same for drops in its own queue. A client that did not offer `FEATURE_SUBSCRIPTION_LAGGED` keeps its subscription and can still *detect* a drop, because delivered records carry log offsets and a jump between consecutive offsets is a drop. The exception is a promoted leader's generation-start record, which takes an offset and is never delivered; the event after it reports it in `skipped_before`, so the jump is not mistaken for a drop.
+- On a durable stream a drop ends the subscription. The broker delivers what was queued before it, then sends `subscription_lagged` with the first dropped offset, without waiting for another publish; felix-client returns it from `next_event` as a `SubscriptionLagged` error, and does the same for drops in its own queue. A client that did not offer `FEATURE_SUBSCRIPTION_LAGGED` keeps its subscription and can still *detect* a drop, because delivered records carry log offsets and a jump between consecutive offsets is a drop. The exception is offsets that hold no event, such as records retention removed or a re-form skipped; the event after them reports the count in `skipped_before`, so the jump is not mistaken for a drop.
 - An in-memory stream's drops are not announced: it has no offsets to resume from.
 
 **Configuration**:
@@ -501,8 +501,8 @@ client
 - Reads treat an entry as absent the moment its TTL passes, so `cache_get` returns `null`
 - On a log-backed cache the shard's leader also writes a delete for each expired entry,
   once a second and at most 1024 per shard per pass, and every watch of the key receives it
-- On an in-memory cache expiry is lazy: an expired entry occupies memory until it is
-  accessed or evicted
+- On an in-memory cache (a broker without durable storage) the cache's memory group
+  deletes each value when it expires
 
 ### Cache Scoping
 
@@ -523,7 +523,7 @@ client.cache_put("tenant2", "prod", "sessions", "user123", data, None).await?;
 
 ### Eviction Policy
 
-**Today**: the in-memory cache evicts best-effort under pressure. The log-backed cache does not evict; it compacts, reclaiming superseded and expired records.
+**Today**: neither cache evicts. The in-memory cache holds every unexpired value until it is deleted or expires. The log-backed cache compacts, reclaiming superseded and expired records.
 
 - No guaranteed LRU or LFU policy
 - Eviction is opportunistic
@@ -716,15 +716,12 @@ In a clustered deployment:
 A drain or a rebalance moves a shard off a live broker. It is not a failure,
 and clients see less of it than of one:
 
-- **Publishes are held, not refused.** Between the fence and the cut-over
-  nobody serves the shard; a publish arriving then waits and is forwarded to
-  the new owner, which also holds it while it fences its replicas, usually a
-  round trip. Only a switch-over longer than `FELIX_SHARD_MOVE_HOLD_MS`
-  (2 s) refuses one, as `shard_unavailable` with reason `moving`, unwritten.
-- **Cache and counter operations are held and forwarded** the same way.
-  Consumer-group operations are held and then redirected to the new owner,
-  which `Client`'s group calls (and the Python, TypeScript, C and C# clients')
-  follow.
+- **A publish during a hand-over is retried.** A durable shard's
+  group hands leadership to the new owner; a publish that meets the gap is
+  refused as retryable, and a `Client` retries it. Cache and counter
+  operations behave the same. Consumer-group operations are redirected to the
+  new owner, which `Client`'s group calls (and the Python, TypeScript, C and
+  C# clients') follow.
 - **Subscriptions follow.** The old leader delivers what it committed, then
   ends each subscription with `shard_moved`. A `Client` subscription
   resumes on the new owner with nothing repeated or skipped. A cache watch
@@ -735,7 +732,8 @@ and clients see less of it than of one:
 - **An in-memory stream is never served by two brokers.** It has nothing to
   copy, so the old owner stops taking writes, closes the shard and says so,
   and only then does the new owner open it, empty. That costs about one
-  heartbeat interval, during which publishes are held. A write still
+  heartbeat interval, during which publishes are refused as `moving` and
+  retried. A write still
   unanswered two seconds after the close is refused, though it may already
   have reached the old owner's subscribers.
 

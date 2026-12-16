@@ -63,6 +63,8 @@ fn record(members: &[Member], key: &ShardKey) -> GroupRecord<String> {
         seed: Some(seed.clone()),
         ordered: Some(vec![seed]),
         restore: None,
+        next_offset: None,
+        offsets: false,
     }
 }
 
@@ -103,7 +105,7 @@ async fn stop_and_plan(
         match survey_step(&record, &parsed, &asked) {
             SurveyStep::Planned(view) => {
                 let starts = plan_starts(&record, &parsed, false).expect("starts");
-                return (view, starts);
+                return (*view, starts);
             }
             SurveyStep::Ask(next) => {
                 asked = next;
@@ -132,6 +134,8 @@ pub(super) fn next_epoch(mut placed: ShardAssignment, view: &PlanView) -> ShardA
                 .base_last
                 .map(|(index, epoch, term)| RaftLogId { index, epoch, term }),
             first_index: view.first_index,
+            first_offset: None,
+            lost_end: None,
         }],
     });
     placed.raft_seed = Some(RaftVoters {
@@ -759,12 +763,10 @@ async fn a_three_copy_cache_group_re_forms_and_serves() {
     };
     assert_eq!(members[leader].name, "broker-a");
     let cache = |member: &Member, name: &'static str, request: CacheRequest| {
-        let broker = Arc::clone(&member.broker);
         let engine = Arc::clone(&member.engine);
         let ingress = ingress(&member.shards);
         async move {
             apply_cache_request(
-                &broker,
                 (&engine, Duration::from_secs(10)),
                 Some(&ingress),
                 None,

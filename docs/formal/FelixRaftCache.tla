@@ -81,6 +81,15 @@
 (*     holds a reserve under the snapshot cap for them. Sizes here are     *)
 (*     units; the implementation counts bytes, so there a put that makes a *)
 (*     value longer also grows the state.                                  *)
+(*   - An entry holds up to `MaxBatch` writes: a write the leader proposes *)
+(*     may join its last pending entry. A write's version is its offset:   *)
+(*     the entry's base offset plus its place, applied or refused. The     *)
+(*     committed log here is the sequence of offsets, so a write at        *)
+(*     position k has version k, and `ends` marks where each committed     *)
+(*     entry ends. A blank takes one offset, as it does in a cache shard's *)
+(*     log, which never holds the offset-rule marker. Members apply, and   *)
+(*     snapshot, whole entries; a new leader keeps whole entries of the    *)
+(*     old one's tail.                                                     *)
 (*                                                                         *)
 (* One key and one counter. Seven requests: an add (id 1), a put that      *)
 (* expires one time unit after its stamp (id 2), a put-if-absent (id 3),   *)
@@ -132,6 +141,10 @@
 (*                       finds it present: a refused put-if-absent, a      *)
 (*                       delete that removes a version, or a conditional   *)
 (*                       write that matches one.                           *)
+(*   VersionNamesItsWrite -- the version a key holds is the offset of the  *)
+(*                       put that wrote it, so a watch or a conditional    *)
+(*                       write that names it names that write.             *)
+(*   AppliesWholeEntries -- a member applies, and snapshots, whole entries.*)
 (*   CondExact        -- a conditional write that applied replaced the     *)
 (*                       version it named, and that version was unexpired. *)
 (*   LiveReadable     -- a live key's record is in the member's log above  *)
@@ -182,6 +195,10 @@
 (*                         that no expiry delete removed yet.              *)
 (*   FullNotRecorded    -- a "full" answer is not kept, so a retry is      *)
 (*                         judged again.                                   *)
+(*   RefusedTakesNoOffset -- a write that changes nothing gives its offset *)
+(*                         to the next write of the log.                   *)
+(*   EntryShareVersion  -- every write of an entry takes the entry's first *)
+(*                         offset as its version.                          *)
 (*                                                                         *)
 (* FloorPastOwn is not a dropped rule: it is a producer that sends its     *)
 (* sequence plus one as the floor, which apply must clamp.                 *)
@@ -227,11 +244,15 @@ CONSTANTS
     NoFloorClamp,
     Bound,              \* the most state a group holds; 2 is never full
     FullOnRawSize,
-    FullNotRecorded
+    FullNotRecorded,
+    MaxBatch,           \* the most writes one entry holds; 1 is a write each
+    RefusedTakesNoOffset,
+    EntryShareVersion
 
 VARIABLES
-    clog,       \* the committed entries
-    pend,       \* the leader's uncommitted entries
+    clog,       \* the committed writes and blanks, one per offset
+    ends,       \* the offsets where committed entries end
+    pend,       \* the leader's uncommitted entries, each a sequence
     ldr,
     clock,      \* each broker's wall clock
     applied,    \* per member: the last entry applied
@@ -243,13 +264,14 @@ VARIABLES
     used,
     hist
 
-vars == <<clog, pend, ldr, clock, applied, st, snap, purged, given, reads, used, hist>>
+vars == <<clog, ends, pend, ldr, clock, applied, st, snap, purged, given, reads, used, hist>>
 
 Symm == Permutations(Servers)
 
 Max2(a, b) == IF a >= b THEN a ELSE b
 Min2(a, b) == IF a <= b THEN a ELSE b
 SetMin(S) == CHOOSE m \in S : \A x \in S : m <= x
+SetMax(S) == CHOOSE m \in S : \A x \in S : m >= x
 
 TopSeq == CHOOSE m \in Requests : \A r \in Requests : r <= m
 
@@ -267,9 +289,10 @@ FullAns == <<"full", 0>>
 
 \* `t` is the log's time; `ans` the answer each applied request got that
 \* is still kept; `floor` the producer's floor; `ctr` whether an add made
-\* the counter.
+\* the counter; `skips` how many writes RefusedTakesNoOffset took no offset
+\* for, always 0 without it.
 Empty == [val |-> 0, ver |-> 0, exp |-> 0, sum |-> 0, ctr |-> FALSE, t |-> 0,
-          ans |-> [r \in Requests |-> NoAns], floor |-> 0]
+          ans |-> [r \in Requests |-> NoAns], floor |-> 0, skips |-> 0]
 
 Blank == [rid |-> 0, op |-> "blank", t |-> 0, exp |-> 0, ver |-> 0, cond |-> 0,
           floor |-> 0]
@@ -358,11 +381,41 @@ Step(s, e, i, t) ==
             ELSE Raise(Write(s1, e, i, t),
                        IF NoFloorClamp THEN e.floor ELSE Min2(e.floor, e.rid))
 
+\* The first offset of the committed entry that holds offset k.
+EntryStart(k) == SetMax({x \in ends \cup {0} : x < k}) + 1
+
+\* The version the write at offset k takes, applied to s.
+Ver(s, k) ==
+    IF EntryShareVersion THEN EntryStart(k)
+    ELSE IF RefusedTakesNoOffset THEN k - s.skips
+    ELSE k
+
+\* Apply the write at offset k to s, checking expiry at time t.
+StepAt(s, k, t) ==
+    LET e == clog[k]
+        n == Step(s, e, Ver(s, k), t)
+    IN IF RefusedTakesNoOffset /\ e.rid # 0
+          /\ n.val = s.val /\ n.ver = s.ver /\ n.sum = s.sum
+       THEN [n EXCEPT !.skips = @ + 1]
+       ELSE n
+
 \* The fold of the committed log, always at the entries' own times.
 RECURSIVE FoldTo(_)
-FoldTo(n) == IF n = 0 THEN Empty ELSE Step(FoldTo(n - 1), clog[n], n, clog[n].t)
+FoldTo(n) == IF n = 0 THEN Empty ELSE StepAt(FoldTo(n - 1), n, clog[n].t)
 
-All == clog \o pend
+RECURSIVE Flat(_)
+Flat(es) == IF es = <<>> THEN <<>> ELSE Head(es) \o Flat(Tail(es))
+
+All == clog \o Flat(pend)
+
+\* Queue a write: an entry of its own, or the last pending one, which no
+\* member holds yet.
+Enqueue(w) ==
+    \/ pend' = Append(pend, <<w>>)
+    \/ /\ pend # <<>>
+       /\ Len(pend[Len(pend)]) < MaxBatch
+       /\ pend[Len(pend)][1].op # "blank"
+       /\ pend' = [pend EXCEPT ![Len(pend)] = Append(@, w)]
 
 \* The last stamp in the leader's log at or below k. Its log starts above
 \* its purge point; with no stamped entry there, its snapshot has the time.
@@ -381,6 +434,7 @@ Stamp == IF StampNotMonotone THEN clock[ldr] ELSE Now
 
 Init ==
     /\ clog = <<>>
+    /\ ends = {}
     /\ pend = <<>>
     /\ ldr \in Servers
     /\ clock = [s \in Servers |-> 0]
@@ -428,12 +482,12 @@ Propose(r) ==
     /\ ~Given(r) \/ (Trim /\ hist.floor[r] # 0)
     /\ used.props < MaxProposals
     /\ Op(r) \in CondOps => (hist.cond[r] # 0 \/ st[ldr].val # 0)
-    /\ pend' = Append(pend, [rid |-> r, op |-> Op(r), t |-> Stamp,
-                             exp |-> IF r = 2 THEN Stamp + 1 ELSE 0, ver |-> 0,
-                             cond |-> c, floor |-> f])
+    /\ Enqueue([rid |-> r, op |-> Op(r), t |-> Stamp,
+                exp |-> IF r = 2 THEN Stamp + 1 ELSE 0, ver |-> 0,
+                cond |-> c, floor |-> f])
     /\ used' = [used EXCEPT !.props = @ + 1]
     /\ hist' = [hist EXCEPT !.snapFloor = @ \/ SnapFloor, !.cond[r] = c, !.floor[r] = f]
-    /\ UNCHANGED <<clog, ldr, clock, applied, st, snap, purged, given, reads>>
+    /\ UNCHANGED <<clog, ends, ldr, clock, applied, st, snap, purged, given, reads>>
 
 \* The leader's expiry timer: the key it applied has expired at its time.
 \* It proposes a delete of that version.
@@ -441,10 +495,10 @@ Expire ==
     LET s == st[ldr]
     IN /\ used.exps < MaxExpiries
        /\ s.val # 0 /\ s.exp # 0 /\ Now >= s.exp
-       /\ pend' = Append(pend, [rid |-> 0, op |-> "expire", t |-> Stamp, exp |-> 0,
-                                ver |-> s.ver, cond |-> 0, floor |-> 0])
+       /\ Enqueue([rid |-> 0, op |-> "expire", t |-> Stamp, exp |-> 0,
+                   ver |-> s.ver, cond |-> 0, floor |-> 0])
        /\ used' = [used EXCEPT !.exps = @ + 1]
-       /\ UNCHANGED <<clog, ldr, clock, applied, st, snap, purged, given, reads, hist>>
+       /\ UNCHANGED <<clog, ends, ldr, clock, applied, st, snap, purged, given, reads, hist>>
 
 \* The producer is done: every request has its answer. It retires, so its
 \* answers can go. With RetireLocal the leader drops them itself.
@@ -455,16 +509,17 @@ Retire ==
     /\ IF RetireLocal
        THEN /\ st' = [st EXCEPT ![ldr] = [@ EXCEPT !.ans = Empty.ans, !.floor = 0]]
             /\ UNCHANGED pend
-       ELSE /\ pend' = Append(pend, [rid |-> 0, op |-> "retire", t |-> Stamp, exp |-> 0,
-                                    ver |-> 0, cond |-> 0, floor |-> TopSeq + 1])
+       ELSE /\ Enqueue([rid |-> 0, op |-> "retire", t |-> Stamp, exp |-> 0,
+                       ver |-> 0, cond |-> 0, floor |-> TopSeq + 1])
             /\ UNCHANGED st
     /\ used' = [used EXCEPT !.retires = @ + 1]
-    /\ UNCHANGED <<clog, ldr, clock, applied, snap, purged, given, reads, hist>>
+    /\ UNCHANGED <<clog, ends, ldr, clock, applied, snap, purged, given, reads, hist>>
 
-\* The first pending entry commits.
+\* The first pending entry commits, whole.
 Commit ==
     /\ pend # <<>>
-    /\ clog' = Append(clog, Head(pend))
+    /\ clog' = clog \o Head(pend)
+    /\ ends' = ends \cup {Len(clog) + Len(Head(pend))}
     /\ pend' = Tail(pend)
     /\ UNCHANGED <<ldr, clock, applied, st, snap, purged, given, reads, used, hist>>
 
@@ -477,7 +532,7 @@ Answer(r) ==
     /\ given' = given \cup {[rid |-> r, at |-> Len(clog),
                              ans |-> IF st[ldr].ans[r] = NoAns THEN Forgotten
                                      ELSE st[ldr].ans[r]]}
-    /\ UNCHANGED <<clog, pend, ldr, clock, applied, st, snap, purged, reads, used, hist>>
+    /\ UNCHANGED <<clog, ends, pend, ldr, clock, applied, st, snap, purged, reads, used, hist>>
 
 \* A new leader. It holds every committed entry and the first k of the old
 \* leader's uncommitted ones, and appends a blank.
@@ -485,22 +540,29 @@ ChangeLeader(n, k) ==
     /\ n # ldr
     /\ used.changes < MaxLeaderChanges
     /\ ldr' = n
-    /\ pend' = Append(SubSeq(pend, 1, k), Blank)
+    /\ pend' = Append(SubSeq(pend, 1, k), <<Blank>>)
     /\ used' = [used EXCEPT !.changes = @ + 1]
-    /\ UNCHANGED <<clog, clock, applied, st, snap, purged, given, reads, hist>>
+    /\ UNCHANGED <<clog, ends, clock, applied, st, snap, purged, given, reads, hist>>
 
 Tick(s) ==
     /\ clock[s] < MaxClock
     /\ clock' = [clock EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED <<clog, pend, ldr, applied, st, snap, purged, given, reads, used, hist>>
+    /\ UNCHANGED <<clog, ends, pend, ldr, applied, st, snap, purged, given, reads, used, hist>>
 
+\* Member m applies offsets k..e to x.
+RECURSIVE ApplyRange(_, _, _, _)
+ApplyRange(x, k, e, m) ==
+    IF k > e THEN x
+    ELSE ApplyRange(StepAt(x, k, IF ApplyLocalClock THEN clock[m] ELSE clog[k].t),
+                    k + 1, e, m)
+
+\* A member applies the next committed entry, every write of it.
 Apply(s) ==
-    LET i == applied[s] + 1
-    IN /\ i <= Len(clog)
-       /\ st' = [st EXCEPT ![s] =
-                   Step(@, clog[i], i, IF ApplyLocalClock THEN clock[s] ELSE clog[i].t)]
-       /\ applied' = [applied EXCEPT ![s] = i]
-       /\ UNCHANGED <<clog, pend, ldr, clock, snap, purged, given, reads, used, hist>>
+    LET later == {x \in ends : x > applied[s]}
+    IN /\ later # {}
+       /\ st' = [st EXCEPT ![s] = ApplyRange(@, applied[s] + 1, SetMin(later), s)]
+       /\ applied' = [applied EXCEPT ![s] = SetMin(later)]
+       /\ UNCHANGED <<clog, ends, pend, ldr, clock, snap, purged, given, reads, used, hist>>
 
 \* The projection and the id of the last entry it applied, together. With
 \* SnapshotDropsExpired it holds live records only, judged at the log's time.
@@ -514,7 +576,7 @@ BuildSnapshot(s) ==
        /\ snap' = [snap EXCEPT ![s] =
                      [idx |-> IF SnapshotIdAhead THEN Len(clog) ELSE applied[s],
                       st |-> IF SnapshotDropsTime THEN [kept EXCEPT !.t = 0] ELSE kept]]
-       /\ UNCHANGED <<clog, pend, ldr, clock, applied, st, purged, given, reads, hist>>
+       /\ UNCHANGED <<clog, ends, pend, ldr, clock, applied, st, purged, given, reads, hist>>
 
 \* Only behind the stored snapshot (FelixRaft.tla's PurgeBeforeSnapshot
 \* checks the log side of the other order).
@@ -522,7 +584,7 @@ Purge(s) ==
     LET to == IF PurgePastSnapshot THEN applied[s] ELSE snap[s].idx
     IN /\ purged[s] < to
        /\ purged' = [purged EXCEPT ![s] = to]
-       /\ UNCHANGED <<clog, pend, ldr, clock, applied, st, snap, given, reads, used, hist>>
+       /\ UNCHANGED <<clog, ends, pend, ldr, clock, applied, st, snap, given, reads, used, hist>>
 
 \* A restart resumes from the snapshot and applies the log after it again.
 Crash(s) ==
@@ -531,7 +593,7 @@ Crash(s) ==
     /\ applied' = [applied EXCEPT ![s] = snap[s].idx]
     /\ pend' = IF s = ldr THEN <<>> ELSE pend
     /\ used' = [used EXCEPT !.crashes = @ + 1]
-    /\ UNCHANGED <<clog, ldr, clock, snap, purged, given, reads, hist>>
+    /\ UNCHANGED <<clog, ends, ldr, clock, snap, purged, given, reads, hist>>
 
 \* A member behind the leader's purge takes the leader's snapshot.
 Install(s) ==
@@ -543,7 +605,7 @@ Install(s) ==
     /\ snap' = [snap EXCEPT ![s] = snap[ldr]]
     /\ purged' = [purged EXCEPT ![s] = snap[ldr].idx]
     /\ hist' = [hist EXCEPT !.installed = @ \cup {s}]
-    /\ UNCHANGED <<clog, pend, ldr, clock, given, reads, used>>
+    /\ UNCHANGED <<clog, ends, pend, ldr, clock, given, reads, used>>
 
 \* A read-index read on the leader. With the rule on, a key that the read
 \* time finds expired and the log's time does not is not answered: Expire
@@ -561,7 +623,7 @@ Read ==
                                   ELSE IF ReadsLogTime THEN s.t ELSE Now)]}
        /\ used' = [used EXCEPT !.reads = @ + 1]
        /\ hist' = [hist EXCEPT !.readAfterInstall = @ \/ ldr \in hist.installed]
-       /\ UNCHANGED <<clog, pend, ldr, clock, applied, st, snap, purged, given>>
+       /\ UNCHANGED <<clog, ends, pend, ldr, clock, applied, st, snap, purged, given>>
 
 Next ==
     \/ \E r \in Requests : Propose(r) \/ Answer(r)
@@ -602,7 +664,7 @@ Answered(j) ==
         s == FoldTo(j - 1)
     IN IF e.op \notin NotDeduped /\ s.ans[e.rid] # NoAns THEN s.ans[e.rid]
        ELSE IF Forgot(s, e) THEN Forgotten
-       ELSE Judged([s EXCEPT !.t = e.t], e, j, e.t).ans[e.rid]
+       ELSE Judged([s EXCEPT !.t = e.t], e, Ver(s, j), e.t).ans[e.rid]
 
 First(r) == CHOOSE i \in 1..Len(clog) : clog[i].rid = r /\ \A j \in 1..(i - 1) : clog[j].rid # r
 
@@ -664,6 +726,15 @@ CondExact ==
         (clog[j].op \in CondOps /\ FoundPresent(j))
         => /\ FoldTo(j - 1).ver = clog[j].cond
            /\ Live(FoldTo(j - 1), clog[j].t)
+
+\* The version a key holds is the offset of the put that wrote it.
+VersionNamesItsWrite ==
+    \A s \in Servers :
+        st[s].val # 0 => /\ st[s].ver \in 1..Len(clog)
+                         /\ clog[st[s].ver].rid = st[s].val
+
+AppliesWholeEntries ==
+    \A s \in Servers : {applied[s], snap[s].idx} \subseteq ends \cup {0}
 
 \* A live key's record is above the member's purge point or in its snapshot.
 LiveReadable ==

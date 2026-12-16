@@ -13,6 +13,8 @@ use tempfile::TempDir;
 
 use super::*;
 
+const NO_SKIP: (u64, SkipReason) = (0, SkipReason::Removed);
+
 const TENANT: &str = "t1";
 const NAMESPACE: &str = "ns";
 const STREAM: &str = "orders";
@@ -837,6 +839,35 @@ async fn a_history_range_past_the_end_of_the_log_stops() {
     assert_eq!(sink.batches(), 0);
 }
 
+/// A gap whose reason cannot be looked up is still reported, as `Unknown`:
+/// the replay must not fail over a label, nor call the gap a removal.
+#[tokio::test]
+async fn a_gap_with_no_reason_to_look_up_is_unknown() {
+    let (broker, _dir) = durable_broker().await;
+    let mut sink = Recorder::default();
+    let mut replay = Replay {
+        sink: &mut sink,
+        broker: &broker,
+        revocable: None,
+        tenant_id: TENANT,
+        namespace: NAMESPACE,
+        stream: "no-such-stream",
+        shard: 0,
+        subscription_id: SUBSCRIPTION,
+        max_events: 16,
+        max_bytes: 1024,
+        format: SKIPS,
+        next: 2,
+        skipped: 0,
+        skip_reason: SkipReason::Removed,
+    };
+    replay
+        .pass_over(5)
+        .await
+        .expect("a failed lookup is not an error");
+    assert_eq!(replay.deliver(5), (3, SkipReason::Unknown));
+}
+
 /// The batch builder, on its own: a run is kept together, and a break in the
 /// offsets closes the batch — a batch carries one base offset, so a gap inside
 /// one would misplace everything after it.
@@ -846,24 +877,77 @@ mod batching {
     #[test]
     fn a_break_in_the_offsets_closes_the_batch() {
         let mut batch = ReplayBatch::new(64, 1024);
-        assert!(batch.push(0, payload("a"), 0, None, None, None).is_none());
-        assert!(batch.push(1, payload("b"), 0, None, None, None).is_none());
+        assert!(
+            batch
+                .push(0, payload("a"), NO_SKIP, None, None, None)
+                .is_none()
+        );
+        assert!(
+            batch
+                .push(1, payload("b"), NO_SKIP, None, None, None)
+                .is_none()
+        );
 
         let closed = batch
-            .push(9, payload("c"), 0, None, None, None)
+            .push(9, payload("c"), NO_SKIP, None, None, None)
             .expect("the run broke");
 
         assert_eq!(closed.offsets(), vec![0, 1]);
         assert_eq!(batch.take().expect("the new run").offsets(), vec![9]);
     }
 
+    /// A record after a skip starts a batch that carries the skip and its
+    /// reason, and the batch after it carries neither.
+    #[test]
+    fn a_skip_starts_a_batch_with_its_reason() {
+        let mut batch = ReplayBatch::new(64, 1024);
+        assert!(
+            batch
+                .push(0, payload("a"), NO_SKIP, None, None, None)
+                .is_none()
+        );
+        let closed = batch
+            .push(
+                20,
+                payload("b"),
+                (19, SkipReason::SkippedByReform),
+                None,
+                None,
+                None,
+            )
+            .expect("the skip broke the run");
+        assert_eq!(
+            (closed.skipped_before, closed.skip_reason),
+            (0, SkipReason::Removed)
+        );
+        let after = batch.take().expect("the run after the skip");
+        assert_eq!(
+            (after.skipped_before, after.skip_reason),
+            (19, SkipReason::SkippedByReform)
+        );
+        assert!(
+            batch
+                .push(21, payload("c"), NO_SKIP, None, None, None)
+                .is_none()
+        );
+        let next = batch.take().expect("the next run");
+        assert_eq!(
+            (next.skipped_before, next.skip_reason),
+            (0, SkipReason::Removed)
+        );
+    }
+
     #[test]
     fn the_byte_limit_closes_a_batch() {
         let mut batch = ReplayBatch::new(64, 4);
-        assert!(batch.push(0, payload("aaa"), 0, None, None, None).is_none());
+        assert!(
+            batch
+                .push(0, payload("aaa"), NO_SKIP, None, None, None)
+                .is_none()
+        );
 
         let closed = batch
-            .push(1, payload("bbb"), 0, None, None, None)
+            .push(1, payload("bbb"), NO_SKIP, None, None, None)
             .expect("over the byte limit");
 
         assert_eq!(closed.payloads.len(), 1);
@@ -876,7 +960,14 @@ mod batching {
         let mut batch = ReplayBatch::new(64, 1);
         assert!(
             batch
-                .push(0, payload("a much larger payload"), 0, None, None, None)
+                .push(
+                    0,
+                    payload("a much larger payload"),
+                    NO_SKIP,
+                    None,
+                    None,
+                    None
+                )
                 .is_none()
         );
         assert_eq!(batch.take().expect("the record").payloads.len(), 1);
@@ -889,16 +980,16 @@ mod batching {
         let mut batch = ReplayBatch::new(64, 1024);
         assert!(
             batch
-                .push(0, payload("a"), 0, None, Some(10), None)
+                .push(0, payload("a"), NO_SKIP, None, Some(10), None)
                 .is_none()
         );
         assert!(
             batch
-                .push(1, payload("b"), 0, None, Some(20), None)
+                .push(1, payload("b"), NO_SKIP, None, Some(20), None)
                 .is_none()
         );
         let closed = batch
-            .push(2, payload("c"), 0, None, None, None)
+            .push(2, payload("c"), NO_SKIP, None, None, None)
             .expect("a record without a time");
         assert_eq!(closed.timestamps, Some(vec![10, 20]));
         assert_eq!(batch.take().expect("the new run").timestamps, None);
@@ -1071,11 +1162,11 @@ fn a_block_counts_toward_a_replay_batchs_byte_limit() {
     let key = block("k");
     assert!(
         batch
-            .push(0, payload("aaaaa"), 0, None, None, Some(key.clone()))
+            .push(0, payload("aaaaa"), NO_SKIP, None, None, Some(key.clone()))
             .is_none()
     );
     let closed = batch
-        .push(1, payload("bbbbb"), 0, None, None, Some(key))
+        .push(1, payload("bbbbb"), NO_SKIP, None, None, Some(key))
         .expect("15 bytes each: the second is over 20");
     assert_eq!(closed.payloads.len(), 1);
 }

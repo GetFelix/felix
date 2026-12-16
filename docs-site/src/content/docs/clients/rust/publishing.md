@@ -26,10 +26,7 @@ println!("written at {offset:?}");
 
 An acknowledged publish returns `Option<u64>`: the log offset of the first
 record in the batch. The rest of the batch follows with no gaps, so record `i`
-is at `offset + i`. The one exception is a re-sent batch on a Raft shard that a
-leader change cut short: its ack carries the first record's original offset,
-and the later records can lie elsewhere, so do not compute offsets from it. No
-client can start a multi-record batch on Raft yet, so this does not occur today.
+is at `offset + i`.
 
 The offset is `None` when the broker acknowledged the batch as soon
 as it was queued instead of once it was written (an in-memory stream), when the stream has no log, and against a broker older
@@ -489,6 +486,12 @@ success. The codes and their classes are listed under
 - A publish that runs out of attempts returns the broker's last refusal (still
   a `BrokerError` to `downcast_ref`) with "gave up after N attempt(s) over T"
   around it. `Client::publish_resends` counts the re-sends.
+
+`Connection::publisher` and the publishers it makes never re-send, because a
+re-send would reorder the stream. A publish to an in-memory shard that is
+moving to another broker is refused as `shard_unavailable` with reason
+`moving` and nothing is written. Treat it as retryable: send it again, and the
+retry reaches the new owner once the routes name it.
 
 A broker without error codes gets the old handling: only a credential failure
 is final, and everything else is retried. The full table is under "Retries" in

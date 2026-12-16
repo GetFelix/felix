@@ -8,12 +8,13 @@
 (*                                                                         *)
 (* The read, as the broker runs it on a Raft shard                         *)
 (* (`state_get_on_raft`, services/felix-broker-service/src/serving/        *)
-(* commit_ops.rs:492, and the group reads in `OnRaft::fresh`,              *)
+(* commit_ops.rs:407, and the group reads in `OnRaft::fresh`,              *)
 (* services/felix-broker-service/src/shards/raft/groups.rs:49):            *)
 (*                                                                         *)
 (*   1. take the open term (`open_term`, crates/server/felix-replication/  *)
-(*      src/raft/group.rs:2194). A term opens once an entry of it is       *)
-(*      applied, so its blank entry is committed (raft/lead.rs:117).       *)
+(*      src/raft/group.rs). A term opens once an entry of it is applied,   *)
+(*      so its blank entry is committed (raft/lead.rs `observe`), and the  *)
+(*      broker's hook has answered, which only opens it later.             *)
 (*   2. `read_index` (group.rs:2036): openraft's `get_read_log_id` with    *)
 (*      `ReadPolicy::ReadIndex` (`read_round`, group.rs:2637). The read    *)
 (*      log id is fixed when the call is made, max(the term's blank entry, *)
@@ -86,7 +87,7 @@ ReadsInit ==
     /\ wacked = {}
     /\ staleRead = FALSE
 
-\* The term is open: an entry of it is applied (raft/lead.rs:117). The
+\* The term is open: an entry of it is applied (raft/lead.rs `observe`). The
 \* leader applies only entries of its own term's commits, so this is its
 \* blank entry committed.
 Open(s) ==

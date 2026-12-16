@@ -1,7 +1,8 @@
 //! Entries as batch frames and back.
 //!
 //! An entry is one frame. A blank, a membership change, a trim and a group
-//! write hold no record; a command holds one. The frame's base offset is
+//! write hold no record; a command holds one, and a batch entry
+//! ([`RecordMark::Batch`]) several. The frame's base offset is
 //! the one [`FrameLog`](super::frame_log::FrameLog) derives, never one the
 //! entry brings, so every member that holds the same entries gives them the
 //! same offsets.
@@ -16,20 +17,15 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 use super::codec::record_from_entry;
 use super::{EntryCodec, LogTypes, generation_of, invalid, log_id, term_of};
 use crate::log::Index;
-use crate::log::{
-    AppendRecord, BatchPiece, CondPiece, LogRecord, Offset, ProducerBatch, RecordMark,
-};
+use crate::log::{AppendRecord, EntryBatch, LogRecord, Offset, ProducerBatch, RecordMark};
 use crate::segment::frame::{
-    BodyRef, Frame, FrameBody, FrameKind, FrameRecord, FrameRef, PIECE_CONDITIONAL, PieceTag,
-    ProducerTag, RecordRef, stamp,
+    BodyRef, Frame, FrameBody, FrameKind, FrameRecord, FrameRef, ProducerTag, RecordRef,
+    pack_records, stamp, unpack_records,
 };
 
-/// The frame that holds `entry` at `base_offset`.
-///
-/// A record of a batch stored as an entry per record (`Opens` of more than
-/// one record, `Piece`, `CondPiece`) goes in a piece frame that keeps its
-/// mark, so a reader still sees a conditional batch only once its last
-/// piece is in. Refused for a mark nothing writes on a Raft log.
+/// The frame that holds `entry` at `base_offset`. Refused for a mark
+/// nothing writes on a Raft log, `Opens` of more than one record included:
+/// a producer's batch of several records is one batch entry.
 pub fn frame_from_entry<C, K>(
     codec: &K,
     entry: &C::Entry,
@@ -43,9 +39,7 @@ where
     K: EntryCodec<C>,
 {
     let (record, generation) =
-        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros, &mut || {
-            Ok(None)
-        })?;
+        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros)?;
     frame_from_record(
         record,
         generation,
@@ -67,10 +61,14 @@ pub(crate) fn frame_from_record(
 ) -> io::Result<Frame> {
     let (kind, holds_record) = kind_of(&record, index)?;
     let switched = stamp(rule, kind);
-    let body = if holds_record {
-        one(record)
-    } else {
-        FrameBody::Opaque(record.payload)
+    let body = match record.mark {
+        RecordMark::Batch(batch) => FrameBody::Packed {
+            records: unpack_records(&record.payload, batch.count)
+                .map_err(|why| invalid(format!("entry {index}: {why}")))?,
+            bytes: record.payload,
+        },
+        _ if holds_record => one(record),
+        _ => FrameBody::Opaque(record.payload),
     };
     let frame = Frame {
         kind,
@@ -99,15 +97,18 @@ pub(crate) fn frame_ref(
 ) -> io::Result<FrameRef<'_>> {
     let (kind, holds_record) = kind_of(record, index)?;
     let switched = stamp(rule, kind);
-    let body = if holds_record {
-        BodyRef::Record(RecordRef {
+    let body = match record.mark {
+        RecordMark::Batch(batch) => BodyRef::Packed {
+            count: batch.count,
+            body: &record.payload,
+        },
+        _ if holds_record => BodyRef::Record(RecordRef {
             timestamp_micros: record.timestamp_micros,
             payload: &record.payload,
             headers: record.headers.as_deref().map(|headers| &headers[..]),
             publisher: record.publisher.as_deref(),
-        })
-    } else {
-        BodyRef::Opaque(&record.payload)
+        }),
+        _ => BodyRef::Opaque(&record.payload),
     };
     Ok(FrameRef {
         kind,
@@ -137,6 +138,25 @@ fn kind_of(record: &AppendRecord, index: Index) -> io::Result<(FrameKind, bool)>
         RecordMark::Group => opaque(FrameKind::Group)?,
         RecordMark::OffsetRule => opaque(FrameKind::OffsetRule)?,
         RecordMark::Commit => (FrameKind::Commit, true),
+        // A batch of one is stored as its record, so a packed batch holds
+        // two or more, and its records carry their own publisher and headers.
+        RecordMark::Batch(batch) => {
+            let unnamed = batch.producer_id == 0 && batch.sequence == 0;
+            if batch.count < 2
+                || (!batch.sequenced && !unnamed)
+                || record.publisher.is_some()
+                || record.headers.is_some()
+            {
+                return Err(invalid(format!(
+                    "entry {index}: {batch:?} is not a batch entry a frame holds"
+                )));
+            }
+            let producer = batch.sequenced.then_some(ProducerTag {
+                producer_id: batch.producer_id,
+                first_sequence: batch.sequence,
+            });
+            (FrameKind::Data { producer }, true)
+        }
         RecordMark::None => (FrameKind::Data { producer: None }, true),
         RecordMark::Opens(batch) if batch.len == 1 => {
             let producer = ProducerTag {
@@ -147,36 +167,6 @@ fn kind_of(record: &AppendRecord, index: Index) -> io::Result<(FrameKind, bool)>
                 producer: Some(producer),
             };
             (kind, true)
-        }
-        RecordMark::Opens(batch) => {
-            let piece = PieceTag {
-                producer_id: batch.producer_id,
-                sequence: batch.sequence,
-                position: 0,
-                len: batch.len,
-                flags: 0,
-            };
-            (FrameKind::Piece(piece), true)
-        }
-        RecordMark::Piece(at) => {
-            let piece = PieceTag {
-                producer_id: at.producer_id,
-                sequence: at.sequence,
-                position: at.position,
-                len: at.len,
-                flags: 0,
-            };
-            (FrameKind::Piece(piece), true)
-        }
-        RecordMark::CondPiece(at) => {
-            let piece = PieceTag {
-                producer_id: 0,
-                sequence: 0,
-                position: at.position,
-                len: at.len,
-                flags: PIECE_CONDITIONAL,
-            };
-            (FrameKind::Piece(piece), true)
         }
         mark => {
             return Err(invalid(format!(
@@ -251,14 +241,15 @@ pub(crate) fn record_from_frame(frame: Frame) -> io::Result<LogRecord> {
 /// Every record `frame` holds, as [`record_from_frame`] returns one. A
 /// data frame of more than one record is a batch entry: its records take
 /// offsets one after another from the frame's base, and a producer's batch
-/// reads as the opening record and its pieces, as an entry per record does.
+/// reads as its opening record and the records that continue it.
 pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
     let (index, base, generation) = (frame.index, frame.base_offset, frame.generation);
     let switched = frame.switched;
     let (producer, records) = match (frame.kind, frame.body) {
-        (FrameKind::Data { producer }, FrameBody::Records(records)) if records.len() > 1 => {
-            (producer, records)
-        }
+        (
+            FrameKind::Data { producer },
+            FrameBody::Records(records) | FrameBody::Packed { records, .. },
+        ) if records.len() > 1 => (producer, records),
         (kind, body) => {
             let frame = Frame {
                 kind,
@@ -283,12 +274,7 @@ pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
                     sequence: tag.first_sequence,
                     len,
                 }),
-                Some(tag) => RecordMark::Piece(BatchPiece {
-                    producer_id: tag.producer_id,
-                    sequence: tag.first_sequence,
-                    position,
-                    len,
-                }),
+                Some(_) => RecordMark::Continues,
             };
             Ok(LogRecord {
                 offset: base + u64::from(position),
@@ -302,6 +288,36 @@ pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
             })
         })
         .collect()
+}
+
+/// A batch entry's frame as one record: the packed records in `bytes`,
+/// which `records` are slices of, under the frame's producer.
+fn batch_record(
+    producer: Option<ProducerTag>,
+    records: &[FrameRecord],
+    bytes: Bytes,
+    index: Index,
+    offset: Offset,
+    generation: u64,
+) -> io::Result<LogRecord> {
+    let count = u32::try_from(records.len())
+        .map_err(|_| invalid(format!("the frame at index {index} holds too many records")))?;
+    let batch = EntryBatch {
+        count,
+        sequenced: producer.is_some(),
+        producer_id: producer.map_or(0, |tag| tag.producer_id),
+        sequence: producer.map_or(0, |tag| tag.first_sequence),
+    };
+    Ok(LogRecord {
+        offset,
+        timestamp_micros: records.first().map_or(0, |record| record.timestamp_micros),
+        checksum: 0,
+        payload: bytes,
+        mark: RecordMark::Batch(batch),
+        publisher: None,
+        headers: None,
+        generation,
+    })
 }
 
 /// A command's frame as the record [`EntryCodec::decode_data`] reads.
@@ -320,6 +336,15 @@ fn record_of(
         (FrameKind::OffsetRule, FrameBody::Opaque(payload)) => {
             (RecordMark::OffsetRule, bare(payload))
         }
+        // Only a batch entry writes a data frame of several records.
+        (FrameKind::Data { producer }, FrameBody::Packed { records, bytes }) => {
+            return batch_record(producer, &records, bytes, index, offset, generation);
+        }
+        // Only a frame built by hand holds several records unpacked.
+        (FrameKind::Data { producer }, FrameBody::Records(records)) if records.len() > 1 => {
+            let bytes = pack_records(&records);
+            return batch_record(producer, &records, bytes, index, offset, generation);
+        }
         (kind, FrameBody::Records(mut records)) if records.len() == 1 => {
             let mark = match kind {
                 FrameKind::Commit => RecordMark::Commit,
@@ -331,11 +356,6 @@ fn record_of(
                     sequence: producer.first_sequence,
                     len: 1,
                 }),
-                FrameKind::Piece(piece) => mark_of(piece).ok_or_else(|| {
-                    invalid(format!(
-                        "the piece frame at index {index} has no place in its batch: {piece:?}"
-                    ))
-                })?,
                 kind => {
                     return Err(invalid(format!(
                         "the {kind:?} frame at index {index} is not an entry this log writes"
@@ -359,33 +379,6 @@ fn record_of(
         publisher: record.publisher,
         headers: record.headers.map(Box::new),
         generation,
-    })
-}
-
-/// The mark a piece frame was written from. `None` for a place no batch
-/// has.
-pub(crate) fn mark_of(piece: PieceTag) -> Option<RecordMark> {
-    if !piece.well_formed() {
-        return None;
-    }
-    Some(if piece.conditional() {
-        RecordMark::CondPiece(CondPiece {
-            position: piece.position,
-            len: piece.len,
-        })
-    } else if piece.position == 0 {
-        RecordMark::Opens(ProducerBatch {
-            producer_id: piece.producer_id,
-            sequence: piece.sequence,
-            len: piece.len,
-        })
-    } else {
-        RecordMark::Piece(BatchPiece {
-            producer_id: piece.producer_id,
-            sequence: piece.sequence,
-            position: piece.position,
-            len: piece.len,
-        })
     })
 }
 

@@ -101,7 +101,6 @@ pub(super) async fn cache_put(
     // key's shard, and a write served here instead would be the
     // second copy nothing reconciles.
     let applied = crate::serving::cache_routing::apply_cache_op(
-        broker,
         (&publish_ctx.engine, publish_ctx.quorum_timeout),
         publish_ctx.ingress.as_deref(),
         publish_ctx.peers.as_deref(),
@@ -251,7 +250,6 @@ pub(super) async fn cache_get(
     }
     let lookup_start = t_now_if(sample);
     let read = crate::serving::cache_routing::apply_cache_request(
-        broker,
         (&publish_ctx.engine, publish_ctx.quorum_timeout),
         publish_ctx.ingress.as_deref(),
         publish_ctx.peers.as_deref(),
@@ -399,7 +397,6 @@ pub(super) async fn cache_delete(
     }
 
     let removed = crate::serving::cache_routing::apply_cache_op(
-        broker,
         (&publish_ctx.engine, publish_ctx.quorum_timeout),
         publish_ctx.ingress.as_deref(),
         publish_ctx.peers.as_deref(),
@@ -548,7 +545,6 @@ pub(super) async fn cache_conditional(
             _ => "cache put_if",
         };
         let applied = crate::serving::cache_routing::apply_cache_request(
-            broker,
             (&publish_ctx.engine, publish_ctx.quorum_timeout),
             publish_ctx.ingress.as_deref(),
             publish_ctx.peers.as_deref(),
@@ -703,6 +699,7 @@ pub(super) async fn cache_watch(
             from_offset,
             retained,
             subscription_id,
+            skips: session.peer_flags & felix_wire::FLAG_EVENT_BATCH_SKIPPED != 0,
         },
         session.peer_features,
         session.auth_ctx.as_ref(),

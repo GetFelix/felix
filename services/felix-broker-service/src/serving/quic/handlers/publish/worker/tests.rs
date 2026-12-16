@@ -1023,7 +1023,7 @@ mod on_raft {
     async fn an_idempotent_batch_of_several_records_is_written_once_on_raft() -> Result<()> {
         let root = tempfile::tempdir()?;
         let broker = fixture::broker(root.path()).await;
-        let shards = fixture::shards(&broker);
+        let shards = fixture::batched_shards(&broker);
         let orders = fixture::key("orders", 0);
         let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
         fixture::take_formed(&shards, assigned).await;
@@ -1073,7 +1073,7 @@ mod on_raft {
     /// its connection's later publishes wait with it.
     #[tokio::test]
     async fn a_batch_of_several_records_is_checked_at_its_producers_turn() -> Result<()> {
-        let at = Leading::new().await?;
+        let at = Leading::batched().await?;
         let (handle, orders, term) = (&at.handle, &at.orders, at.term);
         let conn = ConnLimits::new(&at.config);
 
@@ -1161,9 +1161,21 @@ mod on_raft {
 
     impl Leading {
         async fn new() -> Result<Self> {
+            Self::over(fixture::shards).await
+        }
+
+        /// [`Self::new`] on a fleet that finalized batch entries, so an
+        /// idempotent batch of several records is taken.
+        async fn batched() -> Result<Self> {
+            Self::over(fixture::batched_shards).await
+        }
+
+        async fn over(
+            shards: fn(&Arc<Broker>) -> Arc<crate::shards::raft::RaftShards>,
+        ) -> Result<Self> {
             let root = tempfile::tempdir()?;
             let broker = fixture::broker(root.path()).await;
-            let shards = fixture::shards(&broker);
+            let shards = shards(&broker);
             let orders = fixture::key("orders", 0);
             let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
             fixture::take_formed(&shards, assigned).await;
@@ -1246,58 +1258,6 @@ mod on_raft {
             .is_some_and(is)
     }
 
-    /// **A re-send of a batch a leader change cut is finished through the
-    /// publish handler and answered from the start's first offset.** The
-    /// log holds the batch's first two records and another record after
-    /// them. Only the two the log does not hold are written. A re-send
-    /// whose start differs is refused with `sequence_reused` under either
-    /// reuse mode, and one of another length with `sequence_expired`.
-    #[tokio::test]
-    async fn a_resent_cut_batch_is_finished_and_answered_from_its_start() -> Result<()> {
-        use felix_broker::{BrokerError, SequenceReuse};
-
-        let at = Leading::new().await?;
-        let zero = at.send(0, &[b"a"], SequenceReuse::Refuse).await?;
-        let zero = zero.expect("an offset");
-        let start = fixture::write_batch(&at.shards, &at.orders, 9, 1, 0, 4, &[b"b", b"c"]).await;
-        assert_eq!(start, zero + 1);
-        let theirs = at.plain(b"theirs").await;
-
-        for reuse in [SequenceReuse::Refuse, SequenceReuse::AnswerDuplicate] {
-            let other = at.send(1, &[b"w", b"x", b"y", b"z"], reuse).await;
-            assert!(
-                refused(other, |err| matches!(
-                    err,
-                    BrokerError::SequenceReused { sequence: 1 }
-                )),
-                "{reuse:?}"
-            );
-        }
-        let shorter = at.send(1, &[b"b", b"c", b"d"], SequenceReuse::Refuse).await;
-        assert!(refused(shorter, |err| matches!(
-            err,
-            BrokerError::SequenceExpired { sequence: 1 }
-        )));
-        assert_eq!(at.log_from(zero).await, ["a", "b", "c", "theirs"]);
-
-        let finished = at
-            .send(1, &[b"b", b"c", b"d", b"e"], SequenceReuse::Refuse)
-            .await?;
-        assert_eq!(finished, Some(start));
-        let again = at
-            .send(1, &[b"b", b"c", b"d", b"e"], SequenceReuse::Refuse)
-            .await?;
-        assert_eq!(again, Some(start), "a finished batch is answered as held");
-        let next = at.send(2, &[b"f"], SequenceReuse::Refuse).await?;
-        assert_eq!(next, Some(theirs + 3));
-        assert_eq!(
-            at.log_from(zero).await,
-            ["a", "b", "c", "theirs", "d", "e", "f"]
-        );
-        at.stop().await;
-        Ok(())
-    }
-
     /// **A re-send of a batch of several records the log holds whole is
     /// answered with its first offset through the publish handler**, and
     /// nothing is written again. A different batch under its sequence is
@@ -1306,9 +1266,11 @@ mod on_raft {
     async fn a_resent_batch_the_log_holds_whole_is_answered_as_a_duplicate() -> Result<()> {
         use felix_broker::{BrokerError, SequenceReuse};
 
-        let at = Leading::new().await?;
-        let first =
-            fixture::write_batch(&at.shards, &at.orders, 9, 0, 0, 3, &[b"a", b"b", b"c"]).await;
+        let at = Leading::batched().await?;
+        let first = at
+            .send(0, &[b"a", b"b", b"c"], SequenceReuse::Refuse)
+            .await?
+            .expect("an offset");
         let again = at
             .send(0, &[b"a", b"b", b"c"], SequenceReuse::Refuse)
             .await?;
@@ -1329,32 +1291,22 @@ mod on_raft {
         Ok(())
     }
 
-    /// **A re-send of a cut batch the log keeps only by name is refused
-    /// with `sequence_expired` through the publish handler**, and nothing
-    /// is written. Here the cut is forgotten because the log holds more
-    /// cut batches than it keeps.
+    /// **An idempotent batch of several records is refused through the
+    /// publish handler until the fleet finalizes batch entries**, with
+    /// nothing written, and a batch of one is still taken.
     #[tokio::test]
-    async fn a_resent_forgotten_batch_is_refused_as_expired() -> Result<()> {
+    async fn a_batch_of_several_is_refused_until_batch_entries() -> Result<()> {
         use felix_broker::{BrokerError, SequenceReuse};
 
         let at = Leading::new().await?;
-        fixture::forget_cut(&at.shards, &at.orders, 9, 0).await;
         let tail = at.plain(b"tail").await;
-        for reuse in [SequenceReuse::Refuse, SequenceReuse::AnswerDuplicate] {
-            let resent = at.send(0, &[b"cut", b"rest"], reuse).await;
-            assert!(
-                refused(resent, |err| matches!(
-                    err,
-                    BrokerError::SequenceExpired { sequence: 0 }
-                )),
-                "{reuse:?}"
-            );
-        }
-        assert_eq!(
-            at.plain(b"after").await,
-            tail + 1,
-            "a refusal took an offset"
-        );
+        let several = at.send(0, &[b"a", b"b"], SequenceReuse::Refuse).await;
+        assert!(refused(several, |err| matches!(
+            err,
+            BrokerError::NotOnEngineStream { .. }
+        )));
+        let one = at.send(0, &[b"a"], SequenceReuse::Refuse).await?;
+        assert_eq!(one, Some(tail + 1), "the refusal took an offset");
         at.stop().await;
         Ok(())
     }
@@ -1517,6 +1469,32 @@ mod on_raft {
             let first = offsets[0];
             assert_eq!(offsets, (first..first + 70).collect::<Vec<_>>());
             assert_eq!(at.counts().0 - before.0, 2, "64 then 6");
+            at.stop().await;
+            Ok(())
+        }
+
+        /// **A merge stops at the record bound**: a publish joins only while
+        /// the proposal stays within the records one Raft proposal takes.
+        /// Past it the group refuses the whole proposal, and every publish
+        /// merged into it with the one that brought it there.
+        #[tokio::test]
+        async fn a_merge_stops_at_the_record_bound() -> Result<()> {
+            let at = Leading::new().await?;
+            let (next, _answer) = at.job_of(2);
+            let waiting = Waiting::default();
+            let joins = |records| {
+                joins_raft_proposal(
+                    &next,
+                    &at.handle,
+                    at.term,
+                    None,
+                    false,
+                    (0, records),
+                    &waiting,
+                )
+            };
+            assert!(joins(CLAIM_MAX_RECORDS - 2));
+            assert!(!joins(CLAIM_MAX_RECORDS - 1));
             at.stop().await;
             Ok(())
         }

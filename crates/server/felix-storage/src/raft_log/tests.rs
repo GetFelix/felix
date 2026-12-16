@@ -62,6 +62,9 @@ impl EntryCodec<Types> for Codec {
     /// `trim:<n>` is a head trim to `n`; `headers:<h>` carries `h` as its
     /// headers block.
     fn encode_data(&self, data: &String) -> io::Result<AppendRecord> {
+        if let Some(count) = data.strip_prefix("batch:").and_then(|n| n.parse().ok()) {
+            return Ok(batch_entry(count));
+        }
         let mark = match data.strip_prefix("trim:").and_then(|at| at.parse().ok()) {
             Some(floor) => RecordMark::Trim { floor },
             None if data == "rule" => RecordMark::OffsetRule,
@@ -75,16 +78,14 @@ impl EntryCodec<Types> for Codec {
     }
 
     fn decode_data(&self, record: LogRecord) -> io::Result<String> {
+        if let RecordMark::Batch(batch) = record.mark {
+            return Ok(format!("batch:{}", batch.count));
+        }
         String::from_utf8(record.payload.to_vec()).map_err(io::Error::other)
     }
 
     /// `at:<n>` holds its record only at offset `n`.
-    fn blank_at(
-        &self,
-        data: &String,
-        offset: Offset,
-        _below: &mut dyn FnMut() -> std::io::Result<Option<crate::log::CondPiece>>,
-    ) -> std::io::Result<bool> {
+    fn blank_at(&self, data: &String, offset: Offset) -> std::io::Result<bool> {
         Ok(data
             .strip_prefix("at:")
             .and_then(|at| at.parse::<Offset>().ok())
@@ -107,6 +108,27 @@ impl EntryCodec<Types> for Codec {
 
     fn decode_node_id(&self, leader: &str) -> io::Result<u64> {
         leader.parse().map_err(io::Error::other)
+    }
+}
+
+/// A batch entry of `count` empty records: `batch:<count>` in [`Codec`].
+pub(crate) fn batch_entry(count: u32) -> AppendRecord {
+    let mut packed = crate::segment::frame::PackedRecords::with_capacity(count as usize, 0);
+    for _ in 0..count {
+        packed.push(1_700_000_000, b"", None, None);
+    }
+    let (count, payload) = packed.finish();
+    AppendRecord {
+        payload,
+        timestamp_micros: 1_700_000_000,
+        mark: RecordMark::Batch(crate::log::EntryBatch {
+            count,
+            sequenced: false,
+            producer_id: 0,
+            sequence: 0,
+        }),
+        publisher: None,
+        headers: None,
     }
 }
 
@@ -236,7 +258,6 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
                 entry,
                 entry.log_id.index(),
                 1_700_000_000,
-                &mut || Ok(None),
             )?;
             generation = stamped;
             records.push(record);

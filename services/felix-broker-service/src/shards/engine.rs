@@ -67,7 +67,7 @@ impl StreamEngine {
     }
 
     /// The term this broker leads `shard`'s Raft group in and may take its
-    /// writes at.
+    /// writes at, as the member serves it (`RaftShard::open_term`).
     pub fn raft_term(&self, shard: &ShardKey) -> Option<u64> {
         self.raft.get()?.leading(shard)
     }
@@ -162,11 +162,23 @@ impl StreamEngine {
         }
     }
 
-    /// The consumer groups of `shard`, when a Raft group runs it here.
-    pub(crate) fn raft_groups(&self, shard: &ShardKey) -> Option<&Arc<super::raft::RaftGroups>> {
+    /// The consumer groups of `shard`, when a Raft member or a memory group
+    /// runs it here.
+    pub(crate) fn raft_groups(&self, shard: &ShardKey) -> Option<GroupsHere<'_>> {
         let raft = self.raft.get()?;
-        raft.holds(shard).then(|| raft.groups())
+        let in_memory = raft.memory().serves(shard);
+        (in_memory || raft.holds(shard)).then(|| GroupsHere {
+            groups: raft.groups(),
+            in_memory,
+        })
     }
+}
+
+/// A shard's consumer groups on this broker, from [`StreamEngine::raft_groups`].
+pub(crate) struct GroupsHere<'a> {
+    pub(crate) groups: &'a Arc<super::raft::RaftGroups>,
+    /// Kept by the shard's memory group: no log, and lost with the group.
+    pub(crate) in_memory: bool,
 }
 
 impl StreamEngine {
@@ -186,22 +198,13 @@ impl StreamEngine {
 }
 
 /// Leave every durable shard on `broker` to its engine. Each one, with its
-/// cache entries, counters, group positions and dead letters, lives in a Raft
-/// group's log, so neither the broker nor any hybrid store may open a log for
-/// one by itself: what it wrote would be served by nothing, and its directory
-/// would keep the group from claiming the shard. Call it before the first
-/// stream or cache is registered. An in-memory stream still runs on the
-/// hybrid lifecycle: registration keeps its group and dead-letter state open
-/// in the hybrid stores (`Broker::settle_incarnation`), and a group op checks
-/// for the member itself (`group_ops::raft::on_raft`).
+/// cache entries, counters and consumer groups, lives in a Raft group's log,
+/// so neither the broker nor a store may open a log for one by itself: what
+/// it wrote would be served by nothing, and its directory would keep the
+/// group from claiming the shard. Call it before the first stream or cache
+/// is registered.
 pub(crate) fn leave_stores_to_engines(broker: &felix_broker::Broker) {
     broker.leave_durable_streams_to_engines();
-    if let Some(groups) = broker.consumer_groups() {
-        groups.leave_to_engines();
-    }
-    if let Some(reader) = broker.group_reader() {
-        reader.dead_letters().leave_to_engines();
-    }
     if let Some(cache) = broker.cache().as_log_cache() {
         cache.leave_to_engines();
     }
@@ -363,6 +366,15 @@ impl StreamEngine {
             .is_some_and(|raft| raft.memory().serves(shard))
     }
 
+    /// The runtime holding `shard`'s memory group, when one serves it here.
+    pub(crate) fn memory_runtime(
+        &self,
+        shard: &ShardKey,
+    ) -> Option<&felix_replication::raft::GroupRuntime> {
+        let raft = self.raft.get()?;
+        raft.memory().serves(shard).then(|| raft.runtime())
+    }
+
     /// [`Self::standalone_dispatch`] for a write: an in-memory stream
     /// registered since the feed's last pass has its memory group opened
     /// here, so its first write is served rather than refused. Every
@@ -410,17 +422,17 @@ impl StreamEngine {
                 detail: "the write names no shard",
             });
         };
-        // Nothing reads these records back, so they carry no time.
-        let timestamp_micros = 0;
-        let mut headers = headers.into_iter().flatten();
-        let records = payloads
-            .iter()
-            .map(|payload| felix_replication::raft::Record {
-                timestamp_micros,
-                payload: payload.clone(),
-                headers: headers.next().cloned().flatten(),
-            })
-            .collect();
+        // Nothing reads these records back, so they carry no time. Built
+        // lazily: the group's log keeps only its newest few, and a record it
+        // does not keep is never built.
+        let records = (0..payloads.len()).map(|at| felix_replication::raft::Record {
+            timestamp_micros: 0,
+            payload: payloads[at].clone(),
+            headers: headers
+                .and_then(|headers| headers.get(at))
+                .cloned()
+                .flatten(),
+        });
         if raft.memory().serves(shard) {
             let write = raft
                 .runtime()
@@ -486,16 +498,7 @@ impl StreamEngine {
         timeout: Duration,
     ) -> Option<Result<RaftPublish, RaftRefusal>> {
         let raft = self.raft_shard(shard)?;
-        Some(self.publish_to_raft(
-            &raft,
-            broker,
-            handle,
-            shard,
-            term,
-            payloads,
-            attribution,
-            timeout,
-        ))
+        Some(self.publish_to_raft(&raft, broker, handle, term, payloads, attribution, timeout))
     }
 
     /// [`Self::publish_on_raft`] to the group [`Self::raft_shard`] found.
@@ -505,7 +508,6 @@ impl StreamEngine {
         raft: &RaftShard,
         broker: &felix_broker::Broker,
         handle: &felix_broker::StreamHandle,
-        shard: &ShardKey,
         term: u64,
         payloads: Vec<bytes::Bytes>,
         attribution: felix_broker::Attribution,
@@ -517,7 +519,7 @@ impl StreamEngine {
             // tail, and only the term the write was routed at. The group
             // can move on between this check and the proposal, so the term
             // goes with the batch and one written at another is given up.
-            if self.raft_term(shard) != Some(term) {
+            if raft.0.open_term() != Some(term) {
                 return Err(RaftRefusal::NotLeading { term });
             }
             if payloads.is_empty() {
@@ -580,7 +582,7 @@ impl StreamEngine {
             use felix_replication::raft::AckAt;
             let raft = self.raft_shard(shard)?.0;
             // As for a plain publish: only the term the write was routed at.
-            if self.raft_term(shard) != Some(term) {
+            if raft.open_term() != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
             let ack = broker.durable_storage().map_or(AckAt::Flushed, |storage| {
@@ -628,7 +630,7 @@ impl StreamEngine {
         {
             use felix_replication::raft::AckAt;
             let raft = self.raft_shard(shard)?.0;
-            if self.raft_term(shard) != Some(term) {
+            if raft.open_term() != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
             let ack = broker.durable_storage().map_or(AckAt::Flushed, |storage| {
@@ -678,7 +680,7 @@ impl StreamEngine {
         {
             use felix_replication::raft::AckAt;
             let raft = self.raft_shard(shard)?.0;
-            if self.raft_term(shard) != Some(term) {
+            if raft.open_term() != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
             let ack = broker.durable_storage().map_or(AckAt::Flushed, |storage| {
@@ -726,7 +728,7 @@ impl StreamEngine {
         {
             let raft = self.raft_shard(shard)?.0;
             // As for a plain publish: only the term the write was routed at.
-            if self.raft_term(shard) != Some(term) {
+            if raft.open_term() != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
             let proposed = raft.publish_idempotent(
@@ -771,7 +773,7 @@ impl StreamEngine {
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
         {
             let raft = self.raft_shard(shard)?.0;
-            if self.raft_term(shard) != Some(term) {
+            if raft.open_term() != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
             let proposed = raft.publish_records_idempotent(
@@ -861,13 +863,6 @@ impl StreamEngine {
             return raft.records_end(end);
         }
         end
-    }
-
-    /// Confirm, after a read of `shard`'s state took its value, that this
-    /// broker still serves `shard`. A Raft shard's reader takes a read-index
-    /// round instead.
-    pub async fn confirm_read(&self, _shard: &ShardKey) -> anyhow::Result<()> {
-        Ok(self.local.confirm_read()?)
     }
 }
 

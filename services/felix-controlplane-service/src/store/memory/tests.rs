@@ -1,8 +1,10 @@
 use super::*;
+use crate::model::RaftGroupRecord;
 use crate::model::{
     Cache, CacheChangeOp, ConsistencyLevel, DeliveryGuarantee, Namespace, NamespaceChangeOp,
     RetentionPolicy, Stream, StreamChangeOp, StreamKind, Tenant, TenantChangeOp,
 };
+use crate::store::MetadataStore;
 use crate::store::StoreError;
 
 /// The same suite Raft runs, so parity is enforced rather than assumed.
@@ -32,19 +34,19 @@ async fn satisfies_the_raft_target_contract() {
 
 #[tokio::test]
 async fn satisfies_the_raft_native_target_contract() {
-    let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
+    let store = std::sync::Arc::new(store_with_engine(100, 1000, "raft"));
     crate::store::contract::raft_targets::run_raft_native_target_contract(store).await;
 }
 
 #[tokio::test]
 async fn satisfies_the_reform_epoch_contract() {
-    let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
+    let store = std::sync::Arc::new(store_with_engine(100, 1000, "raft"));
     crate::store::contract::reform_epochs::run_reform_epoch_contract(store).await;
 }
 
 #[tokio::test]
 async fn satisfies_the_abandon_epoch_contract() {
-    let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
+    let store = std::sync::Arc::new(store_with_engine(100, 1000, "raft"));
     crate::store::contract::abandon_epochs::run_abandon_epoch_contract(store).await;
 }
 
@@ -122,14 +124,23 @@ async fn satisfies_the_pagination_contract() {
 /// The same suite Raft runs, with both instances on one store.
 #[tokio::test]
 async fn satisfies_the_placement_contract() {
-    let store: std::sync::Arc<dyn crate::store::ControlPlaneStore> =
-        std::sync::Arc::new(store_with_limits(100, 1000));
+    let store: std::sync::Arc<MetadataStore> = std::sync::Arc::new(store_with_limits(100, 1000));
     crate::store::contract::placement::run_placement_contract(store.clone(), store.clone()).await;
     crate::store::contract::placement::run_expiring_lease_contract(store.clone(), store).await;
 }
 
-fn store_with_limits(changes_limit: u64, retention: i64) -> InMemoryStore {
-    InMemoryStore::new(StoreConfig {
+fn store_with_engine(changes_limit: u64, retention: i64, shard_engine: &str) -> MetadataStore {
+    MetadataStore::standalone(
+        InMemoryStore::new(StoreConfig {
+            changes_limit,
+            change_retention_max_rows: Some(retention),
+        })
+        .with_shard_engine(shard_engine),
+    )
+}
+
+fn store_with_limits(changes_limit: u64, retention: i64) -> MetadataStore {
+    MetadataStore::in_memory(StoreConfig {
         changes_limit,
         change_retention_max_rows: Some(retention),
     })
@@ -357,7 +368,7 @@ async fn a_snapshot_never_counts_a_change_its_rows_do_not_show() {
     macro_rules! case {
         ($rows:ident, $changes:ident, $snapshot:ident, $key:expr, $row:expr, $change:expr) => {{
             let store = std::sync::Arc::new(store_with_limits(100, 1000));
-            let mut changes = store.$changes.write().await;
+            let mut changes = store.applied_state().$changes.write().await;
             let snapshot = tokio::spawn({
                 let store = store.clone();
                 async move { store.$snapshot().await }
@@ -365,7 +376,7 @@ async fn a_snapshot_never_counts_a_change_its_rows_do_not_show() {
             for _ in 0..8 {
                 tokio::task::yield_now().await;
             }
-            if let Ok(mut rows) = store.$rows.try_write() {
+            if let Ok(mut rows) = store.applied_state().$rows.try_write() {
                 rows.insert($key, $row);
                 changes.record($change);
             }
@@ -534,7 +545,12 @@ async fn a_shard_write_holds_its_cache_until_it_lands() {
 
     let (reached, reached_rx) = tokio::sync::oneshot::channel();
     let (resume, resume_rx) = tokio::sync::oneshot::channel();
-    *store.faults.shard_write_pause.lock().expect("pause") = Some(super::ShardWritePause {
+    *store
+        .applied_state()
+        .faults
+        .shard_write_pause
+        .lock()
+        .expect("pause") = Some(super::ShardWritePause {
         reached,
         resume: resume_rx,
     });
@@ -569,16 +585,7 @@ async fn a_shard_write_holds_its_cache_until_it_lands() {
                     readmitted: Default::default(),
                     placed: None,
                     switch: None,
-                    raft_copy_ids: Default::default(),
-                    raft_target_counter: 0,
-                    raft_target: None,
-                    raft_floor: None,
-                    raft_formed: None,
-                    raft_voters: None,
-                    raft_seed: None,
-                    raft_bases: None,
-                    raft_leader: None,
-                    raft_ordered: None,
+                    raft: Default::default(),
                 })
                 .await
                 .expect("assign")
@@ -589,7 +596,7 @@ async fn a_shard_write_holds_its_cache_until_it_lands() {
         let store = std::sync::Arc::clone(&store);
         tokio::spawn(async move {
             store.delete_cache(&key).await.expect("delete");
-            crate::store::contract::shards::stop_deleted_groups(&*store).await;
+            crate::store::contract::shards::stop_deleted_groups(&store).await;
             store.create_cache(cache(2)).await.expect("create again");
             let _ = resume.send(());
         })
@@ -627,6 +634,7 @@ async fn a_store_at_the_top_generation_refuses_to_issue() {
         .expect("put");
     for top in [i64::MAX as u64, u64::MAX] {
         store
+            .applied_state()
             .shards
             .write()
             .await
@@ -669,10 +677,10 @@ async fn a_leader_only_write_keeps_the_raft_target() {
         members: ids.clone(),
     };
     {
-        let mut shards = store.shards.write().await;
+        let mut shards = store.applied_state().shards.write().await;
         let record = shards.records.get_mut(&key(0)).expect("record");
-        record.raft_copy_ids = ids.clone();
-        record.raft_target = Some(target.clone());
+        record.raft.set_copy_ids(ids.clone());
+        record.raft.set_target(Some(target.clone()));
     }
 
     let mut moved = set.clone();
@@ -682,18 +690,15 @@ async fn a_leader_only_write_keeps_the_raft_target() {
     let read = store.get_shard_assignment(&key(0)).await.expect("get");
     assert_eq!(read.leader, "broker-y");
     assert_eq!(
-        read.raft_target,
-        Some(target),
+        read.raft.target(),
+        Some(&target),
         "the target and its counter stay"
     );
-    assert_eq!(read.raft_copy_ids, ids);
+    assert_eq!(read.raft.copy_ids(), &ids);
 
     // A leader of the group reports, so its set may change (#2794).
     let mut report = crate::store::contract::raft_floors::entry(&read, 1, 1);
-    report.voters = read
-        .raft_target
-        .as_ref()
-        .map(|target| target.members.clone());
+    report.voters = read.raft.target().map(|target| target.members.clone());
     store
         .record_raft_floors("broker-y", vec![report])
         .await
@@ -702,8 +707,8 @@ async fn a_leader_only_write_keeps_the_raft_target() {
     shrunk.replicas.clear();
     store.put_shard_assignment(shrunk).await.expect("shrink");
     let read = store.get_shard_assignment(&key(0)).await.expect("get");
-    assert_eq!(read.raft_target, None, "a set change drops the target");
-    assert!(read.raft_copy_ids.is_empty());
+    assert_eq!(read.raft.target(), None, "a set change drops the target");
+    assert!(read.raft.copy_ids().is_empty());
 }
 
 /// A reader that sees an import's restored shard records sees its
@@ -713,18 +718,16 @@ async fn a_leader_only_write_keeps_the_raft_target() {
 #[tokio::test]
 async fn an_import_shows_its_records_only_with_its_incarnation() {
     let store = Arc::new(store_with_limits(100, 1000));
-    let shared: &dyn ControlPlaneStore = store.as_ref();
+    let shared: &MetadataStore = store.as_ref();
     crate::store::contract::shards::on_streams_of_its_own(shared, async {
         let assignment = crate::store::contract::shards::assignment(0, "broker-x");
         let first = shared
             .put_shard_assignment(assignment.clone())
             .await
             .expect("assign");
-        let mut backup = crate::store::export::export_state_from(
-            store.as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
-        )
-        .await
-        .expect("export");
+        let mut backup = crate::store::export::export_state_from(store.as_ref())
+            .await
+            .expect("export");
         backup.placement_incarnation = 5;
         shared
             .put_shard_assignment(assignment)
@@ -733,13 +736,18 @@ async fn an_import_shows_its_records_only_with_its_incarnation() {
 
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (resume, resume_rx) = tokio::sync::oneshot::channel();
-        *store.faults.import_pause.lock().expect("pause") = Some(ShardWritePause {
+        *store
+            .applied_state()
+            .faults
+            .import_pause
+            .lock()
+            .expect("pause") = Some(ShardWritePause {
             reached,
             resume: resume_rx,
         });
         let importer = {
             let store = Arc::clone(&store);
-            tokio::spawn(async move { store.import_state(backup).await })
+            tokio::spawn(async move { store.applied_state().import_state(backup).await })
         };
         reached_rx.await.expect("import paused");
         let reader = {
@@ -783,15 +791,18 @@ async fn a_placement_write_keeps_the_floor_at_its_incarnation() {
         epoch: 0,
         index: 12,
         term: 2,
+        next_offset: None,
     };
     store
+        .applied_state()
         .shards
         .write()
         .await
         .records
         .get_mut(&first.key)
         .expect("record")
-        .raft_floor = Some(held.clone());
+        .raft
+        .set_floor(Some(held.clone()));
 
     let passed = crate::model::RaftFloor {
         index: 99,
@@ -799,19 +810,20 @@ async fn a_placement_write_keeps_the_floor_at_its_incarnation() {
     };
     let next = store
         .put_shard_assignment(ShardAssignment {
-            raft_floor: Some(passed),
+            raft: RaftGroupRecord::default().with_floor(Some(passed)),
             ..assignment(0, "broker-y")
         })
         .await
         .expect("move");
-    assert_eq!(next.raft_floor, Some(held.clone()));
+    assert_eq!(next.raft.floor(), Some(&held));
     assert_eq!(
         store
             .get_shard_assignment(&first.key)
             .await
             .expect("read")
-            .raft_floor,
-        Some(held)
+            .raft
+            .floor(),
+        Some(&held)
     );
 }
 
@@ -830,18 +842,20 @@ async fn a_placement_write_keeps_the_ordered_targets() {
         .expect("assign");
     let mut held = first.clone();
     held.start_raft_ordered();
-    held.raft_copy_ids = [("broker-x".to_string(), 1)].into();
+    held.raft.set_copy_ids([("broker-x".to_string(), 1)].into());
     assert_eq!(held.settle_raft_target(true), Ok(true));
     held.order_raft_target(true);
-    let held = held.raft_ordered.expect("list");
+    let held = held.raft.ordered().expect("list");
     store
+        .applied_state()
         .shards
         .write()
         .await
         .records
         .get_mut(&first.key)
         .expect("record")
-        .raft_ordered = Some(held.clone());
+        .raft
+        .set_ordered(Some(held.clone()));
 
     let passed = crate::model::RaftOrdered {
         targets: Vec::new(),
@@ -849,19 +863,20 @@ async fn a_placement_write_keeps_the_ordered_targets() {
     };
     let next = store
         .put_shard_assignment(ShardAssignment {
-            raft_ordered: Some(passed),
+            raft: RaftGroupRecord::default().with_ordered(Some(passed)),
             ..assignment(0, "broker-y")
         })
         .await
         .expect("move");
-    assert_eq!(next.raft_target, None, "a set change drops the target");
-    assert_eq!(next.raft_ordered, Some(held.clone()));
+    assert_eq!(next.raft.target(), None, "a set change drops the target");
+    assert_eq!(next.raft.ordered(), Some(held));
     assert_eq!(
         store
             .get_shard_assignment(&first.key)
             .await
             .expect("read")
-            .raft_ordered,
+            .raft
+            .ordered(),
         Some(held)
     );
 }
@@ -879,10 +894,11 @@ async fn satisfies_the_declared_dead_contract() {
 #[tokio::test]
 async fn a_copy_id_from_another_group_epoch_is_refused() {
     let store = store_with_limits(100, 1000);
-    let dyn_store: &dyn ControlPlaneStore = &store;
+    let dyn_store: &MetadataStore = &store;
     crate::store::contract::shards::on_streams_of_its_own(dyn_store, async {
         let shard = crate::store::contract::raft_targets::switched(dyn_store).await;
         store
+            .applied_state()
             .shards
             .write()
             .await
@@ -893,7 +909,7 @@ async fn a_copy_id_from_another_group_epoch_is_refused() {
             .epoch = 1;
         let process = store.get_node("broker-x").await.expect("node").status;
         let report = |epoch: Option<u64>, epochs: bool| {
-            store.apply_record_raft_copy_id(
+            store.applied_state().apply_record_raft_copy_id(
                 &shard.key,
                 "broker-x",
                 process.registered_at_millis,
@@ -928,10 +944,10 @@ async fn a_copy_id_from_another_group_epoch_is_refused() {
 #[tokio::test]
 async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store() {
     use crate::model::{DeclaredDead, ReformEpochStart};
-    use crate::store::ControlPlaneStore;
+
     use crate::store::contract::{reform_epochs::alone_shard, shards};
 
-    let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
+    let store = std::sync::Arc::new(store_with_engine(100, 1000, "raft"));
     shards::seed(store.as_ref()).await;
     let shard = alone_shard(store.as_ref()).await;
     let plan = ReformEpochStart {
@@ -941,6 +957,8 @@ async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store(
         base: crate::model::RaftEpochBase {
             base_last: None,
             first_index: 10,
+            first_offset: None,
+            lost_end: None,
         },
         voters: [("broker-x".to_string(), 41)].into(),
         dead: Default::default(),
@@ -970,6 +988,7 @@ async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store(
         stream: shard.key.stream.clone(),
     };
     store
+        .applied_state()
         .streams
         .write()
         .await
@@ -978,6 +997,7 @@ async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store(
         .replication_factor = 3;
     refused("replication factor").await;
     store
+        .applied_state()
         .streams
         .write()
         .await
@@ -985,12 +1005,18 @@ async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store(
         .expect("stream")
         .replication_factor = 1;
 
-    store.nodes.write().await.dead.insert(DeclaredDead {
-        node_id: "broker-x".to_string(),
-        storage_id: "00".repeat(16),
-    });
+    store
+        .applied_state()
+        .nodes
+        .write()
+        .await
+        .dead
+        .insert(DeclaredDead {
+            node_id: "broker-x".to_string(),
+            storage_id: "00".repeat(16),
+        });
     refused("declared dead").await;
-    store.nodes.write().await.dead.clear();
+    store.applied_state().nodes.write().await.dead.clear();
 
     store
         .start_alone_epoch(&shard.key, "broker-x", plan)
@@ -1016,12 +1042,234 @@ async fn a_lone_store_refuses_a_single_use_token_older_than_itself() {
                 .expect("claim")
         }
     };
-    assert_eq!(claim("old", store.started_at - 1).await, JtiClaim::Replayed);
-    assert_eq!(claim("new", store.started_at).await, JtiClaim::Claimed);
-    assert_eq!(claim("new", store.started_at).await, JtiClaim::Replayed);
-    // The apply path ignores the start time.
     assert_eq!(
-        store.apply_claim_jti("i", "old", now + 60, now).await,
+        claim("old", store.applied_state().started_at - 1).await,
+        JtiClaim::Replayed
+    );
+    assert_eq!(
+        claim("new", store.applied_state().started_at).await,
         JtiClaim::Claimed
     );
+    assert_eq!(
+        claim("new", store.applied_state().started_at).await,
+        JtiClaim::Replayed
+    );
+    // The apply path ignores the start time.
+    assert_eq!(
+        store
+            .applied_state()
+            .apply_claim_jti("i", "old", now + 60, now)
+            .await,
+        JtiClaim::Claimed
+    );
+}
+
+/// A broker rolled back after `raft_reform_offsets` was finalized is refused
+/// at registration, which leaves its old record, with the feature, in place.
+/// It still answers surveys, and its build starts an epoch from the first
+/// index. The plan reads the feature from each answer, so one answer
+/// without it plans no offset bounds (#3817).
+#[tokio::test]
+async fn a_re_form_plans_offsets_from_the_answers_not_the_node_records() {
+    use crate::model::RaftFloor;
+
+    use crate::store::contract::nodes::{node, with_features};
+    use crate::store::reform::tests::{LOG, answer, copy, shard};
+    use crate::store::reform::{ReformReply, ReformRequest, ReformScope};
+
+    let offsets = felix_common::fleet::RAFT_REFORM_OFFSETS.name();
+    let baseline: Vec<&str> = felix_common::fleet::BASELINE
+        .iter()
+        .map(|feature| feature.name())
+        .collect();
+    let plan_with = |without: &'static [&'static str]| {
+        let baseline = baseline.clone();
+        async move {
+            let store = store_with_engine(100, 1000, "raft");
+            for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+                store
+                    .register_node(with_features(node(id, 7600 + i as u16), &baseline))
+                    .await
+                    .expect("node");
+            }
+            store
+                .finalize_fleet_feature(offsets)
+                .await
+                .expect("finalize");
+            // The leader reported offsets up to 900 committed, far past the
+            // index, so offset bounds move the first offset.
+            let mut shard = shard();
+            shard.raft.set_floor(Some(RaftFloor {
+                incarnation: 3,
+                offset_floor: 4,
+                epoch: 0,
+                index: 4,
+                term: 2,
+                next_offset: Some(900),
+            }));
+            store
+                .applied_state()
+                .shards
+                .write()
+                .await
+                .records
+                .insert(shard.key.clone(), shard);
+            let created = store
+                .reform(ReformRequest::Create {
+                    scope: ReformScope::Cluster,
+                    restore: None,
+                })
+                .await
+                .expect("create");
+            let ReformReply::Created { plan_id } = created else {
+                panic!("{created:?}");
+            };
+            for _ in 0..8 {
+                for id in ["a", "b", "c"] {
+                    let ReformReply::Surveys { surveys } = store
+                        .reform(ReformRequest::Surveys {
+                            node_id: id.to_string(),
+                        })
+                        .await
+                        .expect("surveys")
+                    else {
+                        panic!("surveys");
+                    };
+                    let answers = surveys
+                        .iter()
+                        .map(|survey| {
+                            let mut answer = serde_json::to_value(answer(
+                                survey,
+                                copy(&LOG, Some(4), Some(2), &survey.probes),
+                            ))
+                            .expect("json");
+                            if !without.contains(&id) {
+                                answer["features"] = serde_json::json!([offsets]);
+                            }
+                            serde_json::from_value(answer).expect("answer")
+                        })
+                        .collect();
+                    store
+                        .reform(ReformRequest::Reports {
+                            node_id: id.to_string(),
+                            answers,
+                        })
+                        .await
+                        .expect("reports");
+                }
+            }
+            let ReformReply::Plan { plan: Some(plan) } = store
+                .reform(ReformRequest::View { plan_id })
+                .await
+                .expect("view")
+            else {
+                panic!("no plan");
+            };
+            let shard = &plan.shards[0];
+            assert_eq!(shard.state, "reform", "{shard:?}");
+            let plan = shard.plan.clone().expect("plan");
+            (plan.first_index, plan.first_offset)
+        }
+    };
+    assert_eq!(plan_with(&[]).await, (5, Some(900)), "every answer has it");
+    assert_eq!(
+        plan_with(&["c"]).await,
+        (5, Some(5)),
+        "c's answer lacks it, though its record has it"
+    );
+}
+
+/// **The request path reads the batch gate again.** A plan made before the
+/// fleet finalized `raft_batch_entries` (a control plane leader that had not
+/// applied it) must block, not settle by index, once any request sees it.
+#[tokio::test]
+async fn a_request_after_the_batch_finalize_blocks_an_index_plan() {
+    use crate::store::contract::nodes::{node, with_features};
+    use crate::store::reform::tests::{LOG, answer, copy, shard};
+    use crate::store::reform::{ReformReply, ReformRequest, ReformScope};
+
+    let batches = felix_common::fleet::RAFT_BATCH_ENTRIES.name();
+    let mut features: Vec<&str> = felix_common::fleet::BASELINE
+        .iter()
+        .map(|feature| feature.name())
+        .collect();
+    features.push(batches);
+    let store = store_with_limits(100, 1000).with_shard_engine("raft");
+    for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+        store
+            .register_node(with_features(node(id, 7600 + i as u16), &features))
+            .await
+            .expect("node");
+    }
+    let offsets = felix_common::fleet::RAFT_REFORM_OFFSETS.name();
+    store
+        .finalize_fleet_feature(offsets)
+        .await
+        .expect("finalize offsets");
+    let shard = shard();
+    store
+        .applied_state()
+        .shards
+        .write()
+        .await
+        .records
+        .insert(shard.key.clone(), shard);
+    let ReformReply::Created { plan_id } = store
+        .reform(ReformRequest::Create {
+            scope: ReformScope::Cluster,
+            restore: None,
+        })
+        .await
+        .expect("create")
+    else {
+        panic!("not created");
+    };
+    store
+        .finalize_fleet_feature(batches)
+        .await
+        .expect("finalize batches");
+    for _ in 0..8 {
+        for id in ["a", "b", "c"] {
+            let ReformReply::Surveys { surveys } = store
+                .reform(ReformRequest::Surveys {
+                    node_id: id.to_string(),
+                })
+                .await
+                .expect("surveys")
+            else {
+                panic!("surveys");
+            };
+            let answers = surveys
+                .iter()
+                .map(|survey| {
+                    let mut answer = serde_json::to_value(answer(
+                        survey,
+                        copy(&LOG, Some(4), Some(2), &survey.probes),
+                    ))
+                    .expect("json");
+                    // c has not got raft_reform_offsets.
+                    if id != "c" {
+                        answer["features"] = serde_json::json!([offsets]);
+                    }
+                    serde_json::from_value(answer).expect("answer")
+                })
+                .collect();
+            store
+                .reform(ReformRequest::Reports {
+                    node_id: id.to_string(),
+                    answers,
+                })
+                .await
+                .expect("reports");
+        }
+    }
+    let ReformReply::Plan { plan: Some(plan) } = store
+        .reform(ReformRequest::View { plan_id })
+        .await
+        .expect("view")
+    else {
+        panic!("no plan");
+    };
+    let shard = &plan.shards[0];
+    assert_eq!(shard.state, "blocked", "{shard:?}");
 }

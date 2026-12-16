@@ -37,6 +37,7 @@ use super::network::{
     Addressee, Ask, Beat, Network, RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request,
     Router, term_of,
 };
+use super::offset_bucket::OffsetBucket;
 use super::propose::{
     self, AckAt, Batch, Clock, Heard, Proposal, Stamper, Unacknowledged, Unstamped, Waiting,
 };
@@ -47,7 +48,7 @@ use super::ticker::{VoteClock, VoteSaves};
 use super::types::{GroupId, MemberId, ShardTypes};
 use super::written::Reports;
 use crate::ShardKind;
-use crate::engine::{CommitError, EngineHost, Written};
+use crate::engine::{CommitError, TermHook, Written};
 use crate::peer::Turn;
 use placed::Placement;
 
@@ -151,6 +152,14 @@ pub(crate) struct Group {
     /// Whether the fleet finalized `raft_snapshot_offsets`, which lets this
     /// member, leading a stream shard, propose the offset-rule marker.
     rule_gate: Option<machine::CarryOffsets>,
+    /// Whether the fleet finalized `raft_batch_entries`, which lets this
+    /// member, leading a stream shard, propose a publish as one entry. Read
+    /// per write; apply never reads it.
+    batch_gate: Option<machine::CarryOffsets>,
+    /// Whether the fleet finalized `raft_cache_batch_entries`, which lets
+    /// this member, leading a cache shard, propose the writes drained
+    /// together as one entry. Read per write; apply never reads it.
+    cache_batch_gate: Option<machine::CarryOffsets>,
     /// The term this member last proposed the marker in, and when.
     rule_offered: parking_lot::Mutex<Option<(u64, u64)>>,
     #[cfg(test)]
@@ -325,6 +334,9 @@ pub(crate) struct Pace {
     /// the publish task, whose future every member keeps.
     #[cfg(feature = "testing")]
     pub(super) shard: Arc<crate::ShardKey>,
+    /// How often the publish task waited on its offset bucket.
+    #[cfg(test)]
+    pub(super) offsets_paced: AtomicU64,
 }
 
 /// A vote or pre-vote request on its way, counted in [`Pace`] until it is
@@ -378,6 +390,8 @@ impl Pace {
             saving: Arc::default(),
             #[cfg(feature = "testing")]
             shard: Arc::clone(&group.shard),
+            #[cfg(test)]
+            offsets_paced: AtomicU64::new(0),
         }
     }
 
@@ -737,8 +751,8 @@ impl<F: Future<Output: Send> + Send + 'static> Drop for FinishOnDrop<F> {
 
 /// What a member is told and asks of the broker it runs on.
 pub(crate) struct Host {
-    /// Who is told when the shard opens and closes here.
-    pub(crate) engine: Option<Arc<dyn EngineHost>>,
+    /// The broker's part in a term of the shard here (`lead.rs`).
+    pub(crate) hook: Option<Arc<dyn TermHook>>,
     pub(crate) clock: Clock,
     pub(crate) placement: Placement,
     /// The broker's placement transfers, shared by all its groups.
@@ -756,6 +770,12 @@ pub(crate) struct Host {
     pub(crate) stands_after: Option<CancellationToken>,
     /// See [`machine::CarryOffsets`]. `None` never carries them.
     pub(crate) carry_offsets: Option<machine::CarryOffsets>,
+    /// See [`super::GroupRuntime::propose_batch_entries_when`]. `None` never
+    /// proposes them.
+    pub(crate) batch_entries: Option<machine::CarryOffsets>,
+    /// See [`super::GroupRuntime::propose_cache_batch_entries_when`]. `None`
+    /// never packs cache writes.
+    pub(crate) cache_batch_entries: Option<machine::CarryOffsets>,
     /// The group thread its tasks run on. `None` runs them on the runtime
     /// the group is opened on.
     pub(crate) thread: Option<Placed>,
@@ -803,7 +823,7 @@ impl Group {
         vote_saves: Arc<VoteSaves>,
     ) -> Result<Self, OpenError> {
         let Host {
-            engine: host,
+            hook,
             clock,
             placement,
             placed_budget,
@@ -812,6 +832,8 @@ impl Group {
             cache_changes,
             stands_after,
             carry_offsets,
+            batch_entries,
+            cache_batch_entries,
             thread,
         } = host;
         // Leader restore makes a member lead without an election, which a
@@ -963,7 +985,7 @@ impl Group {
         };
         let stop = CancellationToken::new();
         let leadership = Arc::new(
-            Leadership::new(Arc::clone(&id.shard), host).telling(log.frame_store().clone()),
+            Leadership::new(Arc::clone(&id.shard), hook).telling(log.frame_store().clone()),
         );
         // Ends on `stop`, or when the group's core is gone.
         runtime.spawn(lead::run(
@@ -1008,6 +1030,8 @@ impl Group {
             incoming: Arc::default(),
             clock,
             rule_gate,
+            batch_gate: batch_entries,
+            cache_batch_gate: cache_batch_entries,
             rule_offered: parking_lot::Mutex::default(),
             #[cfg(test)]
             gate: Arc::default(),
@@ -1219,8 +1243,7 @@ impl Group {
         {
             return;
         }
-        let lead = self.leadership.lead();
-        let Some(term) = lead.term.filter(|_| lead.open) else {
+        let Some(term) = self.leadership.lead().started() else {
             return;
         };
         let now = self.pace.timers.now();
@@ -1937,7 +1960,7 @@ impl Group {
                 Ok(Reply::Written)
             }
             Request::ReadIndex => {
-                let index = match self.open_term() {
+                let index = match self.started_term() {
                     Some(term) => self.confirmed_index(term).await.ok(),
                     None => None,
                 };
@@ -2155,9 +2178,10 @@ impl Group {
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
         #[cfg(any(test, feature = "testing"))]
         self.proposed.fetch_add(1, Ordering::Relaxed);
+        let whole = self.batch_entries();
         let split = match self.cache {
             Some(_) => Err(propose::not_a_stream()),
-            None => propose::split(batch).map(|(proposal, mut waiting)| {
+            None => propose::split(batch, whole).map(|(proposal, mut waiting)| {
                 waiting.heard = heard;
                 (proposal, waiting)
             }),
@@ -2290,8 +2314,7 @@ impl Group {
         self.skips.claim(&self.commits)
     }
 
-    /// One past the last offset this member knows committed, or the first
-    /// piece of a conditional batch still undecided there. It moves when the
+    /// One past the last offset this member knows committed. It moves when the
     /// state machine applies an entry, so it never passes the commit index,
     /// on a leader or a follower. See [`Commits::read_bound`].
     pub(crate) fn read_bound(&self) -> u64 {
@@ -2410,7 +2433,7 @@ impl Group {
         self.applied_through(bound, deadline, unanswered).await?;
         // The wait can outlast the term: a member deposed during it still
         // applies the index as a follower.
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err(CommitError::LeadershipLost {
                 what: "read",
                 detail: "the shard closed while the read waited for its apply",
@@ -2430,7 +2453,7 @@ impl Group {
             what: "read",
             detail,
         };
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err(lost("this broker does not have the shard open in the term"));
         }
         let committed = {
@@ -2450,7 +2473,7 @@ impl Group {
         };
         self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
             .await?;
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err(lost("the shard closed while the read waited for its apply"));
         }
         Ok(())
@@ -2474,7 +2497,7 @@ impl Group {
             (metrics.state != ServerState::Leader).then(|| metrics.current_leader.clone())
         };
         let Some(leader) = leader else {
-            let Some(term) = self.open_term() else {
+            let Some(term) = self.started_term() else {
                 return Err("this member leads but has not opened its term");
             };
             if let Some(bound) = self.leased_index(term) {
@@ -2558,7 +2581,7 @@ impl Group {
         self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
             .await
             .map_err(|_| "the read index was not applied in time")?;
-        if self.open_term() != Some(term) {
+        if self.started_term() != Some(term) {
             return Err("the shard closed while the read waited for its apply");
         }
         Ok(())
@@ -2614,7 +2637,7 @@ impl Group {
             what: "read",
             detail,
         };
-        match self.open_term() {
+        match self.started_term() {
             Some(open) if open == term => {}
             Some(_) => return Err(lost("the shard was opened again after the read began")),
             None => return Err(lost("this broker does not have the shard open")),
@@ -2830,10 +2853,27 @@ impl Group {
         Ok(())
     }
 
-    /// The term this member has the shard open in.
+    /// The term this member serves the shard in (`lead.rs`): the one a
+    /// write is taken at.
     pub(crate) fn open_term(&self) -> Option<u64> {
-        let lead = self.leadership.lead();
-        lead.term.filter(|_| lead.open)
+        self.leadership.lead().served()
+    }
+
+    /// The term this member leads with its blank entry committed, served or
+    /// still getting ready (`lead.rs`). Reads and the engine's own entries
+    /// go by it: they need the committed log, not the broker's stream.
+    pub(crate) fn started_term(&self) -> Option<u64> {
+        self.leadership.lead().started()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offsets_paced(&self) -> u64 {
+        self.pace.offsets_paced.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marked_at(&self) -> u64 {
+        self.marked_at.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -2867,6 +2907,7 @@ impl Group {
                 Box::new(propose::ProposeLog {
                     store: self.log.frame_store().clone(),
                     positions: self.log.positions(),
+                    bucket: OffsetBucket::new(tokio::time::Instant::now()),
                 }),
             );
             #[cfg(test)]
@@ -2877,6 +2918,18 @@ impl Group {
             self.runtime.spawn(run);
             queue
         })
+    }
+
+    /// Whether this member may propose several records as one entry: see
+    /// [`Self::batch_gate`].
+    fn batch_entries(&self) -> bool {
+        self.batch_gate.as_ref().is_some_and(|gate| gate())
+    }
+
+    /// Whether this member may propose several cache writes as one entry:
+    /// see [`Self::cache_batch_gate`].
+    fn cache_batch_entries(&self) -> bool {
+        self.cache_batch_gate.as_ref().is_some_and(|gate| gate())
     }
 
     fn cache_group(&self) -> Result<&Cache, CommitError> {
@@ -2894,12 +2947,22 @@ impl Group {
         timeout: Duration,
     ) -> Result<(), CommitError> {
         self.cache_group()?;
-        let queued = self.queue(propose::split_cache(writes)).await;
-        // `told` keeps a refusal made before the append distinct, so the
-        // caller can answer it as safe to send again.
-        let written = queued.map_err(propose::Unacknowledged::told)?;
-        // The state machine folds an entry in before it publishes it.
-        self.await_commit(written, timeout).await
+        let queued = self.queue(propose::split_cache(writes, self.cache_batch_entries()));
+        let committed = async {
+            // `told` keeps a refusal made before the append distinct, so the
+            // caller can answer it as safe to send again.
+            let written = queued.await.map_err(propose::Unacknowledged::told)?;
+            // The state machine folds an entry in before it publishes it.
+            self.await_commit(written, timeout).await
+        };
+        // A packed write is answered at its apply, inside `queue`, which
+        // never comes without a majority: the deadline covers that wait too.
+        tokio::time::timeout(timeout, committed)
+            .await
+            .unwrap_or(Err(CommitError::TimedOut {
+                what: "batch",
+                timeout,
+            }))
     }
 
     /// Commit `command` and return what it answered when it was first
@@ -2952,7 +3015,7 @@ impl Group {
             what: "read",
             detail: "this broker does not have the shard open",
         };
-        let term = self.open_term().ok_or(lost)?;
+        let term = self.started_term().ok_or(lost)?;
         let bound = self.read_index(term).await?;
         let applied = self.applied.wait_for(&self.commits, bound, |commits| {
             (commits.applied_end() >= bound).then_some(())
@@ -3018,8 +3081,8 @@ impl Group {
         // reads the file nor waits behind a replay.
         if self
             .snapshots
-            .covers()
-            .is_some_and(|id| id.index >= Index::new(from))
+            .covered_end()
+            .is_some_and(|(_, end)| end > from)
         {
             return None;
         }
@@ -3153,6 +3216,9 @@ impl Group {
             return;
         };
         let now = (self.clock)();
+        // The served term, not the started one: the mark is a write, and
+        // one refused before the term is served would hold the next ask
+        // back a whole retry.
         if self.open_term().is_none() || !cache.read().wants_mark(now) {
             return;
         }
@@ -3167,7 +3233,7 @@ impl Group {
         }];
         // Queued by the call; nothing waits on it. A mark that does not
         // commit is asked for again.
-        drop(self.queue(propose::split_cache(mark)));
+        drop(self.queue(propose::split_cache(mark, self.cache_batch_entries())));
     }
 
     /// Free the changes a cache group kept for watches once its window has
@@ -3254,6 +3320,8 @@ impl Group {
     /// or this member does not have the shard open.
     async fn expire(&self) -> Option<Duration> {
         let cache = self.cache.as_ref()?;
+        // Its deletes are writes. The task wakes again when the term is
+        // served.
         self.open_term()?;
         let timers = self.pace.timers;
         let due = cache.read().due((self.clock)(), EXPIRE_AT_ONCE);
@@ -3701,7 +3769,7 @@ impl Group {
         &self,
         batch: Batch,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
-        self.queue(propose::split(batch))
+        self.queue(propose::split(batch, false))
     }
 
     #[cfg(test)]
@@ -3906,7 +3974,9 @@ pub(super) fn stream_installable(
     {
         return Ok(());
     }
-    let end = snapshot.end_after(last.index);
+    let end = snapshot
+        .end_after(last.index)
+        .map_err(|err| err.to_string())?;
     let Some(purge) = snapshot.purge else {
         return Err("taking it would purge records this member was not sent".into());
     };
@@ -3959,8 +4029,7 @@ enum Known {
 }
 
 /// The snapshot store of a group of `kind` in `dir`. A purge through the
-/// snapshot's entry keeps the offset after it, which only a stream
-/// snapshot carries.
+/// snapshot's entry keeps the offset after it, which the snapshot carries.
 pub(crate) fn snapshot_store(
     dir: &std::path::Path,
     kind: ShardKind,
@@ -3970,6 +4039,6 @@ pub(crate) fn snapshot_store(
             dir,
             super::stream_snapshot::StreamSnapshot::next_offset_of,
         ),
-        ShardKind::Cache => SnapshotStore::open(dir),
+        ShardKind::Cache => SnapshotStore::open_reading_ends(dir, super::cache::cache_snapshot_end),
     }
 }

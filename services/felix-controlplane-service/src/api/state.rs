@@ -1,10 +1,10 @@
 //! What every handler is handed: the store, auth, and this instance's settings.
+use crate::store::MetadataStore;
 use std::sync::Arc;
 
 use crate::api::types::{FeatureFlags, Region};
 use crate::auth::oidc::UpstreamOidcValidator;
 use crate::config::NodeLivenessConfig;
-use crate::store::ControlPlaneAuthStore;
 
 /// Shared state injected into every handler.
 #[derive(Clone)]
@@ -12,7 +12,7 @@ pub struct AppState {
     pub region: Region,
     pub api_version: String,
     pub features: FeatureFlags,
-    pub store: Arc<dyn ControlPlaneAuthStore + Send + Sync>,
+    pub store: Arc<MetadataStore>,
     pub oidc_validator: UpstreamOidcValidator,
     pub bootstrap_enabled: bool,
     /// Accepted bootstrap tokens, current first. More than one only during a

@@ -11,8 +11,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 rcgen = "0.14"
 rustls = "0.23"
 quinn = "0.11"
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
 
 # Terminal UI. Deliberately confined to this standalone crate: the other demos are
 # `[[bin]]` targets of the `felix-broker-service` package, so depending on ratatui there

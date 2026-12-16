@@ -307,6 +307,24 @@ Once it is finalized, no broker may be downgraded to a build without the
 reservation file, since that build would rotate or reclaim a copy without
 carrying it.
 
+`raft_batch_entries` lets a Raft stream shard's leader propose a publish
+of several records as one entry (`per-shard-raft.md`, "Batch entries").
+It needs `raft_snapshot_offsets` and `raft_reform_offsets` first, and
+metadata level 63, where a member blocks a re-form plan that cannot use
+offset bounds once it is finalized. It is not in the broker's baseline, so
+a broker leaves it off until the control plane says otherwise; every
+cluster finalizes it after registration, as it does the baseline. Once it
+is finalized, no broker may be downgraded to a build that does not report
+it: that build refuses the entries and stops replicating its copies.
+
+`raft_cache_batch_entries` lets a Raft cache shard's leader put the writes
+that queue while it appends into one entry. It needs `raft_batch_entries`
+first, and it is not in the broker's baseline, so a broker leaves it off
+until the control plane says otherwise; every cluster finalizes it right
+after `raft_batch_entries`, once no broker that lacks it is serving. It is
+separate because a build with only `raft_batch_entries` refuses a packed cache entry. Once it is finalized, no
+broker may be downgraded to a build that does not report it.
+
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`, `joint_fence` and `replica_election` belonged to 0.7's replication protocol. In 0.8 they are always on, there is nothing to finalize, and their names are never reused for another meaning (`crates/server/felix-common/src/fleet.rs`). The same goes for the report markers `peer_election`, `start_holders`, `fences_every_change` and `non_voting`.
 
 **Finalizing is one-way.** From then on a broker that registers without the
@@ -326,8 +344,9 @@ of no return, and a rollback after it would fail.
 
 **Every 0.8 cluster runs the baseline.** The 0.8 baseline
 (`felix_common::fleet::BASELINE`) is every implemented feature but
-`publisher_principal`, which stays the operator's, and
-`raft_written_commit`, which relaxes durability. A broker that does not
+`publisher_principal`, which stays the operator's,
+`raft_written_commit`, which relaxes durability, and `raft_batch_entries`
+and `raft_cache_batch_entries`, which wait for the control plane. A broker that does not
 report all of it is refused at registration with 409 `below_baseline`, so
 no serving broker can lack it and there is no older build to roll back to.
 A broker of this build uses the baseline from its own start, without
@@ -336,9 +355,10 @@ waiting for its registration's answer.
 The control plane finalizes the baseline after each registration until all
 of it is enabled, and placement does the same before a pass
 (`settle_before_first_placement`), whether the store is new, restored from
-a backup, or held shards before. A new cluster also finalizes
-`raft_written_commit` (`cluster::fleet::NEW_CLUSTER` is the baseline and
-it). A cluster is new when no broker has served it yet and every node
+a backup, or held shards before, and `raft_batch_entries` and
+`raft_cache_batch_entries` after it. A new
+cluster also finalizes `raft_written_commit` (`cluster::fleet::NEW_CLUSTER`
+is the baseline and those three). A cluster is new when no broker has served it yet and every node
 record is at node incarnation 0, which a broker leaves when it registers
 again. No broker has served it when no stream or cache shard was ever
 placed (the assignment feed has never written anything), the store was
@@ -1133,7 +1153,11 @@ routes; no Raft path reads it. The Raft store writes it only at metadata level
 
 The Raft store writes it only at metadata level 22.
 
-A shard on Raft also carries `raft_copy_ids`, the copy id each
+A shard on Raft also carries a group record, the `raft_*` fields, which only
+the store's apply fills in: placement builds assignments with an empty one, and
+a write's own copy is replaced. In code it is `RaftGroupRecord`; in the JSON
+its fields sit flat beside the rest of the assignment, as they always have.
+It holds `raft_copy_ids`, the copy id each
 broker in its set reported through `POST /v1/nodes/{node_id}/raft-copy-id`,
 and `raft_target`: `counter` and `members`, copy id by node id. The store
 writes the target once every broker in the set has an id, and again with the
@@ -1942,7 +1966,7 @@ a move takes `node.manage:cluster:*`, the permission that drains a node.
 | `GET /v1/raft/reform/plans/{plan_id}` | reads a plan: its `state` (`surveying`, then `done`) and per shard `state` (`surveying`, `reform`, `blocked` or `left_alone`), `reason`, `round`, `waiting_on`, and for `reform` the `plan`: source copy, base, first index, `offset_gap` for a restore, voters, learners, `marked`, `cut_by_vote`, `needs_accept_loss` and `dropped`. 404 for an unknown plan, also after a leader change: plan again. Takes `node.manage` on `cluster:*` |
 | `POST /v1/raft/reform/plans/{plan_id}/apply` | an operator applies a plan they read (`{"accept_loss": [<shard key>, ...]}`): each shard marked `reform` is stopped on every broker, planned again from the stopped copies, and written as its next epoch only if that plan equals the one read ("Applying a plan" in `docs/per-shard-raft.md`). A shard whose plan may lose acknowledged records is skipped unless its key is in `accept_loss`. A plan made before another plan whose epoch write for the shard went through ends `stale`: its first index would be lower. Answers `applying`, the number of shards that started; progress is each shard's `apply` in `GET /v1/raft/reform/plans/{plan_id}` (`stopping`, `writing`, `starting`, then `started`, `skipped`, `stale`, `changed`, `left_alone` or `failed`). 409 for an unknown or still-surveying plan. Takes `node.manage` on `cluster:*` |
 | `GET /v1/nodes/{node_id}/reform/surveys` | a broker reads the surveys its node is asked to answer: plan id, round, shard, incarnation, epoch and the probe indexes. Takes `node.manage` over the node |
-| `POST /v1/nodes/{node_id}/reform/reports` | a broker answers surveys (`{"reports": [{"plan_id": ..., "round": n, "key": ..., "report": ...}]}`), at most 1024. An answer counts only for the current round of its plan and only from a broker that round asked; the rest are counted as `ignored`. Answers `accepted` and `ignored`. Takes `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/reform/reports` | a broker answers surveys (`{"reports": [{"plan_id": ..., "round": n, "key": ..., "report": ..., "features": [...]}]}`), at most 1024. `features` lists the fleet features the answering build reports; a plan uses offset bounds only when every asked broker's answer has `raft_reform_offsets`, and an answer without the field has none. An answer counts only for the current round of its plan and only from a broker that round asked; the rest are counted as `ignored`. Answers `accepted` and `ignored`. Takes `node.manage` over the node |
 | `POST /v1/nodes/{node_id}/reform/alone` | a broker that holds the only copy of a replication factor 1 group asks for its next epoch (`{"key": <shard key>, "start": <plan>}`, the plan naming this broker alone in `voters` and `starts` with no `dead`). The epoch is written only if the group is alone on the broker: replication factor 1, only this broker placed, seeded and ordered, no set change or move in flight, the broker not declared dead, and the shard still at the plan's incarnation and epoch ("A standalone broker re-forms itself" in `docs/per-shard-raft.md`). Answers the shard as written, and the same shard for a request already written; 404 for an unknown shard; 409 otherwise, and below metadata version 55. Needs the fleet feature `raft_alone_reform` finalized before a broker sends it | Takes `node.manage` over the node, which the node's own credential holds, or over `cluster:*` |
 | `POST /v1/nodes/{node_id}/seal-report` | the seal leader reports its shard's seal: the base and the copies that hold it. Answers `accepted`, true for the one report recorded for the seal; 409 `not_sealer` from any other broker. Takes `node.manage` over the node |
 | `POST /v1/nodes/{node_id}/seal-give-up` | the seal leader gives up a seal it cannot finish, and the shard opens again at the next generation. Answers `given_up`, false when a report was already recorded or the shard moved on. Takes `node.manage` over the node |
@@ -2173,9 +2197,6 @@ not the same event as the shard becoming servable.
 | Metric | Meaning |
 | --- | --- |
 | `felix_broker_shard_open_failures_total` | non-zero means a shard the cluster believes is placed here is not being served |
-| `felix_broker_shard_move_held_total` | publishes that reached this broker while their shard was moving and were held for the cut-over instead of refused |
-| `felix_broker_shard_move_hold_seconds` | histogram: how long each held publish waited, however it ended |
-| `felix_broker_shard_move_hold_refused_total{reason}` | publishes to a moving shard refused as `moving`: `timed_out` when the move did not cut over within `FELIX_SHARD_MOVE_HOLD_MS`, `full` when `FELIX_SHARD_MOVE_HOLD_MAX` were already waiting |
 
 #### Resolving a shard to a node
 
@@ -2465,9 +2486,6 @@ Broker side:
 | `felix_broker_shard_watch_resyncs_total{reason}` | forced resnapshots: `gap_in_history` or `sequence_reset` |
 | `felix_broker_shard_watch_failures_total` | polls that failed outright |
 | `felix_broker_shard_watch_withheld_rereads_total` | snapshots taken to read again a Raft target withheld from a shard with none held |
-| `felix_broker_shard_move_held_total` | publishes held for a move's cut-over instead of refused |
-| `felix_broker_shard_move_hold_seconds` | histogram: how long each held publish waited |
-| `felix_broker_shard_move_hold_refused_total{reason}` | publishes to a moving shard refused: `timed_out` or `full` |
 
 Broker:
 

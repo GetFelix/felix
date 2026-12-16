@@ -5,9 +5,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use felix_broker::{
-    Broker, ConsumerGroups, DeadLetters, DurableStorage, GroupKey, SequenceReuse, StreamMetadata,
-};
+use felix_broker::{Broker, DurableStorage, SequenceReuse, StreamMetadata};
 use felix_storage::EphemeralCache;
 use felix_storage::log::{FsyncMode, LogConfig};
 use tempfile::{TempDir, tempdir};
@@ -24,14 +22,7 @@ fn log_config() -> LogConfig {
 
 async fn broker(dir: &TempDir) -> (Arc<Broker>, DurableStorage) {
     let storage = DurableStorage::open(dir.path(), log_config()).expect("storage");
-    let groups =
-        Arc::new(ConsumerGroups::open(dir.path().join("groups"), log_config()).expect("groups"));
-    let dead_letters = Arc::new(
-        DeadLetters::open(dir.path().join("dead-letters"), log_config()).expect("dead letters"),
-    );
-    let broker = Broker::new(EphemeralCache::new().into())
-        .with_durable_storage(storage.clone())
-        .with_consumer_groups(groups, dead_letters, std::time::Duration::from_secs(30), 5);
+    let broker = Broker::new(EphemeralCache::new().into()).with_durable_storage(storage.clone());
     // As a broker following the control plane does.
     broker.require_registered_streams();
     broker.register_tenant("t1").await.expect("tenant");
@@ -53,51 +44,6 @@ fn incarnation(shards: u32, incarnation: u64) -> StreamMetadata {
         incarnation,
         ..Default::default()
     }
-}
-
-fn group(shard: u32) -> GroupKey {
-    GroupKey {
-        tenant_id: "t1".into(),
-        namespace: "default".into(),
-        stream: "orders".into(),
-        shard,
-        group: "workers".into(),
-    }
-}
-
-/// Commit a group position and a dead letter on `shard`.
-async fn group_state(broker: &Broker, shard: u32) {
-    broker
-        .consumer_groups()
-        .expect("groups")
-        .commit("t1", "default", "orders", shard, "workers", 2)
-        .await
-        .expect("commit");
-    broker
-        .group_reader()
-        .expect("reader")
-        .dead_letters()
-        .record(&group(shard), 1)
-        .await
-        .expect("dead letter");
-}
-
-async fn assert_no_group_state(broker: &Broker, shard: u32) {
-    let committed = broker
-        .consumer_groups()
-        .expect("groups")
-        .committed("t1", "default", "orders", shard, "workers")
-        .await
-        .expect("committed");
-    assert_eq!(committed, None, "group position inherited");
-    let dead = broker
-        .group_reader()
-        .expect("reader")
-        .dead_letters()
-        .list(&group(shard))
-        .await
-        .expect("list");
-    assert!(dead.is_empty(), "dead letters inherited: {dead:?}");
 }
 
 fn payload(value: &str) -> Bytes {
@@ -231,27 +177,6 @@ async fn a_recreated_stream_survives_a_restart_empty() {
     assert_eq!(next_offset(&broker, "orders").await, 0);
 }
 
-#[tokio::test]
-async fn a_recreated_stream_has_no_group_state() {
-    let dir = tempdir().expect("dir");
-    let (broker, _storage) = broker(&dir).await;
-    broker
-        .register_stream("t1", "default", "orders", durable(1))
-        .await
-        .expect("register");
-    group_state(&broker, 0).await;
-
-    broker
-        .remove_stream("t1", "default", "orders")
-        .await
-        .expect("remove");
-    broker
-        .register_stream("t1", "default", "orders", durable(1))
-        .await
-        .expect("register again");
-    assert_no_group_state(&broker, 0).await;
-}
-
 /// The broker never saw the delete: the next thing it hears is the new
 /// stream, under a new incarnation. The old one stops serving but its data
 /// stays until the catalog's delete names it: a registration is no evidence
@@ -265,14 +190,12 @@ async fn a_new_incarnation_replaces_the_registered_one() {
         .await
         .expect("register");
     publish_three(&broker, "orders").await;
-    group_state(&broker, 0).await;
 
     broker
         .register_stream("t1", "default", "orders", incarnation(1, 6))
         .await
         .expect("register the new stream");
     assert_eq!(next_offset(&broker, "orders").await, 0);
-    assert_no_group_state(&broker, 0).await;
     let old = felix_storage::disk_log::layout::incarnation_dir(dir.path(), &shard_key(0), 5);
     assert!(
         old.exists(),
@@ -302,7 +225,6 @@ async fn a_restart_into_a_new_incarnation_starts_empty() {
             .await
             .expect("register");
         publish_three(&broker, "orders").await;
-        group_state(&broker, 3).await;
         storage.shutdown().await.expect("shutdown");
     }
     let (broker, _storage) = broker(&dir).await;
@@ -311,7 +233,6 @@ async fn a_restart_into_a_new_incarnation_starts_empty() {
         .await
         .expect("register");
     assert_eq!(next_offset(&broker, "orders").await, 0);
-    assert_no_group_state(&broker, 3).await;
 }
 
 /// A stream from before incarnations, deleted while the broker was down and
@@ -328,7 +249,6 @@ async fn an_incarnated_stream_keeps_data_from_before_incarnations_until_a_tombst
             .await
             .expect("register");
         publish_three(&broker, "orders").await;
-        group_state(&broker, 0).await;
         storage.shutdown().await.expect("shutdown");
     }
     let (broker, _storage) = broker(&dir).await;
@@ -337,7 +257,6 @@ async fn an_incarnated_stream_keeps_data_from_before_incarnations_until_a_tombst
         .await
         .expect("register");
     assert_eq!(next_offset(&broker, "orders").await, 0);
-    assert_no_group_state(&broker, 0).await;
     let old = felix_storage::disk_log::layout::shard_dir(dir.path(), &shard_key(0));
     assert!(old.exists(), "a registration took incarnation 0's data");
 
@@ -431,19 +350,13 @@ async fn a_removed_streams_logs_cannot_be_opened_for_replication() {
         .remove_stream("t1", "default", "orders")
         .await
         .expect("remove");
-    for kind in [
-        felix_broker::LogKind::Stream,
-        felix_broker::LogKind::GroupCursors,
-        felix_broker::LogKind::GroupDeadLetters,
-    ] {
-        assert!(
-            broker
-                .shard_log(kind, "t1", "default", "orders", 0)
-                .await
-                .is_none(),
-            "{kind:?} opened after removal"
-        );
-    }
+    assert!(
+        broker
+            .shard_log(felix_broker::LogKind::Stream, "t1", "default", "orders", 0)
+            .await
+            .is_none(),
+        "opened after removal"
+    );
 }
 
 fn shard_key(shard: u32) -> felix_storage::log::ShardKey {
@@ -530,7 +443,13 @@ async fn a_delete_missed_while_down_waits_for_the_delete_naming_it() {
             .register_stream("t1", "default", "orders", incarnation(4, 5))
             .await
             .expect("register");
-        group_state(&broker, 3).await;
+        broker
+            .shard_log(felix_broker::LogKind::Stream, "t1", "default", "orders", 3)
+            .await
+            .expect("shard 3")
+            .append(&[payload("a")])
+            .await
+            .expect("append");
         storage.shutdown().await.expect("shutdown");
     }
     let (broker, _storage) = broker(&dir).await;
@@ -538,8 +457,7 @@ async fn a_delete_missed_while_down_waits_for_the_delete_naming_it() {
         .register_stream("t1", "default", "orders", incarnation(1, 6))
         .await
         .expect("register the new stream");
-    let groups = dir.path().join("groups");
-    let old = felix_storage::disk_log::layout::incarnation_dir(&groups, &shard_key(3), 5);
+    let old = felix_storage::disk_log::layout::incarnation_dir(dir.path(), &shard_key(3), 5);
     assert!(
         old.exists(),
         "a registration deleted the incarnation it replaced"
@@ -560,28 +478,24 @@ async fn a_failed_delete_is_finished_when_replayed() {
         .register_stream("t1", "default", "orders", incarnation(1, 5))
         .await
         .expect("register");
-    group_state(&broker, 0).await;
-    // The groups store cannot set anything aside.
-    let blocker = dir.path().join("groups").join(".deleted");
+    publish_three(&broker, "orders").await;
+    // The store cannot set anything aside.
+    let blocker = dir.path().join(".deleted");
     std::fs::write(&blocker, b"").expect("block");
 
     broker
         .remove_stream("t1", "default", "orders")
         .await
-        .expect_err("the groups store failed");
-    let cursors = felix_storage::disk_log::layout::incarnation_dir(
-        &dir.path().join("groups"),
-        &shard_key(0),
-        5,
-    );
-    assert!(cursors.exists());
+        .expect_err("the store failed");
+    let records = felix_storage::disk_log::layout::incarnation_dir(dir.path(), &shard_key(0), 5);
+    assert!(records.exists());
 
     std::fs::remove_file(&blocker).expect("unblock");
     broker
         .remove_stream("t1", "default", "orders")
         .await
         .expect("delivered again");
-    assert!(!cursors.exists(), "the delete was not finished");
+    assert!(!records.exists(), "the delete was not finished");
 }
 
 /// A crash between marking a delete and finishing it: the next start
@@ -753,46 +667,6 @@ async fn a_stream_recreated_ephemeral_still_deletes_the_durable_one() {
     );
 }
 
-/// An ephemeral stream's consumer-group state is on disk too, so its delete
-/// is recorded and a delete cut short finishes at the next start.
-#[tokio::test]
-async fn an_ephemeral_streams_cut_short_delete_finishes_at_start() {
-    let dir = tempdir().expect("dir");
-    {
-        let (broker, _storage) = broker(&dir).await;
-        broker
-            .register_stream(
-                "t1",
-                "default",
-                "orders",
-                StreamMetadata {
-                    durable: false,
-                    incarnation: 5,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("register");
-        group_state(&broker, 0).await;
-        // The groups store cannot set anything aside, so the delete stops.
-        std::fs::write(dir.path().join("groups").join(".deleted"), b"").expect("block");
-        broker
-            .remove_stream("t1", "default", "orders")
-            .await
-            .expect_err("the groups store failed");
-    }
-    std::fs::remove_file(dir.path().join("groups").join(".deleted")).expect("unblock");
-    let cursors = felix_storage::disk_log::layout::incarnation_dir(
-        &dir.path().join("groups"),
-        &shard_key(0),
-        5,
-    );
-    assert!(cursors.exists());
-    let (broker, _storage) = broker(&dir).await;
-    broker.finish_pending_deletes().await.expect("start");
-    assert!(!cursors.exists(), "the delete was not finished");
-}
-
 /// Before the fleet finalizes incarnations the control plane's delete names
 /// none. The data stays and a stream created again at 0 reopens it, as before
 /// incarnations: a new, empty log would be judged by the quorum marks and
@@ -840,7 +714,7 @@ async fn a_delete_naming_no_incarnation_keeps_the_data_for_a_create_at_0() {
 
 /// Once incarnations are finalized, deleting a stream from before them
 /// writes a tombstone for incarnation 0, and that deletes everything kept
-/// for it: records and group positions, whether the stream is registered, was
+/// for it, whether the stream is registered, was
 /// kept after an earlier delete, was left by a broker that never wrote a marker, or sits
 /// under a later incarnation registered since.
 #[tokio::test]
@@ -855,7 +729,6 @@ async fn a_tombstone_for_0_takes_kept_data() {
                 .await
                 .expect("register");
             publish_three(&broker, "orders").await;
-            group_state(&broker, 0).await;
             if case == "kept" {
                 broker
                     .remove_stream_from_catalog("t1", "default", "orders", None)
@@ -887,7 +760,6 @@ async fn a_tombstone_for_0_takes_kept_data() {
             .await
             .expect("the tombstone");
         assert!(!shard.exists(), "{case}: the records were kept");
-        assert_no_group_state_on_disk(&dir, case);
         if case == "under a later one" {
             assert_eq!(
                 next_offset(&broker, "orders").await,
@@ -905,14 +777,6 @@ async fn a_tombstone_for_0_takes_kept_data() {
             !broker.stream_exists("t1", "default", "orders").await,
             "{case}: a deleted incarnation was registered again"
         );
-    }
-}
-
-fn assert_no_group_state_on_disk(dir: &TempDir, case: &str) {
-    for store in ["groups", "dead-letters"] {
-        let cursors =
-            felix_storage::disk_log::layout::shard_dir(&dir.path().join(store), &shard_key(0));
-        assert!(!cursors.exists(), "{case}: {store} kept");
     }
 }
 

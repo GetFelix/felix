@@ -24,7 +24,7 @@ use anyhow::Context;
 use felix_broker::{Broker, StreamLog};
 use felix_common::fleet::{self, FleetGate};
 use felix_common::random::{HashMap, HashSet};
-use felix_replication::engine::WriteFence;
+use felix_replication::engine::{TermHook, TermStart};
 use felix_replication::raft::{
     GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
 };
@@ -307,20 +307,23 @@ impl RaftShards {
         fleet: Arc<FleetGate>,
     ) -> Arc<Self> {
         let terms = Arc::default();
-        // A broker without a group reader serves no groups, so its values
-        // are never read.
-        let (visibility, max_attempts) = broker
-            .group_reader()
-            .map_or((Duration::from_secs(30), 1), |reader| {
-                (reader.visibility(), reader.max_attempts())
-            });
+        // A broker without group settings serves no groups, so the
+        // defaults are never read.
+        let settings = broker.group_settings();
+        let (visibility, max_attempts) = settings.map_or((Duration::from_secs(30), 1), |s| {
+            (s.visibility, s.max_attempts)
+        });
+        let mut groups = groups::Groups::new(
+            groups::OnRaft::new(runtime.clone()),
+            visibility,
+            max_attempts,
+        );
+        if let Some(settings) = settings {
+            groups = groups.with_max_in_flight(settings.max_in_flight);
+        }
         let leading = Arc::new(Leading {
             broker: Arc::clone(&broker),
-            groups: Arc::new(groups::Groups::new(
-                groups::OnRaft::new(RaftEngine::new(runtime.clone()), Arc::clone(&terms)),
-                visibility,
-                max_attempts,
-            )),
+            groups: Arc::new(groups),
             terms,
             ending: Arc::default(),
             wake: std::sync::OnceLock::new(),
@@ -330,7 +333,7 @@ impl RaftShards {
             #[cfg(test)]
             stall_ends: tokio::sync::watch::Sender::new(false),
         });
-        runtime.report_to(Arc::clone(&leading));
+        runtime.report_to(Arc::clone(&leading) as Arc<dyn TermHook>);
         if let Some(hub) = broker.cache_watches() {
             runtime.report_cache_changes(Arc::clone(hub) as Arc<dyn felix_storage::CacheObserver>);
         }
@@ -339,7 +342,21 @@ impl RaftShards {
         runtime.carry_snapshot_offsets_when(move || {
             offsets.supports(felix_common::fleet::RAFT_SNAPSHOT_OFFSETS)
         });
-        let memory = memory::EngineMemory::new(local.clone(), Arc::clone(&broker), runtime.clone());
+        // A member that predates batch entries refuses them, and one that
+        // has them but not packed cache writes refuses those. See
+        // `packs_cache_writes`.
+        let batches = Arc::clone(&fleet);
+        runtime.propose_batch_entries_when(move || {
+            batches.supports(felix_common::fleet::RAFT_BATCH_ENTRIES)
+        });
+        let cache_batches = Arc::clone(&fleet);
+        runtime.propose_cache_batch_entries_when(move || packs_cache_writes(&cache_batches));
+        let memory = memory::EngineMemory::new(
+            local.clone(),
+            Arc::clone(&broker),
+            runtime.clone(),
+            Arc::clone(&leading.groups),
+        );
         let shards = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             memory,
@@ -458,7 +475,8 @@ impl RaftShards {
         self.runtime
             .led_reports()
             .into_iter()
-            .filter_map(|(group, at, voters)| {
+            .filter_map(|report| {
+                let felix_replication::raft::LedReport { group, at, voters } = report;
                 let epoch = proven_epoch(
                     *epochs.get(&*group.shard)?,
                     recorded.get(&*group.shard).copied(),
@@ -487,6 +505,19 @@ impl RaftShards {
                 })
             })
             .collect()
+    }
+
+    /// The offset after the entry at `index` in this broker's member of
+    /// `key` at `incarnation`, when the log can say. Reads the log, so only
+    /// for a floor about to be sent.
+    pub(crate) fn led_next_offset(
+        &self,
+        key: &ShardKey,
+        incarnation: u64,
+        index: u64,
+    ) -> Option<u64> {
+        let group = felix_replication::raft::GroupId::new(key.clone(), incarnation);
+        self.runtime.offset_after(&group, index)
     }
 
     /// The copy id of every member open here at the last pass, with what
@@ -594,10 +625,12 @@ impl RaftShards {
         Some(StoppedCopy { term, error })
     }
 
-    /// The term this broker leads `shard` in with its stream brought up to
-    /// the committed tail, or `None` while it may not take writes.
+    /// The term this broker serves `shard` in, or `None` while it may not
+    /// take writes. Answered by the member (`raft/lead.rs` in
+    /// felix-replication), which serves a term only once `Leading` has
+    /// brought its stream to the committed tail.
     pub(crate) fn leading(&self, shard: &ShardKey) -> Option<u64> {
-        self.leading.generation(shard)
+        self.engine.shard(shard)?.open_term()
     }
 
     /// Open this broker's member of `key` as a copy on `root`. It forms
@@ -1322,11 +1355,11 @@ impl RaftShards {
     /// it, so a forwarded request and a Kafka client are sent to the same
     /// broker.
     fn followed(&self, key: &ShardKey) -> Followed {
-        if !self.runtime.holds(key) {
+        let Some(raft) = self.engine.shard(key) else {
             return Followed::ByPlacement;
-        }
-        // Led is not enough: the term is served once `Leading` opened it.
-        if let Some(term) = self.leading(key) {
+        };
+        // Led is not enough: the term is served once `Leading` got it ready.
+        if let Some(term) = raft.open_term() {
             return Followed::Leads(term);
         }
         if self.placed_elsewhere(key) {
@@ -2443,7 +2476,26 @@ impl felix_broker::EngineLogs for RaftShards {
             // assignments; a standalone broker's have only this to go by.
             if self.alone.load(Ordering::Acquire) {
                 self.memory
-                    .close_through(tenant_id, namespace, stream, through)
+                    .close_through(tenant_id, namespace, stream, ShardKind::Stream, through)
+                    .await;
+            }
+        })
+    }
+
+    fn close_cache_through<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        namespace: &'a str,
+        cache: &'a str,
+        through: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            // As for a stream: a standalone broker's logless caches are
+            // memory groups, closed here before a later incarnation's
+            // writes could reach the old group.
+            if self.alone.load(Ordering::Acquire) {
+                self.memory
+                    .close_through(tenant_id, namespace, cache, ShardKind::Cache, through)
                     .await;
             }
         })
@@ -2512,14 +2564,11 @@ impl felix_broker::FollowerReads for RaftShards {
 }
 
 impl RaftShards {
-    /// The term this broker leads `key` in and serves. Read from the terms
-    /// the deposal removes before it spawns the end of the term's
-    /// subscribers, not from the member's lead watch, which can still show
-    /// the term after that end ran.
+    /// The term this broker leads `key` in and serves. The member stops
+    /// serving a term before `Leading` hears it ended and ends its
+    /// subscribers, so a term read here has not had that end run.
     fn led_term(&self, key: &ShardKey) -> Option<u64> {
-        self.leading
-            .generation(key)
-            .filter(|term| self.runtime.led_term(key) == Some(*term))
+        self.runtime.led_term(key)
     }
 
     async fn read_barrier(
@@ -2545,11 +2594,14 @@ fn stream_key(tenant_id: &str, namespace: &str, stream: &str, shard: u32) -> Sha
     }
 }
 
-/// The shards this broker leads, as its Raft members report them.
+/// The broker's part in each term its Raft members lead: it gets a stream
+/// ready before the member serves the term, and ends the term's
+/// subscribers after. The member answers which term is served.
 struct Leading {
     broker: Arc<Broker>,
     /// Consumer groups, whose trackers last only as long as the term.
     groups: Arc<groups::Groups>,
+    /// The terms started here and not yet ended, for the feed's target.
     terms: Arc<parking_lot::Mutex<HashMap<ShardKey, Lead>>>,
     /// Deposed terms per shard whose subscribers are still to be ended. No
     /// later term is served while one is left: its subscribers would be
@@ -2570,9 +2622,6 @@ struct Leading {
 
 struct Lead {
     term: u64,
-    /// The stream is at the committed tail, so a write of this term may be
-    /// handed over.
-    open: bool,
     /// When the term began here. A feed view fetched earlier may hold a
     /// target older than one an earlier leader acted on.
     since: tokio::time::Instant,
@@ -2586,7 +2635,6 @@ impl Lead {
     fn new(term: u64) -> Self {
         Self {
             term,
-            open: false,
             since: tokio::time::Instant::now(),
             bar: None,
         }
@@ -2627,27 +2675,14 @@ impl Leading {
     fn forget(&self, key: &ShardKey) {
         self.terms.lock().remove(key);
     }
-
-    /// The term this broker leads `key` in and serves, if it does.
-    fn generation(&self, key: &ShardKey) -> Option<u64> {
-        self.terms
-            .lock()
-            .get(key)
-            .filter(|lead| lead.open)
-            .map(|lead| lead.term)
-    }
 }
 
-impl WriteFence for Leading {
-    fn quiesced(&self, key: &ShardKey) -> bool {
-        !self.terms.lock().contains_key(key)
-    }
-
-    fn opened(&self, key: &ShardKey, term: u64) {
+impl TermHook for Leading {
+    fn term_starting(&self, key: &ShardKey, term: u64) -> TermStart {
         {
             let mut terms = self.terms.lock();
             if terms.get(key).is_some_and(|lead| lead.term >= term) {
-                return;
+                return Box::pin(async { false });
             }
             terms.insert(key.clone(), Lead::new(term));
             if let Some(lease) = self.lease.get() {
@@ -2663,15 +2698,7 @@ impl WriteFence for Leading {
         // A cache group has no stream to bring to the tail: its reads wait
         // for the commit index themselves.
         if key.kind == ShardKind::Cache {
-            if let Some(lead) = self
-                .terms
-                .lock()
-                .get_mut(key)
-                .filter(|lead| lead.term == term)
-            {
-                lead.open = true;
-            }
-            return;
+            return Box::pin(async { true });
         }
         let (broker, terms, ending, key) = (
             Arc::clone(&self.broker),
@@ -2684,42 +2711,42 @@ impl WriteFence for Leading {
         // resuming reader twice.
         #[cfg(test)]
         let mut stall = self.stall.subscribe();
-        tokio::spawn(async move {
+        Box::pin(async move {
             #[cfg(test)]
             let _ = stall.wait_for(|stalled| !stalled).await;
             loop {
                 if !terms.lock().get(&key).is_some_and(|lead| lead.term == term) {
-                    return;
+                    return false;
                 }
-                // The term opens in the same step that marks the stream as
-                // led. Marked after a deposal, the stream would stay marked
-                // on a follower and its subscribers would get nothing.
-                let open = || {
-                    let mut terms = terms.lock();
-                    match terms.get_mut(&key).filter(|lead| lead.term == term) {
-                        Some(lead) if !ending.lock().contains_key(&key) => {
-                            lead.open = true;
-                            true
-                        }
-                        _ => false,
-                    }
+                // The stream is marked as led in the same step that checks
+                // the term has not ended. Marked after the end, it would
+                // stay marked on a follower and its subscribers would get
+                // nothing; the end, if it comes after, clears the mark.
+                let ready = || {
+                    terms.lock().get(&key).is_some_and(|lead| lead.term == term)
+                        && !ending.lock().contains_key(&key)
                 };
                 // `Ok(false)` moved nothing: the stream is not open on the
                 // member's log yet, the group cannot say what is committed,
                 // or a deposed term's subscribers are still to be ended.
-                let opened = broker
-                    .lead_from_tail_if(&key.tenant_id, &key.namespace, &key.stream, key.shard, open)
+                let ready = broker
+                    .lead_from_tail_if(
+                        &key.tenant_id,
+                        &key.namespace,
+                        &key.stream,
+                        key.shard,
+                        ready,
+                    )
                     .await;
-                let gone = !terms.lock().get(&key).is_some_and(|lead| lead.term == term);
-                if gone || opened.is_ok_and(|opened| opened) {
-                    return;
+                if ready.is_ok_and(|ready| ready) {
+                    return true;
                 }
                 tokio::time::sleep(LEAD_RETRY).await;
             }
-        });
+        })
     }
 
-    fn deposed(&self, key: &ShardKey, term: u64) {
+    fn term_ended(&self, key: &ShardKey, term: u64) {
         {
             let mut terms = self.terms.lock();
             if !terms.get(key).is_some_and(|lead| lead.term <= term) {
@@ -2729,8 +2756,8 @@ impl WriteFence for Leading {
             if key.kind == ShardKind::Cache {
                 return;
             }
-            // Counted before a later term can be reported, so that term
-            // waits for this one's subscribers to be ended.
+            // Counted before a later term can start, so that term waits for
+            // this one's subscribers to be ended.
             *self.ending.lock().entry(key.clone()).or_default() += 1;
         }
         // A `leader` group's claims are this leader's memory: a successor
@@ -2739,10 +2766,11 @@ impl WriteFence for Leading {
         self.groups.step_down(&groups::any_group_of(key), term);
         // The deposed term's subscribers are ended: a batch it was handed
         // may settle as a gap, which they would see as a drop. Ended after
-        // the term is gone, on a task, so a reader that registers before
-        // that task runs is ended with them and resubscribes. One the
-        // leader admitted before the term change but that registers after
-        // it is dropped with Settling by `after_tail_join`.
+        // the member stopped serving the term, on a task, so a reader that
+        // registers before that task runs is ended with them and
+        // resubscribes. One the leader admitted before the term change but
+        // that registers after it is dropped with Settling by
+        // `after_tail_join`.
         let (broker, ending, key) = (
             Arc::clone(&self.broker),
             Arc::clone(&self.ending),
@@ -2815,3 +2843,12 @@ fn proven_epoch(stored: Option<u64>, recorded: Option<u64>) -> Option<u64> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Whether a cache shard's leader may pack writes into one entry: both
+/// features are finalized. A control plane that predates the cache feature
+/// does not know it needs `raft_batch_entries` first, so an operator could
+/// finalize it alone.
+pub(crate) fn packs_cache_writes(fleet: &FleetGate) -> bool {
+    fleet.supports(felix_common::fleet::RAFT_BATCH_ENTRIES)
+        && fleet.supports(felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES)
+}
