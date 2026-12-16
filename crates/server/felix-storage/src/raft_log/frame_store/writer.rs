@@ -1,6 +1,6 @@
 //! The append path of a [`FrameStore`]: building frames from records,
-//! writing them, the wait at a pending seal's ceiling, and the pacing of a
-//! leader whose log runs ahead of its disk.
+//! writing them, past a pending seal's ceiling if need be, and holding back
+//! or pacing a leader whose log runs ahead of its disk.
 
 use std::io;
 use std::sync::Arc;
@@ -16,16 +16,15 @@ use crate::raft_log::store::Appended;
 use crate::segment::frame::{FrameRef, WriteFrame};
 use crate::{StorageError, metrics_names};
 
-/// The most a leader's proposer holds one drain of writes for a seal its
-/// appends have written past the ceiling for. Writes that go on while the
-/// disk is that far behind only make the seal's flush longer: on a slow
-/// disk it never finished, the kernel throttled every write instead, and
-/// those stalls landed on the Raft core. Held here, off the core, the disk
-/// catches up and heartbeats carry on. Each drain waits at most this, under
-/// a publish's 5 s quorum timeout, and the next drain waits again while the
-/// seal is still pending, so a hold that runs out lets only a trickle
-/// through.
-pub(super) const SEAL_HOLD: Duration = Duration::from_secs(3);
+/// The longest a write is held, from when it was queued, for a seal the
+/// leader's appends have written past the ceiling for. Writes that go on
+/// while the disk is that far behind only make the seal's flush longer: on
+/// a slow disk it never finished, the kernel throttled every write instead,
+/// and those stalls landed on the Raft core. Held off the core, the disk
+/// catches up and heartbeats carry on. It is half a publish's default 5 s
+/// quorum timeout, which runs from the same moment, so a held write still
+/// has time to commit.
+pub(super) const SEAL_HOLD: Duration = Duration::from_millis(2500);
 
 /// The longest one sleep of a paced write. The wait is rechecked after
 /// each, so a rate sample far too low cannot hold a write once a sync has
@@ -202,22 +201,9 @@ impl Pacing {
     }
 }
 
-/// The seal appends have gone past the ceiling for, the proposer's hold for
-/// it, and a test's wait at the ceiling.
+/// The seal appends have gone past the ceiling for, and the proposer's hold
+/// for it.
 pub(super) struct Ceiling {
-    /// Whether this log's member leads its group, as the group last said.
-    /// Only a leader's append waits at the ceiling, and only when a test set
-    /// a wait. True until told, for a log no group runs.
-    leading: AtomicBool,
-    /// How long a leader's appends wait at the ceiling for one seal, in all
-    /// (nanoseconds). Zero but in tests: openraft's core awaits each append
-    /// and holds the leader's heartbeats while it does, and on a disk slow
-    /// enough to reach the ceiling a short wait never saw the seal land.
-    /// The proposer holds new writes instead ([`SEAL_HOLD`]).
-    wait: AtomicU64,
-    /// The seal a leader's appends last waited on at the ceiling, and how
-    /// long they have waited on it in all.
-    spent: parking_lot::Mutex<(u64, Duration)>,
     /// [`SEAL_HOLD`], which a test may change (nanoseconds).
     hold: AtomicU64,
     /// The log's settled seal, as [`FrameLog::settled`] last said.
@@ -230,53 +216,26 @@ pub(super) struct Ceiling {
     /// Appends that stopped at the ceiling.
     #[cfg(test)]
     stops: AtomicU64,
+    /// How long an append waits at the ceiling for the seal (nanoseconds),
+    /// so a test that counts segments does not depend on how fast a sync is.
+    #[cfg(test)]
+    wait: AtomicU64,
 }
 
 impl Ceiling {
     pub(super) fn new() -> Self {
         Self {
-            leading: AtomicBool::new(true),
-            wait: AtomicU64::new(0),
-            spent: parking_lot::Mutex::new((0, Duration::ZERO)),
             hold: AtomicU64::new(SEAL_HOLD.as_nanos() as u64),
             settled: AtomicU64::new(0),
             passed: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             stops: AtomicU64::new(0),
+            #[cfg(test)]
+            wait: AtomicU64::new(0),
         }
     }
 
-    pub(super) fn set_leading(&self, leading: bool) {
-        self.leading.store(leading, Ordering::Release);
-    }
-
-    pub(super) fn is_leading(&self) -> bool {
-        self.leading.load(Ordering::Acquire)
-    }
-
-    pub(super) fn set_wait(&self, wait: Duration) {
-        self.wait.store(wait.as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    /// How long a leader's append at the ceiling may still wait for `seal`:
-    /// what is left of the budget for that seal.
-    pub(super) fn left(&self, seal: u64) -> Duration {
-        let budget = Duration::from_nanos(self.wait.load(Ordering::Relaxed));
-        let mut spent = self.spent.lock();
-        if spent.0 != seal {
-            *spent = (seal, Duration::ZERO);
-        }
-        budget.saturating_sub(spent.1)
-    }
-
-    /// Charge `waited` to `seal`'s budget.
-    pub(super) fn waited(&self, seal: u64, waited: Duration) {
-        let mut spent = self.spent.lock();
-        if spent.0 == seal {
-            spent.1 += waited;
-        }
-    }
-
+    #[cfg(test)]
     pub(super) fn set_hold(&self, hold: Duration) {
         self.hold.store(hold.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -288,7 +247,7 @@ impl Ceiling {
         (passed != u64::MAX && passed > self.settled.load(Ordering::Acquire)).then_some(passed)
     }
 
-    /// How long the proposer holds one drain for an overdue seal.
+    /// How long after it was queued a write may be held for an overdue seal.
     pub(super) fn hold(&self) -> Duration {
         Duration::from_nanos(self.hold.load(Ordering::Relaxed))
     }
@@ -328,16 +287,16 @@ impl FrameStore {
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
     ///
     /// Once its appends have written past a pending seal's ceiling, the
-    /// leader first holds the write until that seal lands, for at most
-    /// [`SEAL_HOLD`]. Then, with `pace`, it paces. A group that is its own
+    /// leader first holds the write until that seal lands, or until
+    /// [`SEAL_HOLD`] after the write was `queued`. Then, with `pace`, it paces. A group that is its own
     /// only voter has no heartbeats or quorum to protect and passes false:
     /// the hold alone keeps its log near its disk, and pacing spread a wait
     /// over most of its writes.
-    pub async fn admit(&self, bytes: u64, pace: bool) {
+    pub async fn admit(&self, bytes: u64, queued: tokio::time::Instant, pace: bool) {
         if let Some(seal) = self.inner.ceiling.overdue() {
             let began = tokio::time::Instant::now();
-            let hold = self.inner.ceiling.hold();
-            let _ = tokio::time::timeout(hold, self.wait_settled(seal)).await;
+            let until = queued + self.inner.ceiling.hold();
+            let _ = tokio::time::timeout_at(until, self.wait_settled(seal)).await;
             metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS)
                 .record(began.elapsed().as_secs_f64());
         }
@@ -378,29 +337,23 @@ impl FrameStore {
             || (inner.pacing.paced(inner.durable.bytes()) && inner.pacing.rate() > 0.0)
     }
 
-    /// Say whether this log's member leads its group. Only a leader's
-    /// append waits at the ceiling for a pending seal; a follower's writes
-    /// past it at once, since openraft's core awaits every append.
-    pub fn set_leading(&self, leading: bool) {
-        self.inner.ceiling.set_leading(leading);
-    }
-
     /// The rate syncs have measured, in bytes a second; 0 until measured.
     pub fn sync_rate(&self) -> f64 {
         self.inner.pacing.rate()
     }
 
-    /// Set the most a leader's appends wait at the ceiling for one seal.
-    /// For tests, in this crate and outside.
-    #[doc(hidden)]
-    pub fn set_ceiling_wait_for_tests(&self, wait: Duration) {
-        self.inner.ceiling.set_wait(wait);
+    /// Make appends wait at the ceiling for a pending seal, up to `wait`.
+    #[cfg(test)]
+    pub(crate) fn set_ceiling_wait_for_tests(&self, wait: Duration) {
+        self.inner
+            .ceiling
+            .wait
+            .store(wait.as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// Set the most a leader's proposer holds one drain for an overdue seal.
-    /// For tests, in this crate and outside.
-    #[doc(hidden)]
-    pub fn set_seal_hold_for_tests(&self, hold: Duration) {
+    /// Set how long after it was queued a write is held for an overdue seal.
+    #[cfg(test)]
+    pub(crate) fn set_seal_hold_for_tests(&self, hold: Duration) {
         self.inner.ceiling.set_hold(hold);
     }
 
@@ -414,8 +367,8 @@ impl FrameStore {
 
 impl FrameStore {
     /// Append `records` at index `first`: on the caller's thread when the
-    /// write is small and the locks are free, else on the blocking pool,
-    /// waiting at the ceiling for a pending seal as a leader must.
+    /// write is small and the locks are free, else on the blocking pool. It
+    /// never waits for a pending seal: at the ceiling it writes on.
     pub(super) async fn append_at(
         &self,
         first: Index,
@@ -453,30 +406,20 @@ impl FrameStore {
                 } => {
                     #[cfg(test)]
                     self.inner.ceiling.note_stop();
-                    // At the ceiling. The core awaits this append, so it
-                    // writes on past the ceiling, and the leader's proposer
-                    // holds new writes until the seal lands. Only a test's
-                    // wait holds it here, on a leader, and that holds no
-                    // lock and no blocking worker: the flush that settles
-                    // the seal needs both.
+                    // The Raft core awaits this append, so it writes on past
+                    // the ceiling rather than wait for the seal's flush. The
+                    // leader's proposer holds new writes instead
+                    // ([`FrameStore::admit`]).
                     self.request_flush();
-                    let left = self.inner.ceiling.left(seal);
-                    let settled = if self.inner.ceiling.is_leading() && !left.is_zero() {
-                        let began = tokio::time::Instant::now();
-                        let settled = tokio::time::timeout(left, self.wait_settled(seal))
-                            .await
-                            .is_ok();
-                        let waited = began.elapsed();
-                        self.inner.ceiling.waited(seal, waited);
-                        metrics::histogram!(metrics_names::RAFT_LOG_CEILING_WAIT_SECONDS)
-                            .record(waited.as_secs_f64());
-                        settled
-                    } else {
-                        // Polled once: settled already, or not waited for.
-                        tokio::time::timeout(Duration::ZERO, self.wait_settled(seal))
-                            .await
-                            .is_ok()
-                    };
+                    #[cfg(test)]
+                    let wait =
+                        Duration::from_nanos(self.inner.ceiling.wait.load(Ordering::Relaxed));
+                    #[cfg(not(test))]
+                    let wait = Duration::ZERO;
+                    // Polled at least once, so a seal that has landed counts.
+                    let settled = tokio::time::timeout(wait, self.wait_settled(seal))
+                        .await
+                        .is_ok();
                     if !settled {
                         metrics::counter!(metrics_names::RAFT_LOG_CEILING_PASSED_TOTAL)
                             .increment(1);
@@ -712,7 +655,7 @@ impl Inner {
     /// Append what an append left at the ceiling, once the seal it waited
     /// for settled. Part of the append is written already, so a failure
     /// here poisons the log.
-    /// With `past_ceiling`, the seal did not settle in time and every frame
+    /// With `past_ceiling`, the seal is still pending and every frame
     /// goes into the active segment, past the ceiling if need be.
     pub(super) fn append_rest(
         &self,

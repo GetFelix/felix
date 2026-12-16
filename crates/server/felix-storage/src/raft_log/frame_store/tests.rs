@@ -36,8 +36,8 @@ const BOUND: Duration = Duration::from_secs(10);
 
 type Raft = RaftLog<Types, Codec, FrameStore>;
 
-/// A store whose small segments roll often. A leader's append at the
-/// ceiling waits as long as a test may for the seal, so a slow sync on a
+/// A store whose small segments roll often. An append at the ceiling, which
+/// otherwise writes on, waits as long as a test may for the seal, so a slow sync on a
 /// busy machine cannot push the writes past the ceiling and leave fewer
 /// segments than the test counts on.
 fn open_store(dir: &Path, mode: FsyncMode) -> FrameStore {

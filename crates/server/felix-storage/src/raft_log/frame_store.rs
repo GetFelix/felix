@@ -206,8 +206,8 @@ struct Inner {
     /// close. Taken after `sync_turn` or `trims` and `spare_build`, before
     /// `syncing`, `seal` and `log`, and never twice by one thread.
     fence: parking_lot::RwLock<()>,
-    /// The log's settled seal (see [`FrameLog::settled`]), for appends that
-    /// wait for one at the ceiling.
+    /// The log's settled seal (see [`FrameLog::settled`]), for writes held
+    /// until one lands.
     sealed: watch::Sender<u64>,
     /// Held by a spare segment's build from its check to its install, and
     /// by a close before the fence, so no build touches the directory after
