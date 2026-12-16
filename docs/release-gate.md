@@ -32,6 +32,11 @@ passes on a rerun counts as red until the first failure is explained.
 ## Rules for every run
 
 - Runs are in GitHub Actions. Nothing here runs on a laptop.
+- 0.8.0 is gated on `release/0.8`, where 0.8 fixes land until the tag; main
+  carries 0.9. Dispatch every gate workflow on that branch
+  (`gh workflow run gate.yml --ref release/0.8`). The nightly schedules run on
+  main only, so the "Release gate" column of section 4 is dispatched on
+  `release/0.8` for each release candidate.
 - A run names its commit, engine, seeds and runner in its report, so it can be
   repeated.
 - Simulator seeds are 1 to 2000 in every mode, the same on both engines.
