@@ -978,11 +978,10 @@ pub(crate) async fn run(
         let leading = leads(&raft);
         if leading {
             pace.wrote();
-            // Paced here, off the Raft core: a leader whose log is ahead of
-            // its disk spreads the wait across writes, and the core keeps
+            // Held or paced here, off the Raft core, so the core keeps
             // sending heartbeats. Followers append what they are sent.
             if log.store.paced()
-                && until_stopped(log.store.admit(bytes as u64), &stop)
+                && until_stopped(log.store.admit(bytes as u64, replicated(&raft)), &stop)
                     .await
                     .is_none()
             {
@@ -1273,6 +1272,22 @@ impl Lease {
         };
         let _ = tokio::time::timeout(self.length, answered).await;
     }
+}
+
+/// Whether the group has another voter. Only then does a leader pace its
+/// writes: pacing protects heartbeats and the quorum, and a lone voter has
+/// neither.
+fn replicated(raft: &Raft<ShardTypes, Machine>) -> bool {
+    use openraft::async_runtime::watch::WatchReceiver;
+    let metrics = raft.metrics();
+    let metrics = metrics.borrow_watched();
+    metrics
+        .membership_config
+        .membership()
+        .voter_ids()
+        .take(2)
+        .count()
+        > 1
 }
 
 fn leads(raft: &Raft<ShardTypes, Machine>) -> bool {

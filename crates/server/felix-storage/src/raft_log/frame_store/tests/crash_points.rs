@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
-use crate::raft_log::frame_store::writer::APPEND_WAIT;
 use crate::raft_log::tests::TestEntry;
 use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAME_SEGMENT_SUFFIX, FrameSegmentHeader};
 use crate::sim_fs;
@@ -668,19 +667,18 @@ async fn a_poison_waits_for_a_truncation_it_raced() {
     }
 }
 
-/// **A leader's append at the ceiling waits a little, without a lock or a
-/// blocking worker, and then lets the segment grow** (#3666). openraft's
-/// core awaits the append, so an append that waited for the seal as long as
-/// a slow fsync takes would hold back the leader's heartbeats and lose it
-/// the leadership. With one blocking thread and every flush held back, an
-/// append past the ceiling waits about [`APPEND_WAIT`], syncs nothing
-/// itself, and writes on into the active segment with no second roll. The
-/// seal then finishes as usual, and the log reads back whole.
+/// **A leader's append at the ceiling, given a wait, waits that long
+/// without a lock or a blocking worker, and then lets the segment grow**
+/// (#3666). With one blocking thread and every flush held back, the append
+/// syncs nothing itself and writes on into the active segment with no
+/// second roll. The seal then finishes as usual, and the log reads back
+/// whole.
 #[test]
 fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
-    let (waited, _) = at_the_ceiling("ceiling", true, APPEND_WAIT, None);
+    let wait = Duration::from_millis(100);
+    let (waited, _) = at_the_ceiling("ceiling", true, Some(wait));
     assert!(
-        waited >= APPEND_WAIT / 2,
+        waited >= wait / 2,
         "the append did not wait at the ceiling ({waited:?})"
     );
 }
@@ -692,7 +690,7 @@ fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
 #[test]
 fn a_follower_append_at_the_ceiling_writes_on_at_once() {
     // A long budget, so a follower that waited would plainly show it.
-    let (waited, _) = at_the_ceiling("ceiling-follower", false, Duration::from_secs(2), None);
+    let (waited, _) = at_the_ceiling("ceiling-follower", false, Some(Duration::from_secs(2)));
     assert!(
         waited < Duration::from_millis(500),
         "a follower's append waited {waited:?} on a pending seal"
@@ -706,7 +704,7 @@ fn a_follower_append_at_the_ceiling_writes_on_at_once() {
 #[test]
 fn a_leader_waits_at_the_ceiling_once_per_seal() {
     let budget = Duration::from_secs(1);
-    let (first, second) = at_the_ceiling("ceiling-budget", true, budget, None);
+    let (first, second) = at_the_ceiling("ceiling-budget", true, Some(budget));
     assert!(
         first >= budget / 2,
         "the first append did not wait at the ceiling ({first:?})"
@@ -717,24 +715,17 @@ fn a_leader_waits_at_the_ceiling_once_per_seal() {
     );
 }
 
-/// **A leader does not wait at the ceiling for a seal its disk cannot
-/// finish in the budget** (#3870). On a disk that syncs a few hundred MB/s,
-/// a seal's flush takes seconds, so the budget always ran out and each wait
-/// only stalled every in-flight ack. With a measured rate that puts the
-/// seal far past the budget the append writes on at once; with one that
-/// puts it inside the budget, the append still waits for it.
+/// **A leader's append at the ceiling writes on at once** (#3870). The
+/// Raft core awaits the append. On a disk slow enough to reach the ceiling
+/// a seal's flush takes seconds, so the 100 ms the append used to wait
+/// never saw it land and only stalled every in-flight ack. The proposer
+/// holds new writes instead (below).
 #[test]
-fn a_leader_waits_at_the_ceiling_only_for_a_seal_that_can_land() {
-    let budget = Duration::from_secs(1);
-    let (slow, _) = at_the_ceiling("ceiling-slow-disk", true, budget, Some(1.0));
+fn a_leader_append_at_the_ceiling_writes_on_at_once() {
+    let (waited, _) = at_the_ceiling("ceiling-leader", true, None);
     assert!(
-        slow < budget / 2,
-        "the append waited {slow:?} for a seal its disk needs hours for"
-    );
-    let (fast, _) = at_the_ceiling("ceiling-fast-disk", true, budget, Some(1e12));
-    assert!(
-        fast >= budget / 2,
-        "the append did not wait for a seal its disk finishes at once ({fast:?})"
+        waited < Duration::from_millis(50),
+        "a leader's append waited {waited:?} on a pending seal"
     );
 }
 
@@ -755,8 +746,6 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
         let sim = Sim::new("seal-hold", 0);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
-        // The seal is far past the ceiling's budget, so appends write on.
-        store.set_admission_for_tests(1.0, u64::MAX);
         store.set_seal_hold_for_tests(BOUND);
         let _release = Releasing(store.clone());
         let written = history(0..80);
@@ -778,7 +767,7 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
         assert!(store.paced(), "a seal past its ceiling held no write");
         let admitting = tokio::spawn({
             let store = store.clone();
-            async move { store.admit(1).await }
+            async move { store.admit(1, true).await }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
@@ -804,16 +793,10 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
 
 /// Roll with the seal's sync held, append past the ceiling twice on a log
 /// that leads (or not) and waits at most `budget` per seal, and return how
-/// long each append took. `rate` fixes the sync rate the log measured, in
-/// bytes a second. Checks they synced nothing and rolled no second time,
-/// that only the first stopped at the ceiling, and that the log reads back
-/// whole once the seal lands.
-fn at_the_ceiling(
-    name: &str,
-    leading: bool,
-    budget: Duration,
-    rate: Option<f64>,
-) -> (Duration, Duration) {
+/// long each append took. `budget` replaces the default wait. Checks they
+/// synced nothing and rolled no second time, that only the first stopped at
+/// the ceiling, and that the log reads back whole once the seal lands.
+fn at_the_ceiling(name: &str, leading: bool, budget: Option<Duration>) -> (Duration, Duration) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
@@ -825,10 +808,8 @@ fn at_the_ceiling(
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
         store.set_leading(leading);
-        store.set_ceiling_wait_for_tests(budget);
-        if let Some(rate) = rate {
-            // A backlog never reached, so nothing is paced.
-            store.set_admission_for_tests(rate, u64::MAX);
+        if let Some(budget) = budget {
+            store.set_ceiling_wait_for_tests(budget);
         }
         let _release = Releasing(store.clone());
         let written = history(0..80);

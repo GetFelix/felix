@@ -103,17 +103,24 @@ async fn paced_writes_queue_their_shares() {
 /// new seal starts a new one. A wait charged to an old seal is dropped.
 #[test]
 fn the_ceiling_budget_is_per_seal() {
+    const WAIT: Duration = Duration::from_millis(100);
     let ceiling = Ceiling::new();
     assert!(ceiling.is_leading());
-    assert_eq!(ceiling.left(3), APPEND_WAIT);
+    assert_eq!(
+        ceiling.left(3),
+        Duration::ZERO,
+        "a leader waited by default"
+    );
+    ceiling.set_wait(WAIT);
+    assert_eq!(ceiling.left(3), WAIT);
     ceiling.waited(3, Duration::from_millis(30));
-    assert_eq!(ceiling.left(3), APPEND_WAIT - Duration::from_millis(30));
+    assert_eq!(ceiling.left(3), WAIT - Duration::from_millis(30));
     ceiling.waited(2, Duration::from_millis(30));
-    assert_eq!(ceiling.left(3), APPEND_WAIT - Duration::from_millis(30));
-    ceiling.waited(3, APPEND_WAIT);
+    assert_eq!(ceiling.left(3), WAIT - Duration::from_millis(30));
+    ceiling.waited(3, WAIT);
     assert_eq!(ceiling.left(3), Duration::ZERO);
 
-    assert_eq!(ceiling.left(4), APPEND_WAIT);
+    assert_eq!(ceiling.left(4), WAIT);
     ceiling.set_wait(Duration::from_secs(1));
     assert_eq!(ceiling.left(4), Duration::from_secs(1));
     ceiling.set_leading(false);

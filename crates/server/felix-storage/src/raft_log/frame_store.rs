@@ -1474,7 +1474,6 @@ impl Inner {
                 self.pacing.written(),
             )
         };
-        let _running = self.pacing.sync_began(bytes, point.seal().is_some());
         #[cfg(test)]
         self.gates.hold_fsync();
         let started = std::time::Instant::now();

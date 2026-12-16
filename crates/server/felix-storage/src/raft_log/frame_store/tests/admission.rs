@@ -59,7 +59,7 @@ async fn a_log_ahead_of_its_disk_spreads_the_wait_across_writes() {
                 let mut longest = Duration::ZERO;
                 for _ in 0..WRITES / 4 {
                     let asked = tokio::time::Instant::now();
-                    store.admit(WRITE).await;
+                    store.admit(WRITE, true).await;
                     longest = longest.max(asked.elapsed());
                     let mut at = next.lock().await;
                     put(&store, *at, 1).await;
@@ -95,7 +95,7 @@ async fn a_log_its_disk_keeps_up_with_is_not_paced() {
     store.set_admission_for_tests(1.0, 1 << 30);
     put(&store, 0, 50).await;
     let asked = tokio::time::Instant::now();
-    store.admit(1 << 20).await;
+    store.admit(1 << 20, true).await;
     assert!(
         asked.elapsed() < Duration::from_millis(10),
         "paced under the bound"
@@ -104,7 +104,7 @@ async fn a_log_its_disk_keeps_up_with_is_not_paced() {
     store.set_admission_for_tests(1.0, 1);
     store.sync().await.expect("sync");
     let asked = tokio::time::Instant::now();
-    store.admit(1 << 20).await;
+    store.admit(1 << 20, true).await;
     assert!(
         asked.elapsed() < Duration::from_millis(10),
         "paced with nothing unsynced"
@@ -158,7 +158,7 @@ async fn a_skewed_rate_sample_holds_a_write_only_until_a_sync() {
     put(&store, 0, 1).await;
     let admitting = {
         let store = store.clone();
-        tokio::spawn(async move { store.admit(1 << 20).await })
+        tokio::spawn(async move { store.admit(1 << 20, true).await })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!admitting.is_finished(), "the write was not paced");
