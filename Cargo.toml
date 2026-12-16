@@ -12,6 +12,7 @@ members = [
   # The libraries the services are built from.
   "crates/server/felix-common",
   "crates/server/felix-authz",
+  "crates/server/felix-keys",
   "crates/server/felix-router",
   "crates/server/felix-storage",
   "crates/server/felix-broker",
@@ -118,8 +119,11 @@ mod_module_files = "warn"
 anyhow = "1"
 mimalloc = { version = "0.1", default-features = false }
 libmimalloc-sys = { version = "0.1", default-features = false }
-# Test-time key generation for the control plane auth tests; the same crate rustls uses.
+# The control plane auth tests' key generation and felix-keys' cryptography;
+# the same crate rustls uses, so a FIPS build swaps one library.
 aws-lc-rs = "1"
+# Clears key bytes on drop in felix-keys.
+zeroize = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

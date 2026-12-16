@@ -32,6 +32,7 @@ updates:
   - package-ecosystem: "cargo"
     directories:
       - "/crates/sdk/felix-python"
+      - "/crates/server/felix-keys/fuzz"
       - "/crates/server/felix-storage/fuzz"
       - "/demos/cross_tenant_isolation"
       - "/demos/rbac-live"
