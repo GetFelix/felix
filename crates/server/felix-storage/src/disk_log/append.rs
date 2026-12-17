@@ -623,7 +623,7 @@ impl LogInner {
         if segments.would_roll_within(records, self.roll_pending()) {
             // A refused record must not start a segment. Without a roll,
             // staging the batch refuses it.
-            crate::segment::writer::check_sizes(records)?;
+            crate::segment::writer::check_sizes_sealed(records, segments.seals_new_segments())?;
             self.before_inline_roll();
             self.sync_pending_seal()?;
             if let Err(err) = segments.roll() {

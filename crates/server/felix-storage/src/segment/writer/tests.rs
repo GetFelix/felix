@@ -3,8 +3,8 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::log::RecordMark;
-use crate::segment::format::MAX_PAYLOAD_BYTES;
 use crate::segment::format::crc32;
+use crate::segment::format::{MAX_PAYLOAD_BYTES, SEGMENT_HEADER_LEN};
 use crate::segment::{ScanOutcome, ScanStart, index_file_name, scan_segment};
 
 fn record(payload: &str) -> AppendRecord {
@@ -697,4 +697,136 @@ fn a_segment_data_flush_is_tagged_as_a_segment_flush() {
         2,
         "the sync before the seal and the one after the trim: {sites:?}"
     );
+}
+
+/// Segments written under a keyring: their records are sealed, and one that
+/// was reopened or failed a write takes no more.
+mod sealed {
+    use felix_keys::HybridPrivateKey;
+
+    use super::*;
+    use crate::encryption::{Keyring, OpenKeyring};
+    use crate::segment::scan::{TailRepair, scan_segment_upto};
+
+    fn keyring() -> OpenKeyring {
+        let tenant = HybridPrivateKey::generate().expect("tenant key");
+        Keyring::create(b"t", tenant.public_key(), 0)
+            .expect("keyring")
+            .1
+    }
+
+    fn sealed_writer(dir: &TempDir, keys: &OpenKeyring) -> SegmentWriter {
+        SegmentWriter::create_with_header(
+            dir.path(),
+            0,
+            new_header(0, 1, Some(keys)).expect("header"),
+            (0, 4096),
+        )
+        .expect("create")
+    }
+
+    fn scan_with(dir: &TempDir, keys: Option<&OpenKeyring>) -> Result<ScanOutcome> {
+        scan_segment_upto(
+            &dir.path().join(segment_file_name(0)),
+            None,
+            0,
+            "t/ns/s/0",
+            4096,
+            ScanStart::Full,
+            TailRepair::default(),
+            keys,
+        )
+    }
+
+    fn resume(outcome: ScanOutcome) -> ResumeState {
+        ResumeState {
+            base_offset: 0,
+            valid_bytes: outcome.valid_bytes,
+            next_offset: outcome.next_offset,
+            record_count: outcome.record_count,
+            index: outcome.index,
+            generation_floor: outcome.last_generation,
+            known: None,
+        }
+    }
+
+    #[test]
+    fn a_sealed_writer_seals_every_record_it_writes() {
+        let dir = tempdir().expect("dir");
+        let keys = keyring();
+        let mut writer = sealed_writer(&dir, &keys);
+        assert!(writer.is_sealed() && writer.takes_appends());
+        let records = [record("first secret"), record("second secret")];
+        let projected = writer.projected_size(&records);
+        writer.append(&records).expect("append");
+        writer.sync().expect("sync");
+        assert_eq!(writer.size_bytes(), projected);
+
+        let bytes = std::fs::read(dir.path().join(segment_file_name(0))).expect("read");
+        assert!(!bytes.windows(6).any(|w| w == b"secret"));
+        let outcome = scan_with(&dir, Some(&keys)).expect("scan");
+        assert_eq!((outcome.record_count, outcome.next_offset), (2, 2));
+        assert!(outcome.torn_tail.is_none());
+        let refused = scan_with(&dir, None).expect_err("no key");
+        assert!(matches!(
+            refused,
+            StorageError::Corruption(ref detail)
+                if matches!(detail.kind, crate::CorruptionKind::SegmentKey { .. })
+        ));
+    }
+
+    /// A reopened sealed segment may have sealed bytes past its end on the
+    /// device, at the positions an append would take, so it takes none.
+    #[test]
+    fn a_reopened_sealed_segment_takes_no_appends() {
+        let dir = tempdir().expect("dir");
+        let keys = keyring();
+        let mut writer = sealed_writer(&dir, &keys);
+        writer.append(&[record("a")]).expect("append");
+        writer.sync().expect("sync");
+        drop(writer);
+
+        let outcome = scan_with(&dir, Some(&keys)).expect("scan");
+        let mut writer =
+            SegmentWriter::reopen(dir.path(), 0, resume(outcome), 0, 4096).expect("reopen");
+        assert!(writer.is_sealed() && !writer.takes_appends());
+        assert!(matches!(
+            writer.append(&[record("b")]).expect_err("closed"),
+            StorageError::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn a_failed_write_closes_a_sealed_segment() {
+        let dir = tempdir().expect("dir");
+        let keys = keyring();
+        let mut writer = sealed_writer(&dir, &keys);
+        writer.append(&[record("a")]).expect("append");
+        let staged = writer
+            .stage_at(&[record("b")], Stamps::All(crate::log::UNKNOWN_WRITER))
+            .expect("stage");
+        writer
+            .finish(staged, Err(std::io::Error::other("device full")))
+            .expect_err("failed");
+        assert!(!writer.takes_appends());
+        assert!(matches!(
+            writer.append(&[record("c")]).expect_err("closed"),
+            StorageError::Unsupported(_)
+        ));
+        writer.sync().expect("sync");
+        assert_eq!(scan_with(&dir, Some(&keys)).expect("scan").record_count, 1);
+    }
+
+    /// A plaintext segment reopened goes on taking appends, as before.
+    #[test]
+    fn a_reopened_plaintext_segment_still_takes_appends() {
+        let dir = tempdir().expect("dir");
+        let mut writer = new_writer(&dir, 0);
+        writer.append(&[record("a")]).expect("append");
+        writer.sync().expect("sync");
+        drop(writer);
+        let writer =
+            SegmentWriter::reopen(dir.path(), 0, resume(scan(&dir)), 0, 4096).expect("reopen");
+        assert!(!writer.is_sealed() && writer.takes_appends());
+    }
 }

@@ -147,8 +147,7 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// Call `progress` after every sync that raises the durable bound.
     /// False when the log does not do that.
     fn on_durable(&self, progress: impl Fn() + Send + Sync + 'static) -> bool;
-    /// Whether the segments this log creates are sealed. A record log never
-    /// seals.
+    /// Whether the segments this log creates are sealed.
     fn seals(&self) -> bool {
         false
     }
@@ -198,6 +197,10 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
 
 impl RaftStore for DiskLog {
     type Pending = PendingAppend;
+
+    fn seals(&self) -> bool {
+        self.config().keys.is_some()
+    }
 
     // A record log is one record per entry at offset = index
     // (`one_per_entry`): only the control plane's metadata log, which never

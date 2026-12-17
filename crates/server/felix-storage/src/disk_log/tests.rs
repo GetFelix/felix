@@ -32,6 +32,7 @@ mod restore;
 mod retention;
 mod retired_files;
 mod rollover;
+mod sealed;
 #[cfg(feature = "sim")]
 mod simulated_fs;
 mod stalled_write;

@@ -257,6 +257,7 @@ impl<'a> View<'a> {
             self.config.index_spacing_bytes,
             start,
             repair,
+            self.config.keyring(),
         )
     }
 
@@ -322,7 +323,12 @@ impl<'a> View<'a> {
             let previous_end = self
                 .scan(previous, ScanStart::Full, self.tail_repair(previous))
                 .map(|outcome| outcome.next_offset);
-            let following = read_segment_header(&self.path(following), following, self.label);
+            let following = read_segment_header(
+                &self.path(following),
+                following,
+                self.label,
+                self.config.keyring(),
+            );
             match (previous_end, following) {
                 (Ok(end), Ok(header)) if header.may_follow(end) => {}
                 // Not provably harmless: leave it for the chain checks to report.
@@ -510,8 +516,13 @@ impl<'a> View<'a> {
         if retired.valid_bytes < DurableMark::synced_through(self.mark, retired.id) {
             return Ok(false);
         }
-        let continues = read_segment_header(&self.path(active_id), active_id, self.label)
-            .is_ok_and(|header| header.base_offset == retired.next_offset);
+        let continues = read_segment_header(
+            &self.path(active_id),
+            active_id,
+            self.label,
+            self.config.keyring(),
+        )
+        .is_ok_and(|header| header.base_offset == retired.next_offset);
         if !continues {
             self.removed.insert(active_id);
         }
@@ -638,7 +649,7 @@ impl<'a> View<'a> {
         // The header alone establishes the base offset every other check is
         // relative to, and proves the file is ours before anything else is
         // trusted.
-        let header = read_segment_header(&self.path(id), id, self.label)?;
+        let header = read_segment_header(&self.path(id), id, self.label, self.config.keyring())?;
         let base_offset = header.base_offset;
 
         let last = self.index_last(id, base_offset);

@@ -918,7 +918,7 @@ fn a_retired_segment_cut_back_to_its_header_recovers_to_its_base() {
     let ids = discover_segment_ids(dir.path()).expect("ids");
     let retired = ids[ids.len() - 2];
     let path = segment_path(dir.path(), retired);
-    let base = read_segment_header(&path, retired, "t/ns/s/0")
+    let base = read_segment_header(&path, retired, "t/ns/s/0", None)
         .expect("header")
         .base_offset;
     std::fs::OpenOptions::new()

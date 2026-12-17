@@ -881,7 +881,14 @@ fn holds_nothing(dir: &Path) -> io::Result<bool> {
         }
         let len = crate::fs::metadata(entry.path())?.len();
         let holds_any = if parse_segment_file_name(name).is_some() {
-            len > crate::segment::format::SEGMENT_HEADER_LEN
+            use crate::segment::format::{
+                SEALED_SEGMENT_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader,
+            };
+            // A sealed header is longer than a plaintext one.
+            len > SEALED_SEGMENT_HEADER_LEN
+                || (len > SEGMENT_HEADER_LEN
+                    && SegmentHeader::decode(&crate::fs::read(entry.path())?)
+                        .is_ok_and(|header| len > header.encoded_len()))
         } else if parse_frame_segment_file_name(name).is_some() {
             // A sealed header is longer than a plaintext one.
             len > SEALED_FRAME_SEGMENT_HEADER_LEN

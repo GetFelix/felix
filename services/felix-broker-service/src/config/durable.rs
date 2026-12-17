@@ -85,6 +85,7 @@ impl DurableStorageConfig {
             retention_hold: LogConfig::default().retention_hold,
             // The broker's own logs are stream, cache and counter logs.
             raft_log: false,
+            keys: None,
         };
         let offload_dir = std::env::var("FELIX_DURABLE_OFFLOAD_DIR")
             .ok()

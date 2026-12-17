@@ -5,12 +5,13 @@ use crate::fs::File;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::encryption::{SegmentKey, SegmentKeys};
 use crate::io::read_at;
 use crate::log::{LogRecord, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::format::{
     RECORD_HEADER_LEN, RecordHeader, RecordKind, SEALED_SEGMENT_HEADER_LEN, SegmentHeader,
-    decode_record_after,
+    decode_record_after, decode_sealed_record_after,
 };
 use crate::segment::index::SparseIndex;
 use crate::{Corruption, Result, StorageError};
@@ -36,17 +37,32 @@ pub struct SegmentReader {
     id: SegmentId,
     base_offset: Offset,
     file: File,
+    /// The shard's open keyring, which a sealed segment's key comes from.
+    keys: Option<SegmentKeys>,
     /// Set once the segment header has been read and verified, on the first
     /// read, so a file of another format is refused before a record is.
-    header_checked: OnceLock<()>,
+    /// Holds where its records start and, when it is sealed, its key.
+    header_checked: OnceLock<(u64, Option<SegmentKey>)>,
 }
 
 impl SegmentReader {
+    /// A reader for a log with no keyring: a sealed segment is refused.
     pub fn open(path: &Path, id: SegmentId, base_offset: Offset) -> Result<Self> {
+        Self::open_with(path, id, base_offset, None)
+    }
+
+    /// A reader that opens a sealed segment's records under `keys`.
+    pub fn open_with(
+        path: &Path,
+        id: SegmentId,
+        base_offset: Offset,
+        keys: Option<&SegmentKeys>,
+    ) -> Result<Self> {
         Ok(Self {
             id,
             base_offset,
             file: File::open(path)?,
+            keys: keys.cloned(),
             header_checked: OnceLock::new(),
         })
     }
@@ -103,7 +119,10 @@ impl SegmentReader {
             return Ok(());
         }
 
-        self.check_header(shard_label)?;
+        let (records_start, key) = self.check_header(shard_label)?;
+        // An index or a caller may name the plaintext header's end, which is
+        // inside a sealed segment's header.
+        position = position.max(records_start);
         let header_len = RECORD_HEADER_LEN as usize;
         let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
 
@@ -141,9 +160,14 @@ impl SegmentReader {
             }
 
             let record_slice = cursor.slice_at(position, total_len as usize)?;
-            let (decoded, _) = decode_record_after(record_header, record_slice).map_err(|err| {
+            let decoded = match key {
+                Some(key) => decode_sealed_record_after(record_header, record_slice, position, key),
+                None => decode_record_after(record_header, record_slice),
+            }
+            .map_err(|err| {
                 StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(position))
-            })?;
+            })?
+            .0;
 
             // A headers block is held and sent with the payload, so it counts too.
             budget.consume(decoded.payload.len() + decoded.headers.as_ref().map_or(0, |h| h.len()));
@@ -176,7 +200,7 @@ impl SegmentReader {
         shard_label: &str,
     ) -> Result<u64> {
         let mut position = index.seek_position(offset);
-        self.check_header(shard_label)?;
+        position = position.max(self.check_header(shard_label)?.0);
         let header_len = RECORD_HEADER_LEN as usize;
         let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
         while position < valid_bytes {
@@ -204,7 +228,7 @@ impl SegmentReader {
         valid_bytes: u64,
         shard_label: &str,
     ) -> Result<Option<u64>> {
-        self.check_header(shard_label)?;
+        position = position.max(self.check_header(shard_label)?.0);
         let header_len = RECORD_HEADER_LEN as usize;
         let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
         while position < valid_bytes {
@@ -223,26 +247,28 @@ impl SegmentReader {
         Ok(None)
     }
 
-    /// Verify the segment header, once per reader.
-    fn check_header(&self, shard_label: &str) -> Result<()> {
-        if self.header_checked.get().is_some() {
-            return Ok(());
-        }
-        self.read_header(shard_label)
+    /// Verify the segment header, once per reader, and return where its
+    /// records start and the key they are sealed under, if they are.
+    fn check_header(&self, shard_label: &str) -> Result<(u64, Option<&SegmentKey>)> {
+        let (start, key) = match self.header_checked.get() {
+            Some(checked) => checked,
+            None => self.read_header(shard_label)?,
+        };
+        Ok((*start, key.as_ref()))
     }
 
     #[cold]
     #[inline(never)]
-    fn read_header(&self, shard_label: &str) -> Result<()> {
+    fn read_header(&self, shard_label: &str) -> Result<&(u64, Option<SegmentKey>)> {
         let mut buf = [0u8; SEALED_SEGMENT_HEADER_LEN as usize];
         let read = read_at(&self.file, &mut buf, 0)?;
-        SegmentHeader::decode(&buf[..read])
-            .and_then(|header| header.segment_key(None))
+        let keys = self.keys.as_ref().map(|keys| &*keys.0);
+        let checked = SegmentHeader::decode(&buf[..read])
+            .and_then(|header| Ok((header.encoded_len(), header.segment_key(keys)?)))
             .map_err(|err: Corruption| {
                 StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(0))
             })?;
-        let _ = self.header_checked.set(());
-        Ok(())
+        Ok(self.header_checked.get_or_init(|| checked))
     }
 }
 

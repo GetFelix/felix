@@ -17,8 +17,11 @@ use std::path::Path;
 
 use super::super::{offload, recovery};
 use super::{Action, Startup, label_of, verdict};
+use crate::encryption::OpenKeyring;
 use crate::log::{LogConfig, Offset, RecordMark, SegmentId};
-use crate::segment::format::{check_offset_continuity, decode_record_after};
+use crate::segment::format::{
+    check_offset_continuity, decode_record_after, decode_sealed_record_after,
+};
 use crate::segment::{
     RECORD_HEADER_LEN, RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader, SparseIndex,
     index_file_name, read_segment_header, segment_file_name,
@@ -145,7 +148,7 @@ pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
     retrying(dir, || {
         let label = label_of(dir);
         let (_, actions) = plan(dir, &label, config)?;
-        let segments = list_segments(dir, &label, &actions)?;
+        let segments = list_segments(dir, &label, &actions, config.keyring())?;
         let mut walk = Walk::new(
             dir,
             &actions,
@@ -153,6 +156,7 @@ pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
             false,
             0,
             u64::MAX,
+            config.keyring(),
         );
         for segment in &segments {
             walk.segment(segment)?;
@@ -185,7 +189,7 @@ fn read_once(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Result<Rec
         MAX_AROUND
     });
     let (startup, actions) = plan(dir, &label, config)?;
-    let segments = list_segments(dir, &label, &actions)?;
+    let segments = list_segments(dir, &label, &actions, config.keyring())?;
     let seek = |segment: SegmentId| Seek {
         segment,
         position: SEGMENT_HEADER_LEN,
@@ -230,7 +234,15 @@ fn read_once(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Result<Rec
             .unwrap_or(0)
     };
 
-    let mut walk = Walk::new(dir, &actions, segments[segments.len() - 1].id, true, lo, hi);
+    let mut walk = Walk::new(
+        dir,
+        &actions,
+        segments[segments.len() - 1].id,
+        true,
+        lo,
+        hi,
+        config.keyring(),
+    );
     walk.payload = query.payload;
     for segment in &segments[first..] {
         walk.segment(segment)?;
@@ -287,7 +299,12 @@ struct SegmentFile {
 
 /// The segments startup would keep: those on disk less the ones its plan
 /// removes (rollover leftovers, and what a cut retired segment orphans).
-fn list_segments(dir: &Path, label: &str, actions: &[Action]) -> Result<Vec<SegmentFile>> {
+fn list_segments(
+    dir: &Path,
+    label: &str,
+    actions: &[Action],
+    keys: Option<&OpenKeyring>,
+) -> Result<Vec<SegmentFile>> {
     let removed = |id: SegmentId| {
         actions.iter().any(|action| match action {
             Action::RemoveSegment { segment, .. } => *segment == id,
@@ -300,7 +317,7 @@ fn list_segments(dir: &Path, label: &str, actions: &[Action]) -> Result<Vec<Segm
         if removed(id) {
             continue;
         }
-        let header = match read_segment_header(&dir.join(segment_file_name(id)), id, label) {
+        let header = match read_segment_header(&dir.join(segment_file_name(id)), id, label, keys) {
             Ok(header) => Ok(header),
             Err(StorageError::Corruption(detail)) => Err(detail),
             Err(err) => return Err(err),
@@ -350,6 +367,8 @@ struct Walk<'a> {
     lo: Offset,
     hi: Offset,
     records: Vec<RecordView>,
+    /// The shard's open keyring, for sealed segments.
+    keys: Option<&'a OpenKeyring>,
     /// The offset the next record must carry. `None` before the first.
     expected: Option<Offset>,
     stop: Option<Stop>,
@@ -366,6 +385,7 @@ impl<'a> Walk<'a> {
         keep: bool,
         lo: Offset,
         hi: Offset,
+        keys: Option<&'a OpenKeyring>,
     ) -> Self {
         Self {
             dir,
@@ -376,6 +396,7 @@ impl<'a> Walk<'a> {
             lo,
             hi,
             records: Vec::new(),
+            keys,
             expected: None,
             stop: None,
             window_done: false,
@@ -402,13 +423,18 @@ impl<'a> Walk<'a> {
                 return Ok(());
             }
         };
+        // `list_segments` read the header under the same keyring.
+        let key = match header.segment_key(self.keys) {
+            Ok(key) => key,
+            Err(err) => return self.fail(id, 0, self.expected.unwrap_or(0), err.kind),
+        };
         let path = self.dir.join(segment_file_name(id));
         let file = File::open(&path)?;
         let file_len = file.metadata()?.len();
 
         let (mut position, mut expected, via_index) = match self.expected {
             // Later segments are read from their first record.
-            Some(_) => (SEGMENT_HEADER_LEN, header.base_offset, false),
+            Some(_) => (header.encoded_len(), header.base_offset, false),
             None => self.seek_in(&file, id, &header),
         };
         if self.seek.is_none() {
@@ -424,7 +450,7 @@ impl<'a> Walk<'a> {
         {
             return self.fail(
                 id,
-                SEGMENT_HEADER_LEN,
+                header.encoded_len(),
                 previous,
                 CorruptionKind::OffsetOutOfOrder {
                     expected: previous,
@@ -480,7 +506,11 @@ impl<'a> Walk<'a> {
                 };
                 return self.fail(id, position, expected, cause);
             }
-            let decoded = match decode_record_after(record_header, &buf) {
+            let decoded = match &key {
+                Some(key) => decode_sealed_record_after(record_header, &buf, position, key),
+                None => decode_record_after(record_header, &buf),
+            };
+            let decoded = match decoded {
                 Ok((decoded, _)) => decoded,
                 Err(err) => return self.fail(id, position, expected, err.kind),
             };
@@ -511,14 +541,14 @@ impl<'a> Walk<'a> {
     /// Where to start in the segment holding `lo`: the index entry at or
     /// before it, if the record there checks out, else the first record.
     fn seek_in(&self, file: &File, id: SegmentId, header: &SegmentHeader) -> (u64, Offset, bool) {
-        let from_start = (SEGMENT_HEADER_LEN, header.base_offset, false);
+        let from_start = (header.encoded_len(), header.base_offset, false);
         let Some(index) =
             SparseIndex::load(&self.dir.join(index_file_name(id)), header.base_offset)
         else {
             return from_start;
         };
         let position = index.seek_position(self.lo);
-        if position <= SEGMENT_HEADER_LEN {
+        if position <= header.encoded_len() {
             return from_start;
         }
         // The index is derived data, so the record it points at has to show

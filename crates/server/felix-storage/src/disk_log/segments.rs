@@ -81,10 +81,11 @@ impl SegmentSet {
         active: SegmentWriter,
         files: Arc<SealedFiles>,
     ) -> Result<Self> {
-        let active_reader = Arc::new(SegmentReader::open(
+        let active_reader = Arc::new(SegmentReader::open_with(
             active.path(),
             active.id(),
             active.base_offset(),
+            config.keys.as_ref(),
         )?);
         let next_segment_id = AtomicU64::new(active.id() + 1);
         metrics::gauge!(metrics_names::SEGMENT_COUNT).set((sealed.len() + 1) as f64);
@@ -195,9 +196,7 @@ impl SegmentSet {
                 .sealed
                 .partition_point(|entry| entry.next_offset() <= start);
             for entry in &self.sealed[first..] {
-                spans.push(ReadSpan::Sealed(
-                    entry.locator(&self.dir, self.config.index_spacing_bytes),
-                ));
+                spans.push(ReadSpan::Sealed(entry.locator(&self.dir, &self.config)));
             }
             if self.active.next_offset() > start {
                 spans.push(ReadSpan::Active {
@@ -228,7 +227,7 @@ impl SegmentSet {
             if entry.descriptor.base_offset >= to {
                 break;
             }
-            let locator = entry.locator(&self.dir, self.config.index_spacing_bytes);
+            let locator = entry.locator(&self.dir, &self.config);
             let handle = locator.open(&self.files, &self.label)?;
             handle.reader.read_from(
                 &handle.index,
@@ -280,7 +279,7 @@ impl SegmentSet {
             candidates: self
                 .sealed
                 .iter()
-                .map(|entry| entry.locator(&self.dir, self.config.index_spacing_bytes))
+                .map(|entry| entry.locator(&self.dir, &self.config))
                 .collect(),
             files: Arc::clone(&self.files),
         }
@@ -293,7 +292,7 @@ impl SegmentSet {
             self.generation,
             self.sealed
                 .iter()
-                .map(|entry| entry.locator(&self.dir, self.config.index_spacing_bytes))
+                .map(|entry| entry.locator(&self.dir, &self.config))
                 .collect(),
         )
     }

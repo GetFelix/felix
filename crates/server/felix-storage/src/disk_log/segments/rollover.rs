@@ -15,9 +15,8 @@ use crate::Result;
 use crate::disk_log::now_micros;
 use crate::disk_log::sealed::{SealedEntry, SealedHandle};
 use crate::log::{AppendRecord, SegmentId};
-use crate::segment::format::SegmentHeader;
 use crate::segment::known::known_file_name;
-use crate::segment::writer::BlankSegment;
+use crate::segment::writer::{BlankSegment, new_header};
 use crate::segment::{SegmentReader, SegmentWriter, index_file_name};
 use crate::{StorageError, metrics_names};
 
@@ -43,9 +42,29 @@ impl SegmentSet {
     /// segment is the one scanned in full at startup. Past the bound, appends
     /// roll inline and take the latency hit, which is the correct trade when the
     /// alternative is an unboundedly large segment to re-scan after a crash.
+    ///
+    /// Also true, however empty the segment, when the active segment takes
+    /// no appends (a sealed one reopened, cut or failed) or is plaintext
+    /// while the log now holds a keyring: the next record goes in a new
+    /// sealed segment.
     pub(crate) fn would_roll_within(&self, records: &[AppendRecord], roll_pending: bool) -> bool {
+        if self.must_roll_before_append() {
+            return true;
+        }
         self.active.projected_size(records) > self.size_ceiling(roll_pending)
             && self.active.record_count() > 0
+    }
+
+    /// Whether the active segment must be replaced before anything more is
+    /// written: it takes no appends, or it is plaintext and new segments are
+    /// sealed.
+    pub(crate) fn must_roll_before_append(&self) -> bool {
+        !self.active.takes_appends() || (self.seals_new_segments() && !self.active.is_sealed())
+    }
+
+    /// Whether the segments this log creates are sealed.
+    pub(crate) fn seals_new_segments(&self) -> bool {
+        self.config.keys.is_some()
     }
 
     /// Whether the active segment has crossed the point where a rollover should
@@ -129,16 +148,19 @@ impl SegmentSet {
         }
         let descriptor = self.active.descriptor();
         // One page-cache write, no flush: see `BlankSegment::activate`.
-        let mut replacement = prepared
-            .blank
-            .activate(self.active.next_offset(), now_micros())?;
+        let mut replacement = prepared.blank.activate(
+            self.active.next_offset(),
+            now_micros(),
+            self.config.keyring(),
+        )?;
         replacement.continue_generations(self.active.last_generation());
         self.bump_next_segment_id(replacement.id() + 1);
         let retired = std::mem::replace(&mut self.active, replacement);
-        self.active_reader = Arc::new(SegmentReader::open(
+        self.active_reader = Arc::new(SegmentReader::open_with(
             self.active.path(),
             self.active.id(),
             self.active.base_offset(),
+            self.config.keys.as_ref(),
         )?);
 
         // Guaranteed non-empty by the check above, so `last_offset` is real.
@@ -162,7 +184,7 @@ impl SegmentSet {
         let descriptor = self.active.seal()?;
         let base_offset = self.active.next_offset();
         let id = self.next_segment_id.fetch_add(1, Ordering::AcqRel);
-        let header = SegmentHeader::new(base_offset, now_micros());
+        let header = new_header(base_offset, now_micros(), self.config.keyring())?;
         let mut replacement = SegmentWriter::create_with_header(
             &self.dir,
             id,
@@ -174,10 +196,11 @@ impl SegmentSet {
         )?;
         replacement.continue_generations(self.active.last_generation());
         let retired = std::mem::replace(&mut self.active, replacement);
-        self.active_reader = Arc::new(SegmentReader::open(
+        self.active_reader = Arc::new(SegmentReader::open_with(
             self.active.path(),
             self.active.id(),
             base_offset,
+            self.config.keys.as_ref(),
         )?);
         self.bump_next_segment_id(id + 1);
 
@@ -218,7 +241,12 @@ impl SegmentSet {
         self.files.seed(
             &entry,
             SealedHandle {
-                reader: SegmentReader::open(retired.path(), retired.id(), retired.base_offset())?,
+                reader: SegmentReader::open_with(
+                    retired.path(),
+                    retired.id(),
+                    retired.base_offset(),
+                    self.config.keys.as_ref(),
+                )?,
                 index: retired.index().clone(),
             },
         );

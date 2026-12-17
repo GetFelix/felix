@@ -156,6 +156,12 @@ pub struct LogConfig {
     /// [`crate::log::UNKNOWN_WRITER`]: it has one writer and no replicas, so
     /// there is no divergence for a generation to show.
     pub raft_log: bool,
+    /// The shard's open keyring. With one, every segment the log creates is
+    /// sealed and sealed segments read under it; without one, new segments
+    /// are plaintext and a sealed segment is refused. A log may hold both,
+    /// oldest plaintext first. See `docs/storage-format.md`, "Sealed
+    /// records".
+    pub keys: Option<crate::encryption::SegmentKeys>,
 }
 
 /// A cache of open sealed segments that several logs share, so the descriptors
@@ -374,6 +380,13 @@ impl LogConfig {
     }
 }
 
+impl LogConfig {
+    /// The keyring sealed segments are read and written under, if any.
+    pub(crate) fn keyring(&self) -> Option<&crate::encryption::OpenKeyring> {
+        self.keys.as_ref().map(|keys| &*keys.0)
+    }
+}
+
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
@@ -396,6 +409,7 @@ impl Default for LogConfig {
             offload: None,
             retention_hold: RetentionHold::AsSaved,
             raft_log: false,
+            keys: None,
         }
     }
 }

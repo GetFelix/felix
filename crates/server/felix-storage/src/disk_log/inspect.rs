@@ -24,8 +24,7 @@ use super::offload;
 use super::recovery::{self, End, IndexRebuild, Removal, Step};
 use crate::log::{LogConfig, Offset, SegmentId, ShardKey};
 use crate::segment::{
-    ScanStart, SparseIndex, TailRepair, index_file_name, read_segment_header, scan_segment_with,
-    segment_file_name,
+    ScanStart, SparseIndex, TailRepair, index_file_name, read_segment_header, segment_file_name,
 };
 use crate::{Corruption, CorruptionKind, Result, StorageError};
 
@@ -388,13 +387,19 @@ fn inspect_segment(
 ) -> Result<SegmentReport> {
     let path = dir.join(segment_file_name(id));
     let size_bytes = crate::fs::metadata(&path)?.len();
-    let header = read_segment_header(&path, id, label);
+    let header = read_segment_header(&path, id, label, config.keyring());
     let mut report = SegmentReport {
         id,
         size_bytes,
         base_offset: header.as_ref().ok().map(|header| header.base_offset),
         created_at_micros: header.as_ref().ok().map(|header| header.created_at_micros),
-        version: header.as_ref().ok().map(|_| crate::segment::FORMAT_VERSION),
+        version: header.as_ref().ok().map(|header| {
+            if header.seal.is_some() {
+                crate::segment::frame::SEALED_FORMAT_VERSION
+            } else {
+                crate::segment::FORMAT_VERSION
+            }
+        }),
         records: None,
         next_offset: None,
         index: IndexState::Unknown,
@@ -414,13 +419,15 @@ fn inspect_segment(
     };
     // Nothing repaired: any damage is reported where it starts.
     let strict = TailRepair::default();
-    match scan_segment_with(
+    match crate::segment::scan::scan_segment_upto(
         &path,
+        None,
         id,
         label,
         config.index_spacing_bytes,
         ScanStart::Full,
         strict,
+        config.keyring(),
     ) {
         Ok(outcome) => {
             report.records = Some(outcome.record_count);
