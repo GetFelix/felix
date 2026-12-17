@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797495468793,
+  "lastUpdate": 1797503956751,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -110286,6 +110286,72 @@ window.BENCHMARK_DATA = {
             "range": "63.15",
             "unit": "us",
             "extra": "trials: 5\nmedian: 259.00\nmean: 282.20\nstdev: 63.15\ncv: 22.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d67a845536366782ad92e7fe960fc63819d394ff",
+          "message": "test: two fault tests accept the outcomes the product documents (#3896)\n\nA Leader stream's leader acknowledges a record alone, so a cut right after can lose it. A control-plane write answered \"may still have committed\" is sent again and must get a definite answer.\n\nSpec-Unaffected: tests only.",
+          "timestamp": "2026-12-17T10:28:57Z",
+          "tree_id": "589f1b17a4c7727f1cb7737a98af15a44f677b89",
+          "url": "https://github.com/GetFelix/felix/commit/d67a845536366782ad92e7fe960fc63819d394ff"
+        },
+        "date": 1797503910573,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 144,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 144.00\nmean: 144.40\nstdev: 1.14\ncv: 0.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 200,
+            "range": "6.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 200.00\nmean: 201.80\nstdev: 6.83\ncv: 3.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 262,
+            "range": "245.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 262.00\nmean: 396.60\nstdev: 245.07\ncv: 61.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 186,
+            "range": "8.46",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 186.00\nmean: 190.00\nstdev: 8.46\ncv: 4.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 367,
+            "range": "230.43",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 367.00\nmean: 470.80\nstdev: 230.43\ncv: 48.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 546,
+            "range": "976.20",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 546.00\nmean: 973.80\nstdev: 976.20\ncv: 100.25%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
