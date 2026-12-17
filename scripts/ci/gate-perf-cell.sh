@@ -255,6 +255,9 @@ if [ -n "${CAPTURE_DIR:-}" ]; then
   # The metrics ports are in the table up.log prints: "broker-N <client addr> <metrics addr>".
   sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | awk '/^broker-[0-9]+ +[0-9.]+:[0-9]+ +[0-9.]+:[0-9]+/ {print $1, $3}' > "$work/capture/metrics-ports.txt"
   date +%s%3N > "$work/capture/loadgen-start-epoch-ms.txt"
+  # Test for #3907 only: CPU ticks (user, system) of every broker, before and after the load.
+  broker_cpu() { for p in $(pgrep -x felix-broker); do echo "$1 $p $(sed 's/.*) //' "/proc/$p/stat" | cut -d' ' -f12,13)"; done >> "$work/capture/cpu.txt"; }
+  broker_cpu before
   (
     while true; do
       now=$(date +%s%3N)
@@ -272,6 +275,7 @@ fi
   --stream perf --payload-bytes "$payload" --batch "$send_batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
+[ -z "${CAPTURE_DIR:-}" ] || broker_cpu after
 if [ -n "$scraper_pid" ]; then
   # One last scrape after the trial: the counters' final values and the drained state.
   sleep 2
