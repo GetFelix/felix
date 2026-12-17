@@ -170,7 +170,8 @@ pub enum FaultKind {
     /// changes the shards' replica sets.
     Drain,
     /// One broker's next segment write lands half its batch and fails.
-    /// Healing restarts it, so recovery finds the torn record.
+    /// Healing restarts it, so recovery finds the torn record, then waits
+    /// until every copy it holds votes again.
     TornWrite,
     /// Cut one leader off from its peers and from the control plane, so the
     /// control plane stops hearing from it and fails its shards over while
