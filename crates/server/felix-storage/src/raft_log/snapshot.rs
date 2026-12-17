@@ -12,7 +12,14 @@
 //! whole and checked. A sender streams the stored file through
 //! [`StoredReader`]. The framing both sides share is in
 //! [`super::transfer`].
+//!
+//! A store opened with a keyring seals the file in chunks ([`sealed`]). A
+//! snapshot a peer sends arrives as plaintext over the connection and is
+//! sealed again under this member's own keys as it is written. A file
+//! written in the clear, before the log had a keyring, is still read, and
+//! the next install seals its replacement.
 
+mod sealed;
 mod staged;
 
 pub use staged::{StagedSnapshot, StoredReader};
@@ -24,6 +31,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::{generation_of, invalid, state_file, term_of_generation};
+use crate::encryption::{OpenKeyring, SegmentKeys};
 use crate::log::Index;
 use crate::log::Offset;
 use crate::log::position::one_per_entry;
@@ -138,6 +146,8 @@ struct Shared {
     /// purge reads it on a runtime worker.
     covered: parking_lot::Mutex<Option<(SnapshotId, Option<CarriedEnd>)>>,
     ends: Option<SnapshotEnd>,
+    /// The keyring the file is sealed under, when the log has one.
+    keys: Option<SegmentKeys>,
     /// Set under `stored`, so an install either finishes before the close
     /// or is refused.
     closed: std::sync::atomic::AtomicBool,
@@ -158,6 +168,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn keyring(&self) -> Option<&OpenKeyring> {
+        self.keys.as_ref().map(|keys| &*keys.0)
+    }
+
     /// What `covered` holds for a stored snapshot of `last` whose data
     /// starts with `data`.
     fn covering(
@@ -186,18 +200,27 @@ impl SnapshotStore {
     /// temporary or a partly received snapshot a crash left is deleted;
     /// neither is ever read.
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
-        Self::open_inner(dir.into(), None)
+        Self::open_with(dir, None, None)
     }
 
     /// [`Self::open`] for a group whose snapshot data may carry the offset
     /// after its last entry, read with `ends`. A log purged through the
     /// snapshot's entry restarts there.
     pub fn open_reading_ends(dir: impl Into<PathBuf>, ends: SnapshotEnd) -> io::Result<Self> {
-        Self::open_inner(dir.into(), Some(ends))
+        Self::open_with(dir, Some(ends), None)
     }
 
-    fn open_inner(dir: PathBuf, ends: Option<SnapshotEnd>) -> io::Result<Self> {
-        let snapshot = read(&dir)?;
+    /// [`Self::open`] reading ends with `ends` when given, and sealing the
+    /// file under `keys` when given: the keyring of the log the snapshot
+    /// belongs to. A sealed file opens only under its keyring; one kept in
+    /// the clear is read either way.
+    pub fn open_with(
+        dir: impl Into<PathBuf>,
+        ends: Option<SnapshotEnd>,
+        keys: Option<SegmentKeys>,
+    ) -> io::Result<Self> {
+        let dir = dir.into();
+        let snapshot = read(&dir, keys.as_ref().map(|keys| &*keys.0))?;
         let covered = snapshot.as_ref().and_then(|snapshot| {
             let end = ends.and_then(|ends| ends(prefix(&snapshot.data)));
             snapshot.last.map(|last| (last, end))
@@ -210,6 +233,7 @@ impl SnapshotStore {
                 dir,
                 covered: parking_lot::Mutex::new(covered),
                 ends,
+                keys,
                 stored: parking_lot::Mutex::new(stored),
                 closed: std::sync::atomic::AtomicBool::new(false),
                 keep_alive: parking_lot::Mutex::new(None),
@@ -343,7 +367,7 @@ impl SnapshotStore {
         let shared = Arc::clone(&self.shared);
         felix_common::blocking::spawn(move || {
             let _stored = shared.stored.lock();
-            read(&shared.dir)
+            read(&shared.dir, shared.keyring())
         })
         .await
         .map_err(io::Error::other)?
@@ -365,12 +389,7 @@ impl SnapshotStore {
             if stored.is_some_and(|stored| index(stored) > index(snapshot.last)) {
                 return Ok(false);
             }
-            let header = encode_header(&snapshot)?;
-            state_file::store(
-                &shared.dir,
-                FILE_NAME,
-                &[&header, &snapshot.meta, &snapshot.data],
-            )?;
+            store_in(&shared.dir, shared.keyring(), &snapshot)?;
             *stored = Some(snapshot.last);
             *shared.covered.lock() = shared.covering(snapshot.last, &snapshot.data);
             Ok(true)
@@ -385,9 +404,10 @@ impl SnapshotStore {
 /// past its index, which holds only before the offset-rule marker.
 pub(crate) fn end_in(
     dir: &Path,
+    keys: Option<&OpenKeyring>,
     ends: Option<SnapshotEnd>,
 ) -> io::Result<Option<(SnapshotId, Offset)>> {
-    Ok(read(dir)?.and_then(|stored| {
+    Ok(read(dir, keys)?.and_then(|stored| {
         let last = stored.last?;
         let carried = ends.and_then(|ends| ends(prefix(&stored.data)));
         Some((
@@ -404,10 +424,21 @@ fn prefix(data: &[u8]) -> &[u8] {
     &data[..data.len().min(SNAPSHOT_END_PREFIX)]
 }
 
-/// Replace the snapshot in `dir`, which no store has open, with `snapshot`.
-pub(crate) fn store_in(dir: &Path, snapshot: &StoredSnapshot) -> io::Result<()> {
+/// Replace the snapshot in `dir`, which no store has open, with `snapshot`,
+/// sealed under `keys` when given.
+pub(crate) fn store_in(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+    snapshot: &StoredSnapshot,
+) -> io::Result<()> {
     let header = encode_header(snapshot)?;
-    state_file::store(dir, FILE_NAME, &[&header, &snapshot.meta, &snapshot.data])
+    match keys {
+        None => state_file::store(dir, FILE_NAME, &[&header, &snapshot.meta, &snapshot.data]),
+        Some(keys) => {
+            let sealed = sealed::seal(keys, &header, &[&snapshot.meta, &snapshot.data])?;
+            state_file::store(dir, FILE_NAME, &[&sealed])
+        }
+    }
 }
 
 fn encode_header(snapshot: &StoredSnapshot) -> io::Result<[u8; HEADER_LEN]> {
@@ -504,10 +535,14 @@ fn decode_owned(bytes: Bytes) -> Option<StoredSnapshot> {
     })
 }
 
-pub(crate) fn read(dir: &Path) -> io::Result<Option<StoredSnapshot>> {
-    let Some(bytes) = state_file::load(dir, FILE_NAME)? else {
+/// The snapshot stored in `dir`, opened under `keys` when it is sealed.
+pub(crate) fn read(dir: &Path, keys: Option<&OpenKeyring>) -> io::Result<Option<StoredSnapshot>> {
+    let Some(mut bytes) = state_file::load(dir, FILE_NAME)? else {
         return Ok(None);
     };
+    if sealed::is_sealed(&bytes) {
+        bytes = sealed::open(keys, &bytes, &dir.join(FILE_NAME).display().to_string())?;
+    }
     decode_owned(Bytes::from(bytes)).map(Some).ok_or_else(|| {
         invalid(format!(
             "{} does not decode; the log below it may be purged, so it cannot be read as no snapshot",

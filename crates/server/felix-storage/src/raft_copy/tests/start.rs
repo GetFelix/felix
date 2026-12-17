@@ -982,7 +982,7 @@ impl crate::raft_copy::GapFold for Seen {
         >,
     > {
         Box::pin(async move {
-            *self.0.lock() = Some(crate::raft_log::snapshot::read(dir)?);
+            *self.0.lock() = Some(crate::raft_log::snapshot::read(dir, None)?);
             Ok(crate::raft_log::StoredSnapshot {
                 last: Some(crate::raft_log::SnapshotId {
                     term: gap_end.term,
@@ -1009,7 +1009,7 @@ async fn a_voter_from_a_kept_copy_folds_from_its_snapshot() {
         meta: bytes::Bytes::from_static(b"meta"),
         data: bytes::Bytes::from_static(b"kept state"),
     };
-    crate::raft_log::snapshot::store_in(kept.path(), &snapshot).expect("snapshot");
+    crate::raft_log::snapshot::store_in(kept.path(), None, &snapshot).expect("snapshot");
     let dir = tempfile::tempdir().expect("dir");
     log_in_terms(dir.path(), &[3, 3]).await;
     let mut from_kept = start(Role::Voter);
@@ -1021,7 +1021,7 @@ async fn a_voter_from_a_kept_copy_folds_from_its_snapshot() {
         .expect("start");
 
     assert_eq!(seen.0.lock().clone(), Some(Some(snapshot)));
-    let stored = crate::raft_log::snapshot::read(dir.path())
+    let stored = crate::raft_log::snapshot::read(dir.path(), None)
         .expect("read")
         .expect("a snapshot");
     assert_eq!(stored.data.as_ref(), b"folded");
@@ -1426,7 +1426,7 @@ async fn copy_kept_copies_a_frame_log_that_then_opens() {
     let dir = tempfile::tempdir().expect("copy");
     log_of(dir.path(), 4).await;
 
-    crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(())).expect("copy");
+    crate::raft_copy::start::copy_kept(kept.path(), dir.path(), None, &|| Ok(())).expect("copy");
 
     assert_eq!(frame_entries(dir.path()).await, (0..10).collect::<Vec<_>>());
     assert!(
@@ -1451,7 +1451,7 @@ async fn copy_kept_into_an_emptied_directory_writes_no_record_state() {
     frame_log_of(kept.path(), &frames).await;
     let dir = tempfile::tempdir().expect("copy");
 
-    crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(())).expect("copy");
+    crate::raft_copy::start::copy_kept(kept.path(), dir.path(), None, &|| Ok(())).expect("copy");
 
     assert_eq!(frame_entries(dir.path()).await, (0..4).collect::<Vec<_>>());
     assert!(
@@ -1597,7 +1597,7 @@ fn raft_on(dir: &Path) -> RaftLog<Types, Codec, crate::raft_log::FrameStore> {
 async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
     let voter = tempfile::tempdir().expect("voter");
     started_over_a_batch(voter.path()).await;
-    let snapshot = crate::raft_log::snapshot::read(voter.path())
+    let snapshot = crate::raft_log::snapshot::read(voter.path(), None)
         .expect("read")
         .expect("a snapshot");
     assert_eq!(data_end(&snapshot.data).map(|carried| carried.end), Some(9));

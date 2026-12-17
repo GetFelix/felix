@@ -109,7 +109,7 @@ async fn cut_to(
 /// longer holds when the term check walks past the log's start.
 fn id_below(dir: &Path, keys: Option<&OpenKeyring>, point: Index) -> io::Result<Option<u64>> {
     let purged = crate::raft_log::purged_point(dir)?.map(|id| (id.index, id.term));
-    let snapshot = snapshot::read(dir)?
+    let snapshot = snapshot::read(dir, keys)?
         .and_then(|stored| stored.last)
         .map(|id| (id.index, id.term));
     [purged, snapshot]
@@ -130,7 +130,7 @@ fn ends_past_the_point(
     point: Offset,
     ends: Option<SnapshotEnd>,
 ) -> io::Result<Option<String>> {
-    if let Some((id, end)) = snapshot::end_in(dir, ends)?
+    if let Some((id, end)) = snapshot::end_in(dir, keys, ends)?
         && end > point
     {
         return Ok(Some(covered(id.index)));
@@ -168,7 +168,7 @@ fn past_the_point(
 ) -> io::Result<Option<String>> {
     // A snapshot holds the state as of its index, and the entries it
     // covers may be purged, so the state at the point is gone.
-    if let Some(id) = snapshot::read(dir)?.and_then(|stored| stored.last)
+    if let Some(id) = snapshot::read(dir, keys)?.and_then(|stored| stored.last)
         && id.index >= point
     {
         return Ok(Some(covered(id.index)));

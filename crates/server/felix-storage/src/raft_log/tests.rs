@@ -16,6 +16,7 @@ mod off_runtime;
 mod positions;
 mod purge;
 mod receive;
+mod sealed_snapshots;
 mod snapshots;
 mod suite;
 mod tail;

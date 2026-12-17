@@ -1907,7 +1907,10 @@ goes up: a write below the stored floor keeps the stored one, and each write
 is synced before the snapshot is stored. Nothing can rebuild it, so a file
 that does not decode fails the open. A copy serves the higher of this floor
 and the one its trim records set; on a tie the carried floor's headers win.
-A different version is refused, never misread.
+A different version is refused, never misread. Under a keyring the file is
+sealed whole, as [Sealed state files](#sealed-state-files) describes, since
+the headers it keeps are a record's own; nothing can rebuild it, so one that
+does not open fails the open.
 
 A Raft copy places every trim, held or carried, by its entry's index.
 Past the offset-rule marker a trim takes no offset, so two trims with no
@@ -2143,6 +2146,11 @@ it. A snapshot received from another member is written to
 once it is whole and its checksum matches. It has its own name because a
 local build can finish while a receive is in flight. The open deletes a
 `raft-snapshot.recv` a crash left, and it is never read.
+
+Under a keyring, both `raft-snapshot` and `raft-snapshot.recv` are sealed
+in chunks, as [Sealed snapshots](#sealed-snapshots) describes. The control
+plane's `store/raft-snapshot` is sealed the same way under its log's
+keyring.
 
 A stream shard's snapshot data is empty, or the forgotten producers alone in
 the `producers.forgotten` layout, or, once the shard has group writes, both
@@ -2823,9 +2831,49 @@ that is read without a keyring, counts as unreadable: `head`, `producers` and
 is not, so the open fails with `SegmentKey` or an authentication failure,
 as a sealed segment would. `keys.idx` is written by streaming without a
 keyring; under one, the whole index is built in memory before it is sealed.
-The code is in
+`raft-floor` is sealed the same way. The code is in
 [`encryption/body_key.rs`](../crates/server/felix-storage/src/encryption/body_key.rs)
 and [`encryption.rs`](../crates/server/felix-storage/src/encryption.rs).
+
+### Sealed snapshots
+
+A snapshot can be large and is streamed to peers, so `raft-snapshot` is not
+sealed as one message. Its metadata and data are cut into chunks of 64 KiB
+(the last may be shorter), each sealed with AES-256-GCM:
+
+```text
+ 0   4  magic        u32  "FXSN"
+ 4   2  format       u16  1
+ 6   4  data_key_id  u32  the keyring entry the file's key derives from
+10  16  salt              random, one per file
+26  40  header            the `FLSS` header above, in the clear
+66   …  chunks            per chunk: its ciphertext, then a 16-byte tag
+```
+
+The file's key is `HKDF-SHA-384(salt, DEK)` expanded over
+`"felix snapshot key v1" ‖ keyring id ‖ data_key_id`. Chunk *i* uses the
+nonce *i* (8 bytes big-endian, then 4 zero bytes); every file has its own
+salt and so its own key, which is what makes the chunk number a safe nonce.
+A chunk's associated data is bytes `0..26`, then bytes `0..36` of the
+`FLSS` header (magic through data length: the snapshot's index, generation
+and lengths), then one byte, 1 for the last chunk and 0 otherwise. A
+snapshot with no metadata and no data still has one empty chunk. A cut,
+reordered or spliced file, or one whose header was changed, does not open,
+and a reader can stream it chunk by chunk.
+
+The `FLSS` crc stays over the plaintext header, metadata and data, and is
+not part of the associated data: a receive writes it once the data has all
+arrived, after the chunks are sealed. The file is
+`26 + 40 + body + 16 × max(1, ⌈body / 65536⌉)` bytes, with `body` the
+metadata and data lengths together; any other length fails the open.
+
+A sender reads its stored file chunk by chunk and sends the plaintext over
+the peer connection; the receiver seals it again under its own keyring as
+it writes `raft-snapshot.recv`. A snapshot kept in the clear, written before
+the log had a keyring, is still read, and the next install seals its
+replacement. A sealed snapshot read without its keyring fails the open, as
+a snapshot that does not decode does. The code is in
+[`raft_log/snapshot/sealed.rs`](../crates/server/felix-storage/src/raft_log/snapshot/sealed.rs).
 
 ## `storage-id`: the data directory's identity
 

@@ -69,7 +69,7 @@ async fn a_snapshot_past_the_point_refuses_the_cut() {
         meta: bytes::Bytes::new(),
         data: bytes::Bytes::new(),
     };
-    snapshot::store_in(dir.path(), &stored).expect("store");
+    snapshot::store_in(dir.path(), None, &stored).expect("store");
     let err = restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
         .await
         .expect_err("refused");
@@ -85,7 +85,7 @@ async fn a_snapshot_past_the_point_refuses_the_cut() {
         }),
         ..stored
     };
-    snapshot::store_in(dir.path(), &below).expect("store");
+    snapshot::store_in(dir.path(), None, &below).expect("store");
     restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
         .await
         .expect("restore");
@@ -424,6 +424,7 @@ async fn a_refused_cut_writes_nothing_to_the_copy() {
     std::fs::write(&segment, &bytes).expect("tear");
     snapshot::store_in(
         dir.path(),
+        None,
         &StoredSnapshot {
             last: Some(SnapshotId {
                 term: 1,
@@ -532,7 +533,7 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
         data: bytes::Bytes::copy_from_slice(&[end]),
     };
     let dir = switched_copy().await;
-    snapshot::store_in(dir.path(), &stored(Index::new(4), 2)).expect("store");
+    snapshot::store_in(dir.path(), None, &stored(Index::new(4), 2)).expect("store");
     restore_copy(
         dir.path(),
         "t/ns/raft/0",
@@ -545,7 +546,7 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
     .expect("restore");
 
     let dir = switched_copy().await;
-    snapshot::store_in(dir.path(), &stored(Index::new(5), 3)).expect("store");
+    snapshot::store_in(dir.path(), None, &stored(Index::new(5), 3)).expect("store");
     let err = restore_copy(
         dir.path(),
         "t/ns/raft/0",

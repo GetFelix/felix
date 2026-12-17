@@ -1,7 +1,7 @@
 //! [`MetadataStore::open`]: the order it does things in, what it refuses
 //! and repairs, and the purge and append rules its log runs with.
 
-use crate::log::Index;
+use crate::log::{Index, LogConfig};
 use openraft::StorageError;
 use openraft::storage::RaftLogReader;
 use openraft::testing::log::{StoreBuilder, Suite};
@@ -572,4 +572,51 @@ async fn a_failed_snapshot_close_still_closes_the_log() {
         .await
         .err()
         .expect("refused");
+}
+
+/// A store whose log has a keyring seals its snapshot under it too: the
+/// control plane's snapshot holds the whole metadata store.
+#[tokio::test]
+async fn a_store_with_a_keyring_seals_its_snapshot() {
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::encryption::SegmentKeys::new(
+        crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+            .expect("keyring")
+            .1,
+    );
+    let config = || LogConfig {
+        keys: Some(keys.clone()),
+        ..LogConfig::default()
+    };
+    let dir = tempdir().expect("dir");
+    let open = || {
+        Store::open_configured(
+            dir.path().to_path_buf(),
+            CLUSTER,
+            Codec,
+            "meta/raft".to_string(),
+            config(),
+        )
+    };
+    let store = open().await.expect("open");
+    let stored = snapshot(3);
+    assert!(
+        store
+            .snapshots()
+            .install(stored.clone())
+            .await
+            .expect("install")
+    );
+    store.shutdown().await.expect("shutdown");
+
+    let bytes = std::fs::read(dir.path().join(STORE_DIR).join("raft-snapshot")).expect("read");
+    assert!(bytes.starts_with(b"FXSN"));
+    assert!(!bytes.windows(13).any(|w| w == b"state through"));
+
+    let reopened = open().await.expect("reopen");
+    assert_eq!(
+        reopened.snapshots().current().await.expect("read"),
+        Some(stored)
+    );
+    reopened.shutdown().await.expect("shutdown");
 }

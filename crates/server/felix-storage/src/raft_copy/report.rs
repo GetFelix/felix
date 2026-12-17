@@ -114,7 +114,9 @@ fn epoch_memberships<B>(
     };
     let label = read.path.display().to_string();
     let mut out = Vec::new();
-    let stored = snapshot::read(&read.path)?;
+    // Read offline without a keyring: a sealed snapshot is refused, as
+    // sealed frame bodies are.
+    let stored = snapshot::read(&read.path, None)?;
     // A purge drops entries only below a stored snapshot, whose membership
     // then is the newest of them. A purge past it would hide one.
     if let Some(purged) = read.purged
