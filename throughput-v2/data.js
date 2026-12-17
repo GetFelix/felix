@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797484480823,
+  "lastUpdate": 1797495472106,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86788,6 +86788,58 @@ window.BENCHMARK_DATA = {
             "range": "14237.80",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1306883.07\nmean: 1305752.44\nstdev: 14237.80\ncv: 1.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7198f8ad86418878cdbc2024e54f7c303c569de0",
+          "message": "test(soak): run in-memory streams as memory groups, and fail when nothing is delivered (#3893)\n\nThe harness ran in-memory streams without a memory group, so no subscriber received anything and every subscriber connection stayed open.\n\nSpec-Unaffected: test harness only.",
+          "timestamp": "2026-12-17T08:09:42Z",
+          "tree_id": "5108ed17a7a31fed92304a3dda42888bac72ecca",
+          "url": "https://github.com/GetFelix/felix/commit/7198f8ad86418878cdbc2024e54f7c303c569de0"
+        },
+        "date": 1797495471556,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 525825.78,
+            "range": "25932.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 525825.78\nmean: 532559.02\nstdev: 25932.60\ncv: 4.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 525825.78,
+            "range": "25932.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 525825.78\nmean: 532559.02\nstdev: 25932.60\ncv: 4.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126565.54,
+            "range": "1288.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126565.54\nmean: 127205.64\nstdev: 1288.73\ncv: 1.01%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1265655.43,
+            "range": "12887.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1265655.43\nmean: 1272056.40\nstdev: 12887.32\ncv: 1.01%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
