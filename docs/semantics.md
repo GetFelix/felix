@@ -430,6 +430,25 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
   > `a_lag_after_catch_up_ends_where_the_replay_did`,
   > `a_lagged_shard_resumes_after_its_last_event`,
   > `the_clients_own_drop_ends_the_subscription`.
+- **A drop on an in-memory stream ends the subscription.** In-memory events
+  carry no offsets, so there is neither a gap to see nor an offset to resume
+  from. The broker ends such a subscription at its first drop, by its queue
+  or the connection writer's, with `subscription_dropped`, after the events
+  queued before the drop and none published after it. felix-client returns it
+  as a `SubscriptionDropped` error and ends the same way when its own queue
+  drops an event. A drop is reported over a shard move. Only a client that
+  offered `FEATURE_SUBSCRIPTION_DROPPED` is told; for any other the drop goes
+  unseen and the subscription carries on. State that has to be exact belongs on
+  a durable stream or a log-backed cache, which resume without a gap. See
+  [state-sync-design.md](state-sync-design.md).
+
+  > `an_in_memory_subscription_ends_at_its_first_drop`,
+  > `an_in_memory_subscription_delivers_nothing_after_the_drop`,
+  > `an_in_memory_subscription_carries_on_unless_it_ends_on_loss`,
+  > `lane_feeder_ends_a_lossy_in_memory_subscription_with_subscription_dropped`,
+  > `lane_feeder_reports_a_loss_over_a_shard_move`,
+  > `a_writer_drop_ends_an_in_memory_subscription_with_subscription_dropped`,
+  > `the_clients_own_drop_ends_an_in_memory_subscription`.
 - **A subscription can resume.** `Subscribe` takes `latest`, `earliest`, or an
   offset; stored history joins live delivery with no gap.
 - **What a reader sees of a `Quorum` stream.** Every reader stops at the

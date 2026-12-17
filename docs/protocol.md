@@ -326,9 +326,11 @@ on `subscribed`. A client sends it only to a broker that advertised
 `FEATURE_SUBSCRIBE_QUEUE`, since an older broker ignores the field. There is
 no matching field for the overflow policy: under `block` a subscriber's full
 queue makes every publisher on the shard wait, so it stays an operator setting
-for the stream. `DropNew` still drops, but every subscription ends with
-`subscription_lagged` at its first dropped batch, so a reader resumes from the
-log instead of continuing past a gap.
+for the stream. `DropNew` still drops, but every durable-stream subscription
+ends with `subscription_lagged` at its first dropped batch, so a reader resumes
+from the log instead of continuing past a gap. An in-memory subscription ends
+with [`subscription_dropped`](#subscriptiondropped-server---client) instead,
+for a client that offered `FEATURE_SUBSCRIPTION_DROPPED`.
 
 `end` (optional, `u64`) bounds the subscription: it delivers `[start, end)` of a
 durable stream shard and then ends with [`subscription_ended`](#subscriptionended-server---client).
@@ -337,7 +339,7 @@ It needs a durable stream, and is refused with
 history alone and never joins fanout; one above it replays up to the tail, then
 follows live delivery and cuts the batch that crosses `end`. A bounded
 subscription ends at its first queue drop with `subscription_lagged`, like
-every subscription, because a hole below `end` would break what it asked for. A client sends `end` only to a broker
+every durable-stream subscription, because a hole below `end` would break what it asked for. A client sends `end` only to a broker
 that advertised `FEATURE_SUBSCRIBE_END`: an older broker ignores the field and
 would run on into live delivery. `end` should be one past the offset of a record
 (for example a `live_offset` or a page's `next_offset`); an `end` that falls on
@@ -487,12 +489,43 @@ latter. The broker sends it as
 soon as the events queued before the drop are written, not when the next
 publish arrives, and finishes the stream after it.
 
-Every subscription ends this way at its first dropped batch: both
-`FEATURE_SUBSCRIPTION_LAGGED` and `FLAG_EVENT_BATCH_OFFSETS` are in the baseline,
-so every client reads it. `DropNew` still drops, but a client can no longer keep
-going and see the drop as a jump in offsets. When the shard also
+Every durable-stream subscription ends this way at its first dropped batch:
+both `FEATURE_SUBSCRIPTION_LAGGED` and `FLAG_EVENT_BATCH_OFFSETS` are in the
+baseline, so every client reads it. `DropNew` still drops, but a client can no
+longer keep going and see the drop as a jump in offsets. When the shard also
 moved, this frame is sent rather than `shard_moved`, since resuming where the
-move says would skip the dropped records.
+move says would skip the dropped records. An in-memory stream has no offsets,
+so its subscriptions end with `subscription_dropped` instead.
+
+### SubscriptionDropped (server -> client)
+```
+{ "type": "subscription_dropped", "subscription_id": <u64> }
+```
+
+The last frame on the event stream of an in-memory stream subscription that
+had records dropped, by its queue on the broker or by the connection writer's
+queue for it. Everything queued before the first drop is delivered first, and
+nothing published after it is, even when the queue had room again by then.
+The broker finishes the stream after it, as soon as the events before the
+drop are written.
+
+There is no `resume_from`: an in-memory stream has no offsets and no log to
+read the dropped records back from. A client that kept state from the stream
+knows that state is incomplete and rebuilds it from its source of record
+before subscribing again; a client that only wants recent values subscribes
+again. When the shard also moved, this frame is sent rather than
+`shard_moved`, since following the move would carry on as if nothing were
+missing. felix-client returns it as the `SubscriptionDropped` error from
+`Subscription` and `ClusterSubscription`; a `ShardedSubscription` reports the
+shard as lost and resubscribes at the tail. felix-client also ends an
+in-memory subscription this way when its own queue drops an event.
+
+Sent only to a client that offered `FEATURE_SUBSCRIPTION_DROPPED` in its
+extended word. Any other client keeps its subscription, and the drop goes
+unseen, as before. The Python, TypeScript, C and C# clients are built on
+felix-client, so they offer the bit too and raise their generic error with
+the same message. Why in-memory streams end rather than resume is in
+[the state synchronization design](state-sync-design.md).
 
 ### CachePut
 ```
@@ -2374,7 +2407,7 @@ Features are advertised in the same handshake, in an optional field:
 | `0x4_0000` | `FEATURE_SHARD_OWNERS` | The broker answers `shard_owners` |
 | `0x8_0000` | `FEATURE_ACK_ON_COMMIT` | Offered by a client that wants this connection's acked publishes answered after the write, with their offsets, as a broker with `FELIX_ACK_ON_COMMIT=true` does for every client, and a durable stream does by default. Advertised by a broker that honours it. A client offers it only when asked to (`ClientConfig::ack_on_commit`) |
 | `0x10_0000` | `FEATURE_GROUP_CONSUMER` | The broker records which member holds each claim when `group_poll` names a `consumer`, scoped to the principal, and on a connection's first `reclaim` hands that member's claims from older connections back to it first. See [GroupPoll](#grouppoll) |
-| `0x20_0000` | `FEATURE_SUBSCRIPTION_LAGGED` | The client reads `subscription_lagged`, and the broker ends a durable-stream subscription at its first queue drop with it |
+| `0x20_0000` | `FEATURE_SUBSCRIPTION_LAGGED` | The client reads `subscription_lagged`, and the broker ends a durable-stream subscription at its first queue drop with it. An in-memory subscription needs `FEATURE_SUBSCRIPTION_DROPPED` |
 | `0x40_0000` | `FEATURE_GROUP_SKIPPED` | Offered by a client that reads `skipped_before` on a `GroupRecord`. Advertised by a broker with consumer groups. The field is sent only to a client that offered it |
 | `0x80_0000` | `FEATURE_GROUP_PUBLISHER` | Offered by a client that reads `publisher` on a `GroupRecord`. Advertised by a broker with consumer groups. The field is sent only to a client that offered it. See [Event batch publisher](#event-batch-publisher) |
 | `0x100_0000` | `FEATURE_GROUP_ADMIN` | The broker serves `group_seek`, `group_describe`, `group_delete` and `group_configure`. See [GroupSeek](#groupseek--groupdescribe--groupdelete) and [GroupConfigure](#groupconfigure) |
@@ -2399,6 +2432,7 @@ Bits in the extended word (see [Extended feature word](#extended-feature-word)):
 | `0x80` | `FEATURE_SUBSCRIBE_END` | The broker honours `end` on `subscribe` and finishes such a subscription with `subscription_ended`. See [Subscribe](#subscribe) |
 | `0x100` | `FEATURE_ACK_DURABILITY` | Offered by a client and advertised by a broker: `stream_shards_view` says what an acknowledged publish to the stream means. See [AckDurability](#ackdurability) |
 | `0x200` | `FEATURE_LEADER_CLAIMS` | Offered by a client and advertised by a broker: a consumer group this client creates on a Raft shard holds `leader` claims. A group created by a client without it is `durable`. Not in the 0.8 baseline. See [GroupConfigure](#groupconfigure) |
+| `0x400` | `FEATURE_SUBSCRIPTION_DROPPED` | Offered by a client and advertised by a broker: an in-memory stream subscription ends at its first dropped batch with `subscription_dropped`. Not in the 0.8 baseline. See [SubscriptionDropped](#subscriptiondropped-server---client) |
 
 Features are advertised in **both** directions. A client offers its own in the
 `auth` it already sends:
@@ -2489,8 +2523,9 @@ ignores.
 `FEATURE_STREAM_DELETED` the second, `FEATURE_PUBLISH_WIDTH` the third,
 `FEATURE_EXPLICIT_SHARD` the fourth, `FEATURE_HEAD_TRIM` the fifth,
 `FEATURE_LEASE_TOKEN` the sixth, `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` the
-seventh, `FEATURE_SUBSCRIBE_END` the eighth, `FEATURE_ACK_DURABILITY` the ninth
-and `FEATURE_LEADER_CLAIMS` the tenth. The Rust constants are
+seventh, `FEATURE_SUBSCRIBE_END` the eighth, `FEATURE_ACK_DURABILITY` the ninth,
+`FEATURE_LEADER_CLAIMS` the tenth and `FEATURE_SUBSCRIPTION_DROPPED` the
+eleventh. The Rust constants are
 `FEATURE_EXTENDED` and `KNOWN_FEATURES_HI` in `felix-wire`, with
 `offer_features`, `answer_features` and `peer_features_hi` applying the rules
 above.
@@ -2817,7 +2852,7 @@ Two uses:
   that offset plus one after a reconnect.
 - **Detecting loss.** Subscriber queues drop under `DropNew`, so consecutive
   delivered batches can have a gap, which the offsets make visible. A
-  subscription ends with `subscription_lagged` at its first dropped batch, so
+  durable-stream subscription ends with `subscription_lagged` at its first dropped batch, so
   the gap is normally the last thing a client sees on it. Not every offset
   holds an event, though (below), so the number of events dropped between an
   event at `previous` and the next at `offset` is

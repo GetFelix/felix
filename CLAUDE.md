@@ -107,7 +107,9 @@ and `event_writer.rs` do per-subscriber batching and writing behind a lane manag
 Because dropping is the default, **a slow subscriber loses records**: its subscription ends
 with `subscription_lagged` at the first dropped batch, naming the offset to resume from.
 Delivered events carry log offsets for durable streams, so a reader that resumes can tell
-exactly what it missed.
+exactly what it missed. An in-memory stream has no offsets, so its subscription ends with
+`subscription_dropped` instead, for a client that offered `FEATURE_SUBSCRIPTION_DROPPED`
+(`docs/state-sync-design.md`). A drop is never silent to a client that can be told.
 
 ### Wire protocol uses capability negotiation instead of versions
 

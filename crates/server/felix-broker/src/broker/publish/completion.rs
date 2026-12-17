@@ -369,7 +369,7 @@ impl Completion {
             .or(self.released_at);
         let turn = self.durable.as_ref().map(|claimed| &claimed.turn);
         // `wait` passed, but a reset can still land before the ring lock.
-        let (senders, skipped_before) = self
+        let (senders, skipped_before, ring_seq) = self
             .handle
             .state
             .append_batch_at(
@@ -399,18 +399,25 @@ impl Completion {
             timings::record_append_ns(append_ns);
             t_histogram!("broker_publish_append_ns").record(append_ns as f64);
         }
+        // The offsets travel with the batch, so live delivery reports them
+        // exactly as replay does.
+        let envelope = DeliveryEnvelope::published(
+            &self.payloads,
+            first_offset,
+            (skipped_before, self.skip_reason),
+            self.publisher.clone(),
+            self.timestamp_micros,
+            self.record_headers.clone(),
+        );
+        // A batch without offsets still has a place in the ring, which is
+        // what lets a subscriber that drops it stop at the drop.
+        let envelope = match first_offset {
+            None => envelope.at_ring_seq(ring_seq),
+            Some(_) => envelope,
+        };
         self.delivery = Some(Delivery {
             senders,
-            // The offsets travel with the batch, so live delivery reports them
-            // exactly as replay does.
-            envelope: DeliveryEnvelope::published(
-                &self.payloads,
-                first_offset,
-                (skipped_before, self.skip_reason),
-                self.publisher.clone(),
-                self.timestamp_micros,
-                self.record_headers.clone(),
-            ),
+            envelope,
             first_offset,
             next: 0,
             full: Vec::new(),
@@ -612,15 +619,17 @@ fn send(
 
 /// Count a batch the subscriber's queue had no room for, by entries or by
 /// bytes. The lag note is what turns it into an offset gap the subscriber
-/// can see.
+/// can see, and on an in-memory stream what ends the subscription there.
 fn record_drop(
     stream_state: &StreamState,
     subscriber: &SubscriberEntry,
     envelope: &DeliveryEnvelope,
 ) {
     let item_count = envelope.len() as u64;
-    if let Some(base) = envelope.base_offset() {
-        subscriber.lag.dropped(base);
+    match (envelope.base_offset(), envelope.ring_seq()) {
+        (Some(base), _) => subscriber.lag.dropped(base),
+        (None, Some(seq)) => subscriber.lag.lost_at(seq),
+        (None, None) => {}
     }
     subscriber.stats.dropped(item_count);
     metrics::counter!("felix_subscribe_dropped_total").increment(item_count);

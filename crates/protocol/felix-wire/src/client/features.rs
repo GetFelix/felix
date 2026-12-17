@@ -470,6 +470,18 @@ pub const FEATURE_ACK_DURABILITY: u32 = 0x0000_0100;
 /// baseline: a client that predates leader-held claims must keep durable ones.
 pub const FEATURE_LEADER_CLAIMS: u32 = 0x0000_0200;
 
+/// The client can read `subscription_dropped` on an event stream.
+///
+/// An extended bit, in both words. Offered by a *client*: a broker that sees
+/// it ends an in-memory stream subscription at the first record dropped for
+/// it, by its queue or by the connection's write queue, with
+/// `subscription_dropped` as the last frame. An in-memory stream has no
+/// offsets, so the frame names no place to resume. Any other client keeps the
+/// old behaviour: the subscription carries on past the drop and nothing says
+/// so. Advertised by a *broker*, so a client knows whether a drop will be
+/// reported. Not in the baseline: a 0.8 peer predates it.
+pub const FEATURE_SUBSCRIPTION_DROPPED: u32 = 0x0000_0400;
+
 /// Every extended feature bit this version implements: bits that travel in
 /// `client_features_hi` / `server_features_hi` rather than the first word.
 pub const KNOWN_FEATURES_HI: u32 = FEATURE_INSPECT
@@ -481,7 +493,8 @@ pub const KNOWN_FEATURES_HI: u32 = FEATURE_INSPECT
     | FEATURE_PUBLISH_ANSWER_ON_COMPLETION
     | FEATURE_SUBSCRIBE_END
     | FEATURE_ACK_DURABILITY
-    | FEATURE_LEADER_CLAIMS;
+    | FEATURE_LEADER_CLAIMS
+    | FEATURE_SUBSCRIPTION_DROPPED;
 
 /// The peer reads the other side's extended feature word.
 ///

@@ -2,7 +2,7 @@
 //! unregisters the subscriber from its stream on drop.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use bytes::Bytes;
@@ -149,6 +149,8 @@ pub struct SubscriptionReceiver {
     stats: Arc<SubscriberStats>,
     /// Set by [`Self::end_on_lag`].
     end_on_lag: bool,
+    /// Set by [`Self::end_on_loss`].
+    end_on_loss: bool,
     /// [`Subscription::skip_below`], carried over by
     /// [`Subscription::into_parts`]. `None` while the receiver is still inside
     /// a `Subscription`, which filters per record instead.
@@ -172,6 +174,7 @@ impl SubscriptionReceiver {
             lag,
             stats,
             end_on_lag: false,
+            end_on_loss: false,
             skip_below: None,
             end: None,
             reached_end: false,
@@ -214,6 +217,22 @@ impl SubscriptionReceiver {
         self.end_on_lag.then(|| self.lagged()).flatten()
     }
 
+    /// End the subscription at the first record dropped for it on a stream
+    /// without offsets: [`Self::recv`] yields the batches queued before the
+    /// drop and then `None`, and [`Self::loss_ended`] says so. There is no
+    /// offset to resume from, so a subscriber that read the stream into
+    /// state knows that state is incomplete.
+    pub fn end_on_loss(&mut self) {
+        self.end_on_loss = true;
+        self.lag.ends_on_loss.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::end_on_loss`] ended the subscription. Final once
+    /// [`Self::recv`] has returned `None`.
+    pub fn loss_ended(&self) -> bool {
+        self.end_on_loss && self.lag.first_lost().is_some()
+    }
+
     /// Why the subscription ended, when it ended because its shard moved.
     ///
     /// Set before the queue closes, so once [`Self::recv`] has returned
@@ -248,7 +267,7 @@ impl SubscriptionReceiver {
             if self.reached_end {
                 return None;
             }
-            let queued = if self.end_on_lag {
+            let queued = if self.end_on_lag || self.end_on_loss {
                 self.recv_before_lag().await?
             } else {
                 self.receiver.recv().await?
@@ -294,7 +313,7 @@ impl SubscriptionReceiver {
             tokio::pin!(dropped);
             // Registered before the check, so a drop in between still wakes.
             dropped.as_mut().enable();
-            let envelope = if lag.first_dropped().is_some() {
+            let envelope = if self.stopping() {
                 self.receiver.try_recv().ok()?
             } else {
                 tokio::select! {
@@ -307,15 +326,28 @@ impl SubscriptionReceiver {
         }
     }
 
+    /// Whether a drop that ends the subscription has happened, so that only
+    /// what was queued before it is still delivered.
+    fn stopping(&self) -> bool {
+        (self.end_on_lag && self.lag.first_dropped().is_some())
+            || (self.end_on_loss && self.lag.first_lost().is_some())
+    }
+
     /// Whether `envelope` is at or past the first drop, when the
     /// subscription ends there. The queue may have had room again for later
     /// batches; delivering them would leave a hole below them.
     fn past_lag(&mut self, envelope: &DeliveryEnvelope) -> bool {
-        let past = self.end_on_lag
+        let lagged = self.end_on_lag
             && self
                 .lag
                 .first_dropped()
                 .is_some_and(|first| envelope.base_offset().is_none_or(|base| base >= first));
+        let lost = self.end_on_loss
+            && self
+                .lag
+                .first_lost()
+                .is_some_and(|first| envelope.ring_seq().is_none_or(|seq| seq >= first));
+        let past = lagged || lost;
         if past {
             self.receiver.close();
         }
@@ -414,11 +446,14 @@ pub struct SubscriberDrops {
 
 impl SubscriberDrops {
     /// Count `records` dropped from a frame whose first record is
-    /// `base_offset`, on a stream whose records have offsets. The lag note
-    /// is what turns it into an offset gap the subscriber can see.
+    /// `base_offset`, or that has no offsets. The lag note is what turns it
+    /// into an offset gap the subscriber can see, and on a stream without
+    /// offsets what ends the subscription: every batch still queued for it
+    /// comes after the frame.
     pub fn dropped(&self, base_offset: Option<u64>, records: u64) {
-        if let Some(base) = base_offset {
-            self.lag.dropped_live(base);
+        match base_offset {
+            Some(base) => self.lag.dropped_live(base),
+            None => self.lag.lost_at(0),
         }
         self.stats.dropped(records);
         metrics::counter!("felix_subscribe_dropped_total").increment(records);
@@ -435,6 +470,17 @@ impl SubscriberDrops {
     pub fn ends_subscription(&self) -> bool {
         self.lag.ends_subscription.load(Ordering::Relaxed)
     }
+
+    /// Whether a drop of a frame without offsets ends the subscription (see
+    /// [`SubscriptionReceiver::end_on_loss`]).
+    pub fn ends_on_loss(&self) -> bool {
+        self.lag.ends_on_loss.load(Ordering::Relaxed)
+    }
+
+    /// Whether a record without an offset was dropped for the subscription.
+    pub fn lost(&self) -> bool {
+        self.lag.first_lost().is_some()
+    }
 }
 
 impl Drop for SubscriptionGuard {
@@ -448,13 +494,34 @@ impl Drop for SubscriptionGuard {
 #[cfg(test)]
 mod tests;
 
+/// Sentinel for "nothing lost" in [`Lag::lost`].
+const NOT_LOST: u64 = u64::MAX;
+
 /// Where a subscriber's queue dropped batches, as far as resuming needs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Lag {
     drops: std::sync::Mutex<Drops>,
     notify: tokio::sync::Notify,
     /// Set by [`SubscriptionReceiver::end_on_lag`].
     ends_subscription: AtomicBool,
+    /// The lowest ring position dropped on a stream without offsets, or
+    /// [`NOT_LOST`]. Nothing at or past it is delivered once the
+    /// subscription ends on loss.
+    lost: AtomicU64,
+    /// Set by [`SubscriptionReceiver::end_on_loss`].
+    ends_on_loss: AtomicBool,
+}
+
+impl Default for Lag {
+    fn default() -> Self {
+        Self {
+            drops: Default::default(),
+            notify: Default::default(),
+            ends_subscription: AtomicBool::new(false),
+            lost: AtomicU64::new(NOT_LOST),
+            ends_on_loss: AtomicBool::new(false),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -501,6 +568,22 @@ impl Lag {
         drops.highest = Some(drops.highest.map_or(offset, |high| high.max(offset)));
         if before.is_none() && drops.resume_from().is_some() {
             self.notify.notify_waiters();
+        }
+    }
+
+    /// Record a dropped batch without offsets whose first record sat at
+    /// `seq` in the ring. `0` stands for a drop after the queue, which every
+    /// batch still queued comes after.
+    pub(crate) fn lost_at(&self, seq: u64) {
+        if self.lost.fetch_min(seq, Ordering::AcqRel) == NOT_LOST {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn first_lost(&self) -> Option<u64> {
+        match self.lost.load(Ordering::Acquire) {
+            NOT_LOST => None,
+            seq => Some(seq),
         }
     }
 

@@ -5,7 +5,7 @@
 //! since it is woken per slice of arriving data; dispatch stays on the
 //! application's runtime.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -25,7 +25,7 @@ use crate::telemetry::frame_counters;
 use crate::telemetry::log_decode_error;
 #[cfg(feature = "telemetry")]
 use crate::timings;
-use crate::{SubscriptionLagged, SubscriptionLost};
+use crate::{SubscriptionDropped, SubscriptionLagged, SubscriptionLost};
 
 pub(crate) struct SubscriptionPipelineConfig {
     pub(crate) recv: RecvStream,
@@ -107,6 +107,8 @@ struct End {
     /// The first offset either queue dropped. Both tasks stop at their first
     /// drop, so the lower of the two is where to resume.
     first_dropped: AtomicU64,
+    /// Either queue dropped a record without an offset.
+    lost: AtomicBool,
     /// The read failed.
     broken: Mutex<Option<anyhow::Error>>,
 }
@@ -115,6 +117,7 @@ impl Default for End {
     fn default() -> Self {
         Self {
             first_dropped: AtomicU64::new(u64::MAX),
+            lost: AtomicBool::new(false),
             broken: Mutex::new(None),
         }
     }
@@ -125,6 +128,10 @@ impl End {
         self.first_dropped.fetch_min(offset, Ordering::AcqRel);
     }
 
+    fn lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
     fn broke(&self, err: anyhow::Error) {
         *self.broken.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
     }
@@ -133,6 +140,9 @@ impl End {
     /// drop, so the break is no news.
     fn take_error(&self) -> Option<anyhow::Error> {
         match self.first_dropped.load(Ordering::Acquire) {
+            u64::MAX if self.lost.load(Ordering::Acquire) => {
+                Some(anyhow::Error::new(SubscriptionDropped))
+            }
             u64::MAX => self.broken.lock().unwrap_or_else(|e| e.into_inner()).take(),
             resume_from => Some(anyhow::Error::new(SubscriptionLagged { resume_from })),
         }
@@ -211,11 +221,17 @@ async fn run_subscription_io_task(
             enqueue_frame(&frame_tx, queued, queue_policy, queue_capacity).await
         };
         match (outcome, base_offset) {
-            (Enqueued::Queued, _) | (Enqueued::Dropped, None) => {}
-            // A durable stream ends at the drop, so the subscriber learns of
-            // it without waiting for a later event.
+            (Enqueued::Queued, _) => {}
+            // A subscription ends at the drop, so the subscriber learns of it
+            // without waiting for a later event.
             (Enqueued::Dropped, Some(offset)) => {
                 end.dropped(offset);
+                break;
+            }
+            // An in-memory stream has no offset to resume from, but the
+            // subscriber still learns its view has a hole in it.
+            (Enqueued::Dropped, None) => {
+                end.lost();
                 break;
             }
             (Enqueued::Closed, _) => break,
@@ -451,6 +467,10 @@ async fn run_subscription_dispatch_task(
                         end.dropped(resume_from);
                         break 'frames;
                     }
+                    Message::SubscriptionDropped { .. } => {
+                        end.lost();
+                        break 'frames;
+                    }
                     // The broker ended the subscription and said why, as when
                     // the credential it was opened with is revoked.
                     Message::Error {
@@ -547,9 +567,13 @@ async fn run_subscription_dispatch_task(
             )
             .await;
             match (outcome, offset) {
-                (Enqueued::Queued, _) | (Enqueued::Dropped, None) => {}
+                (Enqueued::Queued, _) => {}
                 (Enqueued::Dropped, Some(offset)) => {
                     end.dropped(offset);
+                    break 'frames;
+                }
+                (Enqueued::Dropped, None) => {
+                    end.lost();
                     break 'frames;
                 }
                 (Enqueued::Closed, _) => return,

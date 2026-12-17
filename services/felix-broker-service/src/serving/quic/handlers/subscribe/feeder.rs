@@ -393,13 +393,14 @@ pub(super) async fn run_lane_feeder(
         }
     }
     if let Some(manager) = manager.upgrade() {
-        // A lag outranks a move: resuming where the move says would skip
+        // A lag or a loss outranks a move: following the move would hide
         // the records dropped before it.
         let last = match (event_rx.lag_ended(), event_rx.moved()) {
             _ if revoked_frame.is_some() => revoked_frame,
             _ if event_rx.reached_end() => config
                 .end
                 .and_then(|end| ended_frame(config.subscription_id, end)),
+            _ if event_rx.loss_ended() => dropped_frame(config.subscription_id),
             (Some(resume_from), _) => lagged_frame(config.subscription_id, resume_from),
             (None, Some(moved)) => match shard_moved_frame(config.subscription_id, moved) {
                 Ok(frame) => Some(frame),
@@ -539,6 +540,25 @@ pub(super) fn encode_lagged(subscription_id: u64, resume_from: u64) -> Option<By
         Ok(frame) => Some(frame.encode()),
         Err(err) => {
             tracing::warn!(error = %err, subscription_id, "encode subscription_lagged failed");
+            None
+        }
+    }
+}
+
+/// The last frame of an in-memory subscription that had records dropped.
+pub(super) fn dropped_frame(subscription_id: u64) -> Option<Bytes> {
+    metrics::counter!("felix_subscription_dropped_total").increment(1);
+    encode_dropped(subscription_id)
+}
+
+/// `dropped_frame` without counting, for a caller replacing a frame that was
+/// already counted.
+pub(super) fn encode_dropped(subscription_id: u64) -> Option<Bytes> {
+    let message = felix_wire::Message::SubscriptionDropped { subscription_id };
+    match message.encode() {
+        Ok(frame) => Some(frame.encode()),
+        Err(err) => {
+            tracing::warn!(error = %err, subscription_id, "encode subscription_dropped failed");
             None
         }
     }

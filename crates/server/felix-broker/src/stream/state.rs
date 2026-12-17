@@ -582,8 +582,9 @@ impl StreamState {
     /// the possibility rather than relying on every path to keep two counters
     /// in step.
     ///
-    /// Returns the subscriber list that must receive this batch. The append
-    /// and the capture happen under one lock on purpose. A subscriber joining is only
+    /// Returns the subscriber list that must receive this batch, how many
+    /// record-less offsets precede it, and where its first record sits in the
+    /// ring. The append and the capture happen under one lock on purpose. A subscriber joining is only
     /// well defined relative to a point in the log: it takes everything before
     /// that point as backlog and everything after it live. If a publish could
     /// append *after* a joining subscriber captured its backlog and then fan
@@ -617,9 +618,10 @@ impl StreamState {
         publisher: Option<&Bytes>,
         timestamp_micros: Option<u64>,
         headers: Option<&[Option<Bytes>]>,
-    ) -> Option<(Arc<Vec<SubscriberEntry>>, u64)> {
+    ) -> Option<(Arc<Vec<SubscriberEntry>>, u64, u64)> {
         if payloads.is_empty() {
-            return Some((self.subscribers_snapshot.load_full(), 0));
+            // An empty batch delivers nothing, so where it would sit is moot.
+            return Some((self.subscribers_snapshot.load_full(), 0, 0));
         }
 
         // Hot path: one lock per publish batch (instead of per payload).
@@ -707,7 +709,7 @@ impl StreamState {
 
         // Captured while the log lock is still held, so any subscriber that
         // registers after this point takes these records as backlog instead.
-        Some((self.subscribers_snapshot.load_full(), skipped_before))
+        Some((self.subscribers_snapshot.load_full(), skipped_before, start))
     }
 
     /// The trim record at `offset` reached the ring in its turn: drop every

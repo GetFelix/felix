@@ -262,8 +262,9 @@ own code and are not a measure of a deployment.
   bounded replay ring, because there is nothing older to read.
 - **Slow subscribers drop** under the default policy. On a durable stream the
   subscription ends at the first drop with the offset to resume from, and the
-  cluster client resumes there from the log; on an in-memory stream the
-  subscriber is not told. Publishers never block on subscriber speed.
+  cluster client resumes there from the log. On an in-memory stream there is
+  no offset to resume from, so the subscription ends with
+  `subscription_dropped` and the subscriber knows it missed records. Publishers never block on subscriber speed.
 - **Publishes can be shed under overload.** With the defaults, when the
   broker's publish queue or byte budget is full, a fire-and-forget publish is
   dropped (at most once) and an acknowledged one is refused with a retryable
@@ -323,7 +324,7 @@ whether you could build it on the current release.
 | Live operational dashboards, telemetry feeds | Strong | **Yes** | Tolerant of at-most-once and of loss under lag |
 | Ephemeral coordination between services | Strong | **Yes** | Low-latency, no durability needed |
 | Internal service event bus | Moderate | Mostly | Works, but NATS and RabbitMQ serve this well already; weak differentiation |
-| Distributed live-state synchronization | Strong | Partly | On log-backed caches the primitive exists: a retained `cache_watch` starts from current values, resumes by offset with no gap, and a watch that falls behind is ended with the offset to re-watch from rather than dropping silently. In-memory caches and non-durable streams still drop under lag with no way to resynchronize (a durable stream's subscription is ended with the offset to resume from) |
+| Distributed live-state synchronization | Strong | Partly | On log-backed caches the primitive exists: a retained `cache_watch` starts from current values, resumes by offset with no gap, and a watch that falls behind is ended with the offset to re-watch from rather than dropping silently. A durable stream's subscription is ended at its first drop with the offset to resume from. An in-memory stream has nothing to resume from, so a drop ends its subscription instead of passing unseen; state that has to be exact belongs on a log-backed cache or a durable stream |
 | Infrastructure / control-plane state distribution | Strong | Partly | The same primitive, on a multi-node story that is still 🚧 (see section 2) |
 | AI-agent coordination and shared state | Strong | Partly | Ephemeral coordination works. Durable task state replicates to followers, and a lost leader fails over to one that holds the log |
 | Edge and disconnected operation | Strong | **No** | Durability, resumable subscriptions, and replication exist; retention is available but bounded by one machine's disk, and there is no store-and-forward between sites |
@@ -362,38 +363,47 @@ is aimed at. What each moves:
   collaborative applications, live-event and market-data-style feeds. This one
   is largely usable now, because it tolerates loss.
 
-### The open design question
-
-The state-synchronization thesis and the current delivery semantics are in real
-tension, and it has not been resolved.
+### How state synchronization fits the delivery semantics
 
 For an event feed, a dropped message means a consumer missed one update. For a
 consumer maintaining a local copy of state, a dropped message means its local
-copy is **permanently wrong** with no signal that would let it recover on its
-own. At-most-once delivery plus `DropNew` is a correct design for the first case
-and an incorrect one for the second.
+copy is wrong, and if nothing tells it so, it stays wrong. At-most-once
+delivery plus `DropNew` is a correct design for the first case and an
+incorrect one for the second. Felix settles this by giving each case its own
+primitive and by never letting a drop go unseen.
 
-Closing this requires at least one of: gap-free snapshot-plus-stream subscribe,
-resumable subscriptions with a durable log behind them, or an explicit
-resynchronization protocol triggered by the lag signal subscribers already
-receive.
+State is synchronized over a log. A log-backed cache has a retained
+`cache_watch`: it delivers current values and then every change with no gap,
+and a watch that falls behind is ended with the offset to re-watch from. A
+durable stream has the same shape for a change feed: a subscription starts at
+an offset, history joins live delivery with no gap, and a subscription that
+falls behind is ended at its first drop with the offset to resume from, which
+the cluster client follows on its own. Offsets are contiguous apart from the
+generation starts the broker reports, so a consumer can also check for itself
+that it saw everything. A resume reaches only as far back as retention keeps:
+unbounded when retention is unset, and no further than the configured bound
+when it is.
 
-The second of those exists for durable streams: a subscriber that records
-the offsets it handles can resume from them. Because offsets are
-contiguous apart from the generation starts the broker reports, it can also *detect* a
-drop rather than diverging silently. That narrows
-the case without closing it. It does not help a non-durable stream, it
-requires the application to checkpoint, and a resume reaches only as far back
-as retention keeps: unbounded when retention is unset, and no further than
-the configured bound when it is.
+In-memory streams are feeds. They have no offsets and no log to replay from,
+so they cannot be resumed without a gap, and they are not meant to carry state
+that must be exact. What they guarantee instead is that a drop is never
+silent: an in-memory subscription that has a record dropped, by the broker's
+queue for it, the connection's write queue, or the client's own queue, is
+ended with `subscription_dropped`, after what was queued before the drop. A
+consumer that keeps state from such a stream knows that state is incomplete
+and can rebuild it from its source of record before subscribing again. A
+consumer that only wants recent values subscribes again. This needs a client
+that offers `FEATURE_SUBSCRIPTION_DROPPED`, as the Rust client does; with an
+older client the broker keeps the subscription going and the drop goes unseen.
+In-memory caches cannot be watched, so they offer no change feed to diverge
+from: a read returns the current value.
 
-For keyed state the first and third exist too, on log-backed caches: a
-retained cache watch delivers current values and then changes with no gap, and a
-watch that falls behind is ended with the offset to re-watch from, which is the
-resynchronization signal. What is left is everything that is not a log-backed
-cache: an in-memory cache or stream still drops under lag with nothing to
-resynchronize from. A durable stream's subscription now gets the same signal a
-cache watch does: it is ended at its first drop with the offset to resume from.
+So the rule for an application is short. If its consumers keep a copy of
+state that has to be right, put that state on a log-backed cache or a durable
+stream. If they can live with gaps, an in-memory stream is cheaper, and it
+will say when a gap happened. The reasoning behind this choice, and the
+alternatives that were set aside, are in
+[the state synchronization design](https://github.com/GetFelix/felix/blob/main/docs/state-sync-design.md).
 
 ---
 

@@ -269,3 +269,120 @@ async fn restart_after_starts(
     storage.shutdown().await.expect("shutdown");
     broker_on(dir).await
 }
+
+/// A broker with one in-memory stream, `t1/ns/feed`.
+async fn in_memory_broker() -> Broker {
+    let broker = Broker::new(EphemeralCache::new().into());
+    broker.register_tenant("t1").await.expect("tenant");
+    broker.register_namespace("t1", "ns").await.expect("ns");
+    broker
+        .register_stream("t1", "ns", "feed", StreamMetadata::default())
+        .await
+        .expect("stream");
+    broker
+}
+
+async fn publish_feed(broker: &Broker, values: &[&str]) {
+    for value in values {
+        broker
+            .publish("t1", "ns", "feed", Bytes::copy_from_slice(value.as_bytes()))
+            .await
+            .expect("publish");
+    }
+}
+
+async fn next_payload(receiver: &mut crate::SubscriptionReceiver) -> Bytes {
+    let envelope = receiver.recv().await.expect("a batch");
+    assert_eq!(envelope.len(), 1);
+    envelope.payloads()[0].clone()
+}
+
+/// **An in-memory subscription that drops records ends instead of carrying
+/// on with a hole in it.** It gets what was queued before the drop, then the
+/// end, and says it ended on a loss. Before, the drop went unseen and the
+/// subscriber's view of the stream was quietly incomplete.
+#[tokio::test]
+async fn an_in_memory_subscription_ends_at_its_first_drop() {
+    let broker = in_memory_broker().await;
+    let subscription = broker
+        .subscribe_sized("t1", "ns", "feed", 0, Some(2))
+        .await
+        .expect("subscribe");
+    let (mut receiver, guard) = subscription.into_parts();
+    receiver.end_on_loss();
+    publish_feed(&broker, &["a", "b", "c"]).await;
+
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("a"));
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("b"));
+    assert!(receiver.recv().await.is_none(), "ended at the drop");
+    assert!(receiver.loss_ended());
+    assert!(guard.drop_account().expect("subscribed").lost());
+}
+
+/// **Nothing published after the drop gets through, even when the queue
+/// has room again by then.** Delivering it would hide the hole below it.
+#[tokio::test]
+async fn an_in_memory_subscription_delivers_nothing_after_the_drop() {
+    let broker = in_memory_broker().await;
+    let subscription = broker
+        .subscribe_sized("t1", "ns", "feed", 0, Some(2))
+        .await
+        .expect("subscribe");
+    let (mut receiver, _guard) = subscription.into_parts();
+    receiver.end_on_loss();
+    publish_feed(&broker, &["a", "b", "c"]).await;
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("a"));
+    // There is room for this one now, but it comes after the lost "c".
+    publish_feed(&broker, &["d"]).await;
+
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("b"));
+    assert!(receiver.recv().await.is_none(), "\"d\" came after the drop");
+    assert!(receiver.loss_ended());
+}
+
+/// A subscription that did not ask to end on a loss keeps the old behavior,
+/// for a client that cannot be told: it carries on past the drop.
+#[tokio::test]
+async fn an_in_memory_subscription_carries_on_unless_it_ends_on_loss() {
+    let broker = in_memory_broker().await;
+    let subscription = broker
+        .subscribe_sized("t1", "ns", "feed", 0, Some(2))
+        .await
+        .expect("subscribe");
+    let (mut receiver, _guard) = subscription.into_parts();
+    publish_feed(&broker, &["a", "b", "c"]).await;
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("a"));
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("b"));
+    publish_feed(&broker, &["d"]).await;
+
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("d"));
+    assert!(!receiver.loss_ended());
+}
+
+/// A drop by the connection's writer, after the queue, ends the subscription
+/// too, waking a receiver that is waiting on an empty queue. Everything still
+/// queued came after the dropped frame, so none of it is delivered.
+#[tokio::test]
+async fn a_writer_drop_ends_an_in_memory_subscription() {
+    let broker = in_memory_broker().await;
+    let subscription = broker
+        .subscribe_sized("t1", "ns", "feed", 0, Some(4))
+        .await
+        .expect("subscribe");
+    let (mut receiver, guard) = subscription.into_parts();
+    receiver.end_on_loss();
+    publish_feed(&broker, &["a"]).await;
+    assert_eq!(next_payload(&mut receiver).await, Bytes::from("a"));
+    let waiting = tokio::spawn(async move { (receiver.recv().await.is_none(), receiver) });
+    tokio::task::yield_now().await;
+    let drops = guard.drop_account().expect("subscribed");
+    assert!(drops.ends_on_loss());
+    drops.dropped(None, 1);
+
+    let (ended, receiver) = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+        .await
+        .expect("woken by the drop")
+        .expect("join");
+    assert!(ended);
+    assert!(receiver.loss_ended());
+}

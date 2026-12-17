@@ -62,6 +62,7 @@ impl DeliveryEnvelope {
                 headers_bytes,
                 payloads: Arc::from(payloads),
                 base_offset,
+                ring_seq: None,
                 skipped_before,
                 skip_reason,
                 publisher,
@@ -76,6 +77,15 @@ impl DeliveryEnvelope {
         }
     }
 
+    /// Mark a batch of an in-memory stream with where its first record sits
+    /// in the replay ring. It never reaches the wire: it only tells a
+    /// subscriber which of its queued batches came before a drop.
+    pub(crate) fn at_ring_seq(mut self, seq: u64) -> Self {
+        let batch = Arc::get_mut(&mut self.inner).expect("marked before it is shared");
+        batch.ring_seq = Some(seq);
+        self
+    }
+
     /// The same records from `index` on, keeping their offsets, publisher,
     /// time and headers.
     pub(crate) fn skip_records(&self, index: usize) -> Self {
@@ -86,14 +96,18 @@ impl DeliveryEnvelope {
             .map(|headers| &headers[index..])
             .filter(|headers| headers.iter().any(Option::is_some))
             .map(Arc::from);
-        Self::published(
+        let skipped = Self::published(
             &self.inner.payloads[index..],
             self.inner.base_offset.map(|base| base + index as u64),
             (0, SkipReason::Removed),
             self.inner.publisher.clone(),
             self.inner.timestamp_micros,
             record_headers,
-        )
+        );
+        match self.inner.ring_seq {
+            Some(seq) => skipped.at_ring_seq(seq + index as u64),
+            None => skipped,
+        }
     }
 
     /// The first `count` records, keeping their offsets, publisher, time and
@@ -106,14 +120,18 @@ impl DeliveryEnvelope {
             .map(|headers| &headers[..count])
             .filter(|headers| headers.iter().any(Option::is_some))
             .map(Arc::from);
-        Self::published(
+        let taken = Self::published(
             &self.inner.payloads[..count],
             self.inner.base_offset,
             (self.inner.skipped_before, self.inner.skip_reason),
             self.inner.publisher.clone(),
             self.inner.timestamp_micros,
             record_headers,
-        )
+        );
+        match self.inner.ring_seq {
+            Some(seq) => taken.at_ring_seq(seq),
+            None => taken,
+        }
     }
 
     /// The batch's records, in publish order.
@@ -150,6 +168,13 @@ impl DeliveryEnvelope {
     /// Offset of the first payload, when this batch came from a durable stream.
     pub fn base_offset(&self) -> Option<u64> {
         self.inner.base_offset
+    }
+
+    /// Where the first record of an in-memory stream's batch sits in the
+    /// replay ring. `None` for a batch with offsets, and for a batch not
+    /// published through the ring.
+    pub(crate) fn ring_seq(&self) -> Option<u64> {
+        self.inner.ring_seq
     }
 
     /// How many offsets immediately below [`Self::base_offset`] hold no
@@ -314,6 +339,8 @@ struct DeliveryBatch {
     /// and lets them ride the shared encode-once frame: the offsets belong to
     /// the stream, not to any subscriber.
     base_offset: Option<u64>,
+    /// See [`DeliveryEnvelope::ring_seq`].
+    ring_seq: Option<u64>,
     /// See [`DeliveryEnvelope::skipped_before`]. Like the offsets, a property
     /// of the stream, so it rides the shared encoding too.
     skipped_before: u64,

@@ -17,7 +17,9 @@ use crate::serving::quic::handlers::subscribe::conn_counts::{
     connection_subscriber_register, connection_subscriber_unregister,
 };
 use crate::serving::quic::handlers::subscribe::egress::EgressBytes;
-use crate::serving::quic::handlers::subscribe::feeder::{encode_lagged, lagged_frame};
+use crate::serving::quic::handlers::subscribe::feeder::{
+    dropped_frame, encode_dropped, encode_lagged, lagged_frame,
+};
 use crate::serving::quic::handlers::subscribe::lane::{
     ConnectionCommand, LaneCommand, LaneDelivery, LaneRuntimeConfig, LaneSubscriber,
     WriterLaneManager,
@@ -393,7 +395,8 @@ pub(super) async fn run_connection_writer(
                             // after a shed was written, so `ended` would hide a
                             // hole and an older `lagged` would skip records.
                             // A move resumes at its own offset, so a lag
-                            // outranks it as in the feeder. Any other last
+                            // outranks it as in the feeder, and so does a
+                            // loss on an in-memory stream. Any other last
                             // frame (a revocation, a deletion) says why the
                             // subscription ended and is kept.
                             let kind = last.as_ref().map(last_frame_kind);
@@ -403,21 +406,27 @@ pub(super) async fn run_connection_writer(
                                     Some(
                                         LastKind::Ended
                                             | LastKind::Lagged
+                                            | LastKind::Dropped
                                             | LastKind::Moved
                                     )
                                 ) {
-                                drop_accounts
-                                    .get(&subscriber_id)
-                                    .and_then(|account| account.resume_from())
-                                    .and_then(|resume_from| {
-                                        // One lag, one count: the feeder
-                                        // counted its own lagged frame.
-                                        if kind == Some(LastKind::Lagged) {
+                                // One lag or loss, one count: the feeder
+                                // counted its own lagged or dropped frame.
+                                drop_accounts.get(&subscriber_id).and_then(|account| {
+                                    match account.resume_from() {
+                                        Some(resume_from) if kind == Some(LastKind::Lagged) => {
                                             encode_lagged(subscriber_id, resume_from)
-                                        } else {
+                                        }
+                                        Some(resume_from) => {
                                             lagged_frame(subscriber_id, resume_from)
                                         }
-                                    })
+                                        None if !account.lost() => None,
+                                        None if kind == Some(LastKind::Dropped) => {
+                                            encode_dropped(subscriber_id)
+                                        }
+                                        None => dropped_frame(subscriber_id),
+                                    }
+                                })
                             } else {
                                 last
                             };
@@ -477,8 +486,14 @@ pub(super) async fn run_connection_writer(
                                 if let Some(account) = drop_accounts.get(&subscriber_id) {
                                     account.dropped(base_offset, item_count as u64);
                                     // A subscription that does not end at a drop
-                                    // sees it as an offset jump and carries on.
-                                    if base_offset.is_some() && account.ends_subscription() {
+                                    // sees it as an offset jump, or on an
+                                    // in-memory stream not at all, and carries
+                                    // on.
+                                    let ends = match base_offset {
+                                        Some(_) => account.ends_subscription(),
+                                        None => account.ends_on_loss(),
+                                    };
+                                    if ends {
                                         shedding.insert(subscriber_id);
                                     }
                                 }
@@ -619,6 +634,7 @@ pub(super) async fn run_connection_writer(
 enum LastKind {
     Ended,
     Lagged,
+    Dropped,
     Moved,
     Other,
 }
@@ -628,6 +644,7 @@ fn last_frame_kind(frame: &Bytes) -> LastKind {
     match felix_wire::Frame::decode(frame.clone()).and_then(felix_wire::Message::decode) {
         Ok(felix_wire::Message::SubscriptionEnded { .. }) => LastKind::Ended,
         Ok(felix_wire::Message::SubscriptionLagged { .. }) => LastKind::Lagged,
+        Ok(felix_wire::Message::SubscriptionDropped { .. }) => LastKind::Dropped,
         Ok(felix_wire::Message::ShardMoved { .. }) => LastKind::Moved,
         _ => LastKind::Other,
     }
