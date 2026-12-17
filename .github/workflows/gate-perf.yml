@@ -228,6 +228,19 @@ jobs:
             . -> /tmp/felix-gate-target-baseline
             . -> /tmp/felix-gate-target-head
 
+      # #3899 only shows on a fast disk, so stop early on a slow one.
+      - name: Stop unless the disk is fast
+        run: |
+          set -euo pipefail
+          for i in 1 2; do
+            t0=$(date +%s%N)
+            dd if=/dev/zero of=/tmp/disk-speed bs=1M count=6144 conv=fdatasync status=none
+            ms=$((($(date +%s%N) - t0) / 1000000)); mb=$((6442450 / ms))
+            rm -f /tmp/disk-speed
+            echo "::notice::disk pass $i: $mb MB/s"
+          done
+          [ "$mb" -ge 400 ] || { echo "::error::slow disk: $mb MB/s"; exit 1; }
+
       - name: Add the baseline worktree
         env:
           BASELINE: ${{ inputs.baseline_ref }}
