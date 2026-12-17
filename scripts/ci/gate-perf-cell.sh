@@ -247,7 +247,7 @@ elif [ -n "${FANOUT_TOTAL:-}" ]; then
 else
   load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
   # Test for #3899 only: the same offered rate on both sides.
-  export FELIX_GATE_RATE=60000
+  export FELIX_GATE_RATE=100000
   [ "$side" != head ] || load+=(--rate "$FELIX_GATE_RATE")
   [ "$use_cluster" = true ] && load+=(--cluster)
   echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode)"
