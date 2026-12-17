@@ -294,6 +294,45 @@ mod sealed {
         );
     }
 
+    /// **Opened for headers, a sealed segment needs no key.** Frame headers
+    /// are in the clear, so a frame's index, generation and offsets read
+    /// without one, and a body read through that reader is refused as a
+    /// missing key rather than decoded as if it were plaintext.
+    #[test]
+    fn a_sealed_segment_opened_for_headers_reads_headers_but_no_body() {
+        let dir = tempdir().expect("dir");
+        let keys = keyring();
+        let (path, _, size) = write(dir.path(), &keys);
+        let scan = rescan(&path);
+
+        let reader = FrameReader::open_headers(&path, 0, "t").expect("open");
+        assert!(reader.header().seal.is_some());
+        for frame in frames() {
+            let header = reader
+                .header_at_index(&scan.index, frame.index, size)
+                .expect("header")
+                .expect("present");
+            assert_eq!(
+                (header.index, header.generation, header.base_offset),
+                (frame.index, frame.generation, frame.base_offset)
+            );
+        }
+        assert_eq!(
+            reader
+                .header_at_index(&scan.index, Index::new(5), size)
+                .expect("header"),
+            None
+        );
+        let err = match reader.frame_at_index(&scan.index, Index::new(1), size) {
+            Err(StorageError::Corruption(err)) => err,
+            other => panic!("read a body without a key: {other:?}"),
+        };
+        assert!(
+            matches!(err.kind, CorruptionKind::SegmentKey { .. }),
+            "{err}"
+        );
+    }
+
     /// **A reopened sealed segment takes no appends.** Bytes past its end
     /// may still be on the device, and Raft writes a cut index again, so a
     /// position it reused would seal two plaintexts under one nonce. The
