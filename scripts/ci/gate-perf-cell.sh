@@ -255,6 +255,14 @@ if [ -n "${CAPTURE_DIR:-}" ]; then
   # The metrics ports are in the table up.log prints: "broker-N <client addr> <metrics addr>".
   sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | awk '/^broker-[0-9]+ +[0-9.]+:[0-9]+ +[0-9.]+:[0-9]+/ {print $1, $3}' > "$work/capture/metrics-ports.txt"
   date +%s%3N > "$work/capture/loadgen-start-epoch-ms.txt"
+  # Test for #3899 only: the disks and the page cache every 100 ms.
+  (
+    while [ -d "$work/capture" ]; do
+      { echo "# t_ms=$(date +%s%3N)"; cat /proc/diskstats; grep -E '^(Dirty|Writeback|MemFree|Cached):' /proc/meminfo; grep -E '^(nr_dirtied|nr_written|nr_dirty_threshold|nr_dirty_background_threshold|balance_dirty_pages|pgpgout) ' /proc/vmstat; } >> "$work/capture/disk.txt"
+      sleep 0.1
+    done
+  ) &
+  disk_pid=$!
   (
     while true; do
       now=$(date +%s%3N)
@@ -278,6 +286,7 @@ if [ -n "$scraper_pid" ]; then
   while read -r node addr; do
     { echo "# t_ms=$(date +%s%3N) final"; curl -s --max-time 2 "http://$addr/metrics" | grep '^felix_' || true; } >> "$work/capture/metrics-$node.txt"
   done < "$work/capture/metrics-ports.txt"
+  kill "$disk_pid" 2>/dev/null || true
   kill "$scraper_pid" 2>/dev/null || true; wait "$scraper_pid" 2>/dev/null || true; scraper_pid=""
 fi
 
