@@ -7,11 +7,6 @@
 //! as its own task, so a slow fsync on one log never holds back another log's
 //! deadline. An entry with nothing to do costs a heap push and no task.
 //!
-//! Flush entries are aligned: their deadlines fall on one grid per runtime,
-//! so every log with a periodic flush due syncs at the same moment. Spread
-//! out, N logs' fdatasyncs each force a filesystem journal commit of their
-//! own; started together, the kernel can fold them into one.
-//!
 //! See `docs/durable-storage.md` ("Periodic timers") for the guarantees.
 
 use std::cmp::Reverse;
@@ -34,13 +29,6 @@ pub(super) trait Job: Send + Sync + 'static {
     /// The work for this tick, or `None` when there is nothing to do. Called
     /// on the driver, so it must not block.
     fn start(&self) -> Option<Work>;
-
-    /// Whether the entry is done for good. Only asked of entries put on with
-    /// [`detach_aligned`], which have no [`Registration`] to drop. Called on
-    /// the driver, so it must not block.
-    fn finished(&self) -> bool {
-        false
-    }
 }
 
 /// A log's place on its runtime's sweeper. Dropping it takes the log off.
@@ -61,19 +49,13 @@ impl Registration {
     /// from now. `None` outside a Tokio runtime.
     pub(super) fn register(interval: Duration, job: impl Job) -> Option<Self> {
         let sweeper = Sweeper::current()?;
-        let entry = Entry::new(interval, job, Placement::Free);
+        let entry = Arc::new(Entry {
+            interval,
+            job: Box::new(job),
+            state: Mutex::new(EntryState::default()),
+            settled: Notify::new(),
+        });
         sweeper.schedule(Instant::now() + interval, &entry);
-        Some(Self { entry })
-    }
-
-    /// Put `job` on the current runtime's sweeper with its deadlines on the
-    /// runtime's grid for `interval`, so it fires together with every other
-    /// aligned entry of that interval. The first deadline is the next grid
-    /// point, at most one interval away. `None` outside a Tokio runtime.
-    pub(super) fn register_aligned(interval: Duration, job: impl Job) -> Option<Self> {
-        let sweeper = Sweeper::current()?;
-        let entry = Entry::new(interval, job, Placement::Aligned);
-        sweeper.schedule(sweeper.grid_after(Instant::now(), interval), &entry);
         Some(Self { entry })
     }
 
@@ -93,18 +75,6 @@ impl Registration {
     }
 }
 
-/// [`Registration::register_aligned`] for a job that ends itself: the sweeper
-/// holds it until [`Job::finished`] says so. False outside a Tokio runtime.
-#[cfg_attr(not(feature = "raft"), allow(dead_code))]
-pub(super) fn detach_aligned(interval: Duration, job: impl Job) -> bool {
-    let Some(sweeper) = Sweeper::current() else {
-        return false;
-    };
-    let entry = Entry::new(interval, job, Placement::Detached);
-    sweeper.schedule(sweeper.grid_after(Instant::now(), interval), &entry);
-    true
-}
-
 impl Drop for Registration {
     fn drop(&mut self) {
         self.entry.state.lock().stopped = true;
@@ -114,38 +84,9 @@ impl Drop for Registration {
 struct Entry {
     interval: Duration,
     job: Box<dyn Job>,
-    placement: Placement,
     state: Mutex<EntryState>,
     /// Told when work in flight finishes, for [`Registration::stop`].
     settled: Notify,
-}
-
-impl Entry {
-    fn new(interval: Duration, job: impl Job, placement: Placement) -> Arc<Self> {
-        Arc::new(Self {
-            interval,
-            job: Box::new(job),
-            placement,
-            state: Mutex::new(EntryState::default()),
-            settled: Notify::new(),
-        })
-    }
-
-    fn aligned(&self) -> bool {
-        !matches!(self.placement, Placement::Free)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Placement {
-    /// One interval after the last deadline fired, held by a [`Registration`].
-    Free,
-    /// On the grid, held by a [`Registration`].
-    Aligned,
-    /// On the grid, held by the heap until [`Job::finished`]. Only Raft
-    /// frame logs use it.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
-    Detached,
 }
 
 #[derive(Default)]
@@ -157,12 +98,7 @@ struct EntryState {
 struct Due {
     at: Instant,
     seq: u64,
-    entry: Slot,
-}
-
-enum Slot {
-    Held(Weak<Entry>),
-    Owned(Arc<Entry>),
+    entry: Weak<Entry>,
 }
 
 impl PartialEq for Due {
@@ -185,9 +121,6 @@ impl Ord for Due {
 /// The deadline heap and its driver, one per runtime.
 struct Sweeper {
     runtime: tokio::runtime::Id,
-    /// Where every aligned entry's grid starts: its deadlines are this plus
-    /// whole intervals.
-    origin: Instant,
     heap: Mutex<BinaryHeap<Reverse<Due>>>,
     seq: AtomicU64,
     /// Told when an entry may now be due sooner than the driver is sleeping.
@@ -211,7 +144,6 @@ impl Sweeper {
         }
         let sweeper = Arc::new(Self {
             runtime,
-            origin: Instant::now(),
             heap: Mutex::new(BinaryHeap::new()),
             seq: AtomicU64::new(0),
             wake: Notify::new(),
@@ -225,26 +157,11 @@ impl Sweeper {
         Some(sweeper)
     }
 
-    /// The first point of `interval`'s grid strictly after `at`.
-    fn grid_after(&self, at: Instant, interval: Duration) -> Instant {
-        let step = interval.as_nanos();
-        if step == 0 {
-            return at;
-        }
-        let steps = at.saturating_duration_since(self.origin).as_nanos() / step + 1;
-        let offset = u64::try_from(steps * step).unwrap_or(u64::MAX);
-        self.origin + Duration::from_nanos(offset)
-    }
-
     fn schedule(&self, at: Instant, entry: &Arc<Entry>) {
-        let entry_slot = match entry.placement {
-            Placement::Detached => Slot::Owned(Arc::clone(entry)),
-            Placement::Free | Placement::Aligned => Slot::Held(Arc::downgrade(entry)),
-        };
         let due = Due {
             at,
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
-            entry: entry_slot,
+            entry: Arc::downgrade(entry),
         };
         let mut heap = self.heap.lock();
         let sooner = heap.peek().is_none_or(|Reverse(head)| at < head.at);
@@ -273,12 +190,8 @@ impl Sweeper {
                 heap.peek().map(|Reverse(head)| head.at)
             };
             for head in due.drain(..) {
-                let entry = match head.entry {
-                    Slot::Held(entry) => entry.upgrade(),
-                    Slot::Owned(entry) => Some(entry),
-                };
-                if let Some(entry) = entry {
-                    Arc::clone(this).fire(entry, head.at, now);
+                if let Some(entry) = head.entry.upgrade() {
+                    Arc::clone(this).fire(entry, now);
                 }
             }
             match next {
@@ -293,30 +206,12 @@ impl Sweeper {
         }
     }
 
-    /// Start `entry`'s work for `deadline`, which the driver saw pass at
-    /// `fired`. Never waits for the work: that is what keeps one slow log
-    /// off the others' deadlines.
-    fn fire(self: Arc<Self>, entry: Arc<Entry>, deadline: Instant, fired: Instant) {
-        // A panicking check counts as not finished: ending the entry would
-        // take the log off periodic sync for good.
-        let finished = matches!(entry.placement, Placement::Detached)
-            && match std::panic::catch_unwind(AssertUnwindSafe(|| entry.job.finished())) {
-                Ok(finished) => finished,
-                Err(panic) => {
-                    tracing::error!(
-                        reason = panic_reason(&*panic),
-                        interval_ms = entry.interval.as_millis() as u64,
-                        entry = ?Arc::as_ptr(&entry),
-                        "a periodic log job panicked in its finished check; keeping it scheduled"
-                    );
-                    false
-                }
-            };
+    /// Start `entry`'s work for the deadline that fired at `fired`. Never
+    /// waits for the work: that is what keeps one slow log off the others'
+    /// deadlines.
+    fn fire(self: Arc<Self>, entry: Arc<Entry>, fired: Instant) {
         {
             let mut state = entry.state.lock();
-            if finished {
-                state.stopped = true;
-            }
             if state.stopped {
                 return;
             }
@@ -324,17 +219,9 @@ impl Sweeper {
             // once its work is done.
             state.in_flight = true;
         }
-        // An aligned entry stays on the grid from its deadline, whatever the
-        // driver's lag. One that overran fires off the grid once, and the
-        // next grid point after that puts it back.
-        let next = if entry.aligned() {
-            self.grid_after(deadline, entry.interval)
-        } else {
-            fired + entry.interval
-        };
         let done = Done {
             sweeper: self,
-            next,
+            next: fired + entry.interval,
             entry,
         };
         // A panic in one log's `start` must not take down the driver, which
@@ -345,8 +232,13 @@ impl Sweeper {
             Ok(Some(work)) => work,
             Ok(None) => return,
             Err(panic) => {
+                let reason = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic");
                 tracing::error!(
-                    reason = panic_reason(&*panic),
+                    reason,
                     "a periodic log job panicked while starting; retrying next tick"
                 );
                 return;
@@ -359,14 +251,6 @@ impl Sweeper {
             work.await;
         });
     }
-}
-
-fn panic_reason(panic: &(dyn std::any::Any + Send)) -> &str {
-    panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic")
 }
 
 /// Marks its sweeper dead when the driver future is dropped, polled or not.
