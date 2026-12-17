@@ -3415,7 +3415,7 @@ own.
 A write can wait on a commit-only append that went out alone, held first or
 not. The answers from a follower reach openraft in send order, so a write sent
 while that append is still out has its answer, and so its commit, wait for the
-append's round trip. With a hold it is still common. When writes are spread over many shards, a shard's next write
+append's round trip. A hold rarely prevents this. When writes are spread over many shards, a shard's next write
 rarely comes within the hold, so this is the usual case: in a one-box run of
 RF 3 `Quorum` on `periodic` with a 1 ms hold, one publisher spread over 6 shards, all but a
 handful of a broker's 5,500 held appends in 5 s went out alone. A held
