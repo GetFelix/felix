@@ -28,7 +28,11 @@ pub const TAG_LEN: usize = 16;
 
 const SEGMENT_LABEL: &[u8] = b"felix segment key v1";
 const FILE_LABEL: &[u8] = b"felix file key v1";
-const FILE_HEADER_LEN: usize = 4 + NONCE_LEN;
+/// `"FXSF"`: the first bytes of a sealed whole file.
+const FILE_MAGIC: [u8; 4] = *b"FXSF";
+const FILE_FORMAT: u16 = 1;
+/// magic(4) format(2) data_key_id(4) nonce(12).
+const FILE_HEADER_LEN: usize = 4 + 2 + 4 + NONCE_LEN;
 
 /// A segment header's random salt.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,10 +139,12 @@ impl fmt::Debug for SegmentKey {
 /// Seals a file that is replaced whole, such as `keys.idx`, `head` or
 /// `producers`, under the keyring's newest key.
 ///
-/// Sealed layout: the data key's id (u32 big-endian), a random 12-byte
-/// nonce, the ciphertext and its tag. The associated data is the file's name
-/// and the keyring's id, so a sealed file renamed or moved to another
-/// keyring does not open.
+/// Sealed layout: the magic `"FXSF"`, the format (u16, 1), the data key's
+/// id (u32), a random 12-byte nonce, then the ciphertext and its tag, all
+/// big-endian. The associated data is that header, the keyring's id and the
+/// file's name, so a sealed file renamed or moved to another keyring does
+/// not open. Each file has its own key, derived from the data key over the
+/// keyring id, the data key's id and the file's name.
 pub struct FileSeal;
 
 impl FileSeal {
@@ -149,17 +155,27 @@ impl FileSeal {
         aws_lc_rs::rand::fill(&mut nonce).map_err(|_| KeyError::Random)?;
         let key = file_key(keyring.id(), key_id, data_key, name);
         let mut out = Vec::with_capacity(FILE_HEADER_LEN + plaintext.len() + TAG_LEN);
+        out.extend_from_slice(&FILE_MAGIC);
+        out.extend_from_slice(&FILE_FORMAT.to_be_bytes());
         out.extend_from_slice(&key_id.to_be_bytes());
         out.extend_from_slice(&nonce);
-        let mut body = plaintext.to_vec();
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(&file_aad(keyring.id(), name)),
-            &mut body,
-        )
-        .map_err(|_| KeyError::Crypto("file seal"))?;
-        out.extend_from_slice(&body);
+        let aad = file_aad(&out, keyring.id(), name);
+        out.extend_from_slice(plaintext);
+        let tag = key
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&aad),
+                &mut out[FILE_HEADER_LEN..],
+            )
+            .map_err(|_| KeyError::Crypto("file seal"))?;
+        out.extend_from_slice(tag.as_ref());
         Ok(out)
+    }
+
+    /// Whether `bytes` begin as a sealed file does. A file without the magic
+    /// was written in the clear.
+    pub fn is_sealed(bytes: &[u8]) -> bool {
+        bytes.starts_with(&FILE_MAGIC)
     }
 
     /// The plaintext of `sealed`, stored as the file `name`.
@@ -168,24 +184,41 @@ impl FileSeal {
         if sealed.len() < FILE_HEADER_LEN + TAG_LEN {
             return Err(damaged("sealed file shorter than its header and tag"));
         }
-        let key_id = u32::from_be_bytes(sealed[..4].try_into().expect("four bytes"));
-        let nonce: [u8; NONCE_LEN] = sealed[4..FILE_HEADER_LEN].try_into().expect("twelve bytes");
-        let data_key = keyring
-            .get(key_id)
-            .ok_or_else(|| damaged("sealed file names a data key the keyring lacks"))?;
+        if !Self::is_sealed(sealed) {
+            return Err(damaged("sealed file without its magic"));
+        }
+        if sealed[4..6] != FILE_FORMAT.to_be_bytes() {
+            return Err(damaged("sealed file of an unknown format"));
+        }
+        let key_id = Self::key_id(sealed).expect("checked length");
+        let nonce: [u8; NONCE_LEN] = sealed[10..FILE_HEADER_LEN]
+            .try_into()
+            .expect("twelve bytes");
+        let data_key = keyring.get(key_id).ok_or_else(|| {
+            Corruption::new(CorruptionKind::SegmentKey {
+                key_id,
+                detail: "a sealed file names a data key the keyring lacks",
+            })
+        })?;
         let key = file_key(keyring.id(), key_id, data_key, name);
+        let aad = file_aad(&sealed[..FILE_HEADER_LEN], keyring.id(), name);
         let mut body = sealed[FILE_HEADER_LEN..].to_vec();
         let len = body.len();
         let plain_len = key
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(&file_aad(keyring.id(), name)),
+                Aad::from(&aad),
                 &mut body,
             )
             .map_err(|_| Corruption::new(CorruptionKind::BodyAuthentication { len }))?
             .len();
         body.truncate(plain_len);
         Ok(body)
+    }
+
+    /// The data key a sealed file names, when it is long enough to name one.
+    pub fn key_id(sealed: &[u8]) -> Option<DataKeyId> {
+        Some(u32::from_be_bytes(sealed.get(6..10)?.try_into().ok()?))
     }
 }
 
@@ -204,8 +237,9 @@ fn file_key(
     expand(data_key, &[], &info)
 }
 
-fn file_aad(keyring: KeyringId, name: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(16 + name.len());
+fn file_aad(header: &[u8], keyring: KeyringId, name: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(header.len() + 16 + name.len());
+    aad.extend_from_slice(header);
     aad.extend_from_slice(keyring.as_bytes());
     aad.extend_from_slice(name.as_bytes());
     aad

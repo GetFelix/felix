@@ -11,11 +11,14 @@ use super::{
     CarriedFrom, ForgottenProducers, ProducerState, SavedForgotten, load_forgotten, marked_digest,
     store_forgotten,
 };
+use crate::encryption::SegmentKeys;
 use crate::log::{AppendRecord, LogRecord, Offset, ProducerBatch, RecordMark};
 use crate::segment::frame::packed_payloads;
 
 pub(crate) struct FrameProducers {
     dir: PathBuf,
+    /// The keyring the forgotten file is sealed under, if the log has one.
+    keys: Option<SegmentKeys>,
     state: ProducerState,
     /// What the forgotten file holds.
     saved: SavedForgotten,
@@ -27,11 +30,12 @@ impl FrameProducers {
     /// in order from `base`, and none once past the end.
     pub(crate) fn rebuild(
         dir: &Path,
+        keys: Option<SegmentKeys>,
         base: Offset,
         tail: Offset,
         mut read: impl FnMut() -> crate::Result<Vec<LogRecord>>,
     ) -> crate::Result<Self> {
-        let saved = load_forgotten(dir)?;
+        let saved = load_forgotten(dir, keys.as_ref().map(|keys| &*keys.0))?;
         let mut state = ProducerState {
             raft: true,
             ..ProducerState::default()
@@ -51,6 +55,7 @@ impl FrameProducers {
         state.settle(tail);
         Ok(Self {
             dir: dir.to_path_buf(),
+            keys,
             state,
             saved,
         })
@@ -179,7 +184,7 @@ impl FrameProducers {
 
     fn save(&mut self, current: SavedForgotten) -> crate::Result<()> {
         if self.saved != current {
-            store_forgotten(&self.dir, &current)?;
+            store_forgotten(&self.dir, self.keys.as_ref().map(|keys| &*keys.0), &current)?;
             self.saved = current;
         }
         Ok(())

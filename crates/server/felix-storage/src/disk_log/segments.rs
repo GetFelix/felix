@@ -72,6 +72,11 @@ impl Drop for SegmentSet {
 }
 
 impl SegmentSet {
+    /// The keyring this log seals under, if it has one.
+    pub(super) fn keyring(&self) -> Option<&crate::encryption::OpenKeyring> {
+        self.config.keyring()
+    }
+
     /// Take ownership of an already recovered set of segments.
     pub(super) fn new(
         dir: PathBuf,

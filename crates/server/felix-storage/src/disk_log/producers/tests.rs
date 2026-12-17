@@ -531,7 +531,7 @@ fn a_snapshot_that_holds_a_cut_is_refused() {
     for bytes in cut {
         assert_eq!(decode(&bytes).map(|_| ()), Err(StateRefused::HoldsCut));
         crate::fs::write(path_in(dir.path()), &bytes).expect("write");
-        let err = load(dir.path()).expect_err("refused");
+        let err = load(dir.path(), None).expect_err("refused");
         assert!(err.to_string().contains("cut by a leader change"), "{err}");
     }
     assert_eq!(
@@ -573,7 +573,7 @@ fn a_forgotten_file_or_carried_data_that_holds_a_cut_is_refused() {
     ] {
         assert_eq!(decode_saved(&bytes), Err(StateRefused::HoldsCut));
         crate::fs::write(dir.path().join(forgotten_file_name()), &bytes).expect("write");
-        let err = load_forgotten(dir.path()).expect_err("refused");
+        let err = load_forgotten(dir.path(), None).expect_err("refused");
         assert!(err.to_string().contains("cut by a leader change"), "{err}");
     }
 
@@ -595,4 +595,71 @@ fn a_forgotten_file_or_carried_data_that_holds_a_cut_is_refused() {
             Err(StateRefused::HoldsCut)
         );
     }
+}
+
+fn keyring() -> OpenKeyring {
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+        .expect("keyring")
+        .1
+}
+
+#[test]
+fn the_snapshot_is_sealed_under_a_keyring_and_rebuilt_when_it_does_not_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    let keys = keyring();
+    let mut state = ProducerState::default();
+    batch(&mut state, 5, 0, 0, 2);
+    store(dir.path(), Some(&keys), &state, 2).expect("store");
+    let bytes = std::fs::read(dir.path().join(snapshot_file_name())).expect("read");
+    assert!(crate::encryption::FileSeal::is_sealed(&bytes));
+
+    let (loaded, as_of) = load(dir.path(), Some(&keys))
+        .expect("load")
+        .expect("present");
+    assert_eq!(as_of, 2);
+    assert_eq!(loaded.classify(5, 0), state.classify(5, 0));
+    // Derived from the log, so one that does not open is simply absent.
+    assert!(load(dir.path(), None).expect("load").is_none());
+    assert!(load(dir.path(), Some(&keyring())).expect("load").is_none());
+}
+
+#[test]
+fn a_clear_snapshot_still_loads_under_a_keyring() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut state = ProducerState::default();
+    batch(&mut state, 5, 0, 0, 2);
+    store(dir.path(), None, &state, 2).expect("store");
+    assert!(load(dir.path(), Some(&keyring())).expect("load").is_some());
+}
+
+#[test]
+fn the_forgotten_file_is_sealed_and_refused_without_its_keyring() {
+    let dir = tempfile::tempdir().expect("dir");
+    let keys = keyring();
+    let mut state = ProducerState::of_raft_log();
+    batch(&mut state, 5, 0, 0, 1);
+    state.prune(1);
+    let saved = state.saved();
+    store_forgotten(dir.path(), Some(&keys), &saved).expect("store");
+    let bytes = std::fs::read(dir.path().join(forgotten_file_name())).expect("read");
+    assert!(crate::encryption::FileSeal::is_sealed(&bytes));
+    assert_eq!(
+        load_forgotten(dir.path(), Some(&keys)).expect("load"),
+        saved
+    );
+
+    // It is the only record of what a purge took, so one that does not open
+    // is damage, not absence.
+    for other in [None, Some(keyring())] {
+        let err = load_forgotten(dir.path(), other.as_ref()).expect_err("refused");
+        assert!(matches!(err, crate::StorageError::Corruption(_)), "{err}");
+    }
+
+    // One written before the keyring still loads under it.
+    store_forgotten(dir.path(), None, &saved).expect("store");
+    assert_eq!(
+        load_forgotten(dir.path(), Some(&keys)).expect("load"),
+        saved
+    );
 }

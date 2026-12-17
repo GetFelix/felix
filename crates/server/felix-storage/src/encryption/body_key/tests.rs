@@ -124,9 +124,11 @@ fn fresh_salts_differ() {
 fn a_sealed_file_opens_under_its_name() {
     let keys = keyring();
     let sealed = FileSeal::seal(&keys, "keys.idx", b"index bytes").unwrap();
+    assert!(FileSeal::is_sealed(&sealed));
+    assert_eq!(&sealed[..6], b"FXSF\0\x01");
     assert_eq!(
-        &sealed[..4],
-        &2u32.to_be_bytes(),
+        FileSeal::key_id(&sealed),
+        Some(2),
         "sealed under the newest key"
     );
     assert_eq!(
@@ -171,9 +173,13 @@ fn a_sealed_file_opens_after_the_keyring_rotates() {
         .add_key(&mut keys, SCOPE, tenant.public_key(), 1)
         .unwrap();
     assert_eq!(FileSeal::open(&keys, "head", &sealed).unwrap(), b"floor");
-    // Once its key is gone, it is damage.
+    // Once its key is gone it does not open, as a segment naming that key
+    // would not.
     let mut keys = keyring.open(SCOPE, &tenant).unwrap();
     keyring.remove_key(&mut keys, 1).unwrap();
     let err = FileSeal::open(&keys, "head", &sealed).unwrap_err();
-    assert!(matches!(err.kind, CorruptionKind::Keyring { .. }), "{err}");
+    assert!(
+        matches!(err.kind, CorruptionKind::SegmentKey { key_id: 1, .. }),
+        "{err}"
+    );
 }

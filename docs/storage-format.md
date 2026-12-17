@@ -2608,6 +2608,9 @@ a Raft log buries every producer whose batches are all below the new base,
 unless a snapshot at that base was installed: then the snapshot's tombstones
 speak for those records. An unreadable file fails the open: the log cannot say what it held.
 
+Under a keyring, both `producers` and `producers.forgotten` are written as
+[sealed state files](#sealed-state-files).
+
 A member installed from a snapshot takes in the tombstones the snapshot
 carries. A member caught up by copying segments knows only what the records
 it was sent say.
@@ -2645,7 +2648,8 @@ damaged file is rebuilt by reading every segment that way, and the open saves a 
 durably, before anything is written past the cut.
 
 Like the producer snapshot it is written through a temporary and a rename but
-not flushed: one lost to a crash costs a longer open.
+not flushed: one lost to a crash costs a longer open. Under a keyring it is
+written as a [sealed state file](#sealed-state-files).
 
 ## `keys.idx`: a cache's key index
 
@@ -2700,7 +2704,8 @@ dropping the cache's index after replication cut its log. It is written to
 the log is flushed first, so the records it covers are on the device before it
 is. A temporary left by a crash is never read and is overwritten by the next
 pass. Unlike the producer snapshot it is flushed: losing it costs a replay of
-the whole log, which is what it exists to avoid.
+the whole log, which is what it exists to avoid. Under a keyring it is
+written as a [sealed state file](#sealed-state-files).
 
 It shortens an open, not memory: the index is still held whole in memory.
 
@@ -2786,6 +2791,41 @@ decode, or that names another tenant key than the shard's, is refused and
 never rebuilt, since the segments cannot be read without it. The
 code is in
 [`encryption/keyring.rs`](../crates/server/felix-storage/src/encryption/keyring.rs).
+
+## Sealed state files
+
+Under a keyring, the files a shard replaces whole (`head`, `producers`,
+`producers.forgotten` and `keys.idx`) are written sealed: the file's
+plaintext layout, as each section above gives it, is encrypted whole as one
+AES-256-GCM message.
+
+```text
+ 0   4  magic        u32  "FXSF"
+ 4   2  format       u16  1
+ 6   4  data_key_id  u32  the keyring entry the file's key derives from
+10  12  nonce             random
+22   …  ciphertext        the plaintext file, encrypted
+ …  16  tag
+```
+
+The key is `HKDF-Expand(DEK, "felix file key v1" ‖ keyring id ‖
+data_key_id ‖ name)`, with `name` the file's name (`keys.idx`, not
+`keys.idx.tmp`). The associated data is bytes `0..22`, then the keyring id,
+then the name, so a sealed file renamed to another state file, or copied
+under another keyring, does not open. A new file always uses the newest data
+key and a fresh nonce.
+
+A reader tells a sealed file from a plaintext one by the magic. A plaintext
+file, written before the shard had a keyring, is read as it always was and
+sealed the next time it is written. A sealed file that does not open, or
+that is read without a keyring, counts as unreadable: `head`, `producers` and
+`keys.idx` are derived, so they are rebuilt from the log; `producers.forgotten`
+is not, so the open fails with `SegmentKey` or an authentication failure,
+as a sealed segment would. `keys.idx` is written by streaming without a
+keyring; under one, the whole index is built in memory before it is sealed.
+The code is in
+[`encryption/body_key.rs`](../crates/server/felix-storage/src/encryption/body_key.rs)
+and [`encryption.rs`](../crates/server/felix-storage/src/encryption.rs).
 
 ## `storage-id`: the data directory's identity
 

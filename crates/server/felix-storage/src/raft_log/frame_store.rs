@@ -2438,21 +2438,27 @@ fn now_micros() -> u64 {
 fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> {
     let mut trims = Vec::new();
     let mut from = log.oldest_index();
-    let producers = FrameProducers::rebuild(dir, log.oldest_offset(), log.next_offset(), || {
-        let frames = held_frames(log, from)?;
-        if let Some(last) = frames.last() {
-            from = last.index.next();
-        }
-        for frame in frames
-            .iter()
-            .filter(|frame| matches!(frame.kind, FrameKind::Trim { .. }))
-        {
-            let index = frame.index;
-            let record = record_from_frame(frame.clone()).map_err(StorageError::Io)?;
-            trims.push((index, record));
-        }
-        records_of(frames)
-    })?;
+    let producers = FrameProducers::rebuild(
+        dir,
+        log.keys().cloned(),
+        log.oldest_offset(),
+        log.next_offset(),
+        || {
+            let frames = held_frames(log, from)?;
+            if let Some(last) = frames.last() {
+                from = last.index.next();
+            }
+            for frame in frames
+                .iter()
+                .filter(|frame| matches!(frame.kind, FrameKind::Trim { .. }))
+            {
+                let index = frame.index;
+                let record = record_from_frame(frame.clone()).map_err(StorageError::Io)?;
+                trims.push((index, record));
+            }
+            records_of(frames)
+        },
+    )?;
     Ok((producers, FrameHead::rebuild(dir, &trims)?))
 }
 
@@ -2468,13 +2474,19 @@ fn first_index_at(log: &FrameLog, offset: Offset) -> Result<Index> {
 /// The producer table of `log`, read from every record it holds.
 fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
     let mut from = log.oldest_index();
-    FrameProducers::rebuild(dir, log.oldest_offset(), log.next_offset(), || {
-        let frames = held_frames(log, from)?;
-        if let Some(last) = frames.last() {
-            from = last.index.next();
-        }
-        records_of(frames)
-    })
+    FrameProducers::rebuild(
+        dir,
+        log.keys().cloned(),
+        log.oldest_offset(),
+        log.next_offset(),
+        || {
+            let frames = held_frames(log, from)?;
+            if let Some(last) = frames.last() {
+                from = last.index.next();
+            }
+            records_of(frames)
+        },
+    )
 }
 
 /// Every record `frames` hold, in order.
