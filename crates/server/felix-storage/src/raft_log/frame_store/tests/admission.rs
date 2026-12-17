@@ -125,7 +125,7 @@ async fn a_lone_voter_is_not_paced() {
     let store = open_behind(dir.path());
     put(&store, 0, 50).await;
     store.set_admission_for_tests(1.0, 1);
-    assert!(store.paced(), "the log is not behind");
+    assert!(store.admission_due(), "the log is not behind");
     tokio::time::timeout(
         Duration::from_secs(5),
         store.admit(1 << 20, tokio::time::Instant::now(), false),
@@ -211,9 +211,9 @@ async fn a_backlog_a_fast_disk_clears_at_once_is_not_paced() {
     put_big(&store, 1).await;
     falls_behind(&store, 5).await;
     store.set_admission_for_tests(1e9, 0);
-    assert!(!store.paced(), "2 MiB at 1 GB/s was paced");
+    assert!(!store.admission_due(), "2 MiB at 1 GB/s was paced");
     store.set_admission_for_tests(1e6, 0);
-    assert!(store.paced(), "2 MiB at 1 MB/s was not paced");
+    assert!(store.admission_due(), "2 MiB at 1 MB/s was not paced");
     store.close().await.expect("close");
 }
 
@@ -231,13 +231,16 @@ async fn a_log_whose_syncs_keep_up_is_not_paced() {
     put_big(&store, 5).await;
     store.set_admission_for_tests(1e6, 0);
     assert!(
-        !store.paced(),
+        !store.admission_due(),
         "paced after a sync that finished with nothing new written"
     );
 
     falls_behind(&store, 9).await;
     store.set_admission_for_tests(1e6, 0);
-    assert!(store.paced(), "a sync outrun by its writes left pacing off");
+    assert!(
+        store.admission_due(),
+        "a sync outrun by its writes left pacing off"
+    );
     store.close().await.expect("close");
 }
 
@@ -257,4 +260,115 @@ async fn falls_behind(store: &FrameStore, at: u64) {
     put_big(store, at + 4).await;
     store.release_fsyncs();
     sync.await.expect("join").expect("sync");
+}
+
+/// Whether an admission of a lone voter's write ends while `store`'s fsyncs
+/// are held.
+async fn admitted_while_held(store: &FrameStore) -> bool {
+    let admit = store.admit(WRITE, tokio::time::Instant::now(), false);
+    tokio::time::timeout(Duration::from_millis(300), admit)
+        .await
+        .is_ok()
+}
+
+/// **With the limit unsynced, a write waits until all written by then is
+/// synced** (#3887), for a lone voter too. The sync already running covers
+/// only part of it, so its end does not let the write go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_over_the_unsynced_limit_waits_for_what_was_written() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind_unsealed(dir.path());
+    store.set_unsynced_limit_for_tests(3 << 20);
+    put_big(&store, 0).await;
+    store.hold_fsyncs();
+    let first = {
+        let store = store.clone();
+        tokio::spawn(async move { store.sync().await })
+    };
+    assert!(
+        until(|| store.fsyncs_started() > 0).await,
+        "the sync never reached its fsync"
+    );
+    put_big(&store, 4).await;
+    let began = store.fsyncs_started();
+    let held = !admitted_while_held(&store).await;
+
+    let admitting = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store
+                .admit(WRITE, tokio::time::Instant::now() + BOUND, false)
+                .await;
+            store.inner.durable.covers(Index::new(8))
+        })
+    };
+    // Before any assert: a parked fsync would hang the runtime's shutdown.
+    store.release_fsyncs();
+    assert!(held, "the write was not held");
+    first.await.expect("join").expect("sync");
+    let covered = tokio::time::timeout(BOUND, admitting)
+        .await
+        .expect("held after the log was synced")
+        .expect("join");
+    assert!(covered, "the write went before the second sync landed");
+    assert!(store.fsyncs_started() > began, "no second sync ran");
+    store.close().await.expect("close");
+}
+
+/// **Half the limit unsynced starts a flush and holds nothing**, so a disk
+/// that keeps up never reaches the limit between periodic syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_the_unsynced_limit_flushes_early() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind_unsealed(dir.path());
+    store.set_unsynced_limit_for_tests(4 << 20);
+    put(&store, 0, 1).await;
+    assert!(!store.admission_due(), "one small write was due a flush");
+    put_big(&store, 1).await;
+    assert!(store.admission_due(), "no flush was due at half the limit");
+    assert!(admitted_while_held(&store).await, "held at half the limit");
+    assert!(
+        until(|| store.inner.durable.covers(Index::new(5))).await,
+        "nothing flushed the log"
+    );
+    store.close().await.expect("close");
+}
+
+/// **An early flush that finds its writes synced lets the next one be asked
+/// for.** It runs no sync of its own, so no sync is there to allow it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_early_flush_with_nothing_to_do_allows_the_next() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind_unsealed(dir.path());
+    put(&store, 0, 1).await;
+    store.sync().await.expect("sync");
+    let syncs = store.syncs();
+    assert!(
+        store.inner.pacing.ask_flush(),
+        "a flush was already asked for"
+    );
+    store.request_flush();
+    assert!(
+        until(|| store.inner.pacing.ask_flush()).await,
+        "the flush that had nothing to do blocks the next"
+    );
+    assert_eq!(store.syncs(), syncs, "the flush ran a sync");
+    store.close().await.expect("close");
+}
+
+/// **A cut that leaves nothing unsynced leaves nothing to wait for.** The
+/// bytes it dropped still count as unsynced, and no sync is owed for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_after_a_cut_is_not_held_for_what_it_dropped() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind_unsealed(dir.path());
+    store.set_unsynced_limit_for_tests(1 << 20);
+    put(&store, 0, 1).await;
+    store.sync().await.expect("sync");
+    put_big(&store, 1).await;
+    RaftStore::truncate(&store, Index::new(1))
+        .await
+        .expect("truncate");
+    assert!(admitted_while_held(&store).await, "held for dropped bytes");
+    store.close().await.expect("close");
 }

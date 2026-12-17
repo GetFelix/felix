@@ -88,8 +88,8 @@ pub const RAFT_LOG_SEAL_CEILING_TOTAL: &str = "felix_storage_raft_log_seal_ceili
 /// Raft log appends that wrote on past the ceiling with the seal still
 /// pending, one per seal.
 pub const RAFT_LOG_CEILING_PASSED_TOTAL: &str = "felix_storage_raft_log_ceiling_passed_total";
-/// How long a Raft leader held a write back before proposing it, for an
-/// overdue seal or while its log was ahead of the disk.
+/// How long a Raft leader held a write back before proposing it, while its
+/// log was ahead of the disk or for an overdue seal.
 pub const RAFT_LOG_ADMIT_WAIT_SECONDS: &str = "felix_storage_raft_log_admit_wait_seconds";
 /// Raft log segment rolls that found no spare segment ready and created the
 /// file under the log's lock.
