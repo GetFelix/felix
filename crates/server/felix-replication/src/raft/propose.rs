@@ -990,7 +990,7 @@ pub(crate) async fn run(
             // sending heartbeats. Followers append what they are sent.
             if log.store.paced()
                 && until_stopped(
-                    log.store.admit(bytes as u64, queued, replicated(&raft)),
+                    Box::pin(log.store.admit(bytes as u64, queued, replicated(&raft))),
                     &stop,
                 )
                 .await
