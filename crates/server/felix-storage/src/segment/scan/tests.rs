@@ -667,3 +667,33 @@ fn a_small_segment_scanned_after_a_large_one_sees_only_its_own_bytes() {
     assert_eq!(outcome.valid_bytes, spans[1].0);
     assert!(outcome.torn_tail.is_some());
 }
+
+/// A sealed record segment is refused for want of a key, not taken for a
+/// torn or damaged one: no record log opens with a keyring yet, and a scan
+/// that called it damage could cut it.
+#[test]
+fn a_sealed_segment_is_refused_for_want_of_its_key() {
+    use crate::encryption::{SALT_LEN, SegmentSalt};
+    use crate::segment::frame::SegmentSeal;
+
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("a.log");
+    let seal = SegmentSeal {
+        key_id: 1,
+        salt: SegmentSalt::from_bytes([7; SALT_LEN]),
+    };
+    std::fs::write(&path, SegmentHeader::sealed(0, 5, seal).encode()).expect("write");
+
+    let key_refusal = |err: StorageError| {
+        let StorageError::Corruption(detail) = err else {
+            panic!("expected corruption, got {err}");
+        };
+        assert!(
+            matches!(detail.kind, CorruptionKind::SegmentKey { key_id: 1, .. }),
+            "{detail}"
+        );
+        assert_eq!(detail.site.segment, Some(0));
+    };
+    key_refusal(scan(&path).expect_err("sealed"));
+    key_refusal(read_segment_header(&path, 0, "t/ns/s/0").expect_err("sealed"));
+}

@@ -45,7 +45,7 @@ fn a_corruption_in_a_shard_names_only_the_shard() {
 /// distinct from a version that was never valid.
 #[test]
 fn a_newer_segment_version_says_a_newer_build_wrote_it() {
-    let newer = crate::segment::format::FORMAT_VERSION + 1;
+    let newer = crate::segment::frame::SEALED_FORMAT_VERSION + 1;
     let message = CorruptionKind::SegmentVersion { found: newer }.to_string();
     assert!(message.contains("written by a newer build"), "{message}");
     assert!(message.contains("refuses to open the log"), "{message}");

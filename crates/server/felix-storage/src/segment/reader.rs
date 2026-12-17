@@ -9,7 +9,7 @@ use crate::io::read_at;
 use crate::log::{LogRecord, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::format::{
-    RECORD_HEADER_LEN, RecordHeader, RecordKind, SEGMENT_HEADER_LEN, SegmentHeader,
+    RECORD_HEADER_LEN, RecordHeader, RecordKind, SEALED_SEGMENT_HEADER_LEN, SegmentHeader,
     decode_record_after,
 };
 use crate::segment::index::SparseIndex;
@@ -234,11 +234,13 @@ impl SegmentReader {
     #[cold]
     #[inline(never)]
     fn read_header(&self, shard_label: &str) -> Result<()> {
-        let mut buf = [0u8; SEGMENT_HEADER_LEN as usize];
+        let mut buf = [0u8; SEALED_SEGMENT_HEADER_LEN as usize];
         let read = read_at(&self.file, &mut buf, 0)?;
-        SegmentHeader::decode(&buf[..read]).map_err(|err: Corruption| {
-            StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(0))
-        })?;
+        SegmentHeader::decode(&buf[..read])
+            .and_then(|header| header.segment_key(None))
+            .map_err(|err: Corruption| {
+                StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(0))
+            })?;
         let _ = self.header_checked.set(());
         Ok(())
     }

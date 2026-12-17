@@ -207,7 +207,7 @@ file:
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
-| 4 | 2 | `version` | `9`. Any other version is refused at open (`SegmentVersion`): an older layout would be misread or cut off as a torn tail |
+| 4 | 2 | `version` | `9`, or `10` for a [sealed segment](#sealed-segment-header-52-bytes). Any other version is refused at open (`SegmentVersion`): an older layout would be misread or cut off as a torn tail |
 | 6 | 2 | `flags` | `0`; any other value is rejected |
 | 8 | 8 | `base_offset` | logical offset of this segment's first record |
 | 16 | 8 | `created_at_micros` | wall clock at creation, informational |
@@ -216,6 +216,35 @@ file:
 
 The header is written once and fsynced before any record claims to live in the
 segment, so damage here is never a torn write. It is always an error.
+
+### Sealed segment header (52 bytes)
+
+A sealed record segment holds the same records with their bodies encrypted
+(see [Sealed records](#sealed-records)). It is version 10 with flag bit 3
+(`SEALED_FLAG`) set, so a build that reads only version 9 refuses it as
+`SegmentVersion` before it reads anything else. Plaintext segments stay
+version 9, byte for byte. The design is in
+[`encryption-at-rest-design.md`](encryption-at-rest-design.md).
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
+| 4 | 2 | `version` | `10` |
+| 6 | 2 | `flags` | `8` (`SEALED_FLAG`); any other value is rejected |
+| 8 | 8 | `base_offset` | as in version 9 |
+| 16 | 8 | `created_at_micros` | as in version 9 |
+| 24 | 4 | `data_key_id` | the [`keyring`](#keyring-a-shards-wrapped-data-keys) entry the segment's key derives from |
+| 28 | 2 | `suite` | `1`: AES-256-GCM under a key derived with HKDF-SHA-384; any other value is `SealSuite` |
+| 30 | 2 | `reserved` | `0`; any other value is `SealSuite` |
+| 32 | 16 | `salt` | random, one per segment |
+| 48 | 4 | `header_crc` | CRC-32 (IEEE) over bytes `0..48` |
+
+Version 9 with `SEALED_FLAG`, or version 10 without it, is `SegmentFlags`.
+A reader reads the version first and then the whole header the version
+names. The first record starts at byte 52.
+
+No record log writes sealed segments yet. A scan or read of one refuses it
+at its header as `SegmentKey`, never as damage, so recovery cuts nothing.
 
 ### Record
 
@@ -252,6 +281,30 @@ proportional to record *count* rather than to bytes decoded.
 The checksum covers the header prefix as well as the payload, so a corrupted
 offset, timestamp or generation is caught by the same check as a corrupted
 payload.
+
+### Sealed records
+
+In a sealed segment every record keeps its plaintext header and tag, and
+its body (key and headers, payload and publisher, as above) is replaced by
+the body's AES-256-GCM ciphertext followed by the 16-byte tag. `payload_len`
+counts the tag, so a sealed record is 16 bytes longer than the same record
+in a plaintext segment, and the 64 MiB limit applies to the sealed length.
+Scans read producer marks and trim floors from the clear tag, so they need
+no key.
+
+- The key is `HKDF-SHA-384(DEK, salt = segment salt, info = "felix segment
+  key v1" ‖ keyring id ‖ data_key_id ‖ base_offset)`, all integers big
+  endian, where `DEK` is the keyring entry the segment header names.
+- The nonce is the record's byte position in the segment, as for
+  [sealed frames](#sealed-frames), with the same rule that a cut segment is
+  never appended to again.
+- The associated data is the record header up to its `header_crc` (bytes
+  `0..28`), then the producer or trim tag. A record whose header or tag was
+  changed, or that moved to another position or segment, does not open.
+- `header_crc` and `checksum` are taken as in version 9, over the bytes on
+  disk, so damage reads as it does in a plaintext segment. A record whose
+  checksum holds and whose body does not open is `BodyAuthentication`,
+  never repaired.
 
 ### Generations
 
@@ -1272,6 +1325,15 @@ SegmentHeader::new(base_offset = 1, created_at_micros = 2):
   D0 FE 7E 9D
   00 00 00 00
 
+SegmentHeader::sealed(base_offset = 1, created_at_micros = 2,
+                      data_key_id = 3, salt = 16 × AB):
+  46 4C 53 47  00 0A  00 08
+  00 00 00 00 00 00 00 01
+  00 00 00 00 00 00 00 02
+  00 00 00 03  00 01  00 00
+  AB AB AB AB AB AB AB AB AB AB AB AB AB AB AB AB
+  7F 57 CC 50
+
 encode_record(offset = 7, timestamp = 9, payload = "hi"), generation 0:
   00 00 00 02
   00 00 00 00 00 00 00 07
@@ -1332,7 +1394,7 @@ encode_record(offset = 7, timestamp = 9, trim payload = "hi", trim floor = 5):
 
 ## Versions
 
-This build reads segment version 9 and, for sealed frame segments only,
+This build reads segment version 9 and, for sealed segments only,
 version 10. It reads index version 3 only.
 
 A segment of any other version is refused at open with

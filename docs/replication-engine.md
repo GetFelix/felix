@@ -1169,7 +1169,7 @@ offsets still reads any other jump as a drop. A client without event offsets
 (`docs/protocol.md`, Event batch offsets).
 
 **Safety.** All four record-kind bits are in use
-(`crates/server/felix-storage/src/segment/format.rs:264-265` `KIND_MASK`). The new kind
+(`crates/server/felix-storage/src/segment/format.rs:378-379` `KIND_MASK`). The new kind
 takes an unused pair, the way the trim record did in version 7, as part of
 version 9 (above).
 

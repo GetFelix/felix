@@ -213,28 +213,28 @@ fn a_header_alone_locates_the_next_record() {
 fn segment_header_rejects_bad_magic_version_and_flags() {
     let good = SegmentHeader::new(0, 0).encode();
 
-    let mut bad = good;
+    let mut bad = good.clone();
     bad[0] ^= 0xFF;
     assert!(matches!(
         SegmentHeader::decode(&bad).expect_err("magic").kind,
         CorruptionKind::SegmentMagic { .. }
     ));
 
-    let mut bad = good;
+    let mut bad = good.clone();
     bad[4..6].copy_from_slice(&99u16.to_be_bytes());
     assert!(matches!(
         SegmentHeader::decode(&bad).expect_err("version").kind,
         CorruptionKind::SegmentVersion { found: 99 }
     ));
 
-    let mut bad = good;
+    let mut bad = good.clone();
     bad[6..8].copy_from_slice(&2u16.to_be_bytes());
     assert!(matches!(
         SegmentHeader::decode(&bad).expect_err("flags").kind,
         CorruptionKind::SegmentFlags { found: 2 }
     ));
 
-    let mut bad = good;
+    let mut bad = good.clone();
     bad[8] ^= 0xFF;
     assert!(matches!(
         SegmentHeader::decode(&bad).expect_err("checksum").kind,
@@ -342,7 +342,7 @@ fn a_segment_of_another_version_is_refused() {
             "{message}"
         );
     }
-    let newer = SegmentHeader::new(5, 6).encode_at(FORMAT_VERSION + 1);
+    let newer = SegmentHeader::new(5, 6).encode_at(SEALED_FORMAT_VERSION + 1);
     let err = SegmentHeader::decode(&newer).expect_err("refused");
     assert!(err.to_string().contains("newer build"), "{err}");
     let current = SegmentHeader::new(5, 6);
@@ -990,4 +990,289 @@ fn a_retired_conditional_piece_is_refused() {
         decode_record(&old).expect_err("retired").kind,
         CorruptionKind::RecordFlags { found: 0x9000_0002 }
     ));
+}
+
+mod sealed {
+    use felix_keys::HybridPrivateKey;
+
+    use super::*;
+    use crate::encryption::Keyring;
+
+    const SCOPE: &[u8] = b"cluster-a/tenant-1";
+
+    fn keyring() -> OpenKeyring {
+        let tenant = HybridPrivateKey::generate().unwrap();
+        Keyring::create(SCOPE, tenant.public_key(), 0).unwrap().1
+    }
+
+    fn seal(key_id: u32, byte: u8) -> SegmentSeal {
+        SegmentSeal {
+            key_id,
+            salt: SegmentSalt::from_bytes([byte; SALT_LEN]),
+        }
+    }
+
+    fn key(keys: &OpenKeyring) -> SegmentKey {
+        SegmentHeader::sealed(100, 5, seal(1, 7))
+            .segment_key(Some(keys))
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A sealed record as a segment's writer would lay it down at `position`.
+    fn sealed_record(
+        key: &SegmentKey,
+        position: u64,
+        payload: &[u8],
+        headers: Option<&[u8]>,
+        publisher: Option<&[u8]>,
+        mark: &RecordMark,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        encode_record(&mut buf, 100, 9, payload, headers, publisher, mark);
+        let len = seal_record(&mut buf, 0, position, key).unwrap();
+        assert_eq!(len, buf.len() as u64);
+        buf
+    }
+
+    #[test]
+    fn a_sealed_header_round_trips_and_is_52_bytes() {
+        let header = SegmentHeader::sealed(100, 5, seal(3, 7));
+        let bytes = header.encode();
+        assert_eq!(bytes.len() as u64, SEALED_SEGMENT_HEADER_LEN);
+        assert_eq!(header.encoded_len(), SEALED_SEGMENT_HEADER_LEN);
+        assert_eq!(SegmentHeader::len_of(&bytes), Ok(SEALED_SEGMENT_HEADER_LEN));
+        assert_eq!(SegmentHeader::decode(&bytes), Ok(header));
+        assert_eq!(read_u16(&bytes, 4), SEALED_FORMAT_VERSION);
+        assert_eq!(read_u16(&bytes, 6), SEALED_FLAG);
+    }
+
+    #[test]
+    fn a_plaintext_header_still_reads_at_32_bytes() {
+        let bytes = SegmentHeader::new(1, 2).encode();
+        assert_eq!(SegmentHeader::len_of(&bytes), Ok(SEGMENT_HEADER_LEN));
+        assert!(
+            SegmentHeader::new(1, 2)
+                .segment_key(None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_short_sealed_header_is_truncated() {
+        let bytes = SegmentHeader::sealed(100, 5, seal(3, 7)).encode();
+        assert!(matches!(
+            SegmentHeader::decode(&bytes[..40]).unwrap_err().kind,
+            CorruptionKind::Truncated { .. }
+        ));
+    }
+
+    fn recrc(bytes: &mut [u8], crc_at: usize) {
+        let crc = crc32(&[&bytes[..crc_at]]);
+        bytes[crc_at..crc_at + 4].copy_from_slice(&crc.to_be_bytes());
+    }
+
+    #[test]
+    fn a_version_and_flag_that_disagree_are_refused() {
+        // Version 10 with no sealed flag.
+        let mut bytes = SegmentHeader::sealed(100, 5, seal(3, 7)).encode();
+        bytes[6..8].copy_from_slice(&0u16.to_be_bytes());
+        recrc(&mut bytes, 48);
+        assert!(matches!(
+            SegmentHeader::decode(&bytes).unwrap_err().kind,
+            CorruptionKind::SegmentFlags { found: 0 }
+        ));
+        // Version 9 with the sealed flag.
+        let mut bytes = SegmentHeader::new(1, 2).encode();
+        bytes[6..8].copy_from_slice(&SEALED_FLAG.to_be_bytes());
+        recrc(&mut bytes, 24);
+        assert!(matches!(
+            SegmentHeader::decode(&bytes).unwrap_err().kind,
+            CorruptionKind::SegmentFlags { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unknown_suite_or_reserved_field_is_refused() {
+        for at in [28, 30] {
+            let mut bytes = SegmentHeader::sealed(100, 5, seal(3, 7)).encode();
+            bytes[at..at + 2].copy_from_slice(&9u16.to_be_bytes());
+            recrc(&mut bytes, 48);
+            assert!(matches!(
+                SegmentHeader::decode(&bytes).unwrap_err().kind,
+                CorruptionKind::SealSuite { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_changed_salt_fails_the_header_checksum() {
+        let mut bytes = SegmentHeader::sealed(100, 5, seal(3, 7)).encode();
+        bytes[40] ^= 1;
+        assert!(matches!(
+            SegmentHeader::decode(&bytes).unwrap_err().kind,
+            CorruptionKind::SegmentHeaderChecksum { .. }
+        ));
+    }
+
+    #[test]
+    fn a_sealed_segment_needs_its_key() {
+        let keys = keyring();
+        let header = SegmentHeader::sealed(100, 5, seal(1, 7));
+        assert!(matches!(
+            header.segment_key(None).unwrap_err().kind,
+            CorruptionKind::SegmentKey { key_id: 1, .. }
+        ));
+        assert!(matches!(
+            SegmentHeader::sealed(100, 5, seal(4, 7))
+                .segment_key(Some(&keys))
+                .unwrap_err()
+                .kind,
+            CorruptionKind::SegmentKey { key_id: 4, .. }
+        ));
+        assert!(header.segment_key(Some(&keys)).unwrap().is_some());
+    }
+
+    #[test]
+    fn every_kind_of_sealed_record_round_trips() {
+        let key = key(&keyring());
+        let opens = RecordMark::Opens(ProducerBatch {
+            producer_id: 7,
+            sequence: 3,
+            len: 2,
+        });
+        // Payload, key and headers, publisher, mark.
+        type Case<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, RecordMark);
+        let cases: [Case; 5] = [
+            (b"", None, None, RecordMark::None),
+            (b"payload", None, None, RecordMark::None),
+            (b"event", Some(b"\x00\x00\x00\x01k"), Some(b"alice"), opens),
+            (b"x", None, None, RecordMark::Trim { floor: 6 }),
+            (b"c", None, Some(b""), RecordMark::Continues),
+        ];
+        for (payload, headers, publisher, mark) in cases {
+            let position = SEALED_SEGMENT_HEADER_LEN + 64;
+            let buf = sealed_record(&key, position, payload, headers, publisher, &mark);
+            let mut plain = Vec::new();
+            let plain_len = encode_record(&mut plain, 100, 9, payload, headers, publisher, &mark);
+            assert_eq!(buf.len() as u64, plain_len + SEAL_TAG_LEN);
+            assert!(!buf.ends_with(payload) || payload.is_empty());
+
+            let (decoded, consumed) = decode_sealed_record(&buf, position, &key).unwrap();
+            assert_eq!(consumed, buf.len() as u64);
+            assert_eq!(decoded.payload.as_ref(), payload);
+            assert_eq!(decoded.headers.as_deref(), headers);
+            assert_eq!(decoded.publisher.as_deref(), publisher);
+            assert_eq!(decoded.mark, mark);
+            assert_eq!(decoded.header.offset, 100);
+        }
+    }
+
+    #[test]
+    fn a_sealed_record_checks_its_checksum_without_a_key() {
+        let key = key(&keyring());
+        let buf = sealed_record(&key, 52, b"secret", None, None, &RecordMark::None);
+        let header = RecordHeader::decode(&buf).unwrap();
+        assert!(checked_record(&header, &buf).is_ok());
+        let mut torn = buf.clone();
+        *torn.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            checked_record(&header, &torn).unwrap_err().kind,
+            CorruptionKind::RecordChecksum { .. }
+        ));
+    }
+
+    #[test]
+    fn a_sealed_record_opens_only_where_and_under_what_it_was_sealed() {
+        let keys = keyring();
+        let key = key(&keys);
+        let opens = RecordMark::Opens(ProducerBatch {
+            producer_id: 7,
+            sequence: 3,
+            len: 2,
+        });
+        let buf = sealed_record(&key, 52, b"secret", None, None, &opens);
+        let auth = |buf: &[u8], position: u64, key: &SegmentKey| {
+            matches!(
+                decode_sealed_record(buf, position, key).unwrap_err().kind,
+                CorruptionKind::BodyAuthentication { .. }
+            )
+        };
+        // Another position, or another segment's key.
+        assert!(auth(&buf, 53, &key));
+        let other = SegmentHeader::sealed(100, 5, seal(1, 8))
+            .segment_key(Some(&keys))
+            .unwrap()
+            .unwrap();
+        assert!(auth(&buf, 52, &other));
+
+        // A changed timestamp or producer tag, with both checksums made to
+        // match again, still fails to open.
+        let header_end = RECORD_HEADER_LEN as usize;
+        for at in [12, header_end] {
+            let mut forged = buf.clone();
+            forged[at] ^= 1;
+            recrc(&mut forged, header_end - 8);
+            let checksum = crc32(&[&forged[..header_end - 4], &forged[header_end..]]);
+            forged[header_end - 4..header_end].copy_from_slice(&checksum.to_be_bytes());
+            assert!(auth(&forged, 52, &key));
+        }
+    }
+
+    #[test]
+    fn a_record_too_big_to_seal_is_refused() {
+        let key = key(&keyring());
+        let payload = vec![0; MAX_PAYLOAD_BYTES as usize];
+        let mut buf = Vec::new();
+        encode_record(&mut buf, 0, 0, &payload, None, None, &RecordMark::None);
+        let before = buf.clone();
+        assert!(seal_record(&mut buf, 0, 52, &key).is_err());
+        assert_eq!(buf, before);
+    }
+    #[test]
+    fn a_sealed_segment_header_is_a_stable_golden_vector() {
+        // Pinned bytes: a change here is a format change and must update
+        // docs/storage-format.md.
+        let seal = SegmentSeal {
+            key_id: 3,
+            salt: SegmentSalt::from_bytes([0xAB; SALT_LEN]),
+        };
+        let mut expected = vec![
+            0x46, 0x4C, 0x53, 0x47, // magic "FLSG"
+            0x00, 0x0A, // version 10
+            0x00, 0x08, // flags: SEALED_FLAG
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // base_offset
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, // created_at_micros
+            0x00, 0x00, 0x00, 0x03, // data_key_id
+            0x00, 0x01, // suite
+            0x00, 0x00, // reserved
+        ];
+        expected.extend_from_slice(&[0xAB; SALT_LEN]); // salt
+        expected.extend_from_slice(&[0x7F, 0x57, 0xCC, 0x50]); // header crc32
+        assert_eq!(SegmentHeader::sealed(1, 2, seal).encode(), expected);
+    }
+}
+
+/// A plaintext header's reserved word lies past its checksum and is not
+/// read, so a nonzero one still decodes and re-encodes as zero.
+#[test]
+fn a_plaintext_headers_reserved_word_is_not_read() {
+    let header = SegmentHeader::new(35, 0x47_0009_0000_0023);
+    let mut buf = header.encode();
+    buf[28..32].copy_from_slice(&[0, 7, 0, 0]);
+    let decoded = SegmentHeader::decode(&buf).expect("reserved word is not read");
+    assert_eq!(decoded, header);
+    assert_eq!(decoded.encode()[28..32], [0; 4]);
+}
+
+/// The fuzzer's input from the first CI run of the sealed record target: a
+/// plaintext header with a nonzero reserved word.
+#[cfg(feature = "fuzzing")]
+#[test]
+fn the_fuzzer_accepts_a_plaintext_header_with_a_reserved_word() {
+    crate::fuzzing::sealed_record(&[
+        70, 76, 83, 71, 0, 9, 0, 0, 0, 35, 0, 71, 0, 9, 0, 0, 0, 35, 0, 0, 0, 0, 0, 0, 245, 213,
+        213, 98, 0, 7, 0, 0,
+    ]);
 }

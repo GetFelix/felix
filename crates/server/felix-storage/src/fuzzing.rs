@@ -150,3 +150,64 @@ pub fn sealed_frame(bytes: &[u8]) {
         assert_eq!(once, again);
     }
 }
+
+/// Read `bytes` as a record segment header, and as a record of a sealed
+/// segment at a position its first byte picks, under one fixed key. A header
+/// that decodes re-encodes to exactly the bytes it read: all of a sealed
+/// header, and a plaintext header up to its checksum, since the plaintext
+/// header's reserved word is not read. A sealed record that
+/// opens re-encodes and seals to exactly its bytes, so nothing opens but
+/// what the key sealed there; with a key no input knows, the open must fail
+/// and must not panic.
+pub fn sealed_record(bytes: &[u8]) {
+    use std::sync::OnceLock;
+
+    /// The bytes of a plaintext segment header that decoding reads: up to
+    /// and including `header_crc`.
+    const PLAINTEXT_HEADER_READ: usize = 28;
+
+    use crate::encryption::{Keyring, OpenKeyring, SALT_LEN, SegmentKey, SegmentSalt};
+    use crate::segment::format::{
+        SegmentHeader, decode_sealed_record, encode_record_at, seal_record,
+    };
+
+    if let Ok(header) = SegmentHeader::decode(bytes) {
+        let encoded = header.encode();
+        let read = if header.seal.is_some() {
+            encoded.len()
+        } else {
+            PLAINTEXT_HEADER_READ
+        };
+        assert_eq!(&encoded[..read], &bytes[..read]);
+        assert!(encoded[read..].iter().all(|&byte| byte == 0));
+    }
+
+    static KEY: OnceLock<SegmentKey> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+        let keys: OpenKeyring = Keyring::create(b"fuzz", tenant.public_key(), 0)
+            .expect("keyring")
+            .1;
+        let id = keys.newest().0;
+        SegmentKey::derive(&keys, id, 0, &SegmentSalt::from_bytes([0; SALT_LEN]))
+            .expect("segment key")
+    });
+    let position = u64::from(bytes.first().copied().unwrap_or(0));
+    if let Ok((record, used)) = decode_sealed_record(bytes, position, key) {
+        let mut again = Vec::new();
+        encode_record_at(
+            &mut again,
+            record.header.generation,
+            record.header.offset,
+            record.header.timestamp_micros,
+            &record.payload,
+            record.headers.as_deref(),
+            record.publisher.as_deref(),
+            &record.mark,
+        );
+        seal_record(&mut again, 0, position, key).expect("reseal");
+        // Under one key and position sealing is deterministic, so the
+        // bytes must come back exactly.
+        assert_eq!(again.as_slice(), &bytes[..used as usize]);
+    }
+}

@@ -129,7 +129,7 @@ fn apply(dir: &Path, label: &str, config: &LogConfig, plan: RecoveryPlan) -> Res
             index_rebuilds: 0,
             active_marks: Vec::new(),
         }),
-        End::Resume(resume) => resume_active(dir, label, config, resume),
+        End::Resume(resume) => resume_active(dir, label, config, *resume),
     }
 }
 
