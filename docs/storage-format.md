@@ -911,6 +911,12 @@ that gained a keyring stay plaintext and read as before. A log without a
 keyring refuses a sealed segment at its first read as `SegmentKey`, never
 as damage.
 
+Before a Raft log that seals writes anything, it puts an
+`encrypted-storage` marker file under the durable root and syncs it, as it
+does `record-headers` before a record with headers, so the directory says
+it may hold sealed segments before any is on disk. The marker is never
+removed.
+
 ### Frame index
 
 `<id>.index` beside a frame segment has the record index's 24-byte header

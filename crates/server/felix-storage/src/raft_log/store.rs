@@ -147,6 +147,11 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// Call `progress` after every sync that raises the durable bound.
     /// False when the log does not do that.
     fn on_durable(&self, progress: impl Fn() + Send + Sync + 'static) -> bool;
+    /// Whether the segments this log creates are sealed. A record log never
+    /// seals.
+    fn seals(&self) -> bool {
+        false
+    }
     /// Make everything written durable.
     fn sync(&self) -> impl Future<Output = Result<()>> + Send;
 

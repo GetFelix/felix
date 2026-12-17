@@ -578,6 +578,30 @@ pub fn has_record_headers(root: &Path) -> Result<bool> {
     crate::fs::try_exists(root.join(RECORD_HEADERS_FILE_NAME)).map_err(StorageError::Io)
 }
 
+/// The encrypted-storage marker's name under the durable root. Not a
+/// directory, so shard discovery passes over it.
+pub const ENCRYPTED_STORAGE_FILE_NAME: &str = "encrypted-storage";
+
+/// Record, durably, that a log under `root` is about to write a sealed
+/// segment. Call before the first sealed frame is written: a crash after the
+/// frame and before the marker would let the directory start under a build
+/// that takes a sealed segment for a damaged one.
+pub fn record_encrypted_storage(root: &Path) -> Result<()> {
+    write_atomically(
+        root,
+        ENCRYPTED_STORAGE_FILE_NAME,
+        b"encrypted_storage\n",
+        true,
+    )
+}
+
+/// Whether a log under `root` may hold a sealed segment. Only the file's
+/// presence counts: it is renamed into place whole, and never removed, since
+/// a sealed segment can outlive every key rotation.
+pub fn has_encrypted_storage(root: &Path) -> Result<bool> {
+    crate::fs::try_exists(root.join(ENCRYPTED_STORAGE_FILE_NAME)).map_err(StorageError::Io)
+}
+
 /// The replaced-storage marker's name under the durable root.
 pub const REPLACED_FILE_NAME: &str = "replaced-storage";
 
