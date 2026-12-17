@@ -442,7 +442,7 @@ that crashes in the middle of a change. Their code is in
 | `Overlap` | Two faults at once on different brokers, from kill, pause, partition, a dropped or delayed link, slow fsync, a move and a drain | Both healed, the move or drain last |
 | `InterruptedMove` | A move of one of the workload's shards starts, and 300ms later its source or its destination is killed | Restarted, then wait for moves to finish |
 | `RestartLoop` | A broker is killed | Restarted and killed again 500ms later, twice, then restarted for good |
-| `TornWrite` | The broker's next segment write lands half its batch and fails with `EIO` | Fault removed, broker restarted |
+| `TornWrite` | The broker's next segment write lands half its batch and fails with `EIO` | Fault removed, broker restarted, wait up to 90s for every copy it holds to vote again |
 | `Drain` | As above | As above |
 | `PowerLoss` | Every broker loses power: each builds the storage a reboot would find, where writes no flush covered are lost, torn or zeroed as the seed decides, and dies; that image replaces its storage. They stay down for the hold | Every broker started again at once |
 | `ControlPlaneCrash` | A move, a drain or the kill of a leader starts, and 300ms later the control plane stops with its state kept | Control plane restarted on the same address and store, placement running again; then the move or drain waits to finish, or the killed broker is restarted |
