@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797520933728,
+  "lastUpdate": 1797522081762,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86944,6 +86944,58 @@ window.BENCHMARK_DATA = {
             "range": "33184.25",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 826697.83\nmean: 810228.54\nstdev: 33184.25\ncv: 4.10%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e0dc4bf19050e5b06e36e021de39b719c5cd04f3",
+          "message": "ci: leave casbin and serde-saphyr to the workspace's own Dependabot updates (#3898)",
+          "timestamp": "2026-12-17T07:12:37-08:00",
+          "tree_id": "233a756978cae42fe5d5f9a148fa33ac11dafde9",
+          "url": "https://github.com/GetFelix/felix/commit/e0dc4bf19050e5b06e36e021de39b719c5cd04f3"
+        },
+        "date": 1797522080900,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 528257.49,
+            "range": "29892.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 528257.49\nmean: 530594.69\nstdev: 29892.13\ncv: 5.63%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 528257.49,
+            "range": "29892.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 528257.49\nmean: 530594.69\nstdev: 29892.13\ncv: 5.63%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 123978.04,
+            "range": "2775.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 123978.04\nmean: 123155.21\nstdev: 2775.78\ncv: 2.25%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1239780.41,
+            "range": "27757.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1239780.41\nmean: 1231552.11\nstdev: 27757.83\ncv: 2.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
