@@ -596,7 +596,7 @@ fn raft_runtime_seeds() {
     not(tokio_unstable),
     ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
 )]
-fn raft_seed_3_reports_a_group_poll_with_no_read_index() {
+fn raft_seed_1_reports_a_group_poll_with_no_read_index() {
     use felix_cluster::history::checker::Rule;
     let config = RaftSimConfig {
         groups: Some(ClaimsSetting::Leader),
@@ -604,7 +604,7 @@ fn raft_seed_3_reports_a_group_poll_with_no_read_index() {
         nemesis: Duration::from_secs(20),
         ..RaftSimConfig::default()
     };
-    let outcome = run_seed(3, config);
+    let outcome = run_seed(1, config);
     assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
     assert!(
         outcome.report.has(Rule::GroupNoRegress),
