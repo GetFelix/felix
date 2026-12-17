@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797529442549,
+  "lastUpdate": 1797533511509,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87048,6 +87048,58 @@ window.BENCHMARK_DATA = {
             "range": "6631.83",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 849448.56\nmean: 847185.05\nstdev: 6631.83\ncv: 0.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6267c22dd7f27c6f464185f96e2114902e4ee995",
+          "message": "storage: seal record segments in a log with a keyring (#3905)\n\nA record log now takes the shard's open keyring in `LogConfig::keys`.\nWith one, every segment it creates (at open, roll, reset, or after a cut\nempties the log) is sealed under the keyring's newest data key and a\nfresh salt, and each record is sealed in place as the writer encodes it.\n\nThe nonce is the record's byte position, so a sealed segment never takes\nanother append once it was reopened, cut, or had a write fail: the log\nrolls to a new segment first. A plaintext active segment rolls the same\nway once the log has a keyring, so nothing new lands in the clear; older\nplaintext segments still read as before.\n\nReaders, scans, recovery, truncation and inspection open sealed bodies\nunder the keyring. Without it a sealed segment is refused at its header\nas SegmentKey, and another shard's keyring fails BodyAuthentication on\nthe first body; neither cuts anything. A Raft log over a sealing record\nlog writes the encrypted-storage marker before its first write.\n\nSegmentKeys moves to the encryption module, which the frame log now\nre-exports.",
+          "timestamp": "2026-12-17T10:44:05-08:00",
+          "tree_id": "2dcf7f286b03c267edba5d64ba13247d8e71870e",
+          "url": "https://github.com/GetFelix/felix/commit/6267c22dd7f27c6f464185f96e2114902e4ee995"
+        },
+        "date": 1797533510776,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 765047.08,
+            "range": "80022.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 765047.08\nmean: 729508.87\nstdev: 80022.41\ncv: 10.97%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 765047.08,
+            "range": "80022.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 765047.08\nmean: 729508.87\nstdev: 80022.41\ncv: 10.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 167438.61,
+            "range": "1163.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 167438.61\nmean: 166883.37\nstdev: 1163.55\ncv: 0.70%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1674386.1,
+            "range": "11635.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1674386.10\nmean: 1668833.72\nstdev: 11635.47\ncv: 0.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
