@@ -13,7 +13,8 @@ use crate::serving::quic::handlers::publish::{
 
 /// Extended feature bits this broker serves, sent in `server_features_hi`.
 /// `stream_deleted` is sent only to a client that offered it, when a stream
-/// it reads is deleted.
+/// it reads is deleted; `subscription_dropped` likewise, when an in-memory
+/// subscription drops records.
 const SERVED_FEATURES_HI: u32 = felix_wire::FEATURE_INSPECT
     | felix_wire::FEATURE_STREAM_DELETED
     | felix_wire::FEATURE_PUBLISH_WIDTH
@@ -21,7 +22,8 @@ const SERVED_FEATURES_HI: u32 = felix_wire::FEATURE_INSPECT
     | felix_wire::FEATURE_HEAD_TRIM
     | felix_wire::FEATURE_SUBSCRIBE_END
     | felix_wire::FEATURE_ACK_DURABILITY
-    | felix_wire::FEATURE_LEADER_CLAIMS;
+    | felix_wire::FEATURE_LEADER_CLAIMS
+    | felix_wire::FEATURE_SUBSCRIPTION_DROPPED;
 
 // One parameter per field `Auth` offers.
 #[allow(clippy::too_many_arguments)]
@@ -208,8 +210,8 @@ pub(super) async fn authenticate(
                             // Sent to every client when a shard it reads
                             // moves away.
                             | felix_wire::FEATURE_SHARD_MOVED
-                            // Every subscription ends with it at its first
-                            // dropped batch.
+                            // Every subscription to a stream with offsets
+                            // ends with it at its first dropped batch.
                             | felix_wire::FEATURE_SUBSCRIPTION_LAGGED
                             // An unknown request is answered, not fatal, for a
                             // client that offered the bit.

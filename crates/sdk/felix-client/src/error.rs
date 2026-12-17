@@ -262,6 +262,22 @@ pub struct SubscriptionLagged {
     pub resume_from: u64,
 }
 
+/// An in-memory-stream subscription had records dropped, by the broker's
+/// queue for it, its connection's write queue or this client's own queue.
+///
+/// The last thing the subscription yields. An in-memory stream has no
+/// offsets, so there is nowhere to resume from without a gap: a consumer that
+/// keeps state from the stream should treat that state as incomplete and
+/// rebuild it from its source of record, then subscribe again for what comes
+/// next. A consumer that only wants recent values can simply subscribe again.
+/// For state that must survive a slow reader, use a durable stream or a
+/// log-backed cache, which resume where they left off. Only a broker that
+/// advertised `FEATURE_SUBSCRIPTION_DROPPED` reports its own drops this way;
+/// with an older one they go unseen.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("subscription fell behind; records were dropped and an in-memory stream cannot resume")]
+pub struct SubscriptionDropped;
+
 /// The broker refused a request and sent a typed code with it.
 ///
 /// Only a broker that advertised `FEATURE_ERROR_CODES` sends one; from any

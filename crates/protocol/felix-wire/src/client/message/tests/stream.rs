@@ -243,6 +243,20 @@ fn stream_deleted_round_trips() {
     assert_eq!(Message::decode(frame).expect("decode"), deleted);
 }
 
+/// `subscription_dropped` is a plain JSON frame naming only the
+/// subscription: an in-memory stream has no offset to resume from.
+#[test]
+fn subscription_dropped_round_trips() {
+    let dropped = Message::SubscriptionDropped { subscription_id: 7 };
+    let frame = dropped.encode().expect("encode");
+    assert_eq!(frame.header.flags, 0, "a JSON frame carries no flag bits");
+    assert_eq!(
+        std::str::from_utf8(&frame.payload).expect("utf8"),
+        r#"{"type":"subscription_dropped","subscription_id":7}"#
+    );
+    assert_eq!(Message::decode(frame).expect("decode"), dropped);
+}
+
 #[test]
 fn publish_width_round_trips_and_omits_modulo() {
     let modulo = Message::PublishWidth {

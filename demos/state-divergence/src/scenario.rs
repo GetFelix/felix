@@ -2,13 +2,16 @@
 //! that try to hold a local copy of it.
 //!
 //! The publisher owns the authoritative values. Consumers apply changes as they
-//! arrive and maintain their own copy. At the end everything quiesces and each
-//! consumer's copy is diffed against the authority.
+//! arrive and maintain their own copy. A consumer whose subscription ends
+//! because records were dropped for it subscribes again and reloads its copy
+//! from the authority, which stands in for the source of record. At the end
+//! everything quiesces and each consumer's copy is diffed against the
+//! authority.
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_broker::{Broker, StreamMetadata, SubQueuePolicy};
-use felix_client::{ClientConfig, ClientSubQueuePolicy, Connection};
+use felix_client::{ClientConfig, ClientSubQueuePolicy, Connection, SubscriptionDropped};
 use felix_storage::EphemeralCache;
 use felix_transport::{QuicServer, TransportConfig};
 use felix_wire::AckMode;
@@ -168,6 +171,11 @@ pub struct ConsumerState {
     /// both simply end up short. Distinguishing them matters because one is a
     /// delivery-semantics result and the other is a broken connection.
     pub ended_early: Mutex<Option<String>>,
+    /// How often the subscription ended because records were dropped for it.
+    pub told: AtomicU64,
+    /// The most keys this consumer had wrong when it was told, before it
+    /// reloaded: the divergence it would have kept had nothing told it.
+    pub wrong_when_told: AtomicU64,
     keys: usize,
     /// value per key, and the version it came from. `None` = never seen.
     local: Mutex<Vec<Option<(u64, u64)>>>,
@@ -180,6 +188,8 @@ impl ConsumerState {
             stalled: AtomicBool::new(false),
             applied: AtomicU64::new(0),
             ended_early: Mutex::new(None),
+            told: AtomicU64::new(0),
+            wrong_when_told: AtomicU64::new(0),
             keys,
             local: Mutex::new(vec![None; keys]),
         }
@@ -192,6 +202,16 @@ impl ConsumerState {
         match guard[key] {
             Some((existing_version, _)) if existing_version >= version => {}
             _ => guard[key] = Some((version, value)),
+        }
+    }
+
+    /// Reload every key from a snapshot of the authority, keeping a newer
+    /// version already applied.
+    async fn reload(&self, snapshot: &[Option<(u64, u64)>]) {
+        for (key, entry) in snapshot.iter().enumerate() {
+            if let Some((version, value)) = *entry {
+                self.apply(key, version, value).await;
+            }
         }
     }
 
@@ -213,10 +233,10 @@ impl ConsumerState {
     }
 }
 
-/// The publisher's authoritative copy.
+/// The publisher's authoritative copy: the version and value of each key.
 #[derive(Debug, Default)]
 pub struct Authority {
-    values: Mutex<Vec<Option<u64>>>,
+    values: Mutex<Vec<Option<(u64, u64)>>>,
     pub version: AtomicU64,
 }
 
@@ -228,6 +248,15 @@ impl Authority {
         }
     }
     pub async fn values(&self) -> Vec<Option<u64>> {
+        self.values
+            .lock()
+            .await
+            .iter()
+            .map(|entry| entry.map(|(_, value)| value))
+            .collect()
+    }
+    /// What a consumer reloads from: the source of record.
+    async fn snapshot(&self) -> Vec<Option<(u64, u64)>> {
         self.values.lock().await.clone()
     }
 }
@@ -269,6 +298,10 @@ pub struct ConsumerOutcome {
     pub stalled: bool,
     /// Why this consumer stopped consuming early, if it did.
     pub ended_early: Option<String>,
+    /// How often its subscription ended on dropped records and it reloaded.
+    pub told: u64,
+    /// The most keys it had wrong when told, before reloading.
+    pub wrong_when_told: usize,
 }
 
 impl Outcome {
@@ -281,6 +314,10 @@ impl Outcome {
             .filter(|c| c.stalled)
             .map(|c| c.wrong.len())
             .sum()
+    }
+    /// The stalled consumer's ConsumerOutcome.
+    pub fn stalled(&self) -> Option<&ConsumerOutcome> {
+        self.consumers.iter().find(|c| c.stalled)
     }
     pub fn healthy_wrong(&self) -> usize {
         self.consumers
@@ -440,6 +477,7 @@ where
         let stop = Arc::clone(&stop);
         let ready_tx = ready_tx.clone();
         let keys = config.keys;
+        let authority = Arc::clone(&authority);
         tasks.push(tokio::spawn(async move {
             let client = match Connection::connect(addr, "localhost", client_cfg).await {
                 Ok(client) => client,
@@ -486,6 +524,27 @@ where
                         *consumer.ended_early.lock().await =
                             Some("subscription closed".to_string());
                         break;
+                    }
+                    // Records were dropped for this consumer, and the stream
+                    // has no offsets to resume from. Subscribe again first,
+                    // so nothing published from here on is missed, then
+                    // reload from the source of record. Versions make the
+                    // overlap harmless.
+                    Ok(Err(err)) if err.downcast_ref::<SubscriptionDropped>().is_some() => {
+                        consumer.told.fetch_add(1, Ordering::Relaxed);
+                        let wrong = consumer.wrong_keys(&authority.values().await).await.len();
+                        consumer
+                            .wrong_when_told
+                            .fetch_max(wrong as u64, Ordering::Relaxed);
+                        subscription = match client.subscribe(TENANT, NAMESPACE, STREAM).await {
+                            Ok(sub) => sub,
+                            Err(err) => {
+                                *consumer.ended_early.lock().await =
+                                    Some(format!("resubscribe failed: {err}"));
+                                break;
+                            }
+                        };
+                        consumer.reload(&authority.snapshot().await).await;
                     }
                     Ok(Err(err)) => {
                         *consumer.ended_early.lock().await =
@@ -556,7 +615,7 @@ where
                     // whether the change reaches anyone is a separate question.
                     {
                         let mut values = authority.values.lock().await;
-                        values[key] = Some(value);
+                        values[key] = Some((version, value));
                     }
                     let body = encode(key as u16, version, value, payload_bytes);
                     if publisher
@@ -638,6 +697,8 @@ where
             wrong,
             stalled: Arc::ptr_eq(consumer, &victim),
             ended_early: consumer.ended_early.lock().await.clone(),
+            told: consumer.told.load(Ordering::Relaxed),
+            wrong_when_told: consumer.wrong_when_told.load(Ordering::Relaxed) as usize,
         });
     }
 

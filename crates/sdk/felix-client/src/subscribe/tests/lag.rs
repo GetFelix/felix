@@ -1,5 +1,6 @@
 //! A durable-stream subscription that falls behind ends with
-//! `SubscriptionLagged`, whichever queue dropped the records.
+//! `SubscriptionLagged`, whichever queue dropped the records. An in-memory one
+//! ends with `SubscriptionDropped`.
 
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
@@ -11,12 +12,15 @@ use crate::frame_io::{read_message, write_message};
 use crate::test_support::{
     build_client_config_with_overrides, build_server_config, set_client_env,
 };
-use crate::{ClientConfig, Connection, SubscriptionLagged};
+use crate::{ClientConfig, Connection, SubscriptionDropped, SubscriptionLagged};
 
 /// What the stub broker writes on the event stream after its hello.
 enum Write {
     /// One binary batch of one event at this offset.
     Event(u64),
+    /// One binary batch of one event with no offset, as an in-memory stream
+    /// sends.
+    Unnumbered(&'static str),
     Message(Message),
 }
 
@@ -82,6 +86,13 @@ async fn serve(
                         1,
                         &[Bytes::from(format!("event-{offset}"))],
                         offset,
+                    )?;
+                    uni.write_all(&batch).await?;
+                }
+                Write::Unnumbered(value) => {
+                    let batch = felix_wire::binary::encode_event_batch_bytes(
+                        1,
+                        &[Bytes::from_static(value.as_bytes())],
                     )?;
                     uni.write_all(&batch).await?;
                 }
@@ -154,6 +165,70 @@ async fn the_clients_own_drop_ends_the_subscription() -> Result<()> {
         panic!("a drop ends the subscription with an error");
     };
     assert_eq!(lagged(&end), Some(8), "{end:#}");
+    server.abort();
+    Ok(())
+}
+
+fn dropped(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SubscriptionDropped>().is_some()
+}
+
+/// The broker's `subscription_dropped` ends an in-memory subscription after
+/// the events sent before it, while the stream is still open.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_brokers_drop_notice_ends_an_in_memory_subscription() -> Result<()> {
+    let _env = set_client_env();
+    let (client, server) = stub_broker(
+        vec![
+            Write::Unnumbered("a"),
+            Write::Message(Message::SubscriptionDropped { subscription_id: 1 }),
+        ],
+        |_| {},
+    )
+    .await?;
+    let mut subscription = client.subscribe("t1", "default", "updates").await?;
+
+    let event = timeout(Duration::from_secs(5), subscription.next_event())
+        .await??
+        .expect("the event before the drop");
+    assert_eq!((event.offset, event.payload), (None, Bytes::from("a")));
+    let Err(end) = timeout(Duration::from_secs(5), subscription.next_event()).await? else {
+        panic!("a drop ends the subscription with an error");
+    };
+    assert!(dropped(&end), "{end:#}");
+    server.abort();
+    Ok(())
+}
+
+/// **A drop in the client's own queue ends an in-memory subscription too.**
+/// Before, it was skipped without a word and the subscription carried on.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_clients_own_drop_ends_an_in_memory_subscription() -> Result<()> {
+    let _env = set_client_env();
+    let (client, server) = stub_broker(
+        vec![
+            Write::Unnumbered("a"),
+            Write::Unnumbered("b"),
+            Write::Unnumbered("c"),
+        ],
+        |config| config.client_sub_queue_capacity = 1,
+    )
+    .await?;
+    let mut subscription = client.subscribe("t1", "default", "updates").await?;
+    // Nothing reads until all three have arrived, so the queue of one
+    // holds the first and drops the rest.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let event = timeout(Duration::from_secs(5), subscription.next_event())
+        .await??
+        .expect("the event that fit");
+    assert_eq!(event.payload, Bytes::from("a"));
+    let Err(end) = timeout(Duration::from_secs(5), subscription.next_event()).await? else {
+        panic!("a drop ends the subscription with an error");
+    };
+    assert!(dropped(&end), "{end:#}");
     server.abort();
     Ok(())
 }

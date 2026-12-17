@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use felix_client::{Client, Publisher};
+use felix_client::{Client, Publisher, SubscriptionDropped};
 use felix_wire::AckMode;
 
 use super::connect::{client, cluster};
@@ -151,6 +151,7 @@ pub(crate) async fn pubsub(
             let mut samples = Samples::with_capacity(if index == 0 { 200_000 } else { 0 });
             let mut received = 0u64;
             let mut highest_seq = 0u64;
+            let mut dropped = false;
             while received < expected_per_sub {
                 match tokio::time::timeout(Duration::from_secs(30), subscription.next_event()).await
                 {
@@ -171,14 +172,21 @@ pub(crate) async fn pubsub(
                             tokio::time::sleep(slow_delay).await;
                         }
                     }
-                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    // On an in-memory stream a drop ends the subscription:
+                    // there is no offset to resume from. Counted, so the
+                    // isolation line says why a slow subscriber stopped.
+                    Ok(Err(err)) => {
+                        dropped = err.chain().any(|cause| cause.is::<SubscriptionDropped>());
+                        break;
+                    }
+                    Ok(Ok(None)) => break,
                     // Quiet too long: the run is over as far as this
                     // subscriber can tell. `unaccounted` reports the gap.
                     Err(_) => break,
                 }
             }
             drop(subscription);
-            (samples, received, highest_seq, is_slow)
+            (samples, received, highest_seq, is_slow, dropped)
         }));
     }
 
@@ -272,9 +280,12 @@ pub(crate) async fn pubsub(
     let mut received_total = 0u64;
     let mut healthy_received = 0u64;
     let mut slow_received = 0u64;
+    let mut dropped_subscriptions = 0usize;
     for collector in collectors {
-        let (samples, received, _highest, is_slow) = collector.await.context("collector")?;
+        let (samples, received, _highest, is_slow, dropped) =
+            collector.await.context("collector")?;
         delivery_samples.merge(samples);
+        dropped_subscriptions += usize::from(dropped);
         received_total += received;
         if is_slow {
             slow_received += received;
@@ -358,6 +369,12 @@ pub(crate) async fn pubsub(
             common.slow_delay.as_millis(),
         );
     }
+    if dropped_subscriptions > 0 {
+        report!(
+            common,
+            "  {dropped_subscriptions} in-memory subscription(s) fell behind, had records dropped and were ended"
+        );
+    }
     if let (Some(ack), Some(delivery)) = (ack, delivery) {
         report!(
             common,
@@ -393,6 +410,7 @@ pub(crate) async fn pubsub(
         "healthy_subscribers": healthy_count,
         "healthy_received": healthy_received,
         "slow_received": slow_received,
+        "subscriptions_dropped": dropped_subscriptions,
         "healthy_received_per_sub": if healthy_count > 0 { healthy_received / healthy_count as u64 } else { 0 },
         "slow_received_per_sub": if slow_count > 0 { slow_received / slow_count as u64 } else { 0 },
         "expected_per_sub": expected_per_sub,
