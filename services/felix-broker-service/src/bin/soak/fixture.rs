@@ -15,6 +15,7 @@ use felix_authz::{
 };
 use felix_broker::{Broker, StreamMetadata};
 use felix_broker_service::serving::auth::{BrokerAuth, ControlPlaneKeyStore};
+use felix_broker_service::serving::quic::ClusterContext;
 use felix_client::ClientConfig;
 use felix_storage::EphemeralCache;
 use felix_transport::{QuicServer, TransportConfig};
@@ -157,6 +158,16 @@ pub(crate) async fn start_broker(auth: &AuthFixture) -> Result<BrokerHarness> {
         felix_broker_service::serving::quic::ConnectionLimit::new(config.max_client_connections);
     let accept_shutdown = CancellationToken::new();
     let connections = TaskTracker::new();
+    // As the service starts a broker without a disk: each in-memory stream
+    // shard is a memory group. Without it publishes are accepted and reach no
+    // subscriber.
+    let stop = CancellationToken::new();
+    let engine =
+        felix_broker_service::node::start_memory_only_engine(&broker, &stop, &TaskTracker::new())?;
+    let cluster = ClusterContext {
+        engine: Arc::clone(&engine.engine),
+        ..Default::default()
+    };
     let accept_task = {
         let server = Arc::clone(&server);
         let accept_shutdown = accept_shutdown.clone();
@@ -174,7 +185,7 @@ pub(crate) async fn start_broker(auth: &AuthFixture) -> Result<BrokerHarness> {
                 connections,
                 // The soak harness is a single-node broker: nothing to route
                 // against, and no peers to forward to.
-                Default::default(),
+                cluster,
                 limit,
                 limits,
             )

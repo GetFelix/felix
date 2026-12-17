@@ -137,3 +137,15 @@ fn timeseries_is_written_as_one_json_object_per_sample() {
     assert!(lines[0].contains("\"rss_kb\":10000"), "{}", lines[0]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Publishes a broker accepts but never delivers exercise no subscriber.
+#[test]
+fn sustained_load_that_delivered_nothing_is_a_finding() {
+    let mut outcome = clean_outcome();
+    outcome.phases[0].received = 0;
+    let findings = evaluate(&SoakConfig::default(), &outcome);
+    assert!(
+        findings.iter().any(|f| f.contains("delivered nothing")),
+        "{findings:?}"
+    );
+}
