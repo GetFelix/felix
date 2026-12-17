@@ -334,6 +334,28 @@ async fn half_the_unsynced_limit_flushes_early() {
     store.close().await.expect("close");
 }
 
+/// **An early flush that finds its writes synced lets the next one be asked
+/// for.** It runs no sync of its own, so no sync is there to allow it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_early_flush_with_nothing_to_do_allows_the_next() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind_unsealed(dir.path());
+    put(&store, 0, 1).await;
+    store.sync().await.expect("sync");
+    let syncs = store.syncs();
+    assert!(
+        store.inner.pacing.ask_flush(),
+        "a flush was already asked for"
+    );
+    store.request_flush();
+    assert!(
+        until(|| store.inner.pacing.ask_flush()).await,
+        "the flush that had nothing to do blocks the next"
+    );
+    assert_eq!(store.syncs(), syncs, "the flush ran a sync");
+    store.close().await.expect("close");
+}
+
 /// **A cut that leaves nothing unsynced leaves nothing to wait for.** The
 /// bytes it dropped still count as unsynced, and no sync is owed for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
