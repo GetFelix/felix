@@ -182,6 +182,8 @@ INFORMATIONAL_METRICS = frozenset({("rf3-1k", "p99_us")})
 # A paced cell whose baseline gets less than this share of the offered rate
 # measured a saturated runner.
 HELD_RATE = 0.97
+# The cells whose rows must say what rate was offered.
+RATED_CELLS = frozenset({"rf3-1k-paced"})
 
 
 def verdict_row(cell, key, bound, higher_is_better, margin):
@@ -229,21 +231,23 @@ def judge_paired(cell, sides, key, rule, planned, require_aa):
         elif require_aa:
             status, v["reason"] = "void", "no complete A/A pair"
     v["status"] = status
-    if status == "pass" and key == "p99_us":
-        short = short_of_rate(sides.get("baseline", []), common)
-        if short is not None:
+    if status == "pass" and key == "p99_us" and cell in RATED_CELLS:
+        share = share_of_rate(sides.get("baseline", []), common)
+        if share is None:
             status = v["status"] = "void"
-            v["reason"] = f"baseline held {short:.2f} of the offered rate: runner too slow for this cell"
+            v["reason"] = "a baseline round does not say what rate was offered"
+        elif share < HELD_RATE:
+            status = v["status"] = "void"
+            v["reason"] = f"baseline held {share:.2f} of the offered rate: runner too slow for this cell"
     v["ok"] = status == "pass"
     return v
 
 
-def short_of_rate(rows, rounds):
-    """The median share of the offered rate a paced cell's baseline got, if it fell short."""
+def share_of_rate(rows, rounds):
+    """The median share of the offered rate these rounds got, or None if one lacks it."""
     shares = [r["msg_s"] / r["target_msg_s"] for r in rows
-              if r.get("round") in rounds and r.get("target_msg_s") and r.get("msg_s")]
-    share = statistics.median(shares) if shares else 1.0
-    return share if share < HELD_RATE else None
+              if r.get("round") in rounds and r.get("target_msg_s") and r.get("msg_s") is not None]
+    return statistics.median(shares) if shares and len(shares) == len(rounds) else None
 
 
 def judge_engine(cell, sides, key, min_rounds):
