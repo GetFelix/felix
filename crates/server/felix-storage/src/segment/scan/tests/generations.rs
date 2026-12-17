@@ -6,7 +6,7 @@ use tempfile::tempdir;
 
 use super::*;
 use crate::io::writeback::{SplitMix64, Writeback, crash_contents};
-use crate::segment::format::{RECORD_HEADER_LEN, encode_record_at};
+use crate::segment::format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, encode_record_at};
 use crate::segment::test_support::read_all;
 
 const SECTOR: u64 = 512;

@@ -3,7 +3,7 @@ use tempfile::tempdir;
 
 use super::*;
 use crate::segment::cursor::READ_CHUNK_BYTES;
-use crate::segment::format::{RECORD_HEADER_LEN, TRIM_TAG_LEN, encode_record};
+use crate::segment::format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, TRIM_TAG_LEN, encode_record};
 use crate::segment::test_support::{read_all, scan, write_segment};
 
 #[test]
@@ -695,5 +695,5 @@ fn a_sealed_segment_is_refused_for_want_of_its_key() {
         assert_eq!(detail.site.segment, Some(0));
     };
     key_refusal(scan(&path).expect_err("sealed"));
-    key_refusal(read_segment_header(&path, 0, "t/ns/s/0").expect_err("sealed"));
+    key_refusal(read_segment_header(&path, 0, "t/ns/s/0", None).expect_err("sealed"));
 }

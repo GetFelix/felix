@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::log::{Offset, SegmentDescriptor};
+use crate::encryption::SegmentKeys;
+use crate::log::{LogConfig, Offset, SegmentDescriptor};
 use crate::segment::{
     ReadBudget, SEGMENT_HEADER_LEN, ScanStart, SegmentReader, SparseIndex, TrimRecords,
     index_file_name, scan_segment, segment_file_name,
@@ -69,13 +70,14 @@ impl SealedEntry {
 
     /// Everything needed to open this segment later, without the lock that
     /// guards the segment list.
-    pub(crate) fn locator(&self, dir: &Path, index_spacing_bytes: u64) -> SealedLocator {
+    pub(crate) fn locator(&self, dir: &Path, config: &LogConfig) -> SealedLocator {
         SealedLocator {
             key: self.key,
             forgotten: Arc::clone(&self.forgotten),
             dir: dir.to_path_buf(),
             descriptor: self.descriptor.clone(),
-            index_spacing_bytes,
+            index_spacing_bytes: config.index_spacing_bytes,
+            keys: config.keys.clone(),
         }
     }
 }
@@ -89,6 +91,8 @@ pub(crate) struct SealedLocator {
     dir: PathBuf,
     descriptor: SegmentDescriptor,
     index_spacing_bytes: u64,
+    /// The shard's open keyring, for a sealed segment.
+    keys: Option<SegmentKeys>,
 }
 
 impl SealedLocator {
@@ -113,7 +117,7 @@ impl SealedLocator {
     pub(crate) fn oldest_timestamp(&self, label: &str) -> Result<Option<u64>> {
         let id = self.descriptor.id;
         let base_offset = self.descriptor.base_offset;
-        let reader = SegmentReader::open(&self.path(), id, base_offset)?;
+        let reader = SegmentReader::open_with(&self.path(), id, base_offset, self.keys.as_ref())?;
         let mut out = Vec::new();
         // A trim's timestamp is as real as any record's.
         let mut budget = ReadBudget::new(usize::MAX, 1).with_trims(TrimRecords::Include);
@@ -140,7 +144,7 @@ impl SealedLocator {
         let id = self.descriptor.id;
         let base_offset = self.descriptor.base_offset;
         let path = self.dir.join(segment_file_name(id));
-        let reader = SegmentReader::open(&path, id, base_offset)?;
+        let reader = SegmentReader::open_with(&path, id, base_offset, self.keys.as_ref())?;
         let index_path = self.dir.join(index_file_name(id));
         let index = match SparseIndex::load(&index_path, base_offset) {
             Some(index) => index,
@@ -194,8 +198,12 @@ impl SealedLocator {
         } else {
             let id = self.descriptor.id;
             let base_offset = self.descriptor.base_offset;
-            let reader =
-                SegmentReader::open(&self.dir.join(segment_file_name(id)), id, base_offset)?;
+            let reader = SegmentReader::open_with(
+                &self.dir.join(segment_file_name(id)),
+                id,
+                base_offset,
+                self.keys.as_ref(),
+            )?;
             let position = SparseIndex::load_last(&self.dir.join(index_file_name(id)), base_offset)
                 .filter(|entry| entry.offset <= last_offset)
                 .map_or(SEGMENT_HEADER_LEN, |entry| entry.position);

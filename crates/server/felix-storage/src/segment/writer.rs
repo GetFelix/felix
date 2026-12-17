@@ -25,12 +25,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::Result;
-use crate::io::{IoSite, preallocate, sync_data, sync_data_at, sync_dir};
+use crate::encryption::{OpenKeyring, SegmentKey, SegmentSalt};
+use crate::io::{IoSite, preallocate, read_at, sync_data, sync_data_at, sync_dir};
 use crate::log::{AppendRecord, Offset, SegmentDescriptor, SegmentId};
 use crate::segment::format::{
-    MAX_PUBLISHER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader, body_fits, body_len, encode_record_at,
-    record_len,
+    MAX_PUBLISHER_BYTES, SEALED_SEGMENT_HEADER_LEN, SegmentHeader, body_fits, body_len,
+    encode_record_at, record_len, seal_record,
 };
+use crate::segment::frame::{SEAL_TAG_LEN, SegmentSeal};
 use crate::segment::index::{IndexWriter, SparseIndex, UnwrittenEntries};
 use crate::segment::known::{KnownGenerations, known_file_name};
 use crate::segment::reservation::{Extension, Reservation};
@@ -76,6 +78,38 @@ pub struct SegmentWriter {
     /// Where this segment's first and last known generations sit, for the
     /// file written beside it at seal. `None` once a cut left it unknown.
     known: Option<KnownGenerations>,
+    /// The key each record's body is sealed under, for a sealed segment.
+    key: Option<SegmentKey>,
+    /// Whether the segment is sealed, with or without its key here.
+    sealed: bool,
+    /// Cleared when a sealed segment may not be appended to again: it was
+    /// reopened or a write to it failed, so bytes past its end may already be
+    /// on the device, sealed at the positions the next records would take.
+    takes_appends: bool,
+}
+
+/// The header of a new segment at `base_offset`, sealed under the newest
+/// data key with a fresh salt when `keys` is given, and the key its records
+/// are sealed under.
+pub(crate) fn new_header(
+    base_offset: Offset,
+    created_at_micros: u64,
+    keys: Option<&OpenKeyring>,
+) -> Result<(SegmentHeader, Option<SegmentKey>)> {
+    let header = match keys {
+        Some(keys) => SegmentHeader::sealed(
+            base_offset,
+            created_at_micros,
+            SegmentSeal {
+                key_id: keys.newest().0,
+                salt: SegmentSalt::generate()
+                    .map_err(|err| StorageError::Io(std::io::Error::other(err)))?,
+            },
+        ),
+        None => SegmentHeader::new(base_offset, created_at_micros),
+    };
+    let key = header.segment_key(keys)?;
+    Ok((header, key))
 }
 
 impl SegmentWriter {
@@ -92,7 +126,7 @@ impl SegmentWriter {
         Self::create_with(
             dir,
             id,
-            SegmentHeader::new(base_offset, created_at_micros),
+            (SegmentHeader::new(base_offset, created_at_micros), None),
             (reserve_limit_bytes, index_spacing_bytes),
             DirEntry::Sync,
         )
@@ -108,30 +142,32 @@ impl SegmentWriter {
         base_offset: Offset,
         created_at_micros: u64,
         (reserve_limit_bytes, index_spacing_bytes): (u64, u64),
+        keys: Option<&OpenKeyring>,
     ) -> Result<Self> {
         Self::create_with(
             dir,
             0,
-            SegmentHeader::new(base_offset, created_at_micros),
+            new_header(base_offset, created_at_micros, keys)?,
             (reserve_limit_bytes, index_spacing_bytes),
             DirEntry::Deferred,
         )
     }
 
-    /// [`Self::create`] with the whole header given.
+    /// [`Self::create`] with the whole header given, and the key a sealed
+    /// header's records are sealed under.
     pub(crate) fn create_with_header(
         dir: &Path,
         id: SegmentId,
-        header: SegmentHeader,
+        (header, key): (SegmentHeader, Option<SegmentKey>),
         limits: (u64, u64),
     ) -> Result<Self> {
-        Self::create_with(dir, id, header, limits, DirEntry::Sync)
+        Self::create_with(dir, id, (header, key), limits, DirEntry::Sync)
     }
 
     fn create_with(
         dir: &Path,
         id: SegmentId,
-        header: SegmentHeader,
+        header: (SegmentHeader, Option<SegmentKey>),
         (reserve_limit_bytes, index_spacing_bytes): (u64, u64),
         entry: DirEntry,
     ) -> Result<Self> {
@@ -142,7 +178,7 @@ impl SegmentWriter {
                     // The header must be durable before any record claims to live
                     // here.
                     sync_data(&writer.file)?;
-                    writer.mark_synced(SEGMENT_HEADER_LEN);
+                    writer.mark_synced(writer.size_bytes);
                     Ok(writer)
                 });
         if created.is_err() {
@@ -154,7 +190,10 @@ impl SegmentWriter {
     /// Reopen an existing, already validated segment for further appends,
     /// reserving blocks for at most `reserve_limit_bytes` of it as it fills.
     ///
-    /// Trusts `resume` and does not re-validate.
+    /// Trusts `resume` and does not re-validate. A sealed segment, as its
+    /// header says, comes back closed: it takes no appends, so the log rolls
+    /// to a new segment before its next write, and no nonce is ever used
+    /// twice under its key whatever a crash or a cut left behind.
     pub fn reopen(
         dir: &Path,
         id: SegmentId,
@@ -172,11 +211,17 @@ impl SegmentWriter {
             known,
         } = resume;
         let path = dir.join(segment_file_name(id));
-        let file = OpenOptions::new().write(true).open(&path)?;
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
         // Recovery has already decided where valid data ends; make the file
         // agree so an append cannot land after a hole, and position the write
         // cursor there — a freshly opened handle starts at zero and would
         // otherwise overwrite the segment header.
+        let mut header = [0u8; SEALED_SEGMENT_HEADER_LEN as usize];
+        let read = read_at(&file, &mut header, 0)?;
+        let sealed = SegmentHeader::decode(&header[..read])
+            .map_err(|err| StorageError::Corruption(err.in_segment("", id).at_position(0)))?
+            .seal
+            .is_some();
         let mut file = file;
         file.set_len(valid_bytes)?;
         file.seek(SeekFrom::Start(valid_bytes))?;
@@ -208,11 +253,25 @@ impl SegmentWriter {
             fail_next_sync: false,
             last_generation: generation_floor,
             known,
+            sealed,
+            takes_appends: !sealed,
+            key: None,
         })
     }
 
     pub fn id(&self) -> SegmentId {
         self.id
+    }
+
+    /// Whether this segment's record bodies are sealed.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// Whether this segment may be appended to. A sealed segment that was
+    /// reopened or failed a write may not, and the log rolls past it.
+    pub fn takes_appends(&self) -> bool {
+        self.takes_appends
     }
 
     pub fn base_offset(&self) -> Offset {
@@ -301,15 +360,17 @@ impl SegmentWriter {
     /// Used by rollover to decide *before* writing, so a batch is never split
     /// across two segments.
     pub fn projected_size(&self, records: &[AppendRecord]) -> u64 {
+        let tag = if self.sealed { SEAL_TAG_LEN } else { 0 };
         records.iter().fold(self.size_bytes, |acc, record| {
-            acc + record_len(
-                body_len(
-                    record.payload.len(),
-                    record.headers.as_deref().map(|headers| &headers[..]),
-                    record.publisher.as_deref(),
-                ),
-                &record.mark,
-            )
+            acc + tag
+                + record_len(
+                    body_len(
+                        record.payload.len(),
+                        record.headers.as_deref().map(|headers| &headers[..]),
+                        record.publisher.as_deref(),
+                    ),
+                    &record.mark,
+                )
         })
     }
 
@@ -353,7 +414,12 @@ impl SegmentWriter {
             ));
         }
 
-        check_sizes(records)?;
+        if !self.takes_appends {
+            return Err(StorageError::Unsupported(
+                "a sealed segment that was reopened or failed a write takes no appends",
+            ));
+        }
+        check_sizes_sealed(records, self.sealed)?;
         let last_offset = self.next_offset + records.len() as u64 - 1;
         stamps.check(self.next_offset, last_offset, self.last_generation)?;
 
@@ -367,7 +433,8 @@ impl SegmentWriter {
         for (offset, record) in (self.next_offset..).zip(records) {
             let stamp = stamps.at(offset);
             known.observe(position, Some(stamp));
-            let written = encode_record_at(
+            let start = bytes.len();
+            let mut written = encode_record_at(
                 &mut bytes,
                 stamp,
                 offset,
@@ -377,6 +444,10 @@ impl SegmentWriter {
                 record.publisher.as_deref(),
                 &record.mark,
             );
+            if let Some(key) = &self.key {
+                written = seal_record(&mut bytes, start, position, key)
+                    .map_err(StorageError::Unsupported)?;
+            }
             boundaries.push((offset, position, written));
             position += written;
         }
@@ -422,6 +493,11 @@ impl SegmentWriter {
         // writer refuses further appends rather than building on a file whose
         // shape it no longer knows.
         if let Err(err) = written {
+            // Some of the sealed bytes may be on the device past the rewound
+            // end, so the positions they took are never sealed at again.
+            if self.sealed {
+                self.takes_appends = false;
+            }
             self.rewind_after_failed_write()?;
             return Err(err.into());
         }
@@ -749,16 +825,24 @@ impl BlankSegment {
     /// lock that appends contend on. The header reaches disk with the first
     /// sync of this segment, which under every fsync policy happens no later
     /// than the acknowledgement of the first record written to it.
+    ///
+    /// With `keys` the header is sealed under the keyring's newest key; the
+    /// salt and the key derivation cost microseconds, not a flush.
     pub(crate) fn activate(
         self,
         base_offset: Offset,
         created_at_micros: u64,
+        keys: Option<&OpenKeyring>,
     ) -> Result<SegmentWriter> {
-        self.activate_with(SegmentHeader::new(base_offset, created_at_micros))
+        self.activate_with(new_header(base_offset, created_at_micros, keys)?)
     }
 
-    /// [`Self::activate`] with the whole header given.
-    fn activate_with(mut self, header: SegmentHeader) -> Result<SegmentWriter> {
+    /// [`Self::activate`] with the whole header given, and the key a sealed
+    /// header's records are sealed under.
+    pub(crate) fn activate_with(
+        mut self,
+        (header, key): (SegmentHeader, Option<SegmentKey>),
+    ) -> Result<SegmentWriter> {
         let SegmentHeader { base_offset, .. } = header;
         self.file.write_all(&header.encode())?;
         let index = IndexWriter::create(
@@ -778,7 +862,7 @@ impl BlankSegment {
             path: self.path,
             file: self.file,
             index,
-            size_bytes: SEGMENT_HEADER_LEN,
+            size_bytes: header.encoded_len(),
             synced_bytes: 0,
             next_offset: base_offset,
             record_count: 0,
@@ -790,6 +874,9 @@ impl BlankSegment {
             fail_next_sync: false,
             last_generation: None,
             known: Some(KnownGenerations::default()),
+            sealed: header.seal.is_some(),
+            takes_appends: true,
+            key,
         })
     }
 
@@ -853,14 +940,16 @@ pub struct ResumeState {
     pub(crate) known: Option<KnownGenerations>,
 }
 
-/// Refuse a record too large to write. A log checks this before it rolls for
+/// Refuse a record too large to write in a segment that is `sealed` or not;
+/// a sealed body also carries its tag. A log checks this before it rolls for
 /// a batch, so a refused record never starts a segment.
-pub(crate) fn check_sizes(records: &[AppendRecord]) -> Result<()> {
+pub(crate) fn check_sizes_sealed(records: &[AppendRecord], sealed: bool) -> Result<()> {
+    let tag = if sealed { SEAL_TAG_LEN as usize } else { 0 };
     for record in records {
         let publisher = record.publisher.as_deref();
         let headers = record.headers.as_deref().map(|headers| &headers[..]);
         if !body_fits(
-            body_len(record.payload.len(), headers, publisher),
+            body_len(record.payload.len(), headers, publisher) + tag,
             headers.is_some(),
         ) {
             return Err(StorageError::Unsupported(

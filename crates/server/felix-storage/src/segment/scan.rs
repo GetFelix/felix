@@ -7,12 +7,13 @@
 use crate::fs::File;
 use std::path::Path;
 
+use crate::encryption::OpenKeyring;
 use crate::io::read_at;
 use crate::log::{Offset, RecordMark, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::format::{
-    IndexEntry, RECORD_HEADER_LEN, RecordHeader, SEALED_SEGMENT_HEADER_LEN, SEGMENT_HEADER_LEN,
-    SegmentHeader, check_offset_continuity, decode_record_after,
+    IndexEntry, RECORD_HEADER_LEN, RecordHeader, SEALED_SEGMENT_HEADER_LEN, SegmentHeader,
+    check_offset_continuity, decode_record_after, decode_sealed_record_after,
 };
 use crate::segment::index::SparseIndex;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -234,11 +235,14 @@ pub fn scan_segment_with(
         index_spacing_bytes,
         start,
         repair,
+        None,
     )
 }
 
 /// [`scan_segment_with`] over the file as if it had been cut to `len` bytes,
-/// so recovery can plan what follows a truncation without making it.
+/// so recovery can plan what follows a truncation without making it, and
+/// with the shard's open keyring, which a sealed segment is read under.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_segment_upto(
     path: &Path,
     len: Option<u64>,
@@ -247,6 +251,7 @@ pub(crate) fn scan_segment_upto(
     index_spacing_bytes: u64,
     start: ScanStart,
     repair: TailRepair,
+    keys: Option<&OpenKeyring>,
 ) -> Result<ScanOutcome> {
     let file = File::open(path)?;
     let on_disk = file.metadata()?.len();
@@ -262,19 +267,20 @@ pub(crate) fn scan_segment_upto(
 
     // A segment header is written once, before any record, and is synced with
     // the first append. Damage here is never a repairable tail.
-    // A sealed segment is refused as `SegmentKey`, not as damage: a record
-    // log opens none with a keyring yet.
+    // A sealed segment without its key is refused as `SegmentKey`, not as
+    // damage, so recovery cuts nothing for want of a keyring.
     let header_bytes = cursor.slice_at(0, SEALED_SEGMENT_HEADER_LEN as usize)?;
-    let header = SegmentHeader::decode(header_bytes)
-        .and_then(|header| header.segment_key(None).map(|_| header))
+    let (header, key) = SegmentHeader::decode(header_bytes)
+        .and_then(|header| Ok((header, header.segment_key(keys)?)))
         .map_err(|err| annotate(err, 0))?;
 
+    let records_start = header.encoded_len();
     let (position, next_offset, rebuild_index) = match start {
-        ScanStart::Full => (SEGMENT_HEADER_LEN, header.base_offset, true),
+        ScanStart::Full => (records_start, header.base_offset, true),
         ScanStart::Resume {
             position,
             next_offset,
-        } => (position.max(SEGMENT_HEADER_LEN), next_offset, false),
+        } => (position.max(records_start), next_offset, false),
     };
 
     let mut state = ScanState {
@@ -338,7 +344,14 @@ pub(crate) fn scan_segment_upto(
             ));
         }
 
-        let decoded = match decode_record_after(record_header, record_slice) {
+        // A sealed record's checksum is checked before it is opened, so a
+        // torn write reads as one; one that verifies and will not open was
+        // changed, not torn, and is fatal unless it lies past the durable mark.
+        let decoded = match &key {
+            Some(key) => decode_sealed_record_after(record_header, record_slice, position, key),
+            None => decode_record_after(record_header, record_slice),
+        };
+        let decoded = match decoded {
             Ok((decoded, _)) => decoded,
             Err(err) => {
                 return state.finish_or_fail(
@@ -406,10 +419,13 @@ pub(crate) fn scan_segment_upto(
 ///
 /// Cheap enough to call on every segment at startup: it proves the file is ours
 /// and yields the base offset that everything else is relative to.
+///
+/// A sealed segment's header is refused unless `keys` holds its key.
 pub fn read_segment_header(
     path: &Path,
     segment_id: SegmentId,
     shard_label: &str,
+    keys: Option<&OpenKeyring>,
 ) -> Result<SegmentHeader> {
     let file = File::open(path)?;
     // Only the header is wanted, so nothing past it is read.
@@ -419,7 +435,7 @@ pub fn read_segment_header(
     };
     let bytes = cursor.slice_at(0, SEALED_SEGMENT_HEADER_LEN as usize)?;
     SegmentHeader::decode(bytes)
-        .and_then(|header| header.segment_key(None).map(|_| header))
+        .and_then(|header| header.segment_key(keys).map(|_| header))
         .map_err(corrupt)
 }
 

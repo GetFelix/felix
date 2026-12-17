@@ -14,9 +14,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use crate::disk_log::durable_mark::DurableMark;
+pub use crate::encryption::SegmentKeys;
 use crate::encryption::{OpenKeyring, SegmentKey, SegmentSalt};
 use crate::fs::{OpenOptions, read_dir, remove_file, rename};
 use crate::io::{sync_data, sync_dir};
@@ -65,17 +65,6 @@ pub struct FrameLogConfig {
     pub keys: Option<SegmentKeys>,
 }
 
-/// The keyring a [`FrameLog`] seals its segments under, shared by its
-/// shard. Two are equal only when they are the same keyring.
-#[derive(Clone)]
-pub struct SegmentKeys(pub Arc<OpenKeyring>);
-
-impl SegmentKeys {
-    pub fn new(keys: OpenKeyring) -> Self {
-        Self(Arc::new(keys))
-    }
-}
-
 impl FrameLogConfig {
     fn keyring(&self) -> Option<&OpenKeyring> {
         self.keys.as_ref().map(|keys| &*keys.0)
@@ -113,20 +102,6 @@ impl FrameLogConfig {
         FrameReader::open_with(path, first.get(), label, self.keyring())
     }
 }
-
-impl std::fmt::Debug for SegmentKeys {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl PartialEq for SegmentKeys {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for SegmentKeys {}
 
 /// Where a log with no entry starts: the index and the base offset of its
 /// first entry.

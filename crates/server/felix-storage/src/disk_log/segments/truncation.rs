@@ -9,11 +9,10 @@ use crate::io::sync_dir;
 use crate::log::{Offset, SegmentId};
 use crate::segment::format::SEGMENT_HEADER_LEN;
 use crate::segment::known::known_file_name;
-use crate::segment::scan::record_generation_at;
-use crate::segment::writer::ResumeState;
+use crate::segment::scan::{TailRepair, record_generation_at, scan_segment_upto};
+use crate::segment::writer::{ResumeState, new_header};
 use crate::segment::{
-    ScanStart, SegmentReader, SegmentWriter, SparseIndex, index_file_name, scan_segment,
-    segment_file_name,
+    ScanStart, SegmentReader, SegmentWriter, SparseIndex, index_file_name, segment_file_name,
 };
 use crate::{Result, metrics_names};
 
@@ -118,13 +117,18 @@ impl SegmentSet {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        let outcome = scan_segment(
+        let outcome = scan_segment_upto(
             &self.dir.join(segment_file_name(entry.descriptor.id)),
+            None,
             entry.descriptor.id,
             &self.label,
             self.config.index_spacing_bytes,
             ScanStart::Full,
-            self.config.repair_checksum_tail,
+            TailRepair {
+                checksum_tail: self.config.repair_checksum_tail,
+                unsynced_from: None,
+            },
+            self.config.keyring(),
         )?;
         self.active = SegmentWriter::reopen(
             &self.dir,
@@ -144,10 +148,11 @@ impl SegmentSet {
             self.config.reserve_limit_bytes(),
             self.config.index_spacing_bytes,
         )?;
-        self.active_reader = Arc::new(SegmentReader::open(
+        self.active_reader = Arc::new(SegmentReader::open_with(
             self.active.path(),
             self.active.id(),
             self.active.base_offset(),
+            self.config.keys.as_ref(),
         )?);
         Ok(())
     }
@@ -211,14 +216,15 @@ impl SegmentSet {
             self.active.size_bytes(),
             &self.label,
         )?;
-        let kept = crate::segment::scan::scan_segment_upto(
+        let kept = scan_segment_upto(
             self.active.path(),
             Some(end),
             self.active.id(),
             &self.label,
             self.config.index_spacing_bytes,
             ScanStart::Full,
-            crate::segment::scan::TailRepair::default(),
+            TailRepair::default(),
+            self.config.keyring(),
         )?;
         Ok(kept.last_generation.or_else(before))
     }
@@ -266,21 +272,23 @@ impl SegmentSet {
                 self.config.index_spacing_bytes,
             )?
         } else {
-            let mut created = SegmentWriter::create(
+            let mut created = SegmentWriter::create_with_header(
                 &self.dir,
                 id,
-                base_offset,
-                now_micros(),
-                self.config.reserve_limit_bytes(),
-                self.config.index_spacing_bytes,
+                new_header(base_offset, now_micros(), self.config.keyring())?,
+                (
+                    self.config.reserve_limit_bytes(),
+                    self.config.index_spacing_bytes,
+                ),
             )?;
             created.continue_generations(generation_floor);
             created
         };
-        self.active_reader = Arc::new(SegmentReader::open(
+        self.active_reader = Arc::new(SegmentReader::open_with(
             self.active.path(),
             self.active.id(),
             self.active.base_offset(),
+            self.config.keys.as_ref(),
         )?);
         self.bump_next_segment_id(id + 1);
         metrics::gauge!(metrics_names::SEGMENT_COUNT).set((self.sealed.len() + 1) as f64);

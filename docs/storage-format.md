@@ -243,8 +243,10 @@ Version 9 with `SEALED_FLAG`, or version 10 without it, is `SegmentFlags`.
 A reader reads the version first and then the whole header the version
 names. The first record starts at byte 52.
 
-No record log writes sealed segments yet. A scan or read of one refuses it
-at its header as `SegmentKey`, never as damage, so recovery cuts nothing.
+A record log with a keyring writes them, as
+[Sealed records](#sealed-records) says. Without its keyring, a scan or read
+refuses one at its header as `SegmentKey`, never as damage, so recovery
+cuts nothing.
 
 ### Record
 
@@ -289,8 +291,9 @@ its body (key and headers, payload and publisher, as above) is replaced by
 the body's AES-256-GCM ciphertext followed by the 16-byte tag. `payload_len`
 counts the tag, so a sealed record is 16 bytes longer than the same record
 in a plaintext segment, and the 64 MiB limit applies to the sealed length.
-Scans read producer marks and trim floors from the clear tag, so they need
-no key.
+Producer marks and trim floors stay readable in the clear tag. Recovery
+still opens every body, since a marked record's payload digest is part of
+what it rebuilds, so a scan needs the key.
 
 - The key is `HKDF-SHA-384(DEK, salt = segment salt, info = "felix segment
   key v1" ‖ keyring id ‖ data_key_id ‖ base_offset)`, all integers big
@@ -304,7 +307,24 @@ no key.
 - `header_crc` and `checksum` are taken as in version 9, over the bytes on
   disk, so damage reads as it does in a plaintext segment. A record whose
   checksum holds and whose body does not open is `BodyAuthentication`,
-  never repaired.
+  never repaired: it is the wrong keyring or a deliberate change.
+
+A record log with a keyring (`LogConfig::keys`) seals every segment it
+creates, at open, at a roll, at a reset or after a cut empties the log,
+under the keyring's newest data key and a fresh salt. Its writer seals each
+record in place as it encodes it. The log starts a new segment before it
+appends to an active segment that is:
+
+- sealed and was reopened, by an open or a truncation;
+- sealed and a write to it failed;
+- plaintext, so nothing new is written in the clear once the log has a
+  keyring.
+
+The reasons, and what happens to an active segment that holds nothing, are
+those of [sealed frames](#sealed-frames). The older segments of a log that
+gained a keyring stay plaintext and read as before, and a Raft log over a
+record log with a keyring marks the data root `encrypted-storage` before
+its first write, as one over frames does.
 
 ### Generations
 
