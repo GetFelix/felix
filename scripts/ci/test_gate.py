@@ -196,8 +196,8 @@ class PairedRule(unittest.TestCase):
         self.assertFalse(p99(ratios(6, 2.0, "p99_us", cell="rf3-1k"), mode="engine")["informational"])
 
     def test_a_paced_p99_is_void_when_the_baseline_cannot_hold_the_rate(self):
-        def paced(base_rate, head_p99):
-            row = lambda i, rate, tail: {"round": i, "target_msg_s": 100000, "msg_s": rate, "p99_us": tail}
+        def paced(base_rate, head_p99, target=100000):
+            row = lambda i, rate, tail: {"round": i, "target_msg_s": target, "msg_s": rate, "p99_us": tail}
             sides = {"baseline": [row(i, base_rate, 100.0) for i in range(6)],
                      "baseline_aa": [row(i, base_rate, 100.0) for i in range(6)],
                      "head": [row(i, 99900, head_p99) for i in range(6)]}
@@ -207,6 +207,25 @@ class PairedRule(unittest.TestCase):
         self.assertEqual((slow["status"], slow["ok"]), ("void", False))
         self.assertIn("0.85 of the offered rate", slow["reason"])
         self.assertEqual(paced(85000, 200.0)["status"], "fail", "a fail stays a fail")
+        unpaced = paced(99900, 90.0, target=None)
+        self.assertEqual((unpaced["status"], unpaced["ok"]), ("void", False))
+
+    def test_a_flat_out_rf3_p99_fail_leaves_the_run_passing_and_a_paced_one_does_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            def run(cell, head_rate, head_p99):
+                path = os.path.join(d, "rows")
+                with open(path, "w") as f:
+                    for i in range(6):
+                        for side, rate, tail in (("baseline", 99900, 100.0), ("head", head_rate, head_p99)):
+                            f.write(json.dumps({"cell": cell, "side": side, "round": i, "target_msg_s": 100000,
+                                                "msg_s": rate, "p99_us": tail}) + "\n")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return gate_perf.main(["compare", path])
+            self.assertEqual(run("rf3-1k", 99900, 200.0), 0)
+            self.assertEqual(run("rf3-1k", 90000, 90.0), 1)
+            self.assertEqual(run("rf3-1k-paced", 99900, 90.0), 0)
+            self.assertEqual(run("rf3-1k-paced", 99900, 200.0), 1)
+            self.assertEqual(run("rf3-1k-paced", 90000, 90.0), 1, "the head must hold the rate")
 
     def test_failover_uses_0_95_turned_over(self):
         data = ratios(6, 1.0, "outage_max_ms", cell="failover-x")
