@@ -162,6 +162,10 @@
      "path": "crates/server/felix-common"
     },
     {
+     "name": "felix-keys",
+     "path": "crates/server/felix-keys"
+    },
+    {
      "name": "felix-storage",
      "path": "crates/server/felix-storage"
     }

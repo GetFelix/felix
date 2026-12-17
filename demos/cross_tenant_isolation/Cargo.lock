@@ -1018,6 +1018,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "felix-keys"
+version = "0.8.0-preview.4"
+dependencies = [
+ "aws-lc-rs",
+ "crc32fast",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "felix-mqtt"
 version = "0.9.0-preview.0"
 dependencies = [
@@ -1093,10 +1103,12 @@ name = "felix-storage"
 version = "0.9.0-preview.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "crc",
  "crc32fast",
  "felix-common",
+ "felix-keys",
  "futures-util",
  "io-uring",
  "libc",
@@ -1108,6 +1120,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

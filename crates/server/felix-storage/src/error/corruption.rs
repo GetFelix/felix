@@ -239,6 +239,18 @@ pub enum CorruptionKind {
         detail: &'static str,
         found: u64,
     },
+    /// A shard's `keyring`, or a file sealed under it, is not the shape this
+    /// build writes. Never rebuilt: the keys it held cannot be.
+    Keyring {
+        detail: &'static str,
+    },
+    /// An encrypted body did not authenticate under its segment's key: the
+    /// ciphertext, its tag or the header it is bound to changed after it was
+    /// written. Damage, never a torn tail, because the CRC over the same
+    /// bytes passed.
+    BodyAuthentication {
+        len: usize,
+    },
 }
 
 impl fmt::Display for CorruptionKind {
@@ -368,6 +380,11 @@ impl fmt::Display for CorruptionKind {
             CorruptionKind::CounterRecord { detail, found } => {
                 write!(f, "counter record {detail} ({found})")
             }
+            CorruptionKind::Keyring { detail } => write!(f, "keyring {detail}"),
+            CorruptionKind::BodyAuthentication { len } => write!(
+                f,
+                "encrypted body of {len} bytes did not authenticate under its segment key"
+            ),
         }
     }
 }

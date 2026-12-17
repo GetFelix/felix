@@ -19,13 +19,32 @@ pub fn counter_record(bytes: &[u8]) {
 }
 
 /// Decode `bytes` as each small per-shard state file: the durable mark, the
-/// replica state, the replica set, the generation history and the producer
-/// snapshot. Also as the data directory's storage id and run state, the files
-/// outside a shard.
+/// replica state, the replica set, the generation history, the producer
+/// snapshot and the keyring. Also as the data directory's storage id and run
+/// state, the files outside a shard.
 pub fn sidecar_state(bytes: &[u8]) {
     crate::disk_log::fuzzing::sidecars(bytes);
+    keyring(bytes);
     storage_id(bytes);
     run_state(bytes);
+}
+
+/// A keyring that decodes re-encodes to exactly its bytes. The checksum is
+/// also patched, so the layout checks behind it are reached.
+fn keyring(bytes: &[u8]) {
+    use crate::encryption::Keyring;
+
+    let mut fixed = bytes.to_vec();
+    if fixed.len() >= 4 {
+        let body = fixed.len() - 4;
+        let crc = crc32fast::hash(&fixed[..body]);
+        fixed[body..].copy_from_slice(&crc.to_be_bytes());
+    }
+    for bytes in [bytes, fixed.as_slice()] {
+        if let Ok(keyring) = Keyring::decode(bytes) {
+            assert_eq!(keyring.encode().as_slice(), bytes);
+        }
+    }
 }
 
 fn run_state(bytes: &[u8]) {
