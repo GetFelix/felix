@@ -406,9 +406,17 @@ struct Traffic {
     calls: AtomicU64,
     failures: AtomicU64,
     failovers: AtomicU64,
+    /// Writes answered 503 "may still have committed", each settled by
+    /// sending it again.
+    unknown: AtomicU64,
     /// Longest stretch with no ready instance, in milliseconds — elections
     /// are allowed, outages are not.
     longest_gap_ms: AtomicU64,
+}
+
+/// Whether the answer leaves open if the write was committed.
+fn outcome_unknown(outcome: &Option<(u16, String)>) -> bool {
+    matches!(outcome, Some((503, body)) if body.contains("may still have committed"))
 }
 
 fn traffic_loop(
@@ -479,6 +487,21 @@ fn traffic_loop(
                     });
                 if let Some(addr) = retry {
                     stats.failovers.fetch_add(1, Ordering::Relaxed);
+                    outcome = http(addr, method, path, Some(&bearer), body);
+                }
+            }
+            // A write whose leader is lost can be answered "may still have
+            // committed". Every write here is safe to send again, and that
+            // must get a definite answer once there is a new leader.
+            if method == "POST" && outcome_unknown(&outcome) {
+                stats.unknown.fetch_add(1, Ordering::Relaxed);
+                eprintln!("UNKNOWN at {:?} {method} {path}", t0.elapsed());
+                let deadline = Instant::now() + Duration::from_secs(10).mul_f64(scale());
+                let mut next = apis.iter().copied().cycle();
+                while (outcome.is_none() || outcome_unknown(&outcome)) && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let addr = next.next().expect("an instance");
                     outcome = http(addr, method, path, Some(&bearer), body);
                 }
             }
@@ -826,10 +849,11 @@ fn the_group_survives_restart_kill_freeze_and_wipe_without_losing_a_write() {
     let calls = stats.calls.load(Ordering::Relaxed);
     let failures = stats.failures.load(Ordering::Relaxed);
     let failovers = stats.failovers.load(Ordering::Relaxed);
+    let unknown = stats.unknown.load(Ordering::Relaxed);
     let longest_gap = stats.longest_gap_ms.load(Ordering::Relaxed);
     let acked = acked.lock().expect("acked lock").clone();
     eprintln!(
-        "chaos: {calls} calls, {failures} failures, {failovers} failovers, \
+        "chaos: {calls} calls, {failures} failures, {failovers} failovers, {unknown} unknown, \
          longest no-ready gap {longest_gap}ms, {} acked writes",
         acked.len()
     );
@@ -839,6 +863,9 @@ fn the_group_survives_restart_kill_freeze_and_wipe_without_losing_a_write() {
     }
     assert!(calls > 30, "the traffic loop barely ran ({calls} calls)");
     assert_eq!(failures, 0, "calls failed during the faults");
+    // One write is in flight at a time and two faults take the leader without
+    // a drain: the kill and the freeze.
+    assert!(unknown <= 2, "{unknown} writes had no definite answer");
     assert!(
         longest_gap < 5_000,
         "an election gap became an outage: {longest_gap}ms"

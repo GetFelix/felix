@@ -1272,9 +1272,12 @@ async fn a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease()
     let cluster = Cluster::start(config).await.expect("start cluster");
     let nodes = cluster.node_ids();
     let leader = leader_among(&cluster, &nodes).await;
-    let mut owed = vec![b"before".to_vec()];
+    let mut owed = Vec::new();
     let mut unanswered = Vec::new();
-    publish_acked(&cluster, &leader, &owed[0]).await;
+    // Not owed: the leader of a `Leader` stream acknowledges it alone, so the
+    // cut can come before a follower has it.
+    let before = b"before".to_vec();
+    publish_acked(&cluster, &leader, &before).await;
 
     cluster.partition_node(&leader).expect("partition");
     // Longer than the lease (1.5 s) and the longest election timeout (2 s).
@@ -1306,6 +1309,10 @@ async fn a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease()
         let text = String::from_utf8_lossy(payload);
         assert_eq!(copies(&held, payload), 1, "{elected} holds {text:?}");
     }
+    assert!(
+        copies(&held, &before) <= 1,
+        "{elected} holds \"before\" twice"
+    );
     if let Err(wrong) = sent.check(&elected, &held) {
         panic!("{wrong}");
     }
@@ -1318,6 +1325,7 @@ async fn a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease()
             owed.contains(payload)
                 || unanswered.contains(payload)
                 || sent.in_doubt.contains(payload)
+                || *payload == before
                 || payload == b"harness-probe",
             "{elected} holds {text:?}, which nobody acknowledged"
         );
