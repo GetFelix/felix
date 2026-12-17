@@ -1253,3 +1253,26 @@ mod sealed {
         assert_eq!(SegmentHeader::sealed(1, 2, seal).encode(), expected);
     }
 }
+
+/// A plaintext header's reserved word lies past its checksum and is not
+/// read, so a nonzero one still decodes and re-encodes as zero.
+#[test]
+fn a_plaintext_headers_reserved_word_is_not_read() {
+    let header = SegmentHeader::new(35, 0x47_0009_0000_0023);
+    let mut buf = header.encode();
+    buf[28..32].copy_from_slice(&[0, 7, 0, 0]);
+    let decoded = SegmentHeader::decode(&buf).expect("reserved word is not read");
+    assert_eq!(decoded, header);
+    assert_eq!(decoded.encode()[28..32], [0; 4]);
+}
+
+/// The fuzzer's input from the first CI run of the sealed record target: a
+/// plaintext header with a nonzero reserved word.
+#[cfg(feature = "fuzzing")]
+#[test]
+fn the_fuzzer_accepts_a_plaintext_header_with_a_reserved_word() {
+    crate::fuzzing::sealed_record(&[
+        70, 76, 83, 71, 0, 9, 0, 0, 0, 35, 0, 71, 0, 9, 0, 0, 0, 35, 0, 0, 0, 0, 0, 0, 245, 213,
+        213, 98, 0, 7, 0, 0,
+    ]);
+}

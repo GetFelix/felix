@@ -153,12 +153,18 @@ pub fn sealed_frame(bytes: &[u8]) {
 
 /// Read `bytes` as a record segment header, and as a record of a sealed
 /// segment at a position its first byte picks, under one fixed key. A header
-/// that decodes re-encodes to exactly the bytes it took. A sealed record that
+/// that decodes re-encodes to exactly the bytes it read: all of a sealed
+/// header, and a plaintext header up to its checksum, since the plaintext
+/// header's reserved word is not read. A sealed record that
 /// opens re-encodes and seals to exactly its bytes, so nothing opens but
 /// what the key sealed there; with a key no input knows, the open must fail
 /// and must not panic.
 pub fn sealed_record(bytes: &[u8]) {
     use std::sync::OnceLock;
+
+    /// The bytes of a plaintext segment header that decoding reads: up to
+    /// and including `header_crc`.
+    const PLAINTEXT_HEADER_READ: usize = 28;
 
     use crate::encryption::{Keyring, OpenKeyring, SALT_LEN, SegmentKey, SegmentSalt};
     use crate::segment::format::{
@@ -167,7 +173,13 @@ pub fn sealed_record(bytes: &[u8]) {
 
     if let Ok(header) = SegmentHeader::decode(bytes) {
         let encoded = header.encode();
-        assert_eq!(encoded.as_slice(), &bytes[..encoded.len()]);
+        let read = if header.seal.is_some() {
+            encoded.len()
+        } else {
+            PLAINTEXT_HEADER_READ
+        };
+        assert_eq!(&encoded[..read], &bytes[..read]);
+        assert!(encoded[read..].iter().all(|&byte| byte == 0));
     }
 
     static KEY: OnceLock<SegmentKey> = OnceLock::new();
