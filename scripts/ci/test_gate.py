@@ -207,6 +207,14 @@ class PairedRule(unittest.TestCase):
         self.assertEqual((slow["status"], slow["ok"]), ("void", False))
         self.assertIn("0.85 of the offered rate", slow["reason"])
         self.assertEqual(paced(85000, 200.0)["status"], "fail", "a fail stays a fail")
+        # Undecided on a saturated runner: void, so no more rounds are added.
+        row = lambda i, rate, tail: {"round": i, "target_msg_s": 100000, "msg_s": rate, "p99_us": tail}
+        tails = [60.0, 100.0, 150.0, 80.0, 130.0, 100.0]
+        for rate, want in ((76000, "void"), (99900, "undecided")):
+            sides = {"baseline": [row(i, rate, 100.0) for i in range(6)],
+                     "baseline_aa": [row(i, rate, 100.0) for i in range(6)],
+                     "head": [row(i, 99900, t) for i, t in enumerate(tails)]}
+            self.assertEqual(p99({"rf3-1k-paced": sides}, require_aa=True)["status"], want, rate)
         unpaced = paced(99900, 90.0, target=None)
         self.assertEqual((unpaced["status"], unpaced["ok"]), ("void", False))
 

@@ -180,7 +180,7 @@ INFORMATIONAL_CELLS = frozenset({"queue-p1"})
 INFORMATIONAL_METRICS = frozenset({("rf3-1k", "p99_us")})
 
 # A paced cell whose baseline gets less than this share of the offered rate
-# measured a saturated runner.
+# measured a saturated runner: its p99 is void unless it failed outright.
 HELD_RATE = 0.97
 # The cells whose rows must say what rate was offered.
 RATED_CELLS = frozenset({"rf3-1k-paced"})
@@ -231,7 +231,8 @@ def judge_paired(cell, sides, key, rule, planned, require_aa):
         elif require_aa:
             status, v["reason"] = "void", "no complete A/A pair"
     v["status"] = status
-    if status == "pass" and key == "p99_us" and cell in RATED_CELLS:
+    # Undecided too, so a saturated runner does not climb the ladder to a fail.
+    if status in ("pass", "undecided") and key == "p99_us" and cell in RATED_CELLS:
         share = share_of_rate(sides.get("baseline", []), common)
         if share is None:
             status = v["status"] = "void"
