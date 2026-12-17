@@ -432,6 +432,8 @@ pub(crate) struct Proposal {
     /// A cache shard's writes that go in one entry with the rest of their
     /// drain ([`split_cache`]).
     one_entry: bool,
+    /// When the batch was queued, which its publisher's deadline runs from.
+    queued: tokio::time::Instant,
     /// Where openraft applied the batch, or why it did not.
     answer: oneshot::Sender<Result<Span, Unacknowledged>>,
 }
@@ -795,6 +797,7 @@ fn queued(
             bytes,
             records,
             one_entry: false,
+            queued: tokio::time::Instant::now(),
             answer,
         },
         Waiting {
@@ -836,6 +839,8 @@ pub(super) struct Drain {
     pub(super) bytes: usize,
     /// Set when the call is cache writes that go as one entry.
     pub(super) one_entry: bool,
+    /// When the first batch, the oldest, was queued.
+    pub(super) queued: tokio::time::Instant,
 }
 
 /// A drain's call as the publish task carries it to the write.
@@ -874,6 +879,7 @@ pub(super) fn drain(
     let expected = first.expected();
     let term = first.term;
     let one_entry = first.one_entry;
+    let queued = first.queued;
     let mut bytes = first.bytes;
     let mut records = first.records;
     let mut commands = first.commands;
@@ -906,6 +912,7 @@ pub(super) fn drain(
         expected,
         bytes,
         one_entry,
+        queued,
     }
 }
 
@@ -951,6 +958,7 @@ pub(crate) async fn run(
             expected,
             bytes,
             one_entry,
+            queued,
         } = drain(first, &mut queue, &mut held);
         // One word across the waits below, which every group's task keeps.
         let call = match (expected, one_entry) {
@@ -978,13 +986,15 @@ pub(crate) async fn run(
         let leading = leads(&raft);
         if leading {
             pace.wrote();
-            // Paced here, off the Raft core: a leader whose log is ahead of
-            // its disk spreads the wait across writes, and the core keeps
+            // Held or paced here, off the Raft core, so the core keeps
             // sending heartbeats. Followers append what they are sent.
             if log.store.paced()
-                && until_stopped(log.store.admit(bytes as u64), &stop)
-                    .await
-                    .is_none()
+                && until_stopped(
+                    Box::pin(log.store.admit(bytes as u64, queued, replicated(&raft))),
+                    &stop,
+                )
+                .await
+                .is_none()
             {
                 return;
             }
@@ -1273,6 +1283,22 @@ impl Lease {
         };
         let _ = tokio::time::timeout(self.length, answered).await;
     }
+}
+
+/// Whether the group has another voter. Only then does a leader pace its
+/// writes: pacing protects heartbeats and the quorum, and a lone voter has
+/// neither.
+fn replicated(raft: &Raft<ShardTypes, Machine>) -> bool {
+    use openraft::async_runtime::watch::WatchReceiver;
+    let metrics = raft.metrics();
+    let metrics = metrics.borrow_watched();
+    metrics
+        .membership_config
+        .membership()
+        .voter_ids()
+        .take(2)
+        .count()
+        > 1
 }
 
 fn leads(raft: &Raft<ShardTypes, Machine>) -> bool {

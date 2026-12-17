@@ -994,13 +994,11 @@ control plane's metadata log still stores entries as records (see
   rise past the old segment. So only the newest live segment can have a
   torn tail, and a sealed segment with one fails the open. At most one seal
   is pending. Meanwhile the new segment may grow past the segment size up
-  to a ceiling, and a leader's append that would pass it waits for the
-  seal without holding the log's lock. A follower's does not wait. The ceiling is twice the most written
+  to a ceiling. The ceiling is twice the most written
   while any of the last 32 seals was pending, between a quarter of a
-  segment and a whole one. A leader's appends wait at most 100 ms in all
-  for one seal, because openraft's core awaits each append. If the seal
-  is still pending then, they write on into the active segment, which
-  grows past the ceiling, until the seal lands. No second roll
+  segment and a whole one. An append that reaches it with the seal still
+  pending writes on into the active segment, because openraft's core awaits
+  each append, and the leader holds new writes until the seal lands. No second roll
   happens while a seal is pending, so the rule above holds however large
   the segment grows. `felix_storage_raft_log_seal_ceiling_total` counts
   the appends that reached the ceiling, `felix_storage_raft_log_ceiling_passed_total`
