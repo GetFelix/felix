@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797503956751,
+  "lastUpdate": 1797520927424,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -110352,6 +110352,72 @@ window.BENCHMARK_DATA = {
             "range": "976.20",
             "unit": "us",
             "extra": "trials: 5\nmedian: 546.00\nmean: 973.80\nstdev: 976.20\ncv: 100.25%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "14b5233cbdf167ace153b5f1ad1238bf758a9a58",
+          "message": "build(deps): bump the base-images group across 1 directory with 2 updates (#3862)\n\nBumps the base-images group with 2 updates in the /docker directory: otel/opentelemetry-collector-contrib and prom/prometheus.\n\n\nUpdates `otel/opentelemetry-collector-contrib` from 0.166.0 to 0.167.0\n\nUpdates `prom/prometheus` from v3.16.0 to v3.17.0\n\n---\nupdated-dependencies:\n- dependency-name: otel/opentelemetry-collector-contrib\n  dependency-version: 0.167.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: base-images\n- dependency-name: prom/prometheus\n  dependency-version: v3.17.0\n  dependency-type: direct:production\n  dependency-group: base-images\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-17T07:10:58-08:00",
+          "tree_id": "bd645bf3450f38e8a673dc2d1ef5e2aa0c706958",
+          "url": "https://github.com/GetFelix/felix/commit/14b5233cbdf167ace153b5f1ad1238bf758a9a58"
+        },
+        "date": 1797520879148,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 145,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 145.00\nmean: 145.60\nstdev: 0.89\ncv: 0.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 204,
+            "range": "13.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 204.00\nmean: 211.20\nstdev: 13.59\ncv: 6.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 284,
+            "range": "1155.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 284.00\nmean: 1068.20\nstdev: 1155.12\ncv: 108.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 187,
+            "range": "4.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 188.80\nstdev: 4.66\ncv: 2.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 396,
+            "range": "12.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 396.00\nmean: 393.40\nstdev: 12.38\ncv: 3.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1008,
+            "range": "520.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1008.00\nmean: 1086.20\nstdev: 520.16\ncv: 47.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
