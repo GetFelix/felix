@@ -173,7 +173,7 @@ impl Default for RuntimeConfig {
             max_elections_at_once: 64,
             group_threads: default_group_threads(),
             cache_threads: default_cache_threads(),
-            commit_hold: Duration::from_millis(1),
+            commit_hold: Duration::ZERO,
             beat_window: Duration::from_millis(1),
         }
     }
