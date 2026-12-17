@@ -1,0 +1,1 @@
+- A durable stream's leader whose disk cannot keep up holds new writes for a shorter time. It now holds them once one segment is waiting to reach the disk, where it used to let nearly two build up. On a disk that takes about 265 MB/s, that had stopped writes for about 2.3 s at a time (#3887).

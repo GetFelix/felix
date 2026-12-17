@@ -343,7 +343,8 @@ its append thread, which slows the writes to the disk's rate at every roll,
 and it has no Raft core to hold up: its stalls showed up as a p99 of about
 470 ms and no errors.
 
-Under `Periodic` or `OnCommit` two things keep a leader ahead of that:
+Three things keep the core clear of that. The pacing applies under
+`Periodic` and `OnCommit`, the rest in every mode:
 
 - A leader paces its own writes once its last sync fell behind (the log
   took in at least as many bytes while it ran as it covered), more than
@@ -365,23 +366,48 @@ Under `Periodic` or `OnCommit` two things keep a leader ahead of that:
   about as much meanwhile, so it stays short of the ceiling. A disk that
   keeps up is never paced.
 
-- A leader's appends at the seal's ceiling wait up to 100 ms in all for
-  that seal, then write on into the active segment until it lands. Once
-  one append has written past, later appends go straight past without
-  stopping at the ceiling: stopping each one to ask for a flush and take a
-  second trip to a blocking worker doubled p50 on `rf3-64k-b1` with no
-  backlog. This is a backstop for the pacing. The budget is per seal, not per append, so a
-  seal that takes seconds costs the leader one short wait rather than
-  100 ms on every append. A follower's append writes on past the ceiling
-  at once: its core awaits the append too, and a follower core waiting on
-  its disk stops answering the leader.
+- An append at the seal's ceiling writes on into the active segment at
+  once, on a leader and a follower alike. Once one append has written past,
+  later appends go straight past without stopping at the ceiling: stopping
+  each one to ask for a flush and take a second trip to a blocking worker
+  doubled p50 on `rf3-64k-b1` with no backlog.
+
+- With a segment's worth of bytes unsynced (at least 16 MiB), a leader
+  holds new proposals until all that was written by then is synced, or until
+  2.5 s after each was queued. It does the same once its appends have written
+  past the ceiling, until that seal lands.
+  That is half a publish's default quorum timeout, which runs from the same
+  moment, so a held publish still has time to commit. With
+  `FELIX_PUBLISH_QUORUM_TIMEOUT_MS` set below that, a held publish can time
+  out. The hold is on the proposer task too. Without it the writes went on making
+  the seal's flush longer, and the kernel's dirty-page throttling stalled
+  the Raft core instead.
+
+A leader's append used to wait up to 100 ms at the ceiling for the seal. On
+one node writing about 280 MB/s the seal takes longer than that to land, so
+the wait only stalled the core and every ack in flight: `rf1-1k` p99 went
+from 6 ms to 45 ms (#3870).
+
+The limit is on unsynced bytes because waiting only for an overdue seal let
+two segments build up, the sealed one and the active one, and the hold then
+lasted the sync of both. On one node whose disk takes about 265 MB/s, writes
+stopped for about 2.3 s at a time, against 0.9 s on v0.7.3, which lets one
+segment build up (#3887). The hold waits for everything written, not just
+until the backlog is back under the limit, because the limit would be reached
+again at once: many short holds touch more writes than a few longer ones.
+
+At half the limit the leader asks for a flush rather than leave it to the
+next periodic sync, so a disk that keeps up never reaches the limit.
+
+A group that is its own only voter is held the same way but not
+paced. It has no heartbeats or quorum to protect, and pacing spread a wait
+over most of its writes.
 
 Appends start no writeback of their own. Starting it every 16 MiB
 written (`sync_file_range` on Linux) was meant to leave a seal less to
 flush. On `rf3-64k-b1` under `Periodic`, each paired against the build
 before it, p99 was 1.30 times the baseline's with writeback and 1.02
-times without, with p50 level in both. The ceiling budget above already
-keeps a slow seal off the Raft core (#3732).
+times without, with p50 level in both (#3732).
 
 Pacing looks only at the leader's own backlog, so it does not bound a
 slow follower. A follower whose disk is slower than the leader's writes
@@ -390,27 +416,28 @@ then is the kernel's dirty-page throttling, which blocks its writes once
 enough is unwritten. Under `Periodic` the leader is not held back by one
 slow follower: the other follower makes the quorum.
 
-`felix_storage_raft_log_admit_wait_seconds` records each paced wait.
+`felix_storage_raft_log_admit_wait_seconds` records each paced wait and
+each hold.
 `felix_storage_raft_log_seal_ceiling_total` counts the appends that stopped
-at the ceiling, `felix_storage_raft_log_ceiling_wait_seconds` how long each
-leader's waited, and `felix_storage_raft_log_ceiling_passed_total` those
-that then wrote past it, one per seal. A wait on the backlog itself, with no seal pending, was tried and
-dropped: one sync on that disk takes about a second, so a wait of 100 ms
-never saw it land and only added 100 ms steps to p99. Pacing by bytes
+at the ceiling, and `felix_storage_raft_log_ceiling_passed_total` those
+that then wrote past it, one per seal. A wait of 100 ms on the backlog was tried and
+dropped: one sync on that disk takes about a second, so the wait never saw
+it land and only added 100 ms steps to p99. Pacing by bytes
 over the measured rate spreads the same braking thinly across every write.
 
 `a_seal_held_at_the_ceiling_leaves_the_leader_answering`
 (`felix-replication`, `raft/tests/core_stall.rs`) holds the leader's flushes
-for 3 s while writes fill segments of 64 KiB. Without the bounded wait the
-core answers nothing for 3 s; with it, the longest gap is about 200 ms.
+for 3 s while writes fill segments of 64 KiB, and checks that the core keeps
+answering. `a_held_write_goes_on_before_its_deadline` does the same with
+writes that go through the proposer, and checks that none is held past its
+deadline.
 `a_paced_leader_spreads_the_wait_and_keeps_answering` in the same file
 paces a leader at 150 KB/s: the writes take what their bytes take at that
 rate, none waits more than about 60 ms, and the core answers within a few
 ms. `a_follower_core_never_waits_on_a_pending_seal` holds one follower's
-flushes the same way: its core answers within about 20 ms, against 1.7 s
-when a follower waits at the ceiling like a leader. The pacing tests are
-in `raft_log/frame_store/tests/admission.rs`, and the pacing rule and the
-ceiling's budget on their own in `raft_log/frame_store/writer/tests.rs`.
+flushes the same way: its core answers within about 20 ms. The pacing tests are
+in `raft_log/frame_store/tests/admission.rs`, and the pacing rule on
+its own in `raft_log/frame_store/writer/tests.rs`.
 The writeback tests are in `raft_log/frame_store/tests/writeback.rs`.
 `a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix` and
 `a_process_crash_past_the_ceiling_keeps_every_written_entry`

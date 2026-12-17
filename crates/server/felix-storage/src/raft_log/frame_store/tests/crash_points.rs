@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
-use crate::raft_log::frame_store::writer::APPEND_WAIT;
 use crate::raft_log::tests::TestEntry;
 use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAME_SEGMENT_SUFFIX, FrameSegmentHeader};
 use crate::sim_fs;
@@ -668,73 +667,25 @@ async fn a_poison_waits_for_a_truncation_it_raced() {
     }
 }
 
-/// **A leader's append at the ceiling waits a little, without a lock or a
-/// blocking worker, and then lets the segment grow** (#3666). openraft's
-/// core awaits the append, so an append that waited for the seal as long as
-/// a slow fsync takes would hold back the leader's heartbeats and lose it
-/// the leadership. With one blocking thread and every flush held back, an
-/// append past the ceiling waits about [`APPEND_WAIT`], syncs nothing
-/// itself, and writes on into the active segment with no second roll. The
+/// **An append at the ceiling writes on at once** (#3666, #3870). openraft's
+/// core awaits the append, and a seal whose flush is slow enough to reach
+/// the ceiling takes seconds, so any wait here only holds up heartbeats and
+/// every ack in flight. With every flush held back, the append syncs nothing
+/// itself and writes on into the active segment with no second roll. The
 /// seal then finishes as usual, and the log reads back whole.
 #[test]
-fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
-    let (waited, _) = at_the_ceiling("ceiling", true, APPEND_WAIT);
-    assert!(
-        waited >= APPEND_WAIT / 2,
-        "the append did not wait at the ceiling ({waited:?})"
-    );
-}
-
-/// **A follower's append at the ceiling does not wait on the seal at all.**
-/// Its core awaits the append too, and a follower's core that waits on the
-/// disk stops answering the leader and its votes. The append writes on past
-/// the ceiling at once, as the leader's does after its wait.
-#[test]
-fn a_follower_append_at_the_ceiling_writes_on_at_once() {
-    // A long budget, so a follower that waited would plainly show it.
-    let (waited, _) = at_the_ceiling("ceiling-follower", false, Duration::from_secs(2));
-    assert!(
-        waited < Duration::from_millis(500),
-        "a follower's append waited {waited:?} on a pending seal"
-    );
-}
-
-/// **A leader's appends share one wait per pending seal.** Once they have
-/// waited the budget, later appends at the ceiling write on at once until
-/// that seal lands, so a seal that takes seconds does not hold every
-/// append for the budget and cut the leader to a few appends a second.
-#[test]
-fn a_leader_waits_at_the_ceiling_once_per_seal() {
-    let budget = Duration::from_secs(1);
-    let (first, second) = at_the_ceiling("ceiling-budget", true, budget);
-    assert!(
-        first >= budget / 2,
-        "the first append did not wait at the ceiling ({first:?})"
-    );
-    assert!(
-        second < budget / 2,
-        "a second append waited {second:?} on a seal whose budget was spent"
-    );
-}
-
-/// Roll with the seal's sync held, append past the ceiling twice on a log
-/// that leads (or not) and waits at most `budget` per seal, and return how
-/// long each append took. Checks they synced nothing and rolled no second
-/// time, that only the first stopped at the ceiling, and that the log reads
-/// back whole once the seal lands.
-fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Duration) {
+fn an_append_at_the_ceiling_writes_on_at_once() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
         .enable_all()
         .build()
         .expect("runtime");
-    let waited = runtime.block_on(async {
-        let sim = Sim::new(name, 0);
+    runtime.block_on(async {
+        let sim = Sim::new("ceiling", 0);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
-        store.set_leading(leading);
-        store.set_ceiling_wait_for_tests(budget);
+        store.set_ceiling_wait_for_tests(Duration::ZERO);
         let _release = Releasing(store.clone());
         let written = history(0..80);
         append_flushed(&mut raft, &written[..2]).await;
@@ -745,18 +696,15 @@ fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Dur
         let (syncs, fsyncs, seals) = (store.syncs(), store.fsyncs_started(), store.seals());
         let sealing = store.sealing();
         assert!(sealing.is_some(), "no seal pending");
-        let mut waited = Vec::new();
         let mut stops = Vec::new();
         for at in [appended, appended + 5] {
             let stopped = store.ceiling_stops();
-            let asked = std::time::Instant::now();
             drop(
                 tokio::time::timeout(BOUND, append(&mut raft, &written[at..at + 5]))
                     .await
-                    .expect("an append past the ceiling returned while the seal was held")
+                    .expect("an append waited at the ceiling for the held seal")
                     .expect("append"),
             );
-            waited.push(asked.elapsed());
             stops.push(store.ceiling_stops() - stopped);
         }
         assert_eq!(
@@ -773,10 +721,83 @@ fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Dur
         append_flushed(&mut raft, &written[more..more + 10]).await;
         assert_eq!(all(&raft).await.expect("read"), written[..more + 10]);
         release(&store);
-        (waited[0], waited[1])
     });
     runtime.shutdown_background();
-    waited
+}
+
+/// **Once a leader's appends write past a pending seal's ceiling, its
+/// proposer holds new writes until the seal lands** (#3870). Writes that
+/// went on only made the seal's flush longer, and on a slow disk the
+/// kernel's throttling then stalled the Raft core instead. The hold is off
+/// the core, ends when the seal settles, and lets a write through when it
+/// runs out.
+#[test]
+fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let sim = Sim::new("seal-hold", 0);
+        let mut raft = sim.open_written(FsyncMode::None);
+        let store = raft.frame_store().clone();
+        store.set_ceiling_wait_for_tests(Duration::ZERO);
+        let _release = Releasing(store.clone());
+        let written = history(0..80);
+        append_flushed(&mut raft, &written[..2]).await;
+        spare_ready(&store).await;
+        let turn = store.hold_syncs().await;
+        let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Rolled).await;
+        store.release_fsyncs();
+        assert!(
+            !store.admission_due(),
+            "writes held before any passed the ceiling"
+        );
+        drop(
+            append(&mut raft, &written[appended..appended + 5])
+                .await
+                .expect("append"),
+        );
+        assert!(
+            store.ceiling_stops() > 0,
+            "the append never reached the ceiling"
+        );
+        assert!(
+            store.admission_due(),
+            "a seal past its ceiling held no write"
+        );
+        store.set_seal_hold_for_tests(Duration::from_millis(50));
+        tokio::time::timeout(BOUND, store.admit(1, tokio::time::Instant::now(), true))
+            .await
+            .expect("the hold did not run out");
+        assert!(store.sealing().is_some(), "the held seal landed");
+        assert!(store.admission_due(), "the next write was not held in turn");
+
+        store.set_seal_hold_for_tests(BOUND);
+        let admitting = tokio::spawn({
+            let store = store.clone();
+            async move { store.admit(1, tokio::time::Instant::now(), true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !admitting.is_finished(),
+            "a write went on past an overdue seal"
+        );
+        drop(turn);
+        tokio::time::timeout(BOUND, admitting)
+            .await
+            .expect("the write was held after the seal landed")
+            .expect("admit");
+        assert!(store.sealing().is_none(), "admitted before the seal landed");
+        assert!(
+            !store.admission_due(),
+            "writes still held after the seal landed"
+        );
+        release(&store);
+    });
+    runtime.shutdown_background();
 }
 
 /// Fill the active segment past the ceiling while its predecessor's seal is

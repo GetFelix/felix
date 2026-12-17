@@ -166,7 +166,7 @@ async fn a_leader_core_keeps_answering_while_a_purge_waits_on_a_slow_flush() {
 /// them, its writes fill the active segment to the ceiling within a few
 /// segments' worth. The append there used to wait for the seal, and the
 /// core with it, so the leader sent no heartbeat and lost its leadership.
-/// It now waits briefly and writes on, so the core keeps answering and
+/// It now writes on at once, so the core keeps answering and
 /// writes keep committing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seal_held_at_the_ceiling_leaves_the_leader_answering() {
@@ -233,6 +233,118 @@ async fn a_seal_held_at_the_ceiling_leaves_the_leader_answering() {
         "the leader's core answered nothing for {longest:?} while a seal was held"
     );
     assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
+    cluster.stop().await;
+}
+
+/// One 4 KiB publish through the proposer.
+fn publish_4k() -> Batch {
+    Batch {
+        expected: None,
+        trim: None,
+        commit: false,
+        records: vec![Record {
+            timestamp_micros: 1_700_000_000,
+            payload: Bytes::from(vec![7u8; 4 * 1024]),
+            headers: None,
+        }],
+        ack: AckAt::Written,
+        term: None,
+        producer: None,
+        publisher: None,
+    }
+}
+
+/// **A write held for an overdue seal is held once, not once per drain**
+/// (#3870). With the leader's flushes held for 8 s, its writes pass the
+/// ceiling and the proposer holds the ones that follow. A write queued while
+/// another is held goes on 2.5 s after it was queued, well inside a
+/// publish's 5 s deadline, and the core keeps answering throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_write_goes_on_before_its_deadline() {
+    const HELD: Duration = Duration::from_secs(8);
+    let mut cluster = Cluster::new(true);
+    cluster.segment_bytes = Some(64 * 1024);
+    cluster.form_relaxed(0, &BROKERS).await;
+    let leader = cluster.elected(0).await;
+    let raft = cluster
+        .runtime(&leader.broker)
+        .group(&shard(0))
+        .expect("group")
+        .raft()
+        .clone();
+    let engine = Arc::new(RaftEngine::new(cluster.runtime(&leader.broker)));
+    let log = cluster.logs[&(leader.broker.to_string(), 0)].clone();
+    let guard = log.hold_flushes().await;
+    let until = Instant::now() + HELD;
+    // Staggered, so writes queue while the proposer holds an earlier one.
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                let mut longest = Duration::ZERO;
+                tokio::time::sleep(Duration::from_millis(50) * writer).await;
+                while Instant::now() < until {
+                    let asked = Instant::now();
+                    let shard = engine.shard(&shard(0)).expect("a member here");
+                    tokio::time::timeout(PATIENCE, shard.propose(publish_4k()))
+                        .await
+                        .expect("in time")
+                        .expect("written");
+                    longest = longest.max(asked.elapsed());
+                }
+                longest
+            })
+        })
+        .collect();
+    let core = longest_answer(&raft, HELD).await;
+    let mut longest = Duration::ZERO;
+    for writer in writers {
+        longest = longest.max(writer.await.expect("writer"));
+    }
+    drop(guard);
+    eprintln!("held writes: longest {longest:?}, longest core answer {core:?}");
+    assert!(
+        longest > Duration::from_secs(1),
+        "no write was held for the seal ({longest:?})"
+    );
+    assert!(
+        longest < Duration::from_secs(4),
+        "a write was held {longest:?}, near or past a publish's deadline"
+    );
+    assert!(
+        core < Duration::from_millis(500),
+        "the leader's core answered nothing for {core:?} while writes were held"
+    );
+    assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
+    cluster.stop().await;
+}
+
+/// **A group with one voter does not pace its writes** (#3870). At the rate
+/// set here one paced write would take over a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_voter_does_not_pace_its_writes() {
+    let mut cluster = Cluster::new(true);
+    cluster.open_relaxed(0, &BROKERS).await;
+    let broker = BROKERS[0];
+    let runtime = cluster.runtime(broker);
+    runtime
+        .initialize(&shard(0), [MemberId::new(broker, 1)].into())
+        .await
+        .expect("initialize");
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.status(&shard(0)).expect("a member here").role != Role::Leader {
+        assert!(Instant::now() < deadline, "the lone voter never led");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cluster.logs[&(broker.to_string(), 0)].set_admission_for_tests(50.0, 1);
+    let engine = RaftEngine::new(runtime);
+    for _ in 0..5 {
+        let shard = engine.shard(&shard(0)).expect("a member here");
+        tokio::time::timeout(Duration::from_secs(10), shard.propose(publish_4k()))
+            .await
+            .expect("a lone voter's write was paced")
+            .expect("written");
+    }
     cluster.stop().await;
 }
 
@@ -327,7 +439,7 @@ async fn a_paced_leader_spreads_the_wait_and_keeps_answering() {
 /// #3666: a follower's core never waits on a pending seal. With one
 /// follower's flushes held, the writes it is sent fill segments past their
 /// ceiling, and its core keeps answering: it writes past the ceiling
-/// instead of waiting, as a leader does only after a brief wait.
+/// instead of waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_core_never_waits_on_a_pending_seal() {
     const SEGMENT: u64 = 64 * 1024;
@@ -361,9 +473,6 @@ async fn a_follower_core_never_waits_on_a_pending_seal() {
     };
     let before = last();
 
-    // A budget as long as the hold, so a follower that waited at the
-    // ceiling would stall its core for the whole hold.
-    log.set_ceiling_wait_for_tests(SLOW_FLUSH);
     hold_flushes_a_while(log.clone()).await;
     let writing = Arc::new(AtomicBool::new(true));
     let writers: Vec<_> = (0..4)
