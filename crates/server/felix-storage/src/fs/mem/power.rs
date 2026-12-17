@@ -109,15 +109,12 @@ pub(super) fn torn_append(
 /// whole.
 fn whole_records(segment: &[u8], from: usize, limit: usize) -> usize {
     use crate::segment::format::{RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader};
-    use crate::segment::frame::{
-        FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, decode_frame_header,
-    };
+    use crate::segment::frame::{FrameSegmentHeader, decode_frame_header};
     // A Raft append writes several frames at once, so it can come back as
-    // some of them, whole, which is a clean log too.
-    if let Some(Ok(_)) = segment
-        .get(..FRAME_SEGMENT_HEADER_LEN as usize)
-        .map(FrameSegmentHeader::decode)
-    {
+    // some of them, whole, which is a clean log too. The header decodes
+    // from the front of the segment whatever its length, plaintext or
+    // sealed.
+    if FrameSegmentHeader::decode(segment).is_ok() {
         let mut at = from;
         while let Ok(frame) = decode_frame_header(&segment[at..]) {
             let next = at + frame.total_len as usize;

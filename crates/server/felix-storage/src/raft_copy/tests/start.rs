@@ -1377,6 +1377,7 @@ async fn frame_log_of(dir: &Path, entries: &[crate::raft_log::tests::TestEntry])
             index_spacing_bytes: 48,
             preallocate: false,
             repair_checksum_tail: false,
+            keys: None,
         },
         fsync_mode: crate::log::FsyncMode::OnCommit,
     };

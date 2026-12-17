@@ -41,6 +41,10 @@ pub(super) fn load(dir: &Path) -> Option<DurableMark> {
 /// left by a truncation that removed the segments after it, or by an open
 /// that removed an unfinished one; it was synced whole, so it is judged
 /// strictly.
+///
+/// The plaintext header's length is the floor for a sealed segment too:
+/// the longer sealed header is checked whole when the segment opens, never
+/// judged as a tail.
 pub(super) fn unsynced_from(mark: Option<DurableMark>, first: Index) -> Option<u64> {
     let mark = mark?;
     let first = first.get();

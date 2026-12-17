@@ -398,6 +398,7 @@ mod engine_log {
                 index_spacing_bytes: 4096,
                 preallocate: false,
                 repair_checksum_tail: false,
+                keys: None,
             },
             fsync_mode: felix_storage::log::FsyncMode::None,
         };

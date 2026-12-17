@@ -1,4 +1,5 @@
 use crate::log::Index;
+use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
 use tempfile::tempdir;
 
 use super::*;
@@ -224,6 +225,7 @@ fn the_index_is_rebuilt_from_the_frames() {
         &written,
         &index_path,
         segment_header(10, 200),
+        None,
         0,
         64,
     )

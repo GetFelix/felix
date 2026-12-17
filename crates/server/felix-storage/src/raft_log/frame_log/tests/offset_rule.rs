@@ -182,7 +182,7 @@ fn a_frame_whose_bit_does_not_follow_is_refused_at_open() {
     drop(log);
     let frame = frame_from_entry::<Types, Codec>(&Codec, &blank(1, 2), 2, true, 7).expect("frame");
     let mut bytes = std::fs::read(segment_path(dir.path(), Index::new(1))).expect("read");
-    frame.encode(&mut bytes);
+    frame.encode(&mut bytes, None);
     std::fs::write(segment_path(dir.path(), Index::new(1)), bytes).expect("write");
     open_wide(dir.path(), 1 << 20).expect_err("an underived bit");
 }

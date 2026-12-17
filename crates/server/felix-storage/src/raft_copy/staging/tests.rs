@@ -55,6 +55,7 @@ impl Store for FrameStore {
                 index_spacing_bytes: 48,
                 preallocate: false,
                 repair_checksum_tail: false,
+                keys: None,
             },
             fsync_mode: FsyncMode::OnCommit,
         }

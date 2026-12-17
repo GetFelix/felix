@@ -892,6 +892,25 @@ need no key.
   checksum holds and whose body does not open is `BodyAuthentication`,
   never repaired: it is either the wrong key or a deliberate change.
 
+A Raft frame log with a keyring seals every segment it creates, under the
+keyring's newest data key and a fresh salt. Its writer seals each frame in
+place as it encodes it, so the checksum is taken once, over the
+ciphertext. The log starts a new segment before it appends to an active
+segment that is:
+
+- sealed and was reopened, by an open or a truncation, since bytes past
+  its end may already be on the device, sealed at the positions the next
+  frames would take;
+- sealed and a write to it failed, once the failed bytes are cut back off;
+- plaintext, so nothing new is written in the clear once the log has a
+  keyring.
+
+One that holds frames is sealed as at a roll. One that holds none is
+removed and created again, with a new salt. The older segments of a log
+that gained a keyring stay plaintext and read as before. A log without a
+keyring refuses a sealed segment at its first read as `SegmentKey`, never
+as damage.
+
 ### Frame index
 
 `<id>.index` beside a frame segment has the record index's 24-byte header

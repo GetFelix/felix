@@ -28,6 +28,7 @@ fn config() -> FrameLogConfig {
         index_spacing_bytes: 48,
         preallocate: false,
         repair_checksum_tail: false,
+        keys: None,
     }
 }
 
@@ -660,6 +661,7 @@ fn a_retired_piece_at_the_tail_fails_the_open_and_is_not_cut() {
     let repairing = FrameLogConfig {
         segment_bytes: 1 << 20,
         repair_checksum_tail: true,
+        keys: None,
         ..config()
     };
     let err = FrameLog::open(dir.path(), LABEL, repairing, START, None, &[]).expect_err("a piece");
@@ -703,6 +705,7 @@ fn a_retired_piece_inside_the_log_fails_the_open() {
 
     let repairing = FrameLogConfig {
         repair_checksum_tail: true,
+        keys: None,
         ..config()
     };
     let err = FrameLog::open(dir.path(), LABEL, repairing, START, None, &[]).expect_err("a piece");
@@ -917,3 +920,4 @@ mod crash_points;
 
 mod epoch_start;
 mod offset_rule;
+mod sealed;

@@ -8,13 +8,14 @@
 
 use std::path::Path;
 
+use crate::encryption::{OpenKeyring, SegmentKey};
 use crate::fs::File;
 use crate::log::{Index, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry};
 use crate::segment::frame::{
-    FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameSegmentHeader, decode_frame_after,
-    decode_frame_header,
+    Frame, FrameHeader, FrameSegmentHeader, SEALED_FRAME_SEGMENT_HEADER_LEN, decode_frame_after,
+    decode_frame_header, decode_sealed_frame_after,
 };
 use crate::{Corruption, Result, StorageError};
 
@@ -31,22 +32,42 @@ pub struct FrameReader {
     label: String,
     segment_id: SegmentId,
     header: FrameSegmentHeader,
+    /// The key a sealed segment's bodies open under.
+    key: Option<SegmentKey>,
 }
 
 impl FrameReader {
-    /// Open the segment at `path`; `label` names its log in errors.
+    /// Open the plaintext segment at `path`; `label` names its log in
+    /// errors. A sealed segment is refused: see [`Self::open_with`].
     pub fn open(path: &Path, segment_id: SegmentId, label: &str) -> Result<Self> {
+        Self::open_with(path, segment_id, label, None)
+    }
+
+    /// Open the segment at `path`, plaintext or sealed. A sealed one takes
+    /// its key from `keys`, the shard's open keyring, and is refused when
+    /// that does not hold the key it names.
+    pub fn open_with(
+        path: &Path,
+        segment_id: SegmentId,
+        label: &str,
+        keys: Option<&OpenKeyring>,
+    ) -> Result<Self> {
         let file = File::open(path)?;
         let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
-        let header =
-            FrameSegmentHeader::decode(cursor.slice_at(0, FRAME_SEGMENT_HEADER_LEN as usize)?)
-                .map_err(|err| corrupt(err, label, segment_id, 0))?;
+        let header = FrameSegmentHeader::decode(
+            cursor.slice_at(0, SEALED_FRAME_SEGMENT_HEADER_LEN as usize)?,
+        )
+        .map_err(|err| corrupt(err, label, segment_id, 0))?;
         drop(cursor);
+        let key = header
+            .segment_key(keys)
+            .map_err(|err| corrupt(err, label, segment_id, 0))?;
         Ok(Self {
             file,
             label: label.to_owned(),
             segment_id,
             header,
+            key,
         })
     }
 
@@ -255,7 +276,7 @@ impl FrameReader {
         end: u64,
     ) -> u64 {
         let Some(entry) = entry.filter(|entry| entry.position < end) else {
-            return FRAME_SEGMENT_HEADER_LEN;
+            return self.header.encoded_len();
         };
         match self.header_at(cursor, entry.position) {
             Ok(header)
@@ -263,7 +284,7 @@ impl FrameReader {
             {
                 entry.position
             }
-            _ => FRAME_SEGMENT_HEADER_LEN,
+            _ => self.header.encoded_len(),
         }
     }
 
@@ -290,8 +311,11 @@ impl FrameReader {
         position: u64,
     ) -> Result<Frame> {
         let bytes = cursor.slice_at(position, header.total_len as usize)?;
-        decode_frame_after(header, bytes)
-            .map_err(|err| corrupt(err, &self.label, self.segment_id, position))
+        match &self.key {
+            Some(key) => decode_sealed_frame_after(header, bytes, position, key),
+            None => decode_frame_after(header, bytes),
+        }
+        .map_err(|err| corrupt(err, &self.label, self.segment_id, position))
     }
 }
 
