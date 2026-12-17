@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797533928937,
+  "lastUpdate": 1797536090495,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -110682,6 +110682,72 @@ window.BENCHMARK_DATA = {
             "range": "834.15",
             "unit": "us",
             "extra": "trials: 5\nmedian: 526.00\nmean: 779.40\nstdev: 834.15\ncv: 107.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9347b347958f28e82c13fa6635a378b436cb7ce5",
+          "message": "raft: hold a leader's writes by unsynced bytes, not only for an overdue seal (#3887) (#3897)\n\nSpec-Unaffected: delays proposals off the Raft core; what is acknowledged and what survives do not change.",
+          "timestamp": "2026-12-17T11:26:00-08:00",
+          "tree_id": "118377a43f91843684bad12694dd3e85eb3a5b9a",
+          "url": "https://github.com/GetFelix/felix/commit/9347b347958f28e82c13fa6635a378b436cb7ce5"
+        },
+        "date": 1797536067569,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 146,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 145.40\nstdev: 0.89\ncv: 0.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 208,
+            "range": "3.78",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 208.00\nmean: 208.60\nstdev: 3.78\ncv: 1.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 432,
+            "range": "260.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 432.00\nmean: 484.00\nstdev: 260.79\ncv: 53.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 187,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 186.40\nstdev: 1.52\ncv: 0.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 380,
+            "range": "5.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 380.00\nmean: 378.80\nstdev: 5.07\ncv: 1.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 526,
+            "range": "234.20",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 526.00\nmean: 631.80\nstdev: 234.20\ncv: 37.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
