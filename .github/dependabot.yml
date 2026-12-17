@@ -49,10 +49,13 @@ updates:
     # opentelemetry from [workspace.dependencies], so bumping it here edits
     # the root Cargo.toml without its Cargo.lock or tracing-opentelemetry.
     # #640 did exactly that and the workspace stopped compiling. It moves with
-    # the workspace group instead.
+    # the workspace's own updates instead. #3891 did the same with casbin and
+    # serde-saphyr.
     ignore:
       - dependency-name: "opentelemetry*"
       - dependency-name: "tracing-opentelemetry"
+      - dependency-name: "casbin"
+      - dependency-name: "serde-saphyr"
     groups:
       out-of-workspace-crates:
         patterns: ["*"]
