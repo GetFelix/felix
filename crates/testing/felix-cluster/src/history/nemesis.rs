@@ -158,7 +158,8 @@ pub enum FaultKind {
     /// One broker's flushes each wait a while first.
     SlowFsync,
     /// One broker's next flush fails with `EIO`. That log is poisoned for
-    /// good, so healing restarts the broker.
+    /// good, so healing restarts the broker, then waits until every copy it
+    /// holds votes again.
     FsyncFailOnce,
     /// An operator moves one of the workload's shards to another of its
     /// replicas, online. Healing waits for the move to finish.
@@ -169,7 +170,8 @@ pub enum FaultKind {
     /// changes the shards' replica sets.
     Drain,
     /// One broker's next segment write lands half its batch and fails.
-    /// Healing restarts it, so recovery finds the torn record.
+    /// Healing restarts it, so recovery finds the torn record, then waits
+    /// until every copy it holds votes again.
     TornWrite,
     /// Cut one leader off from its peers and from the control plane, so the
     /// control plane stops hearing from it and fails its shards over while
@@ -610,9 +612,11 @@ impl Fault {
                 if let Fault::FsyncFailOnce { node } | Fault::TornWrite { node } = self {
                     // A failed fsync poisons the log until the process
                     // restarts, and a torn write is only repaired by the
-                    // recovery a restart runs.
+                    // recovery a restart runs. Either can bring the copies
+                    // back under new ids.
                     cluster.kill_node(node)?;
                     cluster.restart_node(node).await?;
+                    copies_vote_again(cluster, node).await?;
                 }
                 Ok(())
             }
@@ -983,8 +987,8 @@ impl Nemesis for RandomNemesis {
     }
 }
 
-/// How long a broker back from a machine crash or a wipe has for every copy
-/// it holds to vote again.
+/// How long a broker restarted after a fault that can cost it its copies has
+/// for every copy it holds to vote again.
 const COPIES_VOTE_WITHIN: Duration = Duration::from_secs(90);
 
 /// How long the metadata members get to agree after a fault is healed.
