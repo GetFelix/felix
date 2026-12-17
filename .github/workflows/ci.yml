@@ -1445,6 +1445,7 @@ jobs:
             crates/protocol/felix-mqtt-wire/fuzz
             crates/server/felix-mqtt/fuzz
             crates/server/felix-storage/fuzz
+            crates/server/felix-keys/fuzz
             crates/server/felix-kafka/fuzz
             crates/server/felix-replication/fuzz
 
@@ -1474,6 +1475,7 @@ jobs:
             crates/protocol/felix-mqtt-wire/fuzz/artifacts/
             crates/server/felix-mqtt/fuzz/artifacts/
             crates/server/felix-storage/fuzz/artifacts/
+            crates/server/felix-keys/fuzz/artifacts/
             crates/server/felix-kafka/fuzz/artifacts/
             crates/server/felix-replication/fuzz/artifacts/
           if-no-files-found: ignore

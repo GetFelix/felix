@@ -34,6 +34,8 @@ nightly and links libFuzzer:
 | | `raft_record` | a segment record read as a Raft log entry: blank, membership, command, or below the log's first index | disk, and replication peers |
 | | `raft_purged` | the `raft-purged` file at open | disk |
 | | `raft_snapshot` | the `raft-snapshot` file at open, with its two header lengths | disk |
+| `crates/server/felix-keys/fuzz` | `wrapped_key` | a wrapped data or tenant key, decoded and opened | disk, and the metadata store |
+| | `key_file` | the local root key file | disk |
 
 Each target asserts more than "does not panic": decoded values re-encode to
 what they came from, lengths agree with the bytes present, and nothing

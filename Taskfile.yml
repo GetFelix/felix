@@ -564,6 +564,11 @@ tasks:
           cd crates/server/felix-storage/fuzz &&
           cargo +nightly fuzz run {{.ITEM}}
           -- -max_total_time={{.SECONDS}}
+      - for: ["wrapped_key", "key_file"]
+        cmd: >
+          cd crates/server/felix-keys/fuzz &&
+          cargo +nightly fuzz run {{.ITEM}}
+          -- -max_total_time={{.SECONDS}}
       # The Raft log's records, purged-id file and snapshot file, with seeds
       # the code itself writes (`raft_log/tests/fuzz_seeds.rs` keeps them current).
       - for: ["raft_record", "raft_purged", "raft_snapshot"]

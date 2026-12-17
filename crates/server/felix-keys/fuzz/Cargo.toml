@@ -1,0 +1,36 @@
+# libFuzzer targets for felix-keys' decoders.
+#
+# Excluded from the workspace on purpose, like the other fuzz crates:
+# `cargo-fuzz` needs nightly and links libFuzzer.
+#
+#     cargo install cargo-fuzz
+#     cargo +nightly fuzz run wrapped_key -- -max_total_time=300
+#     cargo +nightly fuzz run key_file    -- -max_total_time=300
+[package]
+name = "felix-keys-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+felix-keys = { path = ".." }
+
+[[bin]]
+name = "wrapped_key"
+path = "fuzz_targets/wrapped_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

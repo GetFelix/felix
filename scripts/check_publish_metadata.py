@@ -41,6 +41,7 @@ COPYLEFT = {
     "felix-broker",
     "felix-storage",
     "felix-authz",
+    "felix-keys",
     "felix-router",
     "felix-kafka",
     "felix-mqtt",
@@ -63,6 +64,7 @@ NOT_PUBLISHABLE = {
     # Internal until its API has met real devices (docs/mqtt-design.md, D5).
     "felix-mqtt-wire",
     "felix-authz",
+    "felix-keys",
     "felix-broker",
     "felix-common",
     "felix-router",
