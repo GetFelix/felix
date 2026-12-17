@@ -283,7 +283,7 @@ not: 0.8 had the lower p50, and about twice the p99 (#3899). With both sides hel
 Decided: `rf3-1k` is judged on throughput, and its p99 is printed as informational.
 `rf3-1k-paced` offers both sides 100,000 records/s and is judged on throughput and p99 by
 the paired rule. If the baseline gets less than 97% of that rate, the runner is too slow
-for the cell and a p99 that would pass is void. The p99 of every other cell gates as
+for the cell, and a p99 that would pass or is undecided is void. A clear fail stands. The p99 of every other cell gates as
 before.
 
 **What a cell may claim.** Request latency comes only from cells with batch
