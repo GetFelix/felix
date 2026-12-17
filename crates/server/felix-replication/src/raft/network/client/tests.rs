@@ -106,12 +106,22 @@ fn option() -> RPCOption {
 /// Sends `appends` through the stream, then waits `then` with the input
 /// still open before ending it. Returns every answer.
 async fn run(follower: &mut Follower, appends: Vec<Append>, then: Duration) -> Vec<Answer> {
+    run_holding(HOLD, follower, appends, then).await
+}
+
+/// [`run`] with a commit hold of `hold`.
+async fn run_holding(
+    hold: Duration,
+    follower: &mut Follower,
+    appends: Vec<Append>,
+    then: Duration,
+) -> Vec<Answer> {
     let (tx, rx) = mpsc::unbounded();
     for rpc in appends {
         tx.unbounded_send(rpc).unwrap();
     }
     let follower = Arc::new(follower.clone());
-    let answers = stream_append(follower, rx, option(), HOLD, WINDOW, false)
+    let answers = stream_append(follower, rx, option(), hold, WINDOW, false)
         .await
         .unwrap();
     let ending = async move {
@@ -153,6 +163,39 @@ async fn a_later_commit_replaces_an_earlier_one() {
     // the followers waiting.
     let waited = follower.sent_at()[0] - start;
     assert!(waited >= HOLD && waited < HOLD * 2, "{waited:?}");
+}
+
+/// With no hold a commit waits on no timer: one set for now still fires up
+/// to a millisecond later, and a follower's subscribers wait it out (#3907).
+#[tokio::test(start_paused = true)]
+async fn without_a_hold_a_commit_goes_at_once() {
+    let mut follower = Follower::default();
+    // Off the timer's whole-millisecond tick, where rounding up shows.
+    tokio::time::advance(Duration::from_micros(300)).await;
+    let start = tokio::time::Instant::now();
+    run_holding(
+        Duration::ZERO,
+        &mut follower,
+        vec![append(2, 5, 5, 5)],
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(follower.sent(), vec![(2, 5, 5, 5)]);
+    assert_eq!(follower.sent_at()[0] - start, Duration::ZERO);
+}
+
+/// An append that is ready still replaces the commit before it.
+#[tokio::test(start_paused = true)]
+async fn without_a_hold_a_ready_append_still_carries_the_commit() {
+    let mut follower = Follower::default();
+    run_holding(
+        Duration::ZERO,
+        &mut follower,
+        vec![append(2, 5, 5, 5), append(2, 5, 7, 5)],
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(follower.sent(), vec![(2, 5, 7, 5)]);
 }
 
 #[tokio::test(start_paused = true)]

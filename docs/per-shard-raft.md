@@ -3303,8 +3303,8 @@ own (`new_heartbeat_client`), and only that client's appends wait. An append
 with no entries from the replication client carries a commit or probes where
 the follower's log matches, after a refusal or an error. It is not a
 heartbeat and is not held, even when it is the only append of its stream
-(`raft/network/client.rs`, and "A commit goes on the next append" below). This is the pattern openraft points to in
-openraft#2390 (`examples/multi-raft-kv`). Since the node ticker checks every
+(`raft/network/client.rs`, and "A commit goes at once" below). This is the
+pattern openraft points to in openraft#2390 (`examples/multi-raft-kv`). Since the node ticker checks every
 group on the same tick, the heartbeats of all the groups due on a tick land in
 the same window. Everything else goes at once on its own: an append that
 carries entries never waits.
@@ -3361,18 +3361,26 @@ last heartbeat, which the wait only makes later.
 `the_lease_is_no_younger_than_the_heartbeat_wait` holds an 80 ms window and
 checks the leader's lease is never younger than the wait.
 
-## A commit goes on the next append
+## A commit goes at once
 
 Right after a leader commits, openraft sends each follower an AppendEntries
 with no entries whose only news is the new commit index. When writes come
 one at a time, that is one extra message and one extra answer per follower
 per write.
 
-Felix's client to each follower (`raft/network/client.rs`) holds such an
-append for up to `RuntimeConfig::commit_hold`, 1 ms by default and always
-shorter than the heartbeat. If the leader's next append to that follower comes
-in that time, it goes instead, and the held one is never sent. Otherwise the
-held one goes as it was.
+Felix's client to each follower (`raft/network/client.rs`) sends such an
+append at once, unless the leader's next append to that follower is ready too.
+Then the next one goes instead, and the commit-only one is never sent.
+
+`RuntimeConfig::commit_hold` makes it wait for that next append. It is zero by
+default and always shorter than the heartbeat. A hold saves messages and delays
+every follower, and a follower's subscribers see a record only once the follower
+knows it is committed. With a hold of 1 ms, four subscribers on a follower and a
+batch every 1.6 ms, the median delivery took 2.4 ms. Without it, it takes
+0.9 ms, for about 14% more broker CPU. With unbatched writes as fast as they are
+acknowledged, and no subscribers, the extra CPU is under 2% (#3907).
+
+With a hold, a commit waits like this:
 
 ```mermaid
 sequenceDiagram
@@ -3381,7 +3389,7 @@ sequenceDiagram
     L->>F: append entry 6, commit 5
     F-->>L: ok through 6
     Note over L: 6 commits. The commit-only append is held.
-    Note over L: The next write arrives within 1 ms.
+    Note over L: The next write arrives within the hold.
     L->>F: append entry 7, commit 6
     F-->>L: ok through 7, which answers both
 ```
@@ -3395,21 +3403,21 @@ time, which openraft takes before the request leaves. A held append that goes
 out alone is credited from when openraft built it, which is earlier than it
 left, so the lease errs short.
 
-What waits on it. A follower learns a commit up to the hold later when no
-write follows it; tokio's timer fires on whole milliseconds, so the default
-hold lasts 1 to 2 ms. Applying on a follower, delivering to a follower's subscribers
+What waits on a hold. A follower learns a commit up to the hold later when no
+write follows it. tokio's timer fires on whole milliseconds, so a 1 ms hold
+lasts 1 to 2 ms. Applying on a follower, delivering to a follower's subscribers
 and serving a read on a follower wait for that. Under load the next append
 follows at once. Written reports, lease reads, elections and heartbeats do
 not wait on it. Raft's safety never rests on how soon followers hear of a
 commit: in `docs/formal/FelixRaft.tla` a follower learns it in a step of its
 own.
 
-A write can wait on a held append that went out alone. The answers from a
-follower reach openraft in send order, so a write sent while the held append
-is still out has its answer, and so its commit, wait for the held append's
-round trip. When writes are spread over many shards, a shard's next write
+A write can wait on a commit-only append that went out alone, held first or
+not. The answers from a follower reach openraft in send order, so a write sent
+while that append is still out has its answer, and so its commit, wait for the
+append's round trip. With a hold it is still common. When writes are spread over many shards, a shard's next write
 rarely comes within the hold, so this is the usual case: in a one-box run of
-RF 3 `Quorum` on `periodic`, one publisher spread over 6 shards, all but a
+RF 3 `Quorum` on `periodic` with a 1 ms hold, one publisher spread over 6 shards, all but a
 handful of a broker's 5,500 held appends in 5 s went out alone. A held
 append therefore goes at once when its hold ends, never in a heartbeat batch
 (see [Heartbeats sent together](#heartbeats-sent-together)), also when

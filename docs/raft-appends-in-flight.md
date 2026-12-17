@@ -3,7 +3,7 @@
 How a Raft leader's client keeps several appends out to each follower, and
 why a follower that gets them out of order cannot take them wrong. This is
 part of [per-shard Raft](per-shard-raft.md); the commit hold that shares the
-same client is described there under "A commit goes on the next append".
+same client is described there under "A commit goes at once".
 
 openraft's own client sends a follower one append and waits for its answer
 before it sends the next. Under load, a write that came while an append was
