@@ -12,7 +12,7 @@
 # a named configuration not registered below must pass. The CI workflow's
 # manual dispatch takes such a list, for the runs too long for every PR.
 # `TLC_WORKERS=4` caps TLC's worker threads; the default is one per core.
-# A check whose state count stops moving for `TLC_STALL_SECONDS` (default 600)
+# A check that generates no states for `TLC_STALL_SECONDS` (default 600)
 # is failed with a thread dump rather than left to the job's timeout.
 # `TLA_SHARD=1/3` checks the second of three shards, balanced by the time each
 # configuration takes (`weights` below), so CI can split the set across
@@ -176,18 +176,20 @@ tlc() {
   return "$status"
 }
 
-# Stop TLC, the JVM at `pid`, once its distinct state count has not moved for
-# TLC_STALL_SECONDS (default 600) with states still queued. A stuck JVM keeps
-# printing the same progress line until the job's timeout, which shows nothing
-# of why, so the thread dump and heap go to `<out>.stall` first. Any other line
-# TLC prints, such as the start of a liveness check, counts as progress.
+# Stop TLC, the JVM at `pid`, once it has generated no states for
+# TLC_STALL_SECONDS (default 600) with states still queued. Distinct states
+# alone would not do: near the end a run works through its queue and finds none.
+# A stuck JVM keeps printing the same progress line until the job's timeout,
+# which shows nothing of why, so the thread dump and heap go to `<out>.stall`
+# first. Any other line TLC prints, such as the start of a liveness check,
+# counts as progress.
 watch_progress() {
   local pid="$1" out="$2" stall="${TLC_STALL_SECONDS:-600}" poll="${TLC_STALL_POLL:-30}"
   local seen="" since=$SECONDS now last queued
   while kill -0 "$pid" 2>/dev/null; do
     sleep "$poll"
     last="$(grep '^Progress' "$out" 2>/dev/null | tail -1 || true)"
-    now="$(grep -vc '^Progress' "$out" 2>/dev/null || true)|$(sed -nE 's/.* ([0-9,]+) distinct states found.*/\1/p' <<<"$last")"
+    now="$(grep -vc '^Progress' "$out" 2>/dev/null || true)|$(sed -nE 's/.* ([0-9,]+) states generated.*/\1/p' <<<"$last")"
     queued="$(sed -nE 's/.* ([0-9,]+) states left on queue.*/\1/p' <<<"$last" | tr -d ,)"
     if [ "$now" != "$seen" ]; then
       seen="$now"
@@ -196,7 +198,7 @@ watch_progress() {
     fi
     if [ "${queued:-0}" -gt 0 ] && [ $((SECONDS - since)) -ge "$stall" ]; then
       {
-        echo "no new states for $((SECONDS - since))s with $queued queued: $last"
+        echo "no states generated for $((SECONDS - since))s with $queued queued: $last"
         if command -v jcmd >/dev/null 2>&1; then
           jcmd "$pid" Thread.print 2>&1 || true
           jcmd "$pid" GC.heap_info 2>&1 || true
