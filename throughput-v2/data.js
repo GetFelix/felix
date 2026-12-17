@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797522081762,
+  "lastUpdate": 1797529442549,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86996,6 +86996,58 @@ window.BENCHMARK_DATA = {
             "range": "27757.83",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1239780.41\nmean: 1231552.11\nstdev: 27757.83\ncv: 2.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "80d4eff0e614668171aebaa01aa383b97fe5ca5c",
+          "message": "ci: build the v0.7.3 side of the performance gate from main again (#3906)\n\nThe gate copies the current pubsub scenario into the baseline's load generator.\nSince #3807 that file names SubscriptionDropped, which v0.7.3's client lacks,\nso the baseline failed to compile.",
+          "timestamp": "2026-12-17T09:33:24-08:00",
+          "tree_id": "a38617b7da60d146ed8e61acdfd6b6f1a5dd1dbf",
+          "url": "https://github.com/GetFelix/felix/commit/80d4eff0e614668171aebaa01aa383b97fe5ca5c"
+        },
+        "date": 1797529441762,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 358844.06,
+            "range": "16282.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358844.06\nmean: 362537.43\nstdev: 16282.15\ncv: 4.49%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 358844.06,
+            "range": "16282.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358844.06\nmean: 362537.43\nstdev: 16282.15\ncv: 4.49%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84944.86,
+            "range": "663.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84944.86\nmean: 84718.50\nstdev: 663.18\ncv: 0.78%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 849448.56,
+            "range": "6631.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 849448.56\nmean: 847185.05\nstdev: 6631.83\ncv: 0.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
