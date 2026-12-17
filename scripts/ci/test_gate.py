@@ -186,6 +186,28 @@ class PairedRule(unittest.TestCase):
             self.assertEqual(run("queue-p100"), 1)
             self.assertEqual(run("queue-p1000"), 1)
 
+    def test_flat_out_rf3_p99_is_reported_but_never_gates(self):
+        v = p99(ratios(6, 2.0, "p99_us", cell="rf3-1k"))
+        self.assertEqual((v["status"], v["informational"]), ("fail", True))
+        self.assertFalse(one(ratios(6, 0.9, cell="rf3-1k"))["informational"], "its throughput still gates")
+        for cell in ("rf3-1k-paced", "rf3-64k", "rf3-1k-b1", "rf1-1k"):
+            v = p99(ratios(6, 2.0, "p99_us", cell=cell))
+            self.assertEqual((v["status"], v["informational"]), ("fail", False), cell)
+        self.assertFalse(p99(ratios(6, 2.0, "p99_us", cell="rf3-1k"), mode="engine")["informational"])
+
+    def test_a_paced_p99_is_void_when_the_baseline_cannot_hold_the_rate(self):
+        def paced(base_rate, head_p99):
+            row = lambda i, rate, tail: {"round": i, "target_msg_s": 100000, "msg_s": rate, "p99_us": tail}
+            sides = {"baseline": [row(i, base_rate, 100.0) for i in range(6)],
+                     "baseline_aa": [row(i, base_rate, 100.0) for i in range(6)],
+                     "head": [row(i, 99900, head_p99) for i in range(6)]}
+            return p99({"rf3-1k-paced": sides}, require_aa=True)
+        self.assertEqual(paced(99900, 90.0)["status"], "pass")
+        slow = paced(85000, 90.0)
+        self.assertEqual((slow["status"], slow["ok"]), ("void", False))
+        self.assertIn("0.85 of the offered rate", slow["reason"])
+        self.assertEqual(paced(85000, 200.0)["status"], "fail", "a fail stays a fail")
+
     def test_failover_uses_0_95_turned_over(self):
         data = ratios(6, 1.0, "outage_max_ms", cell="failover-x")
         self.assertEqual(one(data)["status"], "pass")
@@ -397,7 +419,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(code, 0)
         names = out["cells"].split(",")
         self.assertIn("queue-p100", names)
-        self.assertEqual(len(names), 9)
+        self.assertIn("rf3-1k-paced", names)
+        self.assertEqual(len(names), 10)
         self.assertFalse([n for n in names if n.startswith("mem-") or n in ("queue-p1", "queue-p1000")])
         code, out, _ = self.plan_step(CELLS="queue-p1,queue-p1000")
         self.assertEqual((code, out["specs"]), (0, "queue-p1:3:1024:1 queue-p1000:3:1024:1000"))
@@ -411,6 +434,13 @@ class Workflow(unittest.TestCase):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         self.assertIn("fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;", text)
         self.assertIn("scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline", text)
+
+    def test_the_paced_rf3_cell_sets_a_rate_and_the_baseline_gets_it(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn('[ "$name" != rf3-1k-paced ] || ingest_rate=100000', text)
+        self.assertIn("INGEST_RATE=$ingest_rate QUEUE_TOTAL", text)
+        fanout = text.index("scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline")
+        self.assertGreater(text.index("scripts/ci/gate-baseline-ingest-rate.sh /tmp/felix-gate-baseline"), fanout)
 
     def test_parallel_plans_one_job_per_cell(self):
         code, out, _ = self.plan_step(PARALLEL="true")
@@ -657,6 +687,14 @@ class Workflow(unittest.TestCase):
             self.assertIn("cluster=false (CLUSTER=off)", done.stdout)
             self.assertFalse(json.loads(pathlib.Path(tmp, "r").read_text())["cluster"])
 
+    def test_an_ingest_rate_paces_the_load_and_is_in_the_row(self):
+        for rate, target in (("100000", 100000), ("", None)):
+            with tempfile.TemporaryDirectory() as tmp:
+                done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok"), INGEST_RATE=rate)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual("--rate 100000" in pathlib.Path(tmp, "args").read_text(), bool(rate))
+                self.assertEqual(json.loads(pathlib.Path(tmp, "r").read_text())["target_msg_s"], target)
+
     def test_forwarding_over_one_percent_fails_the_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
             done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=2))
@@ -754,7 +792,8 @@ class Workflow(unittest.TestCase):
             return subprocess.run(args, env=dict(os.environ, **env), capture_output=True, text=True)
 
     def test_the_cell_script_refuses_a_bad_broker_env_or_in_flight_before_starting(self):
-        for env in ({"BROKER_ENV": "lower=1"}, {"BROKER_ENV": "NOEQ"}, {"IN_FLIGHT": "x"}):
+        for env in ({"BROKER_ENV": "lower=1"}, {"BROKER_ENV": "NOEQ"}, {"IN_FLIGHT": "x"},
+                    {"INGEST_RATE": "x"}, {"INGEST_RATE": "5", "FANOUT_TOTAL": "10"}):
             done = self.run_cell(**env)
             self.assertEqual(done.returncode, 2, env)
 

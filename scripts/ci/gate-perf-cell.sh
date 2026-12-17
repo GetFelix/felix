@@ -57,6 +57,9 @@
 #                          still forwarded over 1% of its acked sends (fewer only warn, #3474); off uses plain
 #                          connections that a non-owner forwards. The gate passes the same
 #                          value to both sides. pubsub has no such flag and ignores it.
+#   INGEST_RATE=N          ingest only: offer N records/s in total instead of as fast as acks
+#                          allow. The row carries it as target_msg_s. Below what the disk
+#                          takes, p99 reads the write path and not the disk's queue.
 #   FANOUT_TOTAL=N         runs felix-loadgen's pubsub scenario instead of ingest: one
 #                          publisher sends N records unacked in <batch>-record batches to
 #                          FANOUT subscribers (default 4) and <secs> is ignored. msg_s is
@@ -144,6 +147,11 @@ in_flight=8; publishers=4
 if [ -n "${IN_FLIGHT:-}" ]; then
   [[ "$IN_FLIGHT" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "IN_FLIGHT must be a number" >&2; exit 2; }
   in_flight=$IN_FLIGHT; publishers=1
+fi
+ingest_rate=${INGEST_RATE:-}
+if [ -n "$ingest_rate" ]; then
+  [[ "$ingest_rate" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "INGEST_RATE must be a number" >&2; exit 2; }
+  [ -z "${QUEUE_TOTAL:-}${FANOUT_TOTAL:-}" ] && [ "$cluster_cache" = false ] || { echo "INGEST_RATE is for ingest only" >&2; exit 2; }
 fi
 queue_total=${QUEUE_TOTAL:-}
 queue_consumers=${QUEUE_CONSUMERS:-1}
@@ -247,6 +255,7 @@ elif [ -n "${FANOUT_TOTAL:-}" ]; then
 else
   load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
   [ "$use_cluster" = true ] && load+=(--cluster)
+  [ -z "$ingest_rate" ] || load+=(--rate "$ingest_rate")
   echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode)"
 fi
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
@@ -381,8 +390,9 @@ elif [ -n "${FANOUT_TOTAL:-}" ]; then
       received_per_sub: .healthy_received_per_sub, expected_per_sub: .expected_per_sub}' <<<"$line" >>"$results"
 else
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
-    --argjson cluster "$use_cluster" \
+    --argjson cluster "$use_cluster" --argjson target "${ingest_rate:-null}" \
     '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: $cluster,
+      target_msg_s: $target,
       forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
       msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
       p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends,

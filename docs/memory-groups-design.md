@@ -723,7 +723,7 @@ ship in 0.8 at about 72 KB each, and
 
 ### The perf gate
 
-The gate has eight durable cells (`.github/workflows/gate-perf.yml`, the
+The gate has nine durable ingest cells (`.github/workflows/gate-perf.yml`, the
 cell table) and three in-memory cells on three brokers, which run when they
 are named. `felix-cluster up --in-memory` creates the stream in memory, and
 `scripts/ci/gate-baseline-in-memory.sh` gives the baseline's harness the same
