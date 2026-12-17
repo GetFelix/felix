@@ -217,7 +217,10 @@ A Raft group's frame log under `Periodic` or `OnCommit` paces a leader whose
 log gets more than half a segment's ceiling overshoot ahead of its last
 sync, with more than 500 ms of syncing left at the rate its syncs measure
 (#3666). New writes then go at the rate its syncs measure, before they reach
-openraft, so the backlog stops growing. The pacing delays writes; it changes
+openraft, so the backlog stops growing. A group with one voter is not paced.
+In every mode, a leader whose log has outgrown its segment ceiling while the
+segment before it is still being sealed holds new writes until that seal lands,
+or until 2.5 s after each was queued (#3870). The pacing and the hold delay writes; they change
 nothing about when they are acknowledged or what survives. A frame log under
 `None` is never paced. Appends start no writeback or flush of their own
 (#3732): see `docs/storage-performance.md`. See

@@ -7,13 +7,16 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::encryption::SegmentKey;
 use crate::fs::{File, OpenOptions};
 use crate::io::{preallocate, sync_data, sync_dir, write_at};
 use crate::log::{Index, Offset};
 use crate::segment::format::INDEX_HEADER_LEN;
 use crate::segment::frame::index::{FRAME_INDEX_ENTRY_LEN, FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::scan::FrameScan;
-use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, WriteFrame};
+use crate::segment::frame::{
+    FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, MAX_FRAME_BYTES, SEAL_TAG_LEN, Seal, WriteFrame,
+};
 use crate::segment::reservation::{Extension, Reservation};
 use crate::{Result, StorageError};
 
@@ -45,6 +48,15 @@ pub struct FrameWriter {
     /// caller applies it off the append path (see [`Self::take_extensions`]).
     reservation: Reservation,
     extensions: Vec<Extension>,
+    /// The key a sealed segment's bodies are sealed under.
+    key: Option<SegmentKey>,
+    /// Whether frames may go after the last one. A sealed segment takes
+    /// frames only from the writer that created it: once reopened, cut or
+    /// failed mid-write, the bytes past its end may already be on the disk
+    /// under the same key and positions, so the next frame goes into a new
+    /// segment with a new salt. See `docs/encryption-at-rest-design.md`,
+    /// "Why the position is a safe nonce".
+    appendable: bool,
 }
 
 /// A segment file made ahead of a roll: preallocated, with no header yet.
@@ -86,14 +98,18 @@ impl BlankSegment {
 impl FrameWriter {
     /// Create the segment at `path` and its index at `index_path`, reserving
     /// `reserve_bytes` of blocks for it. The header is synced, with the
-    /// directory entry, before this returns.
+    /// directory entry, before this returns. A sealed header takes the
+    /// segment's key as `key`, and a plaintext one none.
     pub fn create(
         path: &Path,
         index_path: &Path,
         header: FrameSegmentHeader,
+        key: Option<SegmentKey>,
         reserve_bytes: u64,
         index_spacing_bytes: u64,
     ) -> Result<Self> {
+        check_key(&header, key.as_ref())?;
+        let header_len = header.encoded_len();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -102,7 +118,7 @@ impl FrameWriter {
         write_at(&file, &header.encode(), 0)?;
         // Reserves blocks without moving the end of the file, so a scan
         // still finds the valid bytes ending at EOF.
-        preallocate(&file, FRAME_SEGMENT_HEADER_LEN, reserve_bytes)?;
+        preallocate(&file, header_len, reserve_bytes)?;
         sync_data(&file)?;
         if let Some(dir) = path.parent() {
             sync_dir(dir)?;
@@ -116,7 +132,7 @@ impl FrameWriter {
             .open(index_path)?;
         write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
         let file = std::sync::Arc::new(file);
-        let claimed = FRAME_SEGMENT_HEADER_LEN + reserve_bytes;
+        let claimed = header_len + reserve_bytes;
         Ok(Self {
             path: path.to_path_buf(),
             reservation: Reservation::new(std::sync::Arc::clone(&file), claimed, claimed),
@@ -128,25 +144,30 @@ impl FrameWriter {
             spacing: Spacing::new(index_spacing_bytes),
             unwritten_index: Vec::new(),
             index_end: Some(INDEX_HEADER_LEN),
-            size: FRAME_SEGMENT_HEADER_LEN,
-            synced: FRAME_SEGMENT_HEADER_LEN,
+            size: header_len,
+            synced: header_len,
             next_index: header.first_index,
             next_offset: header.base_offset,
             last_generation: None,
             poisoned: None,
             staging: Vec::new(),
+            key,
+            appendable: true,
         })
     }
 
     /// Write `header` into `blank` and append to it, with its index at
     /// `index_path`. Nothing is synced: the caller syncs the header with the
-    /// frames after it.
+    /// frames after it. `key` is as for [`Self::create`].
     pub fn activate(
         blank: BlankSegment,
         index_path: &Path,
         header: FrameSegmentHeader,
+        key: Option<SegmentKey>,
         index_spacing_bytes: u64,
     ) -> Result<Self> {
+        check_key(&header, key.as_ref())?;
+        let header_len = header.encoded_len();
         write_at(&blank.file, &header.encode(), 0)?;
         let index_file = OpenOptions::new()
             .write(true)
@@ -155,7 +176,7 @@ impl FrameWriter {
             .open(index_path)?;
         write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
         let file = std::sync::Arc::new(blank.file);
-        let claimed = FRAME_SEGMENT_HEADER_LEN + blank.reserved;
+        let claimed = header_len + blank.reserved;
         Ok(Self {
             path: blank.path,
             reservation: Reservation::new(std::sync::Arc::clone(&file), claimed, claimed),
@@ -167,20 +188,23 @@ impl FrameWriter {
             spacing: Spacing::new(index_spacing_bytes),
             unwritten_index: Vec::new(),
             index_end: Some(INDEX_HEADER_LEN),
-            size: FRAME_SEGMENT_HEADER_LEN,
+            size: header_len,
             synced: 0,
             next_index: header.first_index,
             next_offset: header.base_offset,
             last_generation: None,
             poisoned: None,
             staging: Vec::new(),
+            key,
+            appendable: true,
         })
     }
 
     /// Reopen a scanned segment for appends. This is where a torn tail is
     /// repaired: the file is cut back to the last whole frame and synced
     /// before any frame goes after it, and the index is rewritten from the
-    /// scan.
+    /// scan. A sealed segment is repaired the same way and then takes no more
+    /// frames: see [`Self::takes_appends`].
     pub fn reopen(path: &Path, index_path: &Path, scan: FrameScan) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         if file.metadata()?.len() != scan.valid_bytes {
@@ -192,6 +216,7 @@ impl FrameWriter {
         let index_end =
             INDEX_HEADER_LEN + scan.index.entries().len() as u64 * FRAME_INDEX_ENTRY_LEN;
         let file = std::sync::Arc::new(file);
+        let appendable = scan.header.seal.is_none();
         Ok(Self {
             path: path.to_path_buf(),
             file: std::sync::Arc::clone(&file),
@@ -216,6 +241,8 @@ impl FrameWriter {
                 scan.valid_bytes,
             ),
             extensions: Vec::new(),
+            key: None,
+            appendable,
         })
     }
 
@@ -226,7 +253,7 @@ impl FrameWriter {
         let claimed = self.reservation.claimed();
         self.reservation = Reservation::new(
             std::sync::Arc::clone(&self.file),
-            (FRAME_SEGMENT_HEADER_LEN + limit).max(claimed),
+            (self.header.encoded_len() + limit).max(claimed),
             claimed,
         );
         self
@@ -243,7 +270,7 @@ impl FrameWriter {
     /// Bytes reserved after the header, applied or handed out.
     #[cfg(test)]
     pub(crate) fn reserved_bytes(&self) -> u64 {
-        self.reservation.claimed() - FRAME_SEGMENT_HEADER_LEN
+        self.reservation.claimed() - self.header.encoded_len()
     }
 
     pub fn path(&self) -> &Path {
@@ -284,6 +311,13 @@ impl FrameWriter {
         self.synced
     }
 
+    /// Whether frames may go after the last one. Always for a plaintext
+    /// segment; for a sealed one only until it is reopened or a write to it
+    /// fails, after which its log rolls to a new segment.
+    pub fn takes_appends(&self) -> bool {
+        self.appendable
+    }
+
     /// Write `frames` after the last one, in one write. Not durable until
     /// [`Self::sync`]. A frame that does not follow the one before it is
     /// refused before anything is written.
@@ -298,9 +332,21 @@ impl FrameWriter {
     /// on, which is not run again.
     pub(crate) fn append_checked<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
         self.check_usable()?;
+        if !self.appendable {
+            return Err(StorageError::Unsupported(
+                "a sealed segment takes no frames after a reopen or a failed write; roll to a new segment",
+            ));
+        }
         let (mut index, mut offset, mut generation) =
             (self.next_index, self.next_offset, self.last_generation);
         for frame in frames {
+            if self.key.is_some()
+                && frame.encoded_len() - 4 + SEAL_TAG_LEN > u64::from(MAX_FRAME_BYTES)
+            {
+                return Err(StorageError::Unsupported(
+                    "frame exceeds the maximum supported size once sealed",
+                ));
+            }
             if frame.index() != index {
                 return Err(StorageError::Unsupported(
                     "frame index does not follow the log",
@@ -323,14 +369,20 @@ impl FrameWriter {
         self.staging.clear();
         let mut positions = Vec::with_capacity(frames.len());
         for frame in frames {
-            let at = self.size + self.staging.len() as u64;
-            positions.push((at, frame.encode(&mut self.staging)));
+            let start = self.staging.len();
+            let at = self.size + start as u64;
+            let seal = self.key.as_ref().map(|key| Seal { position: at, key });
+            let len = frame.encode(&mut self.staging, seal);
+            positions.push((at, len));
         }
         if let Err(err) = write_frames(&self.file, &self.staging, self.size) {
             // Some of the bytes may have landed. Cut them back off, so the
             // file ends at the last whole frame and a retry writes the batch
-            // once, as a record segment does. A rewind that fails leaves the
-            // file's shape unknown.
+            // once, as a record segment does. A sealed segment takes no
+            // retry: the bytes that landed were sealed at the positions a
+            // retry would seal different ones at, so the log rolls to a new
+            // segment instead. A rewind that fails leaves the file's shape
+            // unknown.
             if let Err(rewind) = self.rewind() {
                 self.poisoned = Some(format!(
                     "frame write failed ({err}) and could not be rewound to {}: {rewind}",
@@ -340,6 +392,9 @@ impl FrameWriter {
                     "frame append failed and the segment could not be rewound to {}: {rewind}",
                     self.size
                 ))));
+            }
+            if self.key.is_some() {
+                self.appendable = false;
             }
             return Err(err.into());
         }
@@ -429,6 +484,19 @@ impl FrameWriter {
             }),
             None => Ok(()),
         }
+    }
+}
+
+/// A sealed header needs its segment's key, and a plaintext one has none.
+fn check_key(header: &FrameSegmentHeader, key: Option<&SegmentKey>) -> Result<()> {
+    match (header.seal.is_some(), key.is_some()) {
+        (true, false) => Err(StorageError::Unsupported(
+            "a sealed segment cannot be written without its key",
+        )),
+        (false, true) => Err(StorageError::Unsupported(
+            "a plaintext segment takes no key",
+        )),
+        _ => Ok(()),
     }
 }
 

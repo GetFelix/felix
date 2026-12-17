@@ -1,4 +1,5 @@
 use crate::log::Index;
+use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
 use tempfile::tempdir;
 
 use super::*;

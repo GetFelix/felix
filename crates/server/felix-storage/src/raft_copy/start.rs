@@ -38,7 +38,10 @@ use crate::raft_log::snapshot::{SnapshotId, StoredSnapshot};
 use crate::raft_log::{
     FrameStore, FrameStoreConfig, LogPoint, RaftStore, held, reserved, state_file,
 };
-use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, parse_frame_segment_file_name};
+use crate::segment::frame::{
+    FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, SEALED_FRAME_SEGMENT_HEADER_LEN,
+    parse_frame_segment_file_name,
+};
 use crate::segment::parse_segment_file_name;
 
 /// Present while a start is under way.
@@ -876,14 +879,19 @@ fn holds_nothing(dir: &Path) -> io::Result<bool> {
         {
             return Ok(false);
         }
-        let header = if parse_segment_file_name(name).is_some() {
-            crate::segment::format::SEGMENT_HEADER_LEN
+        let len = crate::fs::metadata(entry.path())?.len();
+        let holds_any = if parse_segment_file_name(name).is_some() {
+            len > crate::segment::format::SEGMENT_HEADER_LEN
         } else if parse_frame_segment_file_name(name).is_some() {
-            FRAME_SEGMENT_HEADER_LEN
+            // A sealed header is longer than a plaintext one.
+            len > SEALED_FRAME_SEGMENT_HEADER_LEN
+                || (len > FRAME_SEGMENT_HEADER_LEN
+                    && FrameSegmentHeader::decode(&crate::fs::read(entry.path())?)
+                        .is_ok_and(|header| len > header.encoded_len()))
         } else {
             continue;
         };
-        if crate::fs::metadata(entry.path())?.len() > header {
+        if holds_any {
             return Ok(false);
         }
     }

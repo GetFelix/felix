@@ -112,6 +112,7 @@ fn open(dir: &tempfile::TempDir) -> Log {
             index_spacing_bytes: 64,
             preallocate: false,
             repair_checksum_tail: false,
+            keys: None,
         },
         fsync_mode: FsyncMode::OnCommit,
     };

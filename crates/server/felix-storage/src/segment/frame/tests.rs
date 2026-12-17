@@ -479,13 +479,18 @@ mod sealed {
         }
     }
 
-    /// Encode `frame` at byte `position` of a segment and seal it.
+    /// Encode `frame` at byte `position` of a segment and seal it, both in
+    /// one pass and by sealing the plain frame, which must agree.
     fn sealed_frame(frame: &Frame, position: u64, key: &SegmentKey) -> Vec<u8> {
         let mut bytes = Vec::new();
         encode_frame(&mut bytes, frame);
         let len = seal_frame(&mut bytes, 0, position, key).expect("seal");
         assert_eq!(len, bytes.len() as u64);
         assert_eq!(len, frame.encoded_len() + SEAL_TAG_LEN);
+        let mut once = vec![0xa5; 3];
+        let once_len = encode_sealed_frame(&mut once, frame, position, key).expect("seal");
+        assert_eq!(once_len, len);
+        assert_eq!(&once[3..], bytes.as_slice());
         bytes
     }
 

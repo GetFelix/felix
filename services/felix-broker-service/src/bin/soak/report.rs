@@ -119,6 +119,13 @@ pub(crate) fn evaluate(config: &SoakConfig, outcome: &SoakOutcome) -> Vec<String
                 phase.name
             ));
         }
+        // The only phase whose subscribers read what they are sent.
+        if phase.name == "sustained_load" && config.subscribers > 0 && phase.received == 0 {
+            findings.push(
+                "phase sustained_load delivered nothing, so no subscriber was exercised"
+                    .to_string(),
+            );
+        }
     }
 
     findings

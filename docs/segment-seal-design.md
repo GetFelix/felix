@@ -295,26 +295,23 @@ append or a truncate on the same log while this one is outstanding, so
 the split is invisible to it. A failure in the second half is handled as a
 partial append today: the log is poisoned.
 
-The wait is bounded at 100 ms per pending seal, and only a leader waits
-(#3666). openraft's
-core awaits the append, so a wait as long as the seal's flush, about 7 s
-on `rf3-64k-b1` when the disk fell behind, held back the leader's
-heartbeats and cost it the leadership. A follower's core waiting the same
-way stops answering the leader, so a follower does not wait at all: the
-group tells its log whether it leads (`FrameStore::set_leading`). If the
-seal is still pending when the wait ends, or at once on a follower, the second
-half writes every remaining frame into the active segment, past the
-ceiling (`FrameLog::append_past_ceiling`), and counts in
+In practice an append does not wait there (#3666, #3870). openraft's core
+awaits the append, and a seal slow enough for appends to reach the ceiling
+takes far longer than any wait the core can afford. The wait is therefore
+zero: the second half writes every remaining frame into the active segment,
+past the ceiling (`FrameLog::append_past_ceiling`), and counts in
 `felix_storage_raft_log_ceiling_passed_total`. It still never rolls a
 second time while a seal is pending, so the live-name rule and the
 recovery rule are unchanged. Once an append has written past for a seal,
 later appends write past it inline, without stopping at the ceiling,
-until that seal lands (`Inner::passed_seal`). So a seal of several seconds
-costs the leader one wait of at most 100 ms, not a wait or a flush request
-on every append. This wait is a
-backstop: a leader paces its writes to its disk before they reach openraft
-once half the overshoot is unsynced and would take over 500 ms to sync, so the active segment stays short of
-the ceiling. See `docs/storage-performance.md`, "A
+until that seal lands (`Ceiling::is_passed`).
+
+What keeps the active segment near the ceiling is the leader's proposer,
+off the Raft core (`FrameStore::admit`). While a seal that appends have
+written past is pending, it holds new writes until the seal lands, or until
+2.5 s after each was queued. A leader with other voters also paces its writes to
+its disk once half the overshoot is unsynced and would take over 500 ms to
+sync. See `docs/storage-performance.md`, "A
 Raft leader paces its writes to its disk, off the Raft core".
 
 ### Truncate, purge, reset, epochs

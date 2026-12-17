@@ -242,6 +242,7 @@ fn an_entry_inside_a_segment_off_its_derived_base_fails_the_open() {
         &segment_path(dir.path(), Index::new(1)),
         &index_path(dir.path(), Index::new(1)),
         header,
+        None,
         0,
         48,
     )

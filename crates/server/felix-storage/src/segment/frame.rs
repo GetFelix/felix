@@ -10,7 +10,7 @@
 
 use bytes::Bytes;
 
-use crate::encryption::{DataKeyId, SALT_LEN, SegmentKey, SegmentSalt, TAG_LEN};
+use crate::encryption::{DataKeyId, OpenKeyring, SALT_LEN, SegmentKey, SegmentSalt, TAG_LEN};
 use crate::log::{Index, Offset};
 use crate::segment::format::{
     DecodeResult, FORMAT_VERSION, MAX_PAYLOAD_BYTES, MAX_PUBLISHER_BYTES, SEGMENT_MAGIC, crc32,
@@ -66,6 +66,28 @@ const SEAL_SUITE: u16 = 1;
 pub struct SegmentSeal {
     pub key_id: DataKeyId,
     pub salt: SegmentSalt,
+}
+
+impl FrameSegmentHeader {
+    /// The key this segment's bodies are sealed under, from `keys`, the
+    /// shard's open keyring. `Ok(None)` for a plaintext segment. A sealed
+    /// segment with no keyring, or naming a key the keyring does not hold,
+    /// is refused: its bodies cannot be read, and nothing may be appended.
+    pub fn segment_key(&self, keys: Option<&OpenKeyring>) -> DecodeResult<Option<SegmentKey>> {
+        let Some(seal) = self.seal else {
+            return Ok(None);
+        };
+        let refused = |detail| {
+            Corruption::new(CorruptionKind::SegmentKey {
+                key_id: seal.key_id,
+                detail,
+            })
+        };
+        let keys = keys.ok_or_else(|| refused("the shard has no keyring open"))?;
+        SegmentKey::derive(keys, seal.key_id, self.first_index.get(), &seal.salt)
+            .map(Some)
+            .ok_or_else(|| refused("the shard's keyring does not hold it"))
+    }
 }
 /// Bytes in a frame header without its kind tag.
 pub const FRAME_HEADER_LEN: u64 = 44;
@@ -601,9 +623,10 @@ pub trait WriteFrame {
     fn encoded_len(&self) -> u64;
     /// See [`Frame::check`].
     fn check(&self) -> Result<(), &'static str>;
-    /// Append the frame to `out`, returning the bytes written. The caller
-    /// has checked it.
-    fn encode(&self, out: &mut Vec<u8>) -> u64;
+    /// Append the frame to `out`, returning the bytes written, sealed under
+    /// `seal`'s key at its position when given. The caller has checked it,
+    /// and for a sealed frame that it fits once sealed.
+    fn encode(&self, out: &mut Vec<u8>, seal: Option<Seal<'_>>) -> u64;
 
     /// One past the frame's last offset, or `None` past `u64::MAX`.
     fn end_offset(&self) -> Option<Offset> {
@@ -644,8 +667,8 @@ impl WriteFrame for Frame {
         Frame::check(self)
     }
 
-    fn encode(&self, out: &mut Vec<u8>) -> u64 {
-        encode_frame(out, self)
+    fn encode(&self, out: &mut Vec<u8>, seal: Option<Seal<'_>>) -> u64 {
+        encode_frame_parts(out, self, seal)
     }
 }
 
@@ -711,7 +734,7 @@ impl WriteFrame for FrameRef<'_> {
         check_frame(self.kind, records, self.end_offset(), self.encoded_len())
     }
 
-    fn encode(&self, out: &mut Vec<u8>) -> u64 {
+    fn encode(&self, out: &mut Vec<u8>, seal: Option<Seal<'_>>) -> u64 {
         debug_assert_eq!(self.check(), Ok(()));
         let head = (
             self.kind,
@@ -725,6 +748,7 @@ impl WriteFrame for FrameRef<'_> {
             head,
             self.count(),
             self.encoded_len(),
+            seal,
             |out| match self.body {
                 BodyRef::Record(record) => encode_record(out, 0, record),
                 BodyRef::Opaque(body) | BodyRef::Packed { body, .. } => out.extend_from_slice(body),
@@ -940,6 +964,34 @@ impl FrameHeader {
 /// 20      headers, payload, then the publisher and its length byte
 /// ```
 pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
+    encode_frame_parts(out, frame, None)
+}
+
+/// Where and under which key a frame of a sealed segment is sealed as it is
+/// encoded: `position` is the byte of the segment the frame starts at.
+#[derive(Clone, Copy)]
+pub struct Seal<'a> {
+    pub position: u64,
+    pub key: &'a SegmentKey,
+}
+
+/// [`encode_frame`] for a frame of a sealed segment that starts at byte
+/// `position` of it, sealed as it is encoded, so its body is hashed once,
+/// as ciphertext. The bytes are those [`seal_frame`] makes of the plain
+/// frame.
+pub fn encode_sealed_frame(
+    out: &mut Vec<u8>,
+    frame: &Frame,
+    position: u64,
+    key: &SegmentKey,
+) -> Result<u64, &'static str> {
+    if frame.encoded_len() - 4 + SEAL_TAG_LEN > u64::from(MAX_FRAME_BYTES) {
+        return Err("frame exceeds the maximum supported size once sealed");
+    }
+    Ok(encode_frame_parts(out, frame, Some(Seal { position, key })))
+}
+
+fn encode_frame_parts(out: &mut Vec<u8>, frame: &Frame, seal: Option<Seal<'_>>) -> u64 {
     debug_assert_eq!(frame.check(), Ok(()));
     let head = (
         frame.kind,
@@ -953,6 +1005,7 @@ pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
         head,
         frame.count(),
         frame.encoded_len(),
+        seal,
         |out| match &frame.body {
             FrameBody::Records(records) => {
                 for (position, record) in records.iter().enumerate() {
@@ -969,15 +1022,19 @@ pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
 /// A frame's kind, index, generation, base offset and offset rule.
 type HeadParts = (FrameKind, Index, u64, Offset, bool);
 
-/// [`encode_frame`] from a frame's parts: `body` appends its body.
+/// [`encode_frame`] from a frame's parts: `body` appends its body, `total`
+/// is the plain frame's length, and `seal` seals the body where it lies
+/// before the checksum is taken over it.
 fn encode_parts(
     out: &mut Vec<u8>,
     (kind, index, generation, base_offset, switched): HeadParts,
     count: u32,
-    total: u64,
+    plain: u64,
+    seal: Option<Seal<'_>>,
     body: impl FnOnce(&mut Vec<u8>),
 ) -> u64 {
     let start = out.len();
+    let total = plain + if seal.is_some() { SEAL_TAG_LEN } else { 0 };
     let producer = matches!(kind, FrameKind::Data { producer: Some(_) });
     let word =
         (kind.code() << KIND_SHIFT) | if producer { FLAG_PRODUCER } else { 0 } | (total - 4) as u32;
@@ -1000,6 +1057,12 @@ fn encode_parts(
     let checksum_at = out.len();
     out.extend_from_slice(&[0; 4]);
     body(out);
+    if let Some(Seal { position, key }) = seal {
+        // The associated data is the header up to its checksums.
+        let (head, body) = out.split_at_mut(checksum_at + 4);
+        let tag = key.seal_in_place(position, &head[start..checksum_at - 4], body);
+        out.extend_from_slice(&tag);
+    }
     hasher.update(&out[checksum_at + 4..]);
     out[checksum_at..checksum_at + 4].copy_from_slice(&hasher.finalize().to_be_bytes());
     debug_assert_eq!((out.len() - start) as u64, total);
@@ -1167,18 +1230,20 @@ pub fn seal_frame(
     let word = (word & !FRAME_LEN_MASK) | sealed_len as u32;
     out[start..start + 4].copy_from_slice(&word.to_be_bytes());
 
+    // Encrypted where it lies: no copy of the body, and the buffer grows by
+    // the tag alone.
     let crc_at = start + header_len - 8;
-    let mut body = out.split_off(start + header_len);
-    key.seal(position, &out[start..crc_at], &mut body);
+    let (head, body) = out.split_at_mut(start + header_len);
+    let tag = key.seal_in_place(position, &head[start..crc_at], body);
+    out.extend_from_slice(&tag);
 
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&out[start..crc_at]);
     let header_crc = hasher.clone().finalize().to_be_bytes();
     hasher.update(&header_crc);
-    hasher.update(&body);
+    hasher.update(&out[start + header_len..]);
     out[crc_at..crc_at + 4].copy_from_slice(&header_crc);
     out[crc_at + 4..crc_at + 8].copy_from_slice(&hasher.finalize().to_be_bytes());
-    out.extend_from_slice(&body);
     Ok(4 + sealed_len)
 }
 
@@ -1191,18 +1256,28 @@ pub fn decode_sealed_frame_after(
     position: u64,
     key: &SegmentKey,
 ) -> DecodeResult<Frame> {
-    let sealed = checked_body(&header, buf)?;
+    let sealed = verify_sealed_frame(&header, buf)?;
+    let aad = &buf[..header.header_len() as usize - 8];
+    let mut body = sealed.to_vec();
+    let len = key.open(position, aad, &mut body)?.len();
+    body.truncate(len);
+    frame_from_body(header, Bytes::from(body))
+}
+
+/// What a scan checks of a sealed frame without its key: the checksum over
+/// the bytes on disk, and room for the tag. Returns the sealed body.
+pub(crate) fn verify_sealed_frame<'a>(
+    header: &FrameHeader,
+    buf: &'a [u8],
+) -> DecodeResult<&'a [u8]> {
+    let sealed = checked_body(header, buf)?;
     if (sealed.len() as u64) < SEAL_TAG_LEN {
         return Err(shape(
             "is shorter than a sealed body's tag",
             sealed.len() as u64,
         ));
     }
-    let aad = &buf[..header.header_len() as usize - 8];
-    let mut body = sealed.to_vec();
-    let len = key.open(position, aad, &mut body)?.len();
-    body.truncate(len);
-    frame_from_body(header, Bytes::from(body))
+    Ok(sealed)
 }
 
 /// [`decode_frame`] for a frame of a sealed segment at byte `position`.

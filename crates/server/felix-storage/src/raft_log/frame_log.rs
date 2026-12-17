@@ -14,8 +14,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::disk_log::durable_mark::DurableMark;
+use crate::encryption::{OpenKeyring, SegmentKey, SegmentSalt};
 use crate::fs::{OpenOptions, read_dir, remove_file, rename};
 use crate::io::{sync_data, sync_dir};
 use crate::log::Offset;
@@ -26,8 +28,9 @@ use crate::segment::frame::reader::FrameReader;
 use crate::segment::frame::scan::{FrameScan, scan_frames};
 use crate::segment::frame::writer::{BlankSegment, FrameWriter};
 use crate::segment::frame::{
-    FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameSegmentHeader, WriteFrame,
-    parse_provisional_file_name, provisional_file_name,
+    Frame, FrameHeader, FrameKind, FrameSegmentHeader, MAX_FRAME_BYTES, SEAL_TAG_LEN,
+    SEALED_FRAME_SEGMENT_HEADER_LEN, SegmentSeal, WriteFrame, parse_provisional_file_name,
+    provisional_file_name,
 };
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -43,7 +46,7 @@ mod mark;
 pub(crate) use mark::FILE_NAME as MARK_FILE_NAME;
 
 /// How a [`FrameLog`] lays out its segments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameLogConfig {
     /// A new segment starts once the active one holds this many bytes.
     pub segment_bytes: u64,
@@ -54,7 +57,76 @@ pub struct FrameLogConfig {
     /// Mirrors [`crate::log::LogConfig::repair_checksum_tail`], for the
     /// active segment only.
     pub repair_checksum_tail: bool,
+    /// The shard's open keyring. With one, every segment the log creates is
+    /// sealed and sealed segments read under it; without one, new segments
+    /// are plaintext and a sealed segment is refused. A log may hold both,
+    /// oldest plaintext first. See `docs/storage-format.md`, "Sealed
+    /// frames".
+    pub keys: Option<SegmentKeys>,
 }
+
+/// The keyring a [`FrameLog`] seals its segments under, shared by its
+/// shard. Two are equal only when they are the same keyring.
+#[derive(Clone)]
+pub struct SegmentKeys(pub Arc<OpenKeyring>);
+
+impl SegmentKeys {
+    pub fn new(keys: OpenKeyring) -> Self {
+        Self(Arc::new(keys))
+    }
+}
+
+impl FrameLogConfig {
+    fn keyring(&self) -> Option<&OpenKeyring> {
+        self.keys.as_ref().map(|keys| &*keys.0)
+    }
+
+    /// The header of a new segment at `start`, sealed under the newest data
+    /// key with a fresh salt when the log has a keyring, and the key its
+    /// frames are sealed under.
+    fn new_header(
+        &self,
+        start: LogStart,
+        switched: bool,
+    ) -> Result<(FrameSegmentHeader, Option<SegmentKey>)> {
+        let seal = match self.keyring() {
+            Some(keys) => Some(SegmentSeal {
+                key_id: keys.newest().0,
+                salt: SegmentSalt::generate()
+                    .map_err(|err| StorageError::Io(io::Error::other(err)))?,
+            }),
+            None => None,
+        };
+        let header = FrameSegmentHeader {
+            seal,
+            base_offset: start.offset,
+            first_index: start.index,
+            created_at_micros: now_micros(),
+            switched,
+        };
+        let key = header.segment_key(self.keyring())?;
+        Ok((header, key))
+    }
+
+    /// Open the segment at `path` for reads, sealed or not.
+    fn reader(&self, path: &Path, first: Index, label: &str) -> Result<FrameReader> {
+        FrameReader::open_with(path, first.get(), label, self.keyring())
+    }
+}
+
+impl std::fmt::Debug for SegmentKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq for SegmentKeys {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SegmentKeys {}
 
 /// Where a log with no entry starts: the index and the base offset of its
 /// first entry.
@@ -854,9 +926,8 @@ impl FrameLog {
     }
 
     /// As [`Self::append_until_sealed`], but while a seal is pending every
-    /// frame goes into the active segment, past the ceiling if need be. For
-    /// an append that waited at the ceiling as long as it may: the frames
-    /// must be readable when the append returns, and a Raft core awaits it.
+    /// frame goes into the active segment, past the ceiling if need be. A
+    /// Raft core awaits the append, so it does not wait for the seal.
     pub fn append_past_ceiling<F: WriteFrame>(&mut self, frames: &[F]) -> Result<Wrote> {
         self.write_frames(frames, Roll::PastCeiling)
     }
@@ -914,6 +985,11 @@ impl FrameLog {
                 )));
             }
             frame.check().map_err(StorageError::Unsupported)?;
+            if self.config.keys.is_some() && !fits_sealed(frame.encoded_len()) {
+                return Err(StorageError::Unsupported(
+                    "frame exceeds the maximum supported size once sealed",
+                ));
+            }
             index = index.next();
             offset =
                 offset_after(frame.base_offset(), frame.count(), switched).ok_or_else(|| {
@@ -925,6 +1001,13 @@ impl FrameLog {
         // log as it was.
         if let Some(first) = jump {
             self.start_epoch(first)?;
+        } else if self.active_closed()
+            && let Some(first) = frames.first()
+        {
+            self.leave_closed(LogStart {
+                index: first.index(),
+                offset: first.base_offset(),
+            })?;
         }
         // A new segment starts between frames once the active one is full,
         // so a large append spans segments as a run of small ones would.
@@ -977,7 +1060,16 @@ impl FrameLog {
     /// roll: then appending them is one write.
     pub(crate) fn fits_active<F: WriteFrame>(&self, frames: &[F]) -> bool {
         let bytes: u64 = frames.iter().map(F::encoded_len).sum();
-        self.active.size_bytes().saturating_add(bytes) <= self.config.segment_bytes
+        !self.active_closed()
+            && self.active.size_bytes().saturating_add(bytes) <= self.config.segment_bytes
+    }
+
+    /// Whether the active segment takes no more frames: a sealed one that
+    /// was reopened, cut or failed a write, or a plaintext one in a log that
+    /// now has a keyring, so that nothing new is written in the clear.
+    fn active_closed(&self) -> bool {
+        !self.active.takes_appends()
+            || (self.config.keys.is_some() && self.active.header().seal.is_none())
     }
 
     /// How far past a segment the active one may grow while a seal is
@@ -1064,6 +1156,35 @@ impl FrameLog {
         Ok(())
     }
 
+    /// Begin a segment at `first`, the next entry, in place of an active
+    /// segment that takes no more frames ([`Self::active_closed`]). Each
+    /// frame of a sealed segment is sealed at its position, and bytes past
+    /// its end may already be on the device, so one reopened, cut or whose
+    /// write failed is never written again. One that holds frames is sealed
+    /// as at a roll; one that holds none is replaced, as at an epoch's
+    /// start.
+    ///
+    /// The pending seal is finished first and this roll syncs inline: it
+    /// follows an open, a cut or a failed write.
+    fn leave_closed(&mut self, first: LogStart) -> Result<()> {
+        self.seal_now()?;
+        if self.active.next_index() > self.active.header().first_index {
+            return self.roll(first, self.next_switched);
+        }
+        debug_assert_eq!(first.index, self.active.header().first_index);
+        self.poisoned = Some(format!(
+            "replacing the empty sealed segment at index {} failed",
+            first.index
+        ));
+        let step = || crate::disk_log::crash_point::reached(&self.dir).map_err(StorageError::Io);
+        remove_segment(&self.dir, self.active.header().first_index)?;
+        step()?;
+        self.active = create_segment(&self.dir, &self.config, first, self.next_switched)?;
+        step()?;
+        self.poisoned = None;
+        Ok(())
+    }
+
     /// Make every appended entry durable, finishing a pending seal.
     pub fn sync(&mut self) -> Result<()> {
         self.check_usable()?;
@@ -1142,19 +1263,13 @@ impl FrameLog {
                 )
             }
         };
-        let header = FrameSegmentHeader {
-            seal: None,
-            base_offset: start.offset,
-            first_index: start.index,
-            created_at_micros: now_micros(),
-            switched,
-        };
         // A failed create or header write may leave a file behind, which a
         // second try would trip over, so it stops the log.
         let next = blank
             .and_then(|blank| {
+                let (header, key) = self.config.new_header(start, switched)?;
                 let index = blank.path().with_extension(&INDEX_SUFFIX[1..]);
-                FrameWriter::activate(blank, &index, header, self.config.index_spacing_bytes)
+                FrameWriter::activate(blank, &index, header, key, self.config.index_spacing_bytes)
                     .map(|writer| reserving(writer, &self.config))
             })
             .inspect_err(|err| {
@@ -1277,7 +1392,7 @@ impl FrameLog {
         // frames are on disk.
         pending.writer.synced_to(size);
         self.overshoot
-            .record(self.active.size_bytes() - FRAME_SEGMENT_HEADER_LEN);
+            .record(self.active.size_bytes() - self.active.header().encoded_len());
         self.settled = seal;
     }
 
@@ -1405,7 +1520,7 @@ impl FrameLog {
         // `from`, and keeps all it holds.
         let kept_next = from.min(target_next);
         let path = segment_path(&self.dir, target);
-        let reader = FrameReader::open(&path, target.get(), &self.label)?;
+        let reader = self.config.reader(&path, target, &self.label)?;
         let cut = reader
             .position_of(target_index, from, target_end)?
             .unwrap_or(target_end);
@@ -1458,12 +1573,14 @@ impl FrameLog {
     /// was cut to nothing.
     fn sealed_last_header(&self) -> Option<LastEntry> {
         let sealed = self.sealed.last()?;
-        let reader = FrameReader::open(
-            &segment_path(&self.dir, sealed.header.first_index),
-            sealed.header.first_index.get(),
-            &self.label,
-        )
-        .ok()?;
+        let reader = self
+            .config
+            .reader(
+                &segment_path(&self.dir, sealed.header.first_index),
+                sealed.header.first_index,
+                &self.label,
+            )
+            .ok()?;
         let index = sealed.next_index.prev()?;
         let frame = reader
             .frame_at_index(&sealed.index, index, sealed.end)
@@ -1675,7 +1792,8 @@ impl FrameLog {
                 continue;
             }
             let reader =
-                FrameReader::open(&segment.path, segment.header.first_index.get(), &self.label)?;
+                self.config
+                    .reader(&segment.path, segment.header.first_index, &self.label)?;
             if let Some(index) = reader.index_at_offset(segment.index, offset, segment.end)? {
                 return Ok(Some(index));
             }
@@ -1701,7 +1819,8 @@ impl FrameLog {
                 continue;
             }
             let reader =
-                FrameReader::open(&segment.path, segment.header.first_index.get(), &self.label)?;
+                self.config
+                    .reader(&segment.path, segment.header.first_index, &self.label)?;
             reader.index_bases(segment.index, from, until, segment.end, &mut each)?;
         }
         Ok(())
@@ -1726,7 +1845,8 @@ impl FrameLog {
                 continue;
             }
             let reader =
-                FrameReader::open(&segment.path, segment.header.first_index.get(), &self.label)?;
+                self.config
+                    .reader(&segment.path, segment.header.first_index, &self.label)?;
             let read = reader.read_index_range(segment.index, from, until, segment.end)?;
             frames.extend(read);
         }
@@ -1764,7 +1884,8 @@ impl FrameLog {
                 continue;
             }
             let reader =
-                FrameReader::open(&segment.path, segment.header.first_index.get(), &self.label)?;
+                self.config
+                    .reader(&segment.path, segment.header.first_index, &self.label)?;
             let budget = max_bytes.saturating_sub(bytes);
             for frame in reader.read_from_offset(segment.index, offset, segment.end, budget)? {
                 if frame.index < first {
@@ -1835,17 +1956,18 @@ fn sealed_from(writer: &FrameWriter) -> Sealed {
 }
 
 /// Whether the segment at `first` was created but its header never reached
-/// the disk whole: shorter than a header, or exactly a header's length
-/// that does not decode. Either way it holds no frame, since nothing is
-/// written after a header before the header is synced.
+/// the disk whole: no longer than the longest header, and what it holds
+/// does not decode as one. Either way it holds no frame, since nothing is
+/// written after a header before the header is synced. A plaintext header
+/// with the start of a frame after it decodes, so it is not unfinished.
 pub(crate) fn unfinished(dir: &Path, first: Index) -> Result<bool> {
     let path = segment_path(dir, first);
     let len = crate::fs::metadata(&path)?.len();
-    if len > FRAME_SEGMENT_HEADER_LEN {
+    if len > SEALED_FRAME_SEGMENT_HEADER_LEN {
         return Ok(false);
     }
     let bytes = crate::fs::read(&path)?;
-    Ok(len < FRAME_SEGMENT_HEADER_LEN || FrameSegmentHeader::decode(&bytes).is_err())
+    Ok(FrameSegmentHeader::decode(&bytes).is_err())
 }
 
 /// A sealed segment and its last frame. As for record segments, only the
@@ -1860,7 +1982,7 @@ fn open_sealed(
 ) -> Result<(Sealed, FrameHeader)> {
     let path = segment_path(dir, first);
     let end = crate::fs::metadata(&path)?.len();
-    let reader = FrameReader::open(&path, first.get(), label)?;
+    let reader = config.reader(&path, first, label)?;
     let header = *reader.header();
     if header.first_index == first
         && let Some(index) = FrameIndex::load(&index_path(dir, first), &header, end)
@@ -2055,17 +2177,12 @@ fn create_segment(
     start: LogStart,
     switched: bool,
 ) -> Result<FrameWriter> {
-    let header = FrameSegmentHeader {
-        seal: None,
-        base_offset: start.offset,
-        first_index: start.index,
-        created_at_micros: now_micros(),
-        switched,
-    };
+    let (header, key) = config.new_header(start, switched)?;
     let writer = FrameWriter::create(
         &segment_path(dir, start.index),
         &index_path(dir, start.index),
         header,
+        key,
         initial_reserve(config),
         config.index_spacing_bytes,
     )?;
@@ -2195,11 +2312,11 @@ pub(crate) fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeade
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file?,
     };
-    let mut bytes = [0; FRAME_SEGMENT_HEADER_LEN as usize];
-    if crate::io::read_at(&file, &mut bytes, 0)? < bytes.len() {
-        return Ok(None);
-    }
-    Ok(FrameSegmentHeader::decode(&bytes).ok())
+    // A plaintext header is shorter than a sealed one; decode looks at
+    // what it read and refuses a header cut short.
+    let mut bytes = [0; SEALED_FRAME_SEGMENT_HEADER_LEN as usize];
+    let read = crate::io::read_at(&file, &mut bytes, 0)?;
+    Ok(FrameSegmentHeader::decode(&bytes[..read]).ok())
 }
 
 /// Whether segment `newest` holds a frame, has no torn tail, and ends
@@ -2262,6 +2379,11 @@ fn corrupt(label: &str, segment: Index, position: u64, kind: CorruptionKind) -> 
 
 fn refused(message: String) -> StorageError {
     StorageError::Io(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+/// Whether a frame of `encoded_len` plain bytes still fits once sealed.
+fn fits_sealed(encoded_len: u64) -> bool {
+    encoded_len - 4 + SEAL_TAG_LEN <= u64::from(MAX_FRAME_BYTES)
 }
 
 fn now_micros() -> u64 {
