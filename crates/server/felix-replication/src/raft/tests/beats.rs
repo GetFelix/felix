@@ -116,7 +116,7 @@ async fn the_lease_is_no_younger_than_the_heartbeat_wait() {
 /// The answers from a follower reach openraft in send order, so a write
 /// sent behind a batched commit waited out the window for its own commit.
 /// Writes spread over a broker's shards hit this on most commits, since a
-/// shard's next write rarely comes within the commit hold.
+/// shard's next write is rarely ready when the commit goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_after_a_commit_does_not_wait_out_the_heartbeat_window() {
     // Far longer than any real window, so a write held behind it shows.
@@ -132,8 +132,8 @@ async fn a_write_after_a_commit_does_not_wait_out_the_heartbeat_window() {
         let first = led.propose(1).await;
         let committed = raft.await_commit(first, PATIENCE);
         assert_eq!(committed.await, Ok(()));
-        // Past the commit hold, so the commit-only append goes on its own,
-        // and well inside the window.
+        // So the commit-only append has gone on its own, well inside the
+        // window.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let began = std::time::Instant::now();
         let second = led.propose(1).await;
