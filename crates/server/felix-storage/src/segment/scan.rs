@@ -11,8 +11,8 @@ use crate::io::read_at;
 use crate::log::{Offset, RecordMark, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::format::{
-    IndexEntry, RECORD_HEADER_LEN, RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader,
-    check_offset_continuity, decode_record_after,
+    IndexEntry, RECORD_HEADER_LEN, RecordHeader, SEALED_SEGMENT_HEADER_LEN, SEGMENT_HEADER_LEN,
+    SegmentHeader, check_offset_continuity, decode_record_after,
 };
 use crate::segment::index::SparseIndex;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -262,8 +262,12 @@ pub(crate) fn scan_segment_upto(
 
     // A segment header is written once, before any record, and is synced with
     // the first append. Damage here is never a repairable tail.
-    let header_bytes = cursor.slice_at(0, SEGMENT_HEADER_LEN as usize)?;
-    let header = SegmentHeader::decode(header_bytes).map_err(|err| annotate(err, 0))?;
+    // A sealed segment is refused as `SegmentKey`, not as damage: a record
+    // log opens none with a keyring yet.
+    let header_bytes = cursor.slice_at(0, SEALED_SEGMENT_HEADER_LEN as usize)?;
+    let header = SegmentHeader::decode(header_bytes)
+        .and_then(|header| header.segment_key(None).map(|_| header))
+        .map_err(|err| annotate(err, 0))?;
 
     let (position, next_offset, rebuild_index) = match start {
         ScanStart::Full => (SEGMENT_HEADER_LEN, header.base_offset, true),
@@ -410,10 +414,13 @@ pub fn read_segment_header(
     let file = File::open(path)?;
     // Only the header is wanted, so nothing past it is read.
     let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
-    let bytes = cursor.slice_at(0, SEGMENT_HEADER_LEN as usize)?;
-    SegmentHeader::decode(bytes).map_err(|err| {
+    let corrupt = |err: Corruption| {
         StorageError::Corruption(err.in_segment(shard_label, segment_id).at_position(0))
-    })
+    };
+    let bytes = cursor.slice_at(0, SEALED_SEGMENT_HEADER_LEN as usize)?;
+    SegmentHeader::decode(bytes)
+        .and_then(|header| header.segment_key(None).map(|_| header))
+        .map_err(corrupt)
 }
 
 /// The generation of the record whose header starts at `position`, checked

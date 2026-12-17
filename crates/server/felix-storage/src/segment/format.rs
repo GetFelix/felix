@@ -10,7 +10,11 @@
 
 use bytes::Bytes;
 
+use crate::encryption::{OpenKeyring, SALT_LEN, SegmentKey, SegmentSalt};
 use crate::log::{Offset, ProducerBatch, RecordMark};
+use crate::segment::frame::{
+    SEAL_SUITE, SEAL_TAG_LEN, SEALED_FLAG, SEALED_FORMAT_VERSION, SegmentSeal,
+};
 use crate::{Corruption, CorruptionKind};
 
 /// `"FLSG"` — **F**e**L**ix **S**e**g**ment. Identifies a segment data file.
@@ -39,6 +43,8 @@ pub const INDEX_VERSION: u16 = 3;
 
 /// Bytes occupied by a segment file header.
 pub const SEGMENT_HEADER_LEN: u64 = 32;
+/// Bytes occupied by a sealed record segment's header.
+pub const SEALED_SEGMENT_HEADER_LEN: u64 = 52;
 /// Bytes occupied by a record header, excluding its tag and body.
 pub const RECORD_HEADER_LEN: u64 = 36;
 /// Bytes a record opening a producer batch carries after its header.
@@ -70,12 +76,31 @@ pub type DecodeResult<T> = std::result::Result<T, Corruption>;
 /// 24   4  header_crc         u32  crc32 over bytes 0..24
 /// 28   4  reserved           u32  zero
 /// ```
+///
+/// A sealed segment is version 10 with [`SEALED_FLAG`], and its header is 52
+/// bytes:
+///
+/// ```text
+///  0   4  magic              u32  "FLSG"
+///  4   2  version            u16  10
+///  6   2  flags              u16  SEALED_FLAG
+///  8   8  base_offset        u64
+/// 16   8  created_at_micros  u64
+/// 24   4  data_key_id        u32  the keyring entry the segment key derives from
+/// 28   2  suite              u16  1
+/// 30   2  reserved           u16  zero
+/// 32  16  salt                    random, one per segment
+/// 48   4  header_crc         u32  crc32 over bytes 0..48
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentHeader {
     pub base_offset: Offset,
     pub created_at_micros: u64,
-    /// Always `0`: no flag is defined, so any other value is refused.
+    /// `0` for a plaintext segment and [`SEALED_FLAG`] for a sealed one;
+    /// any other value is refused.
     pub flags: u16,
+    /// Set when the segment's record bodies are sealed.
+    pub seal: Option<SegmentSeal>,
 }
 
 impl SegmentHeader {
@@ -84,7 +109,62 @@ impl SegmentHeader {
             base_offset,
             created_at_micros,
             flags: 0,
+            seal: None,
         }
+    }
+
+    /// A header for a segment whose record bodies are sealed under `seal`.
+    pub fn sealed(base_offset: Offset, created_at_micros: u64, seal: SegmentSeal) -> Self {
+        Self {
+            base_offset,
+            created_at_micros,
+            flags: SEALED_FLAG,
+            seal: Some(seal),
+        }
+    }
+
+    /// Bytes this header takes, and so where the segment's first record
+    /// starts.
+    pub fn encoded_len(&self) -> u64 {
+        if self.seal.is_some() {
+            SEALED_SEGMENT_HEADER_LEN
+        } else {
+            SEGMENT_HEADER_LEN
+        }
+    }
+
+    /// Bytes the header at the front of `buf` takes, read from its version
+    /// alone, so a reader knows how much to read before decoding it. The
+    /// version is checked again, with everything else, by [`Self::decode`].
+    pub fn len_of(buf: &[u8]) -> DecodeResult<u64> {
+        if buf.len() < 6 {
+            return Err(truncated(6, buf.len() as u64));
+        }
+        match read_u16(buf, 4) {
+            FORMAT_VERSION => Ok(SEGMENT_HEADER_LEN),
+            SEALED_FORMAT_VERSION => Ok(SEALED_SEGMENT_HEADER_LEN),
+            found => Err(Corruption::new(CorruptionKind::SegmentVersion { found })),
+        }
+    }
+
+    /// The key this segment's bodies are sealed under, from `keys`, the
+    /// shard's open keyring. `Ok(None)` for a plaintext segment. A sealed
+    /// segment with no keyring, or one that lacks its key, is
+    /// [`CorruptionKind::SegmentKey`].
+    pub fn segment_key(&self, keys: Option<&OpenKeyring>) -> DecodeResult<Option<SegmentKey>> {
+        let Some(seal) = self.seal else {
+            return Ok(None);
+        };
+        let refuse = |detail| {
+            Corruption::new(CorruptionKind::SegmentKey {
+                key_id: seal.key_id,
+                detail,
+            })
+        };
+        let keys = keys.ok_or_else(|| refuse("no keyring is open"))?;
+        SegmentKey::derive(keys, seal.key_id, self.base_offset, &seal.salt)
+            .map(Some)
+            .ok_or_else(|| refuse("the keyring does not hold it"))
     }
 
     /// Whether this segment may start at `base_offset` when the segment
@@ -94,21 +174,36 @@ impl SegmentHeader {
         self.base_offset == expected
     }
 
-    pub fn encode(&self) -> [u8; SEGMENT_HEADER_LEN as usize] {
-        self.encode_at(FORMAT_VERSION)
+    pub fn encode(&self) -> Vec<u8> {
+        let version = if self.seal.is_some() {
+            SEALED_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
+        };
+        self.encode_at(version)
     }
 
     /// [`Self::encode`] under another version number, so a test can write a
-    /// segment this build must refuse.
-    pub(crate) fn encode_at(&self, version: u16) -> [u8; SEGMENT_HEADER_LEN as usize] {
-        let mut buf = [0u8; SEGMENT_HEADER_LEN as usize];
+    /// segment this build must refuse. The layout follows `self`, not
+    /// `version`.
+    pub(crate) fn encode_at(&self, version: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; self.encoded_len() as usize];
         buf[0..4].copy_from_slice(&SEGMENT_MAGIC.to_be_bytes());
         buf[4..6].copy_from_slice(&version.to_be_bytes());
         buf[6..8].copy_from_slice(&self.flags.to_be_bytes());
         buf[8..16].copy_from_slice(&self.base_offset.to_be_bytes());
         buf[16..24].copy_from_slice(&self.created_at_micros.to_be_bytes());
-        let checksum = crc32(&[&buf[0..24]]);
-        buf[24..28].copy_from_slice(&checksum.to_be_bytes());
+        let crc_at = match self.seal {
+            None => 24,
+            Some(seal) => {
+                buf[24..28].copy_from_slice(&seal.key_id.to_be_bytes());
+                buf[28..30].copy_from_slice(&SEAL_SUITE.to_be_bytes());
+                buf[32..48].copy_from_slice(seal.salt.as_bytes());
+                48
+            }
+        };
+        let checksum = crc32(&[&buf[0..crc_at]]);
+        buf[crc_at..crc_at + 4].copy_from_slice(&checksum.to_be_bytes());
         buf
     }
 
@@ -122,30 +217,49 @@ impl SegmentHeader {
                 found: magic,
             }));
         }
-        let version = read_u16(buf, 4);
-        if version != FORMAT_VERSION {
-            return Err(Corruption::new(CorruptionKind::SegmentVersion {
-                found: version,
-            }));
+        let len = Self::len_of(buf)?;
+        if (buf.len() as u64) < len {
+            return Err(truncated(len, buf.len() as u64));
         }
+        let sealed = len == SEALED_SEGMENT_HEADER_LEN;
         let flags = read_u16(buf, 6);
-        if flags != 0 {
+        if flags != if sealed { SEALED_FLAG } else { 0 } {
             return Err(Corruption::new(CorruptionKind::SegmentFlags {
                 found: flags,
             }));
         }
-        let expected = read_u32(buf, 24);
-        let found = crc32(&[&buf[0..24]]);
+        let crc_at = if sealed { 48 } else { 24 };
+        let expected = read_u32(buf, crc_at);
+        let found = crc32(&[&buf[0..crc_at]]);
         if expected != found {
             return Err(Corruption::new(CorruptionKind::SegmentHeaderChecksum {
                 expected,
                 found,
             }));
         }
+        let seal = if sealed {
+            let suite = read_u16(buf, 28);
+            let reserved = read_u16(buf, 30);
+            if suite != SEAL_SUITE || reserved != 0 {
+                return Err(Corruption::new(CorruptionKind::SealSuite {
+                    found: suite,
+                    reserved,
+                }));
+            }
+            let mut salt = [0u8; SALT_LEN];
+            salt.copy_from_slice(&buf[32..48]);
+            Some(SegmentSeal {
+                key_id: read_u32(buf, 24),
+                salt: SegmentSalt::from_bytes(salt),
+            })
+        } else {
+            None
+        };
         Ok(Self {
             base_offset: read_u64(buf, 8),
             created_at_micros: read_u64(buf, 16),
             flags,
+            seal,
         })
     }
 }
@@ -532,6 +646,55 @@ pub(crate) fn decode_record_after(
     header: RecordHeader,
     buf: &[u8],
 ) -> DecodeResult<(DecodedRecord, u64)> {
+    let (tag, body) = checked_record(&header, buf)?;
+    let record = record_from_parts(header, tag, body)?;
+    Ok((record, header.encoded_len()))
+}
+
+/// [`decode_record_after`] for a record of a sealed segment, at byte
+/// `position` of it: the checksum is checked over the ciphertext first, as
+/// for any record, and then the body is opened under `key`.
+pub fn decode_sealed_record_after(
+    header: RecordHeader,
+    buf: &[u8],
+    position: u64,
+    key: &SegmentKey,
+) -> DecodeResult<(DecodedRecord, u64)> {
+    let (tag, sealed) = checked_record(&header, buf)?;
+    let aad = record_aad(buf, tag);
+    let mut body = sealed.to_vec();
+    let len = key.open(position, &aad[..], &mut body)?.len();
+    body.truncate(len);
+    let record = record_from_parts(header, tag, &body)?;
+    Ok((record, header.encoded_len()))
+}
+
+/// [`decode_record`] for a record of a sealed segment at byte `position`.
+pub fn decode_sealed_record(
+    buf: &[u8],
+    position: u64,
+    key: &SegmentKey,
+) -> DecodeResult<(DecodedRecord, u64)> {
+    decode_sealed_record_after(RecordHeader::decode(buf)?, buf, position, key)
+}
+
+/// A sealed record's associated data: its header up to `header_crc`, then
+/// its tag. The tag stays in the clear, since scans read the producer marks
+/// and trim floors in it, so it is authenticated with the body instead.
+fn record_aad(buf: &[u8], tag: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(RECORD_HEADER_LEN as usize - 8 + tag.len());
+    aad.extend_from_slice(&buf[..RECORD_HEADER_LEN as usize - 8]);
+    aad.extend_from_slice(tag);
+    aad
+}
+
+/// The tag and body of the record at the front of `buf`, once its checksum
+/// holds over the bytes on disk. What a scan checks of a sealed record
+/// without its key.
+pub(crate) fn checked_record<'a>(
+    header: &RecordHeader,
+    buf: &'a [u8],
+) -> DecodeResult<(&'a [u8], &'a [u8])> {
     let total = header.encoded_len();
     if (buf.len() as u64) < total {
         return Err(truncated(total, buf.len() as u64));
@@ -547,6 +710,57 @@ pub(crate) fn decode_record_after(
             found,
         }));
     }
+    Ok((tag, body))
+}
+
+/// Seal the record encoded at `out[start..]`, which sits at byte `position`
+/// of a sealed segment under `key`, in place: its body becomes its
+/// AES-256-GCM ciphertext and tag, its length grows by the tag, and both
+/// checksums are taken again over the result. Returns the bytes the record
+/// now takes.
+///
+/// The record header up to `header_crc` and the producer or trim tag stay
+/// in the clear and are the associated data, so none of them can change
+/// without the body failing to open.
+pub fn seal_record(
+    out: &mut Vec<u8>,
+    start: usize,
+    position: u64,
+    key: &SegmentKey,
+) -> Result<u64, &'static str> {
+    let header =
+        RecordHeader::decode(&out[start..]).map_err(|_| "not a record this build writes")?;
+    if (out.len() - start) as u64 != header.encoded_len() {
+        return Err("the record does not end where its length says");
+    }
+    let sealed_len = u64::from(header.payload_len) + SEAL_TAG_LEN;
+    if !body_fits(sealed_len as usize, header.has_headers) {
+        return Err("record exceeds the maximum supported size once sealed");
+    }
+    let word = read_u32(&out[start..], 0);
+    let flags = word & FLAG_MASK | if header.has_headers { FLAG_HEADERS } else { 0 };
+    out[start..start + 4].copy_from_slice(&(sealed_len as u32 | flags).to_be_bytes());
+    let crc_at = start + RECORD_HEADER_LEN as usize - 8;
+    let header_crc = crc32(&[&out[start..crc_at]]);
+    out[crc_at..crc_at + 4].copy_from_slice(&header_crc.to_be_bytes());
+
+    let body_at = start + header.payload_start();
+    let aad = record_aad(
+        &out[start..],
+        &out[start + RECORD_HEADER_LEN as usize..body_at],
+    );
+    let tag = key.seal_in_place(position, &aad, &mut out[body_at..]);
+    out.extend_from_slice(&tag);
+    let checksum = crc32(&[
+        &out[start..crc_at + 4],
+        &out[start + RECORD_HEADER_LEN as usize..],
+    ]);
+    out[crc_at + 4..crc_at + 8].copy_from_slice(&checksum.to_be_bytes());
+    Ok((out.len() - start) as u64)
+}
+
+/// The record a verified header, tag and plaintext body make.
+fn record_from_parts(header: RecordHeader, tag: &[u8], body: &[u8]) -> DecodeResult<DecodedRecord> {
     let (payload, publisher) = if header.has_publisher {
         // The checksum held, so a length that does not fit is not a torn
         // write: the record was written wrong.
@@ -601,16 +815,13 @@ pub(crate) fn decode_record_after(
         RecordKind::CounterCheckpoint => RecordMark::CounterCheckpoint,
         RecordKind::Group => RecordMark::Group,
     };
-    Ok((
-        DecodedRecord {
-            header,
-            payload: Bytes::copy_from_slice(payload),
-            publisher,
-            headers,
-            mark,
-        },
-        total,
-    ))
+    Ok(DecodedRecord {
+        header,
+        payload: Bytes::copy_from_slice(payload),
+        publisher,
+        headers,
+        mark,
+    })
 }
 
 /// Header of a sparse index file.

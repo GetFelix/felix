@@ -97,7 +97,9 @@ pub(crate) enum IndexRebuild {
 pub(crate) enum End {
     /// No segments: the log starts at segment 0, offset 0.
     Fresh,
-    Resume(Resume),
+    /// Boxed: a resume carries the active segment's whole scan, far more
+    /// than the other ends.
+    Resume(Box<Resume>),
     /// Startup refuses: committed data is damaged.
     Refuse(Corruption),
 }
@@ -181,11 +183,11 @@ fn decide(
             }
             let ids = view.present(ids);
             let (active_id, sealed_ids) = ids.split_last().expect("the retired segment");
-            Ok(End::Resume(
+            Ok(End::Resume(Box::new(
                 view.recover_existing(offloaded, sealed_ids, *active_id)?,
-            ))
+            )))
         }
-        resumed => Ok(End::Resume(resumed?)),
+        resumed => Ok(End::Resume(Box::new(resumed?))),
     }
 }
 

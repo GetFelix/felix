@@ -108,7 +108,7 @@ pub(super) fn torn_append(
 /// header that does not decode means this is not a segment, and nothing is
 /// whole.
 fn whole_records(segment: &[u8], from: usize, limit: usize) -> usize {
-    use crate::segment::format::{RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader};
+    use crate::segment::format::{RecordHeader, SegmentHeader};
     use crate::segment::frame::{FrameSegmentHeader, decode_frame_header};
     // A Raft append writes several frames at once, so it can come back as
     // some of them, whole, which is a clean log too. The header decodes
@@ -125,10 +125,7 @@ fn whole_records(segment: &[u8], from: usize, limit: usize) -> usize {
         }
         return at;
     }
-    let Some(Ok(_)) = segment
-        .get(..SEGMENT_HEADER_LEN as usize)
-        .map(SegmentHeader::decode)
-    else {
+    let Ok(_) = SegmentHeader::decode(segment) else {
         return from;
     };
     let mut at = from;

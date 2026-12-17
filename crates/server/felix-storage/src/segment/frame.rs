@@ -58,7 +58,7 @@ pub const SEALED_FRAME_SEGMENT_HEADER_LEN: u64 = 60;
 pub const SEAL_TAG_LEN: u64 = TAG_LEN as u64;
 /// The only cipher suite a sealed segment names: AES-256-GCM under a key
 /// derived with HKDF-SHA-384 (`crate::encryption`).
-const SEAL_SUITE: u16 = 1;
+pub(crate) const SEAL_SUITE: u16 = 1;
 
 /// What a sealed segment's header names: the data key its key derives from,
 /// and its random salt. See [`SegmentKey::derive`].

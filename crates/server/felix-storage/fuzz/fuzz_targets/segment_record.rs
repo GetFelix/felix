@@ -3,7 +3,8 @@
 //! Segment bytes also arrive over the network from a replication peer, so the
 //! decoder is an attack surface: it must never panic, never allocate on the
 //! strength of an unvalidated length, and never report a record it did not
-//! actually verify.
+//! actually verify. A record segment header, plaintext or sealed, and a
+//! sealed record face the same bytes.
 
 #![no_main]
 
@@ -12,6 +13,8 @@ use libfuzzer_sys::fuzz_target;
 use felix_storage::segment::format::{body_len, decode_record, encode_record_at, record_len};
 
 fuzz_target!(|data: &[u8]| {
+    felix_storage::fuzzing::sealed_record(data);
+
     // Property 1: arbitrary bytes decode or error, but never panic or hang.
     let Ok((decoded, consumed)) = decode_record(data) else {
         return;

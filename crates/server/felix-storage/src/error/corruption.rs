@@ -272,19 +272,20 @@ impl fmt::Display for CorruptionKind {
                 write!(f, "bad segment magic {found:#010x}")
             }
             CorruptionKind::SegmentVersion { found }
-                if *found > crate::segment::format::FORMAT_VERSION =>
+                if *found > crate::segment::frame::SEALED_FORMAT_VERSION =>
             {
                 write!(
                     f,
                     "segment version {found} was written by a newer build; this one reads up to {}, so it refuses to open the log rather than misread it",
-                    crate::segment::format::FORMAT_VERSION
+                    crate::segment::frame::SEALED_FORMAT_VERSION
                 )
             }
             CorruptionKind::SegmentVersion { found } => {
                 write!(
                     f,
-                    "segment version {found} is older than this build reads (it reads only {}); it refuses to open the log rather than misread or cut it",
-                    crate::segment::format::FORMAT_VERSION
+                    "segment version {found} is older than this build reads (it reads only {} and, sealed, {}); it refuses to open the log rather than misread or cut it",
+                    crate::segment::format::FORMAT_VERSION,
+                    crate::segment::frame::SEALED_FORMAT_VERSION
                 )
             }
             CorruptionKind::SegmentFlags { found } => {
