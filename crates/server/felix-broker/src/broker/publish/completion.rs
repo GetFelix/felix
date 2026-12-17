@@ -387,6 +387,9 @@ impl Completion {
             .ok_or(BrokerError::PublishSuperseded {
                 first_offset: first_offset.unwrap_or_default(),
             })?;
+        if let Some(stamped) = self.timestamp_micros {
+            record_age("ring", stamped);
+        }
         // The ring counts only records that are never delivered, a removal,
         // so a count from the engine keeps its own reason.
         let skipped_before = skipped_before.max(self.skipped_before);
@@ -809,6 +812,22 @@ const LOG_PAGE_BYTES: usize = 1 << 20;
 /// reports them.
 ///
 /// The caller holds the stream's `log_pass`.
+/// Test for #3907 only: how old a batch is at each stage, from the leader's
+/// stamp. The brokers share one clock in the benchmark.
+fn record_age(stage: &'static str, stamped: u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64);
+    metrics::histogram!("felix_test_age_us", "stage" => stage)
+        .record(now.saturating_sub(stamped) as f64);
+}
+
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
+}
+
 pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDelivery> {
     let state = &handle.state;
     let Some(log) = state.durable.as_ref().filter(|_| state.engine_log) else {
@@ -827,7 +846,11 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
     let crate::ReadBound::Committed(bound) = state.read_bound() else {
         return Ok(LogDelivery::Waiting);
     };
-    let bound = bound.min(log.tail_offset().await?);
+    let pass_start = now_micros();
+    let tail = log.tail_offset().await?;
+    let tail_read = now_micros();
+    metrics::histogram!("felix_test_uncommitted_records").record(tail.saturating_sub(bound) as f64);
+    let bound = bound.min(tail);
     let log_capacity = state.held.log_capacity().unwrap_or(1);
     let mut next = state.tail_seq();
     // The member was sent a snapshot: the records below the log's base are
@@ -870,7 +893,21 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
         if page.is_empty() {
             break;
         }
+        let page_read = now_micros();
+        metrics::histogram!("felix_test_page_records").record(page.len() as f64);
+        if let Some(first) = page.first() {
+            let stamped = first.timestamp_micros;
+            for (stage, at) in [
+                ("pass_start", pass_start),
+                ("tail", tail_read),
+                ("read", page_read),
+            ] {
+                metrics::histogram!("felix_test_age_us", "stage" => stage)
+                    .record(at.saturating_sub(stamped) as f64);
+            }
+        }
         for LogBatch { batch, is_commit } in group_records(log, page, &mut skip_from) {
+            let stamped = batch.timestamp_micros;
             // Committed, so it cannot be cut: a trim may rely on it.
             if is_commit {
                 state.commits.seen.store(true, Ordering::Release);
@@ -884,6 +921,9 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
                 #[cfg(test)]
                 state.stall_pass_offer.wait().await;
                 completion.deliver_unless_led().await;
+                if let Some(stamped) = stamped {
+                    record_age("delivered", stamped);
+                }
             }
         }
     }
