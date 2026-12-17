@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797529436719,
+  "lastUpdate": 1797533507685,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -110550,6 +110550,72 @@ window.BENCHMARK_DATA = {
             "range": "379.06",
             "unit": "us",
             "extra": "trials: 5\nmedian: 586.00\nmean: 755.60\nstdev: 379.06\ncv: 50.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6267c22dd7f27c6f464185f96e2114902e4ee995",
+          "message": "storage: seal record segments in a log with a keyring (#3905)\n\nA record log now takes the shard's open keyring in `LogConfig::keys`.\nWith one, every segment it creates (at open, roll, reset, or after a cut\nempties the log) is sealed under the keyring's newest data key and a\nfresh salt, and each record is sealed in place as the writer encodes it.\n\nThe nonce is the record's byte position, so a sealed segment never takes\nanother append once it was reopened, cut, or had a write fail: the log\nrolls to a new segment first. A plaintext active segment rolls the same\nway once the log has a keyring, so nothing new lands in the clear; older\nplaintext segments still read as before.\n\nReaders, scans, recovery, truncation and inspection open sealed bodies\nunder the keyring. Without it a sealed segment is refused at its header\nas SegmentKey, and another shard's keyring fails BodyAuthentication on\nthe first body; neither cuts anything. A Raft log over a sealing record\nlog writes the encrypted-storage marker before its first write.\n\nSegmentKeys moves to the encryption module, which the frame log now\nre-exports.",
+          "timestamp": "2026-12-17T10:44:05-08:00",
+          "tree_id": "2dcf7f286b03c267edba5d64ba13247d8e71870e",
+          "url": "https://github.com/GetFelix/felix/commit/6267c22dd7f27c6f464185f96e2114902e4ee995"
+        },
+        "date": 1797533478138,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 88,
+            "range": "6.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 91.00\nstdev: 6.82\ncv: 7.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 114,
+            "range": "25.08",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 114.00\nmean: 125.60\nstdev: 25.08\ncv: 19.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 79.80\nstdev: 0.45\ncv: 0.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 184,
+            "range": "13.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 177.20\nstdev: 13.07\ncv: 7.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 286,
+            "range": "345.68",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 286.00\nmean: 452.60\nstdev: 345.68\ncv: 76.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
