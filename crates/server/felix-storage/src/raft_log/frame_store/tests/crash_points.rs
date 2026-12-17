@@ -751,7 +751,10 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
         let turn = store.hold_syncs().await;
         let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Rolled).await;
         store.release_fsyncs();
-        assert!(!store.paced(), "writes held before any passed the ceiling");
+        assert!(
+            !store.admission_due(),
+            "writes held before any passed the ceiling"
+        );
         drop(
             append(&mut raft, &written[appended..appended + 5])
                 .await
@@ -761,13 +764,16 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
             store.ceiling_stops() > 0,
             "the append never reached the ceiling"
         );
-        assert!(store.paced(), "a seal past its ceiling held no write");
+        assert!(
+            store.admission_due(),
+            "a seal past its ceiling held no write"
+        );
         store.set_seal_hold_for_tests(Duration::from_millis(50));
         tokio::time::timeout(BOUND, store.admit(1, tokio::time::Instant::now(), true))
             .await
             .expect("the hold did not run out");
         assert!(store.sealing().is_some(), "the held seal landed");
-        assert!(store.paced(), "the next write was not held in turn");
+        assert!(store.admission_due(), "the next write was not held in turn");
 
         store.set_seal_hold_for_tests(BOUND);
         let admitting = tokio::spawn({
@@ -785,7 +791,10 @@ fn a_leader_holds_new_writes_for_a_seal_past_its_ceiling() {
             .expect("the write was held after the seal landed")
             .expect("admit");
         assert!(store.sealing().is_none(), "admitted before the seal landed");
-        assert!(!store.paced(), "writes still held after the seal landed");
+        assert!(
+            !store.admission_due(),
+            "writes still held after the seal landed"
+        );
         release(&store);
     });
     runtime.shutdown_background();

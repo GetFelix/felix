@@ -988,7 +988,7 @@ pub(crate) async fn run(
             pace.wrote();
             // Held or paced here, off the Raft core, so the core keeps
             // sending heartbeats. Followers append what they are sent.
-            if log.store.paced()
+            if log.store.admission_due()
                 && until_stopped(
                     Box::pin(log.store.admit(bytes as u64, queued, replicated(&raft))),
                     &stop,

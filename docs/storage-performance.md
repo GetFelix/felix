@@ -372,8 +372,10 @@ Three things keep the core clear of that. The pacing applies under
   each one to ask for a flush and take a second trip to a blocking worker
   doubled p50 on `rf3-64k-b1` with no backlog.
 
-- Once its appends have written past the ceiling, a leader holds new
-  proposals until that seal lands, or until 2.5 s after each was queued.
+- With a segment's worth of bytes unsynced (at least 16 MiB), a leader
+  holds new proposals until all that was written by then is synced, or until
+  2.5 s after each was queued. It does the same once its appends have written
+  past the ceiling, until that seal lands.
   That is half a publish's default quorum timeout, which runs from the same
   moment, so a held publish still has time to commit. With
   `FELIX_PUBLISH_QUORUM_TIMEOUT_MS` set below that, a held publish can time
@@ -386,7 +388,18 @@ one node writing about 280 MB/s the seal takes longer than that to land, so
 the wait only stalled the core and every ack in flight: `rf1-1k` p99 went
 from 6 ms to 45 ms (#3870).
 
-A group that is its own only voter is held for an overdue seal but not
+The limit is on unsynced bytes because waiting only for an overdue seal let
+two segments build up, the sealed one and the active one, and the hold then
+lasted the sync of both. On one node whose disk takes about 265 MB/s, writes
+stopped for about 2.3 s at a time, against 0.9 s on v0.7.3, which lets one
+segment build up (#3887). The hold waits for everything written, not just
+until the backlog is back under the limit, because the limit would be reached
+again at once: many short holds touch more writes than a few longer ones.
+
+At half the limit the leader asks for a flush rather than leave it to the
+next periodic sync, so a disk that keeps up never reaches the limit.
+
+A group that is its own only voter is held the same way but not
 paced. It has no heartbeats or quorum to protect, and pacing spread a wait
 over most of its writes.
 
@@ -404,12 +417,12 @@ enough is unwritten. Under `Periodic` the leader is not held back by one
 slow follower: the other follower makes the quorum.
 
 `felix_storage_raft_log_admit_wait_seconds` records each paced wait and
-each hold for an overdue seal.
+each hold.
 `felix_storage_raft_log_seal_ceiling_total` counts the appends that stopped
 at the ceiling, and `felix_storage_raft_log_ceiling_passed_total` those
-that then wrote past it, one per seal. A wait on the backlog itself, with no seal pending, was tried and
-dropped: one sync on that disk takes about a second, so a wait of 100 ms
-never saw it land and only added 100 ms steps to p99. Pacing by bytes
+that then wrote past it, one per seal. A wait of 100 ms on the backlog was tried and
+dropped: one sync on that disk takes about a second, so the wait never saw
+it land and only added 100 ms steps to p99. Pacing by bytes
 over the measured rate spreads the same braking thinly across every write.
 
 `a_seal_held_at_the_ceiling_leaves_the_leader_answering`
