@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797503961388,
+  "lastUpdate": 1797520933728,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86892,6 +86892,58 @@ window.BENCHMARK_DATA = {
             "range": "9999.55",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 843959.50\nmean: 843810.27\nstdev: 9999.55\ncv: 1.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "14b5233cbdf167ace153b5f1ad1238bf758a9a58",
+          "message": "build(deps): bump the base-images group across 1 directory with 2 updates (#3862)\n\nBumps the base-images group with 2 updates in the /docker directory: otel/opentelemetry-collector-contrib and prom/prometheus.\n\n\nUpdates `otel/opentelemetry-collector-contrib` from 0.166.0 to 0.167.0\n\nUpdates `prom/prometheus` from v3.16.0 to v3.17.0\n\n---\nupdated-dependencies:\n- dependency-name: otel/opentelemetry-collector-contrib\n  dependency-version: 0.167.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: base-images\n- dependency-name: prom/prometheus\n  dependency-version: v3.17.0\n  dependency-type: direct:production\n  dependency-group: base-images\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-17T07:10:58-08:00",
+          "tree_id": "bd645bf3450f38e8a673dc2d1ef5e2aa0c706958",
+          "url": "https://github.com/GetFelix/felix/commit/14b5233cbdf167ace153b5f1ad1238bf758a9a58"
+        },
+        "date": 1797520932831,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 357082.29,
+            "range": "21144.95",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357082.29\nmean: 358984.74\nstdev: 21144.95\ncv: 5.89%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 357082.29,
+            "range": "21144.95",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357082.29\nmean: 358984.74\nstdev: 21144.95\ncv: 5.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82669.78,
+            "range": "3318.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82669.78\nmean: 81022.85\nstdev: 3318.42\ncv: 4.10%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 826697.83,
+            "range": "33184.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 826697.83\nmean: 810228.54\nstdev: 33184.25\ncv: 4.10%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
