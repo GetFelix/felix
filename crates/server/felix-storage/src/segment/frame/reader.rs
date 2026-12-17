@@ -17,7 +17,7 @@ use crate::segment::frame::{
     Frame, FrameHeader, FrameSegmentHeader, SEALED_FRAME_SEGMENT_HEADER_LEN, decode_frame_after,
     decode_frame_header, decode_sealed_frame_after,
 };
-use crate::{Corruption, Result, StorageError};
+use crate::{Corruption, CorruptionKind, Result, StorageError};
 
 /// The last frame of a sealed segment whose tail checked out.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +71,27 @@ impl FrameReader {
         })
     }
 
+    /// Open the segment at `path`, plaintext or sealed, for its frame
+    /// headers alone: a sealed one needs no key, since frame headers are
+    /// stored in the clear. Reading a sealed frame's body through it is
+    /// refused as [`crate::CorruptionKind::SegmentKey`].
+    pub fn open_headers(path: &Path, segment_id: SegmentId, label: &str) -> Result<Self> {
+        let file = File::open(path)?;
+        let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
+        let header = FrameSegmentHeader::decode(
+            cursor.slice_at(0, SEALED_FRAME_SEGMENT_HEADER_LEN as usize)?,
+        )
+        .map_err(|err| corrupt(err, label, segment_id, 0))?;
+        drop(cursor);
+        Ok(Self {
+            file,
+            label: label.to_owned(),
+            segment_id,
+            header,
+            key: None,
+        })
+    }
+
     pub fn header(&self) -> &FrameSegmentHeader {
         &self.header
     }
@@ -89,6 +110,29 @@ impl FrameReader {
             let header = self.header_at(&mut cursor, position)?;
             if header.index == raft_index {
                 return self.body_at(&mut cursor, header, position).map(Some);
+            }
+            if header.index > raft_index {
+                break;
+            }
+            position += header.total_len;
+        }
+        Ok(None)
+    }
+
+    /// The verified header of the frame with Raft index `raft_index`,
+    /// looking no further than byte `end`. Reads no body, so it needs no key.
+    pub fn header_at_index(
+        &self,
+        index: &FrameIndex,
+        raft_index: Index,
+        end: u64,
+    ) -> Result<Option<FrameHeader>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = self.start(&mut cursor, index.seek_index(raft_index), end);
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.index == raft_index {
+                return Ok(Some(header));
             }
             if header.index > raft_index {
                 break;
@@ -310,6 +354,13 @@ impl FrameReader {
         header: FrameHeader,
         position: u64,
     ) -> Result<Frame> {
+        if let (Some(seal), None) = (self.header.seal, &self.key) {
+            let refused = Corruption::new(CorruptionKind::SegmentKey {
+                key_id: seal.key_id,
+                detail: "the segment was opened to read headers only",
+            });
+            return Err(corrupt(refused, &self.label, self.segment_id, position));
+        }
         let bytes = cursor.slice_at(position, header.total_len as usize)?;
         match &self.key {
             Some(key) => decode_sealed_frame_after(header, bytes, position, key),

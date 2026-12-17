@@ -1914,6 +1914,10 @@ impl FrameStore {
 impl RaftStore for FrameStore {
     type Pending = FramePending;
 
+    fn seals(&self) -> bool {
+        self.inner.config.frames.keys.is_some()
+    }
+
     fn base_index(&self) -> Index {
         self.inner.positions.base_index()
     }

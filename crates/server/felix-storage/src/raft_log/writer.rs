@@ -429,6 +429,9 @@ where
         {
             shared.mark_headers_stored().await?;
         }
+        if shared.log.seals() {
+            shared.mark_encrypted_storage().await?;
+        }
         // Read before the write: see `TailCache`.
         let cuts = log.cuts();
         let mut pending = None;

@@ -473,6 +473,42 @@ async fn a_record_with_headers_marks_the_root() {
     assert!(marked());
 }
 
+/// A log that seals marks the data root before its first write, and one
+/// that does not never does.
+#[tokio::test]
+async fn a_sealing_log_marks_the_root_before_it_writes() {
+    let root = Root::new();
+    let copies = root.open();
+    let marked = || crate::run_state::has_encrypted_storage(root.path()).expect("read");
+    let (opened, mut log) = opened(&root, &copies, LogMarkMode::Exact).await;
+    append_flushed(&mut log, &[normal(1, 0, "a")]).await;
+    assert!(!marked(), "marked by a plaintext log");
+    drop(log);
+    opened.log.close().await.expect("close");
+    drop(opened.log);
+
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::raft_log::frame_log::SegmentKeys::new(
+        crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+            .expect("keyring")
+            .1,
+    );
+    let mut store = crate::raft_log::FrameStoreConfig::from(&config());
+    store.frames.keys = Some(keys);
+    let sealing = crate::raft_log::FrameStore::open(&root.shard_dir(), "t/ns/orders/0", store)
+        .expect("open sealing");
+    let mut log = Log::on_frames(
+        sealing.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
+        .expect("marks");
+    append_flushed(&mut log, &[normal(1, 1, "b")]).await;
+    assert!(marked());
+}
+
 /// A copy holding an adopted base: entries 0..=2 in term 1 written before
 /// the mark, as an adoption renames them in.
 async fn adopted_copy(root: &Root, copies: &CopyRoot) -> u64 {

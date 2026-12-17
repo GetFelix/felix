@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 
 use crate::disk_log::carried_floor::CarriedFloor;
-use crate::log::position::offset_after;
 use crate::log::{Index, Offset};
 use crate::raft_log::frame_log::{segment_firsts, segment_path, unfinished};
 use crate::segment::frame::reader::FrameReader;
@@ -119,12 +118,12 @@ pub(super) fn generation_at(segments: &FrameSegments<'_>, index: Index) -> io::R
         if scanned.last_header.is_none_or(|last| last.index < index) {
             return Ok(None);
         }
-        let reader =
-            FrameReader::open(path, first.get(), segments.label).map_err(io::Error::other)?;
+        let reader = FrameReader::open_headers(path, first.get(), segments.label)
+            .map_err(io::Error::other)?;
         return Ok(reader
-            .frame_at_index(&scanned.index, index, scanned.valid_bytes)
+            .header_at_index(&scanned.index, index, scanned.valid_bytes)
             .map_err(io::Error::other)?
-            .map(|frame| frame.generation));
+            .map(|header| header.generation));
     }
     Ok(None)
 }
@@ -143,12 +142,12 @@ pub(super) fn next_offset_at(
         if scanned.last_header.is_none_or(|last| last.index < index) {
             return Ok(None);
         }
-        let reader =
-            FrameReader::open(path, first.get(), segments.label).map_err(io::Error::other)?;
+        let reader = FrameReader::open_headers(path, first.get(), segments.label)
+            .map_err(io::Error::other)?;
         return Ok(reader
-            .frame_at_index(&scanned.index, index, scanned.valid_bytes)
+            .header_at_index(&scanned.index, index, scanned.valid_bytes)
             .map_err(io::Error::other)?
-            .map(|frame| offset_after(frame.base_offset, frame.count(), frame.switched)));
+            .map(|header| header.next_offset()));
     }
     Ok(None)
 }

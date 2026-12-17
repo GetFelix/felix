@@ -4,6 +4,12 @@
 //! marks, so a directory kept as evidence is read here instead: nothing is
 //! created, truncated or synced. It is read as frames, one entry per frame
 //! ([`frames`]).
+//!
+//! A sealed segment's frame headers are stored in the clear, so [`read`],
+//! [`generation_at`] and [`next_offset_at`] read a sealed directory without
+//! a key. [`trim_floor`] and [`memberships`] read frame bodies, and refuse a
+//! sealed segment as [`crate::CorruptionKind::SegmentKey`] until a keyring
+//! reaches them.
 
 use std::io;
 use std::path::Path;

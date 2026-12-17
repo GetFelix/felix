@@ -213,3 +213,53 @@ fn an_entry_too_large_once_sealed_is_refused() {
         u64::from(MAX_FRAME_BYTES) + 4 - SEAL_TAG_LEN + 1
     ));
 }
+
+/// **What a sealed directory holds reads without a key.** A re-form or a
+/// start survey needs the ends, generations and offsets of a log kept as
+/// evidence, and frame headers are stored in the clear. A read that needs
+/// bodies, such as the membership survey, is still refused for want of
+/// the key.
+#[test]
+fn held_reads_of_a_sealed_log_need_no_key_but_bodies_do() {
+    use crate::raft_log::held;
+
+    let keys = keys();
+    let sealed = new_dir();
+    let plain = new_dir();
+    for (dir, config) in [
+        (sealed.path(), sealed_config(&keys)),
+        (plain.path(), config()),
+    ] {
+        let mut log = FrameLog::open(dir, LABEL, config, START, None, &[]).expect("open");
+        append(&mut log, &history(1, 20)).expect("append");
+        log.sync().expect("sync");
+    }
+    assert!(segment_files(sealed.path()).len() > 2, "the log rolled");
+
+    let spacing = config().index_spacing_bytes;
+    let read = |dir: &Path| held::read(dir, LABEL, spacing).expect("held read");
+    assert_eq!(read(sealed.path()), read(plain.path()));
+    assert_eq!(read(sealed.path()).last, Some(Index::new(20)));
+    for index in [1, 7, 20] {
+        let index = Index::new(index);
+        assert_eq!(
+            held::generation_at(sealed.path(), LABEL, spacing, index).expect("generation"),
+            held::generation_at(plain.path(), LABEL, spacing, index).expect("generation"),
+        );
+        assert_eq!(
+            held::next_offset_at(sealed.path(), LABEL, spacing, index).expect("offset"),
+            held::next_offset_at(plain.path(), LABEL, spacing, index).expect("offset"),
+        );
+    }
+    assert_eq!(
+        held::generation_at(sealed.path(), LABEL, spacing, Index::new(21)).expect("generation"),
+        None
+    );
+
+    let err = held::memberships(sealed.path(), LABEL, spacing, Index::new(1))
+        .expect_err("bodies need the key");
+    assert!(
+        err.to_string().contains("sealed segment names data key"),
+        "{err}"
+    );
+}

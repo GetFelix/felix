@@ -240,6 +240,8 @@ struct Shared<K, S: RaftStore = DiskLog> {
     trim_marked: std::sync::atomic::AtomicBool,
     /// The root's record-headers marker is known to be on disk.
     headers_marked: std::sync::atomic::AtomicBool,
+    /// The root's encrypted-storage marker is known to be on disk.
+    encrypted_marked: std::sync::atomic::AtomicBool,
     /// Told when each vote save begins and ends, once
     /// [`RaftLog::time_vote_saves`] set it.
     vote_timer: std::sync::OnceLock<Arc<dyn VoteTimer>>,
@@ -289,6 +291,18 @@ impl<K, S: RaftStore> Shared<K, S> {
             &self.headers_marked,
             "record-headers",
             crate::run_state::record_headers_stored,
+        )
+        .await
+    }
+
+    /// The same before a sealing log's first write, so the root says it
+    /// may hold sealed segments ([`crate::run_state::has_encrypted_storage`])
+    /// before any is on disk.
+    async fn mark_encrypted_storage(&self) -> io::Result<()> {
+        self.mark_root(
+            &self.encrypted_marked,
+            "encrypted-storage",
+            crate::run_state::record_encrypted_storage,
         )
         .await
     }
@@ -475,6 +489,7 @@ where
                     reserved: tokio::sync::Mutex::new(reserved),
                     trim_marked: std::sync::atomic::AtomicBool::new(false),
                     headers_marked: std::sync::atomic::AtomicBool::new(false),
+                    encrypted_marked: std::sync::atomic::AtomicBool::new(false),
                     vote_timer: std::sync::OnceLock::new(),
                     stopping: tokio::sync::watch::Sender::new(false),
                 }

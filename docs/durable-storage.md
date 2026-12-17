@@ -890,6 +890,7 @@ Four properties:
 
    - *Node records* under the durable root: the storage id, `run-state`,
      the registration, `head-trimmed`, `record-headers`,
+     `encrypted-storage`,
      `replaced-storage`, `lost-copy`, `rotated-ids`,
      `relaxed-crash-id`,
      `last-rotation`, `registered-at`,

@@ -825,6 +825,20 @@ fn the_record_headers_marker_is_kept_once_recorded() {
     assert!(!dir.path().join("record-headers.tmp").exists());
 }
 
+/// The encrypted-storage marker survives being recorded twice, and no other
+/// marker reads it.
+#[test]
+fn the_encrypted_storage_marker_is_kept_once_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(!has_encrypted_storage(dir.path()).expect("read"));
+    record_encrypted_storage(dir.path()).expect("record");
+    record_encrypted_storage(dir.path()).expect("record again");
+    assert!(has_encrypted_storage(dir.path()).expect("read"));
+    assert!(!has_record_headers(dir.path()).expect("read"));
+    assert!(!head_trimmed(dir.path()).expect("read"));
+    assert!(!dir.path().join("encrypted-storage.tmp").exists());
+}
+
 /// The head-trim marker survives being recorded twice and is all a later
 /// start needs to read.
 #[test]
