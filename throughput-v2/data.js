@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797536095818,
+  "lastUpdate": 1797540080424,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87204,6 +87204,58 @@ window.BENCHMARK_DATA = {
             "range": "17543.98",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 804601.72\nmean: 811091.87\nstdev: 17543.98\ncv: 2.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "03c88db9e95a4e41965e019f2292a17e58d514db",
+          "message": "test: wait for a broker's copies to vote after a failed fsync (#3910)\n\nFixes #3909.\n\nA failed fsync or a torn write costs a broker its copies, and the new ones\njoin as learners. The campaign went on once every shard served, so the next\nfailed fsync on another broker could take two of a group's three voters.\nHealing now waits until every copy on the broker votes again, as it already\ndid after a machine crash or a wipe.\n\nSpec-Unaffected: test harness only.",
+          "timestamp": "2026-12-17T12:32:56-08:00",
+          "tree_id": "306a46bbedb012ed985782a2f3cf91e4e0d765f9",
+          "url": "https://github.com/GetFelix/felix/commit/03c88db9e95a4e41965e019f2292a17e58d514db"
+        },
+        "date": 1797540079643,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 545574.83,
+            "range": "27791.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 545574.83\nmean: 531909.05\nstdev: 27791.90\ncv: 5.22%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 545574.83,
+            "range": "27791.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 545574.83\nmean: 531909.05\nstdev: 27791.90\ncv: 5.22%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128275.84,
+            "range": "1169.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128275.84\nmean: 127951.85\nstdev: 1169.68\ncv: 0.91%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1282758.41,
+            "range": "11696.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1282758.41\nmean: 1279518.51\nstdev: 11696.82\ncv: 0.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
