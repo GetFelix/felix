@@ -14,6 +14,14 @@ src=crates/testing/felix-loadgen/src
 grep -q 'rate: Option<u64>' "$base/$src/scenarios/pubsub.rs" && exit 0
 
 cp "$here/$src/scenarios/pubsub.rs" "$base/$src/scenarios/pubsub.rs"
+# A client from before `SubscriptionDropped` never ends a subscription that way,
+# so nothing is ever counted as dropped on it.
+if ! grep -q 'SubscriptionDropped' "$base/crates/sdk/felix-client/src/lib.rs"; then
+  perl -0pi -e '
+    s#use felix_client::\{Client, Publisher, SubscriptionDropped\};#use felix_client::{Client, Publisher};# or die "no SubscriptionDropped import\n";
+    s#Ok\(Err\(err\)\) => \{\n\s*dropped = err\.chain\(\)[^;]*;#Ok(Err(_)) => {\n                        dropped = false;# or die "no SubscriptionDropped check\n";
+  ' "$base/$src/scenarios/pubsub.rs"
+fi
 perl -0pi -e '
   s{(        via_entry: bool,\n)(    \},\n    Cache \{)}{$1        rate: Option<u64>,\n$2} or die "no Pubsub variant\n";
   s{(            via_entry,\n)(        \} => pubsub::pubsub\(common, stream, \*binary, \*via_entry)\)}{$1            rate,\n$2, *rate)} or die "no pubsub call\n";
