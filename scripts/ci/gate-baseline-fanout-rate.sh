@@ -25,3 +25,19 @@ perl -0pi -e '
 ' "$base/$src/args.rs"
 perl -0pi -e 's{(Scenario::Pubsub \{\n        stream: stream.to_string\(\),\n        binary: false,\n        via_entry: false,\n)}{$1        rate: None,\n}' "$base/crates/tools/felixctl/src/bench.rs"
 grep -q 'pubsub_rate' "$base/$src/args.rs"
+# Test for #3899 only: pace ingest as the head's --rate does, from FELIX_GATE_RATE.
+perl -0pi -e '
+  s{(            let mut last_success = Instant::now\(\);\n            while match deadline \{\n.*?\n            \} \{\n)}{$1                if let Some(pace) = gate_pace {
+                    let due = started + pace.mul_f64(batches as f64);
+                    if until(deadline, tokio::time::sleep_until(due.into())).await.is_none() {
+                        break;
+                    }
+                }
+}s or die "no ingest loop\n";
+  s{(    let batch = common\.batch\.max\(1\);\n)}{$1    let gate_pace = std::env::var("FELIX_GATE_RATE").ok().map(|rate| {
+        let rate: f64 = rate.parse().expect("FELIX_GATE_RATE");
+        Duration::from_secs_f64(batch as f64 * publishers as f64 / rate)
+    });
+} or die "no batch\n";
+' "$base/$src/scenarios/ingest.rs"
+grep -q 'if let Some(pace) = gate_pace' "$base/$src/scenarios/ingest.rs"
