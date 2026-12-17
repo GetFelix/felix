@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797533933322,
+  "lastUpdate": 1797536095818,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87152,6 +87152,58 @@ window.BENCHMARK_DATA = {
             "range": "7252.93",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1319329.68\nmean: 1320900.03\nstdev: 7252.93\ncv: 0.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9347b347958f28e82c13fa6635a378b436cb7ce5",
+          "message": "raft: hold a leader's writes by unsynced bytes, not only for an overdue seal (#3887) (#3897)\n\nSpec-Unaffected: delays proposals off the Raft core; what is acknowledged and what survives do not change.",
+          "timestamp": "2026-12-17T11:26:00-08:00",
+          "tree_id": "118377a43f91843684bad12694dd3e85eb3a5b9a",
+          "url": "https://github.com/GetFelix/felix/commit/9347b347958f28e82c13fa6635a378b436cb7ce5"
+        },
+        "date": 1797536095037,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 361631.65,
+            "range": "9764.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361631.65\nmean: 362147.92\nstdev: 9764.94\ncv: 2.70%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 361631.65,
+            "range": "9764.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361631.65\nmean: 362147.92\nstdev: 9764.94\ncv: 2.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 80460.17,
+            "range": "1754.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 80460.17\nmean: 81109.19\nstdev: 1754.40\ncv: 2.16%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 804601.72,
+            "range": "17543.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 804601.72\nmean: 811091.87\nstdev: 17543.98\ncv: 2.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
