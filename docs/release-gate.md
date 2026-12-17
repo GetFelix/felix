@@ -273,6 +273,19 @@ p99), the runner was not steady and the cell's verdict is void. Whether
 the interval contains 1.0 is not tested: across thirty cells a steady
 runner would miss it somewhere in most runs.
 
+**The p99 of a full disk.** `rf3-1k` sends as fast as its writes are acknowledged.
+Three brokers then write about 400 MB/s to the runner's one disk, which is all the
+fastest hosted runners take. The side that reaches that limit queues behind the disk and
+shows a worse p99 than a side that stops just short of it. 0.8 reached it and v0.7.3 did
+not: 0.8 had the lower p50, and about twice the p99 (#3899). With both sides held at
+100,000 records/s on a fast disk, 0.8's p99 was 12.8 ms against 17.5 ms.
+
+Decided: `rf3-1k` is judged on throughput, and its p99 is printed as informational.
+`rf3-1k-paced` offers both sides 100,000 records/s and is judged on throughput and p99 by
+the paired rule. If the baseline gets less than 97% of that rate, the runner is too slow
+for the cell and a p99 that would pass is void. The p99 of every other cell gates as
+before.
+
 **What a cell may claim.** Request latency comes only from cells with batch
 1. A batched cell is judged on throughput and on its batch latency, which
 compares the two sides and says nothing about one request. Throughput is
@@ -284,7 +297,7 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 | # | Cell | Sizes | Release A/B | Engine A/B |
 | --- | --- | --- | --- | --- |
 | 1 | Single node, RF 1 | 1 KiB and 64 KiB. Batch 1 for p50 and p99, batch 64 for throughput | 0.97. p99 1.10. For 0.8.0 against v0.7.x: 0.85, p50 0.85 turned over, p99 1.20 (see "Single node in 0.8.0") | 0.90 and 1.20 |
-| 2 | RF 3 steady, `Quorum` | The same | 0.97. p99 1.10 | 0.90 and 1.20 |
+| 2 | RF 3 steady, `Quorum` | The same, and 1 KiB batch 64 at a fixed 100,000 records/s (`rf3-1k-paced`) | 0.97. p99 1.10, except `rf3-1k`, whose p99 is reported and judged on `rf3-1k-paced` (see "The p99 of a full disk") | 0.90 and 1.20 |
 | 3 | RF 3 steady, `Leader`, delivered latency | 1 KiB, batch 1 | 0.97 for p50. p99 1.10 | At most one replication round trip over the hybrid |
 | 4 | Fanout 10, batch 64 | 16 KiB and 64 KiB | 0.97 on delivered throughput. On publish-to-delivery batch latency, 0.90 for p50 and 1.10 for p99 | 0.90 on delivered throughput, 1.20 on the batch latency |
 | 5 | Cache, mixed puts and counter adds | 1 KiB. Batch 1 for p99, batch 64 for throughput | 0.97. p99 1.10. Fsyncs per write no higher, counted | 0.90 and 1.20 |

@@ -3,6 +3,7 @@ name: Gate - performance A/B
 # Release A/B of docs/release-gate.md, section 3: the last v0.7.x release against
 # this commit, on one runner. Cells 1 and 2: RF 1 on one broker and RF 3 on
 # three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99.
+# rf3-1k-paced is rf3-1k at 100,000 records a second and judges its p99.
 # The mem cells are an in-memory stream on three brokers (docs/memory-groups-design.md,
 # "The perf gate"); they run only when named. The queue cells drain an RF 3 stream
 # through one consumer group, where each poll and each cursor-moving ack is a Raft
@@ -40,7 +41,7 @@ on:
         type: string
         default: "30"
       cells:
-        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group; fanout-1k, fanout-1k-paced time delivery to 4 subscribers; cache-put-1k, cache-get-1k and mem-standalone-1k are a standalone broker without storage)"
+        description: "Cells to run, comma-separated (empty runs the 9 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group; fanout-1k, fanout-1k-paced time delivery to 4 subscribers; cache-put-1k, cache-get-1k and mem-standalone-1k are a standalone broker without storage)"
         type: string
         default: ""
       rounds:
@@ -133,6 +134,7 @@ jobs:
           # broker without storage; its batch is unused. standalone is the same
           # broker with an in-memory stream.
           table="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
+                 rf3-1k-paced:3:1024:64
                  rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1
                  mem-1k:mem:1024:64 mem-64k:mem:65536:64 mem-1k-b1:mem:1024:1
                  queue-p1:3:1024:1 queue-p100:3:1024:100 queue-p1000:3:1024:1000
@@ -268,6 +270,8 @@ jobs:
           scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline
           # The paced fanout cell needs the head's pubsub --rate in it too.
           scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline
+          # The paced rf3 cell needs the same for ingest.
+          scripts/ci/gate-baseline-ingest-rate.sh /tmp/felix-gate-baseline
           # The cache and standalone cells start their own control plane, so only they need it built.
           cp_bin=()
           [[ " $SPECS " != *:cache:* && " $SPECS " != *:standalone:* ]] || cp_bin=(-p felix-controlplane-service --bin felix-controlplane)
@@ -352,13 +356,16 @@ jobs:
                   fanout-1k) fanout_total=200000 ;;
                   fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;
                 esac
+                # Under what a 400 MB/s disk takes from three brokers, so p99 is
+                # the write path and not the disk's queue (#3899).
+                ingest_rate=; [ "$name" != rf3-1k-paced ] || ingest_rate=100000
                 for side in $sides; do
                   dir=/tmp/felix-gate/${side%_aa}
                   # Head's brokers run Raft. The baseline's own harness starts
                   # its brokers on its release default unless baseline_engine
                   # names one (a Raft-only baseline refuses an empty engine).
                   if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi
-                  QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
+                  INGEST_RATE=$ingest_rate QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
                     "$SECONDS_PER_TRIAL" "$round" "$results" \
                     || echo "::warning::$side $name round $round failed"
                 done
@@ -371,7 +378,7 @@ jobs:
             # v0.7.x baseline only (docs/release-gate.md, "Single node in 0.8.0").
             allow=; case "$BASELINE" in v0.7.*) allow=--single-node-allowance ;; esac
             python3 scripts/ci/gate_perf.py compare "$results" --aa $allow --json /tmp/felix-gate/stage.json >/dev/null || true
-            undecided=$(jq -r '[.verdicts[] | select(.status == "undecided") | .cell] | unique | .[]' /tmp/felix-gate/stage.json)
+            undecided=$(jq -r '[.verdicts[] | select(.status == "undecided" and (.informational | not)) | .cell] | unique | .[]' /tmp/felix-gate/stage.json)
             [ -n "$undecided" ] || break
             next=
             for cell in $active; do
@@ -499,7 +506,7 @@ jobs:
           if [ -f verdict/verdict.json ]; then
             # Only "pass" passes: undecided, void and fail all fail the part.
             status=$(jq -r 'if .status == "pass" then "pass" else "fail" end' verdict/verdict.json)
-            bad=$(jq '[.verdicts[] | select(.ok | not)] | length' verdict/verdict.json)
+            bad=$(jq '[.verdicts[] | select((.ok | not) and (.informational | not))] | length' verdict/verdict.json)
             summary="$bad of $(jq '.verdicts | length' verdict/verdict.json) checks outside the gate"
           else
             status=fail; summary="no verdict: the A/B job did not finish"
@@ -514,7 +521,7 @@ jobs:
             if [ "$CLUSTER" = on ]; then echo "Ingest publishes straight to each shard's leader, as a real client does."; else echo "**Cluster mode is off: ingest runs through plain connections and is forwarded through non-owners.**"; fi
             echo
             if [ "$ROUNDS" = ladder ]; then rounds_text="6 rounds and more where a cell is undecided"; else rounds_text="$ROUNDS rounds, no escalation"; fi
-            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. A queue cell drains an RF 3 stream through one consumer group at the poll batch its name gives, judged on records acked per second and poll-to-ack p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text, baseline engine: ${BASELINE_ENGINE:-release default}. Head broker env: ${HEAD_ENV:-none}. Loadgen in flight: ${IN_FLIGHT:-default (4 publishers, 8 batches each)}${IN_FLIGHT:+ in total}. Each cell in its own job: ${PARALLEL:-false}. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
+            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. rf3-1k is judged on throughput only, and rf3-1k-paced, the same load at 100,000 records/s, on its p99. A queue cell drains an RF 3 stream through one consumer group at the poll batch its name gives, judged on records acked per second and poll-to-ack p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text, baseline engine: ${BASELINE_ENGINE:-release default}. Head broker env: ${HEAD_ENV:-none}. Loadgen in flight: ${IN_FLIGHT:-default (4 publishers, 8 batches each)}${IN_FLIGHT:+ in total}. Each cell in its own job: ${PARALLEL:-false}. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
             echo
             if [ -f verdict/table.md ]; then cat verdict/table.md; else echo "No table."; fi
           } > "$out/section.md"
