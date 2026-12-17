@@ -262,12 +262,13 @@ async fn a_voter_from_a_kept_copy_carries_its_forgotten_batches_and_floor() {
         floor: 2,
         headers: Bytes::from_static(b"kept"),
     };
-    carried_floor::raise(kept.path(), floor.clone()).expect("floor");
+    carried_floor::raise(kept.path(), None, floor.clone()).expect("floor");
     let dir = tempfile::tempdir().expect("dir");
     log_in_terms(dir.path(), &[3, 3]).await;
     forget(dir.path(), 7, 5).await;
     carried_floor::raise(
         dir.path(),
+        None,
         CarriedFloor {
             offset: 1,
             floor: 1,
@@ -282,7 +283,10 @@ async fn a_voter_from_a_kept_copy_carries_its_forgotten_batches_and_floor() {
         .await
         .expect("start");
 
-    assert_eq!(carried_floor::load(dir.path()).expect("load"), Some(floor));
+    assert_eq!(
+        carried_floor::load(dir.path(), None).expect("load"),
+        Some(floor)
+    );
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     let forgotten = log.forgotten_producers_from(8).await.expect("forgotten");
     assert_eq!(
@@ -317,6 +321,7 @@ async fn a_voter_from_a_kept_copy_drops_its_own_forgotten_batches_and_floor() {
     forget(dir.path(), 7, 5).await;
     carried_floor::raise(
         dir.path(),
+        None,
         CarriedFloor {
             offset: 1,
             floor: 1,
@@ -331,7 +336,7 @@ async fn a_voter_from_a_kept_copy_drops_its_own_forgotten_batches_and_floor() {
         .await
         .expect("start");
 
-    assert_eq!(carried_floor::load(dir.path()).expect("load"), None);
+    assert_eq!(carried_floor::load(dir.path(), None).expect("load"), None);
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     let forgotten = log.forgotten_producers_from(8).await.expect("forgotten");
     assert!(
@@ -361,6 +366,7 @@ async fn an_emptied_learner_drops_its_forgotten_batches_and_floor() {
     for dir in [voter.path(), learner.path()] {
         carried_floor::raise(
             dir,
+            None,
             CarriedFloor {
                 offset: 1,
                 floor: 1,
@@ -381,7 +387,7 @@ async fn an_emptied_learner_drops_its_forgotten_batches_and_floor() {
 
     for (name, dir) in [("voter", voter.path()), ("learner", learner.path())] {
         assert_eq!(
-            carried_floor::load(dir).expect("load"),
+            carried_floor::load(dir, None).expect("load"),
             None,
             "the {name} kept its own floor"
         );
@@ -877,7 +883,7 @@ async fn a_started_copy_keeps_the_highest_floor_read() {
         floor: 3,
         headers: Bytes::from_static(b"three"),
     };
-    carried_floor::raise(dir.path(), own).expect("own floor");
+    carried_floor::raise(dir.path(), None, own).expect("own floor");
     let highest = CarriedFloor {
         offset: 6,
         floor: 5,
@@ -892,7 +898,7 @@ async fn a_started_copy_keeps_the_highest_floor_read() {
         .expect("start");
 
     assert_eq!(
-        carried_floor::load(dir.path()).expect("load"),
+        carried_floor::load(dir.path(), None).expect("load"),
         Some(highest)
     );
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");

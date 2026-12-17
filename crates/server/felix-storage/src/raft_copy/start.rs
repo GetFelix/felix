@@ -521,7 +521,7 @@ pub(super) async fn start_with(
         }
     }
     if let Some(floor) = &start.floor {
-        carried_floor::raise(dir, floor.clone())?;
+        carried_floor::raise(dir, config.keyring(), floor.clone())?;
         step()?;
     }
     // After the floor is raised, so a stream snapshot carries it to a

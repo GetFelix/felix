@@ -15,19 +15,23 @@ use std::path::{Path, PathBuf};
 use super::{Head, HeadEntry};
 use crate::disk_log::HeadTrim;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
+use crate::encryption::SegmentKeys;
 use crate::log::{AppendRecord, Index, LogRecord, Offset, RecordMark};
 use crate::{Result, StorageError};
 
 pub(crate) struct FrameHead {
     dir: PathBuf,
+    /// The log's keyring, which `raft-floor` is sealed under.
+    keys: Option<SegmentKeys>,
     head: Head,
 }
 
 impl FrameHead {
     /// The head of the log in `dir`, from its trim records in order, each
-    /// with its entry's index, and its carried floor.
+    /// with its entry's index, and its carried floor, opened under `keys`.
     pub(crate) fn rebuild<'a>(
         dir: &Path,
+        keys: Option<SegmentKeys>,
         trims: impl IntoIterator<Item = &'a (Index, LogRecord)>,
     ) -> Result<Self> {
         let entries = trims
@@ -40,11 +44,13 @@ impl FrameHead {
             })
             .collect();
         let mut head = Head::new(entries);
-        if let Some(carried) = carried_floor::load(dir).map_err(StorageError::Io)? {
+        let keyring = keys.as_ref().map(|keys| &*keys.0);
+        if let Some(carried) = carried_floor::load(dir, keyring).map_err(StorageError::Io)? {
             head.carry(entry_of(carried));
         }
         Ok(Self {
             dir: dir.to_path_buf(),
+            keys,
             head,
         })
     }
@@ -117,7 +123,8 @@ impl FrameHead {
 
     /// See [`crate::DiskLog::carry_floor`]: on disk before it applies.
     pub(crate) fn carry(&mut self, carried: CarriedFloor) -> Result<()> {
-        let kept = carried_floor::raise(&self.dir, carried).map_err(StorageError::Io)?;
+        let keyring = self.keys.as_ref().map(|keys| &*keys.0);
+        let kept = carried_floor::raise(&self.dir, keyring, carried).map_err(StorageError::Io)?;
         self.head.carry(entry_of(kept));
         Ok(())
     }

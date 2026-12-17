@@ -393,7 +393,8 @@ impl DiskLog {
     /// at least as high. Durable before it applies; the floor never goes
     /// down. Answers the floor in force afterwards.
     pub fn carry_floor(&self, carried: CarriedFloor) -> Result<HeadTrim> {
-        let kept = carried_floor::raise(&self.inner.dir, carried).map_err(StorageError::Io)?;
+        let kept = carried_floor::raise(&self.inner.dir, self.inner.config.keyring(), carried)
+            .map_err(StorageError::Io)?;
         let mut head = self.inner.head.lock();
         head.carry(head::HeadEntry {
             offset: kept.offset,
@@ -1495,7 +1496,8 @@ impl DiskLog {
             .any(|(_, mark, _)| mark.is_trim());
         let (mut head, read_sealed) = head::rebuild(&epochs_dir, &segments, active_has_trims)?;
         if config.raft_log
-            && let Some(carried) = carried_floor::load(&epochs_dir).map_err(StorageError::Io)?
+            && let Some(carried) =
+                carried_floor::load(&epochs_dir, segments.keyring()).map_err(StorageError::Io)?
         {
             head.carry(head::HeadEntry {
                 offset: carried.offset,

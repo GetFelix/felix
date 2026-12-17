@@ -2459,7 +2459,10 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
             records_of(frames)
         },
     )?;
-    Ok((producers, FrameHead::rebuild(dir, &trims)?))
+    Ok((
+        producers,
+        FrameHead::rebuild(dir, log.keys().cloned(), &trims)?,
+    ))
 }
 
 /// The index of the entry holding `offset`, or the first one after it.

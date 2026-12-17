@@ -643,7 +643,7 @@ async fn a_copy_reads_its_floor_from_the_trim_records_below_its_commit() {
         floor: 1,
         headers: bytes::Bytes::from_static(b"lower"),
     };
-    carried_floor::raise(dir.path(), lower).expect("carried");
+    carried_floor::raise(dir.path(), None, lower).expect("carried");
 
     let read = read_copy(dir.path(), SPACING, &BTreeSet::new()).expect("read");
     let floor = read.floor.expect("a floor from the trim records");
