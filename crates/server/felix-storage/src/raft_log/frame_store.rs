@@ -1450,7 +1450,7 @@ impl Inner {
     /// `docs/storage-format.md`, "A Raft log of frames".
     fn sync_now(&self) -> Result<bool> {
         self.check_usable()?;
-        self.pacing.sync_began();
+        self.pacing.flush_answered();
         let (point, through, cuts, written, bytes) = {
             let log = self.log.read();
             let point = self.poison_on("a sync", log.sync_point())?;
@@ -1831,6 +1831,8 @@ impl FrameStore {
         let store = self.clone();
         tokio::spawn(async move {
             let _ = store.sync_through(store.tail_index_now()).await;
+            // It runs no sync when another has covered the tail.
+            store.inner.pacing.flush_answered();
         });
     }
 

@@ -94,7 +94,8 @@ pub(super) struct Pacing {
     /// segment. Waiting for a seal instead let two build up, the sealed one
     /// and the active one, and the hold then lasted the sync of both.
     limit: AtomicU64,
-    /// A flush was asked for at half the limit and has not begun.
+    /// A flush was asked for at half the limit and has neither begun nor
+    /// turned out to have nothing to do.
     flush_asked: AtomicBool,
 }
 
@@ -129,14 +130,14 @@ impl Pacing {
         self.written.load(Ordering::Relaxed).saturating_sub(durable)
     }
 
-    /// True for the first caller since the last sync began.
-    fn ask_flush(&self) -> bool {
+    /// True for the first caller since [`Self::flush_answered`].
+    pub(super) fn ask_flush(&self) -> bool {
         !self.flush_asked.swap(true, Ordering::AcqRel)
     }
 
-    /// A sync is about to take its point: what is written later needs
-    /// another.
-    pub(super) fn sync_began(&self) {
+    /// A sync is about to take its point, or the flush asked for found its
+    /// writes synced already: what is written later needs another.
+    pub(super) fn flush_answered(&self) {
         self.flush_asked.store(false, Ordering::Release);
     }
 
