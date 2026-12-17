@@ -8,8 +8,9 @@ use crate::raft_log::entry_frame::{entry_from_frame, frame_from_entry};
 use crate::raft_log::tests::{Codec, TestEntry, Types, blank, membership, normal};
 use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
 
-fn segment_header(first_index: u64, base_offset: u64) -> [u8; FRAME_SEGMENT_HEADER_LEN as usize] {
+fn segment_header(first_index: u64, base_offset: u64) -> Vec<u8> {
     FrameSegmentHeader {
+        seal: None,
         switched: false,
         base_offset,
         first_index: Index::new(first_index),
@@ -718,6 +719,7 @@ fn a_retired_piece_inside_a_sealed_segment_is_refused_by_every_read() {
 
     let dir = new_dir();
     let header = FrameSegmentHeader {
+        seal: None,
         switched: false,
         base_offset: 1,
         first_index: Index::new(1),

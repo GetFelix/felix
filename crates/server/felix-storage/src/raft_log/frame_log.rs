@@ -1143,6 +1143,7 @@ impl FrameLog {
             }
         };
         let header = FrameSegmentHeader {
+            seal: None,
             base_offset: start.offset,
             first_index: start.index,
             created_at_micros: now_micros(),
@@ -2055,6 +2056,7 @@ fn create_segment(
     switched: bool,
 ) -> Result<FrameWriter> {
     let header = FrameSegmentHeader {
+        seal: None,
         base_offset: start.offset,
         first_index: start.index,
         created_at_micros: now_micros(),

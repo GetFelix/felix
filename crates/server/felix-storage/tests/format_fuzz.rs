@@ -539,6 +539,7 @@ fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
         Frame, FrameBody, FrameKind, FrameRecord, FrameSegmentHeader, encode_frame,
     };
     let mut bytes = FrameSegmentHeader {
+        seal: None,
         switched: false,
         base_offset: 40,
         first_index: Index::new(3),

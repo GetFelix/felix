@@ -10,6 +10,7 @@
 
 use bytes::Bytes;
 
+use crate::encryption::{DataKeyId, SALT_LEN, SegmentKey, SegmentSalt, TAG_LEN};
 use crate::log::{Index, Offset};
 use crate::segment::format::{
     DecodeResult, FORMAT_VERSION, MAX_PAYLOAD_BYTES, MAX_PUBLISHER_BYTES, SEGMENT_MAGIC, crc32,
@@ -43,6 +44,29 @@ pub mod writer;
 pub const FRAMES_FLAG: u16 = 1 << 1;
 /// Bytes in a frame segment's header.
 pub const FRAME_SEGMENT_HEADER_LEN: u64 = 36;
+
+/// The segment header flag that says the segment's frame bodies are sealed.
+/// Set exactly on version 10 headers: a version 9 build refuses the version
+/// before it reads the flag.
+pub const SEALED_FLAG: u16 = 1 << 3;
+/// The version of a sealed frame segment. A plaintext segment stays
+/// [`FORMAT_VERSION`], so one log can hold both, oldest first.
+pub const SEALED_FORMAT_VERSION: u16 = 10;
+/// Bytes in a sealed frame segment's header.
+pub const SEALED_FRAME_SEGMENT_HEADER_LEN: u64 = 60;
+/// The bytes sealing adds to a frame: the AES-GCM tag after its body.
+pub const SEAL_TAG_LEN: u64 = TAG_LEN as u64;
+/// The only cipher suite a sealed segment names: AES-256-GCM under a key
+/// derived with HKDF-SHA-384 (`crate::encryption`).
+const SEAL_SUITE: u16 = 1;
+
+/// What a sealed segment's header names: the data key its key derives from,
+/// and its random salt. See [`SegmentKey::derive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentSeal {
+    pub key_id: DataKeyId,
+    pub salt: SegmentSalt,
+}
 /// Bytes in a frame header without its kind tag.
 pub const FRAME_HEADER_LEN: u64 = 44;
 /// Bytes in a record header inside a frame. The restore time line's burst
@@ -77,6 +101,17 @@ const RECORD_LEN_MASK: u32 = RECORD_HEADERS - 1;
 /// 24   8  first_index        u64  the Raft index of the segment's first frame
 /// 32   4  header_crc         u32  crc32 over bytes 0..32
 /// ```
+///
+/// A sealed segment is version 10 with [`SEALED_FLAG`] set, and its header
+/// goes on after `first_index`:
+///
+/// ```text
+/// 32   4  data_key_id        u32  the keyring entry its key derives from
+/// 36   2  suite              u16  1
+/// 38   2  reserved           u16  0
+/// 40  16  salt                    random, one per segment
+/// 56   4  header_crc         u32  crc32 over bytes 0..56
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameSegmentHeader {
     pub base_offset: Offset,
@@ -85,31 +120,72 @@ pub struct FrameSegmentHeader {
     /// The frame at `first_index` comes after the offset-rule marker. An
     /// empty segment keeps the rule here, since no frame says it.
     pub switched: bool,
+    /// Set when the segment's bodies are sealed.
+    pub seal: Option<SegmentSeal>,
 }
 
 impl FrameSegmentHeader {
-    pub fn encode(&self) -> [u8; FRAME_SEGMENT_HEADER_LEN as usize] {
-        let mut buf = [0u8; FRAME_SEGMENT_HEADER_LEN as usize];
-        buf[0..4].copy_from_slice(&SEGMENT_MAGIC.to_be_bytes());
-        buf[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
-        let flags = if self.switched {
-            FRAMES_FLAG | SEGMENT_SWITCHED_FLAG
+    /// Bytes this header takes, and so where the segment's first frame
+    /// starts.
+    pub fn encoded_len(&self) -> u64 {
+        if self.seal.is_some() {
+            SEALED_FRAME_SEGMENT_HEADER_LEN
         } else {
-            FRAMES_FLAG
+            FRAME_SEGMENT_HEADER_LEN
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; self.encoded_len() as usize];
+        let version = if self.seal.is_some() {
+            SEALED_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
         };
+        let mut flags = FRAMES_FLAG;
+        if self.switched {
+            flags |= SEGMENT_SWITCHED_FLAG;
+        }
+        if self.seal.is_some() {
+            flags |= SEALED_FLAG;
+        }
+        buf[0..4].copy_from_slice(&SEGMENT_MAGIC.to_be_bytes());
+        buf[4..6].copy_from_slice(&version.to_be_bytes());
         buf[6..8].copy_from_slice(&flags.to_be_bytes());
         buf[8..16].copy_from_slice(&self.base_offset.to_be_bytes());
         buf[16..24].copy_from_slice(&self.created_at_micros.to_be_bytes());
         buf[24..32].copy_from_slice(&self.first_index.get().to_be_bytes());
-        let crc = crc32(&[&buf[0..32]]);
-        buf[32..36].copy_from_slice(&crc.to_be_bytes());
+        if let Some(seal) = self.seal {
+            buf[32..36].copy_from_slice(&seal.key_id.to_be_bytes());
+            buf[36..38].copy_from_slice(&SEAL_SUITE.to_be_bytes());
+            buf[40..56].copy_from_slice(seal.salt.as_bytes());
+        }
+        let crc_at = buf.len() - 4;
+        let crc = crc32(&[&buf[0..crc_at]]);
+        buf[crc_at..].copy_from_slice(&crc.to_be_bytes());
         buf
     }
 
-    /// Only a v9 header with exactly [`FRAMES_FLAG`], and perhaps
-    /// [`SEGMENT_SWITCHED_FLAG`], is a frame segment.
+    /// Bytes the header at the front of `buf` takes, read from its version
+    /// alone, so a reader knows how much to read before decoding it. `buf`
+    /// holds at least the first 6 bytes. The version is checked again, with
+    /// everything else, by [`Self::decode`].
+    pub fn len_of(buf: &[u8]) -> DecodeResult<u64> {
+        if buf.len() < 6 {
+            return Err(truncated(6, buf.len() as u64));
+        }
+        match read_u16(buf, 4) {
+            FORMAT_VERSION => Ok(FRAME_SEGMENT_HEADER_LEN),
+            SEALED_FORMAT_VERSION => Ok(SEALED_FRAME_SEGMENT_HEADER_LEN),
+            found => Err(Corruption::new(CorruptionKind::SegmentVersion { found })),
+        }
+    }
+
+    /// Only a v9 header with exactly [`FRAMES_FLAG`], or a v10 header with
+    /// exactly [`FRAMES_FLAG`] and [`SEALED_FLAG`], perhaps with
+    /// [`SEGMENT_SWITCHED_FLAG`] as well, is a frame segment.
     pub fn decode(buf: &[u8]) -> DecodeResult<Self> {
-        if (buf.len() as u64) < FRAME_SEGMENT_HEADER_LEN {
+        if buf.len() < 6 {
             return Err(truncated(FRAME_SEGMENT_HEADER_LEN, buf.len() as u64));
         }
         let magic = read_u32(buf, 0);
@@ -118,31 +194,54 @@ impl FrameSegmentHeader {
                 found: magic,
             }));
         }
-        let version = read_u16(buf, 4);
-        if version != FORMAT_VERSION {
-            return Err(Corruption::new(CorruptionKind::SegmentVersion {
-                found: version,
-            }));
+        let len = Self::len_of(buf)?;
+        if (buf.len() as u64) < len {
+            return Err(truncated(len, buf.len() as u64));
         }
+        let sealed = len == SEALED_FRAME_SEGMENT_HEADER_LEN;
         let flags = read_u16(buf, 6);
-        if flags & !SEGMENT_SWITCHED_FLAG != FRAMES_FLAG {
+        let expected_flags = if sealed {
+            FRAMES_FLAG | SEALED_FLAG
+        } else {
+            FRAMES_FLAG
+        };
+        if flags & !SEGMENT_SWITCHED_FLAG != expected_flags {
             return Err(Corruption::new(CorruptionKind::SegmentFlags {
                 found: flags,
             }));
         }
-        let expected = read_u32(buf, 32);
-        let found = crc32(&[&buf[0..32]]);
+        let crc_at = len as usize - 4;
+        let expected = read_u32(buf, crc_at);
+        let found = crc32(&[&buf[0..crc_at]]);
         if expected != found {
             return Err(Corruption::new(CorruptionKind::SegmentHeaderChecksum {
                 expected,
                 found,
             }));
         }
+        let seal = if sealed {
+            let suite = read_u16(buf, 36);
+            if suite != SEAL_SUITE || read_u16(buf, 38) != 0 {
+                return Err(Corruption::new(CorruptionKind::SealSuite {
+                    found: suite,
+                    reserved: read_u16(buf, 38),
+                }));
+            }
+            let mut salt = [0u8; SALT_LEN];
+            salt.copy_from_slice(&buf[40..56]);
+            Some(SegmentSeal {
+                key_id: read_u32(buf, 32),
+                salt: SegmentSalt::from_bytes(salt),
+            })
+        } else {
+            None
+        };
         Ok(Self {
             base_offset: read_u64(buf, 8),
             created_at_micros: read_u64(buf, 16),
             first_index: Index::new(read_u64(buf, 24)),
             switched: flags & SEGMENT_SWITCHED_FLAG != 0,
+            seal,
         })
     }
 }
@@ -1015,6 +1114,14 @@ pub fn decode_frame(buf: &[u8]) -> DecodeResult<(Frame, u64)> {
 
 /// [`decode_frame`] for a caller that already decoded the header.
 pub fn decode_frame_after(header: FrameHeader, buf: &[u8]) -> DecodeResult<Frame> {
+    let body = checked_body(&header, buf)?;
+    // One copy for the whole body; records are slices of it.
+    frame_from_body(header, Bytes::copy_from_slice(body))
+}
+
+/// The body of the frame `header` describes at the front of `buf`, once the
+/// frame's checksum holds over it.
+fn checked_body<'a>(header: &FrameHeader, buf: &'a [u8]) -> DecodeResult<&'a [u8]> {
     let total = header.total_len;
     if (buf.len() as u64) < total {
         return Err(truncated(total, buf.len() as u64));
@@ -1028,8 +1135,88 @@ pub fn decode_frame_after(header: FrameHeader, buf: &[u8]) -> DecodeResult<Frame
             found,
         }));
     }
-    // One copy for the whole body; records are slices of it.
-    let body = Bytes::copy_from_slice(body);
+    Ok(body)
+}
+
+/// Seal the frame encoded at `out[start..]`, which sits at byte `position`
+/// of a sealed segment under `key`, in place: its body becomes its
+/// AES-256-GCM ciphertext and tag, its length word grows by the tag, and
+/// both checksums are taken again over the result. Returns the bytes the
+/// frame now takes.
+///
+/// The associated data is the frame's header up to its checksums (the
+/// length word, index, generation, base offset, count, stream and kind
+/// tag), so none of them can change without the body failing to open.
+/// Recovery and scans read those in the clear and never need the key.
+pub fn seal_frame(
+    out: &mut Vec<u8>,
+    start: usize,
+    position: u64,
+    key: &SegmentKey,
+) -> Result<u64, &'static str> {
+    let word = read_u32(&out[start..], 0);
+    let header_len = header_len_of(word).map_err(|_| "not a frame this build writes")? as usize;
+    let frame_len = word & FRAME_LEN_MASK;
+    if (out.len() - start) as u64 != 4 + u64::from(frame_len) {
+        return Err("the frame does not end where its length says");
+    }
+    let sealed_len = u64::from(frame_len) + SEAL_TAG_LEN;
+    if sealed_len > u64::from(MAX_FRAME_BYTES) {
+        return Err("frame exceeds the maximum supported size once sealed");
+    }
+    let word = (word & !FRAME_LEN_MASK) | sealed_len as u32;
+    out[start..start + 4].copy_from_slice(&word.to_be_bytes());
+
+    let crc_at = start + header_len - 8;
+    let mut body = out.split_off(start + header_len);
+    key.seal(position, &out[start..crc_at], &mut body);
+
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&out[start..crc_at]);
+    let header_crc = hasher.clone().finalize().to_be_bytes();
+    hasher.update(&header_crc);
+    hasher.update(&body);
+    out[crc_at..crc_at + 4].copy_from_slice(&header_crc);
+    out[crc_at + 4..crc_at + 8].copy_from_slice(&hasher.finalize().to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(4 + sealed_len)
+}
+
+/// [`decode_frame_after`] for a frame of a sealed segment, at byte
+/// `position` of it: the checksum is checked over the ciphertext first, as
+/// for any frame, and then the body is opened under `key`.
+pub fn decode_sealed_frame_after(
+    header: FrameHeader,
+    buf: &[u8],
+    position: u64,
+    key: &SegmentKey,
+) -> DecodeResult<Frame> {
+    let sealed = checked_body(&header, buf)?;
+    if (sealed.len() as u64) < SEAL_TAG_LEN {
+        return Err(shape(
+            "is shorter than a sealed body's tag",
+            sealed.len() as u64,
+        ));
+    }
+    let aad = &buf[..header.header_len() as usize - 8];
+    let mut body = sealed.to_vec();
+    let len = key.open(position, aad, &mut body)?.len();
+    body.truncate(len);
+    frame_from_body(header, Bytes::from(body))
+}
+
+/// [`decode_frame`] for a frame of a sealed segment at byte `position`.
+pub fn decode_sealed_frame(
+    buf: &[u8],
+    position: u64,
+    key: &SegmentKey,
+) -> DecodeResult<(Frame, u64)> {
+    let header = decode_frame_header(buf)?;
+    decode_sealed_frame_after(header, buf, position, key).map(|frame| (frame, header.total_len))
+}
+
+/// The frame `header` describes, from its verified plaintext body.
+fn frame_from_body(header: FrameHeader, body: Bytes) -> DecodeResult<Frame> {
     let body = if header.kind.holds_records() {
         let records = decode_records(&body, header.count)?;
         if records.len() > 1 {
