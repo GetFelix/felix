@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797533507685,
+  "lastUpdate": 1797533928937,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -110616,6 +110616,72 @@ window.BENCHMARK_DATA = {
             "range": "345.68",
             "unit": "us",
             "extra": "trials: 5\nmedian: 286.00\nmean: 452.60\nstdev: 345.68\ncv: 76.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "461370c2484745ea25655d3de1f977766b6d4364",
+          "message": "ci: let a model check finish its queue without calling it stalled (#3908)\n\nThe stall check watched distinct states only. Near the end of a run the queue\ndrains and no new ones turn up, so FelixRaftReformKeptPurgeSmall was stopped\nevery night with 16M states left and the queue shrinking.\n\nSpec-Unaffected: the checker script only.",
+          "timestamp": "2026-12-17T10:46:17-08:00",
+          "tree_id": "089bfe0c1e84cc03f7a365b1e2b58ff42fc03e28",
+          "url": "https://github.com/GetFelix/felix/commit/461370c2484745ea25655d3de1f977766b6d4364"
+        },
+        "date": 1797533898105,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "6.56",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 59.00\nstdev: 6.56\ncv: 11.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 115,
+            "range": "2.68",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 113.20\nstdev: 2.68\ncv: 2.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 143,
+            "range": "385.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 353.80\nstdev: 385.88\ncv: 109.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 80.00\nstdev: 0.71\ncv: 0.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 172,
+            "range": "20.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 179.60\nstdev: 20.51\ncv: 11.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 526,
+            "range": "834.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 526.00\nmean: 779.40\nstdev: 834.15\ncv: 107.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
