@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::FuturesOrdered;
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use openraft::base::{BoxFuture, BoxStream};
 use openraft::entry::RaftEntry;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError};
@@ -201,8 +201,16 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
         // keeps the request it was building and hands it over next time.
         let until = tokio::time::Instant::now() + self.hold;
         while !self.ended {
-            match tokio::time::timeout_at(until, self.input.next()).await {
-                Err(_) => break,
+            // A timer rounds up to a whole millisecond, even one already due.
+            let next = if self.hold.is_zero() {
+                self.input.next().now_or_never().ok_or(())
+            } else {
+                tokio::time::timeout_at(until, self.input.next())
+                    .await
+                    .map_err(|_| ())
+            };
+            match next {
+                Err(()) => break,
                 Ok(None) => self.ended = true,
                 Ok(Some(next)) if replaces(&next, &held) => {
                     let entries = !next.entries.is_empty();
