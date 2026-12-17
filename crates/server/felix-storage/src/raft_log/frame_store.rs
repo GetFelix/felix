@@ -341,6 +341,7 @@ impl FrameStore {
         let (producers, head) = tables_of(dir, &log)?;
         let tail = log.next_index();
         let overshoot = log.overshoot_bytes();
+        let segment_bytes = config.frames.segment_bytes;
         let inner = Arc::new(Inner {
             label: label.to_owned(),
             dir: dir.to_path_buf(),
@@ -361,7 +362,7 @@ impl FrameStore {
             extension_due: AtomicBool::new(false),
             records_written: AtomicU64::new(0),
             records_flushed: AtomicU64::new(0),
-            pacing: Pacing::new(config.fsync_mode, overshoot),
+            pacing: Pacing::new(config.fsync_mode, overshoot, segment_bytes),
             ceiling: Ceiling::new(),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
@@ -1449,6 +1450,7 @@ impl Inner {
     /// `docs/storage-format.md`, "A Raft log of frames".
     fn sync_now(&self) -> Result<bool> {
         self.check_usable()?;
+        self.pacing.sync_began();
         let (point, through, cuts, written, bytes) = {
             let log = self.log.read();
             let point = self.poison_on("a sync", log.sync_point())?;

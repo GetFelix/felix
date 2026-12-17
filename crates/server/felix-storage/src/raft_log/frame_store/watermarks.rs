@@ -109,6 +109,15 @@ impl DurableMark {
             .await;
     }
 
+    /// Wait until a sync has covered the first `bytes` written since the
+    /// open, or the log stops.
+    pub(super) async fn wait_for_bytes(&self, bytes: u64) {
+        let mut durable = self.state.subscribe();
+        let _ = durable
+            .wait_for(|durable| durable.bytes >= bytes || durable.stopped)
+            .await;
+    }
+
     /// Wait until the log stops.
     pub(super) async fn wait_stopped(&self) {
         let mut durable = self.state.subscribe();

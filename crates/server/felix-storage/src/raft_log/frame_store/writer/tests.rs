@@ -23,7 +23,7 @@ fn record(payload: &'static str) -> AppendRecord {
 /// flush's fixed cost.
 #[test]
 fn syncs_measure_the_rate_and_small_ones_do_not_count() {
-    let pacing = Pacing::new(FsyncMode::OnCommit, 0);
+    let pacing = Pacing::new(FsyncMode::OnCommit, 0, 0);
     pacing.synced(0, RATE_SAMPLE_BYTES - 1, Duration::from_millis(1));
     assert_eq!(pacing.rate(), 0.0);
     pacing.synced(0, 4 * MIB, Duration::from_secs(1));
@@ -39,7 +39,7 @@ fn syncs_measure_the_rate_and_small_ones_do_not_count() {
 /// than [`ADMIT_LAG`] to sync.
 #[test]
 fn only_a_disk_behind_its_writes_is_paced() {
-    let pacing = Pacing::new(FsyncMode::OnCommit, 8 * MIB);
+    let pacing = Pacing::new(FsyncMode::OnCommit, 8 * MIB, 0);
     pacing.fix(MIB as f64, 0);
     pacing.note_written(6 * MIB);
     // No sync has fallen behind yet.
@@ -67,13 +67,13 @@ fn only_a_disk_behind_its_writes_is_paced() {
 /// asked is never paced.**
 #[test]
 fn a_fixed_backlog_paces_and_none_never_does() {
-    let pacing = Pacing::new(FsyncMode::OnCommit, 0);
+    let pacing = Pacing::new(FsyncMode::OnCommit, 0, 0);
     pacing.fix(MIB as f64, 3 * MIB);
     pacing.note_written(4 * MIB);
     assert!(pacing.paced(MIB));
     assert!(!pacing.paced(2 * MIB));
 
-    let none = Pacing::new(FsyncMode::None, 0);
+    let none = Pacing::new(FsyncMode::None, 0, 0);
     none.fix(MIB as f64, 1);
     none.note_written(4 * MIB);
     assert!(!none.paced(0));
@@ -84,7 +84,7 @@ fn a_fixed_backlog_paces_and_none_never_does() {
 /// concurrent writes spread out; once the log catches up they go at once.
 #[tokio::test(start_paused = true)]
 async fn paced_writes_queue_their_shares() {
-    let pacing = Pacing::new(FsyncMode::OnCommit, 0);
+    let pacing = Pacing::new(FsyncMode::OnCommit, 0, 0);
     pacing.fix(MIB as f64, 1);
     pacing.note_written(4 * MIB);
     assert_eq!(pacing.admission(MIB / 2, 0), Duration::from_millis(500));

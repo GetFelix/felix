@@ -12,7 +12,7 @@ use crate::disk_log::{FrameProducers, Refused};
 use crate::log::{AppendRecord, FsyncMode, Index, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy};
 use crate::raft_log::entry_frame::{frame_from_record, frame_ref};
 use crate::raft_log::frame_log::{FrameLog, Wrote, offset_after};
-use crate::raft_log::store::Appended;
+use crate::raft_log::store::{Appended, RaftStore};
 use crate::segment::frame::{FrameRef, WriteFrame};
 use crate::{StorageError, metrics_names};
 
@@ -25,6 +25,10 @@ use crate::{StorageError, metrics_names};
 /// quorum timeout, which runs from the same moment, so a held write still
 /// has time to commit.
 pub(super) const SEAL_HOLD: Duration = Duration::from_millis(2500);
+
+/// The least [`Pacing::limit`], so that with small segments a write under
+/// `Periodic` does not wait for a sync each time.
+const LIMIT_LEAST: u64 = 16 << 20;
 
 /// The longest one sleep of a paced write. The wait is rechecked after
 /// each, so a rate sample far too low cannot hold a write once a sync has
@@ -86,10 +90,16 @@ pub(super) struct Pacing {
     /// [`FrameLog::overshoot_bytes`] as of the last append, so admission
     /// takes no lock on the log.
     overshoot: AtomicU64,
+    /// The most a leader leaves unsynced before it holds writes: one
+    /// segment. Waiting for a seal instead let two build up, the sealed one
+    /// and the active one, and the hold then lasted the sync of both.
+    limit: AtomicU64,
+    /// A flush was asked for at half the limit and has not begun.
+    flush_asked: AtomicBool,
 }
 
 impl Pacing {
-    pub(super) fn new(fsync_mode: FsyncMode, overshoot: u64) -> Self {
+    pub(super) fn new(fsync_mode: FsyncMode, overshoot: u64, segment_bytes: u64) -> Self {
         Self {
             enabled: fsync_mode != FsyncMode::None,
             written: AtomicU64::new(0),
@@ -98,7 +108,41 @@ impl Pacing {
             admit_at: parking_lot::Mutex::new(None),
             fixed_backlog: AtomicU64::new(0),
             overshoot: AtomicU64::new(overshoot),
+            limit: AtomicU64::new(segment_bytes.max(LIMIT_LEAST)),
+            flush_asked: AtomicBool::new(false),
         }
+    }
+
+    /// Whether enough is unsynced to flush now rather than at the next
+    /// tick, with `durable` bytes written as of the last sync. Half the
+    /// limit, so a disk that keeps up never reaches the limit between ticks.
+    pub(super) fn flush_due(&self, durable: u64) -> bool {
+        self.enabled && self.unsynced(durable) >= self.limit.load(Ordering::Relaxed) / 2
+    }
+
+    /// Whether a leader holds its writes until what is written now is synced.
+    fn over_limit(&self, durable: u64) -> bool {
+        self.enabled && self.unsynced(durable) >= self.limit.load(Ordering::Relaxed)
+    }
+
+    fn unsynced(&self, durable: u64) -> u64 {
+        self.written.load(Ordering::Relaxed).saturating_sub(durable)
+    }
+
+    /// True for the first caller since the last sync began.
+    fn ask_flush(&self) -> bool {
+        !self.flush_asked.swap(true, Ordering::AcqRel)
+    }
+
+    /// A sync is about to take its point: what is written later needs
+    /// another.
+    pub(super) fn sync_began(&self) {
+        self.flush_asked.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_limit(&self, bytes: u64) {
+        self.limit.store(bytes, Ordering::Relaxed);
     }
 
     /// Count frame bytes just written.
@@ -168,7 +212,7 @@ impl Pacing {
         if !self.enabled {
             return false;
         }
-        let backlog = self.written.load(Ordering::Relaxed).saturating_sub(durable);
+        let backlog = self.unsynced(durable);
         match self.fixed_backlog.load(Ordering::Relaxed) {
             0 => {
                 self.behind.load(Ordering::Relaxed)
@@ -177,6 +221,11 @@ impl Pacing {
             }
             fixed => backlog >= fixed,
         }
+    }
+
+    /// [`Self::paced`], at a rate syncs have measured.
+    fn paces(&self, durable: u64) -> bool {
+        self.paced(durable) && self.rate() > 0.0
     }
 
     /// How long a write of `bytes` should wait before it goes to the log.
@@ -286,24 +335,47 @@ impl FrameStore {
     /// at the disk's pace and each pays a little instead of a few paying a
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
     ///
-    /// Once its appends have written past a pending seal's ceiling, the
-    /// leader first holds the write until that seal lands, or until
-    /// [`SEAL_HOLD`] after the write was `queued`. Then, with `pace`, it paces. A group that is its own
-    /// only voter has no heartbeats or quorum to protect and passes false:
-    /// the hold alone keeps its log near its disk, and pacing spread a wait
-    /// over most of its writes.
+    /// First the leader holds the write while a segment's worth is unsynced,
+    /// until all that was written by then is synced, or while its appends
+    /// are past a pending seal's ceiling, until that seal lands. Either hold
+    /// ends [`SEAL_HOLD`] after the write was `queued`. Waiting for all of
+    /// it, not just until the backlog is under the limit, makes few holds of
+    /// a steady length rather than many that start again at once.
+    ///
+    /// Then, with `pace`, it paces. A group that is its own only voter has
+    /// no heartbeats or quorum to protect and passes false: the hold alone
+    /// keeps its log near its disk, and pacing spread a wait over most of
+    /// its writes.
     pub async fn admit(&self, bytes: u64, queued: tokio::time::Instant, pace: bool) {
-        if let Some(seal) = self.inner.ceiling.overdue() {
+        let inner = &self.inner;
+        let durable = inner.durable.bytes();
+        if inner.pacing.flush_due(durable) && inner.pacing.ask_flush() {
+            self.request_flush();
+        }
+        let overdue = inner.ceiling.overdue();
+        // After a cut, bytes it dropped count as unsynced until the next
+        // sync, but no sync is owed for them.
+        let over_limit =
+            inner.pacing.over_limit(durable) && !inner.durable.covers(self.tail_index_now());
+        if overdue.is_some() || over_limit {
             let began = tokio::time::Instant::now();
-            let until = queued + self.inner.ceiling.hold();
-            let _ = tokio::time::timeout_at(until, self.wait_settled(seal)).await;
+            let written = inner.pacing.written();
+            let until = queued + inner.ceiling.hold();
+            let _ = tokio::time::timeout_at(until, async {
+                if let Some(seal) = overdue {
+                    self.wait_settled(seal).await;
+                }
+                if over_limit {
+                    inner.durable.wait_for_bytes(written).await;
+                }
+            })
+            .await;
             metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS)
                 .record(began.elapsed().as_secs_f64());
         }
-        if !pace || !self.paced() {
+        if !pace || !inner.pacing.paces(inner.durable.bytes()) {
             return;
         }
-        let inner = &self.inner;
         let wait = inner.pacing.admission(bytes, inner.durable.bytes());
         if wait < ADMIT_LEAST {
             return;
@@ -327,14 +399,15 @@ impl FrameStore {
             .record(began.elapsed().as_secs_f64());
     }
 
-    /// Whether [`Self::admit`] would hold or pace a write now: a seal is
-    /// overdue, or the log is far enough ahead of its disk. A few relaxed
-    /// loads and no lock, for a caller to skip [`Self::admit`] on the
-    /// common path.
-    pub fn paced(&self) -> bool {
+    /// Whether [`Self::admit`] has anything to do for a write now: flush
+    /// early, hold it or pace it. A few atomic loads and no lock, for a
+    /// caller to skip [`Self::admit`] on the common path.
+    pub fn admission_due(&self) -> bool {
         let inner = &self.inner;
+        let durable = inner.durable.bytes();
         inner.ceiling.overdue().is_some()
-            || (inner.pacing.paced(inner.durable.bytes()) && inner.pacing.rate() > 0.0)
+            || inner.pacing.flush_due(durable)
+            || inner.pacing.paces(durable)
     }
 
     /// The rate syncs have measured, in bytes a second; 0 until measured.
@@ -355,6 +428,12 @@ impl FrameStore {
     #[cfg(test)]
     pub(crate) fn set_seal_hold_for_tests(&self, hold: Duration) {
         self.inner.ceiling.set_hold(hold);
+    }
+
+    /// Set how many unsynced bytes make [`Self::admit`] hold a write.
+    #[cfg(test)]
+    pub(crate) fn set_unsynced_limit_for_tests(&self, bytes: u64) {
+        self.inner.pacing.set_limit(bytes);
     }
 
     /// Fix the sync rate and the backlog at which [`Self::admit`] paces.

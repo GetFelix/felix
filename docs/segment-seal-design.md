@@ -307,9 +307,10 @@ later appends write past it inline, without stopping at the ceiling,
 until that seal lands (`Ceiling::is_passed`).
 
 What keeps the active segment near the ceiling is the leader's proposer,
-off the Raft core (`FrameStore::admit`). While a seal that appends have
-written past is pending, it holds new writes until the seal lands, or until
-2.5 s after each was queued. A leader with other voters also paces its writes to
+off the Raft core (`FrameStore::admit`). With a segment's worth of bytes
+unsynced it holds new writes until what is written by then is synced, and
+while a seal that appends have written past is pending, until the seal
+lands. Either hold ends 2.5 s after the write was queued. A leader with other voters also paces its writes to
 its disk once half the overshoot is unsynced and would take over 500 ms to
 sync. See `docs/storage-performance.md`, "A
 Raft leader paces its writes to its disk, off the Raft core".
