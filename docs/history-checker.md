@@ -364,7 +364,7 @@ included.
 | Clock | `ClockRate` | The broker's lease clock runs at 0.5x or 20x | Back to 1x, drift kept |
 | Clock | `ControlPlaneClockStep` | The control plane's wall clock jumps 15s forward | Stepped back to the true clock |
 | Disk | `SlowFsync` | Each of the broker's flushes waits 200ms | Delay removed |
-| Disk | `FsyncFailOnce` | The broker's next flush fails with `EIO` | Fault removed, broker restarted |
+| Disk | `FsyncFailOnce` | The broker's next flush fails with `EIO` | Fault removed, broker restarted, wait up to 90s for every copy it holds to vote again |
 | Assignment | `MoveShard` | An operator moves one of the workload's shards to another broker | Wait for the move to finish |
 | Assignment | `Drain` | An operator drains the broker | Put back to live, wait for the moves in flight |
 
