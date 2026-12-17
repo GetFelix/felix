@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797463726491,
+  "lastUpdate": 1797484480823,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -86736,6 +86736,58 @@ window.BENCHMARK_DATA = {
             "range": "52309.06",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 844522.23\nmean: 821959.57\nstdev: 52309.06\ncv: 6.36%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "da9b8b3256b0299d73497e2c741b0f9c7a4cc0e9",
+          "message": "storage: write and read sealed frame segments (#3881)\n\n* storage: write and read sealed frame segments\n\nWire the sealed segment format into the frame writer, reader, scan and\nthe Raft frame log. FrameLogConfig takes an optional keyring\n(SegmentKeys). With one, every segment the log creates is sealed under the\nkeyring's newest data key and a fresh salt; without one, nothing changes.\nThe store still opens every log without a keyring, so this turns nothing\non yet.\n\nThe writer seals each frame in place as it encodes it, in its reused\nstaging buffer: no body copy, no allocation, and the frame checksum is\ntaken once, over the ciphertext. encode_sealed_frame produces exactly the\nbytes of encode_frame followed by seal_frame, which the tests and the fuzz\ntarget check.\n\nA sealed segment never seals two frames at one position. A segment\nreopened by an open or a truncation, or whose write failed (cut back off\nfirst), takes no more appends, and the log starts a new segment at the\nnext entry. An empty one is removed and created again with a new salt. A\nlog that gains a keyring also leaves its plaintext active segment, so\nnothing new is written in the clear; its older plaintext segments read as\nbefore.\n\nScans and recovery verify sealed frames by checksum and need no key.\nReaders take the keyring and refuse a sealed segment whose key it does not\nhold as SegmentKey, not as damage. Another keyring that holds a key of the\nsame id opens the segment, but no body authenticates under it.\n\nNot in this slice: where a shard's keyring comes from, the\nencrypted-storage marker, and the keyring for the raft_copy reads in\nraft_log::held, which refuse sealed segments until then.\n\nMeasured with tests/sealed_frames_cost.rs on one core of a Xeon with\nVAES, segment in the page cache: sealed appends run at 78% of plaintext\nfor 64 KiB frames, 83% for 4 KiB and 99% for 256-byte frames; reads of\n64 KiB frames are unchanged. The always-on test there checks that a sealed\nappend allocates no more than a plaintext one.\n\nTesting: cargo test -p felix-storage --all-features (1980 unit tests and\nthe integration suites), workspace clippy with -D warnings, the storage\nfuzz crate builds, and docs:evidence.\n\n* lock felix-keys at the workspace version\n\nfelix-keys landed in the lockfiles as 0.8.0-preview.4 while main moved\nto 0.9.0-preview.0, so every --locked build tried to rewrite them. Record\nthe workspace version in the root lockfile and the four demo lockfiles\nthat depend on felix-storage.",
+          "timestamp": "2026-12-16T21:04:42-08:00",
+          "tree_id": "8bc7b8a71a91ccffacaded1762d2bbcdd4f390dc",
+          "url": "https://github.com/GetFelix/felix/commit/da9b8b3256b0299d73497e2c741b0f9c7a4cc0e9"
+        },
+        "date": 1797484480075,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 557991.11,
+            "range": "36767.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 557991.11\nmean: 560255.13\nstdev: 36767.15\ncv: 6.56%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 557991.11,
+            "range": "36767.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 557991.11\nmean: 560255.13\nstdev: 36767.15\ncv: 6.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130688.31,
+            "range": "1423.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130688.31\nmean: 130575.24\nstdev: 1423.78\ncv: 1.09%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1306883.07,
+            "range": "14237.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1306883.07\nmean: 1305752.44\nstdev: 14237.80\ncv: 1.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
