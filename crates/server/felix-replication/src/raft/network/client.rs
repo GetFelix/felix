@@ -6,14 +6,14 @@
 //! docs/per-shard-raft.md, "Appends in flight to a follower".
 //!
 //! Right after a commit, openraft sends an append with no entries whose
-//! only news is the new commit index. Such an append waits up to the
-//! runtime's `commit_hold` for the append after it, which carries the same
-//! or a later commit and so replaces it. Under load that saves one message
-//! per follower per commit; with nothing more to send, the commit goes out
-//! once the hold ends, on its own and not in a heartbeat batch: the
-//! follower's answers reach openraft in send order, so an append sent behind
-//! a batched commit would wait out the batch window as well (#3687). See
-//! docs/per-shard-raft.md, "A commit goes on the next append".
+//! only news is the new commit index. It goes at once, unless the append
+//! after it is ready too: that one carries the same or a later commit and
+//! replaces it. A runtime's `commit_hold` waits longer for one, at the price
+//! of every follower hearing of a commit later. A commit goes on its own and
+//! not in a heartbeat batch: the follower's answers reach openraft in send
+//! order, so an append sent behind a batched commit would wait out the batch
+//! window as well (#3687). See
+//! docs/per-shard-raft.md, "A commit goes at once".
 //!
 //! openraft sends heartbeats through a client of their own
 //! (`new_heartbeat_client`), and only that client's appends go in a batch.
@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::FuturesOrdered;
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use openraft::base::{BoxFuture, BoxStream};
 use openraft::entry::RaftEntry;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError};
@@ -201,17 +201,23 @@ impl<S: Stream<Item = Append> + Unpin> Appends<S> {
         // keeps the request it was building and hands it over next time.
         let until = tokio::time::Instant::now() + self.hold;
         while !self.ended {
-            match tokio::time::timeout_at(until, self.input.next()).await {
-                Err(_) => break,
-                Ok(None) => self.ended = true,
-                Ok(Some(next)) if replaces(&next, &held) => {
+            let next = if self.hold.is_zero() {
+                // Not a timer: it rounds up to a whole millisecond.
+                self.input.next().now_or_never()
+            } else {
+                tokio::time::timeout_at(until, self.input.next()).await.ok()
+            };
+            match next {
+                None => break,
+                Some(None) => self.ended = true,
+                Some(Some(next)) if replaces(&next, &held) => {
                     let entries = !next.entries.is_empty();
                     held = next;
                     if entries {
                         break;
                     }
                 }
-                Ok(Some(next)) => {
+                Some(Some(next)) => {
                     self.next = Some(next);
                     break;
                 }
