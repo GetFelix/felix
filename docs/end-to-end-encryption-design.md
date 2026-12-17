@@ -10,7 +10,7 @@ still holds those keys and serves plaintext to every reader it authorizes.
 This design is the other half: a stream whose payloads are encrypted by the
 publishing client and opened only by readers that hold a private key the
 broker never sees. It reuses the at-rest design's hybrid wrap (suite 1), its
-key ids and its wrapped-key encoding, and the signed statement from
+key ids and its wrapped-key encoding, and extends the signed statement from
 [`producer-signatures-design.md`](producer-signatures-design.md). It defines
 none of them again.
 
@@ -31,10 +31,11 @@ A hostile broker can still:
 - refuse service to anyone.
 
 It can also still see everything that is not the payload: record sizes,
-timing, the stream and shard, routing keys, record keys, headers, the
-publishing principal, producer ids and sequences, and which data key and
-which recipients a batch names. Payload sizes are not padded. A reader that
-needs sizes hidden pads its own payloads.
+record counts and where each batch starts and ends, timing, the stream and
+shard, routing keys, record keys, headers, the publishing principal, producer
+ids and sequences, and which data key and which recipients a batch names.
+Payload sizes are not padded. A reader that needs sizes hidden pads its own
+payloads.
 
 A reader can detect some of these (see "Gaps and replays"). Cryptography
 cannot prevent any of them, because the broker decides what a reader
@@ -43,6 +44,25 @@ receives.
 End-to-end encryption does not replace TLS or at-rest encryption. TLS still
 hides headers and routing keys from the network, and at-rest still hides them
 from a stolen disk.
+
+## Trust comes from configuration
+
+Everything a reader or publisher trusts comes from its own configuration,
+never from the broker or the control plane. That covers four things:
+
+- whether a stream is end-to-end at all;
+- the manifest key that vouches for the recipient list;
+- the publisher keys a reader accepts;
+- the reader's own recipient private key.
+
+The first item matters as much as the others. If a reader learned from the
+broker that a stream is encrypted, a hostile broker could say it is not and
+serve plaintext records it made up. So a reader configured to read a stream
+end-to-end fails closed. It refuses to read, and reports why, when the broker
+did not advertise `FEATURE_SEALED_STREAMS`, when `subscribed` or
+`stream_shards` lacks `"sealed": true`, and when any payload is not a sealed
+record that opens and verifies. There is no fallback to plaintext. The broker's
+`sealed` field only lets a reader report a misconfiguration clearly.
 
 ## Keys
 
@@ -74,22 +94,35 @@ must not take the list from the broker or the control plane on trust.
 
 The manifest is a small signed document: the tenant, namespace and stream, a
 version number, a `valid_until` time, and each recipient's key id, label and
-public key. The manifest key signs it. The control plane stores it with the
-stream's metadata and serves it to whoever may publish, but only to
-distribute it. A publisher checks the signature against the manifest key it
-was configured with and refuses a manifest that fails, has expired, or has a
-lower version than one it has already seen. The expiry is there because a
-publisher that has just started cannot tell an old manifest from the current
-one by version alone, and a hostile control plane could otherwise serve it a
-manifest that still names a removed recipient.
+public key. The manifest key signs it with the same signature suite as
+publisher signatures. The control plane stores it with the stream's metadata
+and serves it to whoever may publish, but only to distribute it.
+
+A publisher checks the signature against the manifest key it was configured
+with and refuses a manifest that fails, has expired, or has a lower version
+than one it has already seen. When its manifest expires and it cannot get a
+newer valid one, it stops publishing and says why. Publishing to a recipient
+list nobody has vouched for lately is the failure this guards against.
+
+The expiry exists because a publisher that has just started has seen no
+version yet. A hostile control plane can hand it an older manifest that is
+still valid, one that names a recipient since removed. Nothing in the
+manifest can stop that; `valid_until` bounds it. So a removal is complete
+only once every manifest that names the removed recipient has expired, and
+the validity period is the price of that window. Someone holding the manifest
+key has to re-sign before `valid_until`, which means either a person on a
+schedule or automation that holds the key. That trade-off, and rotating or
+revoking the manifest key itself, are question 8.
 
 ### The data key and the batch key
 
-Each publisher makes a data key when it starts, and makes a new one every
-15 minutes or every 2^20 batches, whichever comes first, and at once when the
-manifest changes. Both limits are settings. The data key is never written to
-disk. A publisher that restarts makes a new one, because its sequences may
-start again and a reused key with a reused sequence would reuse a nonce.
+Each publisher makes a data key when it starts, and a new one every 24 hours
+or every 2^24 batches, whichever comes first, and at once when the manifest
+changes. Both limits are settings. They are long because every data key costs
+an entry in each shard's key table for as long as the shard holds records
+under it (see "The key table"). The data key is never written to disk. A
+publisher that restarts makes a new one, because its sequences may start
+again and a reused key with a reused sequence would reuse a nonce.
 
 The data key is wrapped to each recipient with suite 1, exactly as the
 at-rest design wraps a shard's data key. Only the `context` differs:
@@ -98,9 +131,13 @@ at-rest design wraps a shard's data key. Only the `context` differs:
 "felix-e2e-v1" ‖ tenant ‖ namespace ‖ stream ‖ publisher key id ‖ data key id
 ```
 
-each string length-prefixed. The cluster id is not in the context, unlike at
-rest, because a reader does not know which cluster served it and a mirrored
-copy of the stream must still open.
+each string length-prefixed. The cluster id is left out on purpose, unlike at
+rest, so that a mirrored copy of the stream in another cluster still opens. It
+means an envelope can be copied to a stream with the same tenant, namespace
+and stream names in another cluster. That gives an attacker nothing: the
+envelope opens only for its recipient, and the reader still checks the data
+key's commitment and the batch's signature, so a copied envelope cannot make a
+forged record verify.
 
 The data key's id is 16 random bytes. Its commitment is 32 bytes of
 HKDF-SHA-384 of the data key with the info string `"felix-e2e commit"`. The
@@ -126,16 +163,17 @@ key. The nonce is the record's position in the batch, 4 bytes big-endian,
 after 8 zero bytes. A batch key seals one batch, and a position appears once
 in it, so the nonce needs no state.
 
-Each record is sealed separately because the broker keeps working in
-records. A subscriber can start at any offset, a
-trim can cut through a batch, a consumer group claims single records and a
-`stream_read` page ends wherever its count does. Each of those would break if
-a reader needed the whole batch to open any of it.
+Each record is sealed separately because the broker keeps working in records.
+A subscriber can start at any offset, a trim can cut through a batch, a
+consumer group claims single records and a `stream_read` page ends wherever
+its count does. Each of those would break if a reader needed the whole batch
+to open any of it.
 
 The associated data binds the record to where it was published:
 
 ```text
 "felix-e2e-v1"
+data suite                             u16, 1 = AES-256-GCM with HKDF-SHA-384
 tenant, namespace, stream              length-prefixed UTF-8
 shard                                  u32
 publisher key id, data key id          16 bytes each
@@ -151,7 +189,7 @@ within the shard and the client knows them before it sends. Hashing the
 plaintext key and headers means they stay readable to the broker but cannot
 be changed without the record failing to open.
 
-A re-send of a batch whose answer never came sends the same sealed bytes
+A re-send of a batch whose answer never came sends the same sealed records
 again. The client keeps the sealed batch until it is acknowledged and never
 seals it a second time. That keeps the idempotent producer's payload digest
 matching, and means two different plaintexts are never sealed under one
@@ -171,62 +209,123 @@ the broker is the party not trusted. It can stamp any principal it likes, and
 it can append records nobody published.
 
 So every batch on an encrypted stream is signed by its publisher, and readers
-check the signature against a list of publisher keys they trust. The signed
-statement is the one from the producer signatures design, extended:
+check the signature against a list of publisher keys they trust.
+
+### The signed statement
+
+The statement extends the producer signatures design's. Every field is
+covered, including the version and suite ids, so a signature cannot be moved
+to another format or suite:
 
 ```text
-"felix-e2e-batch-sig-v1"
-tenant, namespace, stream              length-prefixed UTF-8
+"felix-e2e-batch-sig-v1"               22 ASCII bytes, the domain prefix
+signature suite                        u16
+sealed record version                  u8, 1
+data suite                             u16
+tenant, namespace, stream              u16 length + UTF-8 each
 shard                                  u32
 producer_id, sequence                  u64, u64
 count                                  u32
 publisher key id                       16 bytes
-data key id, data key commitment       16 + 32 bytes
-h_1 .. h_count                         SHA-384 of each sealed record
+data key id                            16 bytes
+data key commitment                    32 bytes
+h_0 .. h_(count-1)                     48 bytes each
 ```
 
+`h_i` is SHA-384 over record `i`'s sealed bytes from its version byte to the
+end of its tag. The signature block, which only the last record has, is never
+hashed, so the last record's hash is well defined and the same with or
+without it.
+
 Signing the sealed records lets anything that has the ciphertext check the
-signature, including a broker later if brokers ever
-verify (see Questions). The commitment ties the signature to one data key.
+signature, including a broker later if brokers ever verify (see Questions).
+The commitment ties the signature to one data key.
 
 The signature is hybrid, in the same spirit as the wrap: ML-DSA-87 (FIPS 204)
-and ECDSA on P-384 with SHA-384, each over the statement with a prefix naming
-the signature suite, both required to verify. A signature is 4,627 bytes of
-ML-DSA plus 96 of ECDSA. A publisher's public key is 2,592 plus 97. This is a
-new signature suite id; the producer signatures design's Ed25519 is the other
-one, so a reader can tell them apart.
+and ECDSA on P-384 with SHA-384, both over the statement, both required to
+verify. The statement's first fields name the suite, so neither half can be
+stripped and passed off as a single-algorithm signature. A signature is 4,627
+bytes of ML-DSA plus 96 of ECDSA. A publisher's public key is 2,592 plus 97.
+Both are in `aws-lc-rs` 1.19, which Felix already links; its ML-DSA API is
+stable since 1.18. This is a new signature suite id; the producer signatures
+design's Ed25519 is another, so a reader can tell them apart.
 
-The trusted-publisher list comes from the reader's own configuration, through
-the same key resolver the producer signatures design gives the Rust client: a
-publisher key id goes in, a public key and a name come out, or nothing. A
-reader never learns the list or the policy from the broker. On an encrypted
+### Verifying one record at a time
+
+The last record of a batch carries the signature block: the signature suite,
+the publisher key id, all `count` hashes and the signature. Any record of the
+batch can then be checked on its own: hash it, compare the hash with entry
+`position` of the list, and verify the signature once per batch. A reader
+caches verified batches by producer id and sequence, so the signature is
+checked once however many of the batch's records it sees.
+
+The block goes on the last record because trims and retention both remove a
+prefix of the shard: while any record of a batch is left, its last record is
+too. A batch's records take consecutive
+offsets, so a reader holding record `position` of `count` at offset `o` finds
+the last one at `o + count - 1 - position`.
+
+What each case costs:
+
+| Case | What the reader does | Cost |
+| --- | --- | --- |
+| A subscriber reading forward | The last record arrives with the batch, usually in the same frame | Holds at most one unverified batch per publisher and shard, bounded by the stream's batch size limit |
+| A subscriber that starts mid-batch | Reads on to the batch's last record before releasing anything | None beyond that wait |
+| A trim or retention cut through a batch | The last record is still there; the surviving records verify | None |
+| A consumer group claim of one record | Fetches the batch's last record with `stream_read` at the offset above, then verifies | One extra read per batch not yet seen, and the consumer needs read permission on the stream as well as `group.consume` |
+| Dead letters and redrive | Work on offsets in the same stream, so the record is still where it was sealed and verifies as before | None |
+| An application copying a record to another stream | The AAD names the original stream, so the copy does not open there. Copy the sealed record as the payload of a new record, or open it and publish it again under its own signature | Defined by the application |
+
+The block on the last record is about 4.7 KiB plus 48 bytes per record of the
+batch, so about 48 bytes per record at large batch sizes. A Merkle tree with a
+proof in every record was weighed: it saves the hash list but costs every
+record `log2(count)` hashes, and still needs the signature fetched from
+somewhere. Signing every record was rejected at 4.7 KiB each.
+
+### The trusted-publisher list
+
+The list comes from the reader's own configuration, through the same key
+resolver the producer signatures design gives the Rust client: a publisher
+key id goes in, a public key and a name come out, or nothing. On an encrypted
 stream the reader refuses unsigned batches and batches from keys it does not
-know; there is no setting that accepts them, because an unsigned record on an
+know. There is no setting that accepts them, because an unsigned record on an
 encrypted stream is exactly what a forgery looks like.
-
-The signature rides on the batch's last record, as in the producer signatures
-design. A reader holds a batch's records until it has all of them and the
-signature verifies, then releases them in order. A reader that starts in the
-middle of a batch reads back to its first record.
 
 ## Gaps and replays
 
 The sequence numbers are the idempotent producer's: per producer id, per
-shard, from zero, and covered by the AEAD and the signature. A reader keeps,
-per publisher key, producer id and shard, the highest sequence it has
-released.
+shard, from zero, and covered by the AEAD and the signature. Every record also
+has a stable id the client exposes to the application: publisher key id,
+producer id, shard, sequence and position.
 
-What a reader can detect:
+A subscription that reads one shard forward keeps, per publisher key and
+producer id, the highest sequence it has released. That mark belongs to the
+one subscription and holds only while it reads forward. Within it, a reader
+can detect:
 
-- a replayed batch: its sequence is at or below the highest released, so the
-  reader drops it;
-- a missing batch inside a run it reads without skipping: the sequence jumps;
-- a missing record inside a batch: a position is absent when the signature
-  arrives, or the hashes do not match;
+- a replayed batch: its sequence is at or below the mark, so the reader drops
+  it;
+- a missing batch: the sequence jumps;
+- a missing record inside a batch: a position is absent before the next batch
+  starts;
 - a record moved to another stream, shard or tenant, or with altered key or
   headers: it fails to open.
 
-What it cannot detect:
+Reading backwards on purpose starts fresh. A seek, a rewind, or a new
+subscription from an earlier offset drops the marks for that shard, because
+reading old records again is what was asked for. A reader that restarts from
+its committed offset keeps its marks with that offset, or a replay from before
+the restart would look new. The Rust client stores them beside the offset when
+it stores the offset itself, and documents the rest.
+
+Consumer groups get no sequence checks. Claims arrive out of order, a record
+whose claim timed out is delivered again, several members share one shard,
+and redrive hands a dead letter back. All of that is legitimate, and a replay
+by the broker looks the same as any of it. Group consumers are at-least-once
+already, so they deduplicate on the record id above; that is also how they
+absorb a replay. A group consumer cannot detect a gap.
+
+What no reader can detect:
 
 - the newest batches withheld, or everything delayed: no later record shows
   the hole;
@@ -245,11 +344,6 @@ when it restarts. And an application that needs to bound delay can publish a
 signed heartbeat on a schedule and have readers alarm when it is late. Felix
 does not build either into the first cut.
 
-A reader that restarts has to keep its high-water marks with its committed
-offset, or a replay from before the restart looks new. The Rust client stores
-them where it stores the consumer group offset when it can, and documents the
-rest.
-
 ## Rotation and removal
 
 Rotating a reader group's recipient key: add the new public key to the
@@ -257,9 +351,9 @@ manifest beside the old one, so publishers wrap to both. Once every publisher
 has moved to the new manifest, drop the old key from it. The old private key
 must be kept while any record in the stream has a data key wrapped only to
 it. The broker knows which recipient ids each stored data key was wrapped to
-(below), so it can answer which recipient keys live records still need, and
-`felixctl` shows when an old key is no longer needed. Retention then ages the
-old records out.
+(see "The key table"), so it can answer which recipient keys live records
+still need, and `felixctl` shows when an old key is no longer needed.
+Retention then ages the old records out.
 
 A reader group that holds both keys can instead re-wrap old data keys to its
 new key and add the new envelopes to the broker's key table. No record is
@@ -280,8 +374,8 @@ removal cannot take back:
   can stop serving the stream to that group through RBAC and drop its
   envelopes from the key table, but a group that copied the ciphertext and its
   envelopes keeps them;
-- records written by a publisher that has not yet seen the new manifest. This
-  is bounded by how often publishers refresh it and by `valid_until`.
+- records written by a publisher that has not yet seen the new manifest, or
+  that was handed an older one still inside its `valid_until`.
 
 If the removed group's private key leaked, the only complete answer is to let
 retention remove every record written while it was a recipient.
@@ -322,7 +416,8 @@ neither in `ORIGINAL_V1_FLAGS` or the 0.8 baseline:
 
 A subscriber needs no new layout. Sealed records are payloads, so an old
 client reading an encrypted stream receives ciphertext it cannot open, which
-is harmless.
+is harmless. A client configured for end-to-end reading fails closed without
+the feature, as above.
 
 ### The batch header
 
@@ -332,57 +427,101 @@ follows the other prefixes, before the count:
 
 ```text
 u8      version                 1
-u8      envelope_count          0 when this shard already holds this data key
+u16     data suite              1
+u8      envelope_count          0 when the shard already holds this data key
 u8[16]  data key id
 u8[16]  publisher key id        present only when envelope_count > 0
 u8[32]  data key commitment     present only when envelope_count > 0
 repeat envelope_count times:
-  u8[1737] wrapped key          the at-rest FLWK encoding, suite 1
+  u8[1737] wrapped key          FLWK encoding, suite 1
 ```
 
-A publisher sends the envelopes on its first batch to each shard under a new
-data key, and only the key id after that.
+A wrapped key is 1,737 bytes: the 24-byte FLWK header (magic 4, suite 2,
+reserved 2, recipient key id 16), then the ML-KEM-1024 ciphertext (1,568),
+the ephemeral P-384 key (97) and the sealed key with its tag (48). That is
+`WRAPPED_KEY_LEN` in `crates/server/felix-keys/src/wrapped.rs`. The at-rest
+design's prose lists the parts without the magic and reserved bytes.
+
+A publisher sends the envelopes on every batch to a shard under a data key
+until one of those batches is acknowledged, and only the key id after that.
+A batch that got no answer, or a `not_leader` answer, is re-sent with its
+envelopes; the envelopes are outside the payload digest, so this is still the
+same batch to the idempotent producer. After `stale_recipients` the publisher
+fetches the manifest, makes a new data key and starts again with envelopes.
+If a shard answers `unknown_data_key`, because the table dropped the entry
+after retention removed every record that named it, the publisher sends the
+envelopes again.
 
 Each record's payload is a sealed record:
 
 ```text
 u8      version                 1
-u8      flags                   bit 0: the signature follows the ciphertext
+u8      flags                   bit 0: the signature block follows the tag
+u16     data suite              1
 u8[16]  data key id
 u64     producer_id
 u64     sequence
 u32     position
 u32     count
 u8[n]   ciphertext and 16-byte tag
-if bit 0:
+if bit 0 (last record only):
   u16   signature suite
+  u8[16] publisher key id
+  u8[48 × count] h_0 .. h_(count-1)
   u32   signature length
   u8[]  signature
 ```
 
-That is 58 bytes per record over the plaintext, plus the signature once per
-batch. The producer id, sequence, position and count repeat in every record
-because the broker stores and serves records, not batches, and a reader that
-gets one record alone must still be able to place and open it.
+That is 60 bytes per record over the plaintext, plus the signature block once
+per batch. The producer id, sequence, position and count repeat in every
+record because the broker stores and serves records, not batches, and a
+reader that gets one record alone must still be able to place and open it.
 
 ### The key table
 
-Every shard of an encrypted stream keeps a table: data key id to publisher
-key id, commitment, and the envelopes it was sent. The leader adds an entry
-when a batch brings envelopes, in the same log entry as the batch on Raft, so
-every member holds it and a new leader serves the same table. It lives in a
-`sealed-keys` state file beside `producers`, and in the shard's Raft snapshot.
-An entry is dropped once no record in the shard names its data key, the same
-rule the at-rest keyring follows.
+Every shard of an encrypted stream keeps a table. An entry is keyed by the
+principal that sent it and the data key id, and holds the publisher key id,
+the commitment, the envelopes, and the highest offset of any record that names
+that data key.
 
-The table cannot just be read back from the records that carried the
-envelopes. Retention deletes whole segments, so the batch that brought a key
-can be gone while later batches under the same key are still there.
+Entries are first writer wins, per principal. A batch that brings envelopes
+for a data key id its principal already registered keeps the existing entry;
+an identical re-send is answered as normal, a different one is refused with
+`invalid_request`. Keying by principal means one tenant client cannot squat
+another's data key id to block its publishes. A reader's `sealed_keys` request
+returns every entry for the data key id, at most a few, and the reader keeps
+the one whose envelope opens and whose commitment matches the signed batch, so
+a squatted entry costs a lookup and nothing else.
+
+The table is capped at 1,024 live entries per shard, as the at-rest keyring
+caps its data keys (`MAX_DATA_KEYS`), and at 64 per principal. Both are
+settings. A batch that would add past either cap is refused with
+`key_table_full`, which a publisher can retry once retention frees entries.
+With the default rotation of 24 hours and 7 days of retention, a publisher
+holds about 8 entries per shard, so a shard fits about 128 publishers.
+
+Garbage collection needs no per-segment index. Trims, retention and a Raft
+purge only ever remove a prefix of the shard, so an entry is dead once the
+shard's first offset passes the entry's highest offset. The leader updates
+that offset as it appends, and drops dead entries when the log start moves.
+
+On Raft, an entry is added in the same log entry as the batch that brought
+it, so every member holds the same table and a new leader serves it. It is
+part of the shard's Raft snapshot. With 1,024 entries and four recipients,
+the table is about 7 MiB, which every snapshot carries; the cap is what bounds
+it. Outside Raft it lives in a `sealed-keys` state file beside `producers`,
+replaced whole.
+
+The table cannot just be rebuilt from the records that carried the
+envelopes, because retention can delete the batch that brought a key while
+later batches under it remain. For the same reason, tiered offload uploads a
+copy of the table with the segments it covers, as the at-rest design does
+with the keyring, so an offloaded segment can still be read.
 
 A reader asks for keys it has not seen with `sealed_keys`: the stream, the
 shard, the data key ids and its own recipient key id. The answer has, per
-data key, the publisher key id, the commitment and the one envelope wrapped
-to that recipient, about 1.8 KiB. A broker that leaves an envelope out only
+entry, the publisher key id, the commitment and the one envelope wrapped to
+that recipient, about 1.8 KiB. A broker that leaves an envelope out only
 stops the reader reading, which it could do anyway.
 
 ### What the broker refuses and checks
@@ -401,14 +540,15 @@ headers are.
 What the broker still validates on a sealed batch:
 
 - the sealed block and every sealed record parse, with no bytes left over;
-- every record names the block's data key id, and the batch's producer id
-  and sequence;
-- positions run from 0 to count minus 1, count matches the batch, and only
-  the last record carries a signature;
-- the data key is in the shard's table or the batch brings its envelopes,
-  and the envelopes name every recipient of the current manifest, so a
-  publisher with a stale manifest is told (`detail.reason` =
+- every record names the block's data suite and data key id, and the batch's
+  producer id and sequence;
+- positions run from 0 to count minus 1, count matches the batch, only the
+  last record carries a signature block, and that block holds `count` hashes;
+- the data key is in the shard's table for this principal or the batch brings
+  its envelopes, and the envelopes name every recipient of the current
+  manifest, so a publisher with a stale manifest is told (`detail.reason` =
   `stale_recipients`) rather than leaving a group unable to read;
+- the key table's caps;
 - the token's permission, quotas and sizes, as for any publish.
 
 It cannot check the AEAD tags or the signatures in the first cut. An honest
@@ -422,12 +562,12 @@ sequenceDiagram
     participant B as Broker
     participant R as Reader
     P->>B: first batch under a data key: envelopes + sealed, signed records
-    B->>B: check layout, recipients, producer sequence
-    B->>B: store records; add data key to the shard's key table
+    B->>B: check layout, recipients, producer sequence, caps
+    B->>B: store records, then add the data key to the key table
     B-->>P: publish_ok
     B->>R: event batch: sealed records
     R->>B: sealed_keys(data key id, own recipient id)
-    B-->>R: one envelope, publisher key id, commitment
+    B-->>R: envelope, publisher key id, commitment
     R->>R: unwrap, check commitment, verify signature, open, release in order
 ```
 
@@ -445,7 +585,7 @@ Each one either refuses at creation or says so in the docs:
 | Caches and counters | Not covered. A counter is arithmetic the broker does, so it cannot be encrypted at all. An application can seal cache values itself; a sealed cache format is not part of this design. |
 | Atomic commits and `publish_if` | Refused until they have a sealed form. |
 | Key compaction | Felix streams have none yet, and cache compaction works on cache keys. Compaction by record key would still work, since keys are plaintext or a keyed hash that is stable per key. |
-| Consumer groups | Work. Claims, acks, dead letters and redrive move records without reading payloads. Group consumers need `sealed_keys` and the client's verify path. |
+| Consumer groups | Work, with the costs in "Verifying one record at a time" and no sequence checks (see "Gaps and replays"). |
 | Producer signatures in headers | Not used. The signature lives in the sealed record instead of a `felix.sig` header. |
 
 ## SDK conformance
@@ -457,47 +597,49 @@ with shared vectors.
 The Python, Node.js and C clients wrap the Rust client and the C# client
 binds the C library, so the sealing and verifying code is written once, in
 Rust, and each binding exposes it: a way to give the publisher its key and
-the manifest key, and the reader its recipient private key and its publisher
-key resolver. Third-party clients, and a browser client later, implement the
-format from the vectors.
+the manifest key, and the reader its recipient private key, the streams it
+reads end-to-end and its publisher key resolver. Third-party clients, and a
+browser client later, implement the format from the vectors.
 
 Two kinds of test follow the layout that exists:
 
 - Byte vectors in `crates/protocol/felix-wire/tests/vectors/`, beside the
   record headers ones: `sealed_publish_first` (a batch bringing two
   envelopes), `sealed_publish` (a batch naming a known key), and the sealed
-  records inside them, with every key, nonce, random value and the expected
-  plaintext in the JSON so any language can rebuild and open them. The wrap
-  itself is already pinned by `felix-keys`' suite 1 vector, which a client
-  checks too. Negative vectors cover a flipped tag, a moved record (other
-  shard, other sequence), an altered header, a wrong commitment and a
-  signature by an unknown key; each must be refused.
+  records and signed statement inside them, with every key, nonce, random
+  value and the expected plaintext in the JSON so any language can rebuild
+  and open them. The wrap itself is already pinned by `felix-keys`' suite 1
+  vector, which a client checks too. Negative vectors cover a flipped tag, a
+  moved record (other shard, other sequence), an altered header, a wrong
+  commitment, a hash list that does not match, and a signature by an unknown
+  key; each must be refused.
 - Scenarios in `crates/testing/felix-conformance/scenarios.toml`, under a new
   "End-to-end encryption" section and run by `felix-conformance verify`:
   round trip, reader refuses an unsigned batch, reader refuses an unknown
-  publisher, broker refuses a plaintext publish, replay dropped, gap
-  reported, recipient removal (a removed group cannot open what is written
-  after), and a reader opening records under a rotated data key. The client
-  fixture gains an encrypted stream with two recipient groups.
+  publisher, reader fails closed on a plaintext stream it was told is
+  encrypted, broker refuses a plaintext publish, replay dropped, gap
+  reported, one record verified alone after a trim through its batch,
+  recipient removal (a removed group cannot open what is written after), and
+  a reader opening records under a rotated data key. The client fixture gains
+  an encrypted stream with two recipient groups.
 
 ## What the at-rest work must not close off
 
-The at-rest work is being built now. These are what this design depends on:
+The at-rest work is being built now. This design depends on it in these
+ways:
 
-- The suite code must be usable by clients. `felix-keys` is AGPL-3.0, as
-  a server crate, and `felix-client` is Apache-2.0. The wrap, the key id, the
-  wrapped-key encoding and their vectors need to sit in an Apache-2.0 crate
-  that both depend on, with custody staying in `felix-keys`. Nothing in that
-  part should assume a cluster or a keyring.
-- `context` stays a byte string the caller chooses. The suite must not add the
-  cluster id or keyring fields itself; this design binds different fields.
+- The suite code has to stay usable by clients. Where it lives is question 9.
+- `context` stays a byte string the caller chooses. The suite must not add
+  the cluster id or keyring fields itself; this design binds different
+  fields.
 - Suite ids are one registry. A suite number means the same thing in both
   designs, so suite 2 (the HPKE RFC) is available to both, and signature
   suites get their own numbers in the same place.
 - The wrapped-key encoding stays a fixed length per suite, so the sealed
   block can carry it without its own length.
-- Whole-file sealing has to take new state files. The per-shard `sealed-keys`
-  table is another file replaced whole, like `producers`.
+- Whole-file sealing has to take new state files. The per-shard
+  `sealed-keys` table is another file replaced whole, like `producers`, and
+  offload has to carry it like the keyring.
 - Nothing may assume payloads compress. At rest seals sealed payloads again;
   that costs a tag and is fine, but a later compression step would gain
   nothing on encrypted streams and should not be on by default for them.
@@ -516,7 +658,9 @@ Each needs a decision before the build starts. The recommendation is first.
    choice that pairs with the wrap's ML-KEM-1024 and P-384. The alternative,
    ML-DSA-65 with Ed25519, saves about 1.3 KiB per batch and matches the
    producer signatures design and tokens. The cost of both is to be measured
-   before deciding, as the at-rest design did for AES and ML-KEM.
+   before deciding, as the at-rest design did for AES and ML-KEM. This has to
+   be settled before the wire format is frozen, since the signature block's
+   size and the suite id are part of it.
 3. **Signing every batch.** Recommended: yes, at first. Small batches pay
    about 4.7 KiB and one hybrid signature each. Signing a hash chain every k
    batches is cheaper but makes a reader wait for the next signature before
@@ -538,17 +682,37 @@ Each needs a decision before the build starts. The recommendation is first.
    producer signatures design would provide later.
 7. **Browsers.** Recommended: not in the first cut, and refused through
    felix-gateway as above. Browsers do not offer ML-KEM or ML-DSA through
-   WebCrypto yet, so a browser client would ship them as WebAssembly, which is its own piece of
-   work.
+   WebCrypto yet, so a browser client would ship them as WebAssembly, which
+   is its own piece of work.
+8. **The manifest key's lifecycle.** Recommended: the manifest is signed with
+   the publisher signature suite and valid for 24 hours, re-signed daily by a
+   `felixctl` job that holds the manifest key, and publishers stop publishing
+   when theirs has expired. A longer validity keeps the key offline more of
+   the time but widens the window in which a fresh publisher can be handed a
+   superseded manifest that still names a removed recipient. The key rotates
+   by a handover: the old key signs a manifest naming the new key, and
+   publishers that verify it pin the new one. A leaked manifest key cannot be
+   revoked in band, since the thief can sign handovers too; recovery is to
+   configure every publisher with a new key and rotate every recipient the
+   thief could have added.
+9. **Where the shared suite code lives.** Recommended: move the wrap, the key
+   id, the wrapped-key encoding and their vectors into an Apache-2.0 crate
+   before the at-rest work makes `felix-keys` their only home. `felix-keys`
+   is AGPL-3.0, as a server crate, and `felix-client` is Apache-2.0, so the
+   client cannot depend on it. Custody stays in `felix-keys`. The primitives
+   come from `aws-lc-rs` 1.19 (`ISC AND (Apache-2.0 OR ISC)`) and
+   `aws-lc-sys` 0.47 (ISC, Apache-2.0, MIT and BSD-3-Clause parts), which
+   provide ML-KEM and ML-DSA; both are permissive and already linked by the
+   client through rustls. No separate ML-KEM or ML-DSA crate is in the tree.
 
 ## Plan
 
 Each step is a branch with its own tests.
 
 1. This design, and the decisions on the questions above.
-2. The Rust client and the broker: move the suite code into an Apache-2.0
-   crate; add the signature suite; the sealed block and sealed record codecs
-   in `felix-wire` with the byte vectors; the `end_to_end` stream setting, the
+2. The Rust client and the broker: the shared suite crate from question 9;
+   the signature suite; the sealed block and sealed record codecs in
+   `felix-wire` with the byte vectors; the `end_to_end` stream setting, the
    `sealed_streams` fleet feature and manifest handling in the control plane;
    the broker's refusals, checks, key table and `sealed_keys`; sealing,
    verification and the key resolver in the Rust client; and the conformance
