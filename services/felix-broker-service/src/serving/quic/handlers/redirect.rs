@@ -60,8 +60,13 @@ pub(crate) fn redirect_for(
         return memory_read_refusal(reads, &key);
     }
     // A member that follows its group's leader serves readers from its log.
+    // Test for #3907 only: send a stream's reader to the leader instead, when
+    // there is an address to give it.
     if ingress.is_some_and(|ingress| ingress.engine_serves_reads(&key)) {
-        return None;
+        return match to_leader_from_follower(ingress, client_endpoints, &key, peer_features) {
+            Some(answer @ Message::NotLeader { .. }) => Some(answer),
+            _ => None,
+        };
     }
     let dispatched = match ingress.map_or(
         crate::shards::routing::Dispatch::Local { generation: 0 },
