@@ -854,9 +854,8 @@ impl FrameLog {
     }
 
     /// As [`Self::append_until_sealed`], but while a seal is pending every
-    /// frame goes into the active segment, past the ceiling if need be. For
-    /// an append that waited at the ceiling as long as it may: the frames
-    /// must be readable when the append returns, and a Raft core awaits it.
+    /// frame goes into the active segment, past the ceiling if need be. A
+    /// Raft core awaits the append, so it does not wait for the seal.
     pub fn append_past_ceiling<F: WriteFrame>(&mut self, frames: &[F]) -> Result<Wrote> {
         self.write_frames(frames, Roll::PastCeiling)
     }

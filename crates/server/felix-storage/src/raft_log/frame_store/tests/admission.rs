@@ -59,7 +59,7 @@ async fn a_log_ahead_of_its_disk_spreads_the_wait_across_writes() {
                 let mut longest = Duration::ZERO;
                 for _ in 0..WRITES / 4 {
                     let asked = tokio::time::Instant::now();
-                    store.admit(WRITE).await;
+                    store.admit(WRITE, tokio::time::Instant::now(), true).await;
                     longest = longest.max(asked.elapsed());
                     let mut at = next.lock().await;
                     put(&store, *at, 1).await;
@@ -95,7 +95,9 @@ async fn a_log_its_disk_keeps_up_with_is_not_paced() {
     store.set_admission_for_tests(1.0, 1 << 30);
     put(&store, 0, 50).await;
     let asked = tokio::time::Instant::now();
-    store.admit(1 << 20).await;
+    store
+        .admit(1 << 20, tokio::time::Instant::now(), true)
+        .await;
     assert!(
         asked.elapsed() < Duration::from_millis(10),
         "paced under the bound"
@@ -104,11 +106,32 @@ async fn a_log_its_disk_keeps_up_with_is_not_paced() {
     store.set_admission_for_tests(1.0, 1);
     store.sync().await.expect("sync");
     let asked = tokio::time::Instant::now();
-    store.admit(1 << 20).await;
+    store
+        .admit(1 << 20, tokio::time::Instant::now(), true)
+        .await;
     assert!(
         asked.elapsed() < Duration::from_millis(10),
         "paced with nothing unsynced"
     );
+    store.close().await.expect("close");
+}
+
+/// **A group that is its own only voter is never paced** (#3870), however
+/// far its log is ahead of the disk: it has no heartbeats or quorum to
+/// protect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_voter_is_not_paced() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind(dir.path());
+    put(&store, 0, 50).await;
+    store.set_admission_for_tests(1.0, 1);
+    assert!(store.paced(), "the log is not behind");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.admit(1 << 20, tokio::time::Instant::now(), false),
+    )
+    .await
+    .expect("a lone voter's write was paced");
     store.close().await.expect("close");
 }
 
@@ -158,7 +181,11 @@ async fn a_skewed_rate_sample_holds_a_write_only_until_a_sync() {
     put(&store, 0, 1).await;
     let admitting = {
         let store = store.clone();
-        tokio::spawn(async move { store.admit(1 << 20).await })
+        tokio::spawn(async move {
+            store
+                .admit(1 << 20, tokio::time::Instant::now(), true)
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!admitting.is_finished(), "the write was not paced");
