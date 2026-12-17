@@ -200,6 +200,17 @@ struct Sweeper {
 /// and a dead one is replaced on the next lookup.
 static SWEEPERS: Mutex<Vec<Arc<Sweeper>>> = Mutex::new(Vec::new());
 
+/// Test for #3899 only: a third of the 250 ms interval per broker number, so
+/// three brokers on one disk never flush together.
+fn test_phase() -> Duration {
+    let digit = std::env::var("FELIX_NODE_ID")
+        .ok()
+        .and_then(|id| id.chars().last())
+        .and_then(|last| last.to_digit(10))
+        .unwrap_or(0);
+    Duration::from_millis(u64::from(digit % 3) * 83)
+}
+
 impl Sweeper {
     fn current() -> Option<Arc<Self>> {
         let handle = tokio::runtime::Handle::try_current().ok()?;
@@ -211,7 +222,7 @@ impl Sweeper {
         }
         let sweeper = Arc::new(Self {
             runtime,
-            origin: Instant::now(),
+            origin: Instant::now() - test_phase(),
             heap: Mutex::new(BinaryHeap::new()),
             seq: AtomicU64::new(0),
             wake: Notify::new(),
