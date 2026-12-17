@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797533511509,
+  "lastUpdate": 1797533933322,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87100,6 +87100,58 @@ window.BENCHMARK_DATA = {
             "range": "11635.47",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1674386.10\nmean: 1668833.72\nstdev: 11635.47\ncv: 0.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "461370c2484745ea25655d3de1f977766b6d4364",
+          "message": "ci: let a model check finish its queue without calling it stalled (#3908)\n\nThe stall check watched distinct states only. Near the end of a run the queue\ndrains and no new ones turn up, so FelixRaftReformKeptPurgeSmall was stopped\nevery night with 16M states left and the queue shrinking.\n\nSpec-Unaffected: the checker script only.",
+          "timestamp": "2026-12-17T10:46:17-08:00",
+          "tree_id": "089bfe0c1e84cc03f7a365b1e2b58ff42fc03e28",
+          "url": "https://github.com/GetFelix/felix/commit/461370c2484745ea25655d3de1f977766b6d4364"
+        },
+        "date": 1797533932160,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 565394.06,
+            "range": "43866.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 565394.06\nmean: 558670.87\nstdev: 43866.32\ncv: 7.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 565394.06,
+            "range": "43866.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 565394.06\nmean: 558670.87\nstdev: 43866.32\ncv: 7.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 131932.97,
+            "range": "725.29",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 131932.97\nmean: 132090.00\nstdev: 725.29\ncv: 0.55%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1319329.68,
+            "range": "7252.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1319329.68\nmean: 1320900.03\nstdev: 7252.93\ncv: 0.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
