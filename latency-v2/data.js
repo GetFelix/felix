@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797484477595,
+  "lastUpdate": 1797495468793,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -110220,6 +110220,72 @@ window.BENCHMARK_DATA = {
             "range": "1050.53",
             "unit": "us",
             "extra": "trials: 5\nmedian: 275.00\nmean: 736.80\nstdev: 1050.53\ncv: 142.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7198f8ad86418878cdbc2024e54f7c303c569de0",
+          "message": "test(soak): run in-memory streams as memory groups, and fail when nothing is delivered (#3893)\n\nThe harness ran in-memory streams without a memory group, so no subscriber received anything and every subscriber connection stayed open.\n\nSpec-Unaffected: test harness only.",
+          "timestamp": "2026-12-17T08:09:42Z",
+          "tree_id": "5108ed17a7a31fed92304a3dda42888bac72ecca",
+          "url": "https://github.com/GetFelix/felix/commit/7198f8ad86418878cdbc2024e54f7c303c569de0"
+        },
+        "date": 1797495435847,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 66,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 66.00\nmean: 66.40\nstdev: 1.14\ncv: 1.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 117,
+            "range": "2.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 117.00\nmean: 117.60\nstdev: 2.79\ncv: 2.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 145,
+            "range": "133.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 145.00\nmean: 204.40\nstdev: 133.39\ncv: 65.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 80.80\nstdev: 0.84\ncv: 1.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 172,
+            "range": "7.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 171.40\nstdev: 7.96\ncv: 4.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 259,
+            "range": "63.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 259.00\nmean: 282.20\nstdev: 63.15\ncv: 22.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
