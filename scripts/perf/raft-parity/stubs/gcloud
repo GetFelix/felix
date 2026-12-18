@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+echo "gcloud $*" >> "$STUB_LOG"; echo "STUB: gcloud must never be called" >&2; exit 98

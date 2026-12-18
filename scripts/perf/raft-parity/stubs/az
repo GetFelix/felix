@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Fake az: logs, checks the subscription pin, answers from a tiny state dir. Never touches a network.
+echo "az $*" >> "$STUB_LOG"
+case " $* " in *" --subscription $AZURE_SUBSCRIPTION_ID "*) ;; *) echo "STUB: az call without the subscription pin: $*" | tee -a "$STUB_LOG" >&2; exit 97 ;; esac
+st=$STUB_STATE; mkdir -p "$st"
+a="$1 $2"
+case "$a" in
+  "vm show") n=$(sed -n 's/.* -n \([^ ]*\).*/\1/p' <<<"$*"); [ -f "$st/vm-$n" ] && echo "$n" ;;
+  "vm create") [ -n "${STUB_FAIL_VM:-}" ] && case "$*" in *"-n felixperf-parity-$STUB_FAIL_VM "*) echo "STUB: capacity" >&2; exit 1 ;; esac
+    n=$(sed -n 's/.* -n \([^ ]*\).*/\1/p' <<<"$*"); touch "$st/vm-$n" ;;
+  "vm auto-shutdown") [ -z "${STUB_FAIL_SHUTDOWN:-}" ] || exit 1 ;;
+  "vm list-skus") echo Standard_Dlsv6Family ;;
+  "vm list-usage") echo '[{"name":{"value":"Standard_Dlsv6Family"},"currentValue":0,"limit":96},{"name":{"value":"cores"},"currentValue":0,"limit":200}]' ;;
+  "group exists") [ -f "$st/group" ] && echo true || echo false ;;
+  "group create") echo "$*" | sed -n 's/.*felix-perf=\([^ ]*\).*/\1/p' > "$st/group" ;;
+  "group show") cat "$st/group" ;;
+  "group delete") rm -f "$st/group" ;;
+  "group list") [ -f "$st/group" ] && echo felix-perf-parity-x || true ;;
+  "resource list") [ -n "${STUB_LEAK:-}" ] && echo /subscriptions/x/resourceGroups/g/providers/Microsoft.Compute/disks/leak || true ;;
+  "vm list-ip-addresses") echo '[{"virtualMachine":{"name":"felixperf-parity-1","network":{"publicIpAddresses":[{"ipAddress":"203.0.113.1"}],"privateIpAddresses":["10.50.1.4"]}}},{"virtualMachine":{"name":"felixperf-parity-2","network":{"publicIpAddresses":[{"ipAddress":"203.0.113.2"}],"privateIpAddresses":["10.50.1.5"]}}},{"virtualMachine":{"name":"felixperf-parity-3","network":{"publicIpAddresses":[{"ipAddress":"203.0.113.3"}],"privateIpAddresses":["10.50.1.6"]}}}]' ;;
+  *) : ;;
+esac
+exit 0
