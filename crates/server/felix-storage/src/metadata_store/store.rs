@@ -92,6 +92,8 @@ where
             retention_age: None,
             ..config
         };
+        // The snapshot is sealed under the log's keyring.
+        let keys = config.keys.clone();
         // Fails on a saved committed id whose entry is of another term.
         // The log keeps the lock: its clones outlive this store, and the
         // lock must not go while any of them can write.
@@ -104,7 +106,7 @@ where
         .map_err(io_error)?;
         let opened = async {
             let log = RaftLog::new(disk.clone(), codec)?;
-            let snapshots = SnapshotStore::open(&store_dir)?;
+            let snapshots = SnapshotStore::open_with(&store_dir, None, keys)?;
             snapshots.keep_alive(std::sync::Arc::new(member.clone()));
             log.purge_hides_past(&snapshots)?;
             // Before the log is emptied under the snapshot, which gives it

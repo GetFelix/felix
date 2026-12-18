@@ -203,8 +203,8 @@ and the file's name and the keyring id as associated data. They are written
 through `state_file::store` as today.
 
 Snapshots can be large and are streamed to peers, so `raft-snapshot` and the
-control plane's snapshot are sealed in 64 KiB chunks. Chunk *i* uses nonce
-*i*, and the associated data names the snapshot's index and generation and
+control plane's snapshot are sealed in 64 KiB chunks. Each file has a random
+salt and so its own key, chunk *i* uses nonce *i*, and the associated data names the snapshot's index and generation and
 whether the chunk is the last. A cut or reordered snapshot fails to open,
 and a reader can stream it chunk by chunk. A snapshot sent to a peer is
 opened by the sender and sealed again by the receiver as it writes `.recv`,

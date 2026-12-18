@@ -9,12 +9,15 @@
 //! the offsets it gives out.
 //!
 //! Nothing can rebuild it, so a file that does not decode fails the open.
+//! Under a keyring it is sealed whole, like `head`: the headers it keeps are
+//! a record's own.
 
 use std::io;
 use std::path::Path;
 
 use bytes::Bytes;
 
+use crate::encryption::{OpenKeyring, open_whole_file, seal_whole_file};
 use crate::log::Offset;
 use crate::state_file;
 
@@ -74,10 +77,21 @@ impl CarriedFloor {
     }
 }
 
-pub(crate) fn load(dir: &Path) -> io::Result<Option<CarriedFloor>> {
+/// The floor kept in `dir`, opened under `keys` when it was sealed. A file
+/// written in the clear, before the log had a keyring, is read as it is.
+pub(crate) fn load(dir: &Path, keys: Option<&OpenKeyring>) -> io::Result<Option<CarriedFloor>> {
     let Some(bytes) = state_file::load(dir, FILE_NAME)? else {
         return Ok(None);
     };
+    let bytes = open_whole_file(keys, FILE_NAME, bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} could not be unsealed: {err}",
+                dir.join(FILE_NAME).display()
+            ),
+        )
+    })?;
     CarriedFloor::decode(&bytes).map(Some).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -90,18 +104,24 @@ pub(crate) fn load(dir: &Path) -> io::Result<Option<CarriedFloor>> {
 }
 
 /// Store `floor` if it is above the one stored, and answer the floor the
-/// file holds afterwards. Synced before it returns.
-pub(crate) fn raise(dir: &Path, floor: CarriedFloor) -> io::Result<CarriedFloor> {
+/// file holds afterwards. Synced before it returns. Sealed under `keys` when
+/// there is a keyring.
+pub(crate) fn raise(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+    floor: CarriedFloor,
+) -> io::Result<CarriedFloor> {
     // Load then store: two raises racing could each see the old floor and
     // the lower one land last. Raises are rare, so one lock for all logs.
     static RAISING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _raising = RAISING.lock();
-    if let Some(kept) = load(dir)?
+    if let Some(kept) = load(dir, keys)?
         && kept.floor >= floor.floor
     {
         return Ok(kept);
     }
-    state_file::store(dir, FILE_NAME, &[&floor.encode()])?;
+    let bytes = seal_whole_file(keys, FILE_NAME, floor.encode())?;
+    state_file::store(dir, FILE_NAME, &[&bytes])?;
     Ok(floor)
 }
 

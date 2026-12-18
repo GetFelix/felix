@@ -15,7 +15,7 @@
 mod body_key;
 mod keyring;
 
-pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, TAG_LEN};
+pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, SnapshotKey, TAG_LEN};
 pub use keyring::{
     DataKeyId, KEYRING_FILE, Keyring, KeyringError, KeyringId, MAX_DATA_KEYS, OpenKeyring,
 };

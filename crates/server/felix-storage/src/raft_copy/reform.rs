@@ -271,7 +271,7 @@ pub(crate) fn read_copy(
         Some(through) => held::trim_floor(path, &label, index_spacing_bytes, Index::new(through))?,
         None => None,
     };
-    let floor = [crate::disk_log::carried_floor::load(path)?, recorded]
+    let floor = [crate::disk_log::carried_floor::load(path, None)?, recorded]
         .into_iter()
         .flatten()
         .max_by_key(|floor| floor.floor);

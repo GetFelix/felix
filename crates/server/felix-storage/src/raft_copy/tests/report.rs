@@ -92,7 +92,7 @@ fn snapshot_holding(dir: &Path, last: u64, index: u64, joint: &[&[u64]]) {
         meta: Bytes::from(serde_json::to_vec(&(index, joint)).expect("meta")),
         data: Bytes::new(),
     };
-    snapshot::store_in(dir, &stored).expect("snapshot");
+    snapshot::store_in(dir, None, &stored).expect("snapshot");
 }
 
 fn report(dir: &Path, epoch: u64) -> BrokerReport<u64> {
@@ -197,7 +197,7 @@ async fn a_membership_that_does_not_decode_fails_the_report() {
         meta: Bytes::from_static(b"not json"),
         data: Bytes::new(),
     };
-    snapshot::store_in(dir.path(), &stored).expect("snapshot");
+    snapshot::store_in(dir.path(), None, &stored).expect("snapshot");
     build_report(dir.path(), SPACING, &BTreeSet::new(), 0, false, &Reader).expect_err("refused");
 }
 

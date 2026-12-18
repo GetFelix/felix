@@ -91,7 +91,7 @@ fn snapshot_seeds_are_what_the_code_writes() {
     ];
     for (name, snapshot) in cases {
         let dir = tempdir().expect("dir");
-        snapshot::store_in(dir.path(), &snapshot).expect("store");
+        snapshot::store_in(dir.path(), None, &snapshot).expect("store");
         let bytes = std::fs::read(dir.path().join(snapshot::FILE_NAME)).expect("read");
         check("raft_snapshot", name, &bytes);
     }

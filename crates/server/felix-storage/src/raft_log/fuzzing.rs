@@ -138,8 +138,25 @@ pub(crate) fn snapshot(dir: &Path, bytes: &[u8]) {
             return;
         }
         // The same read the store's open starts with.
-        if let Ok(Some(found)) = snapshot::read(dir) {
+        if let Ok(Some(found)) = snapshot::read(dir, None) {
+            assert_eq!(found.meta.len() + found.data.len() + 40, bytes.len());
+        }
+        // And under a keyring no input knows: a sealed file must fail to
+        // open without a panic, and a plaintext one reads as above.
+        if let Ok(Some(found)) = snapshot::read(dir, Some(fuzz_keyring())) {
+            assert!(!bytes.starts_with(b"FXSN"));
             assert_eq!(found.meta.len() + found.data.len() + 40, bytes.len());
         }
     }
+}
+
+/// One keyring for every fuzz input, made once.
+fn fuzz_keyring() -> &'static crate::encryption::OpenKeyring {
+    static KEYS: std::sync::OnceLock<crate::encryption::OpenKeyring> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+        crate::encryption::Keyring::create(b"fuzz", tenant.public_key(), 0)
+            .expect("keyring")
+            .1
+    })
 }

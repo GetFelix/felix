@@ -386,7 +386,7 @@ async fn a_started_voter_keeps_its_copy_id_and_its_base() {
     assert_eq!(opened.rotation.map(|rotation| rotation.reason), None);
     assert_eq!(opened.copy, copy);
     assert_eq!(group_epoch(&dir).expect("epoch"), Some(1));
-    let stored = crate::raft_log::snapshot::read(&dir)
+    let stored = crate::raft_log::snapshot::read(&dir, None)
         .expect("read")
         .expect("a snapshot");
     assert_eq!(stored.data.as_ref(), b"folded");

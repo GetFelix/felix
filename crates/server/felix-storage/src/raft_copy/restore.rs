@@ -14,6 +14,7 @@ use std::path::Path;
 
 use super::{epoch_file, start};
 use crate::disk_log::dir_lock::DirLock;
+use crate::encryption::OpenKeyring;
 use crate::error::{Result, StorageError};
 use crate::log::Index;
 use crate::log::{LogConfig, Offset};
@@ -61,11 +62,11 @@ pub async fn restore_copy(
     // refused copy is left as it was found. Only offsets are compared here,
     // since after the offset-rule marker an index can be past the offset
     // its entry starts at. `cut_to` checks again against the exact index.
-    if let Some(why) = ends_past_the_point(dir, point, ends)? {
+    if let Some(why) = ends_past_the_point(dir, config.keyring(), point, ends)? {
         return Err(refuse(why));
     }
     let log = FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)?;
-    let cut = cut_to(&log, dir, point, term, refuse).await;
+    let cut = cut_to(&log, dir, config.keyring(), point, term, refuse).await;
     log.close().await?;
     cut
 }
@@ -76,6 +77,7 @@ pub async fn restore_copy(
 async fn cut_to(
     log: &FrameStore,
     dir: &Path,
+    keys: Option<&OpenKeyring>,
     point: Offset,
     term: Option<u64>,
     refuse: impl Fn(String) -> StorageError,
@@ -88,14 +90,14 @@ async fn cut_to(
         Err(_) => return at.map(drop),
         Ok(at) => *at,
     };
-    if let Some(why) = past_the_point(dir, checked, point)? {
+    if let Some(why) = past_the_point(dir, keys, checked, point)? {
         return Err(refuse(why));
     }
     let at = at?;
     match term {
         Some(term) => {
             let generation = generation_of(term).map_err(StorageError::Io)?;
-            let purged = id_below(dir, at)?;
+            let purged = id_below(dir, keys, at)?;
             log.restore_to(at, Some(generation), purged).await
         }
         None => log.restore_to(at, None, None).await,
@@ -105,9 +107,9 @@ async fn cut_to(
 /// The generation of the newest purged or snapshot id below `point`, an
 /// index, if `dir` stores one. It stands in for the entries the log no
 /// longer holds when the term check walks past the log's start.
-fn id_below(dir: &Path, point: Index) -> io::Result<Option<u64>> {
+fn id_below(dir: &Path, keys: Option<&OpenKeyring>, point: Index) -> io::Result<Option<u64>> {
     let purged = crate::raft_log::purged_point(dir)?.map(|id| (id.index, id.term));
-    let snapshot = snapshot::read(dir)?
+    let snapshot = snapshot::read(dir, keys)?
         .and_then(|stored| stored.last)
         .map(|id| (id.index, id.term));
     [purged, snapshot]
@@ -124,10 +126,11 @@ fn id_below(dir: &Path, point: Index) -> io::Result<Option<u64>> {
 /// entry the cut starts at.
 fn ends_past_the_point(
     dir: &Path,
+    keys: Option<&OpenKeyring>,
     point: Offset,
     ends: Option<SnapshotEnd>,
 ) -> io::Result<Option<String>> {
-    if let Some((id, end)) = snapshot::end_in(dir, ends)?
+    if let Some((id, end)) = snapshot::end_in(dir, keys, ends)?
         && end > point
     {
         return Ok(Some(covered(id.index)));
@@ -137,7 +140,7 @@ fn ends_past_the_point(
     {
         return Ok(Some(purged_through(index)));
     }
-    floor_past(dir, point)
+    floor_past(dir, keys, point)
 }
 
 fn covered(index: Index) -> String {
@@ -149,18 +152,23 @@ fn purged_through(index: Index) -> String {
 }
 
 /// Why retention keeps `dir` from going back to offset `point`, if it does.
-fn floor_past(dir: &Path, point: Offset) -> io::Result<Option<String>> {
-    Ok(crate::disk_log::carried_floor::load(dir)?
+fn floor_past(dir: &Path, keys: Option<&OpenKeyring>, point: Offset) -> io::Result<Option<String>> {
+    Ok(crate::disk_log::carried_floor::load(dir, keys)?
         .filter(|floor| floor.floor > point)
         .map(|floor| format!("retention trimmed it to {}, past the point", floor.floor)))
 }
 
 /// Why `dir` cannot be cut back to the entry at index `point`, which
 /// starts at offset `offset`, if it cannot.
-fn past_the_point(dir: &Path, point: Index, offset: Offset) -> io::Result<Option<String>> {
+fn past_the_point(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+    point: Index,
+    offset: Offset,
+) -> io::Result<Option<String>> {
     // A snapshot holds the state as of its index, and the entries it
     // covers may be purged, so the state at the point is gone.
-    if let Some(id) = snapshot::read(dir)?.and_then(|stored| stored.last)
+    if let Some(id) = snapshot::read(dir, keys)?.and_then(|stored| stored.last)
         && id.index >= point
     {
         return Ok(Some(covered(id.index)));
@@ -170,7 +178,7 @@ fn past_the_point(dir: &Path, point: Index, offset: Offset) -> io::Result<Option
     {
         return Ok(Some(purged_through(purged.index)));
     }
-    if let Some(why) = floor_past(dir, offset)? {
+    if let Some(why) = floor_past(dir, keys, offset)? {
         return Ok(Some(why));
     }
     if let Some(top) = epoch_file::load(dir)?.and_then(|file| file.bases.last().cloned())

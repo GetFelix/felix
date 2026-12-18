@@ -32,6 +32,7 @@ use super::wire::WireStart;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{crash_point, durable_mark};
+use crate::encryption::OpenKeyring;
 use crate::log::Index;
 use crate::log::LogConfig;
 use crate::raft_log::snapshot::{SnapshotId, StoredSnapshot};
@@ -460,7 +461,7 @@ pub(super) async fn start_with(
                         base.base_end()
                     )));
                 }
-                copy_kept(kept, dir, &step)?;
+                copy_kept(kept, dir, config.keyring(), &step)?;
                 record_last = held::read(dir, &label, index_spacing_bytes)?
                     .last_record
                     .map(|(index, _)| index.get());
@@ -521,7 +522,7 @@ pub(super) async fn start_with(
         }
     }
     if let Some(floor) = &start.floor {
-        carried_floor::raise(dir, floor.clone())?;
+        carried_floor::raise(dir, config.keyring(), floor.clone())?;
         step()?;
     }
     // After the floor is raised, so a stream snapshot carries it to a
@@ -588,6 +589,7 @@ pub(super) async fn start_with(
         let generation = crate::raft_log::generation_of(term)?;
         crate::raft_log::snapshot::store_in(
             dir,
+            config.keyring(),
             &folded.unwrap_or_else(|| StoredSnapshot {
                 last: Some(SnapshotId {
                     term,
@@ -756,10 +758,12 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
 /// empties the directory and copies again. The saved commit goes to zero
 /// first: it belongs to the log being replaced, and the kept log's claim is
 /// checked by the caller. A frame log's sparse indexes are derived, so
-/// they are not copied.
+/// they are not copied. The snapshot is read and stored again under `keys`,
+/// the shard's keyring.
 pub(super) fn copy_kept(
     kept: &Path,
     dir: &Path,
+    keys: Option<&OpenKeyring>,
     step: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     if kept == dir {
@@ -802,8 +806,8 @@ pub(super) fn copy_kept(
     step()?;
     // The fold at the gap's end starts from the kept copy's snapshot: its
     // log may be purged below it.
-    if let Some(snapshot) = crate::raft_log::snapshot::read(kept)? {
-        crate::raft_log::snapshot::store_in(dir, &snapshot)?;
+    if let Some(snapshot) = crate::raft_log::snapshot::read(kept, keys)? {
+        crate::raft_log::snapshot::store_in(dir, keys, &snapshot)?;
         step()?;
     }
     Ok(())

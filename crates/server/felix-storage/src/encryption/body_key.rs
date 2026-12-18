@@ -28,6 +28,7 @@ pub const TAG_LEN: usize = 16;
 
 const SEGMENT_LABEL: &[u8] = b"felix segment key v1";
 const FILE_LABEL: &[u8] = b"felix file key v1";
+const SNAPSHOT_LABEL: &[u8] = b"felix snapshot key v1";
 /// `"FXSF"`: the first bytes of a sealed whole file.
 const FILE_MAGIC: [u8; 4] = *b"FXSF";
 const FILE_FORMAT: u16 = 1;
@@ -133,6 +134,57 @@ impl SegmentKey {
 impl fmt::Debug for SegmentKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SegmentKey(..)")
+    }
+}
+
+/// The key one sealed snapshot file's chunks are sealed under.
+///
+/// HKDF-SHA-384 of the data key, salted with the file's random salt, over
+/// the keyring id and the data key's id. The nonce is the chunk's number,
+/// which is safe because every file has its own salt and so its own key.
+pub struct SnapshotKey {
+    key: LessSafeKey,
+}
+
+impl SnapshotKey {
+    /// The key for a snapshot file whose header names data key `key_id` and
+    /// carries `salt`. `None` when the keyring has no such key.
+    pub fn derive(keyring: &OpenKeyring, key_id: DataKeyId, salt: &SegmentSalt) -> Option<Self> {
+        let data_key = keyring.get(key_id)?;
+        let keyring_id = keyring.id();
+        let info = [SNAPSHOT_LABEL, keyring_id.as_bytes(), &key_id.to_be_bytes()];
+        Some(Self {
+            key: expand(data_key, salt.as_bytes(), &info),
+        })
+    }
+
+    /// Seal `chunk` in place as chunk number `number`, bound to `aad`.
+    /// Appends the tag.
+    pub fn seal(&self, number: u64, aad: &[u8], chunk: &mut Vec<u8>) {
+        self.key
+            .seal_in_place_append_tag(position_nonce(number), Aad::from(aad), chunk)
+            .expect("AES-GCM seals any chunk a snapshot holds");
+    }
+
+    /// Open chunk number `number` in place. Returns the plaintext, which is
+    /// `sealed` without its tag.
+    pub fn open<'a>(
+        &self,
+        number: u64,
+        aad: &[u8],
+        sealed: &'a mut [u8],
+    ) -> Result<&'a mut [u8], Corruption> {
+        let len = sealed.len();
+        self.key
+            .open_in_place(position_nonce(number), Aad::from(aad), sealed)
+            .map(|plain| &mut plain[..])
+            .map_err(|_| Corruption::new(CorruptionKind::BodyAuthentication { len }))
+    }
+}
+
+impl fmt::Debug for SnapshotKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SnapshotKey(..)")
     }
 }
 
