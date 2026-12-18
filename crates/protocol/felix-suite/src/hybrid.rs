@@ -140,6 +140,9 @@ impl std::fmt::Debug for HybridPublicKey {
 
 /// The ML-KEM decapsulation key and the P-384 scalar, in that order, cleared
 /// on drop.
+///
+/// Exists for key-custody backends, not client code.
+#[doc(hidden)]
 pub type PrivateParts = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
 
 /// A hybrid key pair: an ML-KEM-1024 decapsulation key and a P-384 private
@@ -250,7 +253,8 @@ impl HybridPrivateKey {
     }
 
     /// The private parts [`HybridPrivateKey::from_bytes`] reads, cleared on
-    /// drop, for a custody that stores the key.
+    /// drop. Exists for key-custody backends, not client code.
+    #[doc(hidden)]
     pub fn to_bytes(&self) -> Result<PrivateParts, KeyError> {
         let mlkem = self
             .mlkem
