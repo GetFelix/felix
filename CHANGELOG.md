@@ -11,6 +11,163 @@ for what the current release guarantees.
 
 ## [Unreleased]
 
+## [0.8.0-preview.4] - 2026-12-18
+
+0.8.0-preview.4 freezes storage format 9: a Raft entry is a record batch with its own
+offsets. A Raft log or producer state from an earlier preview that holds a batch piece
+is refused on open, and an earlier preview refuses a Raft copy this one has written, so
+there is no downgrade. Roll every broker to this preview before the cluster finalizes the
+new `raft_batch_entries` and `raft_cache_batch_entries` features: a build without them is
+then refused at registration. An event batch that skips offsets now carries why, which changes
+the 0.8 frame layout, so upgrade clients with the brokers. This is a preview: the 0.8.0
+release gate (#2646) has not passed, and nothing here claims the 0.8.0 performance or
+stability bounds.
+
+### Changed
+- Storage format 9 is frozen. A Raft entry is a record batch with its own base offset and count, so an entry's offsets are no longer its index, and an entry that holds no record (a leader's blank, a membership change, a trim, a group write) takes no offset past the offset-rule marker. Past the marker, a reader is told of skipped offsets only where retention removed records or a re-form lost or skipped them. A build that predates `raft_batch_entries` or `raft_cache_batch_entries` is refused at registration once the cluster finalizes them, and a Raft log from an earlier preview that holds a batch piece is refused when the open or a read reaches the piece. The docs and status tables now say so (#3359).
+- A subscriber or consumer group that passes offsets a Raft re-form lost is now told `lost_in_reform`: the broker reads where the lost range ends from the re-form's epoch record in its copy, and reports the rest of the re-form's jump as `skipped_by_reform`. A run that covers both reports `lost_in_reform`. The broker logs the first lost run it reports for each log (#3359).
+- The control plane now keeps an offset floor for a stream shard that started on Raft as well as for one that switched from the old engine, so its re-forms record where the lost range ends. This is metadata level 62. Below it such a shard keeps no floor, and a loss reads as `skipped_by_reform` (#3359).
+- A Raft stream shard's leader now writes a publish of several records as one log entry once the cluster finalizes the new `raft_batch_entries` fleet feature. The entry takes one offset per record and is committed whole or not at all, so a conditional batch is decided once and an idempotent batch is deduplicated as a unit. A batch of one record and a Kafka producer's records are still written an entry per record. Every member applies both kinds. The feature needs `raft_snapshot_offsets`, `raft_reform_offsets` and metadata level 63, and every cluster finalizes it after registration. Once it is finalized, the control plane blocks a re-form plan that cannot use offset bounds. A packed publish larger than one Raft append (32 MiB) is refused with `TooLarge` (#3359).
+- A Raft cache shard's leader now puts the cache writes that queue while it appends into one log entry, once the fleet finalizes the new `raft_cache_batch_entries` feature. It needs `raft_batch_entries`, and every cluster finalizes it after that one. Several writes can share one entry, so a write's version is the entry's first offset plus its place. Every write keeps its own answer, and a refused conditional write takes its offset like an applied one. A cache snapshot whose log holds such an entry is written as version 3, carrying the offset after its last entry, and a build that predates this refuses it (#3359).
+- A Raft leader no longer writes one entry per record ("pieces") for a conditional or idempotent batch of several records. Until the cluster finalizes `raft_batch_entries`, such a batch is refused before anything is written; a batch of one record, a Kafka producer's records and plain publishes are unaffected. A member refuses a piece entry (Raft wire tags 4 and 10) from an older leader by name, and the tags are retired (#3359).
+- A Raft log or producer state that holds a piece from an earlier 0.8 preview is refused, never repaired: a frame of retired kind 9 fails the open with `RetiredPiece`, and a producer snapshot, `producers.forgotten` file or installed stream snapshot that names a batch cut into pieces fails with an error that says so. Such a copy, or cluster, starts again on empty directories (#3359).
+- `raft-reserved` (version 2) keeps an offset bound beside the reserved index, and `raft-epoch` (version 2) can keep each re-form's first offset and the end of the offsets it lost. Version 1 files still read, as offsets bounded by their indexes. A rotation carries the higher of each number. The control plane records a re-form base's first offset and lost range end from metadata level 61; below it, and until then, `raft-epoch` stays version 1, byte for byte. Re-forms still give out the same offsets: the bounds move to offsets in a later change (#3359). `raft-reserved` is written as version 2 on every raise, open, start and rotation with no level gate, so there is no downgrade: an older 0.8 preview refuses a Raft copy on open. A copy's epochs are compared without their offsets, so a copy written before the record kept them is still brought up to it, and a lost range may not end below its base's end.
+- A Raft leader's floor report now carries the offset after its committed
+  entry, and the control plane keeps the highest one beside the shard's
+  offset floor (metadata level 60). Re-forms still start from the index
+  floor; the offset is what they will read once an entry holds a batch of
+  records (#3359).
+- A Raft copy starts a re-formed epoch at the first offset its `raft-epoch` base records, and the re-form survey reports each copy's reserved next offset. A new baseline fleet feature, `raft_reform_offsets`, finalized from metadata level 61, lets a control-plane re-form take the epoch's first offset from the offset bounds (the floor's next offset, every reservation, every earlier epoch's first offset, the carried trim floor) instead of its first index. Until it is finalized a re-form starts its offsets at its first index, as before, and the control plane refuses a base that starts them lower. An abandon records its base's first offset and lost range once every control-plane member is at level 61. A 0.8 preview broker without the feature is refused at registration, and a plan keeps the first index while any broker it asks does not report the feature, such as one that was down when the feature was finalized (#3359).
+- The re-form survey reports each Raft copy's next offset and the offset after each probed entry, so a re-form plan bounds the epoch's first offset by where each copy's offsets really end and starts the lost range at the base's next offset. A broker that leaves them out is read by index, as before. A Raft leader now caps how fast it gives out offsets when it proposes: 2^13 offsets per millisecond with a burst of up to 2^21, which the restore time line relies on. A new leader waits about half a millisecond before its first publish, and a publish larger than 4096 records waits until the cap covers it. A publish of more than 2^21 records to a Raft shard is refused with `invalid_request`, and the broker stops merging queued publishes into one proposal at that count (#3359).
+- Event batches and group records now say why offsets were skipped (#3359).
+  An event batch with `skipped_before` (flag `0x0800`) carries a `u8
+  skip_reason` after the count, part of the 0.8 layout rather than a bit of its
+  own, and a group record carries `skipped_reason` beside a non-zero
+  `skipped_before`. The reasons are `removed`, `lost_in_reform` and
+  `skipped_by_reform`. The broker reports a run over a re-form's gap as
+  `skipped_by_reform` and every other run as `removed`. The Rust client exposes
+  `Event::skip_reason` and `GroupRecord::skipped_reason`, the C API adds
+  `felix_event_skip_reason` and `FelixGroupRecord.skipped_reason`, and the
+  Python, Node and .NET bindings expose the same fields.
+  A reader accepts a reason code it does not know and reports it as
+  `unknown` (`FELIX_SKIP_UNKNOWN` in C), so a later release can add a reason
+  without ending subscriptions.
+- A broker without durable storage runs each cache as a memory group, a
+  single-voter Raft group over a log kept in memory, in place of the separate
+  in-memory cache store (#3361). Puts, reads, conditional writes and TTLs
+  answer as before. A value is now deleted when it expires rather than when it
+  is next read, and a version is the group's log index plus the time the group
+  opened. Counters stay refused and watches unadvertised on such a broker.
+- `serving::quic::serve` refuses a broker with a cache log or counters, which
+  only the Raft groups it does not start can serve; start them with
+  `node::start_standalone_engine` and call `serve_with_shutdown` (#3361). A
+  cache or counter operation that reaches a broker running no shard groups is
+  refused as fatal rather than retryable.
+- A conditional publish, commit, head trim or state read on a durable stream
+  goes only through the shard's Raft group (#3361). A broker that routing
+  names for the shard but that runs no group for it answers
+  `shard_unavailable` (not ready) and writes or reads nothing. An in-memory
+  stream takes none of these requests. The broker that serves its shard
+  refuses them with the "needs a durable stream" error. Any other broker
+  answers from routing, with `not_leader` or, while the owner is unknown or
+  unreachable, a retryable `shard_unavailable`, so a client that follows
+  redirects gets the refusal from the owner. On a standalone broker a refused trim no
+  longer opens the stream's memory group.
+- A cache watch change can now say how many offsets the watch passed over and
+  why (#3814). `cache_event` gains `skipped_before` and `skipped_reason`, using
+  the same reasons as event batches and group records. Both are sent only to a
+  client that offered `0x0800` and left out when the count is zero, so other
+  clients get the frames they always did. The Rust client exposes
+  `CacheChange::skipped_before` and `CacheChange::skip_reason`, the C API adds
+  `skipped_before` and `skipped_reason` to `FelixWatchItem`, and the Python,
+  Node and .NET bindings expose the same fields. The fields are reserved: the
+  broker never passes over a hole in a cache watch today, so the count is 0
+  and neither is sent.
+- A Raft member answers which term its shard is served in, and only after the
+  broker has brought the stream to the committed tail (#3829). The engine's
+  `WriteFence` is replaced by `TermHook` (`term_starting`, `term_ended`,
+  `handing_over`): a term is served once `term_starting` answers, and closes
+  before `term_ended` is called. `EngineHost`, `Host` and `WriteFence::quiesced`
+  are gone.
+- The control plane's metadata store is now one type, `MetadataStore`, over a write port with an in-memory and a Raft adapter. The `ControlPlaneStore`, `AuthStore` and `ControlPlaneAuthStore` traits and the `RaftStore` forwarders are gone, and a Raft member still refuses reads until it has caught up. REST responses and Raft entries are unchanged (#3831).
+- An in-memory stream's consumer groups run on the stream's memory group, the
+  same reader a durable stream's Raft group uses (#3833). Their state lives in
+  that group's memory, so a broker restart loses it along with the stream's
+  records, as a move of the shard already did.
+- A shard assignment's ten `raft_*` fields now live in one `RaftGroupRecord` that only the store's apply fills in, so placement cannot set them and a write drops the record with one assignment instead of two hand-kept lists. The JSON is unchanged, field for field (#3834).
+The cluster client sends a batch without copying its records, which it did on every send attempt (#3857).
+
+### Removed
+- The broker's move hold (#3361). A write that reaches a broker while an
+  in-memory shard is between its owner's release and its successor taking over
+  is refused as `shard_unavailable` / `moving` at once, with nothing written,
+  and the client retries; a forwarded write is no longer held at the owner
+  until its routes catch up. `FELIX_SHARD_MOVE_HOLD_MS` and
+  `FELIX_SHARD_MOVE_HOLD_MAX` have no effect, and the metrics
+  `felix_broker_shard_move_held_total`, `felix_broker_shard_move_hold_seconds`
+  and `felix_broker_shard_move_hold_refused_total` are gone. Durable shards
+  were never held: their Raft group names the leader.
+- The hybrid's consumer-group stores are gone: `GroupReader`,
+  `ConsumerGroups`, `DeadLetters` and `Broker::with_consumer_groups` (#3833).
+  `Broker::with_group_settings` carries the visibility timeout, attempt bound
+  and in-flight cap. A broker no longer opens `groups/` or `dead-letters/`
+  under its data directory, and starts on one that still has them. A backup
+  point that names `group_cursors` or `group_dead_letters` still restores; those
+  keys are ignored.
+
+### Fixed
+- On a Raft stream past the offset-rule marker, a client read that starts at the oldest
+  record is served instead of refused as trimmed. The check used the oldest entry's index
+  as an offset, so after a purge a reader starting from the earliest record was sent past
+  records the log still held (#3359).
+- A duplicate idempotent publish on a Raft stream past the marker waits for its own
+  entry to be durable. The wait took the record's offset as an index and could return
+  before that entry was synced (#3359).
+- The producer table and the cut batches a snapshot carries are counted by each entry's
+  base offset past the marker, so an append that mixes a trim with a batch, or a log
+  whose indexes run ahead of its offsets, keeps the same table live and after a
+  reopen (#3359).
+- A purge, an append past the log's end, a snapshot install or an open that has no
+  recorded end for an entry past the marker now fails with an error. These were debug
+  assertions before, and a release build numbered the entry as one past its index (#3359).
+- A reader's committed or durable bound that falls below a Raft log's oldest entry now
+  stops at the oldest offset. It used the entry's index as an offset, which past the
+  marker could let a reader past records not yet committed (#3359).
+- A duplicate publish whose batch a snapshot install reset away answers at once. The
+  durable wait looked for an entry past the log's end and failed (#3359).
+- Lease reads on a 4 to 7 core broker no longer wait seconds while hundreds of shards open at once (#3808). On such a broker stream groups run on the broker runtime, and a cache group's heartbeats waited behind them to be batched, sent and answered. The cache group's Raft heartbeats, votes, pre-votes, leadership transfers and read indexes now go to a second internal listener whose connections and handlers run on a 2-thread runtime of their own. Brokers find the listener through the new `RAFT_CONTROL_PORT` handshake bit and use it only where the dialled port is the peer's listener port. A peer without the bit sees the same handshake bytes as before. Control messages take that listener only while the broker runtime has run within the peer deadline (800 ms) and no append or other request to that peer has gone unanswered for longer than the request timeout (5 s), so a leader whose broker runtime or data path stalls still stops heartbeating and its followers elect. The data path gets the longer window because slow requests are normal under load. A peer that gets no other traffic keeps its heartbeats on the control listener. In paired lease canaries the slowest lease read under load fell from 0.85 to 2.0 s to 0.20 to 0.76 s, and the slowest cache heartbeat round from about 0.8 s to 0.026 to 0.053 s.
+- A re-form plan now decides whether to start an epoch at its offset bounds
+  from the features each broker lists in its survey answer, not from the
+  broker's node record (#3817). A broker rolled back after
+  `raft_reform_offsets` was finalized is refused at registration, which
+  left its old record and features in place, and it could still answer the
+  survey and pad its epoch by index while the others started at the
+  recorded offset. An answer without the list counts as lacking the feature.
+- `FELIX_GROUP_MAX_IN_FLIGHT` now caps a Raft shard's groups, and a capped
+  poll counts in `felix_group_polls_capped_total` (#3833).
+- On a Raft metadata group, a re-form's epoch write now goes through the
+  metadata log (#3838). The leader applied it to its own state alone, so
+  followers never saw the new epoch, a leader change lost it after the
+  broker was told it was written, and a snapshot from that leader carried
+  state the log did not have. The write is also refused (409) until every
+  member is known to be at the level it needs, and the shard's apply line
+  ends `failed`, as the docs already said.
+  An epoch write that timed out is tried again by the next request, and a
+  retry that finds the epoch written below metadata level 61 reads it as
+  written instead of failing the shard.
+- On Raft, a commit sent to a follower whose replication was idle no longer waits in a heartbeat batch. openraft sends such a commit as a stream of one append, the shape the broker took for a heartbeat, and the follower's next write waited behind it for the batch window. Right after an election this held the first write to one follower. Heartbeats now come only through openraft's heartbeat client, and only those are batched (#3849).
+- A Raft leader cut off from its majority no longer starts a placement
+  transfer. Its peers still counted as answering for a few seconds after the
+  cut, so it closed its term for a hand-over it could not flush, and the
+  claims it held were redelivered. It now asks a leadership round first and,
+  with no majority answering, holds the transfer (`why="unheard"`), for longer each
+  round while it stays cut off (#3867).
+
+### Performance
+- A single-node durable stream under heavy writes no longer stalls for up to 100 ms whenever its log rolls a segment faster than the disk can seal the last one. The log now writes on, and the leader holds new writes before they reach Raft until the seal lands, or until 2.5 s after each was queued. A group with one voter is no longer paced to its disk. `felix_storage_raft_log_ceiling_wait_seconds` is removed, since nothing waits there any more (#3870).
+- A durable stream's leader whose disk cannot keep up holds new writes for a shorter time. It now holds them once one segment is waiting to reach the disk, where it used to let nearly two build up. On a disk that takes about 265 MB/s, that had stopped writes for about 2.3 s at a time (#3887).
+- Subscribers served by a follower get records sooner. The leader held the news of a commit for 1 to 2 ms, hoping to send it with the next write, and a follower delivers nothing until it hears. It now sends it at once. With four subscribers on a follower and a batch every 1.6 ms, the median delivery falls from 2.4 to 0.9 ms, for about 14% more broker CPU (#3907).
+
 ## [0.8.0-preview.3] - 2026-12-12
 
 0.8.0-preview.3 keeps every Raft log in batch-frame segments, so it cannot read Raft
