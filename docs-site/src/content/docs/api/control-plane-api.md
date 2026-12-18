@@ -315,7 +315,9 @@ cluster's root key; the control plane holds only the root's public half
   on `tenant:{tenant_id}`. Generates a new key version and makes it current:
   `201 {"current": "<kid>", "keys": [{"kid", "sealed", "created_at_secs"}]}`.
   `404` with code `not_enabled` when no root key is configured; `409` until
-  every control-plane member is at metadata level 64.
+  every control-plane member is at metadata level 64, and `409` once the
+  tenant holds 16 key versions. `503` with code `not_ready` while the
+  metadata group has not recorded its identity.
 - `GET /v1/tenants/{tenant_id}/encryption-keys` -> requires
   `node.view:cluster:*`. The sealed keys, for brokers; `404` when the tenant
   has none.
