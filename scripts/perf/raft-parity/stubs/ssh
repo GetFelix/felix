@@ -22,7 +22,7 @@ case "$cmd" in
     case "$cmd" in
       *"--scenario queue"*) echo "LOADGEN_JSON {\"scenario\":\"queue\",\"published\":30000,\"acked\":30000,\"group_in_flight\":0,\"group_committed\":[30000],\"group_tail\":[30000],\"ack_failures\":0,\"foreign_records\":0,\"duplicate_records\":0,\"acked_throughput_msg_s\":$((base/10)),\"drain_throughput_msg_s\":1,\"poll_batch\":100,\"consumers\":1,\"shards\":1,\"polls\":300,\"redeliveries\":0,\"poll_ack_latency_us\":{\"p50\":900,\"p99\":$((9000+n))},\"poll_phase_us\":{\"p50\":300,\"p99\":900},\"ack_phase_us\":{\"p50\":300,\"p99\":900}}" ;;
       *"--scenario pubsub"*) echo "LOADGEN_JSON {\"scenario\":\"pubsub\",\"delivered_throughput_msg_s\":$((base*2)),\"publish_throughput_msg_s\":10000,\"delivery_latency_us\":{\"p50\":900,\"p99\":$((4000+n))},\"healthy_received_per_sub\":200000,\"expected_per_sub\":200000}" ;;
-      *) echo "LOADGEN_JSON {\"scenario\":\"ingest\",\"acked_throughput_msg_s\":$base,\"batch_ack_latency_us\":{\"p50\":800,\"p99\":$((3000+n))},\"forwarded_sends\":0,\"acked_sends\":5000,\"failed_sends\":0,\"failed_send_reasons\":{},\"first_failed_send_ms\":null}" ;;
+      *) echo "LOADGEN_JSON {\"scenario\":\"ingest\",\"acked_throughput_msg_s\":$base,\"batch_ack_latency_us\":{\"p50\":800,\"p99\":$((3000+n/20))},\"forwarded_sends\":0,\"acked_sends\":5000,\"failed_sends\":0,\"failed_send_reasons\":{},\"first_failed_send_ms\":null}" ;;
     esac ;;
   *"tokens/"*) echo "stub-token" ;;
   *"python3 -m http.server"*) echo 12345 ;;
