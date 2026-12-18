@@ -461,3 +461,63 @@ async fn a_restore_that_makes_a_keyring_marks_the_root() {
     assert!(keyring_id(&dir).is_some());
     assert!(crate::run_state::has_encrypted_storage(root.path()).expect("marker"));
 }
+
+/// A tenant that reads unknown once, then encrypts.
+struct FlipsAfterOneRead(Arc<HybridPrivateKey>, std::sync::atomic::AtomicBool);
+
+impl TenantKeys for FlipsAfterOneRead {
+    fn status(&self, _: &str) -> crate::encryption::TenantStatus {
+        if self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            crate::encryption::TenantStatus::Encrypts(Arc::clone(&self.0))
+        } else {
+            crate::encryption::TenantStatus::Unknown
+        }
+    }
+
+    fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn by_id(&self, _: &str, _: KeyId) -> Option<Arc<HybridPrivateKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// A tenant turning from unknown to encrypting during a restore never gets
+/// a keyring before the root's marker.
+#[tokio::test]
+async fn a_restore_reads_the_tenant_status_once() {
+    let root = Root::new();
+    let dir = root.shard_dir();
+    let key = Arc::new(HybridPrivateKey::generate().expect("key"));
+    let config = LogConfig {
+        keyrings: Some(Keyrings::new(KeyringSource::new(
+            "cluster",
+            Arc::new(FlipsAfterOneRead(key, false.into())),
+        ))),
+        tenant: Some(Arc::from("t")),
+        ..config()
+    };
+    let _ =
+        crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 0, None, config, None)
+            .await;
+    assert!(
+        keyring_id(&dir).is_none()
+            || crate::run_state::has_encrypted_storage(root.path()).expect("marker"),
+        "a keyring before the marker"
+    );
+}
+
+/// A staged segment whose header does not decode is refused, not skipped.
+#[test]
+fn adoption_refuses_a_staged_segment_with_an_undecodable_header() {
+    let config = keyed("t");
+    let dir = tempfile::tempdir().expect("dir");
+    config.keyed_in(dir.path()).expect("keyring");
+    let staging = super::super::staging::staging_dir(dir.path());
+    std::fs::create_dir_all(&staging).expect("staging");
+    std::fs::write(staging.join("0.frames"), b"garbage").expect("segment");
+    let err = super::super::start::staged_matches_keyring(dir.path()).expect_err("refused");
+    assert!(err.to_string().contains("header"), "{err}");
+    assert!(!staging.exists(), "the staging log is dropped");
+}

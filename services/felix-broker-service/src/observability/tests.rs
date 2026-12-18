@@ -394,3 +394,32 @@ fn a_failed_node_record_makes_the_broker_not_ready() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_tenant_key_status_lists_unresolved_tenants_and_reachability() {
+    let status = std::sync::Arc::new(crate::cluster::tenant_keys::Status::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, handle) =
+        spawn_axum_with_shutdown(listener, tenant_keys_router(std::sync::Arc::clone(&status)));
+    wait_for_listen(addr).await.expect("ready");
+    let client = build_test_client().expect("client");
+    let body = get_with_context(
+        &client,
+        &format!("http://{addr}/encryption/tenant-keys"),
+        "tenant keys",
+    )
+    .await
+    .expect("request")
+    .text()
+    .await
+    .expect("body");
+    assert_eq!(
+        body,
+        r#"{"unresolved_tenants":0,"control_plane_reachable":true}"#
+    );
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+}

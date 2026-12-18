@@ -404,9 +404,23 @@ impl LogConfig {
     // The provider paths call this before `DiskLog::open_shared` takes the
     // directory lock, so two processes could both make a keyring. Taking the
     // lock first needs the open paths reshaped; not done here.
-    pub(crate) fn for_shard(mut self, dir: &std::path::Path, tenant: &str) -> Result<Self> {
+    pub(crate) fn for_shard(self, dir: &std::path::Path, tenant: &str) -> Result<Self> {
+        self.for_shard_with(dir, tenant, None)
+    }
+
+    /// [`Self::for_shard`] under a `status` the caller already read, if any.
+    fn for_shard_with(
+        mut self,
+        dir: &std::path::Path,
+        tenant: &str,
+        status: Option<crate::encryption::TenantStatus>,
+    ) -> Result<Self> {
         if let Some(keyrings) = &self.keyrings {
-            self.keys = keyrings.0.open(dir, tenant).map_err(|err| match err {
+            let opened = match status {
+                Some(status) => keyrings.0.open_with(dir, tenant, || status),
+                None => keyrings.0.open(dir, tenant),
+            };
+            self.keys = opened.map_err(|err| match err {
                 crate::encryption::KeyringError::Io(err) => StorageError::from(err),
                 crate::encryption::KeyringError::Corrupt(corruption) => {
                     StorageError::Corruption(corruption)
@@ -443,14 +457,43 @@ impl LogConfig {
         }
     }
 
+    /// The tenant's status in [`Self::keyrings`], read once, for
+    /// [`Self::keyed_in_as`] and [`Self::may_seal_as`].
+    #[cfg(feature = "raft")]
+    pub(crate) fn tenant_status(&self) -> Option<crate::encryption::TenantStatus> {
+        match (&self.tenant, &self.keyrings) {
+            (Some(tenant), Some(keyrings)) => Some(keyrings.0.status(tenant)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::keyed_in`] under a `status` read by [`Self::tenant_status`].
+    #[cfg(feature = "raft")]
+    pub(crate) fn keyed_in_as(
+        &self,
+        dir: &std::path::Path,
+        status: Option<crate::encryption::TenantStatus>,
+    ) -> std::io::Result<Self> {
+        match &self.tenant {
+            Some(tenant) => self
+                .clone()
+                .for_shard_with(dir, tenant, status)
+                .map_err(std::io::Error::other),
+            None => Ok(self.clone()),
+        }
+    }
+
     /// Whether a Raft copy opened under this configuration may write a
     /// sealed segment: its tenant has a key in [`Self::keyrings`].
     #[cfg(feature = "raft")]
     pub(crate) fn may_seal(&self) -> bool {
-        match (&self.tenant, &self.keyrings) {
-            (Some(tenant), Some(keyrings)) => keyrings.0.encrypts(tenant),
-            _ => false,
-        }
+        Self::may_seal_as(self.tenant_status().as_ref())
+    }
+
+    /// Whether `status` is a tenant with a key.
+    #[cfg(feature = "raft")]
+    pub(crate) fn may_seal_as(status: Option<&crate::encryption::TenantStatus>) -> bool {
+        matches!(status, Some(crate::encryption::TenantStatus::Encrypts(_)))
     }
 }
 
