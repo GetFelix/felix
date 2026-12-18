@@ -68,6 +68,14 @@ const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total
 /// Tenants a shard open was refused for while their status was unknown.
 const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
 
+/// When each tenant that failed to resolve may be asked about again.
+#[derive(Default)]
+struct Backoff {
+    at: HashMap<String, Instant>,
+    /// The store's deletion count the entries were made under.
+    generation: u64,
+}
+
 /// How long a tenant whose keys would not resolve waits before it is asked
 /// about again.
 const TENANT_RETRY: Duration = Duration::from_secs(30);
@@ -211,6 +219,9 @@ pub(crate) struct TenantKeyStore {
     /// control plane has said these have a key, so a per-tenant answer of
     /// "none" that was in flight meanwhile is stale.
     listed: RwLock<HashSet<String>>,
+    /// Counts tenant deletions. A per-tenant answer is taken only if none
+    /// happened since the ask: see [`Self::mark_plaintext`].
+    forgotten: std::sync::atomic::AtomicU64,
     status: Arc<Status>,
     wake: Notify,
 }
@@ -237,6 +248,7 @@ impl TenantKeyStore {
             plaintext: RwLock::new(HashSet::new()),
             unresolved: Mutex::new(HashSet::new()),
             listed: RwLock::new(HashSet::new()),
+            forgotten: std::sync::atomic::AtomicU64::new(0),
             status,
             wake: Notify::new(),
         }
@@ -254,12 +266,14 @@ impl TenantKeyStore {
     /// Record that the control plane says `tenant` has no key. Refused for a
     /// tenant a snapshot listed, held or not: that answer is newer than a
     /// per-tenant "none" that was in flight, and a key that failed to open
-    /// is not plaintext.
-    fn mark_plaintext(&self, tenant: &str) {
+    /// is not plaintext. Refused too when a tenant was deleted since
+    /// `asked_at` (a [`Self::generation`] read before the ask): the tenant
+    /// may have been made again with a key, and the answer is about the old one.
+    fn mark_plaintext(&self, tenant: &str, asked_at: u64) {
         // The plaintext lock first, as `apply` takes it: the check and the
         // insert see one snapshot.
         let mut plaintext = self.plaintext.write();
-        if self.listed.read().contains(tenant) {
+        if self.listed.read().contains(tenant) || self.generation() != asked_at {
             return;
         }
         plaintext.insert(tenant.to_owned());
@@ -268,11 +282,18 @@ impl TenantKeyStore {
         self.status.resolved([&tenant.to_owned()]);
     }
 
+    /// How many tenant deletions the store has seen.
+    fn generation(&self) -> u64 {
+        self.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Clear what the store has learned about `tenant`'s status: that a
     /// snapshot listed it, that it was asked about, that it is pending. Its
     /// held keys stay.
     fn forget_tenant(&self, tenant: &str) {
         let mut plaintext = self.plaintext.write();
+        self.forgotten
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.listed.write().remove(tenant);
         // Plaintext too: a tenant made again under the id is asked about anew.
         plaintext.remove(tenant);
@@ -586,7 +607,7 @@ pub(crate) async fn follow(
     let mut last: Option<Snapshot> = read(&source.root).ok().flatten();
     let mut last_warned: Option<Instant> = None;
     let mut last_dropped: Vec<String> = Vec::new();
-    let mut retry_at: HashMap<String, Instant> = HashMap::new();
+    let mut retry_at = Backoff::default();
     let mut last_refresh: Option<Instant> = None;
     loop {
         let woken = tokio::select! {
@@ -646,19 +667,25 @@ async fn resolve_unresolved(
     store: &Arc<TenantKeyStore>,
     source: &Source,
     last: &mut Option<Snapshot>,
-    retry_at: &mut HashMap<String, Instant>,
+    retry_at: &mut Backoff,
 ) -> (usize, Result<()>) {
     let now = Instant::now();
-    retry_at.retain(|_, at| *at > now);
+    // A deleted tenant made again must not wait out its old failures.
+    if retry_at.generation != store.generation() {
+        retry_at.generation = store.generation();
+        retry_at.at.clear();
+    }
+    retry_at.at.retain(|_, at| *at > now);
     let asked: Vec<String> = store
         .unresolved
         .lock()
         .drain()
-        .filter(|tenant| !retry_at.contains_key(tenant))
+        .filter(|tenant| !retry_at.at.contains_key(tenant))
         .collect();
     let count = asked.len();
     let mut failed = Vec::new();
     for tenant in asked {
+        let asked_at = store.generation();
         match fetch_tenant(source, &tenant).await {
             Ok(Some(keys)) => {
                 let fresh = Snapshot {
@@ -668,7 +695,7 @@ async fn resolve_unresolved(
                     Ok(Ok(())) => {}
                     Ok(Err(errors)) => {
                         failed.extend(errors);
-                        retry_at.insert(tenant, Instant::now() + TENANT_RETRY);
+                        retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
                         continue;
                     }
                     Err(err) => {
@@ -685,10 +712,10 @@ async fn resolve_unresolved(
                 }
                 *last = Some(kept.clone());
             }
-            Ok(None) => store.mark_plaintext(&tenant),
+            Ok(None) => store.mark_plaintext(&tenant, asked_at),
             Err(err) => {
                 failed.push(err.context(format!("tenant {tenant}")));
-                retry_at.insert(tenant, Instant::now() + TENANT_RETRY);
+                retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
             }
         }
     }
