@@ -70,9 +70,9 @@ back. So a clustered broker first gives its shards away, the same way
    (`POST /v1/nodes/{id}/drain`, with its own credential). Placement stops
    giving it shards and moves each one it leads to a broker that is staying.
 2. It keeps accepting and serving while they move. Each move is planned:
-   publishes during the switch-over are held and forwarded, and subscriptions
-   are told `shard_moved` and resume on the new owner at the offset they had
-   reached. Rarely, a publish already in flight at the moment leadership
+   publishes during the switch-over are refused as retryable and nothing of
+   them is written, so clients send them again. Subscriptions are told
+   `shard_moved` and resume on the new owner at the offset they had reached. Rarely, a publish already in flight at the moment leadership
    moves gets an outcome-unknown error (`leadership_lost`) instead of an ack:
    it may or may not have been written, so treat it like any other unknown
    outcome. A publish is never acknowledged unless it was committed.
@@ -89,9 +89,9 @@ sequenceDiagram
     O->>B: SIGTERM
     Note over B: readiness off, still accepting and serving
     B->>CP: drain this broker
-    loop each shard it leads, paced by the move limits
-        CP->>D: stage, fence, cut over
-        B-->>D: held publishes forwarded, subscribers resume there
+    loop each shard it leads
+        CP->>D: hand leadership over
+        B-->>D: subscribers resume there
     end
     Note over B: leads nothing, or the timeout passed
     B->>B: close listener, drain connections
@@ -105,25 +105,16 @@ answer within 5 s. A second SIGTERM stops the wait. A shard still led here when
 the wait ends fails over, exactly as it did without a handoff. `0` turns the
 handoff off.
 
-For that failover to happen, the stopping broker has to leave each shard it
-still leads on a follower in full. The control plane promotes only a follower
-the leader last reported as holding every record it had, so a leader that stops
-shipping with a record none of its followers has leaves a shard nobody can
-take over until that broker returns. Once its client connections have drained,
-the broker therefore stops taking forwarded writes from its peers, keeps
-shipping until every shard it leads has a follower level with it (for at most
-half of what is left of the drain deadline), and only then stops replicating
-and closes its peer connections. If a shard's followers stay out of reach, it
-logs `stopping while a shard led here is on no follower in full` at WARN.
+A shard still led here when the wait ends fails over by election: its Raft group
+picks a new leader among the other copies. A record a majority holds is not
+lost, so nothing acknowledged goes missing, but the shard refuses writes until
+the election finishes.
 
-Moves run under the same limits as any other
-(see [Tuning](/deployment/scaling/#tuning)). A move whose
-destination is already a caught-up follower copies nothing, only fences and
-cuts over, so replicated shards go quickly. Watch
+A leadership hand-over copies nothing, so replicated shards go quickly. Watch
 `felix_broker_shutdown_handoff_duration_ms` and size the timeout from it. A
-drain's leaderships are moved
-before its follower copies are replaced, so those copies do not hold the slots
-the leaders need. A shard with no follower has its whole log copied first.
+drain's leaderships are moved before its follower copies are replaced, so those
+copies do not hold the slots the leaders need. A shard with no follower has its
+whole log copied first.
 Raise the timeout if brokers lead large unreplicated shards, or accept that
 those are unavailable until the broker is back: a durable shard with no
 follower is never handed to a broker that does not hold its log.
