@@ -244,6 +244,10 @@ The backends, in the order they ship:
   TLS rule.
 - **PKCS#11**, later, for HSMs.
 
+An unwrapped tenant key is held in memory for as long as the node serves
+the tenant, and data keys for as long as the shard is open. Unwrapping
+happens at open, not per read.
+
 ### Sealing a tenant key
 
 A custody backend wraps 32-byte keys, and a tenant key's private half is
@@ -255,10 +259,6 @@ the seal bind the public key's id and the cluster and tenant, so a sealed
 key moved to another tenant, or paired with another public half, does not
 open. A root rotation rewraps only the key-encryption key. The encoding is
 in `crates/server/felix-keys/src/tenant.rs`.
-
-An unwrapped tenant key is held in memory for as long as the node serves
-the tenant, and data keys for as long as the shard is open. Unwrapping
-happens at open, not per read.
 
 ## Rotation and re-encryption
 
