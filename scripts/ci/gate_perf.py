@@ -30,6 +30,9 @@ bound. Otherwise the cell is undecided; the caller adds rounds (6, 12, 24). A
 cell undecided at 24 rounds fails as not measured. A missing or partial round
 fails.
 
+p99 of rf3-1k is reported and never gates; rf3-1k-paced, the same load at a fixed
+rate, judges it. That verdict is void when the baseline cannot hold the rate.
+
 --single-node-allowance applies the 0.8.0 single-node allowance
 (docs/release-gate.md, "Single node in 0.8.0"): in release mode the RF 1 cells
 are judged against SINGLE_NODE_THROUGHPUT and SINGLE_NODE_P99 instead of 0.97
@@ -170,6 +173,18 @@ def cell_metrics(cell, mode, allowance=False):
 # consumer-group load.
 INFORMATIONAL_CELLS = frozenset({"queue-p1"})
 
+# (cell, metric) pairs shown but never gating in release mode. rf3-1k sends as fast
+# as it is acked, so on a fast disk its p99 is the disk's queue: the side that
+# reaches the disk's limit looks worse than the one that stops short (#3899).
+# rf3-1k-paced judges that p99 at one offered rate.
+INFORMATIONAL_METRICS = frozenset({("rf3-1k", "p99_us")})
+
+# A paced cell whose baseline gets less than this share of the offered rate
+# measured a saturated runner: its p99 is void unless it failed outright.
+HELD_RATE = 0.97
+# The cells whose rows must say what rate was offered.
+RATED_CELLS = frozenset({"rf3-1k-paced"})
+
 
 def verdict_row(cell, key, bound, higher_is_better, margin):
     return {"cell": cell, "metric": key, "bound": bound, "higher_is_better": higher_is_better,
@@ -216,8 +231,24 @@ def judge_paired(cell, sides, key, rule, planned, require_aa):
         elif require_aa:
             status, v["reason"] = "void", "no complete A/A pair"
     v["status"] = status
+    # Undecided too, so a saturated runner does not climb the ladder to a fail.
+    if status in ("pass", "undecided") and key == "p99_us" and cell in RATED_CELLS:
+        share = share_of_rate(sides.get("baseline", []), common)
+        if share is None:
+            status = v["status"] = "void"
+            v["reason"] = "a baseline round does not say what rate was offered"
+        elif share < HELD_RATE:
+            status = v["status"] = "void"
+            v["reason"] = f"baseline held {share:.2f} of the offered rate: runner too slow for this cell"
     v["ok"] = status == "pass"
     return v
+
+
+def share_of_rate(rows, rounds):
+    """The median share of the offered rate these rounds got, or None if one lacks it."""
+    shares = [r["msg_s"] / r["target_msg_s"] for r in rows
+              if r.get("round") in rounds and r.get("target_msg_s") and r.get("msg_s") is not None]
+    return statistics.median(shares) if shares and len(shares) == len(rounds) else None
 
 
 def judge_engine(cell, sides, key, min_rounds):
@@ -256,6 +287,8 @@ def judge(cells, mode="release", expected=(), rounds=None, min_rounds=1, require
             paired_rule = mode == "release" or cell.startswith(("failover", "move"))
             if paired_rule:
                 v = judge_paired(cell, sides, key, rule, planned, require_aa)
+                if mode == "release" and (cell, key) in INFORMATIONAL_METRICS:
+                    v["informational"] = True
             else:
                 v = judge_engine(cell, sides, key, min_rounds)
             v["allowance"] = allowed
