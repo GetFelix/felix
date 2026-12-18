@@ -29,6 +29,11 @@ pub(super) async fn all(
         .collect()
 }
 
+/// Most key versions a tenant may hold. Each is a multi-KB sealed blob kept
+/// in every replica's state and in every snapshot, and nothing removes one
+/// yet. Checked in apply so every replica refuses at the same entry.
+pub(crate) const MAX_KEYS_PER_TENANT: usize = 16;
+
 /// Add `key` and make it current. The tenant must exist, so a key added
 /// as the tenant is deleted cannot outlive it; the tenants lock is taken
 /// first, as a delete takes it.
@@ -45,6 +50,11 @@ pub(super) async fn add(
     let keys = all.entry(tenant_id.to_string()).or_default();
     if keys.keys.iter().any(|existing| existing.kid == key.kid) {
         return Err(StoreError::Conflict("kid already in use".into()));
+    }
+    if keys.keys.len() >= MAX_KEYS_PER_TENANT {
+        return Err(StoreError::Conflict(format!(
+            "tenant already holds the maximum of {MAX_KEYS_PER_TENANT} encryption keys"
+        )));
     }
     keys.current = key.kid.clone();
     keys.keys.push(key);

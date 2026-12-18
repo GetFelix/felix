@@ -36,6 +36,8 @@ mod caches;
 mod change_log;
 mod delete_fences;
 mod encryption_keys;
+#[cfg(test)]
+pub(crate) use encryption_keys::MAX_KEYS_PER_TENANT;
 mod export;
 mod namespaces;
 mod nodes;
