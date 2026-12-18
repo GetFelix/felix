@@ -1053,7 +1053,7 @@ per group member, from 100 to 5,000 members.
 | 5,000 (idle only) | 982 MB | 85.6% |
 
 With one broker killed under load at 4,000 members, the survivors peaked at
-993 MB. Not measured yet: per-group memory with traffic, file descriptors,
+970 MB. Not measured yet: per-group memory with traffic, file descriptors,
 disk before data, ack latency with load spread over every group, and leader
 recovery time. They are tracked in #3924.
 
