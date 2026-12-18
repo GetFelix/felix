@@ -27,7 +27,7 @@
 //! cluster member waits for its fleet to finalize `encrypted_storage`, since
 //! a build that predates it takes a sealed segment for damage. A keyring
 //! already on disk opens either way.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
-use felix_storage::encryption::TenantKeys;
+use felix_storage::encryption::{TenantKeys, TenantStatus};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -88,6 +88,9 @@ pub(crate) struct TenantKeyStore {
     held: RwLock<HashMap<String, Held>>,
     /// Whether a new keyring may be made now. Unset, none is.
     seals: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// Tenants the control plane lists with a key that has not opened here,
+    /// and that have no current key held from before. Taken after `held`.
+    unopened: RwLock<HashSet<String>>,
 }
 
 impl TenantKeyStore {
@@ -99,6 +102,7 @@ impl TenantKeyStore {
             cluster: cluster.into(),
             held: RwLock::new(HashMap::new()),
             seals: OnceLock::new(),
+            unopened: RwLock::new(HashSet::new()),
         }
     }
 
@@ -116,7 +120,9 @@ impl TenantKeyStore {
     /// Each tenant is taken whole or not at all: when one of its keys does
     /// not open, that tenant keeps what it had and the error is returned
     /// with the others. A tenant the snapshot does not list keeps its keys
-    /// but has none current, so it makes no new keyrings.
+    /// but has none current, so it makes no new keyrings. A listed tenant
+    /// left with no current key is unknown: its shards without a keyring do
+    /// not open, rather than write plaintext for a tenant that encrypts.
     pub(crate) fn apply(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
         let mut errors = Vec::new();
         let mut opened = HashMap::new();
@@ -139,6 +145,13 @@ impl TenantKeyStore {
         }
         for (tenant, next) in opened {
             held.insert(tenant, next);
+        }
+        let mut unopened = self.unopened.write();
+        unopened.clear();
+        for tenant in snapshot.tenants.keys() {
+            if held.get(tenant).is_none_or(|entry| entry.current.is_none()) {
+                unopened.insert(tenant.clone());
+            }
         }
         if errors.is_empty() {
             Ok(())
@@ -196,6 +209,26 @@ impl TenantKeys for TenantKeyStore {
         let held = self.held.read();
         let entry = held.get(tenant)?;
         entry.keys.get(&entry.current?).cloned()
+    }
+
+    fn status(&self, tenant: &str) -> TenantStatus {
+        // Until the fleet seals, no new keyring is made, so a shard without
+        // one opens plaintext whatever this node holds.
+        if !self.seals.get().is_some_and(|may| may()) {
+            return TenantStatus::Plaintext;
+        }
+        let held = self.held.read();
+        if let Some(key) = held
+            .get(tenant)
+            .and_then(|entry| entry.keys.get(&entry.current?))
+        {
+            return TenantStatus::Encrypts(Arc::clone(key));
+        }
+        if self.unopened.read().contains(tenant) {
+            TenantStatus::Unknown
+        } else {
+            TenantStatus::Plaintext
+        }
     }
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
