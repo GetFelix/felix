@@ -140,6 +140,8 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
     let (other_cluster, _) = sealed(&root, "group-b", "t1");
     let store = store(root);
 
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    store.mark_plaintext("t1");
     assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
     store
         .apply(&snapshot(vec![(
@@ -151,7 +153,7 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
         matches!(store.status("t1"), TenantStatus::Unknown),
         "a tenant that encrypts but whose key is not held must not read as plaintext"
     );
-    assert!(matches!(store.status("t2"), TenantStatus::Plaintext));
+    assert!(matches!(store.status("t2"), TenantStatus::Unknown));
 
     store
         .apply(&snapshot(vec![("t1", tenant(&[&good], &good))]))
@@ -174,8 +176,8 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
 
     store.apply(&snapshot(vec![])).unwrap();
     assert!(
-        matches!(store.status("t1"), TenantStatus::Plaintext),
-        "a tenant no longer listed makes no new keyrings"
+        matches!(store.status("t1"), TenantStatus::Encrypts(_)),
+        "a tenant left out of an answer keeps encrypting"
     );
 }
 
