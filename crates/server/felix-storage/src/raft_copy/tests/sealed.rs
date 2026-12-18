@@ -521,3 +521,27 @@ fn adoption_refuses_a_staged_segment_with_an_undecodable_header() {
     assert!(err.to_string().contains("header"), "{err}");
     assert!(!staging.exists(), "the staging log is dropped");
 }
+
+/// A tenant turning from unknown to encrypting while a copy opens gets no
+/// keyring before the root's marker.
+#[tokio::test]
+async fn an_open_reads_the_tenant_status_once() {
+    let root = Root::new();
+    let dir = root.shard_dir();
+    let key = Arc::new(HybridPrivateKey::generate().expect("key"));
+    let config = LogConfig {
+        keyrings: Some(Keyrings::new(KeyringSource::new(
+            "cluster",
+            Arc::new(FlipsAfterOneRead(key, false.into())),
+        ))),
+        tenant: Some(Arc::from("t")),
+        ..config()
+    };
+    let copies = root.open();
+    let _ = copies.open_copy(SHARD, &dir, "t/ns/orders/0", config).await;
+    assert!(
+        keyring_id(&dir).is_none()
+            || crate::run_state::has_encrypted_storage(root.path()).expect("marker"),
+        "a keyring before the marker"
+    );
+}

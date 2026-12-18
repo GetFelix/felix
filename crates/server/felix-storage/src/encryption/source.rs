@@ -18,6 +18,7 @@ use super::SegmentKeys;
 use super::keyring::{Keyring, KeyringError};
 
 /// What a node knows about whether a tenant's data is encrypted.
+#[derive(Clone)]
 pub enum TenantStatus {
     /// The tenant encrypts, and this is the key a new keyring is wrapped to.
     Encrypts(Arc<HybridPrivateKey>),
@@ -154,6 +155,21 @@ impl KeyringSource {
         Ok(Some(SegmentKeys::new(open)))
     }
 
+    /// A source that answers `tenant`'s status as it is now for as long as it
+    /// lives, so one decision (a marker, then the keyring) is made on one
+    /// read.
+    pub(crate) fn pinned(&self, tenant: &str) -> Self {
+        Self {
+            cluster: self.cluster.clone(),
+            tenants: Arc::new(PinnedTenant {
+                inner: Arc::clone(&self.tenants),
+                tenant: tenant.to_owned(),
+                status: self.tenants.status(tenant),
+            }),
+            now_ms: self.now_ms,
+        }
+    }
+
     /// What the node knows about `tenant` now.
     pub(crate) fn status(&self, tenant: &str) -> TenantStatus {
         self.tenants.status(tenant)
@@ -163,6 +179,31 @@ impl KeyringSource {
     /// sealed. `false` for an unknown tenant: [`Self::open`] refuses those.
     pub fn encrypts(&self, tenant: &str) -> bool {
         matches!(self.tenants.status(tenant), TenantStatus::Encrypts(_))
+    }
+}
+
+/// [`KeyringSource::pinned`]'s tenant keys.
+struct PinnedTenant {
+    inner: Arc<dyn TenantKeys>,
+    tenant: String,
+    status: TenantStatus,
+}
+
+impl TenantKeys for PinnedTenant {
+    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
+        self.inner.current(tenant)
+    }
+
+    fn status(&self, tenant: &str) -> TenantStatus {
+        if tenant == self.tenant {
+            self.status.clone()
+        } else {
+            self.inner.status(tenant)
+        }
+    }
+
+    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+        self.inner.by_id(tenant, id)
     }
 }
 

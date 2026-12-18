@@ -614,3 +614,94 @@ fn refused_tenants_are_counted_until_the_control_plane_answers_for_them() {
         handle.render()
     );
 }
+
+#[tokio::test]
+async fn one_tenant_that_will_not_resolve_does_not_stop_another_tenants_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (first, _) = sealed(&root, CLUSTER, "t2");
+    let (second, second_id) = sealed(&root, CLUSTER, "t2");
+    let (broken, _) = sealed(&other_root, CLUSTER, "bad");
+    let store = Arc::new(store(root));
+    store
+        .apply(&snapshot(vec![("t2", tenant(&[&first], &first))]))
+        .unwrap();
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+        ("t2", tenant(&[&first, &second], &second)),
+        ("bad", tenant(&[&broken], &broken)),
+    ]))));
+    let (base_url, _stop) = serve(body).await;
+    let shutdown = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_millis(20),
+        shutdown.clone(),
+    ));
+    // Shards of the broken tenant keep opening, and keep asking.
+    let asking = Arc::clone(&store);
+    let asker = tokio::spawn(async move {
+        loop {
+            asking.status("bad");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store
+        .current("t2")
+        .is_none_or(|key| key.public_key().id() != second_id)
+    {
+        assert!(Instant::now() < deadline, "t2's rotation was never taken");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    asker.abort();
+    shutdown.cancel();
+    follower.await.unwrap();
+}
+
+#[test]
+fn a_deleted_tenant_made_again_starts_unknown_and_can_be_plaintext() {
+    let root = LocalCustody::generate().unwrap();
+    let (other_cluster, _) = sealed(&root, "group-b", "t1");
+    let store = Arc::new(store(root));
+    let status = store.status_handle();
+    status.attach(&store);
+    store.status("t1");
+    store
+        .apply(&snapshot(vec![(
+            "t1",
+            tenant(&[&other_cluster], &other_cluster),
+        )]))
+        .unwrap_err();
+    store.status("t1");
+    assert_eq!(status.report().unresolved_tenants, 1);
+    store.mark_plaintext("t1");
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+
+    status.tenant_deleted("t1");
+    assert_eq!(status.report().unresolved_tenants, 0, "pending cleared");
+    store.mark_plaintext("t1");
+    assert!(
+        matches!(store.status("t1"), TenantStatus::Plaintext),
+        "a tenant made again as plaintext is plaintext"
+    );
+}
+
+#[tokio::test]
+async fn removing_a_tenant_from_the_broker_clears_what_the_store_learned() {
+    let root = LocalCustody::generate().unwrap();
+    let store = Arc::new(store(root));
+    let status = store.status_handle();
+    status.attach(&store);
+    let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into());
+    broker.on_tenant_removed({
+        let status = Arc::clone(&status);
+        move |tenant| status.tenant_deleted(tenant)
+    });
+    broker.register_tenant("t1").await.unwrap();
+    store.status("t1");
+    assert_eq!(status.report().unresolved_tenants, 1);
+    broker.remove_tenant("t1").await.unwrap();
+    assert_eq!(status.report().unresolved_tenants, 0);
+}

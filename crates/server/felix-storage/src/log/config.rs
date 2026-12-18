@@ -457,6 +457,18 @@ impl LogConfig {
         }
     }
 
+    /// This configuration with its tenant's status read once now and kept: the
+    /// marker and the keyring an operation makes then agree. Taken at the
+    /// start of each operation, since the status can change between two.
+    #[cfg(feature = "raft")]
+    pub(crate) fn pinned(&self) -> Self {
+        let mut config = self.clone();
+        if let (Some(tenant), Some(keyrings)) = (&self.tenant, &self.keyrings) {
+            config.keyrings = Some(crate::encryption::Keyrings::new(keyrings.0.pinned(tenant)));
+        }
+        config
+    }
+
     /// The tenant's status in [`Self::keyrings`], read once, for
     /// [`Self::keyed_in_as`] and [`Self::may_seal_as`].
     #[cfg(feature = "raft")]
