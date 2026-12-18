@@ -288,6 +288,17 @@ broker has not heard of is refused as unavailable until the control plane
 answers for it. A
 shard is sealed from the first segment it creates after its tenant has a
 key, so one opened before that stays in the clear until it opens again.
+After a restart with the control plane unreachable, the copy lists only
+tenants that have keys, so a tenant not known to encrypt reads as unknown and
+its shards are refused until the control plane has answered once: the broker
+fails closed and never opens one in the clear. The broker warns once per tenant
+per outage (reason `control plane unreachable` or `tenant not yet resolved`),
+and the metrics listener's `GET /encryption/tenant-keys` reports
+`unresolved_tenants` and `control_plane_reachable`, with the gauge
+`felix_tenant_keys_unresolved_tenants`. A stream whose tenant is unresolved is
+skipped by the catalog sync and applied once the tenant resolves, so it does
+not hold up other tenants' streams or readiness.
+
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,
 "`keyring`: a shard's wrapped data keys"). The code is in

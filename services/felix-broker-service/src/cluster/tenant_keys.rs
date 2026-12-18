@@ -36,6 +36,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -58,6 +59,9 @@ const REFRESH_ERRORS_TOTAL: &str = "felix_tenant_keys_refresh_errors_total";
 
 /// Held tenants an answer from the control plane left out.
 const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total";
+
+/// Tenants a shard open was refused for while their status was unknown.
+const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
 
 /// How often a refresh that keeps failing is warned about again.
 const WARN_EVERY: Duration = Duration::from_secs(60);
@@ -91,6 +95,82 @@ struct Held {
     keys: HashMap<KeyId, Arc<HybridPrivateKey>>,
 }
 
+/// What an operator can read of the store: the tenants whose shards are being
+/// refused for want of an answer, and whether the control plane answered the
+/// last time it was asked. Shared with the status listener.
+#[derive(Default)]
+pub(crate) struct Status {
+    /// Tenants a shard open was refused for while unknown, until resolved.
+    pending: Mutex<HashSet<String>>,
+    /// Those already logged since the control plane last became unreachable.
+    warned: Mutex<HashSet<String>>,
+    unreachable: AtomicBool,
+}
+
+/// [`Status`] as the status listener answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct StatusReport {
+    pub(crate) unresolved_tenants: usize,
+    pub(crate) control_plane_reachable: bool,
+}
+
+impl Status {
+    pub(crate) fn report(&self) -> StatusReport {
+        StatusReport {
+            unresolved_tenants: self.pending.lock().len(),
+            control_plane_reachable: !self.unreachable.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether the last ask of the control plane was answered.
+    fn reached(&self, reached: bool) {
+        let was_unreachable = self.unreachable.swap(!reached, Ordering::Relaxed);
+        if !reached && !was_unreachable {
+            // A new outage: say again which tenants it is refusing.
+            self.warned.lock().clear();
+        }
+    }
+
+    /// A shard of `tenant` was refused because its status is unknown. Logged
+    /// once per tenant per outage; no key material is involved.
+    fn refused(&self, tenant: &str) {
+        let mut pending = self.pending.lock();
+        let new = pending.insert(tenant.to_owned());
+        let count = pending.len();
+        drop(pending);
+        if new {
+            metrics::gauge!(UNRESOLVED_TENANTS).set(count as f64);
+        }
+        if self.warned.lock().insert(tenant.to_owned()) {
+            let reason = if self.unreachable.load(Ordering::Relaxed) {
+                "control plane unreachable"
+            } else {
+                "tenant not yet resolved"
+            };
+            tracing::warn!(
+                tenant,
+                reason,
+                "refusing to open shards of a tenant not known to encrypt or not; they open \
+                 once the control plane has answered for it"
+            );
+        }
+    }
+
+    /// `tenants` are known now: encrypting, or plaintext.
+    fn resolved<'a>(&self, tenants: impl IntoIterator<Item = &'a String>) {
+        let mut pending = self.pending.lock();
+        let mut warned = self.warned.lock();
+        let mut changed = false;
+        for tenant in tenants {
+            changed |= pending.remove(tenant);
+            warned.remove(tenant);
+        }
+        if changed {
+            metrics::gauge!(UNRESOLVED_TENANTS).set(pending.len() as f64);
+        }
+    }
+}
+
 /// The opened tenant keys, under one root key and cluster.
 pub(crate) struct TenantKeyStore {
     root: Arc<dyn KeyCustody>,
@@ -100,30 +180,61 @@ pub(crate) struct TenantKeyStore {
     plaintext: RwLock<HashSet<String>>,
     /// Tenants asked about while unknown, for the refresher to resolve.
     unresolved: Mutex<HashSet<String>>,
+    /// Tenants any snapshot listed, whether or not their keys opened. The
+    /// control plane has said these have a key, so a per-tenant answer of
+    /// "none" that was in flight meanwhile is stale.
+    listed: RwLock<HashSet<String>>,
+    status: Arc<Status>,
     wake: Notify,
 }
 
 impl TenantKeyStore {
     /// An empty store whose keys are opened with `root`, for `cluster` (the
     /// metadata group's id, empty when the control plane has none).
+    #[cfg(test)]
     pub(crate) fn new(root: Arc<dyn KeyCustody>, cluster: impl Into<String>) -> Self {
+        Self::with_status(root, cluster, Arc::default())
+    }
+
+    /// [`Self::new`], reporting into `status`.
+    pub(crate) fn with_status(
+        root: Arc<dyn KeyCustody>,
+        cluster: impl Into<String>,
+        status: Arc<Status>,
+    ) -> Self {
         Self {
             root,
             cluster: cluster.into(),
             held: RwLock::new(HashMap::new()),
             plaintext: RwLock::new(HashSet::new()),
             unresolved: Mutex::new(HashSet::new()),
+            listed: RwLock::new(HashSet::new()),
+            status,
             wake: Notify::new(),
         }
     }
 
-    /// Record that the control plane says `tenant` has no key.
+    /// Record that the control plane says `tenant` has no key. Refused for a
+    /// tenant a snapshot listed, held or not: that answer is newer than a
+    /// per-tenant "none" that was in flight, and a key that failed to open
+    /// is not plaintext.
     fn mark_plaintext(&self, tenant: &str) {
-        if self.held.read().contains_key(tenant) {
+        // The plaintext lock first, as `apply` takes it: the check and the
+        // insert see one snapshot.
+        let mut plaintext = self.plaintext.write();
+        if self.listed.read().contains(tenant) {
             return;
         }
-        self.plaintext.write().insert(tenant.to_owned());
+        plaintext.insert(tenant.to_owned());
+        drop(plaintext);
         self.unresolved.lock().remove(tenant);
+        self.status.resolved([&tenant.to_owned()]);
+    }
+
+    /// The status the store reports into.
+    #[cfg(test)]
+    pub(crate) fn status_handle(&self) -> Arc<Status> {
+        Arc::clone(&self.status)
     }
 
     /// Take `snapshot` as what the control plane says now.
@@ -151,10 +262,20 @@ impl TenantKeyStore {
         let mut unresolved = self.unresolved.lock();
         // Listed means the control plane says it has a key, whether or not
         // that key opened here.
+        let mut listed = self.listed.write();
         for tenant in snapshot.tenants.keys() {
             plaintext.remove(tenant);
             unresolved.remove(tenant);
+            listed.insert(tenant.clone());
         }
+        drop(listed);
+        // A listed tenant whose key did not open stays unknown, so it is
+        // still refused; only a tenant that opened is resolved.
+        self.status.resolved(
+            opened
+                .keys()
+                .filter(|tenant| snapshot.tenants.contains_key(*tenant)),
+        );
         for (tenant, next) in opened {
             held.insert(tenant, next);
         }
@@ -225,6 +346,7 @@ impl TenantKeys for TenantKeyStore {
             return TenantStatus::Plaintext;
         }
         self.unresolved.lock().insert(tenant.to_owned());
+        self.status.refused(tenant);
         self.wake.notify_one();
         TenantStatus::Unknown
     }
@@ -334,6 +456,7 @@ pub(crate) async fn load(store: &TenantKeyStore, source: &Source) -> Result<()> 
     let snapshot = loop {
         match fetch(&source.client, &source.base_url, source.credential.as_ref()).await {
             Ok(fresh) => {
+                store.status.reached(true);
                 let snapshot = match &copy {
                     Some(copy) => {
                         let (merged, dropped) = keep_dropped(copy, &fresh);
@@ -349,6 +472,7 @@ pub(crate) async fn load(store: &TenantKeyStore, source: &Source) -> Result<()> 
             }
             Err(err) => match &copy {
                 Some(copy) => {
+                    store.status.reached(false);
                     tracing::warn!(
                         error = format!("{err:#}"),
                         "cannot read tenant encryption keys from the control plane; \
@@ -394,6 +518,7 @@ pub(crate) async fn follow(
             Ok(()) => refresh(&store, &source, &mut last, &mut last_dropped).await,
             Err(err) => Err(err),
         };
+        store.status.reached(result.is_ok());
         match result {
             Ok(()) => {
                 if last_warned.take().is_some() {

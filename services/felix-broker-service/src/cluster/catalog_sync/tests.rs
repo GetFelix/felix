@@ -7,6 +7,7 @@ mod fetch;
 mod group;
 mod incarnation;
 mod mounts;
+mod parked;
 mod pass;
 mod provisional;
 mod replay;

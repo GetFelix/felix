@@ -25,10 +25,16 @@ async fn without_a_root_key_or_durable_storage_there_are_no_keyrings() {
         ..BrokerConfig::default()
     };
     assert!(
-        keyrings(&config, Some(dir.path()), &None, &shutdown)
-            .await
-            .unwrap()
-            .is_none()
+        keyrings(
+            &config,
+            Some(dir.path()),
+            &None,
+            &shutdown,
+            &Default::default()
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
 
     let config = BrokerConfig {
@@ -36,7 +42,7 @@ async fn without_a_root_key_or_durable_storage_there_are_no_keyrings() {
         ..config
     };
     assert!(
-        keyrings(&config, None, &None, &shutdown)
+        keyrings(&config, None, &None, &shutdown, &Default::default())
             .await
             .unwrap()
             .is_none(),
@@ -53,9 +59,15 @@ async fn a_root_key_that_does_not_load_stops_the_start() {
         encryption_root_key_file: Some(dir.path().join("missing.key")),
         ..BrokerConfig::default()
     };
-    let err = keyrings(&config, Some(dir.path()), &None, &shutdown)
-        .await
-        .unwrap_err();
+    let err = keyrings(
+        &config,
+        Some(dir.path()),
+        &None,
+        &shutdown,
+        &Default::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         format!("{err:#}").contains("load the encryption root key"),
         "{err:#}"
@@ -103,10 +115,16 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
         controlplane_sync_interval_ms: 60_000,
         ..BrokerConfig::default()
     };
-    let keyrings = keyrings(&config, Some(dir.path()), &None, &shutdown)
-        .await
-        .unwrap()
-        .expect("keyrings");
+    let keyrings = keyrings(
+        &config,
+        Some(dir.path()),
+        &None,
+        &shutdown,
+        &Default::default(),
+    )
+    .await
+    .unwrap()
+    .expect("keyrings");
     shutdown.cancel();
     assert!(keyrings.0.encrypts("t1"));
     assert!(!keyrings.0.encrypts("t2"));

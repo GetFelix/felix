@@ -25,6 +25,7 @@ pub(super) async fn keyrings(
     durable_root: Option<&Path>,
     credential: &Option<NodeCredential>,
     shutdown: &CancellationToken,
+    status: &Arc<tenant_keys::Status>,
 ) -> Result<Option<Keyrings>> {
     let Some(path) = &config.encryption_root_key_file else {
         return Ok(None);
@@ -46,7 +47,11 @@ pub(super) async fn keyrings(
             .with_context(|| format!("load the encryption root key {}", path.display()))?,
     );
     let cluster = cluster(root)?;
-    let store = Arc::new(TenantKeyStore::new(custody, cluster.clone()));
+    let store = Arc::new(TenantKeyStore::with_status(
+        custody,
+        cluster.clone(),
+        Arc::clone(status),
+    ));
     let source = || -> Result<Source> {
         Ok(Source {
             client: crate::cluster::controlplane_client::build()?,
