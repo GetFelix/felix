@@ -34,6 +34,8 @@ pub trait StagingStore: RaftStore {
 
     /// Open the Raft log in `dir`.
     fn open_staging(dir: &Path, label: String, config: &Self::Config) -> crate::Result<Self>;
+    /// The keyring `config` seals the log under, `None` for the clear.
+    fn sealed_under(config: &Self::Config) -> Option<crate::encryption::KeyringId>;
     /// Sync what was written and close.
     fn close_staging(&self) -> impl Future<Output = crate::Result<()>> + Send;
 }
@@ -43,6 +45,10 @@ impl StagingStore for FrameStore {
 
     fn open_staging(dir: &Path, label: String, config: &FrameStoreConfig) -> crate::Result<Self> {
         FrameStore::open(dir, &label, config.clone())
+    }
+
+    fn sealed_under(config: &FrameStoreConfig) -> Option<crate::encryption::KeyringId> {
+        config.frames.keys.as_ref().map(|keys| keys.0.id())
     }
 
     fn close_staging(&self) -> impl Future<Output = crate::Result<()>> + Send {
@@ -69,6 +75,18 @@ impl<S: StagingStore> Staging<S> {
         at: CarriedEnd,
         config: &S::Config,
     ) -> io::Result<Self> {
+        // Adoption renames these segments into the copy, which reads them
+        // under its own keyring: a base sealed under another, or in the
+        // clear, must never be staged.
+        let wanted = crate::encryption::Keyring::load(copy)
+            .map_err(io::Error::other)?
+            .map(|keyring| keyring.id());
+        if S::sealed_under(config) != wanted {
+            return Err(invalid(format!(
+                "{}: the staging log is not sealed under the copy's keyring",
+                copy.display()
+            )));
+        }
         discard(copy)?;
         let dir = copy.join(STAGING_DIR);
         crate::fs::create_dir_all(&dir)?;
