@@ -116,6 +116,7 @@ async fn fixture() -> (AppState, Arc<MetadataStore>) {
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
     (state, store)
 }

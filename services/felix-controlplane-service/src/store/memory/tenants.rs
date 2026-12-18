@@ -47,6 +47,7 @@ pub(super) async fn delete_tenant(
     // cannot slip its change in ahead of this delete's.
     store.idp_issuers.write().await.remove(tenant_id);
     store.tenant_signing_keys.write().await.remove(tenant_id);
+    store.tenant_encryption_keys.write().await.remove(tenant_id);
     store.rbac_policies.write().await.remove(tenant_id);
     store.rbac_groupings.write().await.remove(tenant_id);
     store.auth_bootstrapped.write().await.remove(tenant_id);

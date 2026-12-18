@@ -257,6 +257,17 @@ key moved to another tenant, or paired with another public half, does not
 open. A root rotation rewraps only the key-encryption key. The encoding is
 in `crates/server/felix-keys/src/tenant.rs`.
 
+A tenant has no key until `POST /v1/tenants/{t}/encryption-keys` makes one
+(metadata level 64), and a tenant with none is stored in the clear, so that
+call is what turns encryption on. The control plane generates the pair,
+seals it under the root's public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`)
+and stores the sealed form; each later call adds a version and makes it
+current. The cluster in the context is the metadata group's id, empty for
+the in-memory store: the id brokers already check at start
+(`controlplane_group`). Brokers read every tenant's sealed keys at once
+with `GET /v1/encryption-keys` (one tenant's with
+`GET /v1/tenants/{t}/encryption-keys`); both need `node.view`.
+
 An unwrapped tenant key is held in memory for as long as the node serves
 the tenant, and data keys for as long as the shard is open. Unwrapping
 happens at open, not per read.

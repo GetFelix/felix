@@ -357,6 +357,21 @@ fn signing_keys() -> TenantSigningKeys {
     }
 }
 
+fn encryption_keys() -> crate::model::TenantEncryptionKeys {
+    crate::model::TenantEncryptionKeys {
+        current: s("k"),
+        keys: vec![encryption_key()],
+    }
+}
+
+fn encryption_key() -> crate::model::TenantEncryptionKey {
+    crate::model::TenantEncryptionKey {
+        kid: s("k"),
+        sealed: s("b"),
+        created_at_secs: 1,
+    }
+}
+
 fn refresh_token() -> RefreshToken {
     RefreshToken {
         token_id: s("i"),
@@ -534,6 +549,7 @@ fn exported() -> ExportedState {
                 until: 1,
             }],
         },
+        tenant_encryption_keys: vec![(s("t"), encryption_keys())],
         stream_tombstones: vec![crate::model::StreamTombstone {
             tenant_id: s("t"),
             namespace: s("n"),
@@ -953,6 +969,10 @@ fn commands() -> Vec<MetaCommand> {
             until: 1,
             now_secs: 1,
         },
+        MetaCommand::AddTenantEncryptionKey {
+            tenant_id: s("t"),
+            key: encryption_key(),
+        },
     ]
 }
 
@@ -1025,6 +1045,7 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::ChangeAuthAndRevoke { .. } => "change_auth_and_revoke",
         MetaCommand::RotateRefreshToken { .. } => "rotate_refresh_token",
         MetaCommand::ClaimJti { .. } => "claim_jti",
+        MetaCommand::AddTenantEncryptionKey { .. } => "add_tenant_encryption_key",
     }
 }
 

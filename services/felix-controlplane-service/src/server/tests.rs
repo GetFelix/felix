@@ -35,6 +35,7 @@ fn config() -> ControlPlaneConfig {
         shutdown_predrain_ms: 0,
         readiness_timeout_ms: DEFAULT_READINESS_TIMEOUT_MS,
         readiness_cache_ttl_ms: DEFAULT_READINESS_CACHE_TTL_MS,
+        encryption_root_public_key_file: None,
     }
 }
 
@@ -51,6 +52,49 @@ async fn build_state_memory_backend() {
         .expect("state");
     assert_eq!(state.region.region_id, "local");
     assert!(!state.features.durable_storage);
+}
+
+/// The public half of the root key loads into a custody that seals but
+/// cannot open; a file that does not load stops startup rather than leaving
+/// encryption silently off.
+#[tokio::test]
+async fn build_state_loads_the_encryption_root_public_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("root.pub");
+    let root = felix_keys::LocalCustody::generate().expect("root");
+    root.save_public(&path).expect("save");
+    let (state, _raft) = build_state(
+        ControlPlaneConfig {
+            encryption_root_public_key_file: Some(path),
+            ..config()
+        },
+        Readiness::ready(),
+        &Default::default(),
+    )
+    .await
+    .expect("state");
+    let loaded = state.encryption_root.expect("a root");
+    use felix_keys::KeyCustody as _;
+    assert_eq!(loaded.root_id(), root.root_id());
+
+    let missing = dir.path().join("missing.pub");
+    let err = match build_state(
+        ControlPlaneConfig {
+            encryption_root_public_key_file: Some(missing),
+            ..config()
+        },
+        Readiness::ready(),
+        &Default::default(),
+    )
+    .await
+    {
+        Ok(_) => panic!("started without its root key"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("encryption root public key"),
+        "{err:#}"
+    );
 }
 
 #[tokio::test]

@@ -960,6 +960,7 @@ dependencies = [
  "ed25519-dalek",
  "felix-authz",
  "felix-common",
+ "felix-keys",
  "felix-router",
  "felix-storage",
  "futures-util",
@@ -1020,6 +1021,7 @@ dependencies = [
 name = "felix-keys"
 version = "0.9.0-preview.0"
 dependencies = [
+ "aws-lc-rs",
  "crc32fast",
  "felix-suite",
  "zeroize",

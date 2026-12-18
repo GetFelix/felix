@@ -43,6 +43,16 @@ pub(super) async fn build_state(
         .as_ref()
         .map_or_else(|| "local".to_string(), |raft| raft.node_id.to_string());
 
+    let encryption_root = config
+        .encryption_root_public_key_file
+        .as_deref()
+        .map(|path| {
+            felix_keys::LocalCustody::load_public(path)
+                .map(|custody| Arc::new(custody) as Arc<dyn felix_keys::KeyCustody>)
+                .with_context(|| format!("load the encryption root public key {}", path.display()))
+        })
+        .transpose()?;
+
     let readiness = Arc::new(crate::api::readiness::Readiness::with_lifecycle(
         // The same flag the metrics endpoint reads, so a drain is visible on
         // both ports at once.
@@ -84,6 +94,7 @@ pub(super) async fn build_state(
                 api_shutdown.child_token(),
             )),
             audit: crate::audit::AuditSink::new(member),
+            encryption_root,
         },
         raft,
     ))

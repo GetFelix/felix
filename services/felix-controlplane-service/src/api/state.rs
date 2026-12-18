@@ -36,4 +36,8 @@ pub struct AppState {
     pub new_cluster: Arc<crate::cluster::fleet::NewClusterFinalize>,
     /// Where this member's audit records go.
     pub audit: crate::audit::AuditSink,
+    /// The public half of the encryption root key, which tenant keys are
+    /// sealed under. The control plane never holds the private half. `None`
+    /// turns tenant encryption keys off.
+    pub encryption_root: Option<Arc<dyn felix_keys::KeyCustody>>,
 }

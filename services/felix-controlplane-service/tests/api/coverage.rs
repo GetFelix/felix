@@ -65,6 +65,7 @@ async fn harness() -> Harness {
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
     Harness {
         app: build_router(state).into_service(),

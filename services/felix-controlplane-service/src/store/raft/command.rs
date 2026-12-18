@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 63;
+pub const METADATA_VERSION: u16 = 64;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -706,6 +706,13 @@ pub enum MetaCommand {
         /// clock is off can refuse a valid token but never let a replay in.
         now_secs: i64,
     },
+    /// Add a version of a tenant's encryption key and make it current.
+    /// Level 64. The key is generated and sealed by the proposer, like a
+    /// signing key, so every member stores the same sealed bytes.
+    AddTenantEncryptionKey {
+        tenant_id: String,
+        key: crate::model::TenantEncryptionKey,
+    },
 }
 
 impl MetaCommand {
@@ -872,6 +879,9 @@ impl MetaCommand {
             // A member before level 58 would refuse the entry and keep no
             // record of the `jti`, so a replay sent to it would be accepted.
             Self::ClaimJti { .. } => 58,
+            // A member before level 64 would refuse the entry and keep no
+            // key where the others hold one.
+            Self::AddTenantEncryptionKey { .. } => super::TENANT_ENCRYPTION_KEYS_LEVEL,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }
@@ -1018,6 +1028,9 @@ pub enum MetaResponse {
     /// What `ClaimJti` decided, carried back from the apply.
     JtiClaim {
         claim: crate::auth::jti::JtiClaim,
+    },
+    EncryptionKeys {
+        keys: crate::model::TenantEncryptionKeys,
     },
     /// The leader's delete fences, for `LeaderRequest::DeleteFences`. Never
     /// the answer to a command.

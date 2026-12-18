@@ -136,6 +136,11 @@ impl ControlPlaneConfig {
             shutdown_predrain_ms,
             readiness_timeout_ms,
             readiness_cache_ttl_ms,
+            encryption_root_public_key_file: std::env::var_os(
+                "FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE",
+            )
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from),
         };
         config.validate()?;
         Ok(config)

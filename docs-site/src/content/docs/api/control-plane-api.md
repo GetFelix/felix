@@ -304,6 +304,26 @@ Both require `tenant.manage` on `tenant:{tenant_id}`.
 
 The waits between the steps are in the auth design doc's rotation section.
 
+### Admin API: Tenant encryption keys
+
+A tenant's data is stored in the clear until it has an encryption key. Each
+key is a post-quantum hybrid key pair whose private half is sealed under the
+cluster's root key; the control plane holds only the root's public half
+(`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`) and stores only the sealed form.
+
+- `POST /v1/tenants/{tenant_id}/encryption-keys` -> requires `tenant.manage`
+  on `tenant:{tenant_id}`. Generates a new key version and makes it current:
+  `201 {"current": "<kid>", "keys": [{"kid", "sealed", "created_at_secs"}]}`.
+  `404` with code `not_enabled` when no root key is configured; `409` until
+  every control-plane member is at metadata level 64.
+- `GET /v1/tenants/{tenant_id}/encryption-keys` -> requires
+  `node.view:cluster:*`. The sealed keys, for brokers; `404` when the tenant
+  has none.
+- `GET /v1/encryption-keys` -> requires `node.view:cluster:*`. Every
+  tenant's sealed keys in one read, `{"tenants": {"<tenant_id>": {...}}}`;
+  a tenant with none is absent. A broker reads this at start and on each
+  refresh.
+
 Every admin endpoint needs a token minted with `"audience": "felix-controlplane"`.
 
 The server enforces scope. Callers can only change rules and assignments

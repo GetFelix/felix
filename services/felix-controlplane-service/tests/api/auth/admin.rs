@@ -44,10 +44,22 @@ fn build_state(store: Arc<MetadataStore>) -> AppState {
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     }
 }
 
 pub(super) async fn setup() -> (
+    axum::routing::RouterIntoService<Body, ()>,
+    Arc<MetadataStore>,
+    TenantSigningKeys,
+) {
+    setup_with_root(None).await
+}
+
+/// [`setup`], with the public half of an encryption root key configured.
+pub(super) async fn setup_with_root(
+    encryption_root: Option<Arc<dyn felix_keys::KeyCustody>>,
+) -> (
     axum::routing::RouterIntoService<Body, ()>,
     Arc<MetadataStore>,
     TenantSigningKeys,
@@ -59,7 +71,9 @@ pub(super) async fn setup() -> (
         ),
     }));
     let operator = seed_credentials(store.as_ref()).await.operator();
-    let app = build_router(build_state(store.clone())).into_service();
+    let mut state = build_state(store.clone());
+    state.encryption_root = encryption_root;
+    let app = build_router(state).into_service();
 
     let create_tenant = json_request_as(
         "POST",

@@ -5,6 +5,7 @@ pub mod admin;
 pub(crate) mod bearer;
 pub mod cert_binding;
 pub mod delegate;
+pub mod encryption_keys;
 pub mod exchange;
 pub mod felix_token;
 pub mod idp_registry;

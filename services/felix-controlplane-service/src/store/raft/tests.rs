@@ -158,6 +158,45 @@ async fn satisfies_the_signing_key_contract() {
     crate::store::contract::signing_keys::run_signing_key_contract(store).await;
 }
 
+#[tokio::test]
+async fn satisfies_the_encryption_key_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = single_node_store(dir.path()).await;
+    crate::store::contract::encryption_keys::run_encryption_key_contract(&store).await;
+}
+
+/// A member below level 64 would drop the command, and its copy of the
+/// store would have no keys for a tenant every other member encrypts.
+#[tokio::test]
+async fn an_encryption_key_waits_for_every_member() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _version) = store_with_member_at(dir.path(), 63).await;
+    store
+        .create_tenant(crate::model::Tenant {
+            tenant_id: "enc".to_string(),
+            display_name: "Enc".to_string(),
+        })
+        .await
+        .expect("tenant");
+    let applied = || store.member().handle.status().last_applied_index;
+    let before = applied();
+    let refused = store
+        .add_tenant_encryption_key(
+            "enc",
+            crate::model::TenantEncryptionKey {
+                kid: "k".to_string(),
+                sealed: "s".to_string(),
+                created_at_secs: 1,
+            },
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 64")),
+        "{refused:?}"
+    );
+    assert_eq!(applied(), before, "the refused key reached the log");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn satisfies_the_incarnation_contract() {
     let dir = tempfile::tempdir().expect("tempdir");

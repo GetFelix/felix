@@ -1113,6 +1113,10 @@
      "path": "crates/server/felix-common"
     },
     {
+     "name": "felix-keys",
+     "path": "crates/server/felix-keys"
+    },
+    {
      "name": "felix-router",
      "path": "crates/server/felix-router"
     },

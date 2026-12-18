@@ -100,6 +100,13 @@ async fn satisfies_the_signing_key_contract() {
 
 /// The same suite Raft runs.
 #[tokio::test]
+async fn satisfies_the_encryption_key_contract() {
+    let store = store_with_limits(100, 1000);
+    crate::store::contract::encryption_keys::run_encryption_key_contract(&store).await;
+}
+
+/// The same suite Raft runs.
+#[tokio::test]
 async fn satisfies_the_rbac_contract() {
     let store = std::sync::Arc::new(store_with_limits(100, 1000));
     crate::store::contract::rbac::run_rbac_contract(store).await;

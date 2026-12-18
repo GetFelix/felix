@@ -35,6 +35,7 @@ pub(crate) use auth::install_signing_keys_if_absent;
 mod caches;
 mod change_log;
 mod delete_fences;
+mod encryption_keys;
 mod export;
 mod namespaces;
 mod nodes;
@@ -147,6 +148,8 @@ pub struct InMemoryStore {
     idp_issuers: Arc<RwLock<HashMap<String, Vec<IdpIssuerConfig>>>>,
     /// Per-tenant signing keys for Felix tokens.
     tenant_signing_keys: Arc<RwLock<HashMap<String, TenantSigningKeys>>>,
+    /// Per-tenant encryption keys for storage at rest, sealed.
+    tenant_encryption_keys: Arc<RwLock<HashMap<String, crate::model::TenantEncryptionKeys>>>,
     /// Per-tenant RBAC policy rules.
     rbac_policies: Arc<RwLock<HashMap<String, Vec<PolicyRule>>>>,
     /// Per-tenant RBAC group bindings.
@@ -577,6 +580,7 @@ impl InMemoryStore {
             cache_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
             idp_issuers: Arc::new(RwLock::new(HashMap::default())),
             tenant_signing_keys: Arc::new(RwLock::new(HashMap::default())),
+            tenant_encryption_keys: Arc::new(RwLock::new(HashMap::default())),
             rbac_policies: Arc::new(RwLock::new(HashMap::default())),
             rbac_groupings: Arc::new(RwLock::new(HashMap::default())),
             auth_bootstrapped: Arc::new(RwLock::new(HashMap::default())),
@@ -1329,6 +1333,27 @@ impl InMemoryStore {
         tenant_id: &str,
     ) -> StoreResult<TenantSigningKeys> {
         auth::get_tenant_signing_keys(self, tenant_id).await
+    }
+
+    pub(crate) async fn get_tenant_encryption_keys(
+        &self,
+        tenant_id: &str,
+    ) -> StoreResult<crate::model::TenantEncryptionKeys> {
+        encryption_keys::get(self, tenant_id).await
+    }
+
+    pub(crate) async fn all_tenant_encryption_keys(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys> {
+        encryption_keys::all(self).await
+    }
+
+    pub(crate) async fn apply_add_tenant_encryption_key(
+        &self,
+        tenant_id: &str,
+        key: crate::model::TenantEncryptionKey,
+    ) -> StoreResult<crate::model::TenantEncryptionKeys> {
+        encryption_keys::add(self, tenant_id, key).await
     }
 
     pub(crate) async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {

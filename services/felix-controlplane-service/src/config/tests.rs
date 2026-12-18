@@ -407,6 +407,7 @@ fn from_env_respects_env_vars() {
         env::set_var("FELIX_CONTROLPLANE_METRICS_BIND", "127.0.0.1:9090");
         env::set_var("FELIX_REGION_ID", "us-west-2");
         env::set_var("FELIX_CONTROLPLANE_CHANGES_LIMIT", "5000");
+        env::set_var("FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE", "/keys/root.pub");
         env::set_var(
             "FELIX_CONTROLPLANE_OIDC_ALLOWED_ALGORITHMS",
             "ES256,RS256,PS256,RS256",
@@ -418,6 +419,10 @@ fn from_env_respects_env_vars() {
     assert_eq!(config.metrics_bind.to_string(), "127.0.0.1:9090");
     assert_eq!(config.region_id, "us-west-2");
     assert_eq!(config.changes_limit, 5000);
+    assert_eq!(
+        config.encryption_root_public_key_file.as_deref(),
+        Some(std::path::Path::new("/keys/root.pub"))
+    );
     assert_eq!(
         config.oidc_allowed_algorithms,
         vec![Algorithm::ES256, Algorithm::RS256, Algorithm::PS256]
@@ -685,6 +690,7 @@ metrics_bind: "127.0.0.1:7070"
 region_id: "eu-central-1"
 changes_limit: 2000
 oidc_allowed_algorithms: ["ES256", "RS384", "PS512"]
+encryption_root_public_key_file: "/etc/felix/root.pub"
 storage:
   backend: "memory"
 "#,
@@ -699,6 +705,10 @@ storage:
     assert_eq!(config.metrics_bind.to_string(), "127.0.0.1:7070");
     assert_eq!(config.region_id, "eu-central-1");
     assert_eq!(config.changes_limit, 2000);
+    assert_eq!(
+        config.encryption_root_public_key_file.as_deref(),
+        Some(std::path::Path::new("/etc/felix/root.pub"))
+    );
     assert_eq!(
         config.oidc_allowed_algorithms,
         vec![Algorithm::ES256, Algorithm::RS384, Algorithm::PS512]

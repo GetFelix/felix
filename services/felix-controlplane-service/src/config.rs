@@ -104,6 +104,9 @@ pub struct ControlPlaneConfig {
     /// Bounds probe cost at one query per window however many probers there
     /// are, and bounds how long recovery takes to become visible.
     pub readiness_cache_ttl_ms: u64,
+    /// The encryption root key's public half (`FLKP`), which tenant keys are
+    /// sealed under. Unset turns tenant encryption keys off.
+    pub encryption_root_public_key_file: Option<std::path::PathBuf>,
 }
 
 impl ControlPlaneConfig {

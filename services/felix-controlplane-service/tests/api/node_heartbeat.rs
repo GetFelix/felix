@@ -102,6 +102,7 @@ async fn app_with(store: Arc<MetadataStore>) -> axum::routing::RouterIntoService
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
     build_router(state).into_service()
 }
