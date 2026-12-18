@@ -46,15 +46,18 @@ case "$PARITY_PROVIDER" in
     host_info() { echo "RUNNING $(_az_var IP "$1") $(_az_var SIZE "$1")"; }
     host_build() {
       local top=$1; shift
-      local lane dest
+      local lane dest ref=HEAD
       lane=$(basename "$top")
+      # HOST_BUILD_REF=refs/tags/<tag> builds that tag from $top's repository instead, in
+      # /mnt/build/parity-baseline-<tag>, so no second worktree is needed.
+      if [ -n "${HOST_BUILD_REF:-}" ]; then ref=$HOST_BUILD_REF; lane=parity-baseline-${ref#refs/tags/}; fi
       [[ "$lane" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "!! unsafe tree name $lane" >&2; return 1; }
       dest=/mnt/build/$lane
       # The tree at HEAD, so what is built is exactly the revision build.sh records.
-      [ -z "$(git -C "$top" status --porcelain --untracked-files=no)" ] \
+      [ "$ref" != HEAD ] || [ -z "$(git -C "$top" status --porcelain --untracked-files=no)" ] \
         || { echo "!! $top has uncommitted changes; commit them so the build matches the recorded revision" >&2; return 1; }
       host_raw 3 "set -e; mkdir -p $dest; find $dest -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +"
-      git -C "$top" archive HEAD | host_raw 3 "tar -x -C $dest"
+      git -C "$top" archive "$ref" | host_raw 3 "tar -x -C $dest"
       host_raw 3 "set -e; . \$HOME/.cargo/env; cd $dest; $(printf '%q ' "$@")"
     }
     PARITY_ENV=azure-parity
