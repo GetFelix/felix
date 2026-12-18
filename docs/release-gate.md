@@ -248,6 +248,16 @@ Otherwise the cell is undecided and rounds are added: 6, then 12, then 24.
 A cell still undecided at 24 rounds fails as not measured, and is rerun on
 a dedicated runner. So every cell is decided within 24 rounds.
 
+**The dedicated runner.** `scripts/perf/gate-perf-vm.sh` runs this A/B on one quiet
+GCP VM with the workflow's own rules: the round loop is
+`scripts/ci/gate-perf-rounds.sh`, the cell table and input checks are the
+workflow's Plan step, and the baseline is patched by
+`scripts/ci/gate-baseline-patch.sh`. The VM has no internet, so `prepare`
+vendors the crates of the head and the baseline tag into two tarballs on a
+machine that has it, and `start` builds both sides with `--offline` on the VM.
+`status`, `fetch` (which runs `gate_perf.py compare` on the results) and
+`teardown` do the rest. The VM deletes itself after 12 hours.
+
 **What the rule promises.** The interval is this wide, and not 95%, because it is
 looked at three times and six rounds are few. A candidate whose true
 median is exactly at the bound passes with a chance of 1 in 64 at 6 rounds

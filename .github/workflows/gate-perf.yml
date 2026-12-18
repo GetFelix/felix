@@ -258,20 +258,7 @@ jobs:
         run: |
           set -euo pipefail
           [ "$CAPTURE" != true ] || export RUSTFLAGS="-C force-frame-pointers=yes"
-          # The baseline starts its own brokers with its own harness: head's
-          # waits for Raft leaders a hybrid broker never opens. Releases before
-          # `up` took --stream and --replication-factor get them from a patch.
-          if ! grep -q -- '--replication-factor' /tmp/felix-gate-baseline/crates/testing/felix-cluster/src/bin/felix-cluster/lifecycle.rs; then
-            git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-up-flags.patch"
-          fi
-          # The in-memory cells need --in-memory on the baseline's harness too.
-          scripts/ci/gate-baseline-in-memory.sh /tmp/felix-gate-baseline
-          # The queue cells need the head's queue scenario in the baseline's loadgen.
-          scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline
-          # The paced fanout cell needs the head's pubsub --rate in it too.
-          scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline
-          # The paced rf3 cell needs the same for ingest.
-          scripts/ci/gate-baseline-ingest-rate.sh /tmp/felix-gate-baseline
+          scripts/ci/gate-baseline-patch.sh /tmp/felix-gate-baseline
           # The cache and standalone cells start their own control plane, so only they need it built.
           cp_bin=()
           [[ " $SPECS " != *:cache:* && " $SPECS " != *:standalone:* ]] || cp_bin=(-p felix-controlplane-service --bin felix-controlplane)
@@ -312,81 +299,10 @@ jobs:
           # releases read these exact variables.
           FELIX_DURABLE_FSYNC_MODE: periodic
           FELIX_DURABLE_FSYNC_INTERVAL_MS: "250"
+          GATE_DIR: /tmp/felix-gate
           UP_LOG_DIR: /tmp/felix-gate/up-logs
           CAPTURE_DIR: ${{ inputs.capture && '/tmp/felix-gate/capture' || '' }}
-        run: |
-          set -euo pipefail
-          results=/tmp/felix-gate/results.jsonl
-          : > "$results"
-          # Real clients go straight to each shard's leader. With cluster on, a
-          # side whose loadgen cannot do that fails the run: no quiet fallback to
-          # plain connections, which would measure forwarding instead.
-          if [ "$CLUSTER" = on ]; then
-            for side in baseline head; do
-              ref=head; [ "$side" = baseline ] && ref=$BASELINE
-              scripts/ci/loadgen-supports-cluster.sh /tmp/felix-gate/$side/felix-loadgen \
-                || { echo "::error::the $side felix-loadgen ($ref) has no --cluster, so ingest cannot go to shard leaders. Dispatch with cluster=off to compare through plain connections."; exit 1; }
-            done
-            echo "Ingest cluster mode: on, publishes go straight to each shard's leader." | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "**Ingest cluster mode: off. Publishes go through plain connections and are forwarded through non-owners.**" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-          export CLUSTER
-          active=$CELL_SPECS
-          done_rounds=0
-          for target in $TARGETS; do
-            for round in $(seq $((done_rounds + 1)) "$target"); do
-              echo "::group::Round $round of $target"
-              # Head always runs in the middle slot; the two baseline runs swap
-              # around it, so no side gains from its position. baseline_aa is
-              # the baseline again, with its own side name.
-              if [ $((round % 2)) -eq 1 ]; then sides="baseline head baseline_aa"; else sides="baseline_aa head baseline"; fi
-              for cell in $active; do
-                IFS=: read -r name rf payload batch <<<"$cell"
-                # A queue cell drains 300 records per poll batch, 3,000 to 60,000.
-                queue_total=
-                if [[ "$name" == queue-* ]]; then
-                  queue_total=$((batch * 300)); [ "$queue_total" -ge 3000 ] || queue_total=3000; [ "$queue_total" -le 60000 ] || queue_total=60000
-                fi
-                # A fanout cell sends 200,000 records unacked to 4 subscribers. The
-                # paced one holds the publisher at 10,000 a second, under what both
-                # sides ingest, so its p99 is the delivery path and not the backlog.
-                fanout_total=; fanout_rate=
-                case "$name" in
-                  fanout-1k) fanout_total=200000 ;;
-                  fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;
-                esac
-                # Under what a 400 MB/s disk takes from three brokers, so p99 is
-                # the write path and not the disk's queue (#3899).
-                ingest_rate=; [ "$name" != rf3-1k-paced ] || ingest_rate=100000
-                for side in $sides; do
-                  dir=/tmp/felix-gate/${side%_aa}
-                  # Head's brokers run Raft. The baseline's own harness starts
-                  # its brokers on its release default unless baseline_engine
-                  # names one (a Raft-only baseline refuses an empty engine).
-                  if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi
-                  INGEST_RATE=$ingest_rate QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
-                    "$SECONDS_PER_TRIAL" "$round" "$results" \
-                    || echo "::warning::$side $name round $round failed"
-                done
-              done
-              echo "::endgroup::"
-            done
-            done_rounds=$target
-            # Exit 2 means some cell is undecided; 1 is a fail, which is final.
-            # RF 1 cells are judged by the 0.8.0 single-node allowance against a
-            # v0.7.x baseline only (docs/release-gate.md, "Single node in 0.8.0").
-            allow=; case "$BASELINE" in v0.7.*) allow=--single-node-allowance ;; esac
-            python3 scripts/ci/gate_perf.py compare "$results" --aa $allow --json /tmp/felix-gate/stage.json >/dev/null || true
-            undecided=$(jq -r '[.verdicts[] | select(.status == "undecided" and (.informational | not)) | .cell] | unique | .[]' /tmp/felix-gate/stage.json)
-            [ -n "$undecided" ] || break
-            next=
-            for cell in $active; do
-              grep -qxF "${cell%%:*}" <<<"$undecided" && next="$next $cell"
-            done
-            active=$next
-            echo "After $target rounds undecided: $(echo $undecided)" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
+        run: scripts/ci/gate-perf-rounds.sh
 
       # This job's own cells only. The verdict that counts is the result job's
       # over all jobs; this one shows in the job log which runner said what.
