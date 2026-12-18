@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797540080424,
+  "lastUpdate": 1797559079984,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87256,6 +87256,58 @@ window.BENCHMARK_DATA = {
             "range": "11696.82",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1282758.41\nmean: 1279518.51\nstdev: 11696.82\ncv: 0.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5226ab306319c64896db6bed80cbba6c45465f9a",
+          "message": "raft: tell followers of a commit at once (#3907) (#3915)\n\n* raft: tell followers of a commit at once (#3907)\n\nThe leader held an append that carries only a commit for 1 ms, which tokio's timer made 1 to 2 ms, for the next append to carry it. A follower delivers nothing until it hears, so its subscribers waited too. The hold is now zero, and a zero hold sets no timer.\n\nSpec-Unaffected: the model already lets a follower learn a commit in a step of its own, at any time.\n\n* docs: follow a moved line in runtime.rs (#3907)\n\n* raft: say what the commit tests and docs mean without a hold (#3907)\n\n* sim: find the planted stale poll on seed 1 (#3907)\n\nTelling followers of a commit at once moves the seeded schedule, and seed 3 no longer reaches the planted stale poll. 13 of seeds 1 to 30 still report it, seed 1 among them.",
+          "timestamp": "2026-12-18T01:47:36Z",
+          "tree_id": "60f04337bfd090b1b6eab1d528ea26cd51868271",
+          "url": "https://github.com/GetFelix/felix/commit/5226ab306319c64896db6bed80cbba6c45465f9a"
+        },
+        "date": 1797559079242,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 508705.39,
+            "range": "19642.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508705.39\nmean: 506855.48\nstdev: 19642.94\ncv: 3.88%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 508705.39,
+            "range": "19642.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508705.39\nmean: 506855.48\nstdev: 19642.94\ncv: 3.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 119615.45,
+            "range": "1675.75",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 119615.45\nmean: 119112.16\nstdev: 1675.75\ncv: 1.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1196154.54,
+            "range": "16757.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1196154.54\nmean: 1191121.58\nstdev: 16757.56\ncv: 1.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
