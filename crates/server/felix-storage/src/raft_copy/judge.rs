@@ -24,7 +24,12 @@ const MAX_SHARD_NAME: usize = 4096;
 
 /// [`CopyRoot::mark_sealing`] for a caller that has only the root's path.
 pub(super) async fn mark_sealing_under(root: &Path, config: &LogConfig) -> io::Result<()> {
-    if !config.may_seal() {
+    mark_sealing_if(root, config.may_seal()).await
+}
+
+/// [`mark_sealing_under`] for a caller that read the tenant's status once.
+pub(super) async fn mark_sealing_if(root: &Path, sealing: bool) -> io::Result<()> {
+    if !sealing {
         return Ok(());
     }
     let root = root.to_path_buf();
