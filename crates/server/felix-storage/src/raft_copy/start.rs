@@ -291,6 +291,9 @@ impl CopyRoot {
             }),
             Role::Learner => None,
         };
+        // One status read for the marker and every keyring this opens.
+        let pinned = config.pinned();
+        let config = &pinned;
         self.mark_sealing(config).await?;
         let marks = self.mark_log().for_copy(std::sync::Arc::from(shard), copy);
         // The stopped member's log is closed, but the batch still marks its

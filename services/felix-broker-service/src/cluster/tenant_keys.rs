@@ -68,6 +68,10 @@ const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total
 /// Tenants a shard open was refused for while their status was unknown.
 const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
 
+/// How long a tenant whose keys would not resolve waits before it is asked
+/// about again.
+const TENANT_RETRY: Duration = Duration::from_secs(30);
+
 /// How often a refresh that keeps failing is warned about again.
 const WARN_EVERY: Duration = Duration::from_secs(60);
 
@@ -105,6 +109,8 @@ struct Held {
 /// last time it was asked. Shared with the status listener.
 #[derive(Default)]
 pub(crate) struct Status {
+    /// The store this reports for, to forget a deleted tenant in it.
+    store: std::sync::OnceLock<std::sync::Weak<TenantKeyStore>>,
     /// Tenants a shard open was refused for while unknown, until resolved.
     pending: Mutex<HashSet<String>>,
     /// Those already logged since the control plane last became unreachable.
@@ -120,6 +126,19 @@ pub(crate) struct StatusReport {
 }
 
 impl Status {
+    /// Report for `store`, whose state a deleted tenant is cleared from.
+    pub(crate) fn attach(&self, store: &Arc<TenantKeyStore>) {
+        let _ = self.store.set(Arc::downgrade(store));
+    }
+
+    /// The control plane deleted `tenant`: a tenant made again under the same
+    /// id starts unknown. Held keys stay.
+    pub(crate) fn tenant_deleted(&self, tenant: &str) {
+        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
+            store.forget_tenant(tenant);
+        }
+    }
+
     pub(crate) fn report(&self) -> StatusReport {
         StatusReport {
             unresolved_tenants: self.pending.lock().len(),
@@ -244,6 +263,19 @@ impl TenantKeyStore {
             return;
         }
         plaintext.insert(tenant.to_owned());
+        drop(plaintext);
+        self.unresolved.lock().remove(tenant);
+        self.status.resolved([&tenant.to_owned()]);
+    }
+
+    /// Clear what the store has learned about `tenant`'s status: that a
+    /// snapshot listed it, that it was asked about, that it is pending. Its
+    /// held keys stay.
+    fn forget_tenant(&self, tenant: &str) {
+        let mut plaintext = self.plaintext.write();
+        self.listed.write().remove(tenant);
+        // Plaintext too: a tenant made again under the id is asked about anew.
+        plaintext.remove(tenant);
         drop(plaintext);
         self.unresolved.lock().remove(tenant);
         self.status.resolved([&tenant.to_owned()]);
@@ -377,9 +409,11 @@ impl TenantKeys for TenantKeyStore {
         if self.plaintext.read().contains(tenant) {
             return TenantStatus::Plaintext;
         }
-        self.unresolved.lock().insert(tenant.to_owned());
+        let new = self.unresolved.lock().insert(tenant.to_owned());
         self.status.refused(tenant);
-        self.wake.notify_one();
+        if new {
+            self.wake.notify_one();
+        }
         TenantStatus::Unknown
     }
 
@@ -540,15 +574,29 @@ pub(crate) async fn follow(
     let mut last: Option<Snapshot> = read(&source.root).ok().flatten();
     let mut last_warned: Option<Instant> = None;
     let mut last_dropped: Vec<String> = Vec::new();
+    let mut retry_at: HashMap<String, Instant> = HashMap::new();
+    let mut last_refresh: Option<Instant> = None;
     loop {
-        tokio::select! {
+        let woken = tokio::select! {
             () = shutdown.cancelled() => return,
-            () = tokio::time::sleep(interval) => {}
-            () = store.wake.notified() => {}
+            () = tokio::time::sleep(interval) => false,
+            () = store.wake.notified() => true,
+        };
+        let (asked, resolved) = resolve_unresolved(&store, &source, &mut last, &mut retry_at).await;
+        // A wake from a shard open that asked nothing new is not a reason to
+        // fetch every tenant's keys again before the interval is up.
+        let due = !woken || asked > 0 || last_refresh.is_none_or(|at| at.elapsed() >= interval);
+        if !due {
+            continue;
         }
-        let result = match resolve_unresolved(&store, &source, &mut last).await {
-            Ok(()) => refresh(&store, &source, &mut last, &mut last_dropped).await,
-            Err(err) => Err(err),
+        // Whatever the per-tenant asks found: one tenant that will not
+        // resolve must not stop the others' rotations being taken.
+        last_refresh = Some(Instant::now());
+        let refreshed = refresh(&store, &source, &mut last, &mut last_dropped).await;
+        let result = match (resolved, refreshed) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+            (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}; {second:#}")),
         };
         store.status.reached(result.is_ok());
         match result {
@@ -578,12 +626,25 @@ pub(crate) async fn follow(
 /// Ask about each tenant that opened a shard while unknown: its keys when it
 /// has some, none when the control plane says it has none. Any other answer
 /// leaves it unknown, and the next open asks again.
+///
+/// A tenant that failed is not asked about again for [`TENANT_RETRY`], so one
+/// that keeps failing does not cost a fetch every pass. Returns how many were
+/// asked, with the failures.
 async fn resolve_unresolved(
     store: &TenantKeyStore,
     source: &Source,
     last: &mut Option<Snapshot>,
-) -> Result<()> {
-    let asked: Vec<String> = store.unresolved.lock().drain().collect();
+    retry_at: &mut HashMap<String, Instant>,
+) -> (usize, Result<()>) {
+    let now = Instant::now();
+    retry_at.retain(|_, at| *at > now);
+    let asked: Vec<String> = store
+        .unresolved
+        .lock()
+        .drain()
+        .filter(|tenant| !retry_at.contains_key(tenant))
+        .collect();
+    let count = asked.len();
     let mut failed = Vec::new();
     for tenant in asked {
         match fetch_tenant(source, &tenant).await {
@@ -593,25 +654,33 @@ async fn resolve_unresolved(
                 };
                 if let Err(errors) = store.apply(&fresh) {
                     failed.extend(errors);
+                    retry_at.insert(tenant, Instant::now() + TENANT_RETRY);
                     continue;
                 }
                 let mut kept = last.take().or_else(|| read(&source.root).ok().flatten());
                 let kept = kept.get_or_insert_with(Snapshot::default);
                 kept.tenants.extend(fresh.tenants);
-                write(&source.root, kept)?;
+                if let Err(err) = write(&source.root, kept) {
+                    failed.push(err);
+                    continue;
+                }
                 *last = Some(kept.clone());
             }
             Ok(None) => store.mark_plaintext(&tenant),
-            Err(err) => failed.push(err.context(format!("tenant {tenant}"))),
+            Err(err) => {
+                failed.push(err.context(format!("tenant {tenant}")));
+                retry_at.insert(tenant, Instant::now() + TENANT_RETRY);
+            }
         }
     }
-    match failed.len() {
+    let result = match failed.len() {
         0 => Ok(()),
         _ => {
             let lines: Vec<String> = failed.iter().map(|err| format!("{err:#}")).collect();
             Err(anyhow::anyhow!("{}", lines.join("; ")))
         }
-    }
+    };
+    (count, result)
 }
 
 /// One tenant's keys, or `None` when the control plane has none for it.
