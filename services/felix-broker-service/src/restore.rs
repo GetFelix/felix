@@ -119,6 +119,7 @@ pub(crate) async fn restore(
                 .then_some(shard.end_term)
                 .flatten();
             restore_copy(
+                root,
                 &dir,
                 &shard.label(),
                 cut.offset,

@@ -20,7 +20,7 @@ use crate::log::Index;
 use crate::log::{LogConfig, Offset};
 use crate::raft_log::{FrameStore, FrameStoreConfig, SnapshotEnd, generation_of, snapshot};
 
-/// Cut the Raft copy in `dir` back to `point`: entries from `point` on go
+/// Cut the Raft copy in `dir`, under the data root `root`, back to `point`: entries from `point` on go
 /// through the truncation path and the saved commit is set to the entry
 /// below it, raised or lowered. Offline only, with no member open on `dir`.
 ///
@@ -39,6 +39,7 @@ use crate::raft_log::{FrameStore, FrameStoreConfig, SnapshotEnd, generation_of, 
 /// `ends` reads the offset after a stored snapshot from its data, as the
 /// group's snapshot store does; `None` for data that carries none.
 pub async fn restore_copy(
+    root: &Path,
     dir: &Path,
     label: &str,
     point: Offset,
@@ -49,6 +50,8 @@ pub async fn restore_copy(
     // Before the checks, so the copy cut is the one checked.
     crate::io::create_dir_all_durable(dir)?;
     let lock = DirLock::take(dir)?;
+    // Before the keyring is made: the root's marker precedes any sealed byte.
+    super::judge::mark_sealing_under(root, &config).await?;
     let config = config.keyed_in(dir)?;
     let refuse = |why: String| {
         StorageError::Io(io::Error::other(format!(

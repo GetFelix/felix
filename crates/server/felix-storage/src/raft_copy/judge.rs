@@ -22,6 +22,21 @@ use felix_common::random::HashMap;
 /// Longer shard names do not fit a mark.
 const MAX_SHARD_NAME: usize = 4096;
 
+/// [`CopyRoot::mark_sealing`] for a caller that has only the root's path.
+pub(super) async fn mark_sealing_under(root: &Path, config: &LogConfig) -> io::Result<()> {
+    if !config.may_seal() {
+        return Ok(());
+    }
+    let root = root.to_path_buf();
+    off_runtime(move || {
+        if crate::run_state::has_encrypted_storage(&root).map_err(io::Error::other)? {
+            return Ok(());
+        }
+        crate::run_state::record_encrypted_storage(&root).map_err(io::Error::other)
+    })
+    .await
+}
+
 /// A data root that passed the gate, opening shard directories as copies.
 pub struct CopyRoot {
     root: PathBuf,
@@ -305,17 +320,7 @@ impl CopyRoot {
     /// it before its own first sealed append, but a base pull's staging and
     /// a re-form start write frames without it.
     pub(super) async fn mark_sealing(&self, config: &LogConfig) -> io::Result<()> {
-        if !config.may_seal() {
-            return Ok(());
-        }
-        let root = self.root.clone();
-        off_runtime(move || {
-            if crate::run_state::has_encrypted_storage(&root).map_err(io::Error::other)? {
-                return Ok(());
-            }
-            crate::run_state::record_encrypted_storage(&root).map_err(io::Error::other)
-        })
-        .await
+        mark_sealing_under(&self.root, config).await
     }
 
     /// `vote_kept` says the copy was judged against the marks a relaxed
