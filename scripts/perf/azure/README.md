@@ -22,9 +22,12 @@ What runs is the gate's code, not a copy of it:
   sides of a round use the same placement. Fsync is `periodic` at 250 ms on both sides,
   as in the workflow.
 
-The default cells are `rf3-1k` (throughput judged, p99 informational), `rf3-1k-paced`
-(100,000 records/s, throughput and p99 judged), `rf3-1k-b1`, `rf1-1k`, `fanout-1k-paced` and
-`rf3-64k`. Memory, queue and cache cells are not run here.
+With `CELLS` empty the run takes the workflow's default list, from the Plan step: `rf1-1k`,
+`rf1-64k`, `rf3-1k` (throughput judged, p99 informational), `rf3-64k`, `rf3-1k-paced`
+(100,000 records/s, throughput and p99 judged), `rf1-1k-b1`, `rf1-64k-b1`, `rf3-1k-b1`,
+`rf3-64k-b1` and `queue-p100`. A release pass is therefore a full gate pass.
+`EXTRA_CELLS=fanout-1k-paced` adds named-only cells to that list. Memory and cache cells
+are not run here.
 
 ## Commands for the 12/21 run
 
@@ -37,11 +40,12 @@ refuses to start without `AZURE_SUBSCRIPTION_ID`, and every `az` call carries it
 cd <a worktree at release/0.8 with this change merged>
 git fetch --tags                       # the baseline is built from the tag v0.7.3
 export AZURE_SUBSCRIPTION_ID=<the subscription id to bill>
+export MAX_HOURS=14                    # 1-23; the hard limit, counted from provision
 export NAME=gate08                     # names the resource group felix-perf-parity-gate08
 export PARITY_HOME=/Volumes/External/azure-state   # logs, results and ssh state (any local dir)
 A=scripts/perf/raft-parity/azure.sh
 
-$A cost            # the estimate: 3 x Standard_D16ls_v6 is about $2.5/h with disks
+$A cost            # the estimate: 3 x Standard_D16ls_v6 is about $2.5/h with disks (about $35 at 14 h)
 $A provision       # group, network, three VMs, quota checked first (~10 min)
 $A build           # this checkout on VM 3, installed on all three (20-40 min)
 $A build-baseline  # v0.7.3, patched, into bin-baseline (20-40 min)
@@ -51,13 +55,15 @@ $A fetch-results   # verdict.md, results.jsonl and per-trial logs into one archi
 $A teardown        # deletes the group, then lists what is left; it must end "no resource ... remains"
 ```
 
-`$A all` does provision through fetch-results and then tears down, even when a step
-fails. `KEEP=1` leaves the VMs up.
+`$A all` does provision through fetch-results and then tears down, even when a step fails
+or the gate fails: results are fetched first, then the group is deleted. A failed provision
+deletes its group as well. `KEEP=1` leaves the VMs up.
 
 Settings worth knowing (the full list is at the top of `azure.sh`):
 
 - `CELLS=rf3-1k,rf3-1k-paced` to run fewer cells: any cell the workflow knows and the
-  Azure trial supports (RF 1 and RF 3 ingest, fanout).
+  Azure trial supports (RF 1 and RF 3 ingest, fanout, queue). A shorter list is not a
+  release pass.
 - `ROUNDS=6` (or 12, 24) instead of the ladder; `SECONDS_PER_TRIAL=30` is the default.
 - `BASELINE_REF=v0.7.3` is the default; `HEAD_ENV="K=V ..."`, `IN_FLIGHT` and `CLUSTER`
   mean what they mean in the workflow.
@@ -72,19 +78,23 @@ Settings worth knowing (the full list is at the top of `azure.sh`):
 - One resource group, `felix-perf-parity-<NAME>`, tagged `felix-perf=parity-<NAME>`, with
   every resource inside it (VMs, disks, addresses, network). Provision tags whatever `az`
   left untagged.
-- Each VM has an auto-shutdown at `MAX_HOURS` (default 10) after provision, which
-  deallocates it and stops compute billing. `gate`, `gate-smoke`, `run` and `smoke` also
-  stop themselves at that deadline, and `all` then tears down. Disks and addresses cost
-  until teardown.
+- Each VM has an auto-shutdown at `MAX_HOURS` after provision (it takes a clock time, so the
+  limit is 1 to 23 hours), which deallocates it and stops compute billing. `gate`,
+  `gate-smoke`, `run` and `smoke` also stop themselves at that deadline and deallocate the
+  VMs, printing that disks and addresses keep billing until `teardown`. `all` then fetches
+  results and tears down.
 - `teardown` deletes the group, waits until it is gone, then lists groups and resources
   carrying the tag across the subscription. It exits non-zero if anything is left.
 - The estimate comes from a table in `azure.sh` (approximate pay-as-you-go list prices);
   no pricing API is called. The default is about $2.5 an hour for the three VMs with
   their disks, and the limit caps a run at about $25.
-- A trial is the measured 30 s plus about a minute of setup (a fresh control plane, three
-  brokers and a stream). 6 cells x 3 sides is 18 trials a round: about 2 hours for 6 rounds, 4
-  for 12, and more than the 10 hour limit for 24. Cells that decide early drop out of the
-  later rounds. Raise `MAX_HOURS` at provision if the ladder is expected to run long.
+- Duration, estimated and not measured: a trial is the measured 30 s plus about a minute of
+  setup (a fresh control plane, three brokers and a stream), so about 90 s. 10 cells x 3 sides
+  is 30 trials, 45 minutes a round. 6 rounds is about 4.5 hours (about $11), 12 rounds about
+  9 hours ($23) and a full 24 rounds about 18 hours ($45). Cells that decide early drop out of
+  later rounds, so the ladder usually ends sooner. Builds and provisioning take 1 to 1.5
+  hours before the gate starts and count against `MAX_HOURS`: use 8 for `ROUNDS=6`, 14 for
+  12 rounds, and 23 (the most allowed) for the full ladder, which may still be cut off.
 
 ## If something goes wrong
 

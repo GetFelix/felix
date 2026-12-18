@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -115,6 +116,68 @@ class AzureStub(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         r = run("head", "head", "mem-1k", "mem", "1024", "64", "10", "1", str(results))
         self.assertEqual(r.returncode, 2)
+
+    def test_one_failed_create_deletes_the_group(self):
+        r = self.azure("provision", env={"STUB_FAIL_VM": "2"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.calls("az vm create")), 3, "the other creates are waited for")
+        self.assertEqual(len(self.calls("az group delete")), 1, "a half-built group must not stay up")
+        self.assertIn("deleting felix-perf-parity-t", r.stdout + r.stderr)
+
+    def test_a_failed_auto_shutdown_deletes_the_group(self):
+        r = self.azure("provision", env={"STUB_FAIL_SHUTDOWN": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.calls("az group delete")), 1)
+        self.assertFalse((Path(self.env["PARITY_HOME"]) / "t" / "deadline").exists())
+
+    def test_every_resource_carries_the_tag(self):
+        self.assertEqual(self.azure("provision", env={"PLACEMENT": "ppg"}).returncode, 0)
+        for kind in ("az group create", "az network nsg create", "az network vnet create",
+                     "az ppg create", "az disk create", "az vm create"):
+            lines = self.calls(kind)
+            self.assertTrue(lines, kind)
+            for line in lines:
+                self.assertIn("felix-perf=parity-t", line, kind)
+
+    def test_max_hours_is_one_to_twenty_three(self):
+        for bad in ("0", "24", "x"):
+            r = self.azure("cost", env={"MAX_HOURS": bad})
+            self.assertEqual(r.returncode, 2, bad)
+
+    def test_the_deadline_stops_the_job_and_deallocates(self):
+        state = Path(self.env["PARITY_HOME"]) / "t"
+        state.mkdir(parents=True)
+        (state / "deadline").write_text(str(int(time.time()) + 2))
+        r = self.azure("run-limited", "/bin/sleep", "60")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.calls("az vm deallocate")), 3)
+        self.assertIn("keep billing until", r.stdout + r.stderr)
+
+    def test_all_fetches_results_before_it_tears_down(self):
+        gate = Path(self.env["PARITY_HOME"]) / "t" / "gate" / "gate-x"
+        gate.mkdir(parents=True)
+        (gate / "verdict.md").write_text("| rf1-1k | msg_s | FAIL |\n")
+        r = self.azure("all", env={"STUB_FAIL_BUILD": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        log = self.log.read_text().splitlines()
+        fetch = [i for i, l in enumerate(log) if "tar -c bin/REV" in l]
+        delete = [i for i, l in enumerate(log) if l.startswith("az group delete")]
+        self.assertTrue(fetch and delete, "fetch and teardown must both run")
+        self.assertLess(fetch[0], delete[0])
+        self.assertTrue((Path(self.env["PARITY_HOME"]) / "t" / "gate-x.tar.gz").exists())
+
+    def test_gate_cell_runs_the_queue_cell(self):
+        self.assertEqual(self.azure("provision").returncode, 0)
+        results = Path(self.tmp.name) / "results.jsonl"
+        env = {**self.env, "PARITY_STATE": str(Path(self.env["PARITY_HOME"]) / "t"),
+               "GATE_RUNID": "gate-test", "ENGINE": "raft", "QUEUE_TOTAL": "30000"}
+        r = subprocess.run([str(HERE / "azure-gate-cell.sh"), "head", "head", "queue-p100", "3", "1024", "100",
+                            "30", "1", str(results)], env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        row = json.loads(results.read_text().splitlines()[0])
+        self.assertEqual((row["cell"], row["acked"], row["published"]), ("queue-p100", 30000, 30000))
+        self.assertIn("--scenario queue", "\n".join(self.calls("ssh")))
 
 
 if __name__ == "__main__":

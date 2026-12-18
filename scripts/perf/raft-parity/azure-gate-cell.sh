@@ -10,8 +10,9 @@
 # build installed on the boxes. Side head runs the Raft engine from bin/, side baseline and
 # baseline_aa the release from bin-baseline/ with its own loadgen. Cells: ingest at RF 1
 # (broker on box 2, loadgen on box 3) or RF 3 (a broker on every box, loadgen on box
-# 1+((round-1) mod 3), both sides of a round on the same one), and the fanout cell. The
-# control plane is always on box 1. mem, queue and cache cells are not run here.
+# 1+((round-1) mod 3), both sides of a round on the same one), the fanout cell and the
+# queue cell (an RF 3 stream drained through one consumer group). The control plane is
+# always on box 1. mem and cache cells are not run here.
 #
 # Environment as in gate-perf-cell.sh: ENGINE (raft for head, empty for the baseline),
 # BROKER_ENV, IN_FLIGHT, CLUSTER, INGEST_RATE, FANOUT_TOTAL, FANOUT_RATE, FANOUT,
@@ -34,11 +35,18 @@ CP_BOX=1
 
 fail() { echo "::error::$side $cell round $round: $*" >&2; exit 1; }
 [[ "$rf" =~ ^[13]$ ]] || { echo "azure-gate-cell runs rf 1 and 3 cells, not $rf ($cell)" >&2; exit 2; }
-[ -z "${QUEUE_TOTAL:-}" ] || { echo "azure-gate-cell has no queue cells" >&2; exit 2; }
+queue_total=${QUEUE_TOTAL:-}
+queue_consumers=${QUEUE_CONSUMERS:-1}; queue_shards=${QUEUE_SHARDS:-1}
+if [ -n "$queue_total" ]; then
+  [ -z "${FANOUT_TOTAL:-}" ] || { echo "QUEUE_TOTAL and FANOUT_TOTAL pick different scenarios" >&2; exit 2; }
+  for n in "$queue_total" "$queue_consumers" "$queue_shards"; do
+    [[ "$n" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "QUEUE_TOTAL, QUEUE_CONSUMERS and QUEUE_SHARDS must be numbers" >&2; exit 2; }
+  done
+fi
 case "$cell" in *-cache-*) echo "azure-gate-cell has no cache cells" >&2; exit 2 ;; esac
 ingest_rate=${INGEST_RATE:-}
 [ -z "$ingest_rate" ] || [[ "$ingest_rate" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "INGEST_RATE must be a number" >&2; exit 2; }
-[ -z "$ingest_rate" ] || [ -z "${FANOUT_TOTAL:-}" ] || { echo "INGEST_RATE is for ingest only" >&2; exit 2; }
+[ -z "$ingest_rate" ] || [ -z "${FANOUT_TOTAL:-}${QUEUE_TOTAL:-}" ] || { echo "INGEST_RATE is for ingest only" >&2; exit 2; }
 [ -z "${FANOUT_RATE:-}" ] || [[ "$FANOUT_RATE" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "FANOUT_RATE must be a number" >&2; exit 2; }
 cluster_mode=${CLUSTER:-on}
 case "$cluster_mode" in on|off) ;; *) echo "CLUSTER must be on or off" >&2; exit 2 ;; esac
@@ -95,7 +103,7 @@ for b in 1 2 3; do read -r _ ip _ < <(host_info "$b"); ips[$b]=$ip; done
 # Checked before anything starts, on the box that sends: a loadgen from before the flag
 # rejects it, and a quiet fallback to plain connections would measure forwarding.
 use_cluster=false
-if [ -z "${FANOUT_TOTAL:-}" ] && [ "$cluster_mode" = on ]; then
+if [ -z "${FANOUT_TOTAL:-}" ] && [ -z "$queue_total" ] && [ "$cluster_mode" = on ]; then
   raw "$lg" "$bindir/felix-loadgen --help 2>&1 | grep -q -- --cluster" \
     || fail "the $side felix-loadgen has no --cluster, so $cell cannot publish to shard leaders"
   use_cluster=true
@@ -114,13 +122,14 @@ for b in "${brokers[@]}"; do
   pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p" || fail "a broker did not start"; done
-on "$CP_BOX" stream "$dir" perf 1 "$cons" "$rf" || fail "creating the stream failed"
+nshards=1; [ -z "$queue_total" ] || nshards=$queue_shards
+on "$CP_BOX" stream "$dir" perf "$nshards" "$cons" "$rf" || fail "creating the stream failed"
 
 st=
 ok=0
 for ((i = 0; i < 180; i += 3)); do
   st=$(on "$CP_BOX" repl "$dir" 2>/dev/null || true)
-  case "$st" in "under=0 shards=1 "*) ok=1; break ;; esac
+  case "$st" in "under=0 shards=$nshards "*) ok=1; break ;; esac
   sleep 3
 done
 [ "$ok" = 1 ] || fail "the stream never became fully replicated ($st)"
@@ -146,8 +155,15 @@ sleep 5
 lgbrokers=
 for b in "${brokers[@]}"; do lgbrokers="$lgbrokers,${ips[$b]}:15000"; done
 lgbrokers=${lgbrokers#,}
-common=(--brokers "$lgbrokers" --environment "$lg_env" --stream perf --payload-bytes "$payload" --batch "$batch")
-if [ -n "${FANOUT_TOTAL:-}" ]; then
+send_batch=$batch
+[ -z "$queue_total" ] || send_batch=64   # <batch> is the poll batch; the untimed enqueue sends 64 a batch
+common=(--brokers "$lgbrokers" --environment "$lg_env" --stream perf --payload-bytes "$payload" --batch "$send_batch")
+if [ -n "$queue_total" ]; then
+  load=(--scenario queue --poll-batch "$batch" --consumers "$queue_consumers" --shards "$queue_shards"
+        --warmup $((queue_total / 10)) --total "$queue_total")
+  limit=900
+  echo "loadgen mode: $side $cell round $round queue: poll batch $batch, $queue_consumers consumer(s) on each of $queue_shards shard(s), $queue_total records"
+elif [ -n "${FANOUT_TOTAL:-}" ]; then
   load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
   [ -z "${FANOUT_RATE:-}" ] || load+=(--rate "$FANOUT_RATE")
   limit=900
@@ -174,7 +190,27 @@ if [ "$use_cluster" = true ]; then
   fi
 fi
 
-if [ -n "${FANOUT_TOTAL:-}" ]; then
+if [ -n "$queue_total" ]; then
+  # The group must have finished every record, or the trial did not measure a full drain.
+  read -r published acked in_flight undone fails foreign dups <<<"$(jq -r '[.published, .acked, .group_in_flight,
+      ([.group_committed[] | select(. == null)] | length), .ack_failures, .foreign_records, .duplicate_records] | @tsv' <<<"$line")"
+  [[ "$published $acked $in_flight $undone $fails $foreign $dups" =~ ^[0-9]+( [0-9]+){6}$ ]] \
+    || fail "the loadgen's queue row lacks the group fields"
+  echo "group check: $side $cell round $round: acked $acked of $published records, $in_flight in flight, ack failures $fails, $foreign foreign, $dups handed out twice"
+  if [ "$acked" -ne "$published" ] || [ "$in_flight" -ne 0 ] || [ "$undone" -ne 0 ]; then
+    fail "the group did not finish the drain (acked $acked of $published, $in_flight in flight, $undone shard(s) without a cursor)"
+  fi
+  [ "$dups" -le 0 ] || echo "::warning::$side $cell round $round: the group handed out $dups records a second time" >&2
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine,
+      msg_s: .acked_throughput_msg_s, p50_us: .poll_ack_latency_us.p50, p99_us: .poll_ack_latency_us.p99,
+      poll_batch: .poll_batch, consumers: .consumers, shards: .shards, acked: .acked,
+      poll_phase_p99_us: .poll_phase_us.p99, ack_phase_p99_us: .ack_phase_us.p99,
+      poll_phase_p50_us: .poll_phase_us.p50, ack_phase_p50_us: .ack_phase_us.p50,
+      published: .published, polls: .polls, redeliveries: .redeliveries, ack_failures: .ack_failures,
+      foreign_records: .foreign_records, duplicate_records: .duplicate_records,
+      group_tail: .group_tail, drain_msg_s: .drain_throughput_msg_s}' <<<"$line" >>"$results"
+elif [ -n "${FANOUT_TOTAL:-}" ]; then
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
     '{side: $side, cell: $cell, round: $round, engine: $engine,
       msg_s: .delivered_throughput_msg_s, publish_msg_s: .publish_throughput_msg_s,
