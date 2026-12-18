@@ -39,7 +39,7 @@ FelixRaftStreamPurgeTwoReforms  measuring in dispatch 44384289786
 FelixRaftStreamPurgeTwoReformsRefuse  measuring in dispatch 44384289786
 FelixRaftStreamPurgeTwoReformsWrite  measuring in dispatch 44384289786
 FelixRaftWrittenCommitsFailoverPowerCut  measuring in dispatch 44384289786
-FelixRaftWrittenCommitsReformJointDead  unfinished in six hours under JointReformScope (335M distinct, run 45097934400); tighter bounds in #2729
+FelixRaftWrittenCommitsReformJointDead  known limit in 0.8: no violation in 383M distinct when the six hours ran out (run 47530602224); shrinking is #3923
 FelixRaftWrittenCommitsReformTerms  runs past a CI runner's six hours; re-form bounds in #2729
 FelixRaftWrittenFailoverPowerCut  measuring in dispatch 44384289786
 FelixRaftWrittenJoint  measuring in dispatch 44384289786
@@ -59,7 +59,7 @@ FelixRaftPlacementSameIdGhostUnrecordedTwoTerms  unfinished at seven hours on a 
 FelixRaftPlacementSameIdGhostRetiredOnly  three-term scope of RetiredOnlyTwoTerms; no violation at 9M distinct after 27 minutes on a CI runner (run 47491559427), which overran the shard; the two-term scope shows the violation
 FelixRaftPlacementSameIdGhost  unfinished at seven hours on a 4-worker box (97.2M distinct, 12.8M queued, no violation; CI run 47456588769 reached 65.8M); needs a longer run
 FelixRaftPlacementSameIdGhostUnrecorded  unfinished at seven hours on a 4-worker box (144M distinct, 65.8M queued, no violation; CI run 47456588769 reached 86M); needs a longer run
-FelixRaftMarkerCrash  did not finish in 3 h on 16 cores (188M distinct, 48M queued, no violation, #3697): two terms, a crash and a snapshot with the offset switch
+FelixRaftMarkerCrash  known limit in 0.8, shrinking is #3923: did not finish in 3 h on 16 cores (188M distinct, 48M queued, no violation, #3697): two terms, a crash and a snapshot with the offset switch
 FelixRaftReformMarkerKeptTwoTerms  past two hours on a CI runner, no violation at 132M distinct, depth 22 (dispatch 49043915072)
 FelixRaftReformMarkerKeptFull  runs past a CI runner's six hours, no violation at 385M distinct, depth 19 (dispatch 49021780461, as MarkerKept)
 FelixRaftReformMarkerKeptThree  runs past a CI runner's six hours, no violation at 283M distinct, depth 26 (dispatch 49021780461)

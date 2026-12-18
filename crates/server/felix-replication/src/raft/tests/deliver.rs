@@ -1033,6 +1033,21 @@ async fn an_entry_cut_from_a_deposed_leaders_log_reaches_no_subscriber() {
 /// same records at the same offsets from its own log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_resumes_on_another_member_by_offset() {
+    a_reader_resumes_on_another_member(false).await;
+}
+
+/// The same when the member delivered the record before the reader came:
+/// nobody was subscribed, so its ring moved past the record and the reader
+/// reads it from the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_resumes_on_a_member_that_delivered_the_record_unwatched() {
+    a_reader_resumes_on_another_member(true).await;
+}
+
+/// With `unwatched`, the member has delivered the record, and so moved its
+/// ring past it, before the reader resumes, and the reader must be served
+/// it from the log.
+async fn a_reader_resumes_on_another_member(unwatched: bool) {
     let mut led = led().await;
     let mut followers = led.followers();
     let (first, second) = (
@@ -1041,7 +1056,7 @@ async fn a_reader_resumes_on_another_member_by_offset() {
     );
     drop(followers);
     let (broker_one, _one) = broker_on_log_of(&led, &first).await;
-    let (broker_two, _two) = broker_on_log_of(&led, &second).await;
+    let (broker_two, two) = broker_on_log_of(&led, &second).await;
     let (mut receiver, guard) = subscriber(&broker_one).await;
     let a = led.cluster.write(0, b"a").await;
     assert_eq!(
@@ -1052,26 +1067,53 @@ async fn a_reader_resumes_on_another_member_by_offset() {
 
     // Written while the reader is away.
     let b = led.cluster.write(0, b"b").await;
-    // The cursor tail follows the member's log, which holds the record before
-    // it is committed and delivered, so the wait is on the ring having it.
+    if unwatched {
+        // Nobody is subscribed to the member, so a pass over what it has
+        // committed moves its ring to the bound without reading the record.
+        eventually(|| match two.read_bound() {
+            ReadBound::Committed(bound) => (bound > b).then_some(()),
+            _ => None,
+        })
+        .await;
+        two.deliver_from_log().await.expect("a pass");
+    }
+    // The member serves it from its ring if it is still there, else from
+    // its log: with nobody subscribed, a member that has delivered the
+    // record moves the ring past it. Either way the reader gets it once.
     let deadline = tokio::time::Instant::now() + PATIENCE;
-    let resumed = loop {
+    let (resumed, mut got) = loop {
         let resumed =
             broker_two.subscribe_from("t", "ns", "orders", 0, StartPosition::Offset(a + 1));
         let resumed = resumed.await.expect("resumed");
-        if !resumed.backlog.is_empty() {
-            break resumed;
+        let mut got: Vec<(u64, Bytes)> = Vec::new();
+        if let Some(history) = resumed.history {
+            let read =
+                broker_two.read_committed("t", "ns", "orders", 0, history.from_offset, 1 << 20);
+            let read = read.await.expect("history");
+            got.extend(
+                read.into_iter()
+                    .take_while(|r| r.offset < history.until_offset)
+                    .map(|r| (r.offset, r.payload)),
+            );
+        }
+        got.extend(
+            resumed
+                .backlog
+                .iter()
+                .map(|r| (r.offset, r.payload.clone())),
+        );
+        if !got.is_empty() {
+            assert!(
+                resumed.history.is_some() || !unwatched,
+                "the ring held the record"
+            );
+            break (resumed, got);
         }
         assert!(tokio::time::Instant::now() < deadline, "never delivered");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert!(resumed.history.is_none(), "the ring held the record");
-    let backlog: Vec<(u64, Bytes)> = resumed
-        .backlog
-        .iter()
-        .map(|r| (r.offset, r.payload.clone()))
-        .collect();
-    assert_eq!(backlog, [(b, Bytes::from_static(b"b"))]);
+    got.sort_by_key(|(offset, _)| *offset);
+    assert_eq!(got, [(b, Bytes::from_static(b"b"))]);
     let (mut receiver, _guard) = resumed.subscription.into_parts();
     let c = led.cluster.write(0, b"c").await;
 
