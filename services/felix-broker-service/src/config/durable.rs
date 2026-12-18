@@ -86,6 +86,8 @@ impl DurableStorageConfig {
             // The broker's own logs are stream, cache and counter logs.
             raft_log: false,
             keys: None,
+            // Set when the broker has tenant keys to open shards under.
+            keyrings: None,
         };
         let offload_dir = std::env::var("FELIX_DURABLE_OFFLOAD_DIR")
             .ok()

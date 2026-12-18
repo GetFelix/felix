@@ -104,6 +104,12 @@ pub enum KeyringError {
     UnknownKey(DataKeyId),
     /// The newest key is the one new data is written under, so it stays.
     NewestKey(DataKeyId),
+    /// The keyring is wrapped to this tenant key, and the node does not hold
+    /// it, so the shard's sealed data cannot be read.
+    MissingTenantKey(KeyId),
+    /// The shard has no keyring and the node cannot tell whether the tenant
+    /// encrypts, so opening would risk writing plaintext.
+    UnknownTenantKey(String),
     Io(io::Error),
 }
 
@@ -121,6 +127,16 @@ impl fmt::Display for KeyringError {
             KeyringError::NewestKey(id) => {
                 write!(f, "data key {id} is the newest and cannot be removed")
             }
+            KeyringError::MissingTenantKey(id) => {
+                write!(
+                    f,
+                    "keyring is wrapped to tenant key {id}, which this node does not hold"
+                )
+            }
+            KeyringError::UnknownTenantKey(tenant) => write!(
+                f,
+                "tenant {tenant} has no keyring here and the node does not know whether it encrypts"
+            ),
             KeyringError::Io(err) => write!(f, "keyring: {err}"),
         }
     }
