@@ -63,6 +63,28 @@ never as an out-of-memory kill, which is the point of setting them. The
 records it only when built with the `telemetry` feature, so the dashboard does
 not chart it.
 
+### Raft groups
+
+Every shard a broker holds is a Raft member, so a broker's group count is
+`shards × replication factor / brokers`. Measured idle on three brokers at RF 3,
+one trial per size, resident memory is about 98 MB plus 0.18 MB per member:
+
+| Members per broker | Resident memory | Idle CPU |
+| --- | --- | --- |
+| 250 | 135 MB | 3.0% |
+| 1,000 | 302 MB | 12.3% |
+| 4,000 | 836 MB | 63.7% |
+| 5,000 (idle only) | 982 MB | 85.6% |
+
+With one broker killed under load at 4,000 members, the survivors peaked at
+993 MB, so size memory for a failure and not for the idle figure.
+
+These numbers are idle. Per-group memory under load, open files per group
+measured on a running broker (the counts under [Open files](#open-files) come
+from the code), disk before any data, ack latency with load spread across
+every group, and leader recovery time are not measured yet. They are tracked in
+[#3924](https://github.com/GetFelix/felix/issues/3924).
+
 ### Disk
 
 A shard's log on one broker settles near its retention bound, plus the active
