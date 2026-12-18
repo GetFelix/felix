@@ -22,7 +22,9 @@ pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, SnapshotKey, TAG
 pub use keyring::{
     DataKeyId, KEYRING_FILE, Keyring, KeyringError, KeyringId, MAX_DATA_KEYS, OpenKeyring,
 };
-pub use source::{KeyringSource, Keyrings, TenantKeys, scope};
+pub use source::{
+    KeyringSource, Keyrings, ShardKeyringError, TenantKeys, TenantStatus, refused_keyring, scope,
+};
 
 use std::sync::Arc;
 
