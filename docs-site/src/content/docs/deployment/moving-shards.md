@@ -44,7 +44,7 @@ t1/ns/orders/5  fenced  drain     broker-2  broker-1     0     1789999990000
 
 | Column | Meaning |
 | --- | --- |
-| `STEP` | `staged`: the destination is copying and the leader still serves. `fenced`: the leader has stopped; the cut-over follows its drained report. `restoring`: a copy is being added to bring the shard back to its replication factor; see below. `replacing`: a follower on a draining broker is being replaced; leadership does not move. The old follower leaves once the new one is within the lag bound, and on a `Quorum` stream once it also holds what a majority of the replica set holds, so a record acknowledged before the swap is never left on too few copies. |
+| `STEP` | `leading`: a durable shard's leadership is being handed to another member of its group. `staged` and `fenced`: an in-memory shard changes owner. `staged` means a successor is named and the owner still serves, and `fenced` means the owner has released the shard and the successor takes over on its next report. `restoring`: a copy is being added to bring the shard back to its replication factor; see below. `replacing`: a follower on a draining broker is being replaced; leadership does not move. The new copy joins as a learner and counts toward no majority until it votes, and the leader then swaps it in for the old follower through joint consensus, so a record acknowledged before the swap is never left on too few copies. |
 | `REASON` | `drain`, `balance`, `operator` (you asked), `replace`, or `restore` |
 | `LAG` | records the destination is behind, from the leader's latest report; `-` without one |
 | `STARTED_MS` | when the move started, on the control plane's clock |
@@ -100,17 +100,6 @@ whether that broker can serve, and a short shard is still served. To wait for
 full replication, as a test harness about to stop a broker would, poll
 `GET /v1/placement/replication` for `under_replicated` reaching zero.
 
-A halted copy is replaced the same way once it has been halted for the restore
-delay. The wait gives its leader time to rebuild it, which usually clears the
-halt on its own; `felixctl inspect shard` on the leader says what state it
-sees each member in. Placement never picks a broker whose
-copy of the shard is halted as a destination, and a move whose destination
-halts is given up and started again elsewhere: `plan` and the logs show the
-step as `halted`. Moving a shard onto a halted copy by hand is refused with
-`destination_halted`. If a drain has nowhere to go but a halted copy, `plan`
-says `no live node can take this shard: the copy on broker-2 is halted
-(diverged)`.
-
 A shard that stays in this list past the delay has nowhere to go. Every live
 broker outside its set may be at `max_shards` or in a region the stream may not
 use. The restore may also be waiting for a move slot, or placement may be
@@ -134,10 +123,14 @@ felixctl shard move sessions 2 --to broker-3 --cache
 ```
 
 A shard is named by its stream (or cache, with `--cache`) and shard number. The move
-runs like one placement started: the destination copies the log, the leader
-is fenced once it is close, and the destination takes over once the leader
-has drained. Clients see what they see for any move: publishes are held for
-the switch-over and forwarded, and subscriptions follow the shard.
+runs like one placement started. If the destination already holds a copy of a
+durable shard, its leader hands leadership to it once it has caught up. If it
+does not, the leader adds the destination as a learner, waits for it to catch
+up, and swaps it in for one member through joint consensus, handing its
+leadership on first when its own seat moves. An in-memory shard has no log to
+copy: its owner releases it and the destination takes over. Publishes in the
+switch-over are refused as retryable, as `moving` for an in-memory shard, and
+the client sends them again. Subscriptions follow the shard.
 
 It is refused, with the reason, where placement would not make it: the
 destination is not live, already leads the shard or is full, the shard is
@@ -167,21 +160,11 @@ even, pause placement first.
 felixctl shard move cancel orders 0
 ```
 
-Any move can be cancelled, whoever started it:
-
-- **Staged.** The destination is dropped (unless the stream already kept a
-  copy there, or the shard has three copies with it, which a later trim takes
-  back to two) and the leader carries on as if nothing happened.
-- **Fenced.** The leader that stopped serves again, at a new generation. It
-  still has every write it accepted, because nobody else has led the shard
-  since. Publishes held for the move go to it, and subscriptions that were
-  told to follow the shard find it again and resume where they were, with no
-  gap and no duplicate.
-- **Cut over.** It is finished and cannot be cancelled. Move the shard back.
-
-A cancelled move keeps its start time, which puts the shard behind others for
-placement's next move. It does not stop placement choosing the same move
-again, which for a draining broker it will: pause first.
+In 0.8 nothing is left in flight for an operator to take back, so the command
+is refused with `not_moving` for every shard. A Raft group's membership change
+is one entry its leader commits, and an in-memory shard's release ends on its
+owner's next heartbeat. To undo a move, move the shard back, and pause
+placement first if it may choose the same move again.
 
 ## Pausing placement
 
@@ -192,8 +175,8 @@ felixctl placement resume
 
 Paused, placement starts no moves of its own, on any control-plane instance:
 not a drain's, not a rebalance's, not a follower replacement. Moves already
-under way finish, because a fenced leader has stopped serving and leaving it
-there would keep its shard down; cancel one to stop it. New shards are still
+under way finish, because stopping one halfway would leave its shard without a
+new owner. New shards are still
 placed, a broker that dies still has its shards failed over, and you can
 still move shards by hand.
 
@@ -251,10 +234,10 @@ felixctl shard move orders 0 --to broker-3
 felixctl shard moves                       # watch LAG fall, then the row go
 ```
 
-Changed your mind while it was fenced?
+Changed your mind once it has landed? Move it back:
 
 ```bash
-felixctl shard move cancel orders 0      # broker-1 takes it back
+felixctl shard move orders 0 --to broker-1
 ```
 
 Then `resume` when placement may even things out again.
