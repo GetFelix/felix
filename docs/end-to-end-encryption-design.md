@@ -290,10 +290,10 @@ The reader still checks that the record it fetched names the same producer
 id, sequence and data key, so a broker that serves a different record there
 is caught.
 
-End-to-end streams are durable. An in-memory stream has no `stream_read` to
-fetch a batch's last record with, and loses its producer sequences with its
-leader, which the replay checks depend on. Creating an encrypted in-memory
-stream is refused.
+Decided: end-to-end streams are durable in the first version. An in-memory
+stream has no `stream_read` to fetch a batch's last record with, and loses its
+producer sequences with its leader, which the replay checks depend on. Creating
+an encrypted in-memory stream is refused until both are built (#3922).
 
 What each case costs:
 
