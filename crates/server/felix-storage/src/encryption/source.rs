@@ -1,0 +1,266 @@
+//! Where a shard's keyring comes from when it opens: the `keyring` file in
+//! its directory, opened with its tenant's key, or a new one made and stored
+//! before the shard writes anything.
+//!
+//! The tenant keys themselves are behind [`TenantKeys`], so this module does
+//! not know where they live. The broker answers from the metadata store,
+//! with each private half unwrapped by the root key's custody; tests answer
+//! from memory.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use felix_keys::{HybridPrivateKey, KeyId};
+
+use super::SegmentKeys;
+use super::keyring::{Keyring, KeyringError};
+
+/// What a node knows about whether a tenant's data is encrypted.
+#[derive(Clone)]
+pub enum TenantStatus {
+    /// The tenant encrypts, and this is the key a new keyring is wrapped to.
+    Encrypts(Arc<HybridPrivateKey>),
+    /// The tenant does not encrypt.
+    Plaintext,
+    /// The node cannot tell: the tenant encrypts but the node does not hold
+    /// its key yet, or the tenant's status has not been learned. A shard
+    /// without a keyring must not open, because writing now could put
+    /// plaintext in a tenant that encrypts.
+    Unknown,
+}
+
+/// The tenant keys a node holds.
+pub trait TenantKeys: Send + Sync {
+    /// The key a new keyring for `tenant` is wrapped to, or `None` when the
+    /// tenant's data is not encrypted.
+    ///
+    /// Implementations that can be unsure must override [`Self::status`]:
+    /// this cannot say "unknown", and [`KeyringSource`] only asks `status`.
+    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>>;
+
+    /// Whether `tenant` encrypts, with its current key. Answers
+    /// [`TenantStatus::Unknown`] when the node cannot tell yet, so
+    /// [`KeyringSource::open`] fails closed. The default trusts
+    /// [`Self::current`], which is only right for an implementation that is
+    /// always sure.
+    fn status(&self, tenant: &str) -> TenantStatus {
+        match self.current(tenant) {
+            Some(key) => TenantStatus::Encrypts(key),
+            None => TenantStatus::Plaintext,
+        }
+    }
+
+    /// The key with id `id`, current or older, for a keyring that was
+    /// wrapped before the tenant's key rotated. `None` when the node no
+    /// longer holds it.
+    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>>;
+}
+
+/// A shard's keyring open that was refused, with the shard's directory. It
+/// travels as the inner error of an [`io::Error`] so a caller can tell it
+/// from an I/O fault: see [`refused_keyring`].
+#[derive(Debug)]
+pub struct ShardKeyringError {
+    pub dir: PathBuf,
+    pub error: KeyringError,
+}
+
+impl fmt::Display for ShardKeyringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.dir.display(), self.error)
+    }
+}
+
+impl std::error::Error for ShardKeyringError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// The keyring error behind `err`, when `err` is a refused keyring open and
+/// not an I/O fault. Those are kept and alerted on, never retried.
+pub fn refused_keyring(err: &io::Error) -> Option<&KeyringError> {
+    err.get_ref()?
+        .downcast_ref::<ShardKeyringError>()
+        .map(|refused| &refused.error)
+}
+
+/// Opens or makes the keyring of each shard a provider opens.
+pub struct KeyringSource {
+    cluster: String,
+    tenants: Arc<dyn TenantKeys>,
+    now_ms: fn() -> u64,
+}
+
+impl KeyringSource {
+    /// A source for the shards of `cluster`, under the tenant keys in
+    /// `tenants`.
+    pub fn new(cluster: impl Into<String>, tenants: Arc<dyn TenantKeys>) -> Self {
+        Self {
+            cluster: cluster.into(),
+            tenants,
+            now_ms: unix_ms,
+        }
+    }
+
+    /// The keyring of the shard in `dir`, which belongs to `tenant`.
+    ///
+    /// - With a `keyring` file, it is opened with the tenant key it names,
+    ///   current or older. When the node no longer holds that key, the open
+    ///   fails: sealed segments cannot be read without it.
+    /// - Without one, and with a current tenant key, a new keyring is made
+    ///   and stored, synced, before this returns, so no segment ever names a
+    ///   key that is not on disk. `dir` is made if it does not exist.
+    /// - Without one, and a tenant that does not encrypt, the shard is
+    ///   plaintext and this answers `None`.
+    /// - Without one, and a tenant whose status is unknown, the open is
+    ///   refused with [`KeyringError::UnknownTenantKey`] and nothing is
+    ///   written.
+    pub fn open(&self, dir: &Path, tenant: &str) -> Result<Option<SegmentKeys>, KeyringError> {
+        self.open_with(dir, tenant, || self.tenants.status(tenant))
+    }
+
+    /// [`Self::open`] with the tenant's status read by the caller, so one
+    /// read can decide both a marker and the keyring made after it.
+    pub(crate) fn open_with(
+        &self,
+        dir: &Path,
+        tenant: &str,
+        status: impl FnOnce() -> TenantStatus,
+    ) -> Result<Option<SegmentKeys>, KeyringError> {
+        let scope = scope(&self.cluster, tenant);
+        if let Some(keyring) = Keyring::load(dir)? {
+            let wrapped_to = keyring.tenant_key();
+            let key = self
+                .tenants
+                .by_id(tenant, wrapped_to)
+                .ok_or(KeyringError::MissingTenantKey(wrapped_to))?;
+            let open = keyring.open(&scope, &key)?;
+            return Ok(Some(SegmentKeys::new(open)));
+        }
+        let key = match status() {
+            TenantStatus::Encrypts(key) => key,
+            TenantStatus::Plaintext => return Ok(None),
+            TenantStatus::Unknown => {
+                return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
+            }
+        };
+        let (keyring, open) = Keyring::create(&scope, key.public_key(), (self.now_ms)())?;
+        // Durable: the directory's own entry must survive a crash with the
+        // keyring in it.
+        crate::io::create_dir_all_durable(dir)?;
+        keyring.store(dir)?;
+        Ok(Some(SegmentKeys::new(open)))
+    }
+
+    /// A source that answers `tenant`'s status as it is now for as long as it
+    /// lives, so one decision (a marker, then the keyring) is made on one
+    /// read.
+    pub(crate) fn pinned(&self, tenant: &str) -> Self {
+        Self {
+            cluster: self.cluster.clone(),
+            tenants: Arc::new(PinnedTenant {
+                inner: Arc::clone(&self.tenants),
+                tenant: tenant.to_owned(),
+                status: self.tenants.status(tenant),
+            }),
+            now_ms: self.now_ms,
+        }
+    }
+
+    /// What the node knows about `tenant` now.
+    pub(crate) fn status(&self, tenant: &str) -> TenantStatus {
+        self.tenants.status(tenant)
+    }
+
+    /// Whether `tenant` has a current key, so a shard it opens now is
+    /// sealed. `false` for an unknown tenant: [`Self::open`] refuses those.
+    pub fn encrypts(&self, tenant: &str) -> bool {
+        matches!(self.tenants.status(tenant), TenantStatus::Encrypts(_))
+    }
+}
+
+/// [`KeyringSource::pinned`]'s tenant keys.
+struct PinnedTenant {
+    inner: Arc<dyn TenantKeys>,
+    tenant: String,
+    status: TenantStatus,
+}
+
+impl TenantKeys for PinnedTenant {
+    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
+        self.inner.current(tenant)
+    }
+
+    fn status(&self, tenant: &str) -> TenantStatus {
+        if tenant == self.tenant {
+            self.status.clone()
+        } else {
+            self.inner.status(tenant)
+        }
+    }
+
+    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+        self.inner.by_id(tenant, id)
+    }
+}
+
+impl fmt::Debug for KeyringSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyringSource")
+            .field("cluster", &self.cluster)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A [`KeyringSource`] shared by the shards of a provider, for
+/// [`crate::log::LogConfig::keyrings`]. Two are equal only when they are the
+/// same source.
+#[derive(Clone)]
+pub struct Keyrings(pub Arc<KeyringSource>);
+
+impl Keyrings {
+    pub fn new(source: KeyringSource) -> Self {
+        Self(Arc::new(source))
+    }
+}
+
+impl fmt::Debug for Keyrings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq for Keyrings {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Keyrings {}
+
+/// The scope a shard's data keys are wrapped under: the cluster id's length
+/// as a `u32`, the cluster id and the tenant name. A keyring copied to
+/// another cluster or tenant does not open there, even under the same tenant
+/// key, and the length keeps two pairs from giving the same bytes.
+pub fn scope(cluster: &str, tenant: &str) -> Vec<u8> {
+    let cluster_len = u32::try_from(cluster.len()).expect("a cluster id is under 64 KiB");
+    let mut out = Vec::with_capacity(4 + cluster.len() + tenant.len());
+    out.extend_from_slice(&cluster_len.to_be_bytes());
+    out.extend_from_slice(cluster.as_bytes());
+    out.extend_from_slice(tenant.as_bytes());
+    out
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests;

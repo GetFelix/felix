@@ -32,7 +32,7 @@ use super::wire::WireStart;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{crash_point, durable_mark};
-use crate::encryption::OpenKeyring;
+use crate::encryption::{Keyring, OpenKeyring};
 use crate::log::Index;
 use crate::log::LogConfig;
 use crate::raft_log::snapshot::{SnapshotId, StoredSnapshot};
@@ -291,6 +291,10 @@ impl CopyRoot {
             }),
             Role::Learner => None,
         };
+        // One status read for the marker and every keyring this opens.
+        let pinned = config.pinned();
+        let config = &pinned;
+        self.mark_sealing(config).await?;
         let marks = self.mark_log().for_copy(std::sync::Arc::from(shard), copy);
         // The stopped member's log is closed, but the batch still marks its
         // last flushed position once, which would land over this lowering
@@ -379,6 +383,14 @@ pub(super) async fn start_with(
     let label = dir.display().to_string();
     let step = || crash_point::reached(dir);
     let gap_end = base.first_index.checked_sub(1);
+    // A kept copy's sealed records and snapshot open only under its
+    // keyring, so a copy with none takes it before its own is opened or
+    // made below.
+    if let Some(kept) = &start.kept {
+        carry_keyring(kept, dir)?;
+    }
+    let keyed = config.keyed_in(dir)?;
+    let config = &keyed;
 
     state_file::store(dir, BUILDING, &[])?;
     step()?;
@@ -813,6 +825,25 @@ pub(super) fn copy_kept(
     Ok(())
 }
 
+/// Give `dir` the keyring of the kept copy `kept` when it has none. A
+/// rotation carries the keyring into the new copy, so a kept copy and the
+/// copy it was replaced by share one; a kept copy under another keyring is
+/// an error, since its records would not open here.
+pub(super) fn carry_keyring(kept: &Path, dir: &Path) -> io::Result<()> {
+    let Some(theirs) = Keyring::load(kept).map_err(io::Error::other)? else {
+        return Ok(());
+    };
+    match Keyring::load(dir).map_err(io::Error::other)? {
+        None => theirs.store(dir).map_err(io::Error::other),
+        Some(ours) if ours.id() == theirs.id() => Ok(()),
+        Some(_) => Err(invalid(format!(
+            "{}: the kept copy {} was sealed under another keyring",
+            dir.display(),
+            kept.display()
+        ))),
+    }
+}
+
 /// Present in a copy while a finished staging log moves into it. A start of
 /// the adoption over it rolls forward.
 pub const ADOPTING: &str = "base-adopting";
@@ -840,6 +871,9 @@ pub fn adopt_staged(
             super::staging::discard(dir)?;
             return Ok(false);
         }
+        // Checked before the copy is emptied: staged bytes the copy's
+        // keyring does not cover are refused, never moved in.
+        staged_matches_keyring(dir)?;
         super::commit_id::store(dir, Index::ZERO, 0)?;
         empty_log(dir)?;
         step()?;
@@ -867,6 +901,52 @@ pub fn adopt_staged(
     crate::fs::remove_file(&marker)?;
     crate::io::sync_dir(dir)?;
     Ok(true)
+}
+
+/// Refuse a staging log whose segments are in the clear under a sealed
+/// copy, or sealed under a copy with no keyring. The headers say which, not
+/// under which keyring: [`super::staging::Staging::begin`] holds that.
+pub(super) fn staged_matches_keyring(dir: &Path) -> io::Result<()> {
+    let sealed_copy = Keyring::load(dir).map_err(io::Error::other)?.is_some();
+    let staging = super::staging::staging_dir(dir);
+    if !crate::fs::try_exists(&staging)? {
+        return Ok(());
+    }
+    for entry in crate::fs::read_dir(&staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if parse_frame_segment_file_name(name).is_none() {
+            continue;
+        }
+        let Ok(header) = FrameSegmentHeader::decode(&crate::fs::read(entry.path())?) else {
+            super::staging::discard(dir)?;
+            return Err(invalid(format!(
+                "{}: staged segment {name} has a header that does not decode",
+                dir.display()
+            )));
+        };
+        if header.seal.is_some() != sealed_copy {
+            super::staging::discard(dir)?;
+            return Err(invalid(format!(
+                "{}: staged segment {name} is {} but the copy is {}",
+                dir.display(),
+                if header.seal.is_some() {
+                    "sealed"
+                } else {
+                    "in the clear"
+                },
+                if sealed_copy {
+                    "sealed"
+                } else {
+                    "in the clear"
+                },
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `dir`'s log holds no record, purged id or snapshot: the blank
@@ -959,7 +1039,8 @@ fn open_under(
     config: &LogConfig,
     lock: DirLock,
 ) -> io::Result<FrameStore> {
-    FrameStore::open_holding(dir, label, FrameStoreConfig::from(config), lock)
+    let config = config.keyed_in(dir)?;
+    FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)
         .map_err(io::Error::other)
 }
 

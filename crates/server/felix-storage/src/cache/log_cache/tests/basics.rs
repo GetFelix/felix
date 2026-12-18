@@ -365,3 +365,73 @@ async fn a_forgotten_index_reads_the_log_as_it_now_is() {
         Some(&b"v3"[..])
     );
 }
+
+/// Tenant keys holding one key for [`T`] only.
+struct OnlyT(std::sync::Arc<felix_keys::HybridPrivateKey>);
+
+impl crate::encryption::TenantKeys for OnlyT {
+    fn current(&self, tenant: &str) -> Option<std::sync::Arc<felix_keys::HybridPrivateKey>> {
+        (tenant == T).then(|| std::sync::Arc::clone(&self.0))
+    }
+
+    fn by_id(
+        &self,
+        tenant: &str,
+        id: felix_keys::KeyId,
+    ) -> Option<std::sync::Arc<felix_keys::HybridPrivateKey>> {
+        (tenant == T && id == self.0.public_key().id()).then(|| std::sync::Arc::clone(&self.0))
+    }
+}
+
+#[tokio::test]
+async fn a_cache_of_an_encrypting_tenant_is_sealed_and_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = std::sync::Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    let keyed = || LogConfig {
+        keyrings: Some(crate::encryption::Keyrings::new(
+            crate::encryption::KeyringSource::new(
+                "cluster",
+                std::sync::Arc::new(OnlyT(std::sync::Arc::clone(&key))),
+            ),
+        )),
+        ..config()
+    };
+    {
+        let cache = LogCache::open(dir.path(), keyed()).expect("open");
+        cache
+            .put(
+                T,
+                NS,
+                C,
+                0,
+                "k",
+                Bytes::from_static(b"a-sealed-value"),
+                None,
+            )
+            .await
+            .unwrap();
+        cache.shutdown().await.expect("shutdown");
+    }
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(&next).expect("dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                assert!(
+                    !bytes.windows(14).any(|w| w == b"a-sealed-value"),
+                    "{} holds the value in the clear",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let reopened = LogCache::open(dir.path(), keyed()).expect("reopen");
+    assert_eq!(
+        reopened.get(T, NS, C, 0, "k").await.unwrap().as_deref(),
+        Some(&b"a-sealed-value"[..])
+    );
+}

@@ -646,6 +646,9 @@ directory is renamed into `.kept/` beside it as `<name>.<copy id>` (a number
 follows if that name is taken), which is the record a re-form reads, and a new
 directory gets a new copy id. A directory holding
 only a copy file has no records, so it is reused rather than kept. A
+sealed copy's `keyring` moves into `.kept/` with it and goes into the new
+directory too (`docs/storage-format.md`, "`keyring`: a shard's wrapped data
+keys"). A
 directory whose log was poisoned in its last run is rotated before its log is opened
 (`RotateReason::Poisoned`). A `CopyRoot` opens
 only from a `GatePassed`, which the gate (`raft_copy::check`) returns for a

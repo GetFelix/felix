@@ -162,6 +162,16 @@ pub struct LogConfig {
     /// oldest plaintext first. See `docs/storage-format.md`, "Sealed
     /// records".
     pub keys: Option<crate::encryption::SegmentKeys>,
+    /// Where a provider finds each shard's keyring as it opens it. A
+    /// provider with one sets [`Self::keys`] per shard from it, from the
+    /// `keyring` file in the shard's directory or a new one; a single log
+    /// opened on its own goes by [`Self::keys`] alone.
+    pub keyrings: Option<crate::encryption::Keyrings>,
+    /// The tenant whose shard this log is, for a Raft copy: its open takes
+    /// [`Self::keys`] from [`Self::keyrings`], from the `keyring` file in
+    /// the directory it settles on, which a rotation or a re-form can
+    /// change. `None` for any other log.
+    pub tenant: Option<std::sync::Arc<str>>,
 }
 
 /// A cache of open sealed segments that several logs share, so the descriptors
@@ -385,6 +395,113 @@ impl LogConfig {
     pub(crate) fn keyring(&self) -> Option<&crate::encryption::OpenKeyring> {
         self.keys.as_ref().map(|keys| &*keys.0)
     }
+
+    /// This configuration for the shard of `tenant` in `dir`: with that
+    /// shard's keyring when there is a [`Self::keyrings`] source, as it is
+    /// otherwise. Makes and stores a new keyring when the tenant has a key
+    /// and the shard has none.
+    ///
+    // The provider paths call this before `DiskLog::open_shared` takes the
+    // directory lock, so two processes could both make a keyring. Taking the
+    // lock first needs the open paths reshaped; not done here.
+    pub(crate) fn for_shard(self, dir: &std::path::Path, tenant: &str) -> Result<Self> {
+        self.for_shard_with(dir, tenant, None)
+    }
+
+    /// [`Self::for_shard`] under a `status` the caller already read, if any.
+    fn for_shard_with(
+        mut self,
+        dir: &std::path::Path,
+        tenant: &str,
+        status: Option<crate::encryption::TenantStatus>,
+    ) -> Result<Self> {
+        if let Some(keyrings) = &self.keyrings {
+            let opened = match status {
+                Some(status) => keyrings.0.open_with(dir, tenant, || status),
+                None => keyrings.0.open(dir, tenant),
+            };
+            self.keys = opened.map_err(|err| match err {
+                crate::encryption::KeyringError::Io(err) => StorageError::from(err),
+                crate::encryption::KeyringError::Corrupt(corruption) => {
+                    StorageError::Corruption(corruption)
+                }
+                // Typed so a caller can tell a refusal from an I/O fault.
+                other => StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    crate::encryption::ShardKeyringError {
+                        dir: dir.to_path_buf(),
+                        error: other,
+                    },
+                )),
+            })?;
+        }
+        Ok(self)
+    }
+
+    /// This configuration for the Raft copy in `dir`: with the keys of the
+    /// `keyring` file there when it names a [`Self::tenant`] and has a
+    /// [`Self::keyrings`] source, as it is otherwise. Called at each open of
+    /// a copy's log, since the keyring in a directory can change between
+    /// two opens.
+    #[cfg(feature = "raft")]
+    pub(crate) fn keyed_in(&self, dir: &std::path::Path) -> std::io::Result<Self> {
+        let config = self.clone();
+        match &self.tenant {
+            Some(tenant) => config.for_shard(dir, tenant).map_err(std::io::Error::other),
+            None => Ok(config),
+        }
+    }
+
+    /// This configuration with its tenant's status read once now and kept: the
+    /// marker and the keyring an operation makes then agree. Taken at the
+    /// start of each operation, since the status can change between two.
+    #[cfg(feature = "raft")]
+    pub(crate) fn pinned(&self) -> Self {
+        let mut config = self.clone();
+        if let (Some(tenant), Some(keyrings)) = (&self.tenant, &self.keyrings) {
+            config.keyrings = Some(crate::encryption::Keyrings::new(keyrings.0.pinned(tenant)));
+        }
+        config
+    }
+
+    /// The tenant's status in [`Self::keyrings`], read once, for
+    /// [`Self::keyed_in_as`] and [`Self::may_seal_as`].
+    #[cfg(feature = "raft")]
+    pub(crate) fn tenant_status(&self) -> Option<crate::encryption::TenantStatus> {
+        match (&self.tenant, &self.keyrings) {
+            (Some(tenant), Some(keyrings)) => Some(keyrings.0.status(tenant)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::keyed_in`] under a `status` read by [`Self::tenant_status`].
+    #[cfg(feature = "raft")]
+    pub(crate) fn keyed_in_as(
+        &self,
+        dir: &std::path::Path,
+        status: Option<crate::encryption::TenantStatus>,
+    ) -> std::io::Result<Self> {
+        match &self.tenant {
+            Some(tenant) => self
+                .clone()
+                .for_shard_with(dir, tenant, status)
+                .map_err(std::io::Error::other),
+            None => Ok(self.clone()),
+        }
+    }
+
+    /// Whether a Raft copy opened under this configuration may write a
+    /// sealed segment: its tenant has a key in [`Self::keyrings`].
+    #[cfg(feature = "raft")]
+    pub(crate) fn may_seal(&self) -> bool {
+        Self::may_seal_as(self.tenant_status().as_ref())
+    }
+
+    /// Whether `status` is a tenant with a key.
+    #[cfg(feature = "raft")]
+    pub(crate) fn may_seal_as(status: Option<&crate::encryption::TenantStatus>) -> bool {
+        matches!(status, Some(crate::encryption::TenantStatus::Encrypts(_)))
+    }
 }
 
 impl Default for LogConfig {
@@ -410,6 +527,8 @@ impl Default for LogConfig {
             retention_hold: RetentionHold::AsSaved,
             raft_log: false,
             keys: None,
+            keyrings: None,
+            tenant: None,
         }
     }
 }

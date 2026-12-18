@@ -553,9 +553,9 @@ impl DiskLogProvider {
                 }
                 let dir = layout::incarnation_dir(&self.root, shard, incarnation);
                 let label = layout::shard_label(shard);
-                let config = self.config_for(shard);
                 self.dirs
                     .created(&layout::incarnation_dir_name(shard, incarnation));
+                let config = self.config_for(shard).for_shard(&dir, &shard.tenant)?;
                 DiskLog::open_shared(
                     dir,
                     label,
