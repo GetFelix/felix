@@ -91,7 +91,7 @@ fn a_tenant_the_store_has_not_heard_of_is_unknown_until_the_control_plane_says()
     let store = store(LocalCustody::generate().unwrap());
     assert!(matches!(store.status("new"), TenantStatus::Unknown));
     assert!(store.unresolved.lock().contains("new"), "asked about");
-    store.mark_plaintext("new");
+    store.mark_plaintext("new", store.generation());
     assert!(matches!(store.status("new"), TenantStatus::Plaintext));
 }
 
@@ -141,7 +141,7 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
     let store = store(root);
 
     assert!(matches!(store.status("t1"), TenantStatus::Unknown));
-    store.mark_plaintext("t1");
+    store.mark_plaintext("t1", store.generation());
     assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
     store
         .apply(&snapshot(vec![(
@@ -495,7 +495,7 @@ fn a_none_from_before_a_listing_does_not_make_a_tenant_plaintext() {
             tenant(&[&other_cluster], &other_cluster),
         )]))
         .unwrap_err();
-    store.mark_plaintext("t1");
+    store.mark_plaintext("t1", store.generation());
     assert!(
         matches!(store.status("t1"), TenantStatus::Unknown),
         "a listed tenant is never plaintext on a stale answer"
@@ -524,7 +524,7 @@ fn refused_tenants_are_counted_until_the_control_plane_answers_for_them() {
         store
             .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
             .unwrap();
-        store.mark_plaintext("t2");
+        store.mark_plaintext("t2", store.generation());
         assert_eq!(status.report().unresolved_tenants, 0);
     });
     assert!(
@@ -597,12 +597,12 @@ fn a_deleted_tenant_made_again_starts_unknown_and_can_be_plaintext() {
         .unwrap_err();
     store.status("t1");
     assert_eq!(status.report().unresolved_tenants, 1);
-    store.mark_plaintext("t1");
+    store.mark_plaintext("t1", store.generation());
     assert!(matches!(store.status("t1"), TenantStatus::Unknown));
 
     status.tenant_deleted("t1");
     assert_eq!(status.report().unresolved_tenants, 0, "pending cleared");
-    store.mark_plaintext("t1");
+    store.mark_plaintext("t1", store.generation());
     assert!(
         matches!(store.status("t1"), TenantStatus::Plaintext),
         "a tenant made again as plaintext is plaintext"
@@ -625,4 +625,24 @@ async fn removing_a_tenant_from_the_broker_clears_what_the_store_learned() {
     assert_eq!(status.report().unresolved_tenants, 1);
     broker.remove_tenant("t1").await.unwrap();
     assert_eq!(status.report().unresolved_tenants, 0);
+}
+
+#[test]
+fn a_none_answer_from_before_a_tenant_was_deleted_does_not_make_it_plaintext() {
+    let store = Arc::new(store(LocalCustody::generate().unwrap()));
+    let status = store.status_handle();
+    status.attach(&store);
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    // The per-tenant fetch is asked; the tenant is deleted and made again
+    // with a key; the old fetch then answers "none".
+    let asked_at = store.generation();
+    status.tenant_deleted("t1");
+    store.mark_plaintext("t1", asked_at);
+    assert!(
+        matches!(store.status("t1"), TenantStatus::Unknown),
+        "an answer about the deleted tenant made its successor plaintext"
+    );
+    // An answer asked after the deletion is taken.
+    store.mark_plaintext("t1", store.generation());
+    assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
 }
