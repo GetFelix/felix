@@ -26,7 +26,7 @@ pub enum KeyError {
     #[error("the wrapped key does not open under this key and context")]
     Unwrap,
     /// The holder has only a public key, so it can wrap but not open.
-    #[error("this custody holds only a public key and cannot open keys")]
+    #[error("only the public half is held, so nothing can be unwrapped")]
     WrapOnly,
     /// The underlying library refused an operation it should not refuse,
     /// such as an encapsulation with a valid key.
