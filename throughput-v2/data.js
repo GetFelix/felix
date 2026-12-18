@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797570527348,
+  "lastUpdate": 1797585693168,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87516,6 +87516,58 @@ window.BENCHMARK_DATA = {
             "range": "16060.31",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1278494.99\nmean: 1278129.10\nstdev: 16060.31\ncv: 1.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d0ce5391f2485fdc05773c5b4c484833780f9a1b",
+          "message": "test: a resumed reader may get the record from the log (#3942)\n\nThe test waited for the follower's ring to hold the record; a follower that delivered it unwatched jumps its ring past it, and the resume is served from the log through history. Accept either path, and pin the unwatched path in its own test. Spec-Unaffected: tests only.",
+          "timestamp": "2026-12-18T09:12:26Z",
+          "tree_id": "fc90a6ff938552d1279886ec2e66f051ca399c4a",
+          "url": "https://github.com/GetFelix/felix/commit/d0ce5391f2485fdc05773c5b4c484833780f9a1b"
+        },
+        "date": 1797585692352,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 529046.21,
+            "range": "45202.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529046.21\nmean: 508344.15\nstdev: 45202.35\ncv: 8.89%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 529046.21,
+            "range": "45202.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529046.21\nmean: 508344.15\nstdev: 45202.35\ncv: 8.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 118503.15,
+            "range": "2754.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 118503.15\nmean: 117715.01\nstdev: 2754.16\ncv: 2.34%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1185031.49,
+            "range": "27541.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1185031.49\nmean: 1177150.07\nstdev: 27541.59\ncv: 2.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
