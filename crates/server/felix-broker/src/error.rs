@@ -84,6 +84,12 @@ pub enum BrokerError {
     /// opened, so the same request can succeed once files close.
     #[error("durable storage: {0}")]
     OpenFileLimit(String),
+    /// A shard could not open because its tenant's encryption key is not held
+    /// here, or the tenant's status is not known yet. Nothing was opened or
+    /// written, and the shard's data is untouched; the open succeeds once the
+    /// key arrives from the control plane.
+    #[error("tenant encryption key unavailable: {0}")]
+    TenantKeyUnavailable(String),
     /// A copied record names a writer generation below the one of the record
     /// before it in this log. Nothing was written. [`replication::apply`]
     /// answers it as a [`Divergence`](crate::replication::Divergence).
@@ -257,6 +263,7 @@ impl From<felix_storage::StorageError> for BrokerError {
     fn from(err: felix_storage::StorageError) -> Self {
         match err {
             felix_storage::StorageError::Full(_) => BrokerError::StorageFull(err.to_string()),
+            _ if err.key_unavailable() => BrokerError::TenantKeyUnavailable(err.to_string()),
             _ if err.is_open_file_limit() => BrokerError::OpenFileLimit(err.to_string()),
             felix_storage::StorageError::GenerationBelowFloor {
                 offset,

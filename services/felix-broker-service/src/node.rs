@@ -500,8 +500,11 @@ where
     });
     // A sealed segment is one an older build takes for damage, so a cluster
     // member makes new keyrings once its fleet has finalized
-    // `encrypted_storage`; a lone broker has no older peer. Set before any
-    // shard opens: until then none is made.
+    // `encrypted_storage`; a lone broker has no older peer. The fleet is
+    // known only after storage opens, so until this is set every tenant
+    // answers unknown and a shard that opens first is refused, not written
+    // in the clear. Nothing opens a tenant's shard before then: the stores
+    // open their shards on first use, and Raft shards start below.
     if let Some(keys) = &tenant_keys {
         if config.membership.is_some() {
             let fleet = Arc::clone(&fleet);

@@ -199,6 +199,23 @@ impl StorageError {
         }
     }
 
+    /// The refused keyring open behind this error, when it is one: the
+    /// shard's tenant key is not held or its status is not known, and
+    /// nothing was written. Retried once the key arrives, never a fault of
+    /// the log. See [`crate::encryption::refused_keyring`].
+    pub fn key_unavailable(&self) -> bool {
+        match self {
+            StorageError::Io(err) => matches!(
+                crate::encryption::refused_keyring(err),
+                Some(
+                    crate::encryption::KeyringError::UnknownTenantKey(_)
+                        | crate::encryption::KeyringError::MissingTenantKey(_)
+                )
+            ),
+            _ => false,
+        }
+    }
+
     /// Whether this is a flush that failed, however it was wrapped. The log
     /// it happened on must stop: see [`StorageError::Poisoned`].
     pub fn is_sync_failure(&self) -> bool {

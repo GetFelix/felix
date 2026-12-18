@@ -44,3 +44,30 @@ fn a_full_disk_stays_distinct_from_other_storage_failures() {
     let other = felix_storage::StorageError::Io(std::io::Error::other("eio"));
     assert!(matches!(BrokerError::from(other), BrokerError::Storage(_)));
 }
+
+#[test]
+fn a_refused_keyring_open_is_unavailable_but_a_wrong_key_is_a_storage_fault() {
+    use felix_storage::StorageError;
+    use felix_storage::encryption::{KeyringError, ShardKeyringError};
+    let refusal = |error| {
+        StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ShardKeyringError {
+                dir: "d".into(),
+                error,
+            },
+        ))
+    };
+    assert!(matches!(
+        BrokerError::from(refusal(KeyringError::UnknownTenantKey("t".into()))),
+        BrokerError::TenantKeyUnavailable(_)
+    ));
+    assert!(matches!(
+        BrokerError::from(refusal(KeyringError::Full)),
+        BrokerError::Storage(_)
+    ));
+    assert!(matches!(
+        BrokerError::from(StorageError::Io(std::io::Error::other("disk"))),
+        BrokerError::Storage(_)
+    ));
+}

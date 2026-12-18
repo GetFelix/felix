@@ -331,6 +331,10 @@ impl ClientError {
             E::StorageFull(_) => Self::overloaded(message),
             // Nothing was opened; it can go again once descriptors free up.
             E::OpenFileLimit(_) => Self::overloaded(message),
+            // Nothing was opened or written; the tenant's key is on its way
+            // from the control plane.
+            E::TenantKeyUnavailable(_) => Self::new(ErrorCode::ShardUnavailable, message)
+                .with_reason(felix_wire::shard_unavailable_reason::NOT_READY),
             // Written to a log that was then reset: it may or may not survive.
             E::PublishSuperseded { .. } => Self::new(ErrorCode::Unacknowledged, message),
             // The trim may still land, so the caller cannot assume it did not.
