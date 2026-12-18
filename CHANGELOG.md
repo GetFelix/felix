@@ -16,7 +16,9 @@ for what the current release guarantees.
 0.8.0-preview.4 freezes storage format 9: a Raft entry is a record batch with its own
 offsets. A Raft log or producer state from an earlier preview that holds a batch piece
 is refused on open, and an earlier preview refuses a Raft copy this one has written, so
-there is no downgrade. An event batch that skips offsets now carries why, which changes
+there is no downgrade. Roll every broker to this preview before the cluster finalizes the
+new `raft_batch_entries` and `raft_cache_batch_entries` features: a build without them is
+then refused at registration. An event batch that skips offsets now carries why, which changes
 the 0.8 frame layout, so upgrade clients with the brokers. This is a preview: the 0.8.0
 release gate (#2646) has not passed, and nothing here claims the 0.8.0 performance or
 stability bounds.
