@@ -330,25 +330,29 @@ fn client_certs_are_offered_exactly_when_the_broker_binds_subjects() {
 /// first; on, a classical one is refused.
 #[test]
 fn peer_links_are_hybrid_only_exactly_when_the_broker_encrypts() {
-    let hybrid_only = |root_key: bool| {
+    let hybrid_only = |root_key: bool, durable: bool| {
         let mut config = crate::config::BrokerConfig {
             peer_transport: Some(felix_replication::peer::PeerTransportConfig::default()),
             encryption_root_key_file: root_key.then(|| "root.key".into()),
             ..crate::config::BrokerConfig::default()
         };
-        hybrid_peer_key_exchange(&mut config);
+        hybrid_peer_key_exchange(&mut config, durable);
         config
             .peer_transport
             .expect("peer transport")
             .hybrid_key_exchange_only
     };
     assert!(
-        hybrid_only(true),
+        hybrid_only(true, true),
         "an encrypting broker must refuse classical"
     );
     assert!(
-        !hybrid_only(false),
+        !hybrid_only(false, true),
         "a broker that does not encrypt keeps the default list"
+    );
+    assert!(
+        !hybrid_only(true, false),
+        "a root key with no durable storage encrypts nothing"
     );
 }
 
