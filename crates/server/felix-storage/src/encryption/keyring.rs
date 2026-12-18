@@ -107,6 +107,9 @@ pub enum KeyringError {
     /// The keyring is wrapped to this tenant key, and the node does not hold
     /// it, so the shard's sealed data cannot be read.
     MissingTenantKey(KeyId),
+    /// The shard has no keyring and the node cannot tell whether the tenant
+    /// encrypts, so opening would risk writing plaintext.
+    UnknownTenantKey(String),
     Io(io::Error),
 }
 
@@ -130,6 +133,10 @@ impl fmt::Display for KeyringError {
                     "keyring is wrapped to tenant key {id}, which this node does not hold"
                 )
             }
+            KeyringError::UnknownTenantKey(tenant) => write!(
+                f,
+                "tenant {tenant} has no keyring here and the node does not know whether it encrypts"
+            ),
             KeyringError::Io(err) => write!(f, "keyring: {err}"),
         }
     }
