@@ -297,7 +297,9 @@ and the metrics listener's `GET /encryption/tenant-keys` reports
 `unresolved_tenants` and `control_plane_reachable`, with the gauge
 `felix_tenant_keys_unresolved_tenants`. A stream whose tenant is unresolved is
 skipped by the catalog sync and applied once the tenant resolves, so it does
-not hold up other tenants' streams or readiness.
+not hold up other tenants' streams or readiness. A tenant the control plane
+deletes is forgotten as unknown or listed, so one made again under the same id
+is asked about anew.
 
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,
