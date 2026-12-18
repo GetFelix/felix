@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Short sleeps return at once so a stub run takes minutes; the deadline watchdog's long sleep is real.
+case "$1" in ''|*[!0-9.]*) exec /bin/sleep "$@" ;; esac
+[ "${1%.*}" -le 30 ] && exit 0
+exec /bin/sleep "$@"

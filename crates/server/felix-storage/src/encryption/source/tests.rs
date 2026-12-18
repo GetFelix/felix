@@ -1,0 +1,231 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use felix_keys::{HybridPrivateKey, KeyId};
+use parking_lot::Mutex;
+use tempfile::tempdir;
+
+use super::*;
+use crate::encryption::{KEYRING_FILE, Keyring, KeyringError};
+
+/// Tenant keys held in memory: a current key per tenant and every key ever
+/// current, by id.
+#[derive(Default)]
+struct Held {
+    current: Mutex<HashMap<String, Arc<HybridPrivateKey>>>,
+    all: Mutex<HashMap<(String, KeyId), Arc<HybridPrivateKey>>>,
+    unknown: Mutex<std::collections::HashSet<String>>,
+}
+
+impl Held {
+    fn rotate(&self, tenant: &str) -> Arc<HybridPrivateKey> {
+        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+        self.current.lock().insert(tenant.into(), Arc::clone(&key));
+        self.all
+            .lock()
+            .insert((tenant.into(), key.public_key().id()), Arc::clone(&key));
+        key
+    }
+
+    fn forget(&self, tenant: &str, id: KeyId) {
+        self.all.lock().remove(&(tenant.to_string(), id));
+    }
+
+    fn stop_encrypting(&self, tenant: &str) {
+        self.current.lock().remove(tenant);
+    }
+}
+
+impl TenantKeys for Held {
+    fn status(&self, tenant: &str) -> TenantStatus {
+        if self.unknown.lock().contains(tenant) {
+            return TenantStatus::Unknown;
+        }
+        match self.current(tenant) {
+            Some(key) => TenantStatus::Encrypts(key),
+            None => TenantStatus::Plaintext,
+        }
+    }
+
+    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
+        self.current.lock().get(tenant).cloned()
+    }
+
+    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+        self.all.lock().get(&(tenant.to_string(), id)).cloned()
+    }
+}
+
+fn source(held: &Arc<Held>) -> KeyringSource {
+    KeyringSource::new("cluster-a", Arc::clone(held) as Arc<dyn TenantKeys>)
+}
+
+fn same(a: &SegmentKeys, b: &SegmentKeys) -> bool {
+    a.0.id() == b.0.id()
+        && a.0.key_ids().eq(b.0.key_ids())
+        && a.0
+            .key_ids()
+            .all(|id| a.0.get(id).unwrap().expose() == b.0.get(id).unwrap().expose())
+}
+
+#[test]
+fn a_shard_of_an_encrypted_tenant_gets_a_stored_keyring_that_reopens() {
+    let held = Arc::new(Held::default());
+    let tenant_key = held.rotate("t1");
+    let root = tempdir().unwrap();
+    let dir = root.path().join("not-yet-made");
+    let source = source(&held);
+
+    let made = source.open(&dir, "t1").unwrap().expect("a keyring");
+    let stored = Keyring::load(&dir)
+        .unwrap()
+        .expect("stored before open returns");
+    assert_eq!(stored.id(), made.0.id());
+    assert_eq!(stored.tenant_key(), tenant_key.public_key().id());
+
+    let reopened = source.open(&dir, "t1").unwrap().expect("a keyring");
+    assert!(same(&made, &reopened));
+}
+
+#[test]
+fn a_tenant_without_a_key_stays_plaintext_and_writes_nothing() {
+    let held = Arc::new(Held::default());
+    let root = tempdir().unwrap();
+    let dir = root.path().join("shard");
+    assert!(source(&held).open(&dir, "t1").unwrap().is_none());
+    assert!(!dir.exists());
+    assert!(!source(&held).encrypts("t1"));
+}
+
+#[test]
+fn a_keyring_wrapped_before_a_rotation_still_opens() {
+    let held = Arc::new(Held::default());
+    held.rotate("t1");
+    let dir = tempdir().unwrap();
+    let source = source(&held);
+    let made = source.open(dir.path(), "t1").unwrap().unwrap();
+
+    held.rotate("t1");
+    let reopened = source.open(dir.path(), "t1").unwrap().unwrap();
+    assert!(same(&made, &reopened), "the keyring keeps its keys");
+}
+
+#[test]
+fn a_keyring_stays_readable_after_its_tenant_stops_encrypting() {
+    let held = Arc::new(Held::default());
+    held.rotate("t1");
+    let dir = tempdir().unwrap();
+    let source = source(&held);
+    let made = source.open(dir.path(), "t1").unwrap().unwrap();
+
+    held.stop_encrypting("t1");
+    assert!(!source.encrypts("t1"));
+    let reopened = source.open(dir.path(), "t1").unwrap().unwrap();
+    assert!(same(&made, &reopened), "sealed segments must still read");
+}
+
+#[test]
+fn a_keyring_whose_tenant_key_is_gone_is_refused() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate("t1");
+    let dir = tempdir().unwrap();
+    let source = source(&held);
+    source.open(dir.path(), "t1").unwrap().unwrap();
+
+    held.rotate("t1");
+    held.forget("t1", old.public_key().id());
+    let err = source.open(dir.path(), "t1").unwrap_err();
+    assert!(
+        matches!(err, KeyringError::MissingTenantKey(id) if id == old.public_key().id()),
+        "{err}"
+    );
+    assert!(
+        dir.path().join(KEYRING_FILE).exists(),
+        "the keyring is never replaced"
+    );
+}
+
+/// Two tenants sharing one key still get keyrings bound to their own scope,
+/// so a keyring copied into the other tenant's shard does not open there.
+#[test]
+fn a_keyring_copied_to_another_tenants_shard_does_not_open() {
+    let held = Arc::new(Held::default());
+    let key = held.rotate("t1");
+    held.current.lock().insert("t2".into(), Arc::clone(&key));
+    held.all
+        .lock()
+        .insert(("t2".into(), key.public_key().id()), Arc::clone(&key));
+    let from = tempdir().unwrap();
+    let to = tempdir().unwrap();
+    let source = source(&held);
+    source.open(from.path(), "t1").unwrap().unwrap();
+    std::fs::copy(from.path().join(KEYRING_FILE), to.path().join(KEYRING_FILE)).unwrap();
+
+    let err = source.open(to.path(), "t2").unwrap_err();
+    assert!(matches!(err, KeyringError::Keys(_)), "{err}");
+}
+
+#[test]
+fn a_keyring_copied_to_another_cluster_does_not_open() {
+    let held = Arc::new(Held::default());
+    held.rotate("t1");
+    let dir = tempdir().unwrap();
+    source(&held).open(dir.path(), "t1").unwrap().unwrap();
+
+    let other = KeyringSource::new("cluster-b", Arc::clone(&held) as Arc<dyn TenantKeys>);
+    assert!(matches!(
+        other.open(dir.path(), "t1"),
+        Err(KeyringError::Keys(_))
+    ));
+}
+
+#[test]
+fn scopes_with_the_same_bytes_split_differently_differ() {
+    assert_ne!(scope("ab", "c"), scope("a", "bc"));
+    assert_eq!(
+        scope("c1", "t1"),
+        [&2u32.to_be_bytes()[..], b"c1", b"t1"].concat()
+    );
+}
+
+#[test]
+fn an_unknown_tenant_without_a_keyring_is_refused_and_writes_nothing() {
+    let held = Arc::new(Held::default());
+    held.unknown.lock().insert("t1".into());
+    let root = tempdir().unwrap();
+    let dir = root.path().join("shard");
+    let err = source(&held).open(&dir, "t1").unwrap_err();
+    assert!(
+        matches!(&err, KeyringError::UnknownTenantKey(t) if t == "t1"),
+        "{err}"
+    );
+    assert!(!dir.exists(), "nothing is created for a refused open");
+    assert!(!source(&held).encrypts("t1"));
+}
+
+#[test]
+fn a_refused_open_is_told_apart_from_an_io_fault() {
+    use crate::log::LogConfig;
+
+    let held = Arc::new(Held::default());
+    held.unknown.lock().insert("t1".into());
+    let config = || LogConfig {
+        keyrings: Some(Keyrings::new(source(&held))),
+        ..LogConfig::default()
+    };
+    let root = tempdir().unwrap();
+    let dir = root.path().join("shard");
+
+    let refused = config().for_shard(&dir, "t1").unwrap_err();
+    let crate::error::StorageError::Io(refused) = refused else {
+        panic!("{refused}");
+    };
+    assert!(matches!(
+        refused_keyring(&refused),
+        Some(KeyringError::UnknownTenantKey(_))
+    ));
+    assert!(!dir.exists());
+
+    // A plain I/O fault carries no keyring error.
+    assert!(refused_keyring(&io::Error::other("disk")).is_none());
+}

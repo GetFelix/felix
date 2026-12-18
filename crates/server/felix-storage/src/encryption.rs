@@ -11,13 +11,19 @@
 //! - [`FileSeal`] seals a file that is replaced whole, such as `keys.idx`,
 //!   with a random nonce.
 //! - [`SegmentKeys`] is an open keyring shared by the logs of one shard.
+//! - [`KeyringSource`] opens or makes each shard's keyring as a provider
+//!   opens it, under the tenant keys a [`TenantKeys`] holds.
 
 mod body_key;
 mod keyring;
+mod source;
 
 pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, SnapshotKey, TAG_LEN};
 pub use keyring::{
     DataKeyId, KEYRING_FILE, Keyring, KeyringError, KeyringId, MAX_DATA_KEYS, OpenKeyring,
+};
+pub use source::{
+    KeyringSource, Keyrings, ShardKeyringError, TenantKeys, TenantStatus, refused_keyring, scope,
 };
 
 use std::sync::Arc;

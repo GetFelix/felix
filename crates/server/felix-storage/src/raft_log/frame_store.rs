@@ -125,7 +125,7 @@ impl From<&LogConfig> for FrameStoreConfig {
                 index_spacing_bytes: config.index_spacing_bytes,
                 preallocate: config.preallocate_segments,
                 repair_checksum_tail: config.repair_checksum_tail,
-                keys: None,
+                keys: config.keys.clone(),
             },
             fsync_mode: config.fsync_mode,
         }
