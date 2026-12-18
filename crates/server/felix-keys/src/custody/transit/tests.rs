@@ -397,3 +397,61 @@ async fn the_custody_is_used_from_an_async_runtime_through_a_blocking_thread() {
     assert_eq!(*opened.expose(), expected);
     drop(custody);
 }
+
+fn key_missing(_: &str, _: &serde_json::Value) -> (u16, serde_json::Value) {
+    (
+        400,
+        serde_json::json!({"errors": ["encryption key not found"]}),
+    )
+}
+
+#[test]
+fn a_missing_transit_key_is_a_kms_fault_not_a_refused_ciphertext() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (good, _) = stand_in(transit);
+    let key = SecretKey::generate().expect("key");
+    let wrapped = TransitCustody::new(settings(good, &token_file(&dir)))
+        .expect("custody")
+        .wrap(&key, b"ctx")
+        .expect("wrap");
+
+    let (address, _) = stand_in(key_missing);
+    let custody = TransitCustody::new(settings(address, &token_file(&dir))).expect("custody");
+    let err = custody.unwrap(&wrapped, b"ctx").expect_err("no such key");
+    assert!(matches!(err, KeyError::Custody(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("400"), "{message}");
+    assert!(message.contains("encryption key not found"), "{message}");
+}
+
+#[test]
+fn a_redirect_is_not_followed_and_nothing_is_sent_past_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (elsewhere, reached) = stand_in(transit);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = format!("http://{}", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere}/v1/transit/encrypt/felix-root\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+    });
+    let custody = TransitCustody::new(settings(address, &token_file(&dir))).expect("custody");
+    let err = custody
+        .wrap(&SecretKey::generate().expect("key"), b"ctx")
+        .expect_err("a redirect is an error");
+    let message = err.to_string();
+    assert!(message.contains("307"), "{message}");
+    assert!(message.contains("redirect"), "{message}");
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "the token and the key went to the redirect's target"
+    );
+}

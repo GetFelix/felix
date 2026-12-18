@@ -114,8 +114,10 @@ pub struct TransitCustody {
 /// One request for the client thread, and where its answer goes.
 struct Call {
     action: &'static str,
-    body: serde_json::Value,
-    answer: mpsc::SyncSender<Result<serde_json::Value, KeyError>>,
+    /// The request's JSON. Held in a buffer that is wiped on drop: it
+    /// carries a data key in the clear.
+    body: Zeroizing<Vec<u8>>,
+    answer: mpsc::SyncSender<Result<Zeroizing<Vec<u8>>, KeyError>>,
 }
 
 impl std::fmt::Debug for TransitCustody {
@@ -161,8 +163,13 @@ impl TransitCustody {
         std::thread::Builder::new()
             .name("felix-transit".to_string())
             .spawn(move || {
+                // No redirects and no proxy: a 3xx would send the token and
+                // the data key to wherever it points, and a proxy would see
+                // them in transit.
                 let client = reqwest::blocking::Client::builder()
                     .timeout(TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
                     .tls_backend_preconfigured(tls)
                     .build();
                 let client = match client {
@@ -199,8 +206,8 @@ impl TransitCustody {
     fn call(
         &self,
         action: &'static str,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, KeyError> {
+        body: Zeroizing<Vec<u8>>,
+    ) -> Result<Zeroizing<Vec<u8>>, KeyError> {
         let (answer, answered) = mpsc::sync_channel(1);
         self.calls
             .send(Call {
@@ -215,13 +222,17 @@ impl TransitCustody {
     }
 }
 
-/// Make one transit call on the client thread.
+/// Make one transit call on the client thread, answering the response body.
+///
+/// The body of a success is returned in a buffer that is wiped on drop; the
+/// copies reqwest and hyper hold while the response is read are theirs and
+/// are not wiped.
 fn send(
     client: &reqwest::blocking::Client,
     settings: &TransitSettings,
     action: &str,
-    body: &serde_json::Value,
-) -> Result<serde_json::Value, KeyError> {
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     let token = std::fs::read_to_string(&settings.token_file).map_err(|source| KeyError::Io {
         path: settings.token_file.clone(),
         source,
@@ -236,32 +247,96 @@ fn send(
     let response = client
         .post(url)
         .header("X-Vault-Token", token.trim())
-        .json(body)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        // reqwest takes the body by value, so this copy is not wiped.
+        .body(body.to_vec())
         .send()
         .map_err(|err| KeyError::Custody(format!("transit {action}: {}", without_url(err))))?;
     let status = response.status();
-    let answer: serde_json::Value = response
-        .json()
-        .map_err(|_| KeyError::Custody(format!("transit {action}: HTTP {status}, not JSON")))?;
-    if !status.is_success() {
-        // The KMS's own words: they say "permission denied" or
-        // "invalid ciphertext", never anything of the key.
-        let errors = answer
-            .get("errors")
-            .and_then(|errors| errors.as_array())
-            .map(|errors| {
-                errors
-                    .iter()
-                    .filter_map(|error| error.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .unwrap_or_default();
+    if status.is_redirection() {
         return Err(KeyError::Custody(format!(
-            "transit {action}: HTTP {status}: {errors}"
+            "transit {action}: HTTP {status}: the KMS answered with a redirect, which is not followed"
         )));
     }
-    Ok(answer)
+    let answer = response
+        .bytes()
+        .map_err(|_| KeyError::Custody(format!("transit {action}: HTTP {status}, no body")))?;
+    if status.is_success() {
+        return Ok(Zeroizing::new(answer.to_vec()));
+    }
+    let errors = serde_json::from_slice::<ErrorBody>(&answer)
+        .map_err(|_| KeyError::Custody(format!("transit {action}: HTTP {status}, not JSON")))?
+        .errors;
+    // The KMS's own words: they say "permission denied" or
+    // "invalid ciphertext", never anything of the key.
+    let errors = errors.join("; ");
+    if action == "decrypt" && refused_ciphertext(status, &errors) {
+        return Err(KeyError::Unwrap);
+    }
+    Err(KeyError::Custody(format!(
+        "transit {action}: HTTP {status}: {errors}"
+    )))
+}
+
+/// Whether a failed decrypt is the KMS refusing this ciphertext or context,
+/// which a local unwrap calls `Unwrap`. Vault and OpenBao answer 400 for it
+/// with "cipher: message authentication failed" or "invalid ciphertext". A
+/// 400 for anything else, such as a transit key that does not exist, is a
+/// configuration fault and must not read as a tampered ciphertext.
+fn refused_ciphertext(status: reqwest::StatusCode, errors: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST
+        && (errors.contains("message authentication failed")
+            || errors.contains("invalid ciphertext"))
+}
+
+#[derive(serde::Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct EncryptRequest<'a> {
+    plaintext: &'a str,
+    context: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct DecryptRequest<'a> {
+    ciphertext: &'a str,
+    context: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+struct EncryptAnswer {
+    data: EncryptData,
+}
+
+#[derive(serde::Deserialize)]
+struct EncryptData {
+    ciphertext: String,
+}
+
+#[derive(serde::Deserialize)]
+struct DecryptAnswer {
+    data: DecryptData,
+}
+
+#[derive(serde::Deserialize)]
+struct DecryptData {
+    plaintext: String,
+}
+
+/// `request` as JSON in a buffer wiped on drop. Sized up front so it never
+/// reallocates, which would leave an unwiped copy behind.
+fn json_body(
+    request: &impl serde::Serialize,
+    size_hint: usize,
+) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    let mut buffer = Zeroizing::new(Vec::with_capacity(size_hint + 64));
+    serde_json::to_writer(&mut *buffer, request)
+        .map_err(|_| custody("encode a transit request"))?;
+    Ok(buffer)
 }
 
 impl KeyCustody for TransitCustody {
@@ -271,17 +346,20 @@ impl KeyCustody for TransitCustody {
 
     fn wrap(&self, key: &SecretKey, context: &[u8]) -> Result<Vec<u8>, KeyError> {
         let plaintext = Zeroizing::new(STANDARD.encode(key.expose()));
-        let answer = self.call(
-            "encrypt",
-            serde_json::json!({
-                "plaintext": plaintext.as_str(),
-                "context": STANDARD.encode(context),
-            }),
+        let context = STANDARD.encode(context);
+        let body = json_body(
+            &EncryptRequest {
+                plaintext: plaintext.as_str(),
+                context: &context,
+            },
+            plaintext.len() + context.len(),
         )?;
-        let ciphertext = answer
-            .pointer("/data/ciphertext")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| custody("transit encrypt answered without a ciphertext"))?;
+        let answer = self.call("encrypt", body)?;
+        let ciphertext = serde_json::from_slice::<EncryptAnswer>(&answer)
+            .map_err(|_| custody("transit encrypt answered without a ciphertext"))?
+            .data
+            .ciphertext;
+        let ciphertext = ciphertext.as_str();
         if !ciphertext.starts_with("vault:v") || !ciphertext.is_ascii() {
             return Err(custody(
                 "transit encrypt answered an unknown ciphertext form",
@@ -296,28 +374,26 @@ impl KeyCustody for TransitCustody {
 
     fn unwrap(&self, wrapped: &[u8], context: &[u8]) -> Result<SecretKey, KeyError> {
         let ciphertext = decode(wrapped)?;
-        let answer = self.call(
-            "decrypt",
-            serde_json::json!({
-                "ciphertext": ciphertext,
-                "context": STANDARD.encode(context),
-            }),
+        let context = STANDARD.encode(context);
+        let body = json_body(
+            &DecryptRequest {
+                ciphertext,
+                context: &context,
+            },
+            ciphertext.len() + context.len(),
+        )?;
+        let answer = self.call("decrypt", body)?;
+        // The plaintext is the data key in base64: parsed straight into a
+        // buffer that is wiped on drop.
+        let plaintext = Zeroizing::new(
+            serde_json::from_slice::<DecryptAnswer>(&answer)
+                .map_err(|_| custody("transit decrypt answered without a plaintext"))?
+                .data
+                .plaintext,
         );
-        // A changed ciphertext or another context is the KMS refusing the
-        // decrypt, which is what a local unwrap calls `Unwrap`.
-        let answer = match answer {
-            Err(KeyError::Custody(message)) if message.contains("HTTP 400") => {
-                return Err(KeyError::Unwrap);
-            }
-            other => other?,
-        };
-        let plaintext = answer
-            .pointer("/data/plaintext")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| custody("transit decrypt answered without a plaintext"))?;
         let bytes = Zeroizing::new(
             STANDARD
-                .decode(plaintext)
+                .decode(plaintext.as_bytes())
                 .map_err(|_| custody("transit decrypt answered a plaintext that is not base64"))?,
         );
         let bytes: [u8; SECRET_KEY_LEN] = bytes
