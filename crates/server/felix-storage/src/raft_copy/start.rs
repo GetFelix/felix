@@ -868,6 +868,9 @@ pub fn adopt_staged(
             super::staging::discard(dir)?;
             return Ok(false);
         }
+        // Checked before the copy is emptied: staged bytes the copy's
+        // keyring does not cover are refused, never moved in.
+        staged_matches_keyring(dir)?;
         super::commit_id::store(dir, Index::ZERO, 0)?;
         empty_log(dir)?;
         step()?;
@@ -895,6 +898,48 @@ pub fn adopt_staged(
     crate::fs::remove_file(&marker)?;
     crate::io::sync_dir(dir)?;
     Ok(true)
+}
+
+/// Refuse a staging log whose segments are in the clear under a sealed
+/// copy, or sealed under a copy with no keyring. The headers say which, not
+/// under which keyring: [`super::staging::Staging::begin`] holds that.
+pub(super) fn staged_matches_keyring(dir: &Path) -> io::Result<()> {
+    let sealed_copy = Keyring::load(dir).map_err(io::Error::other)?.is_some();
+    let staging = super::staging::staging_dir(dir);
+    if !crate::fs::try_exists(&staging)? {
+        return Ok(());
+    }
+    for entry in crate::fs::read_dir(&staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if parse_frame_segment_file_name(name).is_none() {
+            continue;
+        }
+        let Ok(header) = FrameSegmentHeader::decode(&crate::fs::read(entry.path())?) else {
+            continue;
+        };
+        if header.seal.is_some() != sealed_copy {
+            super::staging::discard(dir)?;
+            return Err(invalid(format!(
+                "{}: staged segment {name} is {} but the copy is {}",
+                dir.display(),
+                if header.seal.is_some() {
+                    "sealed"
+                } else {
+                    "in the clear"
+                },
+                if sealed_copy {
+                    "sealed"
+                } else {
+                    "in the clear"
+                },
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `dir`'s log holds no record, purged id or snapshot: the blank
