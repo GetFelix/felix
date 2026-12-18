@@ -155,6 +155,9 @@ impl super::judge::CopyRoot {
             meta: bytes::Bytes::new(),
             data: bytes::Bytes::new(),
         };
+        // One status read for the marker and every keyring this opens.
+        let pinned = config.pinned();
+        let config = &pinned;
         self.mark_sealing(config).await?;
         super::start::start_with(dir, &start, config, Some(fold), Some(member), lock).await?;
         Ok(true)
