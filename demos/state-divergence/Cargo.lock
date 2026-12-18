@@ -975,6 +975,7 @@ dependencies = [
  "felix-client",
  "felix-common",
  "felix-kafka",
+ "felix-keys",
  "felix-mqtt",
  "felix-replication",
  "felix-router",
@@ -1082,8 +1083,15 @@ dependencies = [
 name = "felix-keys"
 version = "0.9.0-preview.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "crc32fast",
  "felix-suite",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 
@@ -3228,7 +3236,9 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",

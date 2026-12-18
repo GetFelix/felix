@@ -366,3 +366,45 @@ fn equal_limits_are_allowed() {
     };
     config.validate().expect("equal limits");
 }
+
+fn transit() -> felix_keys::TransitSettings {
+    felix_keys::TransitSettings {
+        address: "https://bao.example:8200".to_string(),
+        mount: "transit".to_string(),
+        key: "felix-root".to_string(),
+        token_file: "/run/bao/token".into(),
+        ca_file: None,
+        allow_classical_tls: false,
+    }
+}
+
+/// The root key is in one place: a file or a KMS, never both, and either
+/// needs the control plane that stores the tenant keys it opens.
+#[test]
+fn a_root_key_is_held_in_one_place_and_needs_a_control_plane() {
+    let both = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        encryption_root_key_file: Some("root.key".into()),
+        encryption_transit: Some(transit()),
+        ..BrokerConfig::default()
+    };
+    let message = format!("{:#}", both.validate().expect_err("both"));
+    assert!(message.contains("both set"), "{message}");
+
+    let alone = BrokerConfig {
+        encryption_transit: Some(transit()),
+        ..BrokerConfig::default()
+    };
+    let message = format!("{:#}", alone.validate().expect_err("no control plane"));
+    assert!(message.contains("FELIX_CONTROLPLANE_URL"), "{message}");
+
+    let transit_only = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        encryption_transit: Some(transit()),
+        ..BrokerConfig::default()
+    };
+    transit_only
+        .validate()
+        .expect("a KMS root with a control plane");
+    assert!(transit_only.encrypts());
+}

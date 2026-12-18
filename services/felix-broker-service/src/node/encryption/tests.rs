@@ -114,3 +114,27 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
     assert!(source.encrypts("t1"));
     assert!(!source.encrypts("t2"));
 }
+
+#[tokio::test]
+async fn a_transit_root_that_cannot_be_reached_stops_the_start() {
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("token"), "s.token").unwrap();
+    let config = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        encryption_transit: Some(felix_keys::TransitSettings {
+            address: "http://bao.example:8200".to_string(),
+            mount: "transit".to_string(),
+            key: "felix-root".to_string(),
+            token_file: dir.path().join("token"),
+            ca_file: None,
+            allow_classical_tls: false,
+        }),
+        ..BrokerConfig::default()
+    };
+    let err = keyrings(&config, Some(dir.path()), &None, &shutdown)
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("must be https"), "{message}");
+}

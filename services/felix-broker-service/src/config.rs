@@ -136,6 +136,10 @@ pub struct BrokerConfig {
     /// `None` means shards open without keys and stay plaintext.
     /// `FELIX_ENCRYPTION_ROOT_KEY_FILE`.
     pub encryption_root_key_file: Option<std::path::PathBuf>,
+    /// The encryption root key as an OpenBao or Vault transit key, in place
+    /// of [`BrokerConfig::encryption_root_key_file`].
+    /// `FELIX_ENCRYPTION_TRANSIT_ADDR` and its companions.
+    pub encryption_transit: Option<felix_keys::TransitSettings>,
     /// Cluster membership identity, when this broker joins one.
     pub membership: Option<MembershipConfig>,
     /// Broker-internal transport, present only when this broker joins a cluster.
@@ -351,6 +355,11 @@ impl std::fmt::Debug for BrokerConfig {
 }
 
 impl BrokerConfig {
+    /// Whether this broker has an encryption root key, in a file or a KMS.
+    pub fn encrypts(&self) -> bool {
+        self.encryption_root_key_file.is_some() || self.encryption_transit.is_some()
+    }
+
     /// Every client-facing listener address, in bind order.
     ///
     /// Consecutive ports from `quic_bind`. The first is the one an existing
@@ -503,6 +512,7 @@ impl Default for BrokerConfig {
             node_refresh_token_file: None,
             node_token_file: None,
             encryption_root_key_file: None,
+            encryption_transit: None,
             controlplane_sync_interval_ms: 2000,
             start_without_controlplane: false,
             controlplane_startup_wait_ms: DEFAULT_CONTROLPLANE_STARTUP_WAIT_MS,

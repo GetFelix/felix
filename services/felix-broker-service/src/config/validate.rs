@@ -168,9 +168,15 @@ impl BrokerConfig {
     /// A root key opens the tenant keys the control plane stores; with no
     /// control plane there are none to open.
     fn validate_encryption_has_a_control_plane(&self) -> Result<()> {
-        if self.encryption_root_key_file.is_some() && self.controlplane_url.is_none() {
+        if self.encryption_root_key_file.is_some() && self.encryption_transit.is_some() {
             anyhow::bail!(
-                "FELIX_ENCRYPTION_ROOT_KEY_FILE is set but FELIX_CONTROLPLANE_URL is not: \
+                "FELIX_ENCRYPTION_ROOT_KEY_FILE and FELIX_ENCRYPTION_TRANSIT_ADDR are both set: \
+                 the root key is held in one place"
+            );
+        }
+        if self.encrypts() && self.controlplane_url.is_none() {
+            anyhow::bail!(
+                "an encryption root key is set but FELIX_CONTROLPLANE_URL is not: \
                  the tenant encryption keys the root key opens are stored in the control \
                  plane, so without one no shard would ever be encrypted"
             );

@@ -52,6 +52,16 @@ pub(super) async fn build_state(
                 .with_context(|| format!("load the encryption root public key {}", path.display()))
         })
         .transpose()?;
+    let encryption_root = match (&encryption_root, &config.encryption_transit) {
+        (None, Some(settings)) => Some(
+            felix_keys::TransitCustody::new(settings.clone())
+                .map(|custody| Arc::new(custody) as Arc<dyn felix_keys::KeyCustody>)
+                .with_context(|| {
+                    format!("reach the encryption root key in {}", settings.address)
+                })?,
+        ),
+        _ => encryption_root,
+    };
 
     let readiness = Arc::new(crate::api::readiness::Readiness::with_lifecycle(
         // The same flag the metrics endpoint reads, so a drain is visible on

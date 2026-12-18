@@ -18,9 +18,22 @@ felix-suite = { path = "../../protocol/felix-suite" }
 aws-lc-rs = { workspace = true }
 crc32fast = { workspace = true }
 zeroize = { workspace = true }
+# The OpenBao/Vault transit custody (`custody/transit.rs`), behind `transit`
+# so a build that keeps its root key in a file links no HTTP client.
+reqwest = { workspace = true, features = ["blocking"], optional = true }
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[features]
+transit = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:serde_json", "dep:base64", "dep:serde"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

@@ -309,7 +309,9 @@ The waits between the steps are in the auth design doc's rotation section.
 A tenant's data is stored in the clear until it has an encryption key. Each
 key is a post-quantum hybrid key pair whose private half is sealed under the
 cluster's root key; the control plane holds only the root's public half
-(`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`) and stores only the sealed form.
+(`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`), or seals through an OpenBao or
+Vault transit key (`FELIX_ENCRYPTION_TRANSIT_ADDR`), and stores only the
+sealed form.
 
 - `POST /v1/tenants/{tenant_id}/encryption-keys` -> requires `tenant.manage`
   on `tenant:{tenant_id}`. Generates a new key version and makes it current:

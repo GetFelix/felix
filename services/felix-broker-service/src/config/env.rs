@@ -90,6 +90,7 @@ impl BrokerConfig {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from);
+        let encryption_transit = felix_keys::TransitSettings::from_env()?;
         let membership = membership_from_env(&controlplane_url, &controlplane_token)?;
         let peer_transport = match &membership {
             Some(membership) => {
@@ -431,6 +432,7 @@ impl BrokerConfig {
             node_refresh_token_file,
             node_token_file,
             encryption_root_key_file,
+            encryption_transit,
             controlplane_sync_interval_ms,
             start_without_controlplane,
             controlplane_startup_wait_ms,

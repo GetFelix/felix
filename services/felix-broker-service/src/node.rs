@@ -982,7 +982,7 @@ fn offer_client_certs(config: &mut crate::config::BrokerConfig) {
 /// once it can be broken. Every Felix build offers a hybrid group first, so
 /// this refuses no Felix peer.
 fn hybrid_peer_key_exchange(config: &mut crate::config::BrokerConfig) {
-    let encrypted = config.encryption_root_key_file.is_some();
+    let encrypted = config.encrypts();
     if let Some(peer) = config.peer_transport.as_mut() {
         peer.hybrid_key_exchange_only = encrypted;
     }

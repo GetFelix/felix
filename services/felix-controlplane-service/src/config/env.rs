@@ -141,6 +141,7 @@ impl ControlPlaneConfig {
             )
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from),
+            encryption_transit: felix_keys::TransitSettings::from_env()?,
         };
         config.validate()?;
         Ok(config)

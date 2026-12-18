@@ -9,6 +9,8 @@ mod custody;
 mod tenant;
 
 pub use custody::{KeyCustody, LocalCustody};
+#[cfg(feature = "transit")]
+pub use custody::{TransitCustody, TransitSettings};
 pub use felix_suite::{
     HybridPrivateKey, HybridPublicKey, KeyError, KeyId, SECRET_KEY_LEN, SecretKey, Suite,
     WRAPPED_KEY_LEN, WrappedKey,

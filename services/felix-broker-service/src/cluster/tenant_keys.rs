@@ -267,7 +267,7 @@ const FIRST_FETCH_RETRY: Duration = Duration::from_secs(1);
 ///
 /// Any key that does not open refuses the start, from either place: the root
 /// key or the cluster is not the one the keys were sealed for.
-pub(crate) async fn load(store: &TenantKeyStore, source: &Source) -> Result<()> {
+pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result<()> {
     let copy = read(&source.root)?;
     let deadline = Instant::now() + FIRST_FETCH_BUDGET;
     let snapshot = loop {
@@ -297,10 +297,22 @@ pub(crate) async fn load(store: &TenantKeyStore, source: &Source) -> Result<()> 
             },
         }
     };
-    store.apply(&snapshot).map_err(|errors| {
+    apply(store, snapshot).await?.map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
         anyhow::anyhow!("tenant encryption keys do not open: {}", lines.join("; "))
     })
+}
+
+/// [`TenantKeyStore::apply`] on a blocking thread: opening a key may ask a
+/// KMS, and its custody blocks on its own client.
+async fn apply(
+    store: &Arc<TenantKeyStore>,
+    snapshot: Snapshot,
+) -> Result<Result<(), Vec<anyhow::Error>>> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || store.apply(&snapshot))
+        .await
+        .context("open tenant encryption keys")
 }
 
 /// Ask the control plane every `interval` until `shutdown`, taking and
@@ -345,7 +357,7 @@ pub(crate) async fn follow(
 }
 
 async fn refresh(
-    store: &TenantKeyStore,
+    store: &Arc<TenantKeyStore>,
     source: &Source,
     last: &mut Option<Snapshot>,
 ) -> Result<()> {
@@ -353,7 +365,7 @@ async fn refresh(
     if last.as_ref() == Some(&snapshot) {
         return Ok(());
     }
-    let applied = store.apply(&snapshot);
+    let applied = apply(store, snapshot.clone()).await?;
     // Kept even when a tenant's key did not open: the next start checks
     // every key again and refuses rather than use one that does not.
     write(&source.root, &snapshot)?;
