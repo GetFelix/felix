@@ -28,7 +28,7 @@ impl OldBroker {
     async fn start(node_id: &'static str) -> Self {
         let server = QuicServer::bind(
             "127.0.0.1:0".parse().expect("addr"),
-            crate::peer::tls::server_config(None).expect("server config"),
+            crate::peer::tls::server_config(None, false).expect("server config"),
             config().quic_transport(),
         )
         .expect("bind");
@@ -223,7 +223,7 @@ async fn a_caller_without_the_bit_gets_neither_the_bit_nor_the_identity() {
     let listener = listener_with_identity().await;
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");
@@ -311,7 +311,7 @@ async fn raft_layouts_travel_only_to_a_caller_that_offered_them() {
 
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");
@@ -394,7 +394,7 @@ async fn the_incarnation_travels_only_to_a_caller_that_offered_it() {
 
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");
@@ -505,7 +505,7 @@ async fn an_older_broker_dialling_in_is_answered_the_old_way() {
     let (listener, noted) = listener_noting().await;
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");
@@ -596,7 +596,7 @@ async fn a_retired_kind_is_refused_as_before_and_the_stream_reads_on() {
     let (listener, _noted) = listener_noting().await;
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");
@@ -690,7 +690,7 @@ async fn the_control_port_travels_only_to_a_caller_that_offered_it() {
 
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");

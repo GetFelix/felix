@@ -7,6 +7,7 @@
 mod capabilities;
 mod connections;
 mod forwards;
+mod key_exchange;
 mod lanes;
 mod listener;
 mod mtls;

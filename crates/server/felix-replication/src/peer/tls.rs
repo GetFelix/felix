@@ -142,9 +142,40 @@ impl PeerTls {
     }
 }
 
-/// Build the internal listener's TLS config.
-pub(super) fn server_config(tls: Option<&PeerTls>) -> Result<ServerConfig> {
-    let builder = rustls::ServerConfig::builder_with_provider(provider())
+/// The hybrid post-quantum key exchange groups a peer endpoint keeps when
+/// [`super::PeerTransportConfig::hybrid_key_exchange_only`] is set, in order
+/// of preference. `X25519MLKEM768` is the group every rustls default offers
+/// first, so a peer on the default list agrees on it without a retry.
+pub const HYBRID_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
+    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+];
+
+/// [`provider`] for a peer endpoint: with only [`HYBRID_KX_GROUPS`] when
+/// `hybrid_only`, so a handshake that cannot agree on one fails rather than
+/// falling back to a classical group.
+pub(super) fn endpoint_provider(hybrid_only: bool) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if hybrid_only {
+        provider.kx_groups = HYBRID_KX_GROUPS.to_vec();
+    }
+    Arc::new(provider)
+}
+
+/// Build the internal listener's TLS config, offering only hybrid key
+/// exchange when `hybrid_only`.
+pub(super) fn server_config(tls: Option<&PeerTls>, hybrid_only: bool) -> Result<ServerConfig> {
+    server_config_using(tls, endpoint_provider(hybrid_only))
+}
+
+/// [`server_config`] with the given provider, so a test can build a listener
+/// with a key exchange no Felix build offers.
+pub(super) fn server_config_using(
+    tls: Option<&PeerTls>,
+    provider_for_endpoint: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<ServerConfig> {
+    let builder = rustls::ServerConfig::builder_with_provider(provider_for_endpoint)
         .with_protocol_versions(rustls::ALL_VERSIONS)
         .context("internal server protocol versions")?;
     let mut config = match tls {
@@ -187,9 +218,19 @@ pub(super) fn server_config(tls: Option<&PeerTls>) -> Result<ServerConfig> {
     Ok(ServerConfig::with_crypto(Arc::new(crypto)))
 }
 
-/// Build the peer client's TLS config.
-pub(super) fn client_config(tls: Option<&PeerTls>) -> Result<ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(provider())
+/// Build the peer client's TLS config, offering only hybrid key exchange
+/// when `hybrid_only`.
+pub(super) fn client_config(tls: Option<&PeerTls>, hybrid_only: bool) -> Result<ClientConfig> {
+    client_config_using(tls, endpoint_provider(hybrid_only))
+}
+
+/// [`client_config`] with the given provider, so a test can build a client
+/// with a key exchange no Felix build offers.
+pub(super) fn client_config_using(
+    tls: Option<&PeerTls>,
+    provider_for_endpoint: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(provider_for_endpoint)
         .with_protocol_versions(rustls::ALL_VERSIONS)
         .context("internal client protocol versions")?;
     let mut config = match tls {

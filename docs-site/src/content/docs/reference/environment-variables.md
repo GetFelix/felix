@@ -2327,6 +2327,10 @@ a key stays in the clear until it opens again. In a cluster nothing is
 sealed until the fleet has finalized `encrypted_storage`
 ([Upgrades](/deployment/upgrades/#encrypted_storage)). The control plane
 holds only the public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`).
+With this set, peer connections between brokers accept only hybrid
+post-quantum key exchange (`X25519MLKEM768` and the other ML-KEM hybrids),
+since entries cross them decoded. Every Felix build offers that group
+first, so this refuses no Felix peer.
 
 ## Next Steps
 
