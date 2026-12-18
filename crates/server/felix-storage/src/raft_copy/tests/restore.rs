@@ -48,9 +48,17 @@ async fn committed_copy() -> TempDir {
 async fn a_cut_copy_vouches_for_exactly_the_entries_below_the_point() {
     let dir = committed_copy().await;
     for _ in 0..2 {
-        restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
-            .await
-            .expect("restore");
+        restore_copy(
+            dir.path(),
+            dir.path(),
+            "t/ns/raft/0",
+            6,
+            None,
+            broker_config(),
+            None,
+        )
+        .await
+        .expect("restore");
         let kept = read_kept(dir.path(), SPACING).expect("read");
         assert_eq!((kept.last, kept.committed), (Some(5), Some(5)));
     }
@@ -70,9 +78,17 @@ async fn a_snapshot_past_the_point_refuses_the_cut() {
         data: bytes::Bytes::new(),
     };
     snapshot::store_in(dir.path(), None, &stored).expect("store");
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
-        .await
-        .expect_err("refused");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        None,
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("refused");
     assert!(err.to_string().contains("snapshot covers index 7"), "{err}");
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!((kept.last, kept.committed), (Some(9), Some(9)));
@@ -86,9 +102,17 @@ async fn a_snapshot_past_the_point_refuses_the_cut() {
         ..stored
     };
     snapshot::store_in(dir.path(), None, &below).expect("store");
-    restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
-        .await
-        .expect("restore");
+    restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        None,
+        broker_config(),
+        None,
+    )
+    .await
+    .expect("restore");
 }
 
 /// **A copy that re-formed after the point refuses the cut.**
@@ -105,9 +129,17 @@ async fn a_copy_re_formed_past_the_point_refuses_the_cut() {
         }],
     };
     epoch_file::store(dir.path(), &file).expect("store");
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
-        .await
-        .expect_err("refused");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        None,
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("refused");
     assert!(err.to_string().contains("re-formed at index 6"), "{err}");
 }
 
@@ -135,9 +167,17 @@ async fn lagging_copy() -> TempDir {
 #[tokio::test]
 async fn a_point_above_the_saved_commit_plans_at_the_point() {
     let dir = lagging_copy().await;
-    restore_copy(dir.path(), "t/ns/raft/0", 8, Some(1), broker_config(), None)
-        .await
-        .expect("restore");
+    restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        8,
+        Some(1),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect("restore");
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!((kept.last, kept.committed), (Some(7), Some(7)));
 
@@ -213,9 +253,17 @@ async fn a_point_above_the_saved_commit_plans_at_the_point() {
 #[tokio::test]
 async fn a_copy_with_another_term_below_the_point_refuses_the_cut() {
     let dir = committed_copy().await;
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config(), None)
-        .await
-        .expect_err("refused");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        Some(2),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("refused");
     assert!(
         err.to_string().contains("another leader's entries"),
         "{err}"
@@ -223,9 +271,17 @@ async fn a_copy_with_another_term_below_the_point_refuses_the_cut() {
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!((kept.last, kept.committed), (Some(9), Some(9)));
 
-    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config(), None)
-        .await
-        .expect("the point's own term");
+    restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        Some(1),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect("the point's own term");
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!((kept.last, kept.committed), (Some(5), Some(5)));
 }
@@ -264,16 +320,32 @@ async fn snapshotted_idle_copy(term: u64) -> TempDir {
 #[tokio::test]
 async fn a_copy_starting_at_the_point_is_checked_against_its_snapshot_id() {
     let dir = snapshotted_idle_copy(1).await;
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config(), None)
-        .await
-        .expect_err("refused");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        Some(2),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("refused");
     assert!(
         err.to_string().contains("another leader's entries"),
         "{err}"
     );
-    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config(), None)
-        .await
-        .expect("the snapshot's own term");
+    restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        Some(1),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect("the snapshot's own term");
 }
 
 /// A frame log keeps the entries a purge covers until their segment goes, so
@@ -284,16 +356,32 @@ async fn a_copy_that_lost_its_ids_reads_the_term_from_the_entry() {
     for name in [snapshot::FILE_NAME, crate::raft_log::purged::FILE_NAME] {
         std::fs::remove_file(dir.path().join(name)).ok();
     }
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config(), None)
-        .await
-        .expect_err("another leader's entry");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        Some(2),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("another leader's entry");
     assert!(
         err.to_string().contains("another leader's entries"),
         "{err}"
     );
-    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config(), None)
-        .await
-        .expect("the entry's own term");
+    restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        Some(1),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect("the entry's own term");
 }
 
 /// **A backup point is an offset, and the cut ends at the entry that starts
@@ -333,16 +421,32 @@ async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
         .expect("entries 6, 7");
     log.close().await.expect("close");
 
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 4, None, broker_config(), None)
-        .await
-        .expect_err("inside an entry");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        4,
+        None,
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("inside an entry");
     assert!(
         err.to_string().contains("not where an entry starts"),
         "{err}"
     );
-    restore_copy(dir.path(), "t/ns/raft/0", 5, None, broker_config(), None)
-        .await
-        .expect("restore");
+    restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        5,
+        None,
+        broker_config(),
+        None,
+    )
+    .await
+    .expect("restore");
 
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("reopen");
     assert_eq!(log.tail_index_now(), Index::new(6));
@@ -401,9 +505,17 @@ async fn a_point_at_an_epochs_first_offset_is_where_its_entry_starts() {
     );
     assert_eq!(log.index_at_point(102).expect("the end"), Index::new(102));
     log.close().await.expect("close");
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 100, None, broker_config(), None)
-        .await
-        .expect_err("re-formed at the point");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        100,
+        None,
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("re-formed at the point");
     assert!(err.to_string().contains("re-formed at index 100"), "{err}");
 }
 
@@ -446,9 +558,17 @@ async fn a_refused_cut_writes_nothing_to_the_copy() {
             .collect()
     };
     let before = files();
-    restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
-        .await
-        .expect_err("refused");
+    restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        6,
+        None,
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("refused");
     assert_eq!(files(), before);
 }
 
@@ -494,6 +614,7 @@ async fn a_point_after_the_marker_keeps_the_blanks_that_end_at_it() {
         let dir = switched_copy().await;
         restore_copy(
             dir.path(),
+            dir.path(),
             "t/ns/raft/0",
             2,
             Some(term),
@@ -509,9 +630,17 @@ async fn a_point_after_the_marker_keeps_the_blanks_that_end_at_it() {
         log.close().await.expect("close");
     }
     let dir = switched_copy().await;
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 2, Some(4), broker_config(), None)
-        .await
-        .expect_err("no entry of term 4 ends at the point");
+    let err = restore_copy(
+        dir.path(),
+        dir.path(),
+        "t/ns/raft/0",
+        2,
+        Some(4),
+        broker_config(),
+        None,
+    )
+    .await
+    .expect_err("no entry of term 4 ends at the point");
     assert!(err.to_string().contains("another leader"), "{err}");
 }
 
@@ -536,6 +665,7 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
     snapshot::store_in(dir.path(), None, &stored(Index::new(4), 2)).expect("store");
     restore_copy(
         dir.path(),
+        dir.path(),
         "t/ns/raft/0",
         2,
         Some(1),
@@ -548,6 +678,7 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
     let dir = switched_copy().await;
     snapshot::store_in(dir.path(), None, &stored(Index::new(5), 3)).expect("store");
     let err = restore_copy(
+        dir.path(),
         dir.path(),
         "t/ns/raft/0",
         2,
