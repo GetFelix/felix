@@ -600,6 +600,10 @@
      "path": "services/felix-controlplane-service"
     },
     {
+     "name": "felix-keys",
+     "path": "crates/server/felix-keys"
+    },
+    {
      "name": "felix-transport",
      "path": "crates/protocol/felix-transport"
     },
@@ -788,6 +792,10 @@
     {
      "name": "felix-common",
      "path": "crates/server/felix-common"
+    },
+    {
+     "name": "felix-keys",
+     "path": "crates/server/felix-keys"
     },
     {
      "name": "felix-kafka",

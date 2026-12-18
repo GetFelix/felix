@@ -268,6 +268,23 @@ the in-memory store: the id brokers already check at start
 with `GET /v1/encryption-keys` (one tenant's with
 `GET /v1/tenants/{t}/encryption-keys`); both need `node.view`.
 
+A broker with `FELIX_ENCRYPTION_ROOT_KEY_FILE` loads the root key, reads
+every tenant's keys before any shard opens, and opens each with the root.
+It keeps the sealed keys it read in `tenant_keys` under the durable root
+and starts from that copy when the control plane does not answer; with
+neither it stops after 30 seconds, and keys that do not open stop it at
+once. It reads them again at the control-plane sync interval: a new
+version becomes current for new keyrings, a tenant no longer listed has no
+current key but keeps the versions it had, so its open shards still read,
+and a tenant whose keys do not open keeps what it had and is logged. A
+shard is sealed from the first segment it creates after its tenant has a
+key, so one opened before that stays in the clear until it opens again.
+Each Raft copy names its tenant, and each open of its log takes the
+keyring in the directory it settles on (`docs/storage-format.md`,
+"`keyring`: a shard's wrapped data keys"). The code is in
+`services/felix-broker-service/src/cluster/tenant_keys.rs` and
+`services/felix-broker-service/src/node/encryption.rs`.
+
 An unwrapped tenant key is held in memory for as long as the node serves
 the tenant, and data keys for as long as the shard is open. Unwrapping
 happens at open, not per read.

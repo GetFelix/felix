@@ -1,0 +1,305 @@
+use axum::extract::State;
+use axum::{Json, Router, routing::get};
+use felix_keys::LocalCustody;
+use tokio::net::TcpListener;
+
+use super::*;
+use crate::test_support::{spawn_axum_with_shutdown, wait_for_listen};
+
+const CLUSTER: &str = "group-a";
+
+/// A key for `tenant`, sealed as the control plane seals it.
+fn sealed(root: &LocalCustody, cluster: &str, tenant: &str) -> (Sealed, KeyId) {
+    let private = HybridPrivateKey::generate().unwrap();
+    let key =
+        SealedTenantKey::seal(&private, root, &SealedTenantKey::context(cluster, tenant)).unwrap();
+    let id = key.id();
+    (
+        Sealed {
+            kid: id.to_string(),
+            sealed: base64::engine::general_purpose::STANDARD.encode(key.encode()),
+        },
+        id,
+    )
+}
+
+fn tenant(keys: &[&Sealed], current: &Sealed) -> Tenant {
+    Tenant {
+        current: current.kid.clone(),
+        keys: keys.iter().map(|key| (*key).clone()).collect(),
+    }
+}
+
+fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
+    Snapshot {
+        tenants: tenants
+            .into_iter()
+            .map(|(id, tenant)| (id.to_string(), tenant))
+            .collect(),
+    }
+}
+
+fn store(root: LocalCustody) -> TenantKeyStore {
+    TenantKeyStore::new(Arc::new(root), CLUSTER)
+}
+
+#[test]
+fn a_rotation_adds_a_current_key_and_keeps_the_old_one() {
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    assert!(store.current("t1").is_none(), "no key before any snapshot");
+
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), first_id);
+
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), second_id);
+    assert_eq!(
+        store.by_id("t1", first_id).unwrap().public_key().id(),
+        first_id,
+        "a keyring wrapped before the rotation still opens"
+    );
+    assert!(store.current("t2").is_none());
+    assert!(store.by_id("t2", first_id).is_none(), "keys are per tenant");
+}
+
+#[test]
+fn a_tenant_no_longer_listed_makes_no_new_keyrings() {
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+        .unwrap();
+    store.apply(&Snapshot::default()).unwrap();
+    assert!(store.current("t1").is_none());
+    assert!(
+        store.by_id("t1", id).is_some(),
+        "a shard opened under it still opens"
+    );
+}
+
+#[test]
+fn a_key_sealed_for_another_cluster_or_tenant_is_refused_and_the_tenant_keeps_its_keys() {
+    let root = LocalCustody::generate().unwrap();
+    let (good, good_id) = sealed(&root, CLUSTER, "t1");
+    let (other_cluster, _) = sealed(&root, "group-b", "t1");
+    let (other_tenant, _) = sealed(&root, CLUSTER, "t2");
+    let (fine, fine_id) = sealed(&root, CLUSTER, "t3");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&good], &good))]))
+        .unwrap();
+
+    for bad in [&other_cluster, &other_tenant] {
+        let errors = store
+            .apply(&snapshot(vec![
+                ("t1", tenant(&[&good, bad], bad)),
+                ("t3", tenant(&[&fine], &fine)),
+            ]))
+            .unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            format!("{:#}", errors[0]).contains("does not open"),
+            "{:#}",
+            errors[0]
+        );
+        assert_eq!(
+            store.current("t1").unwrap().public_key().id(),
+            good_id,
+            "t1 is taken whole or not at all"
+        );
+        assert_eq!(
+            store.current("t3").unwrap().public_key().id(),
+            fine_id,
+            "other tenants are still taken"
+        );
+    }
+}
+
+#[test]
+fn a_key_under_another_root_is_refused() {
+    let other = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&other, CLUSTER, "t1");
+    let store = store(LocalCustody::generate().unwrap());
+    assert!(
+        store
+            .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+            .is_err()
+    );
+    assert!(store.current("t1").is_none());
+}
+
+#[test]
+fn a_kid_that_is_not_the_sealed_keys_id_is_refused() {
+    let root = LocalCustody::generate().unwrap();
+    let (mut key, _) = sealed(&root, CLUSTER, "t1");
+    let (other, _) = sealed(&root, CLUSTER, "t1");
+    key.kid = other.kid.clone();
+    let store = store(root);
+    let errors = store
+        .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+        .unwrap_err();
+    assert!(
+        format!("{:#}", errors[0]).contains("is sealed as"),
+        "{:#}",
+        errors[0]
+    );
+    assert!(store.current("t1").is_none());
+}
+
+#[test]
+fn a_current_key_that_is_not_listed_is_refused() {
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    let (missing, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    assert!(
+        store
+            .apply(&snapshot(vec![("t1", tenant(&[&key], &missing))]))
+            .is_err()
+    );
+    assert!(store.current("t1").is_none());
+}
+
+#[test]
+fn the_copy_round_trips_and_a_missing_one_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(read(dir.path()).unwrap().is_none());
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    let snapshot = snapshot(vec![("t1", tenant(&[&key], &key))]);
+    write(dir.path(), &snapshot).unwrap();
+    assert_eq!(read(dir.path()).unwrap(), Some(snapshot));
+    std::fs::write(dir.path().join(FILE_NAME), b"not json").unwrap();
+    assert!(
+        read(dir.path()).is_err(),
+        "a damaged copy is not taken as none"
+    );
+}
+
+/// The control plane's answer, with the fields the broker ignores.
+fn answer(snapshot: &Snapshot) -> serde_json::Value {
+    let mut value = serde_json::to_value(snapshot).unwrap();
+    for tenant in value["tenants"].as_object_mut().unwrap().values_mut() {
+        for key in tenant["keys"].as_array_mut().unwrap() {
+            key["created_at_secs"] = serde_json::json!(1);
+        }
+    }
+    value
+}
+
+/// The control plane's address, and what stops it when dropped.
+async fn serve(body: Arc<RwLock<serde_json::Value>>) -> (String, tokio::sync::oneshot::Sender<()>) {
+    async fn keys(State(body): State<Arc<RwLock<serde_json::Value>>>) -> Json<serde_json::Value> {
+        Json(body.read().clone())
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, _server) = spawn_axum_with_shutdown(
+        listener,
+        Router::new()
+            .route("/v1/encryption-keys", get(keys))
+            .with_state(body),
+    );
+    wait_for_listen(addr).await.unwrap();
+    (format!("http://{addr}"), stop)
+}
+
+fn source(base_url: String, root: &Path) -> Source {
+    Source {
+        client: crate::cluster::controlplane_client::build().unwrap(),
+        base_url,
+        credential: None,
+        root: root.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_start_takes_the_control_planes_keys_and_keeps_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let expected = snapshot(vec![("t1", tenant(&[&key], &key))]);
+    let (base_url, _stop) = serve(Arc::new(RwLock::new(answer(&expected)))).await;
+    let store = store(root);
+    load(&store, &source(base_url, dir.path())).await.unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id);
+    assert_eq!(read(dir.path()).unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn a_start_without_the_control_plane_uses_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&key], &key))])).unwrap();
+    // Nothing listens there.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let store = store(root);
+    load(&store, &source(base_url, dir.path())).await.unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id);
+}
+
+#[tokio::test]
+async fn a_start_whose_keys_do_not_open_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&other, CLUSTER, "t1");
+    let (base_url, _stop) = serve(Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&key], &key),
+    )])))))
+    .await;
+    let store = store(LocalCustody::generate().unwrap());
+    let err = load(&store, &source(base_url, dir.path()))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("do not open"), "{err:#}");
+}
+
+#[tokio::test]
+async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, _) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&first], &first),
+    )]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = Arc::new(store(root));
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+
+    let rotated = snapshot(vec![("t1", tenant(&[&first, &second], &second))]);
+    *body.write() = answer(&rotated);
+    let shutdown = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_millis(10),
+        shutdown.clone(),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store.current("t1").unwrap().public_key().id() != second_id {
+        assert!(tokio::time::Instant::now() < deadline, "rotation not taken");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(read(dir.path()).unwrap(), Some(rotated));
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(1), follower)
+        .await
+        .expect("stops on shutdown")
+        .unwrap();
+}

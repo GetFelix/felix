@@ -884,6 +884,9 @@ impl RaftShards {
                 // Only a purge may drop a Raft log's entries, and tiered
                 // reads assume a stream log's layout.
                 offload: None,
+                // Each open of the copy takes the keyring in its directory
+                // for this tenant, when the broker holds tenant keys.
+                tenant: Some(std::sync::Arc::from(shard.tenant_id.as_str())),
                 ..storage.config().clone()
             };
             Ok((dir, config))

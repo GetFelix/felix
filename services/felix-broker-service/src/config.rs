@@ -131,6 +131,11 @@ pub struct BrokerConfig {
     /// without `node_refresh_token_file`: a file is a seam something else can write,
     /// where a token passed by value is not.
     pub node_token_file: Option<std::path::PathBuf>,
+    /// The encryption root key file (`FLKK`, mode 0600), whose private half
+    /// opens the tenant encryption keys the control plane stores sealed.
+    /// `None` means shards open without keys and stay plaintext.
+    /// `FELIX_ENCRYPTION_ROOT_KEY_FILE`.
+    pub encryption_root_key_file: Option<std::path::PathBuf>,
     /// Cluster membership identity, when this broker joins one.
     pub membership: Option<MembershipConfig>,
     /// Broker-internal transport, present only when this broker joins a cluster.
@@ -497,6 +502,7 @@ impl Default for BrokerConfig {
             controlplane_token: String::new(),
             node_refresh_token_file: None,
             node_token_file: None,
+            encryption_root_key_file: None,
             controlplane_sync_interval_ms: 2000,
             start_without_controlplane: false,
             controlplane_startup_wait_ms: DEFAULT_CONTROLPLANE_STARTUP_WAIT_MS,

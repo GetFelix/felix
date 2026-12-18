@@ -77,6 +77,12 @@ pub struct ClusterConfig {
     /// serves and stays it (#3157). Only a test about the hand-over itself
     /// wants it pending.
     pub pending_raft_hand_overs: bool,
+    /// Seal the tenant's shards on disk: the harness makes an encryption
+    /// root key, gives the tenant a key sealed under it before any broker
+    /// starts, and gives every broker the root key
+    /// (`FELIX_ENCRYPTION_ROOT_KEY_FILE`). Off by default. Not with
+    /// [`Self::metadata_group`].
+    pub encrypted: bool,
 }
 
 impl Default for ClusterConfig {
@@ -102,6 +108,7 @@ impl Default for ClusterConfig {
             power_loss: false,
             node_expiry: Duration::from_secs(1),
             pending_raft_hand_overs: false,
+            encrypted: false,
         }
     }
 }

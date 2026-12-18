@@ -72,6 +72,16 @@ impl Cluster {
         seed_metadata(&http, &control_plane, &config, &credentials.admin_token()).await?;
 
         let root = tempfile::tempdir().context("create cluster data root")?;
+        let mut config = config;
+        if config.encrypted {
+            let key_file = control_plane
+                .seal_tenant_key(&config.tenant_id, root.path())
+                .await?;
+            config.broker_env.push((
+                "FELIX_ENCRYPTION_ROOT_KEY_FILE".to_string(),
+                key_file.display().to_string(),
+            ));
+        }
         let binary = broker_binary()?;
         let links = if config.proxy_links {
             Some(Links::start(control_plane.addr()?)?)

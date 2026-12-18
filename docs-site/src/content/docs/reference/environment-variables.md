@@ -2299,6 +2299,33 @@ over all data on disk. The active segment is always fully scanned regardless, an
 every read verifies the records it returns, so bit rot in cold data is still
 caught, just when it is read rather than at boot.
 
+### `FELIX_ENCRYPTION_ROOT_KEY_FILE`
+
+**Description**: The encryption root key, as a root key file (`FLKK`, mode
+`0600`). With it, the broker reads every tenant's encryption keys from the
+control plane (`GET /v1/encryption-keys`), opens them with this key, and
+seals each shard of a tenant that has a key under that shard's own keyring.
+Tenants without a key stay in the clear.
+
+**Type**: Path
+
+**Default**: unset, so nothing is encrypted
+
+**Example**:
+```bash
+export FELIX_ENCRYPTION_ROOT_KEY_FILE="/etc/felix/encryption-root.key"
+```
+
+**Behaviour**: Needs `FELIX_CONTROLPLANE_URL` and
+`FELIX_DURABLE_STORAGE_DIR`. A file that does not load, or tenant keys that
+do not open under it, stop startup. The broker keeps a sealed copy of the
+keys in `tenant_keys` under the storage directory and starts from it when
+the control plane does not answer. With neither, it retries for 30 seconds
+and then stops. It reads the keys again every
+`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`. A shard opened before its tenant had
+a key stays in the clear until it opens again. The control plane holds only
+the public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`).
+
 ## Next Steps
 
 - **Full configuration details**: [Configuration Reference](/reference/configuration/)

@@ -21,6 +21,7 @@
 //! why.
 
 mod cluster;
+mod encryption;
 mod from_view;
 mod handoff;
 mod identity;
@@ -424,6 +425,21 @@ where
         &membership_client,
         &group_refused,
     );
+    // After the group is recorded (each tenant key is sealed for it), and
+    // before any shard opens: a shard of a tenant with a key makes its
+    // keyring when it opens.
+    let mut durable_config = durable_config;
+    if let Some(durable) = durable_config.as_mut() {
+        durable.log.keyrings = tokio::select! {
+            keyrings = encryption::keyrings(&config, durable_root.as_deref(), &credential, &sync_shutdown) => keyrings?,
+            () = shutdown.as_mut() => {
+                tracing::info!("stopped before the tenant keys were read; nothing was opened");
+                sync_shutdown.cancel();
+                peer_shutdown.cancel();
+                return Ok(());
+            }
+        };
+    }
     let stored =
         startup::open_storage(&config, durable_config.zip(run.lock()), registered.as_ref())?;
     run.opened(
