@@ -39,6 +39,13 @@ RSTATE=$RHOME/$NAME
 KEY=/home/felix/.ssh/id_parity
 mkdir -p "$LOCAL_STATE"
 
+# Every az call is pinned to an explicit subscription; nothing uses the login's default.
+_AZ_BIN=$(type -P az || true)
+az() {
+  [[ "${AZURE_SUBSCRIPTION_ID:-}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
+    || { echo "!! set AZURE_SUBSCRIPTION_ID to the subscription id (a GUID)" >&2; return 1; }
+  "${_AZ_BIN:?az is not installed}" "$@" --subscription "$AZURE_SUBSCRIPTION_ID"
+}
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { echo "!! $*" >&2; exit 1; }
 cost() { echo "$(date -u +%FT%TZ) $*" >> "$LOCAL_STATE/cost.log"; log "$*"; }
@@ -112,15 +119,15 @@ cmd_checkout() {
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "checkout takes a full commit SHA"
   rc_ok 1 "set -e; mkdir -p $(dirname "$SRC"); chown felix:felix $(dirname "$SRC")
 sudo -u felix bash -c 'set -e; [ -d $SRC/.git ] || git clone -q $REPO $SRC; cd $SRC
-git fetch -q origin; git checkout -q --detach $sha; git rev-parse HEAD'"
+git fetch -q --tags origin; git checkout -q --detach $sha; git rev-parse HEAD'"
 }
 
 cmd_launch() {
   local job=${1:-}; shift || true; job_ok "$job"
   [ $# -gt 0 ] || die "launch <job> <azure.sh step>..."
   local s envs="PARITY_HOME=$RHOME NAME=$NAME" v
-  for s in "$@"; do case "$s" in build|smoke|run|fetch-results) ;; *) die "unknown step $s" ;; esac; done
-  for v in ROUNDS CELLS SIDES BASELINE_REF SECS LAT_SECS ALLOW_STALE IDLE_GROUPS IDLE_SHARDS IDLE_BATCH IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS; do
+  for s in "$@"; do case "$s" in build|build-baseline|gate-smoke|gate|smoke|run|fetch-results) ;; *) die "unknown step $s" ;; esac; done
+  for v in ROUNDS CELLS SIDES BASELINE_REF SECONDS_PER_TRIAL HEAD_ENV IN_FLIGHT CLUSTER MAX_HOURS SECS LAT_SECS ALLOW_STALE IDLE_GROUPS IDLE_SHARDS IDLE_BATCH IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS; do
     [ -z "${!v:-}" ] || envs="$envs $v=$(printf '%q' "${!v}")"
   done
   rc_ok 1 "set -e; systemctl is-active -q parity-$job && { echo 'parity-$job is already running'; exit 1; }
@@ -140,10 +147,14 @@ cmd_state() {
 cmd_fetch() {
   local job=${1:-} dir=${2:-}; job_ok "$job"
   [ -n "$dir" ] || die "fetch <job> <local dir>"
-  local glob='*[0-9]Z'; [ "$job" != smoke ] || glob='*-smoke'
+  local glob='*[0-9]Z' base=runs files='results.md results.json cells.tsv'
+  [ "$job" != smoke ] || glob='*-smoke'
+  # A gate job keeps its run under gate/: the verdict, the rows and the driver log.
+  case "$job" in gate*) base=gate; files='verdict.md verdict.json results.jsonl driver.log run.env'
+    case "$job" in *smoke*) glob='*-smoke' ;; esac ;; esac
   local info run len chunk=3000 off=0 b64=""
-  info=$(rc_ok 1 "set -e; run=\$(ls -1d $RSTATE/runs/$glob 2>/dev/null | sort | tail -1); [ -n \"\$run\" ]
-cd \$run; tar -cJf /mnt/build/fetch-$job.tar.xz \$(ls results.md results.json cells.tsv 2>/dev/null)
+  info=$(rc_ok 1 "set -e; run=\$(ls -1d $RSTATE/$base/$glob 2>/dev/null | sort | tail -1); [ -n \"\$run\" ]
+cd \$run; tar -cJf /mnt/build/fetch-$job.tar.xz \$(ls $files 2>/dev/null)
 echo \$(basename \$run) \$(base64 -w0 /mnt/build/fetch-$job.tar.xz | wc -c) \$(sha256sum < /mnt/build/fetch-$job.tar.xz | cut -c1-64)")
   read -r run len sum <<<"$(tail -1 <<<"$info")"
   log "run $run: $len bytes of base64 in $(( (len + chunk - 1) / chunk )) chunks"

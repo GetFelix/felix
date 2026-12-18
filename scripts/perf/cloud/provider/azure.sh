@@ -9,10 +9,31 @@
 
 provider_name() { echo azure; }
 
-# provider_check: fail early when the CLI is missing or not logged in.
+# The subscription is named or nothing runs: every az call below carries --subscription, so a
+# login that defaults to another tenant is never used and `az account set` never changes it.
+# AZ_SUBSCRIPTION (the older name in session.env) is accepted as AZURE_SUBSCRIPTION_ID.
+_az_subscription() {
+  : "${AZURE_SUBSCRIPTION_ID:=${AZ_SUBSCRIPTION:-}}"
+  [[ "${AZURE_SUBSCRIPTION_ID}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || {
+    echo "!! set AZURE_SUBSCRIPTION_ID to the subscription id (a GUID); this harness never uses the default subscription" >&2
+    return 1
+  }
+}
+# The binary is looked up once: `command az` inside a function named az misbehaves in a
+# backgrounded function on bash 3.2 (macOS).
+_AZ_BIN=$(type -P az || true)
+az() {
+  _az_subscription || return 1
+  case "${1:-}" in
+    bicep|version) "${_AZ_BIN:?az is not installed}" "$@" ;;
+    *) "${_AZ_BIN:?az is not installed}" "$@" --subscription "${AZURE_SUBSCRIPTION_ID}" ;;
+  esac
+}
+
+# provider_check: fail early when the CLI is missing or no subscription is named.
 provider_check() {
-  command -v az >/dev/null || { echo "!! az is not installed" >&2; return 1; }
-  [ -z "${AZ_SUBSCRIPTION:-}" ] || cli az account set --subscription "${AZ_SUBSCRIPTION}"
+  type -P az >/dev/null || { echo "!! az is not installed" >&2; return 1; }
+  _az_subscription
 }
 
 provider_default_size() {

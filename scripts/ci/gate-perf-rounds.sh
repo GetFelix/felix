@@ -10,10 +10,14 @@
 #   BASELINE, SECONDS_PER_TRIAL, CELL_SPECS ("name:rf:payload:batch ..."), TARGETS ("6 12 24"),
 #   BASELINE_ENGINE, HEAD_ENV, IN_FLIGHT, CLUSTER (on|off), UP_LOG_DIR, CAPTURE_DIR,
 #   FELIX_DURABLE_FSYNC_MODE and FELIX_DURABLE_FSYNC_INTERVAL_MS.
+# GATE_CELL names the script that runs one trial (default scripts/ci/gate-perf-cell.sh, same
+# arguments). GATE_REMOTE=1 says the binaries are on other machines, so the local loadgen
+# check is skipped and that script makes it; scripts/perf/raft-parity/azure.sh gate uses both.
 # GATE_DIR defaults to /tmp/felix-gate. GITHUB_STEP_SUMMARY is optional.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 GATE_DIR=${GATE_DIR:-/tmp/felix-gate}
+GATE_CELL=${GATE_CELL:-scripts/ci/gate-perf-cell.sh}
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 results="$GATE_DIR/results.jsonl"
 : > "$results"
@@ -22,6 +26,7 @@ results="$GATE_DIR/results.jsonl"
 # plain connections, which would measure forwarding instead.
 if [ "$CLUSTER" = on ]; then
   for side in baseline head; do
+    [ "${GATE_REMOTE:-0}" != 1 ] || continue
     ref=head; [ "$side" = baseline ] && ref=$BASELINE
     scripts/ci/loadgen-supports-cluster.sh "$GATE_DIR/$side/felix-loadgen" \
       || { echo "::error::the $side felix-loadgen ($ref) has no --cluster, so ingest cannot go to shard leaders. Dispatch with cluster=off to compare through plain connections."; exit 1; }
@@ -64,7 +69,7 @@ for target in $TARGETS; do
         # its brokers on its release default unless baseline_engine
         # names one (a Raft-only baseline refuses an empty engine).
         if [ "$dir" = "$GATE_DIR/head" ]; then side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi
-        INGEST_RATE=$ingest_rate QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
+        INGEST_RATE=$ingest_rate QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine "$GATE_CELL" "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
           "$SECONDS_PER_TRIAL" "$round" "$results" \
           || echo "::warning::$side $name round $round failed"
       done
