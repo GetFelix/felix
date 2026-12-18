@@ -1157,7 +1157,9 @@ mod sealed {
             let mut plain = Vec::new();
             let plain_len = encode_record(&mut plain, 100, 9, payload, headers, publisher, &mark);
             assert_eq!(buf.len() as u64, plain_len + SEAL_TAG_LEN);
-            assert!(!buf.ends_with(payload) || payload.is_empty());
+            // Only a payload long enough that ciphertext can't match it by
+            // chance: a one-byte payload ends the ciphertext 1 time in 256.
+            assert!(payload.len() < 4 || !buf.ends_with(payload));
 
             let (decoded, consumed) = decode_sealed_record(&buf, position, &key).unwrap();
             assert_eq!(consumed, buf.len() as u64);
