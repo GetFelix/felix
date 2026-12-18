@@ -167,6 +167,11 @@ pub struct LogConfig {
     /// `keyring` file in the shard's directory or a new one; a single log
     /// opened on its own goes by [`Self::keys`] alone.
     pub keyrings: Option<crate::encryption::Keyrings>,
+    /// The tenant whose shard this log is, for a Raft copy: its open takes
+    /// [`Self::keys`] from [`Self::keyrings`], from the `keyring` file in
+    /// the directory it settles on, which a rotation or a re-form can
+    /// change. `None` for any other log.
+    pub tenant: Option<std::sync::Arc<str>>,
 }
 
 /// A cache of open sealed segments that several logs share, so the descriptors
@@ -410,6 +415,30 @@ impl LogConfig {
         }
         Ok(self)
     }
+
+    /// This configuration for the Raft copy in `dir`: with the keys of the
+    /// `keyring` file there when it names a [`Self::tenant`] and has a
+    /// [`Self::keyrings`] source, as it is otherwise. Called at each open of
+    /// a copy's log, since the keyring in a directory can change between
+    /// two opens.
+    #[cfg(feature = "raft")]
+    pub(crate) fn keyed_in(&self, dir: &std::path::Path) -> std::io::Result<Self> {
+        let config = self.clone();
+        match &self.tenant {
+            Some(tenant) => config.for_shard(dir, tenant).map_err(std::io::Error::other),
+            None => Ok(config),
+        }
+    }
+
+    /// Whether a Raft copy opened under this configuration may write a
+    /// sealed segment: its tenant has a key in [`Self::keyrings`].
+    #[cfg(feature = "raft")]
+    pub(crate) fn may_seal(&self) -> bool {
+        match (&self.tenant, &self.keyrings) {
+            (Some(tenant), Some(keyrings)) => keyrings.0.encrypts(tenant),
+            _ => false,
+        }
+    }
 }
 
 impl Default for LogConfig {
@@ -436,6 +465,7 @@ impl Default for LogConfig {
             raft_log: false,
             keys: None,
             keyrings: None,
+            tenant: None,
         }
     }
 }

@@ -12,6 +12,7 @@ mod reclaim;
 mod reform;
 mod report;
 mod restore;
+mod sealed;
 mod start;
 mod stop;
 mod vouch;
