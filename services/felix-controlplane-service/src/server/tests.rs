@@ -613,6 +613,7 @@ async fn build_state_holds_a_transit_root_and_drops_it_on_the_runtime() {
         token_file: dir.path().join("token"),
         ca_file: None,
         allow_classical_tls: false,
+        proxy_url: None,
     };
     let (state, _raft) = build_state(
         ControlPlaneConfig {

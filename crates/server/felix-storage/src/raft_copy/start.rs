@@ -919,7 +919,11 @@ pub(super) fn staged_matches_keyring(dir: &Path) -> io::Result<()> {
             continue;
         }
         let Ok(header) = FrameSegmentHeader::decode(&crate::fs::read(entry.path())?) else {
-            continue;
+            super::staging::discard(dir)?;
+            return Err(invalid(format!(
+                "{}: staged segment {name} has a header that does not decode",
+                dir.display()
+            )));
         };
         if header.seal.is_some() != sealed_copy {
             super::staging::discard(dir)?;

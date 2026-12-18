@@ -53,6 +53,9 @@ pub struct TransitSettings {
     /// Accept a classical TLS key exchange with the KMS. Off by default:
     /// data keys cross this connection.
     pub allow_classical_tls: bool,
+    /// Reach the KMS through this proxy. Unset, no proxy is used, whatever
+    /// the environment says: the token and data keys would cross it.
+    pub proxy_url: Option<String>,
 }
 
 impl TransitSettings {
@@ -96,6 +99,7 @@ impl TransitSettings {
             token_file: required("FELIX_ENCRYPTION_TRANSIT_TOKEN_FILE")?.into(),
             ca_file: get("FELIX_ENCRYPTION_TRANSIT_CA_FILE").map(PathBuf::from),
             allow_classical_tls,
+            proxy_url: get("FELIX_ENCRYPTION_TRANSIT_PROXY_URL"),
         }))
     }
 }
@@ -155,6 +159,11 @@ impl TransitCustody {
         if settings.key.is_empty() || settings.mount.is_empty() {
             return Err(custody("the transit mount and key name must be set"));
         }
+        if let Some(proxy) = &settings.proxy_url {
+            // Not echoed: it may carry credentials.
+            reqwest::Proxy::all(proxy.as_str())
+                .map_err(|_| custody("the transit proxy URL is not a valid URL"))?;
+        }
         let tls = tls_config(&settings)?;
         let settings = Arc::new(settings);
         let (calls, incoming) = mpsc::channel::<Call>();
@@ -163,15 +172,27 @@ impl TransitCustody {
         std::thread::Builder::new()
             .name("felix-transit".to_string())
             .spawn(move || {
-                // No redirects and no proxy: a 3xx would send the token and
-                // the data key to wherever it points, and a proxy would see
-                // them in transit.
-                let client = reqwest::blocking::Client::builder()
+                // No redirects, whatever else: a 3xx would send the token and
+                // the data key to wherever it points. No proxy either, unless
+                // one is configured, since the environment's would see them.
+                let builder = reqwest::blocking::Client::builder()
                     .timeout(TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
-                    .no_proxy()
-                    .tls_backend_preconfigured(tls)
-                    .build();
+                    .tls_backend_preconfigured(tls);
+                let builder = match worker
+                    .proxy_url
+                    .as_deref()
+                    .map(reqwest::Proxy::all)
+                    .transpose()
+                {
+                    Ok(Some(proxy)) => builder.no_proxy().proxy(proxy),
+                    Ok(None) => builder.no_proxy(),
+                    Err(_) => {
+                        let _ = built.send(Err(custody("the transit proxy URL is not valid")));
+                        return;
+                    }
+                };
+                let client = builder.build();
                 let client = match client {
                     Ok(client) => {
                         let _ = built.send(Ok(()));

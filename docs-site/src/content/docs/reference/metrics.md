@@ -136,6 +136,8 @@ Per-tenant usage. The `tenant` label is capped; once the cap is reached further 
 | `felix_revocation_feed_poll_errors_total` | counter | - | Revocation feed polls that failed. |
 | `felix_jwks_renew_errors_total` | counter | - | Background renewals of a tenant's JWKS that failed. The broker keeps verifying with the keys it has. |
 | `felix_tenant_keys_refresh_errors_total` | counter | - | Refreshes of the tenant encryption keys from the control plane that failed, including a key that did not open under the root key. The broker keeps the keys it has. |
+| `felix_tenant_keys_dropped_by_snapshot_total` | counter | - | Tenants with encryption keys that an answer from the control plane left out. The broker keeps their keys and treats them as encrypting. |
+| `felix_tenant_keys_unresolved_tenants` | gauge | - | Tenants whose shards are refused because the broker does not yet know whether they encrypt. Non-zero while the control plane is unreachable after a restart. `GET /encryption/tenant-keys` on the metrics listener gives the same count and whether the last refresh reached the control plane. |
 | `felix_jwks_oldest_age_seconds` | gauge | - | Seconds since the oldest tenant JWKS the broker holds was fetched. Normally under about 615. A retired key can verify for this long, and keys older than 86400 are not used. |
 | `felix_lease_tokens_issued_total` | counter | - | Lease tokens this broker minted as a lease key's owner. |
 | `felix_lease_token_refusals_total` | counter | `reason` | Lease token mints refused, by `reason`: `lease_token`, `delegated`, `no_template` or `invalid_key` (nothing written), `expired` or `signing` (the write stands). |

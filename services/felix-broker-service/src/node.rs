@@ -429,11 +429,12 @@ where
     // After the group is recorded (each tenant key is sealed for it), and
     // before any shard opens: a shard of a tenant with a key makes its
     // keyring when it opens.
+    let tenant_key_status = Arc::new(crate::cluster::tenant_keys::Status::default());
     let mut durable_config = durable_config;
     let mut tenant_keys = None;
     if let Some(durable) = durable_config.as_mut() {
         let encryption = tokio::select! {
-            encryption = encryption::keyrings(&config, durable_root.as_deref(), &credential, &sync_shutdown) => encryption?,
+            encryption = encryption::keyrings(&config, durable_root.as_deref(), &credential, &sync_shutdown, &tenant_key_status) => encryption?,
             () = shutdown.as_mut() => {
                 tracing::info!("stopped before the tenant keys were read; nothing was opened");
                 sync_shutdown.cancel();
@@ -685,6 +686,10 @@ where
                 node_id: config.membership.as_ref().map(|m| m.node_id.clone()),
                 ingress: ingress_router.clone(),
             },
+            config
+                .encryption_root_key_file
+                .is_some()
+                .then(|| Arc::clone(&tenant_key_status)),
             async move { metrics_shutdown.cancelled().await },
         ))
     };

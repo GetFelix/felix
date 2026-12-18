@@ -141,8 +141,7 @@ pub(super) async fn apply_stream_upsert(
         Err(
             err @ (BrokerError::Storage(_)
             | BrokerError::StorageFull(_)
-            | BrokerError::OpenFileLimit(_)
-            | BrokerError::TenantKeyUnavailable(_)),
+            | BrokerError::OpenFileLimit(_)),
         ) => {
             tracing::error!(
                 tenant_id = %tenant_id,
@@ -154,8 +153,58 @@ pub(super) async fn apply_stream_upsert(
             metrics::counter!("felix_broker_durable_stream_failed_total").increment(1);
             Err(err.into())
         }
+        // An unresolved tenant key is not a storage fault: the caller parks
+        // the stream (`apply_or_park`) so it does not stop the others.
         Err(err) => Err(err.into()),
     }
+}
+
+/// [`apply_stream_upsert`], except that a stream whose tenant's key is
+/// unavailable is parked in `state` and retried by [`retry_parked`], not
+/// failed. One tenant whose key never resolves would otherwise hold the
+/// cursor, and with it every later change and readiness, for all tenants.
+pub(super) async fn apply_or_park(
+    broker: &Arc<Broker>,
+    state: &mut super::SyncState,
+    tenant_id: String,
+    namespace: String,
+    stream: String,
+    metadata: StreamMetadata,
+) -> Result<()> {
+    let key = (tenant_id.clone(), namespace.clone(), stream.clone());
+    match apply_stream_upsert(broker, tenant_id, namespace, stream, metadata.clone()).await {
+        Ok(()) => {
+            state.parked.remove(&key);
+            Ok(())
+        }
+        Err(err) if crate::shards::lifecycle::key_unavailable(&err) => {
+            if state.parked.insert(key.clone(), metadata).is_none() {
+                tracing::warn!(
+                    tenant_id = %key.0,
+                    namespace = %key.1,
+                    stream = %key.2,
+                    error = %err,
+                    "stream not applied: its tenant's key is unavailable; retried each pass"
+                );
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Apply again the streams [`apply_or_park`] parked, which succeed once
+/// their tenant's key has arrived.
+pub(super) async fn retry_parked(broker: &Arc<Broker>, state: &mut super::SyncState) -> Result<()> {
+    let parked: Vec<_> = state
+        .parked
+        .iter()
+        .map(|(key, metadata)| (key.clone(), metadata.clone()))
+        .collect();
+    for ((tenant_id, namespace, stream), metadata) in parked {
+        apply_or_park(broker, state, tenant_id, namespace, stream, metadata).await?;
+    }
+    Ok(())
 }
 
 /// Read a consistency level the control plane sent.

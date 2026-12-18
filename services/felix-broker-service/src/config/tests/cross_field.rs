@@ -375,6 +375,7 @@ fn transit() -> felix_keys::TransitSettings {
         token_file: "/run/bao/token".into(),
         ca_file: None,
         allow_classical_tls: false,
+        proxy_url: None,
     }
 }
 

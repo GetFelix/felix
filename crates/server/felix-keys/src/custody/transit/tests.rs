@@ -131,6 +131,7 @@ fn settings(address: String, token_file: &Path) -> TransitSettings {
         token_file: token_file.to_owned(),
         ca_file: None,
         allow_classical_tls: false,
+        proxy_url: None,
     }
 }
 
@@ -454,4 +455,59 @@ fn a_redirect_is_not_followed_and_nothing_is_sent_past_it() {
         0,
         "the token and the key went to the redirect's target"
     );
+}
+
+/// A listener that records the first line of each request and refuses it.
+fn recording_proxy() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = format!("http://{}", listener.local_addr().expect("addr"));
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&lines);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap_or(0);
+            let text = String::from_utf8_lossy(&request[..n]);
+            recorded
+                .lock()
+                .expect("lines")
+                .push(text.lines().next().unwrap_or_default().to_string());
+            let _ = write!(
+                stream,
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+    });
+    (address, lines)
+}
+
+#[test]
+fn the_kms_is_reached_through_a_proxy_only_when_one_is_configured() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (proxy, lines) = recording_proxy();
+    // Nothing listens at the KMS address itself.
+    let kms = "http://127.0.0.1:9".to_string();
+    let key = SecretKey::generate().expect("key");
+
+    let direct = TransitCustody::new(settings(kms.clone(), &token_file(&dir))).expect("custody");
+    direct.wrap(&key, b"ctx").expect_err("nothing listens");
+    assert!(
+        lines.lock().expect("lines").is_empty(),
+        "a proxy nobody asked for"
+    );
+
+    let mut proxied_settings = settings(kms, &token_file(&dir));
+    proxied_settings.proxy_url = Some(proxy);
+    let proxied = TransitCustody::new(proxied_settings).expect("custody");
+    proxied.wrap(&key, b"ctx").expect_err("the proxy refuses");
+    let seen = lines.lock().expect("lines").clone();
+    assert!(
+        seen.iter().any(|line| line.contains("127.0.0.1:9")),
+        "the request did not go through the proxy: {seen:?}"
+    );
+
+    let mut bad = settings("http://127.0.0.1:9".to_string(), &token_file(&dir));
+    bad.proxy_url = Some("not a url".to_string());
+    assert!(TransitCustody::new(bad).is_err());
 }

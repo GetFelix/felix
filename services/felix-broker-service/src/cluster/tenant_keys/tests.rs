@@ -558,3 +558,59 @@ async fn a_tenant_made_after_the_start_gets_no_plaintext_shard_while_it_is_unkno
     shutdown.cancel();
     follower.await.unwrap();
 }
+
+#[test]
+fn a_none_from_before_a_listing_does_not_make_a_tenant_plaintext() {
+    let root = LocalCustody::generate().unwrap();
+    let (other_cluster, _) = sealed(&root, "group-b", "t1");
+    let store = store(root);
+
+    // The per-tenant fetch got 404; then a full snapshot listed the tenant
+    // with a key that did not open; then the 404 is acted on.
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    store
+        .apply(&snapshot(vec![(
+            "t1",
+            tenant(&[&other_cluster], &other_cluster),
+        )]))
+        .unwrap_err();
+    store.mark_plaintext("t1");
+    assert!(
+        matches!(store.status("t1"), TenantStatus::Unknown),
+        "a listed tenant is never plaintext on a stale answer"
+    );
+}
+
+#[test]
+fn refused_tenants_are_counted_until_the_control_plane_answers_for_them() {
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let status = store.status_handle();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        assert_eq!(status.report().unresolved_tenants, 0);
+        assert!(status.report().control_plane_reachable);
+
+        store.status("t1");
+        store.status("t1");
+        store.status("t2");
+        assert_eq!(status.report().unresolved_tenants, 2, "counted once each");
+        status.reached(false);
+        assert!(!status.report().control_plane_reachable);
+
+        store
+            .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+            .unwrap();
+        store.mark_plaintext("t2");
+        assert_eq!(status.report().unresolved_tenants, 0);
+    });
+    assert!(
+        handle
+            .render()
+            .contains("felix_tenant_keys_unresolved_tenants 0"),
+        "{}",
+        handle.render()
+    );
+}

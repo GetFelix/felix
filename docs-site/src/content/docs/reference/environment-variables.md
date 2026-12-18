@@ -2362,6 +2362,7 @@ export FELIX_ENCRYPTION_TRANSIT_TOKEN_FILE="/run/openbao/token"
 | `FELIX_ENCRYPTION_TRANSIT_MOUNT` | `transit` | The transit engine's mount path. |
 | `FELIX_ENCRYPTION_TRANSIT_TOKEN_FILE` | required | A file holding the KMS token. Read again on every call, so an agent that renews the token into the file needs no restart. |
 | `FELIX_ENCRYPTION_TRANSIT_CA_FILE` | platform trust store | PEM certificates to trust for the KMS instead. |
+| `FELIX_ENCRYPTION_TRANSIT_PROXY_URL` | unset | Reach the KMS through this proxy, for a network where the KMS is only reachable that way. Unset, no proxy is used, and the `HTTP_PROXY` family of variables is ignored. Use an `https` KMS address so the proxy carries only TLS. Redirects are never followed. |
 | `FELIX_ENCRYPTION_TRANSIT_ALLOW_CLASSICAL_TLS` | `false` | Accept a classical TLS key exchange with the KMS. Off, the connection offers only hybrid post-quantum groups (`X25519MLKEM768` first), which OpenBao and Vault built with Go 1.24 or later negotiate by default. |
 
 **Behaviour**: Calls are made when tenant keys arrive or a new one is
