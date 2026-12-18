@@ -395,6 +395,10 @@ impl LogConfig {
     /// shard's keyring when there is a [`Self::keyrings`] source, as it is
     /// otherwise. Makes and stores a new keyring when the tenant has a key
     /// and the shard has none.
+    ///
+    // The provider paths call this before `DiskLog::open_shared` takes the
+    // directory lock, so two processes could both make a keyring. Taking the
+    // lock first needs the open paths reshaped; not done here.
     pub(crate) fn for_shard(mut self, dir: &std::path::Path, tenant: &str) -> Result<Self> {
         if let Some(keyrings) = &self.keyrings {
             self.keys = keyrings.0.open(dir, tenant).map_err(|err| match err {
@@ -402,9 +406,13 @@ impl LogConfig {
                 crate::encryption::KeyringError::Corrupt(corruption) => {
                     StorageError::Corruption(corruption)
                 }
+                // Typed so a caller can tell a refusal from an I/O fault.
                 other => StorageError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("{}: {other}", dir.display()),
+                    crate::encryption::ShardKeyringError {
+                        dir: dir.to_path_buf(),
+                        error: other,
+                    },
                 )),
             })?;
         }
