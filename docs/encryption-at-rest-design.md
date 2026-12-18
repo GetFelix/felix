@@ -423,7 +423,8 @@ cost can be measured with the rest of the storage budgets.
    cache and the cache engine. Swap can write them out. Recommended: say so
    in the operator docs and recommend encrypted swap; no code change.
 3. **End-to-end encryption**, where the broker only routes ciphertext, is a
-   client feature and separate from this design.
+   client feature and separate from this design. It is designed in
+   [`end-to-end-encryption-design.md`](end-to-end-encryption-design.md).
 
 ## Next steps
 
