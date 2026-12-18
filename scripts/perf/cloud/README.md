@@ -219,7 +219,7 @@ snippets are POSIX sh — no `pipefail`, arrays, or `[[ ]]`.
 ### Run
 
 ```bash
-az login                                    # the Azure account
+az login                                    # the Azure account; the subscription is named in session.env, never defaulted
 # session.env is already sourced (above), so the suite has everything: the
 # subscription, the tier/release, and the IdP secrets it mints a token from.
 ./session.sh                   # provision + seed (~10 min; up to ~60 with BROKER_REFS)
