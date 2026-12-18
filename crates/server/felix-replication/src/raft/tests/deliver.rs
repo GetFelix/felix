@@ -1033,7 +1033,7 @@ async fn an_entry_cut_from_a_deposed_leaders_log_reaches_no_subscriber() {
 /// same records at the same offsets from its own log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_resumes_on_another_member_by_offset() {
-    a_reader_resumes_on_another_member(Duration::ZERO).await;
+    a_reader_resumes_on_another_member(false).await;
 }
 
 /// The same when the member delivered the record before the reader came:
@@ -1041,12 +1041,13 @@ async fn a_reader_resumes_on_another_member_by_offset() {
 /// reads it from the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_resumes_on_a_member_that_delivered_the_record_unwatched() {
-    a_reader_resumes_on_another_member(Duration::from_secs(1)).await;
+    a_reader_resumes_on_another_member(true).await;
 }
 
-/// `away` is how long the reader is gone after the write, before it
-/// resumes.
-async fn a_reader_resumes_on_another_member(away: Duration) {
+/// With `unwatched`, the member has delivered the record, and so moved its
+/// ring past it, before the reader resumes, and the reader must be served
+/// it from the log.
+async fn a_reader_resumes_on_another_member(unwatched: bool) {
     let mut led = led().await;
     let mut followers = led.followers();
     let (first, second) = (
@@ -1055,7 +1056,7 @@ async fn a_reader_resumes_on_another_member(away: Duration) {
     );
     drop(followers);
     let (broker_one, _one) = broker_on_log_of(&led, &first).await;
-    let (broker_two, _two) = broker_on_log_of(&led, &second).await;
+    let (broker_two, two) = broker_on_log_of(&led, &second).await;
     let (mut receiver, guard) = subscriber(&broker_one).await;
     let a = led.cluster.write(0, b"a").await;
     assert_eq!(
@@ -1066,7 +1067,16 @@ async fn a_reader_resumes_on_another_member(away: Duration) {
 
     // Written while the reader is away.
     let b = led.cluster.write(0, b"b").await;
-    tokio::time::sleep(away).await;
+    if unwatched {
+        // Nobody is subscribed to the member, so a pass over what it has
+        // committed moves its ring to the bound without reading the record.
+        eventually(|| match two.read_bound() {
+            ReadBound::Committed(bound) => (bound > b).then_some(()),
+            _ => None,
+        })
+        .await;
+        two.deliver_from_log().await.expect("a pass");
+    }
     // The member serves it from its ring if it is still there, else from
     // its log: with nobody subscribed, a member that has delivered the
     // record moves the ring past it. Either way the reader gets it once.
@@ -1093,6 +1103,10 @@ async fn a_reader_resumes_on_another_member(away: Duration) {
                 .map(|r| (r.offset, r.payload.clone())),
         );
         if !got.is_empty() {
+            assert!(
+                resumed.history.is_some() || !unwatched,
+                "the ring held the record"
+            );
             break (resumed, got);
         }
         assert!(tokio::time::Instant::now() < deadline, "never delivered");
