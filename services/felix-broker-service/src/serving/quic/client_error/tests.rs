@@ -89,6 +89,23 @@ fn broker_errors_map_to_codes() {
         code_of(felix_broker::BrokerError::StorageFull("disk".into()).into()),
         (ErrorCode::Overloaded, RetryClass::RetryAfter)
     );
+    // A refused keyring open is retryable and unavailable, not a storage fault.
+    let refused = felix_storage::StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        felix_storage::encryption::ShardKeyringError {
+            dir: "d".into(),
+            error: felix_storage::encryption::KeyringError::UnknownTenantKey("t".into()),
+        },
+    ));
+    let broker_error = felix_broker::BrokerError::from(refused);
+    assert!(
+        matches!(
+            broker_error,
+            felix_broker::BrokerError::TenantKeyUnavailable(_)
+        ),
+        "{broker_error}"
+    );
+    assert_eq!(code_of(broker_error.into()).0, ErrorCode::ShardUnavailable);
     // Context on top does not hide the cause.
     let wrapped = anyhow::Error::from(felix_broker::BrokerError::TenantNotFound("t".into()))
         .context("publish");

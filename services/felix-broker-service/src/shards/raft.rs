@@ -2067,6 +2067,18 @@ impl EngineShards for RaftShards {
                             }
                             continue;
                         }
+                        // Refused, not failed: the tenant's key is not held
+                        // or its status is not known yet, so nothing was
+                        // written. Tried again on the next pass.
+                        Err(err) if super::lifecycle::key_unavailable(&err) => {
+                            if self.held_warn.lock().due(key) {
+                                tracing::warn!(shard = ?key, tenant = %key.tenant_id, error = %format!("{err:#}"), "refused to open a Raft shard: its tenant's encryption key is not held; opening on a later pass");
+                            }
+                            if keep {
+                                short.push(held());
+                            }
+                            continue;
+                        }
                         Err(err) => {
                             tracing::warn!(shard = ?key, error = %format!("{err:#}"), "could not open a Raft shard");
                             if keep {

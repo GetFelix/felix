@@ -213,6 +213,27 @@ impl ShardReaders {
     }
 }
 
+/// Whether an open was refused for want of its tenant's encryption key, or
+/// for not knowing whether the tenant encrypts, however the error was
+/// wrapped. Nothing was written and the shard's files are untouched; the open
+/// is tried again once the key arrives.
+pub(crate) fn key_unavailable(err: &anyhow::Error) -> bool {
+    use felix_storage::encryption::{KeyringError, refused_keyring};
+    err.chain().any(|err| {
+        matches!(
+            err.downcast_ref::<std::io::Error>()
+                .and_then(refused_keyring),
+            Some(KeyringError::UnknownTenantKey(_) | KeyringError::MissingTenantKey(_))
+        ) || err
+            .downcast_ref::<felix_storage::StorageError>()
+            .is_some_and(felix_storage::StorageError::key_unavailable)
+            || matches!(
+                err.downcast_ref::<felix_broker::BrokerError>(),
+                Some(felix_broker::BrokerError::TenantKeyUnavailable(_))
+            )
+    })
+}
+
 /// Whether an open failed for want of file descriptors, however the error
 /// was wrapped.
 pub(crate) fn out_of_files(err: &anyhow::Error) -> bool {
