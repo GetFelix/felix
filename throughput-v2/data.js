@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797559079984,
+  "lastUpdate": 1797560110282,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87308,6 +87308,58 @@ window.BENCHMARK_DATA = {
             "range": "16757.56",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1196154.54\nmean: 1191121.58\nstdev: 16757.56\ncv: 1.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "880922bfa74a482e008b6bb379603cf1287627a6",
+          "message": "storage: seal snapshots and raft-floor (#3919)\n\n* storage: seal raft-floor under the log's keyring\n\nraft-floor keeps a trim record's headers after a snapshot install skips\nthe trim, so it holds record data like head does. It is now sealed whole\nunder the log's keyring, and a floor written in the clear before the log\nhad a keyring is still read and sealed at its next raise.\n\nOffline readers in raft_copy that have no keyring refuse a sealed floor,\nas they already refuse sealed frame bodies.\n\nSpec-Unaffected: sealing changes how a state file is stored on disk, not the replication protocol.\n\n* storage: seal snapshots in 64 KiB chunks\n\nraft-snapshot holds a stream shard's consumer groups and producers or a\ncache shard's whole state, and the control plane's store/raft-snapshot\nholds the whole metadata store. A store opened with its log's keyring now\nseals the file in chunks: a seal header (FXSN, format, data key id, a\nrandom salt), the FLSS header in the clear, then the metadata and data in\n64 KiB chunks under AES-256-GCM. Each file has its own key from its salt,\nchunk i uses nonce i, and its associated data is the seal header, the FLSS\nheader up to its crc and whether the chunk is the last, so a cut,\nreordered or spliced file does not open.\n\nA receive seals the plaintext a peer sends under this member's own keys as\nit writes raft-snapshot.recv, and writes the plaintext crc last, as\nbefore. A sender streams a sealed file a chunk at a time. A snapshot kept\nin the clear is still read and its replacement is sealed. A sealed one\nread without its keyring fails the open, as an undecodable one does.\n\nSnapshotStore::open_with takes the keyring. The metadata store passes its\nlog's; stream and cache shards pass none until the keyring source lands.\nraft_copy uses its LogConfig's keyring where it has one; offline readers\nrefuse a sealed snapshot, as they refuse sealed frame bodies.\n\nSpec-Unaffected: sealing changes how snapshots are stored on disk, not the replication protocol.\n\n* storage: refuse a sealed snapshot header that declares a length past u64\n\nThe sealed reader summed the header's metadata and data lengths, and the\ntags on top, without checking. A damaged header could declare lengths\nthat overflow, which panics in a checked build; the fuzzer found one.\nThe sums are now checked and an overflow reads as a damaged file, and\nthe staged reader checks the plain file's sum the same way.\n\nSpec-Unaffected: how a damaged snapshot file is refused on read, not the replication protocol.\n\n* storage: check only longer payloads are absent from sealed record bytes\n\nThe round trip test asserted a sealed record's bytes don't end with its\npayload. For the one-byte payloads the ciphertext matches by chance one\ntime in 256, so the test failed now and then. It now checks payloads of\nfour bytes or more.\n\nSpec-Unaffected: a test assertion only.",
+          "timestamp": "2026-12-18T02:08:04Z",
+          "tree_id": "5b9ddfc9d4d8bea33b929c29c55de4a0194eea72",
+          "url": "https://github.com/GetFelix/felix/commit/880922bfa74a482e008b6bb379603cf1287627a6"
+        },
+        "date": 1797560109531,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 470263.38,
+            "range": "32729.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 470263.38\nmean: 479526.68\nstdev: 32729.35\ncv: 6.83%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 470263.38,
+            "range": "32729.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 470263.38\nmean: 479526.68\nstdev: 32729.35\ncv: 6.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 111755.68,
+            "range": "1764.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 111755.68\nmean: 110691.86\nstdev: 1764.34\ncv: 1.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1117556.77,
+            "range": "17643.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1117556.77\nmean: 1106918.55\nstdev: 17643.41\ncv: 1.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
