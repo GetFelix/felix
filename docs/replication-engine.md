@@ -1041,6 +1041,22 @@ timers, 0 with `enable_tick=false`. One node timer driving
 asks (heartbeat coalescing per peer, idle groups that sleep, fewer tasks per
 member) are tracked in #2215.
 
+**Sizing from the measured ladder.** Three brokers, RF 3, idle, one trial per
+size (`docs/perf-raft-parity.md`): resident memory is about 98 MB plus 0.18 MB
+per group member, from 100 to 5,000 members.
+
+| Members per broker | Resident memory | Idle CPU |
+| --- | --- | --- |
+| 250 | 135 MB | 3.0% |
+| 1,000 | 302 MB | 12.3% |
+| 4,000 | 836 MB | 63.7% |
+| 5,000 (idle only) | 982 MB | 85.6% |
+
+With one broker killed under load at 4,000 members, the survivors peaked at
+993 MB. Not measured yet: per-group memory with traffic, file descriptors,
+disk before data, ack latency with load spread over every group, and leader
+recovery time. They are tracked in #3924.
+
 If per-entity streams push a broker past the gate, many small streams can
 share one Raft group, the way one CockroachDB range covers many keys, with
 groups splitting when hot and merging when cold. Nothing is built for this
