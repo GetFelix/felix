@@ -134,6 +134,52 @@ fn a_key_sealed_for_another_cluster_or_tenant_is_refused_and_the_tenant_keeps_it
 }
 
 #[test]
+fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
+    let root = LocalCustody::generate().unwrap();
+    let (good, good_id) = sealed(&root, CLUSTER, "t1");
+    let (other_cluster, _) = sealed(&root, "group-b", "t1");
+    let store = store(root);
+
+    assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
+    store
+        .apply(&snapshot(vec![(
+            "t1",
+            tenant(&[&other_cluster], &other_cluster),
+        )]))
+        .unwrap_err();
+    assert!(
+        matches!(store.status("t1"), TenantStatus::Unknown),
+        "a tenant that encrypts but whose key is not held must not read as plaintext"
+    );
+    assert!(matches!(store.status("t2"), TenantStatus::Plaintext));
+
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&good], &good))]))
+        .unwrap();
+    match store.status("t1") {
+        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), good_id),
+        _ => panic!("t1 encrypts once its key opens"),
+    }
+
+    store
+        .apply(&snapshot(vec![(
+            "t1",
+            tenant(&[&good, &other_cluster], &other_cluster),
+        )]))
+        .unwrap_err();
+    assert!(
+        matches!(store.status("t1"), TenantStatus::Encrypts(_)),
+        "a failed rotation keeps the key it had"
+    );
+
+    store.apply(&snapshot(vec![])).unwrap();
+    assert!(
+        matches!(store.status("t1"), TenantStatus::Plaintext),
+        "a tenant no longer listed makes no new keyrings"
+    );
+}
+
+#[test]
 fn a_key_under_another_root_is_refused() {
     let other = LocalCustody::generate().unwrap();
     let (key, _) = sealed(&other, CLUSTER, "t1");

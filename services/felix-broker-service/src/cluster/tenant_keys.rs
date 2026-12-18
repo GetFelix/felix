@@ -149,9 +149,13 @@ impl TenantKeyStore {
         let mut held = self.held.write();
         let mut plaintext = self.plaintext.write();
         let mut unresolved = self.unresolved.lock();
+        // Listed means the control plane says it has a key, whether or not
+        // that key opened here.
+        for tenant in snapshot.tenants.keys() {
+            plaintext.remove(tenant);
+            unresolved.remove(tenant);
+        }
         for (tenant, next) in opened {
-            plaintext.remove(&tenant);
-            unresolved.remove(&tenant);
             held.insert(tenant, next);
         }
         if errors.is_empty() {

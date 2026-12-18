@@ -294,10 +294,6 @@ keyring in the directory it settles on (`docs/storage-format.md`,
 `services/felix-broker-service/src/cluster/tenant_keys.rs` and
 `services/felix-broker-service/src/node/encryption.rs`.
 
-An unwrapped tenant key is held in memory for as long as the node serves
-the tenant, and data keys for as long as the shard is open. Unwrapping
-happens at open, not per read.
-
 ## Rotation and re-encryption
 
 - **Data keys** rotate per shard after 7 days or 256 GiB written, whichever
