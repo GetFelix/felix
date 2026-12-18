@@ -25,6 +25,7 @@ pub(crate) fn from_broker(err: &BrokerError) -> ResponseError {
         BrokerError::StreamHandleInactive(_)
         | BrokerError::NotReadable { .. }
         | BrokerError::ShardNotOpen { .. }
+        | BrokerError::TenantKeyUnavailable(_)
         | BrokerError::ProposalsStalled { .. }
         | BrokerError::PublishSuperseded { .. }
         | BrokerError::WriteUnsettled { .. } => ResponseError::NotLeaderOrFollower,

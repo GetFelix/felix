@@ -141,7 +141,8 @@ pub(super) async fn apply_stream_upsert(
         Err(
             err @ (BrokerError::Storage(_)
             | BrokerError::StorageFull(_)
-            | BrokerError::OpenFileLimit(_)),
+            | BrokerError::OpenFileLimit(_)
+            | BrokerError::TenantKeyUnavailable(_)),
         ) => {
             tracing::error!(
                 tenant_id = %tenant_id,
