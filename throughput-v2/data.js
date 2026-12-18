@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797560110282,
+  "lastUpdate": 1797561744171,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87360,6 +87360,58 @@ window.BENCHMARK_DATA = {
             "range": "17643.41",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1117556.77\nmean: 1106918.55\nstdev: 17643.41\ncv: 1.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f3750942377f6508522b77cf1077f8dc74599729",
+          "message": "ci: judge three-replica p99 at a fixed rate (#3899) (#3916)\n\nrf3-1k gates on throughput; its p99 is informational. rf3-1k-paced offers both sides 100,000 records/s and gates on throughput and p99; its p99 is void when the baseline cannot hold the rate. Decided for 0.8 and main.",
+          "timestamp": "2026-12-18T02:34:39Z",
+          "tree_id": "a7dd75814e895c1a92319ac6105abe3bd511f2dd",
+          "url": "https://github.com/GetFelix/felix/commit/f3750942377f6508522b77cf1077f8dc74599729"
+        },
+        "date": 1797561743410,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 364261.98,
+            "range": "11529.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364261.98\nmean: 365313.23\nstdev: 11529.85\ncv: 3.16%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 364261.98,
+            "range": "11529.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364261.98\nmean: 365313.23\nstdev: 11529.85\ncv: 3.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 85164.09,
+            "range": "783.07",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 85164.09\nmean: 85435.36\nstdev: 783.07\ncv: 0.92%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 851640.93,
+            "range": "7830.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 851640.93\nmean: 854353.62\nstdev: 7830.68\ncv: 0.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
