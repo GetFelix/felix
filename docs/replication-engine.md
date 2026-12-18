@@ -1623,7 +1623,7 @@ a dry run: for example `seeds: 8`, `shards: 2`, `modes: off`,
 for `gate-perf.yml` (it always starts with six rounds).
 
 For a quick A/B, `gate-perf.yml` also takes `cells` (a comma-separated list such as
-`rf3-1k,rf3-1k-b1`, empty for all eight) and `rounds` (`ladder` by default, or a
+`rf3-1k,rf3-1k-b1`, empty for the nine ingest cells and `queue-p100`) and `rounds` (`ladder` by default, or a
 fixed `6`, `12` or `24` with no escalation). `baseline_engine` is empty for a
 v0.7.x baseline and `raft` for a baseline built after 0.8.
 
