@@ -2790,8 +2790,18 @@ hybrid key, so the file alone opens nothing:
 Each entry's wrap context is `"felix keyring key v1"`, the length of the
 shard's scope as a `u32` and the scope, the keyring id and the entry id, so
 an entry copied into another shard's keyring, or under another id, does not
-unwrap. New segments use the newest entry. An entry may be removed only
-once no segment names it, and the newest entry is never removed.
+unwrap. The scope is the cluster id's length as a `u32`, the cluster id
+and the tenant name, so a keyring copied to another tenant's or cluster's
+shard does not open there. New segments use the newest entry. An entry may
+be removed only once no segment names it, and the newest entry is never
+removed.
+
+A provider opens a shard's keyring as it opens the shard. A shard with a
+`keyring` opens it with the tenant key the file names, current or older,
+and is refused when the node no longer holds that key. A shard without one
+gets a new keyring, stored and synced before the shard writes anything,
+when its tenant has a key, and stays plaintext otherwise. The code is in
+[`encryption/source.rs`](../crates/server/felix-storage/src/encryption/source.rs).
 
 Written to `keyring.tmp`, synced, renamed over `keyring` and the directory
 synced, so a crash leaves the old file or the new one. A file that does not

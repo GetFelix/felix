@@ -162,6 +162,11 @@ pub struct LogConfig {
     /// oldest plaintext first. See `docs/storage-format.md`, "Sealed
     /// records".
     pub keys: Option<crate::encryption::SegmentKeys>,
+    /// Where a provider finds each shard's keyring as it opens it. A
+    /// provider with one sets [`Self::keys`] per shard from it, from the
+    /// `keyring` file in the shard's directory or a new one; a single log
+    /// opened on its own goes by [`Self::keys`] alone.
+    pub keyrings: Option<crate::encryption::Keyrings>,
 }
 
 /// A cache of open sealed segments that several logs share, so the descriptors
@@ -385,6 +390,26 @@ impl LogConfig {
     pub(crate) fn keyring(&self) -> Option<&crate::encryption::OpenKeyring> {
         self.keys.as_ref().map(|keys| &*keys.0)
     }
+
+    /// This configuration for the shard of `tenant` in `dir`: with that
+    /// shard's keyring when there is a [`Self::keyrings`] source, as it is
+    /// otherwise. Makes and stores a new keyring when the tenant has a key
+    /// and the shard has none.
+    pub(crate) fn for_shard(mut self, dir: &std::path::Path, tenant: &str) -> Result<Self> {
+        if let Some(keyrings) = &self.keyrings {
+            self.keys = keyrings.0.open(dir, tenant).map_err(|err| match err {
+                crate::encryption::KeyringError::Io(err) => StorageError::from(err),
+                crate::encryption::KeyringError::Corrupt(corruption) => {
+                    StorageError::Corruption(corruption)
+                }
+                other => StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {other}", dir.display()),
+                )),
+            })?;
+        }
+        Ok(self)
+    }
 }
 
 impl Default for LogConfig {
@@ -410,6 +435,7 @@ impl Default for LogConfig {
             retention_hold: RetentionHold::AsSaved,
             raft_log: false,
             keys: None,
+            keyrings: None,
         }
     }
 }
