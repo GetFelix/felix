@@ -155,6 +155,10 @@ impl super::judge::CopyRoot {
             meta: bytes::Bytes::new(),
             data: bytes::Bytes::new(),
         };
+        // One status read for the marker and every keyring this opens.
+        let pinned = config.pinned();
+        let config = &pinned;
+        self.mark_sealing(config).await?;
         super::start::start_with(dir, &start, config, Some(fold), Some(member), lock).await?;
         Ok(true)
     }
@@ -181,6 +185,9 @@ fn holds_something(dir: &Path, index_spacing_bytes: u64) -> io::Result<Option<&'
         // A start's marker cut before its rename: a start writes it first,
         // so nothing else of that start is here.
         state_file::temporary(dir, super::start::BUILDING),
+        // The keyring an open makes names keys, not entries.
+        dir.join(crate::encryption::KEYRING_FILE),
+        state_file::temporary(dir, crate::encryption::KEYRING_FILE),
     ];
     let mut segments = false;
     for entry in entries {

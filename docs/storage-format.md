@@ -2803,6 +2803,23 @@ gets a new keyring, stored and synced before the shard writes anything,
 when its tenant has a key, and stays plaintext otherwise. The code is in
 [`encryption/source.rs`](../crates/server/felix-storage/src/encryption/source.rs).
 
+A Raft copy names its tenant in `LogConfig::tenant`, and each open of its
+log takes the keyring in the directory the open settles on, since a
+rotation or a re-form start changes which directory that is. The keyring
+names keys, not records, so a directory holding only its copy file and
+keyring is reused, not kept. A rotation that moves a copy into `.kept/`
+moves its keyring with it and stores the same keyring in the new copy
+before its copy file. A crash after the move leaves it only in `.kept/`, so
+the next rotation takes the newest one there. A re-form start that brings
+a kept copy's records back gives a copy with no keyring the kept one's,
+and refuses a kept copy sealed under another. A copy of a frame log to
+another directory carries the keyring with the segments. Before a copy
+whose tenant has a key opens, its open marks the root `encrypted-storage`,
+since a base pull's staging log and a re-form start write frames past the
+Raft log's own marking. The code is in
+[`raft_copy/judge.rs`](../crates/server/felix-storage/src/raft_copy/judge.rs)
+and [`raft_copy/start.rs`](../crates/server/felix-storage/src/raft_copy/start.rs).
+
 Written to `keyring.tmp`, synced, renamed over `keyring` and the directory
 synced, so a crash leaves the old file or the new one. A file that does not
 decode, or that names another tenant key than the shard's, is refused and

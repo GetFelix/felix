@@ -14,12 +14,33 @@ use crate::StorageId;
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::layout::{KEPT_DIR, kept_name, kept_of};
 use crate::disk_log::{crash_point, engine_marker};
+use crate::encryption::{KEYRING_FILE, Keyring};
 use crate::log::LogConfig;
 use crate::raft_log::{FrameStore, FrameStoreConfig, RaftStore, held, reserved, state_file};
 use felix_common::random::HashMap;
 
 /// Longer shard names do not fit a mark.
 const MAX_SHARD_NAME: usize = 4096;
+
+/// [`CopyRoot::mark_sealing`] for a caller that has only the root's path.
+pub(super) async fn mark_sealing_under(root: &Path, config: &LogConfig) -> io::Result<()> {
+    mark_sealing_if(root, config.may_seal()).await
+}
+
+/// [`mark_sealing_under`] for a caller that read the tenant's status once.
+pub(super) async fn mark_sealing_if(root: &Path, sealing: bool) -> io::Result<()> {
+    if !sealing {
+        return Ok(());
+    }
+    let root = root.to_path_buf();
+    off_runtime(move || {
+        if crate::run_state::has_encrypted_storage(&root).map_err(io::Error::other)? {
+            return Ok(());
+        }
+        crate::run_state::record_encrypted_storage(&root).map_err(io::Error::other)
+    })
+    .await
+}
 
 /// A data root that passed the gate, opening shard directories as copies.
 pub struct CopyRoot {
@@ -203,6 +224,9 @@ impl CopyRoot {
                 format!("a shard name of {} bytes is too long", shard.len()),
             ));
         }
+        // One status read for the marker and every keyring this opens.
+        let config = config.pinned();
+        self.mark_sealing(&config).await?;
         let shard: Arc<str> = Arc::from(shard);
         let judged = {
             let (marks, before) = (self.marks.clone(), Arc::clone(&self.before));
@@ -285,6 +309,9 @@ impl CopyRoot {
             })
             .await?
         };
+        // One status read for the marker and every keyring this opens.
+        let config = config.pinned();
+        self.mark_sealing(&config).await?;
         self.rotate_and_open(
             Arc::from(shard),
             dir,
@@ -295,6 +322,14 @@ impl CopyRoot {
             lock,
         )
         .await
+    }
+
+    /// Record the encrypted-storage marker under the root before a copy
+    /// opened under `config` can write a sealed segment. The Raft log marks
+    /// it before its own first sealed append, but a base pull's staging and
+    /// a re-form start write frames without it.
+    pub(super) async fn mark_sealing(&self, config: &LogConfig) -> io::Result<()> {
+        mark_sealing_under(&self.root, config).await
     }
 
     /// `vote_kept` says the copy was judged against the marks a relaxed
@@ -384,6 +419,28 @@ fn carried_epoch(dir: &Path) -> io::Result<Option<EpochFile>> {
             && newest.as_ref().is_none_or(|n| file.epoch() > n.epoch())
         {
             newest = Some(file);
+        }
+    }
+    Ok(newest)
+}
+
+/// The keyring of the copy in `dir`, or when it has none, the newest among
+/// the copies rotations moved aside from it: a crash after the move leaves
+/// it only in `.kept`. Every keyring a rotation carries is a copy of the one
+/// before it with keys added, so the newest names every key the others do.
+/// A keyring that does not decode is an error, never skipped.
+fn carried_keyring(dir: &Path) -> io::Result<Option<Keyring>> {
+    if let Some(own) = Keyring::load(dir).map_err(io::Error::other)? {
+        return Ok(Some(own));
+    }
+    let mut newest: Option<Keyring> = None;
+    for kept in kept_copies(dir)? {
+        if let Some(keyring) = Keyring::load(&kept.path).map_err(io::Error::other)?
+            && newest
+                .as_ref()
+                .is_none_or(|n| keyring.newest_created_ms() > n.newest_created_ms())
+        {
+            newest = Some(keyring);
         }
     }
     Ok(newest)
@@ -577,6 +634,10 @@ fn rotate(
     // The new copy is a member of the same group epoch, and votes in it
     // are keyed by the epoch it reads.
     let epoch = carried_epoch(dir)?;
+    // The kept copy's sealed segments open only under the keyring they
+    // were sealed under, and a re-form can copy them back in here.
+    let own_keyring = Keyring::load(dir).map_err(io::Error::other)?.is_some();
+    let keyring = carried_keyring(dir)?;
     // Minted first, so the kept copy can name the copy it speaks for.
     let copy = loop {
         let copy = mint();
@@ -628,6 +689,14 @@ fn rotate(
         epoch_file::store(dir, epoch)?;
         step()?;
     }
+    // Before the copy file too: the open after it makes a new keyring in
+    // a directory with none.
+    if let Some(keyring) = &keyring
+        && (kept.is_some() || !own_keyring)
+    {
+        keyring.store(dir).map_err(io::Error::other)?;
+        step()?;
+    }
     // Synced before the copy file, so a directory with a copy file
     // always carries the reservations it replaced.
     if let Some(reservation) = carried {
@@ -648,6 +717,7 @@ fn rotate(
 }
 
 fn open_log(dir: &Path, label: &str, config: LogConfig, lock: DirLock) -> io::Result<FrameStore> {
+    let config = config.keyed_in(dir)?;
     FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)
         .map_err(io::Error::other)
 }
@@ -685,12 +755,17 @@ fn holds_no_records(dir: &Path) -> io::Result<bool> {
     // before the copy file leaves; the next rotation carries it again.
     let epoch = dir.join(epoch_file::FILE_NAME);
     let epoch_temporary = state_file::temporary(dir, epoch_file::FILE_NAME);
+    // A keyring names keys, not records; a rotation carries it.
+    let keyring = dir.join(KEYRING_FILE);
+    let keyring_temporary = state_file::temporary(dir, KEYRING_FILE);
     for entry in entries {
         let path = entry?.path();
         if path != dir.join(copy_file::FILE_NAME)
             && path != temporary
             && path != epoch
             && path != epoch_temporary
+            && path != keyring
+            && path != keyring_temporary
             && !reserved::is_reservation(dir, &path)
             && !engine_marker::is_marker(dir, &path)
         {
