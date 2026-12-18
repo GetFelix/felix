@@ -1082,9 +1082,8 @@ dependencies = [
 name = "felix-keys"
 version = "0.9.0-preview.0"
 dependencies = [
- "aws-lc-rs",
  "crc32fast",
- "thiserror 2.0.21",
+ "felix-suite",
  "zeroize",
 ]
 
@@ -1181,6 +1180,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "felix-suite"
+version = "0.9.0-preview.0"
+dependencies = [
+ "aws-lc-rs",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 

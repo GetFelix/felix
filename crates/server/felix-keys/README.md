@@ -1,11 +1,11 @@
 # felix-keys
 
-Key types, post-quantum hybrid key wrapping and the custody seam for
-Felix's encryption at rest. Built into the broker and the control plane;
-not published.
+Key custody for Felix's encryption at rest: the seam that holds the root key
+and wraps and opens the keys directly below it, and the local key file.
+Built into the broker and the control plane; not published.
 
-Suite 1 wraps a 256-bit key to an ML-KEM-1024 and P-384 key pair, combines
-both shared secrets with HKDF-SHA-384 and seals with AES-256-GCM, so
-opening a key needs both ML-KEM and P-384 broken. The design and the
-reasons are in
+The key types and the suite 1 hybrid wrap are in
+[`felix-suite`](../../protocol/felix-suite), which is Apache-2.0 so the
+clients can use the same wrap for end-to-end encryption. This crate
+re-exports them. The design is in
 [`docs/encryption-at-rest-design.md`](../../../docs/encryption-at-rest-design.md).

@@ -1,0 +1,20 @@
+[package]
+name = "felix-suite"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+rust-version.workspace = true
+description = "Felix's cryptographic suites: the hybrid ML-KEM-1024 and P-384 key wrap, key ids and the wrapped-key encoding"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["felix", "encryption", "ml-kem", "post-quantum"]
+categories = ["cryptography"]
+
+[dependencies]
+aws-lc-rs = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

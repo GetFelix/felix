@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Key types, post-quantum hybrid key wrapping and key custody for Felix's encryption at rest"
+description = "Root key custody for Felix's encryption at rest"
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
@@ -14,9 +14,8 @@ categories = ["cryptography"]
 publish = false
 
 [dependencies]
-aws-lc-rs = { workspace = true }
+felix-suite = { path = "../../protocol/felix-suite" }
 crc32fast = { workspace = true }
-thiserror = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

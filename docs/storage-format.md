@@ -2783,7 +2783,7 @@ hybrid key, so the file alone opens nothing:
          0   4  id          u32  rising, never reused
          4   8  created_ms  u64
         12   2  wrapped_len u16
-        14      wrapped     a felix-keys wrapped key ("FLWK")
+        14      wrapped     a felix-suite wrapped key ("FLWK")
  end-4   4  crc            u32  crc32 over everything before it
 ```
 

@@ -19,10 +19,12 @@ use crate::wrapped::Suite;
 use crate::{KeyError, KeyId, SECRET_KEY_LEN, SecretKey, WrappedKey};
 
 pub(crate) const MLKEM_ENCAPSULATION_KEY_LEN: usize = 1568;
-pub(crate) const MLKEM_DECAPSULATION_KEY_LEN: usize = 3168;
+/// Bytes in an ML-KEM-1024 decapsulation key, the private half's first part.
+pub const MLKEM_DECAPSULATION_KEY_LEN: usize = 3168;
 pub(crate) const MLKEM_CIPHERTEXT_LEN: usize = 1568;
 pub(crate) const P384_PUBLIC_KEY_LEN: usize = 97;
-pub(crate) const P384_PRIVATE_KEY_LEN: usize = 48;
+/// Bytes in a P-384 private scalar, the private half's second part.
+pub const P384_PRIVATE_KEY_LEN: usize = 48;
 pub(crate) const SEALED_LEN: usize = SECRET_KEY_LEN + 16;
 
 const WRAP_SALT: &[u8] = b"felix-wrap suite 1";
@@ -136,8 +138,9 @@ impl std::fmt::Debug for HybridPublicKey {
     }
 }
 
-/// The ML-KEM decapsulation key and the P-384 scalar, in that order.
-pub(crate) type PrivateParts = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+/// The ML-KEM decapsulation key and the P-384 scalar, in that order, cleared
+/// on drop.
+pub type PrivateParts = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
 
 /// A hybrid key pair: an ML-KEM-1024 decapsulation key and a P-384 private
 /// key. Opening a wrapped key needs this.
@@ -247,8 +250,8 @@ impl HybridPrivateKey {
     }
 
     /// The private parts [`HybridPrivateKey::from_bytes`] reads, cleared on
-    /// drop.
-    pub(crate) fn to_bytes(&self) -> Result<PrivateParts, KeyError> {
+    /// drop, for a custody that stores the key.
+    pub fn to_bytes(&self) -> Result<PrivateParts, KeyError> {
         let mlkem = self
             .mlkem
             .key_bytes()

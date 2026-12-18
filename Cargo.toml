@@ -9,6 +9,8 @@ members = [
   "crates/protocol/felix-transport",
   # The MQTT 3.1.1 and 5.0 packet codec under the broker's MQTT listener.
   "crates/protocol/felix-mqtt-wire",
+  # The cryptographic suites: the hybrid key wrap the server and clients share.
+  "crates/protocol/felix-suite",
   # The libraries the services are built from.
   "crates/server/felix-common",
   "crates/server/felix-authz",

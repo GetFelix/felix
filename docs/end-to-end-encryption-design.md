@@ -75,7 +75,7 @@ record that opens and verifies. There is no fallback to plaintext. The broker's
 | Batch key | HKDF-SHA-384 of the data key, the shard, the producer id and the sequence | Never stored; derived on both sides |
 
 A recipient key's id is the at-rest key id: the first 16 bytes of SHA-384
-over the label and both public keys, as `felix-keys` computes it. So the same
+over the label and both public keys, as `felix-suite` computes it. So the same
 key pair can be named the same way in both designs.
 
 ### Several recipients
@@ -469,7 +469,7 @@ repeat envelope_count times:
 A wrapped key is 1,737 bytes: the 24-byte FLWK header (magic 4, suite 2,
 reserved 2, recipient key id 16), then the ML-KEM-1024 ciphertext (1,568),
 the ephemeral P-384 key (97) and the sealed key with its tag (48). That is
-`WRAPPED_KEY_LEN` in `crates/server/felix-keys/src/wrapped.rs`. The at-rest
+`WRAPPED_KEY_LEN` in `crates/protocol/felix-suite/src/wrapped.rs`. The at-rest
 design's prose lists the parts without the magic and reserved bytes.
 
 A publisher sends the envelopes on every batch to a shard under a data key
@@ -638,7 +638,7 @@ Two kinds of test follow the layout that exists:
   envelopes), `sealed_publish` (a batch naming a known key), and the sealed
   records and signed statement inside them, with every key, nonce, random
   value and the expected plaintext in the JSON so any language can rebuild
-  and open them. The wrap itself is already pinned by `felix-keys`' suite 1
+  and open them. The wrap itself is already pinned by `felix-suite`'s suite 1
   vector, which a client checks too. Negative vectors cover a flipped tag, a
   moved record (other shard, other sequence), an altered header, a wrong
   commitment, a hash list that does not match, and a signature by an unknown
@@ -720,10 +720,10 @@ ways:
    band, since the thief can sign handovers too; recovery is to configure
    every publisher with a new key and rotate every recipient the thief could
    have added.
-9. **The shared suite code moves to an Apache-2.0 crate.** Decided: the wrap,
-   the key id, the wrapped-key encoding and their vectors move before the
-   at-rest work makes `felix-keys` their only home, tracked in
-   [#3921](https://github.com/GetFelix/felix/issues/3921). `felix-keys` is
+9. **The shared suite code moves to an Apache-2.0 crate.** Done: the wrap,
+   the key id, the wrapped-key encoding and their vectors live in
+   `crates/protocol/felix-suite`
+   ([#3921](https://github.com/GetFelix/felix/issues/3921)). `felix-keys` is
    AGPL-3.0, as a server crate, and `felix-client` is Apache-2.0, so the
    client cannot depend on it. Custody stays in `felix-keys`. The primitives
    come from `aws-lc-rs` 1.19 (`ISC AND (Apache-2.0 OR ISC)`) and
