@@ -134,10 +134,11 @@ pub struct RuntimeConfig {
     /// none.
     pub cache_threads: usize,
     /// How long a leader holds an append that carries only a new commit
-    /// index, for the next append to carry it instead. With no write after
-    /// a commit, followers learn it this much later. Shorter than
-    /// `heartbeat`. See docs/per-shard-raft.md, "A commit goes on the next
-    /// append".
+    /// index, for the next append to carry it instead. Followers, and the
+    /// subscribers they serve, learn of a commit up to this much later, so
+    /// it is zero by default: only an append that is ready already replaces
+    /// one. Shorter than `heartbeat`. See docs/per-shard-raft.md, "A commit
+    /// goes at once".
     pub commit_hold: Duration,
     /// How long a heartbeat waits for others to the same broker, so the
     /// heartbeats of every group handed off within it go as one message.
@@ -173,7 +174,7 @@ impl Default for RuntimeConfig {
             max_elections_at_once: 64,
             group_threads: default_group_threads(),
             cache_threads: default_cache_threads(),
-            commit_hold: Duration::from_millis(1),
+            commit_hold: Duration::ZERO,
             beat_window: Duration::from_millis(1),
         }
     }
