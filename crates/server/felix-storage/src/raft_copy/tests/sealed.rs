@@ -334,3 +334,130 @@ fn a_start_from_a_kept_copy_takes_its_keyring_or_refuses_another() {
     super::super::start::carry_keyring(plain.path(), dir.path()).expect("nothing to carry");
     assert_eq!(keyring_id(dir.path()), Some(theirs));
 }
+
+/// A base pulled for a sealed tenant is staged and adopted under the copy's
+/// keyring: nothing of it is in the clear, and the copy reopens.
+#[tokio::test]
+async fn a_pulled_base_for_a_sealed_tenant_is_adopted_sealed() {
+    use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
+    use crate::raft_copy::staging::{STAGING_DIR, Staging};
+    use crate::raft_log::{CarriedEnd, FrameStoreConfig};
+
+    let root = Root::new();
+    let dir = root.shard_dir();
+    let config = keyed("t");
+    let copies = root.open();
+    open(&copies, &dir, &config)
+        .await
+        .log
+        .close()
+        .await
+        .expect("close");
+    let last = EpochLogId {
+        index: 4,
+        epoch: 0,
+        term: 1,
+    };
+    epoch_file::store(
+        &dir,
+        &EpochFile {
+            incarnation: 1,
+            bases: vec![EpochBase {
+                base_last: Some(last),
+                first_index: 8,
+                first_offset: None,
+                lost_end: None,
+            }],
+        },
+    )
+    .expect("epoch");
+    let entries: Vec<_> = (0..=4)
+        .map(|index| normal(1, index, &format!("{SECRET}-{index}")))
+        .collect();
+    let at = CarriedEnd {
+        end: 0,
+        switched: false,
+    };
+
+    // A staging log in the clear is refused before anything is written.
+    let clear = FrameStoreConfig::from(&LogConfig {
+        keyrings: None,
+        ..config.clone()
+    });
+    let refused = Staging::<crate::raft_log::FrameStore>::begin(&dir, 0, at, &clear)
+        .await
+        .err()
+        .expect("refused");
+    assert!(refused.to_string().contains("keyring"), "{refused}");
+    assert!(!dir.join(STAGING_DIR).exists());
+
+    let sealed = FrameStoreConfig::from(&config.keyed_in(&dir).expect("keys"));
+    let mut staging = Staging::<crate::raft_log::FrameStore>::begin(&dir, 0, at, &sealed)
+        .await
+        .expect("begin");
+    staging
+        .append::<Types, Codec>(&Codec, &entries, at, 5)
+        .await
+        .expect("append");
+    staging.finish(last).await.expect("finish");
+
+    let adopted = open(&copies, &dir, &config).await;
+    assert_eq!(
+        crate::log::AppendOnlyLog::tail_offset(&adopted.log)
+            .await
+            .expect("tail"),
+        5
+    );
+    adopted.log.close().await.expect("close");
+    assert!(!dir.join(STAGING_DIR).exists());
+    assert!(!in_the_clear(root.path(), SECRET.as_bytes()));
+    let again = open(&copies, &dir, &config).await;
+    again.log.close().await.expect("reopens");
+}
+
+/// Staged segments in the clear are never moved into a sealed copy, even
+/// when the staging log was made without the check.
+#[test]
+fn adoption_refuses_a_staged_segment_the_copy_s_keyring_does_not_cover() {
+    let config = keyed("t");
+    let dir = tempfile::tempdir().expect("dir");
+    config.keyed_in(dir.path()).expect("keyring");
+    let staging = super::super::staging::staging_dir(dir.path());
+    std::fs::create_dir_all(&staging).expect("staging");
+    let header = crate::segment::frame::FrameSegmentHeader {
+        base_offset: 0,
+        first_index: Index::new(0),
+        created_at_micros: 0,
+        switched: false,
+        seal: None,
+    };
+    std::fs::write(staging.join("0.frames"), header.encode()).expect("plain segment");
+    let err = super::super::start::staged_matches_keyring(dir.path()).expect_err("refused");
+    assert!(err.to_string().contains("in the clear"), "{err}");
+    assert!(!staging.exists(), "the staging log is dropped");
+}
+
+/// A restore that makes a copy's keyring marks the root first.
+#[tokio::test]
+async fn a_restore_that_makes_a_keyring_marks_the_root() {
+    let root = Root::new();
+    let dir = root.shard_dir();
+    let config = keyed("t");
+    {
+        let copies = root.open();
+        let opened = copies
+            .open_copy(SHARD, &dir, "t/ns/orders/0", keyed("u"))
+            .await
+            .expect("open");
+        opened.log.close().await.expect("close");
+    }
+    assert_eq!(keyring_id(&dir), None);
+    assert!(!crate::run_state::has_encrypted_storage(root.path()).expect("marker"));
+
+    // The copy has no records past the point, so the restore only opens it.
+    let _ =
+        crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 0, None, config, None)
+            .await;
+    assert!(keyring_id(&dir).is_some());
+    assert!(crate::run_state::has_encrypted_storage(root.path()).expect("marker"));
+}
