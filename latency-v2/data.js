@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797565597449,
+  "lastUpdate": 1797570523817,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111078,6 +111078,72 @@ window.BENCHMARK_DATA = {
             "range": "69.74",
             "unit": "us",
             "extra": "trials: 5\nmedian: 575.00\nmean: 568.00\nstdev: 69.74\ncv: 12.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb88f58a9092cf48b45ad991e4873f877e622cb9",
+          "message": "ci: run the perf A/B on one offline VM with the workflow's own rules (#3934)\n\nMoves gate-perf.yml's round loop and baseline patching into scripts so CI and one offline GCP VM run the same code; adds scripts/perf/gate-perf-vm.sh. Spec-Unaffected: CI scripts only.",
+          "timestamp": "2026-12-18T04:38:43Z",
+          "tree_id": "23295370e379a55edaddd21025b2ca3c74b85909",
+          "url": "https://github.com/GetFelix/felix/commit/eb88f58a9092cf48b45ad991e4873f877e622cb9"
+        },
+        "date": 1797570504703,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 90,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 89.40\nstdev: 0.89\ncv: 1.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 123,
+            "range": "8.47",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 126.20\nstdev: 8.47\ncv: 6.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 172,
+            "range": "19.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 180.20\nstdev: 19.23\ncv: 10.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 123,
+            "range": "12.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 128.20\nstdev: 12.76\ncv: 9.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 248,
+            "range": "297.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 248.00\nmean: 379.20\nstdev: 297.30\ncv: 78.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 433,
+            "range": "587.99",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 433.00\nmean: 698.80\nstdev: 587.99\ncv: 84.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
