@@ -142,3 +142,22 @@ async fn a_missing_tenant_is_refused_before_a_key_is_made() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert!(store.get_tenant_encryption_keys("nope").await.is_err());
 }
+
+#[tokio::test]
+async fn a_tenant_may_hold_sixteen_keys_and_no_more() {
+    let root: Arc<dyn KeyCustody> = Arc::new(LocalCustody::generate().unwrap());
+    let (app, store, keys) = setup_with_root(Some(root)).await;
+    let manager = token(&keys, vec!["tenant.manage:tenant:t1"]);
+    for _ in 0..16 {
+        let response = app
+            .clone()
+            .oneshot(request("POST", &manager))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let response = app.oneshot(request("POST", &manager)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let stored = store.get_tenant_encryption_keys("t1").await.unwrap();
+    assert_eq!(stored.keys.len(), 16);
+}
