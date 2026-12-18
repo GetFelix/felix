@@ -73,7 +73,7 @@ the small things that level wraps.
 | Key | What it is | Where it lives | Wraps |
 | --- | --- | --- | --- |
 | Root key | A KMS key, or a hybrid key pair in a local file | The custody backend (see "The custody seam") | Tenant key private halves |
-| Tenant key | A hybrid key pair per tenant per cluster | Public half in the metadata store; private half in the metadata store, wrapped to the root key | Shard data keys |
+| Tenant key | A hybrid key pair per tenant per cluster | Public half in the metadata store; private half in the metadata store, sealed under the root key (see "Sealing a tenant key") | Shard data keys |
 | Data key (DEK) | 32 random bytes | The shard's `keyring` file, wrapped to the tenant key | Nothing; segment keys derive from it |
 | Segment key | HKDF-SHA-384 of the DEK, the keyring's id, the segment's first index or offset and a random salt in the segment header | Never stored | The segment's frames or records |
 
@@ -243,6 +243,18 @@ The backends, in the order they ship:
 - **AWS KMS**, with the context as the encryption context, under the same
   TLS rule.
 - **PKCS#11**, later, for HSMs.
+
+### Sealing a tenant key
+
+A custody backend wraps 32-byte keys, and a tenant key's private half is
+3216 bytes (the ML-KEM-1024 decapsulation key and the P-384 scalar). So
+`SealedTenantKey` in `felix-keys` seals the private half with AES-256-GCM
+under a fresh 32-byte key-encryption key, and the custody wraps that key.
+The public half is stored beside it in the clear. Both the custody wrap and
+the seal bind the public key's id and the cluster and tenant, so a sealed
+key moved to another tenant, or paired with another public half, does not
+open. A root rotation rewraps only the key-encryption key. The encoding is
+in `crates/server/felix-keys/src/tenant.rs`.
 
 An unwrapped tenant key is held in memory for as long as the node serves
 the tenant, and data keys for as long as the shard is open. Unwrapping
