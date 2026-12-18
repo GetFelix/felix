@@ -13,8 +13,25 @@ use crate::cluster::credential::NodeCredential;
 use crate::cluster::tenant_keys::{self, Source, TenantKeyStore};
 use crate::config::BrokerConfig;
 
-/// The keyring source for every log this broker opens, or `None` when it has
-/// no root key or nothing durable to encrypt.
+/// What a broker with a root key opens its shards under.
+pub(super) struct Encryption {
+    /// The keyring source for every log this broker opens.
+    pub(super) keyrings: Keyrings,
+    /// The tenant keys behind it, whose sealing gate is set once the fleet
+    /// is known ([`TenantKeyStore::seal_when`]).
+    pub(super) keys: Arc<TenantKeyStore>,
+}
+
+impl std::fmt::Debug for Encryption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Encryption")
+            .field("keyrings", &self.keyrings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What every log this broker opens is encrypted under, or `None` when it
+/// has no root key or nothing durable to encrypt.
 ///
 /// Called once the data directory is admitted under the control plane's
 /// group, so the group's id is recorded: it is the cluster each tenant key
@@ -25,7 +42,7 @@ pub(super) async fn keyrings(
     durable_root: Option<&Path>,
     credential: &Option<NodeCredential>,
     shutdown: &CancellationToken,
-) -> Result<Option<Keyrings>> {
+) -> Result<Option<Encryption>> {
     let Some(path) = &config.encryption_root_key_file else {
         return Ok(None);
     };
@@ -66,7 +83,11 @@ pub(super) async fn keyrings(
         Duration::from_millis(config.controlplane_sync_interval_ms),
         shutdown.clone(),
     ));
-    Ok(Some(Keyrings::new(KeyringSource::new(cluster, store))))
+    let keyrings = Keyrings::new(KeyringSource::new(cluster, Arc::clone(&store) as _));
+    Ok(Some(Encryption {
+        keyrings,
+        keys: store,
+    }))
 }
 
 /// The metadata group the directory at `root` was admitted under: its id, or

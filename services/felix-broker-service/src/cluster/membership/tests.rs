@@ -2131,6 +2131,21 @@ async fn the_refusal_names_the_missing_feature() {
     assert!(!reason.contains("head_trim"), "{reason}");
 }
 
+/// A directory that may hold sealed segments is refused by a fleet without
+/// `encrypted_storage`, and joins one with it.
+#[tokio::test]
+async fn an_encrypted_directory_needs_encrypted_storage() {
+    let data = tempfile::tempdir().expect("tempdir");
+    felix_storage::run_state::record_encrypted_storage(data.path()).expect("mark");
+    let reason = join_refusal(Some(data.path()), &std::collections::BTreeSet::new())
+        .await
+        .expect("refused");
+    assert!(reason.contains("encrypted_storage"), "{reason}");
+    assert!(reason.contains("encrypted segment"), "{reason}");
+    let enabled = [felix_common::fleet::ENCRYPTED_STORAGE.name().to_string()].into();
+    assert_eq!(join_refusal(Some(data.path()), &enabled).await, None);
+}
+
 /// Registration, the lookup and a lifecycle call each go through the link
 /// alone; an unset reply reads as an outage, not a refusal.
 #[tokio::test]

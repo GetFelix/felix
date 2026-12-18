@@ -40,7 +40,31 @@ fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
 }
 
 fn store(root: LocalCustody) -> TenantKeyStore {
-    TenantKeyStore::new(Arc::new(root), CLUSTER)
+    let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
+    store.seal_when(|| true);
+    store
+}
+
+#[test]
+fn no_new_keyring_is_made_until_sealing_is_allowed_but_old_ones_open() {
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+        .unwrap();
+    assert!(store.current("t1").is_none(), "no gate yet");
+    assert!(store.by_id("t1", id).is_some(), "a keyring on disk opens");
+
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = Arc::clone(&allowed);
+    store.seal_when(move || gate.load(std::sync::atomic::Ordering::Acquire));
+    assert!(store.current("t1").is_none(), "fleet has not finalized");
+    allowed.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id);
+
+    store.seal_when(|| false);
+    assert!(store.current("t1").is_some(), "the first gate stays");
 }
 
 #[test]

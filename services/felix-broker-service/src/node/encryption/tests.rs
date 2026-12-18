@@ -103,11 +103,14 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
         controlplane_sync_interval_ms: 60_000,
         ..BrokerConfig::default()
     };
-    let keyrings = keyrings(&config, Some(dir.path()), &None, &shutdown)
+    let encryption = keyrings(&config, Some(dir.path()), &None, &shutdown)
         .await
         .unwrap()
         .expect("keyrings");
     shutdown.cancel();
-    assert!(keyrings.0.encrypts("t1"));
-    assert!(!keyrings.0.encrypts("t2"));
+    let source = &encryption.keyrings.0;
+    assert!(!source.encrypts("t1"), "nothing is sealed before the gate");
+    encryption.keys.seal_when(|| true);
+    assert!(source.encrypts("t1"));
+    assert!(!source.encrypts("t2"));
 }

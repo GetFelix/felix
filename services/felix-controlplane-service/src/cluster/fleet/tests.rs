@@ -484,10 +484,11 @@ fn new_cluster_names() -> BTreeSet<String> {
 
 /// What a cluster that is not new finalizes itself: everything but the
 /// written commit, which keeps its Raft logs fsyncing until an operator
-/// finalizes it.
+/// finalizes it, and encrypted storage, which keeps the upgrade reversible.
 fn not_new_names() -> BTreeSet<String> {
     let mut names = new_cluster_names();
     names.remove(felix_common::fleet::RAFT_WRITTEN_COMMIT.name());
+    names.remove(felix_common::fleet::ENCRYPTED_STORAGE.name());
     names
 }
 
@@ -630,8 +631,12 @@ async fn a_restored_store_keeps_fsync_until_the_operator_finalizes() {
     let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
     assert_eq!(enabled, not_new_names());
 
-    let enabled = shared
+    shared
         .finalize_fleet_feature(felix_common::fleet::RAFT_WRITTEN_COMMIT.name())
+        .await
+        .expect("the operator's finalize");
+    let enabled = shared
+        .finalize_fleet_feature(felix_common::fleet::ENCRYPTED_STORAGE.name())
         .await
         .expect("the operator's finalize");
     assert_eq!(enabled, new_cluster_names());

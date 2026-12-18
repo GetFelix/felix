@@ -325,6 +325,17 @@ after `raft_batch_entries`, once no broker that lacks it is serving. It is
 separate because a build with only `raft_batch_entries` refuses a packed cache entry. Once it is finalized, no
 broker may be downgraded to a build that does not report it.
 
+`encrypted_storage` lets a broker with a root key seal the shards of a
+tenant that has a key (`encryption-at-rest-design.md`). A sealed segment is
+version 10, which a build before it takes for damage, so a broker makes no
+new keyring until the feature is finalized, and a data directory that may
+hold a sealed segment refuses to join a fleet without it. A shard that
+already has a keyring opens under it either way. It is not in the baseline.
+A new cluster finalizes it with the others; a cluster that is not new
+leaves it to the operator, so an upgrade can still be rolled back until
+then. Once it is finalized, no broker may be downgraded to a build that
+does not report it.
+
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`, `joint_fence` and `replica_election` belonged to 0.7's replication protocol. In 0.8 they are always on, there is nothing to finalize, and their names are never reused for another meaning (`crates/server/felix-common/src/fleet.rs`). The same goes for the report markers `peer_election`, `start_holders`, `fences_every_change` and `non_voting`.
 
 **Finalizing is one-way.** From then on a broker that registers without the
@@ -357,8 +368,8 @@ of it is enabled, and placement does the same before a pass
 (`settle_before_first_placement`), whether the store is new, restored from
 a backup, or held shards before, and `raft_batch_entries` and
 `raft_cache_batch_entries` after it. A new
-cluster also finalizes `raft_written_commit` (`cluster::fleet::NEW_CLUSTER`
-is the baseline and those three). A cluster is new when no broker has served it yet and every node
+cluster also finalizes `raft_written_commit` and `encrypted_storage`
+(`cluster::fleet::NEW_CLUSTER` is the baseline and those four). A cluster is new when no broker has served it yet and every node
 record is at node incarnation 0, which a broker leaves when it registers
 again. No broker has served it when no stream or cache shard was ever
 placed (the assignment feed has never written anything), the store was
@@ -370,7 +381,8 @@ registration wakes a placement pass that can put a shard on that broker
 before the finalize runs (`cluster::fleet::never_placed`). A cluster that is
 not new keeps fsyncing on every Raft commit until an operator finalizes
 `raft_written_commit`, since its brokers may hold data written under the
-strict mode.
+strict mode, and seals nothing until an operator finalizes
+`encrypted_storage`, since its brokers may still be rolled back.
 
 Under Raft the control plane first waits for every member to report this
 build's metadata level. It finalizes each feature in order, prerequisites

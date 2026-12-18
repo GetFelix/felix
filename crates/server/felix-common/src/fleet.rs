@@ -94,10 +94,11 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_REFORM_OFFSETS,
     RAFT_BATCH_ENTRIES,
     RAFT_CACHE_BATCH_ENTRIES,
+    ENCRYPTED_STORAGE,
 ];
 
 /// What every 0.8 broker reports and uses from the start: every feature in
-/// [`IMPLEMENTED`] but four. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
+/// [`IMPLEMENTED`] but four of 0.8's, and those added since. [`PUBLISHER_PRINCIPAL`] is an opt-in rather than
 /// a version. [`RAFT_WRITTEN_COMMIT`] relaxes durability, so it is on from
 /// the start only in a new cluster: one restored from a backup, or whose
 /// brokers served before, keeps fsyncing on every Raft commit until an
@@ -415,6 +416,17 @@ pub const RAFT_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_batch_entri
 /// entry of its own. Every build that reports it applies packed entries,
 /// whatever its fleet has finalized (`docs/raft-batch-entries-design.md`).
 pub const RAFT_CACHE_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_cache_batch_entries");
+
+/// A broker holding tenant keys seals the shards of a tenant with a key:
+/// each gets a `keyring`, and its new segments are version 10, which a
+/// build that predates this takes for damage. So a broker makes no new
+/// keyring until the whole fleet has finalized this. A new cluster does at
+/// its first registration; an upgraded one waits for its operator, so the
+/// upgrade can be rolled back until then. A shard that
+/// already has a keyring opens under it either way, and a data directory
+/// that holds a sealed segment refuses a fleet without this. A lone broker
+/// seals from the start. See `docs/encryption-at-rest-design.md`.
+pub const ENCRYPTED_STORAGE: FleetFeature = FleetFeature::new("encrypted_storage");
 
 /// The most features one gate tracks. A report longer than this is cut, which
 /// only ever leaves features off.
