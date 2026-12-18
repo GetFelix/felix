@@ -6,7 +6,9 @@ st=$STUB_STATE; mkdir -p "$st"
 a="$1 $2"
 case "$a" in
   "vm show") n=$(sed -n 's/.* -n \([^ ]*\).*/\1/p' <<<"$*"); [ -f "$st/vm-$n" ] && echo "$n" ;;
-  "vm create") n=$(sed -n 's/.* -n \([^ ]*\).*/\1/p' <<<"$*"); touch "$st/vm-$n" ;;
+  "vm create") [ -n "${STUB_FAIL_VM:-}" ] && case "$*" in *"-n felixperf-parity-$STUB_FAIL_VM "*) echo "STUB: capacity" >&2; exit 1 ;; esac
+    n=$(sed -n 's/.* -n \([^ ]*\).*/\1/p' <<<"$*"); touch "$st/vm-$n" ;;
+  "vm auto-shutdown") [ -z "${STUB_FAIL_SHUTDOWN:-}" ] || exit 1 ;;
   "vm list-skus") echo Standard_Dlsv6Family ;;
   "vm list-usage") echo '[{"name":{"value":"Standard_Dlsv6Family"},"currentValue":0,"limit":96},{"name":{"value":"cores"},"currentValue":0,"limit":200}]' ;;
   "group exists") [ -f "$st/group" ] && echo true || echo false ;;

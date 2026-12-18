@@ -22,14 +22,15 @@
 # step runs here), the round loop is scripts/ci/gate-perf-rounds.sh (paired, alternating
 # positions, A/A, 6/12/24 ladder) and the verdict is scripts/ci/gate_perf.py compare. Only the
 # trial differs: azure-gate-cell.sh puts the brokers on the three VMs instead of one host.
-# CELLS defaults to rf3-1k,rf3-1k-paced,rf3-1k-b1,rf1-1k,fanout-1k-paced,rf3-64k.
+# CELLS empty runs the workflow's default list: the 9 durable cells (rf1 and rf3, 1k and 64k,
+# batch 64 and 1, plus rf3-1k-paced) and queue-p100. EXTRA_CELLS=fanout-1k-paced adds named-only cells.
 #
 # Settings (environment):
 #   AZURE_SUBSCRIPTION_ID=<id>   REQUIRED by every command that calls az; every az call is
 #                         pinned to it with --subscription, nothing falls back to the default
 #   NAME=parity           names the resource group, felix-perf-parity-<NAME>, which is also what
 #                         scripts/perf/cloud/teardown.sh takes as SESSION=parity-<NAME>
-#   LOCATION=centralus    VM_SIZE=Standard_D16ls_v6   ZONE=1   MAX_HOURS=10 (see below)
+#   LOCATION=centralus    VM_SIZE=Standard_D16ls_v6   ZONE=1   MAX_HOURS=14 (1-23, see below)
 #                         3 x 16 vCPUs; all three VMs and their disks sit in one zone
 #   DATA_DISK=auto        auto: local NVMe for Standard_L* sizes, else premiumv2; or local|premiumv2
 #   DISK_GIB=256 DISK_IOPS=12000 DISK_MBPS=500   the Premium SSD v2 disk, the same on all three
@@ -44,19 +45,21 @@
 # MAX_HOURS is the hard limit. Each VM is set to deallocate at that clock time (az vm
 # auto-shutdown; billing stops on deallocation, the disks and IPs remain until teardown), the
 # group carries an autoTeardownAfter tag, and gate, run and smoke stop themselves at the
-# deadline recorded at provision, so `all` then tears down. Every resource carries the tag
+# deadline recorded at provision (deallocating the VMs; disks bill until teardown), so `all`
+# then fetches results and tears down. Every resource carries the tag
 # felix-perf=parity-<NAME> and lives in the one group.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 top="$(git -C "$here" rev-parse --show-toplevel)"
 
-: "${NAME:=parity}" "${LOCATION:=centralus}" "${VM_SIZE:=Standard_D16ls_v6}" "${MAX_HOURS:=10}"
+: "${NAME:=parity}" "${LOCATION:=centralus}" "${VM_SIZE:=Standard_D16ls_v6}" "${MAX_HOURS:=14}"
 : "${ZONE:=1}" "${DATA_DISK:=auto}" "${DISK_GIB:=256}" "${DISK_IOPS:=12000}" "${DISK_MBPS:=500}"
 : "${PLACEMENT:=none}" "${SSH_PORT:=22}" "${SSH_KEY_FILE:=$HOME/.ssh/id_ed25519.pub}"
 [[ "$NAME" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "!! NAME must be lowercase letters, digits and dashes" >&2; exit 2; }
 [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] || { echo "!! SSH_PORT must be a number" >&2; exit 2; }
-[[ "$MAX_HOURS" =~ ^[0-9]{1,3}$ ]] || { echo "!! MAX_HOURS must be a number" >&2; exit 2; }
+# Azure's auto-shutdown takes a clock time (HHMM), so the limit has to stay under a day.
+[[ "$MAX_HOURS" =~ ^([1-9]|1[0-9]|2[0-3])$ ]] || { echo "!! MAX_HOURS must be a whole number from 1 to 23" >&2; exit 2; }
 [[ "$DISK_GIB" =~ ^[0-9]{1,5}$ && "$DISK_IOPS" =~ ^[0-9]{1,6}$ && "$DISK_MBPS" =~ ^[0-9]{1,5}$ ]] \
   || { echo "!! DISK_GIB, DISK_IOPS and DISK_MBPS must be numbers" >&2; exit 2; }
 [[ "$ZONE" =~ ^[1-3]?$ ]] || { echo "!! ZONE must be 1, 2, 3 or empty" >&2; exit 2; }
@@ -78,7 +81,7 @@ AZ_USER=felix
 
 sub=${1:-}; [ $# -eq 0 ] || shift
 case "$sub" in
-  provision|build|build-baseline|gate-smoke|gate|smoke|run|fetch-results|teardown|all|status|ssh|cost) ;;
+  provision|build|build-baseline|gate-smoke|gate|smoke|run|run-limited|fetch-results|teardown|all|status|ssh|cost) ;;
   *) sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 
@@ -232,10 +235,16 @@ cmd_provision() {
   cli az network vnet create -g "$GROUP" -n felixperf-parity-vnet -l "$LOCATION" \
     --address-prefixes 10.50.0.0/16 --subnet-name nodes --subnet-prefixes 10.50.1.0/24 \
     --tags "felix-perf=$TAG" -o none
+  # Whatever goes wrong from here, the group goes: a half-built group has VMs with no
+  # auto-shutdown and no deadline. `all` has its own trap for this.
+  PROVISION_DONE=0
+  [ "${IN_ALL:-0}" = 1 ] || trap 'rc=$?; trap - EXIT; if [ "$PROVISION_DONE" != 1 ] && [ "${DRY_RUN:-0}" != 1 ]; then echo "!! provision failed (exit $rc); deleting $GROUP" >&2; ( cmd_teardown ) || echo "!! TEARDOWN FAILED: run $0 teardown" >&2; fi; exit $rc' EXIT
   for i in 1 2 3; do
     create_vm "$i" "$ci" & pids+=($!)
   done
-  for p in "${pids[@]}"; do wait "$p" || die "a VM failed to create (capacity? try PLACEMENT=none or another LOCATION); see above"; done
+  local failed=0
+  for p in "${pids[@]}"; do wait "$p" || failed=1; done
+  [ "$failed" = 0 ] || die "a VM failed to create (capacity? try PLACEMENT=none or another LOCATION); see above"
   # Backstop: deallocate each VM at the same clock time the tag names.
   stop_hm=$(date -u -v+"$MAX_HOURS"H +%H%M 2>/dev/null || date -u -d "+$MAX_HOURS hours" +%H%M)
   for i in 1 2 3; do
@@ -243,10 +252,11 @@ cmd_provision() {
       || die "could not set the auto-shutdown on box $i; run: $0 teardown"
   done
   [ "${DRY_RUN:-0}" != 1 ] || { log "dry run: nothing created"; return 0; }
-  date -u -d "+$MAX_HOURS hours" +%s > "$STATE/deadline" 2>/dev/null || date -u -v+"$MAX_HOURS"H +%s > "$STATE/deadline"
+  date -u -v+"$MAX_HOURS"H +%s > "$STATE/deadline" 2>/dev/null || date -u -d "+$MAX_HOURS hours" +%s > "$STATE/deadline"
   tag_audit
   write_hosts
   wait_ready
+  PROVISION_DONE=1
   log "ready. Next: $0 build"
 }
 
@@ -367,13 +377,20 @@ kill_tree() {
   for c in $(pgrep -P "$pid" 2>/dev/null || true); do kill_tree "$c"; done
   kill -TERM "$pid" 2>/dev/null || true
 }
+# At the deadline the VMs are deallocated so compute stops billing. Teardown is left to
+# the operator (or `all`): the results may still be needed from the disks.
+deadline_deallocate() {
+  local i
+  for i in 1 2 3; do az vm deallocate -g "$GROUP" -n "felixperf-parity-$i" --no-wait -o none || true; done
+  echo "!! the VMs are deallocated, but their disks and addresses keep billing until: $0 teardown" >&2
+}
 # guard_start <pid>: a watchdog for that job; guard_stop after it has been waited for.
 guard_start() {
   local left=$((MAX_HOURS * 3600))
   [ ! -f "$STATE/deadline" ] || left=$(( $(cat "$STATE/deadline") - $(date +%s) ))
-  [ "$left" -gt 0 ] || { kill_tree "$1"; die "the $MAX_HOURS h limit passed; collect what you need and run: $0 teardown"; }
+  [ "$left" -gt 0 ] || { kill_tree "$1"; deadline_deallocate; die "the $MAX_HOURS h limit passed; collect what you need and run: $0 teardown"; }
   log "hard limit: this stops in $((left / 60)) min"
-  ( sleep "$left"; echo "!! the $MAX_HOURS h limit is up; stopping" >&2; kill_tree "$1"; sleep 20; kill -KILL "$1" 2>/dev/null ) &
+  ( sleep "$left"; echo "!! the $MAX_HOURS h limit is up; stopping" >&2; deadline_deallocate; kill_tree "$1"; sleep 20; kill -KILL "$1" 2>/dev/null ) &
   GUARD_PID=$!
 }
 # The watchdog's sleep must go too, or it holds this command's output open until the limit.
@@ -410,19 +427,30 @@ gate_prepare_boxes() {
   done
 }
 
+# run-limited <command...>: any command under the same hard limit (used by the tests).
+cmd_run_limited() { with_deadline "$@"; }
+
 # gate [smoke]: the workflow's Plan step, gate-perf-rounds.sh with the Azure trial, then the gate's own verdict.
 cmd_gate() {
   local mode=${1:-full} runid cells rounds planned specs targets head_env gdir allow=() secs rc=0
   need jq; need python3
   gate_prepare_boxes
   runid=gate-$(date -u +%Y%m%dT%H%M%SZ)
-  cells=${CELLS:-rf3-1k,rf3-1k-paced,rf3-1k-b1,rf1-1k,fanout-1k-paced,rf3-64k}
+  # CELLS empty means the workflow's own default list; the Plan step expands it.
+  cells=${CELLS:-}
   rounds=${ROUNDS:-ladder}; secs=${SECONDS_PER_TRIAL:-30}
   if [ "$mode" = smoke ]; then runid=$runid-smoke; cells=${CELLS:-rf3-1k-b1,rf1-1k}; rounds=6; secs=${SECONDS_PER_TRIAL:-10}; fi
   planned=$(cd "$top" && BASELINE=${BASELINE_REF:-v0.7.3} SECONDS_PER_TRIAL=$secs CELLS=$cells ROUNDS=$rounds \
     BASELINE_ENGINE=${BASELINE_ENGINE:-} HEAD_ENV=${HEAD_ENV:-} IN_FLIGHT=${IN_FLIGHT:-} CLUSTER=${CLUSTER:-on} scripts/ci/gate-plan.sh)
   specs=$(sed -n 's/^specs=//p' <<<"$planned"); targets=$(sed -n 's/^targets=//p' <<<"$planned")
   cells=$(sed -n 's/^cells=//p' <<<"$planned"); head_env=$(sed -n 's/^head_env=//p' <<<"$planned")
+  if [ -n "${EXTRA_CELLS:-}" ] && [ "$mode" != smoke ] && [ -z "${CELLS:-}" ]; then
+    # The default list plus named-only cells (for example fanout-1k-paced), planned again so they are checked.
+    planned=$(cd "$top" && BASELINE=${BASELINE_REF:-v0.7.3} SECONDS_PER_TRIAL=$secs CELLS="$cells,$EXTRA_CELLS" ROUNDS=$rounds \
+      BASELINE_ENGINE=${BASELINE_ENGINE:-} HEAD_ENV=${HEAD_ENV:-} IN_FLIGHT=${IN_FLIGHT:-} CLUSTER=${CLUSTER:-on} scripts/ci/gate-plan.sh)
+    specs=$(sed -n 's/^specs=//p' <<<"$planned"); targets=$(sed -n 's/^targets=//p' <<<"$planned")
+    cells=$(sed -n 's/^cells=//p' <<<"$planned"); head_env=$(sed -n 's/^head_env=//p' <<<"$planned")
+  fi
   [ "$mode" != smoke ] || targets=1
   gdir=$STATE/gate/$runid; mkdir -p "$gdir/baseline" "$gdir/head"
   git -C "$top" rev-parse HEAD > "$gdir/head/loadgen.version"
@@ -547,17 +575,20 @@ close_masters() {
 # ---------------------------------------------------------------- all, status, ssh
 cmd_all() {
   need_subscription
+  IN_ALL=1
   # The group is torn down whatever happens after this line, unless KEEP=1.
   if [ "${KEEP:-0}" != 1 ]; then
     trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-    trap 'rc=$?; trap - EXIT; exec >>"'"$LOG"'" 2>&1; log "tearing down (exit $rc)"; "$0" teardown || echo "!! TEARDOWN FAILED: run $0 teardown, then az group show -n '"$GROUP"'" >&2; exit $rc' EXIT
+    # Results first: a gate FAIL or the deadline must not cost the rows already measured.
+    trap 'rc=$?; trap - EXIT; exec >>"'"$LOG"'" 2>&1; if [ -f "'"$STATE"'/hosts.env" ]; then log "fetching results (exit $rc)"; "$0" fetch-results || true; fi; log "tearing down (exit $rc)"; "$0" teardown || echo "!! TEARDOWN FAILED: run $0 teardown, then az group show -n '"$GROUP"'" >&2; exit $rc' EXIT
   fi
   FRESH_ONLY=1 cmd_provision
   BASELINE_REF='' cmd_build
   cmd_build_baseline
   cmd_gate smoke
+  # A failing gate exits here with its own status; the trap above fetches and then tears down.
   cmd_gate
-  cmd_fetch_results
+  [ "${KEEP:-0}" != 1 ] || "$0" fetch-results
 }
 
 cmd_status() {
@@ -592,5 +623,6 @@ case "$sub" in
   all) cmd_all ;;
   status) cmd_status ;;
   ssh) cmd_ssh "$@" ;;
+  run-limited) cmd_run_limited "$@" ;;
   cost) print_cost ;;
 esac
