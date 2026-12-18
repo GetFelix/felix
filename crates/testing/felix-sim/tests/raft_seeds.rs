@@ -275,6 +275,17 @@ fn raft_seed_2_with_skewed_timers() {
     check(2, Clocks::Bounded, Disks::Off);
 }
 
+/// Its faults leave the readers stuck behind refused barriers for long
+/// stretches, which once left it under the read floor.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn raft_seed_628_keeps_reading_through_faults() {
+    check(628, Clocks::Bounded, Disks::Off);
+}
+
 #[test]
 #[cfg_attr(
     not(tokio_unstable),
