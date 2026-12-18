@@ -1154,10 +1154,6 @@ weights=(
   "FelixRaftEntriesSnapNextIsLast 5"
   "FelixRaftEntriesSnapNextIsLastChecked 2"
   "FelixRaftWrittenCommitsReformJointDeadOneSetDirected 37"
-  # Unmeasured twins of known limits; weights are guesses until CI runs them.
-  "FelixRaftWrittenCommitsReformJointDeadNoGateDirected 37"
-  "FelixRaftWrittenCommitsReformJointCutDeadNoReserve 60"
-  "FelixRaftMarkerCrashSnapDropsRule 7"
   "FelixRaftCacheFull 35"
   "FelixRaftReformBatchAlone 7"
   "FelixRaftReformBatchAloneTwoCuts 7"
