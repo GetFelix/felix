@@ -34,6 +34,7 @@ pub struct FrameWriter {
     /// is added and the next open rebuilds it.
     index_end: Option<u64>,
     size: u64,
+    writeback: crate::io::EarlyWriteback,
     synced: u64,
     next_index: Index,
     next_offset: Offset,
@@ -129,6 +130,7 @@ impl FrameWriter {
             unwritten_index: Vec::new(),
             index_end: Some(INDEX_HEADER_LEN),
             size: FRAME_SEGMENT_HEADER_LEN,
+            writeback: crate::io::EarlyWriteback::at(FRAME_SEGMENT_HEADER_LEN),
             synced: FRAME_SEGMENT_HEADER_LEN,
             next_index: header.first_index,
             next_offset: header.base_offset,
@@ -168,6 +170,7 @@ impl FrameWriter {
             unwritten_index: Vec::new(),
             index_end: Some(INDEX_HEADER_LEN),
             size: FRAME_SEGMENT_HEADER_LEN,
+            writeback: crate::io::EarlyWriteback::at(FRAME_SEGMENT_HEADER_LEN),
             synced: 0,
             next_index: header.first_index,
             next_offset: header.base_offset,
@@ -202,6 +205,7 @@ impl FrameWriter {
             unwritten_index: Vec::new(),
             index_end: Some(index_end),
             size: scan.valid_bytes,
+            writeback: crate::io::EarlyWriteback::at(scan.valid_bytes),
             synced: scan.valid_bytes,
             next_index: scan.next_index,
             next_offset: scan.next_offset,
@@ -344,6 +348,7 @@ impl FrameWriter {
             return Err(err.into());
         }
         self.size += self.staging.len() as u64;
+        self.writeback.wrote(&self.file, self.size);
         if let Some(extension) = self.reservation.due(self.size) {
             self.extensions.push(extension);
         }

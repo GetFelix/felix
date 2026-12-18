@@ -47,6 +47,7 @@ pub struct SegmentWriter {
     index: IndexWriter,
     /// Bytes handed to the kernel, i.e. the file's logical length.
     size_bytes: u64,
+    writeback: crate::io::EarlyWriteback,
     /// Bytes known to be on stable storage.
     synced_bytes: u64,
     /// Offset the next appended record will take.
@@ -197,6 +198,7 @@ impl SegmentWriter {
             file,
             index,
             size_bytes: valid_bytes,
+            writeback: crate::io::EarlyWriteback::at(valid_bytes),
             synced_bytes: valid_bytes,
             next_offset,
             record_count,
@@ -435,6 +437,7 @@ impl SegmentWriter {
             segment.last = known.last.or(segment.last);
         }
         self.size_bytes += len;
+        self.writeback.wrote(&self.file, self.size_bytes);
         self.next_offset += boundaries.len() as u64;
         self.record_count += boundaries.len() as u64;
         for &(offset, position, written) in &boundaries {
@@ -779,6 +782,7 @@ impl BlankSegment {
             file: self.file,
             index,
             size_bytes: SEGMENT_HEADER_LEN,
+            writeback: crate::io::EarlyWriteback::at(SEGMENT_HEADER_LEN),
             synced_bytes: 0,
             next_offset: base_offset,
             record_count: 0,

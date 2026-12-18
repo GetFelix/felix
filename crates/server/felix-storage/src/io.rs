@@ -203,6 +203,58 @@ pub(crate) fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Resu
     Ok(())
 }
 
+/// Starts writeback early for a file's appended bytes (diagnostic for #3899).
+///
+/// Once `EARLY_WRITEBACK_BYTES` have been written past the last range
+/// started, asks the kernel to begin writing that range out with
+/// `sync_file_range(SYNC_FILE_RANGE_WRITE)`. It does not wait and promises
+/// nothing about durability: `fdatasync` still decides that. Linux only, off
+/// with `FELIX_EARLY_WRITEBACK=0`.
+#[derive(Debug, Default)]
+pub(crate) struct EarlyWriteback {
+    started: u64,
+}
+
+const EARLY_WRITEBACK_BYTES: u64 = 1 << 20;
+
+impl EarlyWriteback {
+    /// Resume at `end`, the file's length when it was opened.
+    pub(crate) fn at(end: u64) -> Self {
+        Self { started: end }
+    }
+
+    /// Note that the file's appended bytes now reach `end`.
+    pub(crate) fn wrote(&mut self, file: &File, end: u64) {
+        if end < self.started + EARLY_WRITEBACK_BYTES {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if early_writeback_enabled() {
+            use std::os::fd::AsRawFd;
+            if let Some(os) = os_file(file) {
+                // Best effort: a failure only means the kernel decides when.
+                let _ = unsafe {
+                    libc::sync_file_range(
+                        os.as_raw_fd(),
+                        self.started as libc::off64_t,
+                        (end - self.started) as libc::off64_t,
+                        libc::SYNC_FILE_RANGE_WRITE,
+                    )
+                };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+        self.started = end;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn early_writeback_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FELIX_EARLY_WRITEBACK").map_or(true, |v| v != "0"))
+}
+
 /// Reserve blocks for the `len` bytes of `file` from `offset` without changing
 /// its logical length.
 ///
