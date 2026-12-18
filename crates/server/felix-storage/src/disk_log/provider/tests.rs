@@ -783,3 +783,103 @@ async fn a_raft_dir_is_claimed_or_absent() {
         Some(expected)
     );
 }
+
+/// Tenant keys for the keyring tests: `t` encrypts, every other tenant does
+/// not.
+struct OneTenant(Arc<felix_keys::HybridPrivateKey>);
+
+impl crate::encryption::TenantKeys for OneTenant {
+    fn current(&self, tenant: &str) -> Option<Arc<felix_keys::HybridPrivateKey>> {
+        (tenant == "t").then(|| Arc::clone(&self.0))
+    }
+
+    fn by_id(
+        &self,
+        tenant: &str,
+        id: felix_keys::KeyId,
+    ) -> Option<Arc<felix_keys::HybridPrivateKey>> {
+        (tenant == "t" && id == self.0.public_key().id()).then(|| Arc::clone(&self.0))
+    }
+}
+
+fn keyring_config(key: &Arc<felix_keys::HybridPrivateKey>) -> LogConfig {
+    let tenants = Arc::new(OneTenant(Arc::clone(key)));
+    LogConfig {
+        keyrings: Some(crate::encryption::Keyrings::new(
+            crate::encryption::KeyringSource::new("cluster", tenants),
+        )),
+        ..config()
+    }
+}
+
+/// Whether any file under `root` holds `needle` as it is.
+fn in_the_clear(root: &std::path::Path, needle: &[u8]) -> bool {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if std::fs::read(&path)
+                .unwrap_or_default()
+                .windows(needle.len())
+                .any(|window| window == needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_shard_of_an_encrypting_tenant_is_sealed_under_its_own_keyring() {
+    let dir = tempdir().expect("dir");
+    let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    let provider = DiskLogProvider::new(dir.path(), keyring_config(&key)).expect("provider");
+    let log = provider.open_shard(&shard("orders")).expect("open");
+    let keys = log.config().keys.clone().expect("the shard has a keyring");
+    log.append(&[record("secret-order-payload")])
+        .await
+        .expect("append");
+
+    let other = provider.open_shard(&shard("refunds")).expect("open");
+    let other_keys = other.config().keys.clone().expect("a keyring");
+    assert_ne!(keys.0.id(), other_keys.0.id(), "one keyring per shard");
+    provider.shutdown().await.expect("shutdown");
+    assert!(!in_the_clear(dir.path(), b"secret-order-payload"));
+
+    let reopened = DiskLogProvider::new(dir.path(), keyring_config(&key)).expect("provider");
+    let log = reopened.open_shard(&shard("orders")).expect("reopen");
+    assert_eq!(
+        log.config().keys.as_ref().map(|k| k.0.id()),
+        Some(keys.0.id())
+    );
+    let read = log
+        .read_range(ReadRange {
+            start: 0,
+            max_bytes: 1024,
+        })
+        .await
+        .expect("read")
+        .records;
+    assert_eq!(read.len(), 1);
+    assert_eq!(&read[0].payload[..], b"secret-order-payload");
+    reopened.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_shard_of_a_tenant_without_a_key_stays_plaintext() {
+    let dir = tempdir().expect("dir");
+    let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    let provider = DiskLogProvider::new(dir.path(), keyring_config(&key)).expect("provider");
+    let plain = ShardKey {
+        tenant: "other".into(),
+        ..shard("orders")
+    };
+    let log = provider.open_shard(&plain).expect("open");
+    assert!(log.config().keys.is_none());
+    log.append(&[record("open-payload")]).await.expect("append");
+    provider.shutdown().await.expect("shutdown");
+    assert!(in_the_clear(dir.path(), b"open-payload"));
+}

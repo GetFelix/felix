@@ -2790,8 +2790,35 @@ hybrid key, so the file alone opens nothing:
 Each entry's wrap context is `"felix keyring key v1"`, the length of the
 shard's scope as a `u32` and the scope, the keyring id and the entry id, so
 an entry copied into another shard's keyring, or under another id, does not
-unwrap. New segments use the newest entry. An entry may be removed only
-once no segment names it, and the newest entry is never removed.
+unwrap. The scope is the cluster id's length as a `u32`, the cluster id
+and the tenant name, so a keyring copied to another tenant's or cluster's
+shard does not open there. New segments use the newest entry. An entry may
+be removed only once no segment names it, and the newest entry is never
+removed.
+
+A provider opens a shard's keyring as it opens the shard. A shard with a
+`keyring` opens it with the tenant key the file names, current or older,
+and is refused when the node no longer holds that key. A shard without one
+gets a new keyring, stored and synced before the shard writes anything,
+when its tenant has a key, and stays plaintext otherwise. The code is in
+[`encryption/source.rs`](../crates/server/felix-storage/src/encryption/source.rs).
+
+A Raft copy names its tenant in `LogConfig::tenant`, and each open of its
+log takes the keyring in the directory the open settles on, since a
+rotation or a re-form start changes which directory that is. The keyring
+names keys, not records, so a directory holding only its copy file and
+keyring is reused, not kept. A rotation that moves a copy into `.kept/`
+moves its keyring with it and stores the same keyring in the new copy
+before its copy file. A crash after the move leaves it only in `.kept/`, so
+the next rotation takes the newest one there. A re-form start that brings
+a kept copy's records back gives a copy with no keyring the kept one's,
+and refuses a kept copy sealed under another. A copy of a frame log to
+another directory carries the keyring with the segments. Before a copy
+whose tenant has a key opens, its open marks the root `encrypted-storage`,
+since a base pull's staging log and a re-form start write frames past the
+Raft log's own marking. The code is in
+[`raft_copy/judge.rs`](../crates/server/felix-storage/src/raft_copy/judge.rs)
+and [`raft_copy/start.rs`](../crates/server/felix-storage/src/raft_copy/start.rs).
 
 Written to `keyring.tmp`, synced, renamed over `keyring` and the directory
 synced, so a crash leaves the old file or the new one. A file that does not

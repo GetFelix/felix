@@ -468,7 +468,7 @@ class Workflow(unittest.TestCase):
     def test_queue_cells_size_the_drain_and_the_baseline_gets_the_scenario(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
-        self.assertIn("QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", rounds)
+        self.assertIn("QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine \"$GATE_CELL\"", rounds)
         patch = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-baseline-patch.sh").read_text()
         self.assertIn("scripts/ci/gate-baseline-patch.sh /tmp/felix-gate-baseline", text)
         self.assertIn("gate-baseline-queue.sh", patch)
@@ -517,7 +517,8 @@ class Workflow(unittest.TestCase):
         rounds = (root / "scripts/ci/gate-perf-rounds.sh").read_text()
         self.assertIn("gate-perf-rounds.sh", text)
         self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", rounds)
-        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", rounds)
+        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine \"$GATE_CELL\"", rounds)
+        self.assertIn("GATE_CELL=${GATE_CELL:-scripts/ci/gate-perf-cell.sh}", rounds)
         cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
         self.assertIn('env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up', cell)
         self.assertIsNone(re.search(r"\beval\b", cell))

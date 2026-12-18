@@ -808,8 +808,10 @@ async fn a_restarted_leader_leads_again_within_one_vote_round() {
     cluster.committed_everywhere(0, last).await;
     let leader = cluster.elected(0).await;
 
-    let started = tokio::time::Instant::now();
+    // Timed from the reopen: closing and opening the log is disk work that
+    // takes a few hundred ms on a loaded machine, and is no vote round.
     restart(&mut cluster, &leader.broker).await;
+    let started = tokio::time::Instant::now();
     let again = cluster.elected(0).await;
     let took = started.elapsed();
     assert_eq!(again, leader);
@@ -836,8 +838,8 @@ async fn a_restarted_sole_voter_stands_at_once() {
     };
     let term = eventually(|| leads(&cluster)).await;
 
-    let started = tokio::time::Instant::now();
     restart(&mut cluster, "a").await;
+    let started = tokio::time::Instant::now();
     eventually(|| leads(&cluster)).await;
     let took = started.elapsed();
     assert!(
@@ -1031,8 +1033,9 @@ async fn a_group_restarted_whole_has_its_leader_back_within_one_vote_round() {
     for broker in followers {
         open_on(&mut cluster, broker).await;
     }
-    let started = tokio::time::Instant::now();
+    // Timed from the reopen: opening the log is disk work, not a vote round.
     open_on(&mut cluster, &leader.broker).await;
+    let started = tokio::time::Instant::now();
     let again = cluster.elected(0).await;
     let took = started.elapsed();
     assert_eq!(again, leader);
