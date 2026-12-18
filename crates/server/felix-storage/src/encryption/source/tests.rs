@@ -14,6 +14,7 @@ use crate::encryption::{KEYRING_FILE, Keyring, KeyringError};
 struct Held {
     current: Mutex<HashMap<String, Arc<HybridPrivateKey>>>,
     all: Mutex<HashMap<(String, KeyId), Arc<HybridPrivateKey>>>,
+    unknown: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Held {
@@ -36,6 +37,16 @@ impl Held {
 }
 
 impl TenantKeys for Held {
+    fn status(&self, tenant: &str) -> TenantStatus {
+        if self.unknown.lock().contains(tenant) {
+            return TenantStatus::Unknown;
+        }
+        match self.current(tenant) {
+            Some(key) => TenantStatus::Encrypts(key),
+            None => TenantStatus::Plaintext,
+        }
+    }
+
     fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
         self.current.lock().get(tenant).cloned()
     }
@@ -175,4 +186,46 @@ fn scopes_with_the_same_bytes_split_differently_differ() {
         scope("c1", "t1"),
         [&2u32.to_be_bytes()[..], b"c1", b"t1"].concat()
     );
+}
+
+#[test]
+fn an_unknown_tenant_without_a_keyring_is_refused_and_writes_nothing() {
+    let held = Arc::new(Held::default());
+    held.unknown.lock().insert("t1".into());
+    let root = tempdir().unwrap();
+    let dir = root.path().join("shard");
+    let err = source(&held).open(&dir, "t1").unwrap_err();
+    assert!(
+        matches!(&err, KeyringError::UnknownTenantKey(t) if t == "t1"),
+        "{err}"
+    );
+    assert!(!dir.exists(), "nothing is created for a refused open");
+    assert!(!source(&held).encrypts("t1"));
+}
+
+#[test]
+fn a_refused_open_is_told_apart_from_an_io_fault() {
+    use crate::log::LogConfig;
+
+    let held = Arc::new(Held::default());
+    held.unknown.lock().insert("t1".into());
+    let config = || LogConfig {
+        keyrings: Some(Keyrings::new(source(&held))),
+        ..LogConfig::default()
+    };
+    let root = tempdir().unwrap();
+    let dir = root.path().join("shard");
+
+    let refused = config().for_shard(&dir, "t1").unwrap_err();
+    let crate::error::StorageError::Io(refused) = refused else {
+        panic!("{refused}");
+    };
+    assert!(matches!(
+        refused_keyring(&refused),
+        Some(KeyringError::UnknownTenantKey(_))
+    ));
+    assert!(!dir.exists());
+
+    // A plain I/O fault carries no keyring error.
+    assert!(refused_keyring(&io::Error::other("disk")).is_none());
 }
