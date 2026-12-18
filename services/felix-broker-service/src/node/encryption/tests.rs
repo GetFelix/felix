@@ -124,10 +124,9 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
     )
     .unwrap();
     for tenant in ["t1", "t2"] {
-        let err = storage
-            .open_stream(tenant, "ns", "s", 0)
-            .err()
-            .expect("refused");
+        let Err(err) = storage.open_stream(tenant, "ns", "s", 0) else {
+            panic!("{tenant}: opened before the gate was set");
+        };
         assert!(
             matches!(err, felix_broker::BrokerError::TenantKeyUnavailable(_)),
             "{tenant}: {err}"
