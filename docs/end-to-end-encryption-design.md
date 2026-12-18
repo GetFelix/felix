@@ -1,8 +1,8 @@
 # End-to-end encryption: design
 
-Status: proposed, not built. Nothing on this page exists yet. It tracks
-[#3918](https://github.com/GetFelix/felix/issues/3918), and the open questions
-are at the end with a recommended answer for each.
+Status: decided, not built. Nothing on this page exists yet. It tracks
+[#3918](https://github.com/GetFelix/felix/issues/3918), and the decisions are
+collected at the end.
 
 [`encryption-at-rest-design.md`](encryption-at-rest-design.md) keeps disks,
 backups and offloaded objects unreadable without the cluster's keys. A broker
@@ -112,7 +112,7 @@ only once every manifest that names the removed recipient has expired, and
 the validity period is the price of that window. Someone holding the manifest
 key has to re-sign before `valid_until`, which means either a person on a
 schedule or automation that holds the key. That trade-off, and rotating or
-revoking the manifest key itself, are question 8.
+revoking the manifest key itself, are decision 8.
 
 ### The data key and the batch key
 
@@ -238,7 +238,7 @@ hashed, so the last record's hash is well defined and the same with or
 without it.
 
 Signing the sealed records lets anything that has the ciphertext check the
-signature, including a broker later if brokers ever verify (see Questions).
+signature, including a broker later if brokers ever verify (see decision 6).
 The commitment ties the signature to one data key.
 
 The signature is hybrid, in the same spirit as the wrap: ML-DSA-87 (FIPS 204)
@@ -261,9 +261,39 @@ checked once however many of the batch's records it sees.
 
 The block goes on the last record because trims and retention both remove a
 prefix of the shard: while any record of a batch is left, its last record is
-too. A batch's records take consecutive
-offsets, so a reader holding record `position` of `count` at offset `o` finds
-the last one at `o + count - 1 - position`.
+too. A reader holding record `position` of `count` at offset `o` finds the
+last one at `o + count - 1 - position`, because a batch's records always take
+consecutive offsets in one shard:
+
+- A publish goes to one shard. `resolve_route` in
+  `services/felix-broker-service/src/serving/quic/handlers/publish/route.rs`
+  resolves a single shard per publish, and the batch is written to that
+  shard's log only.
+- A durable shard is a Raft group, a group of one on a standalone broker.
+  `Broker::propose_idempotent` in
+  `crates/server/felix-broker/src/broker/publish/proposed.rs` stores an
+  idempotent batch as one log entry, so the log holds all of it or none, and
+  a multi-record batch is refused until the fleet finalizes
+  `raft_batch_entries`. One entry takes one run of offsets.
+- Where a log takes the append itself, `Broker::claim_batch_idempotent` in
+  `crates/server/felix-broker/src/broker/publish.rs` writes the batch with
+  one `StreamLog::begin_append_marked` call
+  (`crates/server/felix-broker/src/durable.rs`), which takes the whole
+  batch's range at once through `DiskLog::append_claimed`. The one case that
+  writes a batch in two parts, finishing a batch whose leader stopped partway
+  (`ProducerSequence::Partial`), goes through `StreamLog::continue_batch`,
+  which writes nothing unless the held start is still the last thing in the
+  log; the broker then classifies the batch again. So the two parts are
+  adjacent.
+
+The reader still checks that the record it fetched names the same producer
+id, sequence and data key, so a broker that serves a different record there
+is caught.
+
+End-to-end streams are durable. An in-memory stream has no `stream_read` to
+fetch a batch's last record with, and loses its producer sequences with its
+leader, which the replay checks depend on. Creating an encrypted in-memory
+stream is refused.
 
 What each case costs:
 
@@ -553,8 +583,8 @@ What the broker still validates on a sealed batch:
 
 It cannot check the AEAD tags or the signatures in the first cut. An honest
 broker could verify signatures the way the producer signatures design's
-Design B does, if the trusted-publisher list were registered with it; that
-is a question below, not part of this design.
+Design B does, if the trusted-publisher list were registered with it.
+Decision 6 leaves that for later.
 
 ```mermaid
 sequenceDiagram
@@ -628,7 +658,7 @@ Two kinds of test follow the layout that exists:
 The at-rest work is being built now. This design depends on it in these
 ways:
 
-- The suite code has to stay usable by clients. Where it lives is question 9.
+- The suite code has to stay usable by clients. Where it lives is decision 9.
 - `context` stays a byte string the caller chooses. The suite must not add
   the cluster id or keyring fields itself; this design binds different
   fields.
@@ -644,61 +674,57 @@ ways:
   that costs a tag and is fine, but a later compression step would gain
   nothing on encrypted streams and should not be on by default for them.
 
-## Questions
+## Decisions
 
-Each needs a decision before the build starts. The recommendation is first.
-
-1. **Where wrapped keys live.** Recommended: in the batch header on first use
-   per shard, kept by the broker in the shard's key table. Sending every
-   envelope in every batch is simpler and needs no broker state, but costs
-   about 1.7 KiB per recipient per batch, which at batch size 1 is many times
-   the payload. A table in the control plane would grow with every rotation
-   of every publisher, in a store that is not meant for data.
-2. **Signature suite.** Recommended: ML-DSA-87 with ECDSA P-384, the CNSA 2.0
-   choice that pairs with the wrap's ML-KEM-1024 and P-384. The alternative,
-   ML-DSA-65 with Ed25519, saves about 1.3 KiB per batch and matches the
-   producer signatures design and tokens. The cost of both is to be measured
-   before deciding, as the at-rest design did for AES and ML-KEM. This has to
-   be settled before the wire format is frozen, since the signature block's
-   size and the suite id are part of it.
-3. **Signing every batch.** Recommended: yes, at first. Small batches pay
-   about 4.7 KiB and one hybrid signature each. Signing a hash chain every k
-   batches is cheaper but makes a reader wait for the next signature before
-   releasing anything, and can follow as an option.
-4. **Who vouches for the recipient list.** Recommended: an application-held
-   manifest key pinned in publishers, with the control plane only storing and
-   serving the signed manifest. Letting the control plane vouch is simpler to
-   run, but then a compromised control plane can add itself as a recipient,
-   which is the attack this feature exists to stop.
-5. **Routing keys and headers.** Recommended: plaintext by default, with a
+1. **Wrapped keys live in the shard's key table.** Decided: a publisher sends
+   the envelopes in the batch header on first use per shard, and the broker
+   keeps them in the shard's key table. Sending every envelope in every batch
+   needs no broker state but costs about 1.7 KiB per recipient per batch,
+   many times a small payload. A table in the control plane would grow with
+   every rotation of every publisher, in a store not meant for data.
+2. **The signature suite is ML-DSA-87 with ECDSA P-384.** Decided: it is the
+   CNSA 2.0 choice and pairs with the wrap's ML-KEM-1024 and P-384. ML-DSA-65
+   with Ed25519 would save about 1.3 KiB per batch. Both are measured before
+   the wire format is frozen, since the signature block's size and the suite
+   id are part of it, but the suite is settled.
+3. **Every batch is signed.** Decided: small batches pay about 4.7 KiB and one
+   hybrid signature each. Signing a hash chain every k batches can follow as
+   an option; it makes a reader wait for the next signature before releasing
+   anything.
+4. **An application-held manifest key vouches for the recipient list.**
+   Decided: publishers pin it, and the control plane only stores and serves
+   the signed manifest. If the control plane vouched, a compromised control
+   plane could add itself as a recipient, which is the attack this feature
+   exists to stop.
+5. **Routing keys and headers stay plaintext.** Decided: by default, with a
    client helper that replaces the routing key with HMAC-SHA-384 under an
-   application-supplied secret for applications that want keys hidden. Felix
-   routes on whatever bytes it gets, so the broker needs no change. Headers
-   stay plaintext; anything secret belongs in the payload.
-6. **Broker-side signature checks.** Recommended: not in the first cut.
-   Readers that verify are what protect against a hostile broker. Having
-   honest brokers also refuse forged writes needs the trusted-publisher list
-   registered with the cluster, which the producer key registry from the
-   producer signatures design would provide later.
-7. **Browsers.** Recommended: not in the first cut, and refused through
-   felix-gateway as above. Browsers do not offer ML-KEM or ML-DSA through
+   application-supplied secret. Felix routes on whatever bytes it gets, so the
+   broker needs no change. Anything secret belongs in the payload.
+6. **Brokers do not check signatures in the first cut.** Decided: readers that
+   verify are what protect against a hostile broker. Honest brokers refusing
+   forged writes needs the trusted-publisher list registered with the
+   cluster, which the producer key registry in the producer signatures design
+   would provide later.
+7. **Browsers are not in the first cut.** Decided: publishing through
+   felix-gateway is refused. Browsers do not offer ML-KEM or ML-DSA through
    WebCrypto yet, so a browser client would ship them as WebAssembly, which
    is its own piece of work.
-8. **The manifest key's lifecycle.** Recommended: the manifest is signed with
-   the publisher signature suite and valid for 24 hours, re-signed daily by a
-   `felixctl` job that holds the manifest key, and publishers stop publishing
-   when theirs has expired. A longer validity keeps the key offline more of
-   the time but widens the window in which a fresh publisher can be handed a
-   superseded manifest that still names a removed recipient. The key rotates
-   by a handover: the old key signs a manifest naming the new key, and
-   publishers that verify it pin the new one. A leaked manifest key cannot be
-   revoked in band, since the thief can sign handovers too; recovery is to
-   configure every publisher with a new key and rotate every recipient the
-   thief could have added.
-9. **Where the shared suite code lives.** Recommended: move the wrap, the key
-   id, the wrapped-key encoding and their vectors into an Apache-2.0 crate
-   before the at-rest work makes `felix-keys` their only home. `felix-keys`
-   is AGPL-3.0, as a server crate, and `felix-client` is Apache-2.0, so the
+8. **The manifest is valid for 24 hours and re-signed daily.** Decided: it is
+   signed with the publisher signature suite, a `felixctl` job holding the
+   manifest key re-signs it, and a publisher whose manifest has expired stops
+   publishing. A longer validity would keep the key offline more of the time
+   but widen the window in which a fresh publisher can be handed a superseded
+   manifest that still names a removed recipient. The key rotates by a
+   handover: the old key signs a manifest naming the new key, and publishers
+   that verify it pin the new one. A leaked manifest key cannot be revoked in
+   band, since the thief can sign handovers too; recovery is to configure
+   every publisher with a new key and rotate every recipient the thief could
+   have added.
+9. **The shared suite code moves to an Apache-2.0 crate.** Decided: the wrap,
+   the key id, the wrapped-key encoding and their vectors move before the
+   at-rest work makes `felix-keys` their only home, tracked in
+   [#3921](https://github.com/GetFelix/felix/issues/3921). `felix-keys` is
+   AGPL-3.0, as a server crate, and `felix-client` is Apache-2.0, so the
    client cannot depend on it. Custody stays in `felix-keys`. The primitives
    come from `aws-lc-rs` 1.19 (`ISC AND (Apache-2.0 OR ISC)`) and
    `aws-lc-sys` 0.47 (ISC, Apache-2.0, MIT and BSD-3-Clause parts), which
@@ -709,8 +735,8 @@ Each needs a decision before the build starts. The recommendation is first.
 
 Each step is a branch with its own tests.
 
-1. This design, and the decisions on the questions above.
-2. The Rust client and the broker: the shared suite crate from question 9;
+1. This design.
+2. The Rust client and the broker: the shared suite crate from decision 9;
    the signature suite; the sealed block and sealed record codecs in
    `felix-wire` with the byte vectors; the `end_to_end` stream setting, the
    `sealed_streams` fleet feature and manifest handling in the control plane;
