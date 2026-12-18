@@ -76,6 +76,7 @@ pub(super) async fn keyrings(
             root: root.to_owned(),
         })
     };
+    status.attach(&store);
     tenant_keys::load(&store, &source()?).await?;
     tracing::info!(
         root_key = %custody.describe,

@@ -223,6 +223,7 @@ pub(super) async fn sync_into(
     }
 
     // 4. Seed streams after caches.
+    let reseeded = !state.seeded.streams;
     if !state.seeded.streams {
         match fetch_snapshot(source, bearer).await {
             Ok(snapshot) => {
@@ -382,6 +383,9 @@ pub(super) async fn sync_into(
                             }
                         }
                         NamespaceChangeOp::Deleted => {
+                            state.parked.retain(|key, _| {
+                                !(key.0 == change.key.tenant_id && key.1 == change.key.namespace)
+                            });
                             match broker
                                 .remove_namespace(&change.key.tenant_id, &change.key.namespace)
                                 .await
@@ -490,7 +494,10 @@ pub(super) async fn sync_into(
     }
 
     // 4. Apply stream changes last so existence checks have up-to-date scopes.
-    retry_parked(broker, state).await?;
+    // Not in the pass that just parked them.
+    if !reseeded {
+        retry_parked(broker, state).await?;
+    }
     for _ in 0..MAX_PAGES_PER_FEED {
         match fetch_changes(source, bearer, state.next_stream_seq).await {
             Ok(changes) => {

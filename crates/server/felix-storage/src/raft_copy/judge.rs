@@ -224,6 +224,8 @@ impl CopyRoot {
                 format!("a shard name of {} bytes is too long", shard.len()),
             ));
         }
+        // One status read for the marker and every keyring this opens.
+        let config = config.pinned();
         self.mark_sealing(&config).await?;
         let shard: Arc<str> = Arc::from(shard);
         let judged = {
@@ -307,6 +309,8 @@ impl CopyRoot {
             })
             .await?
         };
+        // One status read for the marker and every keyring this opens.
+        let config = config.pinned();
         self.mark_sealing(&config).await?;
         self.rotate_and_open(
             Arc::from(shard),
