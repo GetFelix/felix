@@ -140,12 +140,20 @@ case "$cmd" in
   # put <path>: write stdin to <path> (tokens handed between boxes).
   put) in_run "$1"; mkdir -p "$(dirname "$1")"; umask 077; cat > "$1" ;;
 
-  # broker <dir> <index> <cp-ip> <engine> <fsync>: one broker, waits for /ready.
+  # broker <dir> <index> <cp-ip> <engine> <fsync> [K=V|K=V...]: one broker, waits for /ready.
+  # The optional last word is extra broker environment, `|` between pairs, each checked.
   # Engine "baseline" is the release baseline: its own binary, hybrid by construction, and
   # no FELIX_SHARD_ENGINE (v0.7.2 reads no such variable and has no other engine).
   broker)
-    dir=$1 i=$2 cpip=$3 engine=$4 fsync=$5; in_run "$dir"; ip=$(ip_self)
+    dir=$1 i=$2 cpip=$3 engine=$4 fsync=$5 extra_raw=${6:-}; in_run "$dir"; ip=$(ip_self)
     mkdir -p "$dir/data"
+    extra=()
+    if [ -n "$extra_raw" ] && [ "$extra_raw" != - ]; then
+      IFS='|' read -ra extra <<<"$extra_raw"
+      for kv in "${extra[@]}"; do
+        [[ "$kv" =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9_.:/+@%=,-]*$ ]] || die "bad broker env pair: $kv"
+      done
+    fi
     brokerbin=$BIN/felix-broker; engine_env=(FELIX_SHARD_ENGINE="$engine")
     if [ "$engine" = baseline ]; then brokerbin=$BASE_BIN/felix-broker; engine_env=(); fi
     start "$dir" broker env \
@@ -159,6 +167,7 @@ case "$cmd" in
       FELIX_KAFKA_LISTEN="$ip:$KAFKA_PORT" FELIX_KAFKA_TLS=false FELIX_KAFKA_ANONYMOUS_TENANT=$TENANT \
       FELIX_MQTT_LISTEN="$ip:$MQTT_PORT" FELIX_MQTT_TLS=false FELIX_MQTT_ANONYMOUS_TENANT=$TENANT \
       FELIX_INTERNAL_ALLOW_UNAUTHENTICATED=true FELIX_MTU_UPPER_BOUND=4096 RUST_LOG=info \
+      ${extra[@]+"${extra[@]}"} \
       "$brokerbin"
     wait_http "http://$ip:$METRICS_PORT/ready" 120 || { tail -30 "$dir/broker.log" >&2; die "broker-$i not ready"; }
     ;;
