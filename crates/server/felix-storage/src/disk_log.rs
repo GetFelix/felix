@@ -1512,7 +1512,7 @@ impl DiskLog {
                 .filter(|entry| entry.offset < as_of)
                 .cloned()
                 .collect();
-            if let Err(err) = head::store(&epochs_dir, as_of, &below) {
+            if let Err(err) = head::store(&epochs_dir, segments.keyring(), as_of, &below) {
                 tracing::warn!(shard = %label, error = %err, "could not save the head file");
             }
         }
@@ -2831,14 +2831,24 @@ impl LogInner {
         if segments.check_open().is_err() {
             return;
         }
-        if let Err(err) = producers::store(&self.dir, &snapshot.producers, snapshot.as_of) {
+        if let Err(err) = producers::store(
+            &self.dir,
+            self.config.keyring(),
+            &snapshot.producers,
+            snapshot.as_of,
+        ) {
             tracing::warn!(
                 shard = %self.label,
                 error = %err,
                 "could not save the producer snapshot; the next open reads further back",
             );
         }
-        if let Err(err) = head::store(&self.dir, snapshot.as_of, &snapshot.head) {
+        if let Err(err) = head::store(
+            &self.dir,
+            self.config.keyring(),
+            snapshot.as_of,
+            &snapshot.head,
+        ) {
             tracing::warn!(
                 shard = %self.label,
                 error = %err,

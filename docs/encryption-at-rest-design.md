@@ -57,6 +57,7 @@ frame codecs practical.
 | `keys.idx` | Every live cache key | Replaced whole after each compaction pass |
 | `head` | Trim records, with their headers | Replaced whole |
 | `producers`, `producers.forgotten` | Producer ids, sequences, digests | Replaced whole |
+| `raft-floor` | A carried head floor, with the trim record's headers, kept after a snapshot install skips the trim | Replaced whole |
 | `store/raft-snapshot` (control plane) | The whole metadata store as JSON, with signing seeds and refresh-token hashes | Replaced whole |
 | Offloaded `.segment` objects | Sealed `.log` segments, byte for byte | Uploaded once |
 | Indexes, marks, epochs, ballots, identity and marker files | Offsets, indexes, terms, ids | Replaced or rewritten |
@@ -196,7 +197,7 @@ state.
 ## Encrypting whole files
 
 Files replaced whole (`keys.idx`, `head`, `producers`,
-`producers.forgotten`) are sealed as one AEAD message under a key derived
+`producers.forgotten`, `raft-floor`) are sealed as one AEAD message under a key derived
 from the shard's newest data key, with a random 96-bit nonce stored in front
 and the file's name and the keyring id as associated data. They are written
 through `state_file::store` as today.
@@ -440,7 +441,8 @@ Each is a branch with its own tests, smallest first.
 4. Record segments version 10, which covers the control plane's metadata
    log.
 5. Snapshot chunk sealing, and whole-file sealing for `keys.idx`, `head`
-   and the producer files.
+   and the producer files. `raft-floor` comes in with a snapshot install, so
+   it is sealed with the snapshots.
 6. Tenant keys in the metadata store (a new metadata level), broker
    configuration and the custody wiring.
 7. Hybrid-only peer TLS, and the OpenBao transit backend.

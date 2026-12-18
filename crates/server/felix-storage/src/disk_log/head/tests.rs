@@ -132,3 +132,23 @@ fn a_trim_at_or_below_the_carried_floor_changes_nothing() {
     assert_eq!(head.floor(), 6);
     assert_eq!(head.setter().map(|e| e.offset), Some(12));
 }
+
+#[test]
+fn the_file_is_sealed_under_a_keyring_and_unreadable_without_it() {
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+        .expect("keyring")
+        .1;
+    let dir = tempfile::tempdir().expect("dir");
+    let entries = vec![entry(4, 3, "secret-header")];
+    store(dir.path(), Some(&keys), 5, &entries).expect("store");
+    let bytes = std::fs::read(dir.path().join(head_file_name())).expect("read");
+    assert!(crate::encryption::FileSeal::is_sealed(&bytes));
+    assert!(!bytes.windows(13).any(|w| w == b"secret-header"));
+
+    assert_eq!(load(dir.path(), Some(&keys)), Some((5, entries.clone())));
+    assert_eq!(load(dir.path(), None), None);
+
+    store(dir.path(), None, 5, &entries).expect("store");
+    assert_eq!(load(dir.path(), Some(&keys)), Some((5, entries)));
+}

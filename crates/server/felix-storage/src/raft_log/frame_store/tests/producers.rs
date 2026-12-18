@@ -311,3 +311,36 @@ async fn a_batch_entry_is_held_whole_and_survives_a_reopen() {
     check(&store);
     store.close().await.expect("close");
 }
+
+/// **A sealed frame log seals its forgotten-producers file.** The purge
+/// writes it under the keyring and a reopen under the same keyring reads it.
+#[tokio::test]
+async fn a_sealed_log_seals_the_producers_a_purge_forgets() {
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::raft_log::frame_log::SegmentKeys::new(
+        crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+            .expect("keyring")
+            .1,
+    );
+    let open = |dir: &Path| {
+        let mut config = frame_config(FsyncMode::OnCommit);
+        config.frames.keys = Some(keys.clone());
+        let store = FrameStore::open(dir, "t/ns/raft/0", config).expect("open");
+        store.set_ceiling_wait_for_tests(BOUND);
+        store
+    };
+    let dir = tempdir().expect("dir");
+    let store = open(dir.path());
+    two_batches(&store).await;
+    put(&store, 3, 40).await;
+    store.trim_before(Index::new(40)).await.expect("purge");
+    assert!(store.base_offset() > 4, "the batches' segment is gone");
+    store.close().await.expect("close");
+
+    let name = crate::disk_log::forgotten_file_name();
+    let bytes = std::fs::read(dir.path().join(name)).expect("the forgotten file");
+    assert!(crate::encryption::FileSeal::is_sealed(&bytes));
+
+    let store = open(dir.path());
+    assert_eq!(store.producer_sequence(9, 1), ProducerSequence::Retired);
+}

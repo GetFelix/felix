@@ -411,7 +411,7 @@ impl LogInner {
         let mut saved = self.forgotten_saved.lock();
         let current = producers.saved();
         if *saved != current {
-            super::producers::store_forgotten(&self.dir, &current)?;
+            super::producers::store_forgotten(&self.dir, self.config.keyring(), &current)?;
             *saved = current;
         }
         Ok(())

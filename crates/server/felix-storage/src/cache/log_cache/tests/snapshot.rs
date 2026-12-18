@@ -135,6 +135,7 @@ async fn a_snapshot_written_but_not_renamed_is_not_used() {
         let tail = covered(&cache).await;
         index_snapshot::write_temporary(
             &shard,
+            None,
             &Header {
                 store: STORE_CACHE,
                 covered_through: tail,
@@ -353,4 +354,47 @@ async fn a_failed_snapshot_sync_is_retried_and_a_crash_reads_right() {
     }
     assert!(retried >= 1, "no failed file sync was retried");
     assert!(refused >= 1, "no failed directory sync poisoned the log");
+}
+
+/// Under a keyring the snapshot is sealed: no cache key is readable in it,
+/// and a restart still replays only past it.
+#[tokio::test]
+async fn a_sealed_cache_seals_its_snapshot_and_restores_from_it() {
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::encryption::SegmentKeys::new(
+        crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+            .expect("keyring")
+            .1,
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sealed = || {
+        LogCache::open(
+            dir.path(),
+            LogConfig {
+                keys: Some(keys.clone()),
+                ..config()
+            },
+        )
+        .expect("open")
+    };
+    let (expected, snapshot_at) = {
+        let cache = sealed();
+        overwritten(&cache, KEYS).await;
+        compact(&cache).await;
+        let snapshot_at = covered(&cache).await;
+        let bytes = std::fs::read(shard_dir(&cache).await.join(FILE_NAME)).expect("read");
+        assert!(crate::encryption::FileSeal::is_sealed(&bytes));
+        assert!(
+            !bytes.windows(4).any(|w| w == b"FXIX"),
+            "the index in the clear"
+        );
+        write_past_the_snapshot(&cache).await;
+        let expected = contents(&cache).await;
+        cache.shutdown().await.expect("shutdown");
+        (expected, snapshot_at)
+    };
+
+    let reopened = sealed();
+    assert_eq!(restored_through(&reopened).await, Some(snapshot_at));
+    assert_eq!(contents(&reopened).await, expected);
 }

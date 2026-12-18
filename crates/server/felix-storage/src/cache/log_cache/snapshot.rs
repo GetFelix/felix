@@ -20,7 +20,7 @@ impl CacheShard {
     /// name, then renamed over the old one, so a crash leaves the old
     /// snapshot or the new one.
     pub(super) async fn write_snapshot(&self) -> Result<bool> {
-        let (header, mut entries, epoch, log) = {
+        let (header, mut entries, epoch, log, keys) = {
             let mut state = self.state.lock().await;
             if state.closed {
                 return Ok(false);
@@ -48,7 +48,8 @@ impl CacheShard {
                 log_bytes: state.index.log_bytes,
                 last_checksum,
             };
-            (header, entries, state.index_epoch, state.log.clone())
+            let keys = state.log.config().keys.clone();
+            (header, entries, state.index_epoch, state.log.clone(), keys)
         };
 
         // A snapshot that outlives the records it covers is caught on load,
@@ -56,7 +57,12 @@ impl CacheShard {
         log.sync().await?;
         let dir = self.dir.clone();
         felix_common::blocking::spawn(move || {
-            index_snapshot::write_temporary(&dir, &header, &mut entries)
+            index_snapshot::write_temporary(
+                &dir,
+                keys.as_ref().map(|k| &*k.0),
+                &header,
+                &mut entries,
+            )
         })
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
@@ -91,9 +97,12 @@ impl CacheShard {
     pub(super) async fn restore(&self, state: &ShardState, stop: u64) -> Option<Index> {
         let base = state.log.base_offset();
         let dir = self.dir.clone();
-        let loaded = felix_common::blocking::spawn(move || load(&dir, base, stop))
-            .await
-            .unwrap_or_else(|err| Err(Rejected(format!("the load failed: {err}"))));
+        let keys = state.log.config().keys.clone();
+        let loaded = felix_common::blocking::spawn(move || {
+            load(&dir, keys.as_ref().map(|k| &*k.0), base, stop)
+        })
+        .await
+        .unwrap_or_else(|err| Err(Rejected(format!("the load failed: {err}"))));
         let checked = match loaded {
             Ok(None) => return None,
             Ok(Some((header, index))) => match same_log(&state.log, base, &header).await {
@@ -127,10 +136,11 @@ impl CacheShard {
 /// log holds now: records from `base` up to `stop`.
 fn load(
     dir: &std::path::Path,
+    keys: Option<&crate::encryption::OpenKeyring>,
     base: u64,
     stop: u64,
 ) -> std::result::Result<Option<(Header, Index)>, Rejected> {
-    let Some(mut reader) = Reader::open(dir)? else {
+    let Some(mut reader) = Reader::open(dir, keys)? else {
         return Ok(None);
     };
     let header = reader.header();

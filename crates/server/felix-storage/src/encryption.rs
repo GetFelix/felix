@@ -22,6 +22,8 @@ pub use keyring::{
 
 use std::sync::Arc;
 
+use crate::error::{Corruption, CorruptionKind};
+
 /// The keyring a log seals its segments under, shared by its shard. Two are
 /// equal only when they are the same keyring.
 #[derive(Clone)]
@@ -46,3 +48,37 @@ impl PartialEq for SegmentKeys {
 }
 
 impl Eq for SegmentKeys {}
+
+/// The bytes to store for a file replaced whole: sealed under `keys` when
+/// there is a keyring, as given otherwise.
+pub(crate) fn seal_whole_file(
+    keys: Option<&OpenKeyring>,
+    name: &str,
+    plaintext: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    match keys {
+        None => Ok(plaintext),
+        Some(keys) => FileSeal::seal(keys, name, &plaintext)
+            .map_err(|err| std::io::Error::other(format!("sealing {name}: {err}"))),
+    }
+}
+
+/// The plaintext of a file replaced whole, as read from disk. A file without
+/// the sealed magic was written in the clear, before its log had a keyring,
+/// and is read as it is. A sealed one opens only under its keyring.
+pub(crate) fn open_whole_file(
+    keys: Option<&OpenKeyring>,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, Corruption> {
+    if !FileSeal::is_sealed(&bytes) {
+        return Ok(bytes);
+    }
+    match keys {
+        Some(keys) => FileSeal::open(keys, name, &bytes),
+        None => Err(Corruption::new(CorruptionKind::SegmentKey {
+            key_id: FileSeal::key_id(&bytes).unwrap_or(0),
+            detail: "a sealed file read without its keyring",
+        })),
+    }
+}

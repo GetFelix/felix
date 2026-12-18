@@ -11,8 +11,9 @@
 //! per-field state hashes, sets and lists keep, and a sorted on-disk index
 //! could later be built from it.
 
+use crate::encryption::{FileSeal, OpenKeyring, open_whole_file, seal_whole_file};
 use crate::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The snapshot's name inside a shard directory.
@@ -110,15 +111,38 @@ pub(crate) fn parse_cache_key(composite: &[u8]) -> Option<&str> {
 /// Write a snapshot to the temporary file beside `dir`'s snapshot and flush
 /// it. Nothing a loader reads changes until [`install`].
 ///
-/// Sorts `entries` by composite key first.
+/// Sorts `entries` by composite key first. Under a keyring the whole file is
+/// built in memory and sealed as one message (`encryption::FileSeal`), so it
+/// costs a buffer the size of the index; without one it streams to disk.
 pub(crate) fn write_temporary(
     dir: &Path,
+    keys: Option<&OpenKeyring>,
     header: &Header,
     entries: &mut [(Vec<u8>, IndexEntry)],
 ) -> std::io::Result<()> {
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let file = File::create(temporary_path(dir))?;
-    let mut out = Checked::new(BufWriter::new(&file));
+    match keys {
+        None => {
+            let mut out = encode(BufWriter::new(&file), header, entries)?;
+            out.flush()?;
+        }
+        Some(_) => {
+            let plain = encode(Vec::with_capacity(encoded_len(entries)), header, entries)?;
+            let sealed = seal_whole_file(keys, FILE_NAME, plain)?;
+            (&file).write_all(&sealed)?;
+        }
+    }
+    crate::io::sync_all(&file)
+}
+
+/// The file's bytes for `header` and sorted `entries`, written to `out`.
+fn encode<W: Write>(
+    out: W,
+    header: &Header,
+    entries: &[(Vec<u8>, IndexEntry)],
+) -> std::io::Result<W> {
+    let mut out = Checked::new(out);
     out.put(&MAGIC)?;
     out.put(&FORMAT.to_be_bytes())?;
     out.put(&[header.store])?;
@@ -137,9 +161,17 @@ pub(crate) fn write_temporary(
     let crc = out.digest.finalize();
     let mut inner = out.inner;
     inner.write_all(&crc.to_be_bytes())?;
-    inner.flush()?;
-    drop(inner);
-    crate::io::sync_all(&file)
+    Ok(inner)
+}
+
+/// How long [`encode`]'s output is.
+fn encoded_len(entries: &[(Vec<u8>, IndexEntry)]) -> usize {
+    let fixed = 4 + ENTRY_FIXED_LEN as usize;
+    (HEADER_LEN + TRAILER_LEN) as usize
+        + entries
+            .iter()
+            .map(|(key, _)| fixed + key.len())
+            .sum::<usize>()
 }
 
 /// Rename the temporary file over the snapshot. The caller flushes the
@@ -165,7 +197,7 @@ fn temporary_path(dir: &Path) -> PathBuf {
 
 /// Reads one snapshot, entry by entry, checking the checksum at the end.
 pub(crate) struct Reader {
-    input: Checked<BufReader<File>>,
+    input: Checked<Box<dyn Read + Send>>,
     header: Header,
     entry_count: u64,
     read: u64,
@@ -176,8 +208,12 @@ pub(crate) struct Reader {
 
 impl Reader {
     /// Open `dir`'s snapshot. `Ok(None)` when there is none.
-    pub(crate) fn open(dir: &Path) -> Result<Option<Self>, Rejected> {
-        let file = match File::open(dir.join(FILE_NAME)) {
+    ///
+    /// A sealed snapshot is read whole and opened under `keys` before any of
+    /// it is parsed; one written in the clear, before the shard had a
+    /// keyring, streams from disk as it always has.
+    pub(crate) fn open(dir: &Path, keys: Option<&OpenKeyring>) -> Result<Option<Self>, Rejected> {
+        let mut file = match File::open(dir.join(FILE_NAME)) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(Rejected(format!("could not open it: {err}"))),
@@ -189,7 +225,27 @@ impl Reader {
         if len < HEADER_LEN + TRAILER_LEN {
             return Err(Rejected(format!("{len} bytes is shorter than a header")));
         }
-        let mut input = Checked::new(BufReader::new(file));
+        let mut prefix = [0u8; 4];
+        file.read_exact(&mut prefix)
+            .map_err(|err| Rejected(format!("could not read it: {err}")))?;
+        let (source, len): (Box<dyn Read + Send>, u64) = if FileSeal::is_sealed(&prefix) {
+            let mut sealed = prefix.to_vec();
+            file.read_to_end(&mut sealed)
+                .map_err(|err| Rejected(format!("could not read it: {err}")))?;
+            let plain = open_whole_file(keys, FILE_NAME, sealed)
+                .map_err(|err| Rejected(format!("could not unseal it: {err}")))?;
+            let len = plain.len() as u64;
+            if len < HEADER_LEN + TRAILER_LEN {
+                return Err(Rejected(format!("{len} bytes is shorter than a header")));
+            }
+            (Box::new(Cursor::new(plain)), len)
+        } else {
+            (
+                Box::new(BufReader::new(Cursor::new(prefix).chain(file))),
+                len,
+            )
+        };
+        let mut input = Checked::new(source);
         let mut header = [0u8; HEADER_LEN as usize];
         input.take(&mut header)?;
         if header[0..4] != MAGIC {

@@ -434,7 +434,7 @@ async fn lead(log: &DiskLog) {
 /// The producer state the snapshot file holds and the offset it is as of.
 #[cfg(feature = "raft")]
 fn saved(dir: &TempDir) -> (crate::disk_log::producers::ProducerState, Offset) {
-    crate::disk_log::producers::load(dir.path())
+    crate::disk_log::producers::load(dir.path(), None)
         .expect("load")
         .expect("a snapshot")
 }
@@ -538,7 +538,7 @@ async fn an_older_snapshot_version_is_refused_and_rebuilt() {
     log.shutdown().await.expect("shutdown");
     drop(log);
 
-    let (state, as_of) = producers::load(dir.path())
+    let (state, as_of) = producers::load(dir.path(), None)
         .expect("load")
         .expect("a snapshot");
     assert!(as_of > 1, "{as_of}");

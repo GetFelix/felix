@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 
 use super::segments::SegmentSet;
+use crate::encryption::{OpenKeyring, open_whole_file, seal_whole_file};
 use crate::log::{LogRecord, Offset, RecordMark};
 use crate::segment::ReadBudget;
 use crate::segment::TrimRecords;
@@ -218,7 +219,7 @@ pub(super) fn rebuild(
     let base = segments.base_offset();
     let tail = segments.tail_offset();
     let active_base = segments.active().base_offset();
-    let saved = load(dir).filter(|(as_of, entries)| {
+    let saved = load(dir, segments.keyring()).filter(|(as_of, entries)| {
         *as_of <= tail
             && entries.iter().all(|entry| entry.offset < *as_of)
             && verified(segments, entries, base)
@@ -344,9 +345,13 @@ impl<'a> Cursor<'a> {
 
 /// The saved entries, or `None` when there is no usable file. Unreadable is
 /// the same as absent: the log has the answer.
-fn load(dir: &Path) -> Option<(Offset, Vec<HeadEntry>)> {
+///
+/// A sealed file opens under `keys`. One that does not is unreadable too.
+fn load(dir: &Path, keys: Option<&OpenKeyring>) -> Option<(Offset, Vec<HeadEntry>)> {
     let bytes = crate::fs::read(path_in(dir)).ok()?;
-    let decoded = decode(&bytes);
+    let decoded = open_whole_file(keys, head_file_name(), bytes)
+        .ok()
+        .and_then(|bytes| decode(&bytes));
     if decoded.is_none() {
         tracing::warn!(
             dir = %dir.display(),
@@ -362,10 +367,16 @@ fn load(dir: &Path) -> Option<(Offset, Vec<HeadEntry>)> {
 /// Not flushed. A file lost to a crash costs a longer open, and any file
 /// that survives describes records still in the log, because a truncation
 /// removes it durably before anything is written past the cut.
-pub(super) fn store(dir: &Path, as_of: Offset, entries: &[HeadEntry]) -> std::io::Result<()> {
+pub(super) fn store(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+    as_of: Offset,
+    entries: &[HeadEntry],
+) -> std::io::Result<()> {
     let path = path_in(dir);
     let temporary = path.with_extension("tmp");
-    crate::fs::write(&temporary, encode(as_of, entries))?;
+    let bytes = seal_whole_file(keys, head_file_name(), encode(as_of, entries))?;
+    crate::fs::write(&temporary, bytes)?;
     crate::fs::rename(&temporary, &path)
 }
 

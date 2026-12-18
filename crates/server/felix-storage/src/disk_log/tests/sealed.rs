@@ -306,3 +306,64 @@ fn a_record_log_with_a_keyring_says_it_seals() {
         &open_sealed(&other, &keys()).expect("open")
     ));
 }
+
+/// Producer 9's batch 0, marked the way the broker marks it.
+fn producer_batch() -> Vec<AppendRecord> {
+    ["a", "b"]
+        .iter()
+        .zip(crate::log::RecordMark::for_batch(9, 0, 2))
+        .map(|(payload, mark)| AppendRecord {
+            mark,
+            ..record(payload)
+        })
+        .collect()
+}
+
+fn sealed_raft_config(keys: &SegmentKeys) -> LogConfig {
+    LogConfig {
+        raft_log: true,
+        ..sealed_config(keys)
+    }
+}
+
+/// The producer snapshot and the forgotten-producers file a purge leaves are
+/// sealed under the keyring, and a reopen reads them back.
+#[tokio::test]
+async fn a_sealed_log_seals_its_producer_files() {
+    use crate::disk_log::ProducerSequence;
+    use crate::disk_log::producers::{forgotten_file_name, snapshot_file_name};
+    use crate::encryption::FileSeal;
+
+    let dir = tempdir().expect("dir");
+    let keys = keys();
+    {
+        let log = DiskLog::open(dir.path(), LABEL, sealed_raft_config(&keys)).expect("open");
+        let generation = log.accepted_generation() + 1;
+        log.accept_generation(generation, Some("a"))
+            .await
+            .expect("accept");
+        let tail = log.tail_offset().await.expect("tail");
+        log.record_generation(generation, tail).expect("record");
+        log.lead_at(generation);
+        log.append(&producer_batch()).await.expect("append");
+        let mut tail = 0;
+        for value in values(0..12) {
+            tail = log
+                .append(&records(&[&value]))
+                .await
+                .expect("append")
+                .last_offset;
+        }
+        assert!(!log.trim_before(tail).await.expect("trim").is_empty());
+        assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
+        log.shutdown().await.expect("shutdown");
+    }
+    for name in [snapshot_file_name(), forgotten_file_name()] {
+        let bytes = std::fs::read(dir.path().join(name)).expect(name);
+        assert!(FileSeal::is_sealed(&bytes), "{name} is in the clear");
+    }
+
+    let log = DiskLog::open(dir.path(), LABEL, sealed_raft_config(&keys)).expect("reopen");
+    assert_eq!(log.producer_sequence(9, 0), ProducerSequence::Retired);
+    log.shutdown().await.expect("shutdown");
+}

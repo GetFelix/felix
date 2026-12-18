@@ -34,6 +34,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use super::segments::SegmentSet;
+use crate::encryption::{OpenKeyring, open_whole_file, seal_whole_file};
 use crate::log::{Offset, PayloadDigest, ProducerBatch, RecordMark};
 use crate::metrics_names;
 use crate::segment::{ReadBudget, TrimRecords};
@@ -853,14 +854,15 @@ pub(super) fn rebuild(
 ) -> crate::Result<(ProducerState, SavedForgotten)> {
     let base = segments.base_offset();
     let tail = segments.tail_offset();
-    let (mut state, from) = match load(dir)? {
+    let keys = segments.keyring();
+    let (mut state, from) = match load(dir, keys)? {
         Some((state, as_of)) if base <= as_of && as_of <= tail => (state, as_of),
         _ => (ProducerState::default(), base),
     };
     state.raft = raft;
     // Not in the records and maybe not in the snapshot: see
     // `store_forgotten`.
-    let saved = load_forgotten(dir)?;
+    let saved = load_forgotten(dir, keys)?;
     state.restore(saved.clone());
     state.prune(base);
 
@@ -925,10 +927,26 @@ pub(super) const REBUILD_READ_BYTES: usize = 1024 * 1024;
 /// usable snapshot. Unreadable, or of another version, is the same as absent:
 /// the log has the answer. A snapshot that holds a cut batch is an error:
 /// the log that wrote it may hold pieces this build cannot read.
-pub(super) fn load(dir: &Path) -> crate::Result<Option<(ProducerState, Offset)>> {
+pub(super) fn load(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+) -> crate::Result<Option<(ProducerState, Offset)>> {
     let path = path_in(dir);
     let Ok(bytes) = crate::fs::read(&path) else {
         return Ok(None);
+    };
+    // Derived from the log, so a snapshot that does not open is rebuilt like
+    // one that does not decode.
+    let bytes = match open_whole_file(keys, snapshot_file_name(), bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(
+                file = %path.display(),
+                error = %err,
+                "the producer snapshot does not open; rebuilding producer state from the log",
+            );
+            return Ok(None);
+        }
     };
     match decode(&bytes) {
         Ok(decoded) => Ok(Some(decoded)),
@@ -960,10 +978,16 @@ fn refused(path: &Path, why: StateRefused) -> crate::StorageError {
 ///
 /// Not flushed. A snapshot lost to a crash is rebuilt from the log on the
 /// next open, the same bargain the sparse index makes.
-pub(super) fn store(dir: &Path, state: &ProducerState, as_of: Offset) -> std::io::Result<()> {
+pub(super) fn store(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+    state: &ProducerState,
+    as_of: Offset,
+) -> std::io::Result<()> {
     let path = path_in(dir);
     let temporary = path.with_extension("tmp");
-    crate::fs::write(&temporary, encode(state, as_of))?;
+    let bytes = seal_whole_file(keys, snapshot_file_name(), encode(state, as_of))?;
+    crate::fs::write(&temporary, bytes)?;
     crate::fs::rename(&temporary, &path)
 }
 
@@ -1103,7 +1127,13 @@ impl CarriedFrom {
 /// is absent. Unreadable is an error: the log does not have the answer, and
 /// opening without it could take a re-send as new. So is a file that holds
 /// a cut batch.
-pub(super) fn load_forgotten(dir: &Path) -> crate::Result<SavedForgotten> {
+///
+/// A sealed file opens under `keys`; one that does not is damage, for the
+/// same reason.
+pub(super) fn load_forgotten(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+) -> crate::Result<SavedForgotten> {
     let path = dir.join(forgotten_file_name());
     let bytes = match crate::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -1112,6 +1142,8 @@ pub(super) fn load_forgotten(dir: &Path) -> crate::Result<SavedForgotten> {
         }
         Err(err) => return Err(crate::StorageError::Io(err)),
     };
+    let bytes = open_whole_file(keys, forgotten_file_name(), bytes)
+        .map_err(|err| err.in_shard(dir.display()))?;
     decode_saved(&bytes).map_err(|why| refused(&path, why))
 }
 
@@ -1119,16 +1151,21 @@ pub(super) fn load_forgotten(dir: &Path) -> crate::Result<SavedForgotten> {
 /// records were purged cannot be read back from the log, and the snapshot is
 /// not flushed and is discarded by a truncation, so this file is written
 /// before the records go.
-pub(super) fn store_forgotten(dir: &Path, saved: &SavedForgotten) -> crate::Result<()> {
+pub(super) fn store_forgotten(
+    dir: &Path,
+    keys: Option<&OpenKeyring>,
+    saved: &SavedForgotten,
+) -> crate::Result<()> {
     use std::io::Write;
 
     let path = dir.join(forgotten_file_name());
+    let bytes = seal_whole_file(keys, forgotten_file_name(), encode_saved(saved))
+        .map_err(crate::StorageError::Io)?;
     // Not `with_extension`, which would name the snapshot's temporary.
     let temporary = dir.join(forgotten_temporary_name());
     {
         let mut file = crate::fs::File::create(&temporary).map_err(crate::StorageError::Io)?;
-        file.write_all(&encode_saved(saved))
-            .map_err(crate::StorageError::Io)?;
+        file.write_all(&bytes).map_err(crate::StorageError::Io)?;
         crate::io::sync_all(&file)?;
     }
     crate::fs::rename(&temporary, &path).map_err(crate::StorageError::Io)?;

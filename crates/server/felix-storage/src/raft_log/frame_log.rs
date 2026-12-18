@@ -407,6 +407,11 @@ struct Sealed {
 }
 
 impl FrameLog {
+    /// The shard's keyring this log seals under, if it has one.
+    pub(crate) fn keys(&self) -> Option<&SegmentKeys> {
+        self.config.keys.as_ref()
+    }
+
     /// Open the log in `dir`, recovering it.
     ///
     /// `purged` is the caller's purged id, which it stores before asking for
