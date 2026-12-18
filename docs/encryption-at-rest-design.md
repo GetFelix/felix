@@ -280,7 +280,9 @@ neither it stops after 30 seconds, and keys that do not open stop it at
 once. It reads them again at the control-plane sync interval: a new
 version becomes current for new keyrings, a tenant no longer listed has no
 current key but keeps the versions it had, so its open shards still read,
-and a tenant whose keys do not open keeps what it had and is logged. A
+and a tenant whose keys do not open keeps what it had and is logged; one
+that had no key yet is unknown, and its shards without a keyring refuse to
+open until the key does, rather than write in the clear. A
 shard is sealed from the first segment it creates after its tenant has a
 key, so one opened before that stays in the clear until it opens again.
 A cluster member makes no new keyring before its fleet has finalized
