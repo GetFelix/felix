@@ -433,7 +433,12 @@ impl LogConfig {
     pub(crate) fn keyed_in(&self, dir: &std::path::Path) -> std::io::Result<Self> {
         let config = self.clone();
         match &self.tenant {
-            Some(tenant) => config.for_shard(dir, tenant).map_err(std::io::Error::other),
+            // An `Io` error goes through as it is, so a refused keyring open
+            // stays recognizable to `refused_keyring`.
+            Some(tenant) => config.for_shard(dir, tenant).map_err(|err| match err {
+                StorageError::Io(err) => err,
+                other => std::io::Error::other(other),
+            }),
             None => Ok(config),
         }
     }

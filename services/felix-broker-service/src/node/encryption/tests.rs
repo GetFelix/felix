@@ -110,9 +110,69 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
     shutdown.cancel();
     let source = &encryption.keyrings.0;
     assert!(!source.encrypts("t1"), "nothing is sealed before the gate");
+
+    // A restart that adds encryption: storage opens before the fleet is
+    // known. A shard that opens then is refused and leaves nothing behind,
+    // for a tenant with a key and for one the broker has not heard of.
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage = felix_broker::DurableStorage::open(
+        storage_dir.path(),
+        felix_storage::log::LogConfig {
+            keyrings: Some(encryption.keyrings.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for tenant in ["t1", "t2"] {
+        let Err(err) = storage.open_stream(tenant, "ns", "s", 0) else {
+            panic!("{tenant}: opened before the gate was set");
+        };
+        assert!(
+            matches!(err, felix_broker::BrokerError::TenantKeyUnavailable(_)),
+            "{tenant}: {err}"
+        );
+    }
+    assert_eq!(
+        files_under(storage_dir.path()),
+        0,
+        "a refused open writes nothing"
+    );
+
     encryption.keys.seal_when(|| true);
     assert!(source.encrypts("t1"));
     assert!(!source.encrypts("t2"));
+    storage.open_stream("t1", "ns", "s", 0).unwrap();
+    assert!(
+        has_file(storage_dir.path(), felix_storage::encryption::KEYRING_FILE),
+        "the shard is sealed once the gate is set"
+    );
+}
+
+fn files_under(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| match entry.path() {
+                    path if path.is_dir() => files_under(&path),
+                    _ => 1,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn has_file(dir: &Path, name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                has_file(&path, name)
+            } else {
+                path.file_name().is_some_and(|file| file == name)
+            }
+        })
+    })
 }
 
 #[tokio::test]

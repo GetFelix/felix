@@ -94,7 +94,7 @@ fn a_rotation_adds_a_current_key_and_keeps_the_old_one() {
 }
 
 #[test]
-fn a_tenant_no_longer_listed_makes_no_new_keyrings() {
+fn a_tenant_no_longer_listed_keeps_encrypting() {
     let root = LocalCustody::generate().unwrap();
     let (key, id) = sealed(&root, CLUSTER, "t1");
     let store = store(root);
@@ -102,11 +102,21 @@ fn a_tenant_no_longer_listed_makes_no_new_keyrings() {
         .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
         .unwrap();
     store.apply(&Snapshot::default()).unwrap();
-    assert!(store.current("t1").is_none());
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id);
     assert!(
-        store.by_id("t1", id).is_some(),
-        "a shard opened under it still opens"
+        matches!(store.status("t1"), TenantStatus::Encrypts(_)),
+        "an empty answer must not turn a new shard of the tenant into plaintext"
     );
+    assert!(store.by_id("t1", id).is_some());
+}
+
+#[test]
+fn a_tenant_the_store_has_not_heard_of_is_unknown_until_the_control_plane_says() {
+    let store = store(LocalCustody::generate().unwrap());
+    assert!(matches!(store.status("new"), TenantStatus::Unknown));
+    assert!(store.unresolved.lock().contains("new"), "asked about");
+    store.mark_plaintext("new");
+    assert!(matches!(store.status("new"), TenantStatus::Plaintext));
 }
 
 #[test]
@@ -154,6 +164,8 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
     let (other_cluster, _) = sealed(&root, "group-b", "t1");
     let store = store(root);
 
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    store.mark_plaintext("t1");
     assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
     store
         .apply(&snapshot(vec![(
@@ -165,7 +177,7 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
         matches!(store.status("t1"), TenantStatus::Unknown),
         "a tenant that encrypts but whose key is not held must not read as plaintext"
     );
-    assert!(matches!(store.status("t2"), TenantStatus::Plaintext));
+    assert!(matches!(store.status("t2"), TenantStatus::Unknown));
 
     store
         .apply(&snapshot(vec![("t1", tenant(&[&good], &good))]))
@@ -188,8 +200,8 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
 
     store.apply(&snapshot(vec![])).unwrap();
     assert!(
-        matches!(store.status("t1"), TenantStatus::Plaintext),
-        "a tenant no longer listed makes no new keyrings"
+        matches!(store.status("t1"), TenantStatus::Encrypts(_)),
+        "a tenant left out of an answer keeps encrypting"
     );
 }
 
@@ -270,12 +282,24 @@ async fn serve(body: Arc<RwLock<serde_json::Value>>) -> (String, tokio::sync::on
     async fn keys(State(body): State<Arc<RwLock<serde_json::Value>>>) -> Json<serde_json::Value> {
         Json(body.read().clone())
     }
+    async fn one(
+        State(body): State<Arc<RwLock<serde_json::Value>>>,
+        axum::extract::Path(tenant): axum::extract::Path<String>,
+    ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+        let body = body.read();
+        body["tenants"]
+            .get(&tenant)
+            .cloned()
+            .map(Json)
+            .ok_or(axum::http::StatusCode::NOT_FOUND)
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, _server) = spawn_axum_with_shutdown(
         listener,
         Router::new()
             .route("/v1/encryption-keys", get(keys))
+            .route("/v1/tenants/{tenant}/encryption-keys", get(one))
             .with_state(body),
     );
     wait_for_listen(addr).await.unwrap();
@@ -386,13 +410,151 @@ fn before_the_fleet_seals_every_tenant_is_plaintext() {
             ("t2", tenant(&[&other_cluster], &other_cluster)),
         ]))
         .unwrap_err();
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = Arc::clone(&ready);
+    store.seal_when(move || gate.load(std::sync::atomic::Ordering::SeqCst));
     for tenant in ["t1", "t2"] {
         assert!(
             matches!(store.status(tenant), TenantStatus::Plaintext),
             "{tenant}: no keyring is made, so none is needed to open"
         );
     }
-    store.seal_when(|| true);
+    ready.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(store.status("t1"), TenantStatus::Encrypts(_)));
     assert!(matches!(store.status("t2"), TenantStatus::Unknown));
+}
+
+#[test]
+fn before_the_gate_is_set_every_tenant_is_unknown_and_nothing_opens() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (good, _) = sealed(&root, CLUSTER, "t1");
+    let store = Arc::new(TenantKeyStore::new(Arc::new(root), CLUSTER));
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&good], &good))]))
+        .unwrap();
+    for tenant in ["t1", "never-heard-of"] {
+        assert!(
+            matches!(store.status(tenant), TenantStatus::Unknown),
+            "{tenant}: a log that opens before the gate is set must be refused"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let shard = dir.path().join("shard");
+    let source = KeyringSource::new(CLUSTER, store);
+    let err = source.open(&shard, "t1").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            felix_storage::encryption::KeyringError::UnknownTenantKey(_)
+        ),
+        "{err}"
+    );
+    assert!(!shard.exists(), "a refused open creates nothing");
+}
+
+#[tokio::test]
+async fn a_start_whose_control_plane_lost_a_tenant_keeps_it_encrypting_and_the_copy_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let before = snapshot(vec![("t1", tenant(&[&key], &key))]);
+    write(dir.path(), &before).unwrap();
+    let (base_url, _stop) = serve(Arc::new(RwLock::new(answer(&Snapshot::default())))).await;
+    let store = store(root);
+    load(&store, &source(base_url, dir.path())).await.unwrap();
+    match store.status("t1") {
+        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), id),
+        _ => panic!("a tenant that encrypted must still encrypt"),
+    }
+    assert_eq!(read(dir.path()).unwrap(), Some(before), "copy kept whole");
+}
+
+#[tokio::test]
+async fn a_refresh_that_drops_a_tenant_leaves_it_sealed_and_the_copy_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let (other, other_id) = sealed(&root, CLUSTER, "t2");
+    let full = snapshot(vec![
+        ("t1", tenant(&[&key], &key)),
+        ("t2", tenant(&[&other], &other)),
+    ]);
+    let body = Arc::new(RwLock::new(answer(&full)));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = Arc::new(store(root));
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+
+    // The control plane now lists only t2.
+    *body.write() = answer(&snapshot(vec![("t2", tenant(&[&other], &other))]));
+    let shutdown = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_millis(10),
+        shutdown.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    shutdown.cancel();
+    follower.await.unwrap();
+    match store.status("t1") {
+        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), id),
+        _ => panic!("a dropped tenant must keep encrypting"),
+    }
+    assert_eq!(store.current("t2").unwrap().public_key().id(), other_id);
+    assert_eq!(read(dir.path()).unwrap(), Some(full), "copy unchanged");
+}
+
+#[tokio::test]
+async fn a_tenant_made_after_the_start_gets_no_plaintext_shard_while_it_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "keyed");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = Arc::new(store(root));
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    // A long interval: only the wake can resolve the tenant in time.
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_secs(3600),
+        shutdown.clone(),
+    ));
+
+    // Created, and given a key, since the start.
+    *body.write() = answer(&snapshot(vec![("keyed", tenant(&[&key], &key))]));
+    assert!(
+        matches!(store.status("keyed"), TenantStatus::Unknown),
+        "refused, not plaintext, in the window"
+    );
+    assert!(matches!(store.status("bare"), TenantStatus::Unknown));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match (store.status("keyed"), store.status("bare")) {
+            (TenantStatus::Encrypts(held), TenantStatus::Plaintext) => {
+                assert_eq!(held.public_key().id(), id);
+                break;
+            }
+            _ => {
+                assert!(tokio::time::Instant::now() < deadline, "never resolved");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    assert!(
+        read(dir.path())
+            .unwrap()
+            .unwrap()
+            .tenants
+            .contains_key("keyed"),
+        "the new key is kept in the copy"
+    );
+    shutdown.cancel();
+    follower.await.unwrap();
 }

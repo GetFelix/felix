@@ -216,7 +216,7 @@ where
     );
     let mut config = config;
     offer_client_certs(&mut config);
-    hybrid_peer_key_exchange(&mut config);
+    hybrid_peer_key_exchange(&mut config, durable_config.is_some());
     if let Some(membership) = config.membership.as_mut() {
         membership.durable_storage = durable_config.is_some();
     }
@@ -500,8 +500,11 @@ where
     });
     // A sealed segment is one an older build takes for damage, so a cluster
     // member makes new keyrings once its fleet has finalized
-    // `encrypted_storage`; a lone broker has no older peer. Set before any
-    // shard opens: until then none is made.
+    // `encrypted_storage`; a lone broker has no older peer. The fleet is
+    // known only after storage opens, so until this is set every tenant
+    // answers unknown and a shard that opens first is refused, not written
+    // in the clear. Nothing opens a tenant's shard before then: the stores
+    // open their shards on first use, and Raft shards start below.
     if let Some(keys) = &tenant_keys {
         if config.membership.is_some() {
             let fleet = Arc::clone(&fleet);
@@ -977,12 +980,13 @@ fn offer_client_certs(config: &mut crate::config::BrokerConfig) {
 }
 
 /// Use only hybrid post-quantum key exchange on peer links when this broker
-/// encrypts at rest. Entries and snapshots cross those links decoded, so a
-/// classical exchange recorded now would expose what the disk keeps sealed
-/// once it can be broken. Every Felix build offers a hybrid group first, so
-/// this refuses no Felix peer.
-fn hybrid_peer_key_exchange(config: &mut crate::config::BrokerConfig) {
-    let encrypted = config.encrypts();
+/// encrypts at rest: it has a root key and durable storage to seal. Entries
+/// and snapshots cross those links decoded, so a classical exchange recorded
+/// now would expose what the disk keeps sealed once it can be broken. Every
+/// Felix build offers a hybrid group first, so this refuses no Felix peer.
+fn hybrid_peer_key_exchange(config: &mut crate::config::BrokerConfig, durable: bool) {
+    // A root key without durable storage encrypts nothing (`encryption::keyrings`).
+    let encrypted = durable && config.encrypts();
     if let Some(peer) = config.peer_transport.as_mut() {
         peer.hybrid_key_exchange_only = encrypted;
     }
