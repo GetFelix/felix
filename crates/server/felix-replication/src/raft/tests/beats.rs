@@ -172,16 +172,18 @@ async fn the_first_write_after_an_election_does_not_wait_out_the_heartbeat_windo
     cluster.stop().await;
 }
 
-/// Fails if the median of `took` reached half of `window`, or any one write
-/// the whole window. A write held behind a batch waits most of the window,
-/// so the median catches a bug that holds most writes, while one write
-/// slowed by a busy machine may pass half the window but not all of it.
+/// Fails if the median of `took` reached half of `window`, or more than one
+/// write reached the whole window. A write held behind a batch waits at most
+/// the window, and the bug holds most writes (the median was 134 ms against
+/// a 75 ms bound), so a single write past the window is a busy machine
+/// (278, 257 and 462 ms outliers on loaded runners), not the bug.
 fn assert_none_waited(took: &[Duration], window: Duration) {
     let mut sorted = took.to_vec();
     sorted.sort();
     let median = sorted[sorted.len() / 2];
+    let late = sorted.iter().filter(|write| **write >= window).count();
     assert!(
-        median < window / 2 && sorted.last().is_none_or(|slowest| *slowest < window),
+        median < window / 2 && late <= 1,
         "writes took {took:?} (median {median:?}) behind a {window:?} heartbeat window"
     );
 }
