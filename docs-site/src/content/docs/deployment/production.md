@@ -77,7 +77,7 @@ one trial per size, resident memory is about 98 MB plus 0.18 MB per member:
 | 5,000 (idle only) | 982 MB | 85.6% |
 
 With one broker killed under load at 4,000 members, the survivors peaked at
-993 MB, so size memory for a failure and not for the idle figure.
+970 MB, so size memory for a failure and not for the idle figure.
 
 These numbers are idle. Per-group memory under load, open files per group
 measured on a running broker (the counts under [Open files](#open-files) come
