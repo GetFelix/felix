@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797561744171,
+  "lastUpdate": 1797565601548,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87412,6 +87412,58 @@ window.BENCHMARK_DATA = {
             "range": "7830.68",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 851640.93\nmean: 854353.62\nstdev: 7830.68\ncv: 0.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a57e0cb4de580e6bd3ec77ffbc3e9c196b83bc9b",
+          "message": "docs: 0.8 known TLA limits and broker sizing (#3697, #2243) (#3926)\n\nFour TLA+ configs that cannot finish anywhere are known limits for 0.8, each with its most states checked and a violation twin in CI. Decided. Adds a groups-per-broker sizing section from measured numbers. Follow-ups #3923, #3924. Spec-Unaffected: docs, lists and violation twins; no model changes.",
+          "timestamp": "2026-12-18T03:35:37Z",
+          "tree_id": "2d3b2a582795606d0c71e976ac0d75f0b03cf958",
+          "url": "https://github.com/GetFelix/felix/commit/a57e0cb4de580e6bd3ec77ffbc3e9c196b83bc9b"
+        },
+        "date": 1797565600672,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 369165.19,
+            "range": "23951.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 369165.19\nmean: 368011.98\nstdev: 23951.60\ncv: 6.51%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 369165.19,
+            "range": "23951.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 369165.19\nmean: 368011.98\nstdev: 23951.60\ncv: 6.51%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 85364.06,
+            "range": "368.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 85364.06\nmean: 85297.36\nstdev: 368.77\ncv: 0.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 853640.65,
+            "range": "3687.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 853640.65\nmean: 852973.58\nstdev: 3687.73\ncv: 0.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
