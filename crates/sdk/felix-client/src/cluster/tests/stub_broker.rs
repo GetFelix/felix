@@ -545,6 +545,10 @@ async fn serve_stream(
                 };
                 write_message(&mut *send.lock().await, answer).await?;
             }
+            // The script answers a read as it is.
+            Message::StreamRead { request_id, .. } => {
+                write_message(&mut *send.lock().await, script(request_id)).await?;
+            }
             Message::ProducerInit { request_id } => {
                 let answer = Message::ProducerInitOk {
                     request_id,
