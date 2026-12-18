@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797565601548,
+  "lastUpdate": 1797570527348,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87464,6 +87464,58 @@ window.BENCHMARK_DATA = {
             "range": "3687.73",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 853640.65\nmean: 852973.58\nstdev: 3687.73\ncv: 0.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb88f58a9092cf48b45ad991e4873f877e622cb9",
+          "message": "ci: run the perf A/B on one offline VM with the workflow's own rules (#3934)\n\nMoves gate-perf.yml's round loop and baseline patching into scripts so CI and one offline GCP VM run the same code; adds scripts/perf/gate-perf-vm.sh. Spec-Unaffected: CI scripts only.",
+          "timestamp": "2026-12-18T04:38:43Z",
+          "tree_id": "23295370e379a55edaddd21025b2ca3c74b85909",
+          "url": "https://github.com/GetFelix/felix/commit/eb88f58a9092cf48b45ad991e4873f877e622cb9"
+        },
+        "date": 1797570526684,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 552349.65,
+            "range": "44787.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 552349.65\nmean: 553629.88\nstdev: 44787.22\ncv: 8.09%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 552349.65,
+            "range": "44787.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 552349.65\nmean: 553629.88\nstdev: 44787.22\ncv: 8.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127849.5,
+            "range": "1606.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127849.50\nmean: 127812.91\nstdev: 1606.03\ncv: 1.26%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1278494.99,
+            "range": "16060.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1278494.99\nmean: 1278129.10\nstdev: 16060.31\ncv: 1.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
