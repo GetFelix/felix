@@ -118,6 +118,17 @@ impl KeyringSource {
     ///   refused with [`KeyringError::UnknownTenantKey`] and nothing is
     ///   written.
     pub fn open(&self, dir: &Path, tenant: &str) -> Result<Option<SegmentKeys>, KeyringError> {
+        self.open_with(dir, tenant, || self.tenants.status(tenant))
+    }
+
+    /// [`Self::open`] with the tenant's status read by the caller, so one
+    /// read can decide both a marker and the keyring made after it.
+    pub(crate) fn open_with(
+        &self,
+        dir: &Path,
+        tenant: &str,
+        status: impl FnOnce() -> TenantStatus,
+    ) -> Result<Option<SegmentKeys>, KeyringError> {
         let scope = scope(&self.cluster, tenant);
         if let Some(keyring) = Keyring::load(dir)? {
             let wrapped_to = keyring.tenant_key();
@@ -128,7 +139,7 @@ impl KeyringSource {
             let open = keyring.open(&scope, &key)?;
             return Ok(Some(SegmentKeys::new(open)));
         }
-        let key = match self.tenants.status(tenant) {
+        let key = match status() {
             TenantStatus::Encrypts(key) => key,
             TenantStatus::Plaintext => return Ok(None),
             TenantStatus::Unknown => {
@@ -141,6 +152,11 @@ impl KeyringSource {
         crate::io::create_dir_all_durable(dir)?;
         keyring.store(dir)?;
         Ok(Some(SegmentKeys::new(open)))
+    }
+
+    /// What the node knows about `tenant` now.
+    pub(crate) fn status(&self, tenant: &str) -> TenantStatus {
+        self.tenants.status(tenant)
     }
 
     /// Whether `tenant` has a current key, so a shard it opens now is

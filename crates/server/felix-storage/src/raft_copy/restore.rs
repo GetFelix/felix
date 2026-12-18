@@ -51,8 +51,11 @@ pub async fn restore_copy(
     crate::io::create_dir_all_durable(dir)?;
     let lock = DirLock::take(dir)?;
     // Before the keyring is made: the root's marker precedes any sealed byte.
-    super::judge::mark_sealing_under(root, &config).await?;
-    let config = config.keyed_in(dir)?;
+    // One status read for both: a tenant turning from unknown to encrypting
+    // between two reads would make a keyring before the marker.
+    let status = config.tenant_status();
+    super::judge::mark_sealing_if(root, LogConfig::may_seal_as(status.as_ref())).await?;
+    let config = config.keyed_in_as(dir, status)?;
     let refuse = |why: String| {
         StorageError::Io(io::Error::other(format!(
             "{label}: cannot cut the Raft copy in {} back to {point}: {why}",
