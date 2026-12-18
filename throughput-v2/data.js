@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797591981190,
+  "lastUpdate": 1797632651908,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87672,6 +87672,58 @@ window.BENCHMARK_DATA = {
             "range": "9078.68",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 838152.28\nmean: 838117.26\nstdev: 9078.68\ncv: 1.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f64c9bbd430dcdffa3f6a570634665a786378c54",
+          "message": "storage: open Raft shard copies under their keyring (#3948)\n\n* storage: open Raft shard copies under their keyring\n\nRaft shard logs never got a keyring: a copy opens its frame store through\nCopyRoot, and `FrameStoreConfig::from(&LogConfig)` dropped the keys. So a\nstream shard on the Raft engine was written in the clear even with a\ntenant key.\n\nLogConfig gains `tenant`, the tenant whose shard a Raft copy is. Each open\nof a copy's log (the judge, a re-form start, a restore) takes the keys\nfrom the keyring in the directory the open settles on, since a rotation or\na re-form changes which directory that is. The frame store config now\ncarries the keys.\n\nThe keyring follows the records it seals:\n\n- A rotation moves the old copy into `.kept/` with its keyring and stores\n  the same keyring in the new directory before the copy file. A crash\n  after the move leaves it only in `.kept/`, so the next rotation takes\n  the newest one there.\n- A keyring names keys, not records, so a directory with only a copy file\n  and a keyring is reused rather than kept, and a fresh-epoch copy with\n  one still reads as holding nothing.\n- A re-form start from a kept copy gives a copy with no keyring the kept\n  one's, and refuses a kept copy sealed under another keyring.\n- A frame log copied to another directory carries the keyring.\n\nA copy whose tenant has a key marks the root `encrypted-storage` as it\nopens, since a base pull's staging log and a re-form start write frames\npast the Raft log's own marking.\n\nTests: a sealed copy keeps nothing in the clear and reads back; a tenant\nwithout a key stays plaintext and unmarked; a rotation carries the keyring\nand the kept log still opens; a rotation stopped at every step keeps it;\na keyring alone is not kept; a frame log copy and a start from a kept copy\ncarry it.\n\n* docs: point the FsyncMode citation at its line again\n\nThe keyring source and the Raft copy's tenant field moved FsyncMode\ndown log/config.rs.\n\n* test: a resumed reader may get the record from the log (#3942)\n\nThe test waited for the follower's ring to hold the record; a follower that delivered it unwatched jumps its ring past it, and the resume is served from the log through history. Accept either path, and pin the unwatched path in its own test. Spec-Unaffected: tests only.\n\n* storage: keep a pulled base and a restore under the copy's keyring\n\nStaging::begin refuses a staging log not sealed under the copy's keyring,\nand adoption refuses staged segments whose sealing differs from the copy's.\nrestore_copy takes the data root and marks encrypted storage before it\nmakes a keyring. Wraps an over-long module doc line.\n\nSpec-Unaffected: storage key handling, not modelled\n\n* docs: point the FsyncMode citation at its line again\n\n* storage: restore reads the tenant status once; undecodable staged header is refused\n\nSpec-Unaffected: no model change, keyring open ordering and a refusal only\n\n* storage: one tenant status read for the marker and the keyring of each copy operation\n\nSpec-Unaffected: keyring open ordering only\n\n* docs: point the FsyncMode citation at its line again\n\nconfig.rs grew above the enum, so the replication-engine citation\npointed at the wrong line and the doc evidence check failed.\n\nSpec-Unaffected: docs citation only",
+          "timestamp": "2026-12-18T14:16:32-08:00",
+          "tree_id": "5bc032fef4af1816876149d0fb3cb712da7faafa",
+          "url": "https://github.com/GetFelix/felix/commit/f64c9bbd430dcdffa3f6a570634665a786378c54"
+        },
+        "date": 1797632651243,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 622792.67,
+            "range": "93664.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 622792.67\nmean: 628499.78\nstdev: 93664.31\ncv: 14.90%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 622792.67,
+            "range": "93664.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 622792.67\nmean: 628499.78\nstdev: 93664.31\ncv: 14.90%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 163116.12,
+            "range": "2391.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 163116.12\nmean: 162898.85\nstdev: 2391.93\ncv: 1.47%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1631161.17,
+            "range": "23919.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1631161.17\nmean: 1628988.52\nstdev: 23919.24\ncv: 1.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
