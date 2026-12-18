@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797589678163,
+  "lastUpdate": 1797591981190,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87620,6 +87620,58 @@ window.BENCHMARK_DATA = {
             "range": "72337.63",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 837742.81\nmean: 811600.19\nstdev: 72337.63\ncv: 8.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4409f0ed86dc0191df2e9292b6ed3110028487c6",
+          "message": "sim: keep reading through faults so no seed falls under the read floor (#3935) (#3937)\n\nKeeps the sim reader reading through faults so no seed falls under MIN_READS by timing (#3935). Spec-Unaffected: simulator workload only.",
+          "timestamp": "2026-12-18T10:55:51Z",
+          "tree_id": "4eef6bfb5db7c6d1e52bfe012f5646c6cb0226bd",
+          "url": "https://github.com/GetFelix/felix/commit/4409f0ed86dc0191df2e9292b6ed3110028487c6"
+        },
+        "date": 1797591980365,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 373321.93,
+            "range": "7340.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 373321.93\nmean: 374357.07\nstdev: 7340.89\ncv: 1.96%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 373321.93,
+            "range": "7340.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 373321.93\nmean: 374357.07\nstdev: 7340.89\ncv: 1.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83815.23,
+            "range": "907.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83815.23\nmean: 83811.73\nstdev: 907.87\ncv: 1.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 838152.28,
+            "range": "9078.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 838152.28\nmean: 838117.26\nstdev: 9078.68\ncv: 1.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
