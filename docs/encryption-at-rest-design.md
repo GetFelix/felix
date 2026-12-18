@@ -233,7 +233,8 @@ The backends, in the order they ship:
   readable by the broker's user only; Felix refuses to load it if group
   or other users can read it. `wrap`
   needs only the public half, so a member that never opens anything can be
-  given only that.
+  given only that, as a public key file of its own. The control plane is
+  such a member: it seals tenant keys and never opens one.
 - **OpenBao or Vault transit.** An `aes256-gcm96` key, called with the
   context as the transit context. The wrap inside the KMS is symmetric, so
   it is already quantum-safe. The data key crosses the network on the way in

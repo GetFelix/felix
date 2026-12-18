@@ -1,8 +1,9 @@
 # felix-keys
 
 Key custody for Felix's encryption at rest: the seam that holds the root key
-and wraps and opens the keys directly below it, the local key file, and
-tenant keys sealed under the root key.
+and wraps and opens the keys directly below it, the local key file and its
+public half's file for members that only wrap, and tenant keys sealed under
+the root key.
 Built into the broker and the control plane; not published.
 
 The key types and the suite 1 hybrid wrap are in
