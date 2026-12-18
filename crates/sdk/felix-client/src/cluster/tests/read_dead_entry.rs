@@ -71,6 +71,7 @@ async fn a_commit_does_not_move_off_a_dead_broker() -> Result<()> {
     config.connect_timeout = Duration::from_secs(1);
     let cluster =
         Client::connect_with_policy(&[a.addr, b.addr], "localhost", config, policy()).await?;
+    assert_eq!(cluster.client().await.dialled(), a.addr);
     a.shut_down();
     let result = tokio::time::timeout(
         Duration::from_secs(20),
