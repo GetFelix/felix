@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797585689174,
+  "lastUpdate": 1797589673514,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111210,6 +111210,72 @@ window.BENCHMARK_DATA = {
             "range": "600.42",
             "unit": "us",
             "extra": "trials: 5\nmedian: 401.00\nmean: 678.20\nstdev: 600.42\ncv: 88.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "58710d480faabb10afcd00be981ee7fb846268de",
+          "message": "perf: run the release gate on three Azure VMs against v0.7.3 (#3943)\n\n* perf: run the release gate on three Azure VMs against v0.7.3\n\nazure.sh gate runs the workflow's own Plan step (gate-plan.sh), the shared\nround loop (gate-perf-rounds.sh, now taking GATE_CELL and GATE_REMOTE) and\ngate_perf.py, with a trial (azure-gate-cell.sh) that puts a broker on each VM.\nThe baseline is built from its tag with gate-baseline-patch.sh.\n\nSafety: AZURE_SUBSCRIPTION_ID is required and pinned on every az call, all\nresources are tagged in one group, teardown lists what is left and fails if\nanything remains, VMs have an auto-shutdown and runs stop at the deadline, and\nthe estimated cost per hour comes from a table in the script.\n\nAlso fixes: the baseline default is v0.7.3, the baseline loadgen gets the gate's\npatches, brokers take the gate's fsync interval and preallocate setting, and\na stub-driven test covers provision, teardown and one trial.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: azure harness review fixes\n\nProvision waits for every create and deletes its group when anything fails (also\na failed auto-shutdown), `all` fetches results before tearing down whatever the\ngate's verdict, the default cells are the workflow's full list (queue cell\nsupported), MAX_HOURS is 1-23, the deadline deallocates the VMs, and the\nladder duration and cost are re-estimated. Stub tests cover each.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: steadier stub p99 for the end-to-end check\n\nSpec-Unaffected: perf scripts only.\n\n* test: the round loop runs each trial through GATE_CELL\n\nSpec-Unaffected: CI test only",
+          "timestamp": "2026-12-18T10:11:18Z",
+          "tree_id": "bdf2d9fca95c0ec83913d3d6c8b639eab9b3e2dc",
+          "url": "https://github.com/GetFelix/felix/commit/58710d480faabb10afcd00be981ee7fb846268de"
+        },
+        "date": 1797589625341,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 143,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 143.60\nstdev: 0.89\ncv: 0.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 200,
+            "range": "6.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 200.00\nmean: 201.80\nstdev: 6.10\ncv: 3.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 282,
+            "range": "42.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 282.00\nmean: 294.00\nstdev: 42.59\ncv: 14.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 189,
+            "range": "8.05",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 189.00\nmean: 192.60\nstdev: 8.05\ncv: 4.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 375,
+            "range": "273.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 375.00\nmean: 570.20\nstdev: 273.97\ncv: 48.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 511,
+            "range": "568.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 511.00\nmean: 902.40\nstdev: 568.64\ncv: 63.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
