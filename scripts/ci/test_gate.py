@@ -366,14 +366,15 @@ class SingleNodeAllowance(unittest.TestCase):
     def test_the_workflow_applies_it_only_against_a_v07_baseline(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         case = 'allow=; case "$BASELINE" in v0.7.*) allow=--single-node-allowance ;; esac'
-        self.assertEqual(text.count(case), 3)
-        self.assertEqual(len(re.findall(r"gate_perf\.py compare [^\n]*--aa \$allow", text)), 3)
-        self.assertNotIn("--single-node-allowance \\", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertEqual(text.count(case) + rounds.count(case), 3)
+        self.assertEqual(len(re.findall(r"gate_perf\.py compare [^\n]*--aa \$allow", text + rounds)), 3)
+        self.assertNotIn("--single-node-allowance \\", text + rounds)
 
 
 class Workflow(unittest.TestCase):
     def test_head_runs_in_the_middle_slot_every_round(self):
-        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        text = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
         orders = re.findall(r'sides="([a-z_ ]+)"', text)
         self.assertEqual(len(orders), 2)
         for order in orders:
@@ -391,8 +392,18 @@ class Workflow(unittest.TestCase):
         self.assertIn('"$CARGO_TARGET_DIR_BASELINE/release/felix-loadgen"', text)
         self.assertNotIn('cp "$CARGO_TARGET_DIR_HEAD/release/felix-loadgen" /tmp/felix-gate/baseline/', text)
         self.assertIn("0.8 wire baseline", text)
-        self.assertNotIn('for side in baseline head; do\n            dir=/tmp/felix-gate/$side', text)
-        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertNotIn('for side in baseline head; do\n            dir=/tmp/felix-gate/$side', rounds)
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", rounds)
+
+    def test_the_vm_runner_reuses_the_workflow_code(self):
+        root = pathlib.Path(__file__).parents[2]
+        vm = (root / "scripts/perf/gate-perf-vm.sh").read_text()
+        self.assertIn("scripts/ci/gate-perf-rounds.sh", vm)
+        self.assertIn("gate-baseline-patch.sh", vm)
+        self.assertIn("^      - name: Plan$", vm)
+        self.assertIn("--max-run-duration=12h --instance-termination-action=DELETE", vm)
+        self.assertEqual(subprocess.run(["bash", "-n", str(root / "scripts/perf/gate-perf-vm.sh")]).returncode, 0)
 
     def test_the_plan_job_validates_the_quick_run_inputs(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
@@ -407,7 +418,9 @@ class Workflow(unittest.TestCase):
     def test_compare_expects_the_selected_cells(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         self.assertIn('--expect-cells "$CELLS"', text)
-        self.assertIn("for target in $TARGETS; do", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("for target in $TARGETS; do", rounds)
+        self.assertIn("gate-perf-rounds.sh", text)
 
     def test_both_sides_get_the_same_fsync_policy_and_logs_are_kept(self):
         root = pathlib.Path(__file__).parents[2]
@@ -454,20 +467,25 @@ class Workflow(unittest.TestCase):
 
     def test_queue_cells_size_the_drain_and_the_baseline_gets_the_scenario(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
-        self.assertIn("scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", rounds)
+        patch = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-baseline-patch.sh").read_text()
+        self.assertIn("scripts/ci/gate-baseline-patch.sh /tmp/felix-gate-baseline", text)
+        self.assertIn("gate-baseline-queue.sh", patch)
 
     def test_the_paced_fanout_cell_sets_a_rate_and_the_baseline_gets_it(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;", text)
-        self.assertIn("scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;", rounds)
+        self.assertIn("gate-baseline-fanout-rate.sh", (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-baseline-patch.sh").read_text())
 
     def test_the_paced_rf3_cell_sets_a_rate_and_the_baseline_gets_it(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn('[ "$name" != rf3-1k-paced ] || ingest_rate=100000', text)
-        self.assertIn("INGEST_RATE=$ingest_rate QUEUE_TOTAL", text)
-        fanout = text.index("scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline")
-        self.assertGreater(text.index("scripts/ci/gate-baseline-ingest-rate.sh /tmp/felix-gate-baseline"), fanout)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn('[ "$name" != rf3-1k-paced ] || ingest_rate=100000', rounds)
+        self.assertIn("INGEST_RATE=$ingest_rate QUEUE_TOTAL", rounds)
+        patch = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-baseline-patch.sh").read_text()
+        self.assertGreater(patch.index("gate-baseline-ingest-rate.sh"), patch.index("gate-baseline-fanout-rate.sh"))
 
     def test_parallel_plans_one_job_per_cell(self):
         code, out, _ = self.plan_step(PARALLEL="true")
@@ -496,8 +514,10 @@ class Workflow(unittest.TestCase):
     def test_head_env_reaches_only_the_head_brokers(self):
         root = pathlib.Path(__file__).parents[2]
         text = (root / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
-        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
+        rounds = (root / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("gate-perf-rounds.sh", text)
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", rounds)
+        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", rounds)
         cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
         self.assertIn('env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up', cell)
         self.assertIsNone(re.search(r"\beval\b", cell))
@@ -511,8 +531,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("forwarded_sends", cell)
         self.assertIn("cluster mode forwarded", cell)
         text = (root / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("export CLUSTER", text)
-        self.assertIn("forwarded through non-owners", text)
+        rounds = (root / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("export CLUSTER", rounds)
+        self.assertIn("forwarded through non-owners", rounds)
         self.assertIn("cluster: { type: string, default: \"on\" }", text)
         self.assertNotIn("CLUSTER=off\n", text)  # no quiet fallback
         self.assertEqual(self.run_cell(CLUSTER="auto").returncode, 2)
@@ -540,7 +561,7 @@ class Workflow(unittest.TestCase):
                 fake.chmod(0o755)
                 done = subprocess.run(["bash", "-c", f"set -euo pipefail; {script} {fake}"], capture_output=True)
                 self.assertEqual(done.returncode, want, text)
-        for path in ("scripts/ci/gate-perf-cell.sh", ".github/workflows/gate-perf.yml", ".github/workflows/perf-raft-pr.yml"):
+        for path in ("scripts/ci/gate-perf-cell.sh", "scripts/ci/gate-perf-rounds.sh", ".github/workflows/perf-raft-pr.yml"):
             self.assertIn("loadgen-supports-cluster.sh", (root / path).read_text(), path)
             self.assertNotIn("--help 2>&1 | grep", (root / path).read_text(), path)
 
