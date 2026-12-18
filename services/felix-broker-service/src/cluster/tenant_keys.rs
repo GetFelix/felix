@@ -664,10 +664,17 @@ async fn resolve_unresolved(
                 let fresh = Snapshot {
                     tenants: BTreeMap::from([(tenant.clone(), keys)]),
                 };
-                if let Err(errors) = apply(store, fresh.clone()).await? {
-                    failed.extend(errors);
-                    retry_at.insert(tenant, Instant::now() + TENANT_RETRY);
-                    continue;
+                match apply(store, fresh.clone()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(errors)) => {
+                        failed.extend(errors);
+                        retry_at.insert(tenant, Instant::now() + TENANT_RETRY);
+                        continue;
+                    }
+                    Err(err) => {
+                        failed.push(err);
+                        continue;
+                    }
                 }
                 let mut kept = last.take().or_else(|| read(&source.root).ok().flatten());
                 let kept = kept.get_or_insert_with(Snapshot::default);
