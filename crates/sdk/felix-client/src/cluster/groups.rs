@@ -730,16 +730,14 @@ impl Client {
             if expired(deadline) {
                 return Err(error);
             }
-            // The broker in use did not answer at all: every later attempt
-            // would dial it again, so move the client in use to one that
-            // answers, once, as a publish or a cache request does.
+            // The broker in use did not answer: replace it once rather than
+            // dial it on every retry. `reconnect` is a no-op if another task did.
             if read
                 && !reconnected
                 && visited.is_empty()
                 && super::retry::wants_reconnect(&error)
                 && !error.is::<crate::NotLeaderError>()
                 && !error.is::<crate::SubscribeCursorError>()
-                && Arc::ptr_eq(&client, &self.client().await)
             {
                 reconnected = true;
                 if let Err(err) = self.reconnect(&client).await {
