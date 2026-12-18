@@ -393,7 +393,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn('cp "$CARGO_TARGET_DIR_HEAD/release/felix-loadgen" /tmp/felix-gate/baseline/', text)
         self.assertIn("0.8 wire baseline", text)
         rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
-        self.assertNotIn('for side in baseline head; do\n            dir=/tmp/felix-gate/$side', rounds)
+        self.assertIn('scripts/ci/loadgen-supports-cluster.sh "$GATE_DIR/$side/felix-loadgen"', rounds)
         self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", rounds)
 
     def test_the_vm_runner_reuses_the_workflow_code(self):
