@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797585693168,
+  "lastUpdate": 1797589678163,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87568,6 +87568,58 @@ window.BENCHMARK_DATA = {
             "range": "27541.59",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1185031.49\nmean: 1177150.07\nstdev: 27541.59\ncv: 2.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "58710d480faabb10afcd00be981ee7fb846268de",
+          "message": "perf: run the release gate on three Azure VMs against v0.7.3 (#3943)\n\n* perf: run the release gate on three Azure VMs against v0.7.3\n\nazure.sh gate runs the workflow's own Plan step (gate-plan.sh), the shared\nround loop (gate-perf-rounds.sh, now taking GATE_CELL and GATE_REMOTE) and\ngate_perf.py, with a trial (azure-gate-cell.sh) that puts a broker on each VM.\nThe baseline is built from its tag with gate-baseline-patch.sh.\n\nSafety: AZURE_SUBSCRIPTION_ID is required and pinned on every az call, all\nresources are tagged in one group, teardown lists what is left and fails if\nanything remains, VMs have an auto-shutdown and runs stop at the deadline, and\nthe estimated cost per hour comes from a table in the script.\n\nAlso fixes: the baseline default is v0.7.3, the baseline loadgen gets the gate's\npatches, brokers take the gate's fsync interval and preallocate setting, and\na stub-driven test covers provision, teardown and one trial.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: azure harness review fixes\n\nProvision waits for every create and deletes its group when anything fails (also\na failed auto-shutdown), `all` fetches results before tearing down whatever the\ngate's verdict, the default cells are the workflow's full list (queue cell\nsupported), MAX_HOURS is 1-23, the deadline deallocates the VMs, and the\nladder duration and cost are re-estimated. Stub tests cover each.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: steadier stub p99 for the end-to-end check\n\nSpec-Unaffected: perf scripts only.\n\n* test: the round loop runs each trial through GATE_CELL\n\nSpec-Unaffected: CI test only",
+          "timestamp": "2026-12-18T10:11:18Z",
+          "tree_id": "bdf2d9fca95c0ec83913d3d6c8b639eab9b3e2dc",
+          "url": "https://github.com/GetFelix/felix/commit/58710d480faabb10afcd00be981ee7fb846268de"
+        },
+        "date": 1797589677091,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 364313.12,
+            "range": "13310.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364313.12\nmean: 368570.21\nstdev: 13310.77\ncv: 3.61%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 364313.12,
+            "range": "13310.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364313.12\nmean: 368570.21\nstdev: 13310.77\ncv: 3.61%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83774.28,
+            "range": "7233.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83774.28\nmean: 81160.02\nstdev: 7233.76\ncv: 8.91%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 837742.81,
+            "range": "72337.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 837742.81\nmean: 811600.19\nstdev: 72337.63\ncv: 8.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
