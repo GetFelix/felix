@@ -4,8 +4,8 @@
 //! its base offset and the generation that wrote it, and the destination
 //! opens to exactly what the source would. Every other file an open reads
 //! comes with it: the purged id, the re-form epochs, the adopted-base mark,
-//! the reservation, the vote, the commit id, the snapshot, the carried floor
-//! and the forgotten batches. The copy id and the start and rotation markers
+//! the reservation, the vote, the commit id, the snapshot, the carried floor,
+//! the forgotten batches and the keyring they are sealed under. The copy id and the start and rotation markers
 //! stay with the source: they belong to a copy, not to its log. Sparse
 //! indexes are rebuilt at open, so they are not copied.
 //!
@@ -102,6 +102,8 @@ fn log_files(dir: &Path) -> io::Result<Vec<String>> {
         super::snapshot::FILE_NAME,
         crate::disk_log::carried_floor::FILE_NAME,
         crate::disk_log::forgotten_file_name(),
+        // The segments, the snapshot and the floor open only under it.
+        crate::encryption::KEYRING_FILE,
     ];
     let mut names = Vec::new();
     for entry in crate::fs::read_dir(dir)? {

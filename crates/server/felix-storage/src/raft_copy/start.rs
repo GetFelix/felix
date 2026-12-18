@@ -32,7 +32,7 @@ use super::wire::WireStart;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{crash_point, durable_mark};
-use crate::encryption::OpenKeyring;
+use crate::encryption::{Keyring, OpenKeyring};
 use crate::log::Index;
 use crate::log::LogConfig;
 use crate::raft_log::snapshot::{SnapshotId, StoredSnapshot};
@@ -291,6 +291,7 @@ impl CopyRoot {
             }),
             Role::Learner => None,
         };
+        self.mark_sealing(config).await?;
         let marks = self.mark_log().for_copy(std::sync::Arc::from(shard), copy);
         // The stopped member's log is closed, but the batch still marks its
         // last flushed position once, which would land over this lowering
@@ -379,6 +380,14 @@ pub(super) async fn start_with(
     let label = dir.display().to_string();
     let step = || crash_point::reached(dir);
     let gap_end = base.first_index.checked_sub(1);
+    // A kept copy's sealed records and snapshot open only under its
+    // keyring, so a copy with none takes it before its own is opened or
+    // made below.
+    if let Some(kept) = &start.kept {
+        carry_keyring(kept, dir)?;
+    }
+    let keyed = config.keyed_in(dir)?;
+    let config = &keyed;
 
     state_file::store(dir, BUILDING, &[])?;
     step()?;
@@ -813,6 +822,25 @@ pub(super) fn copy_kept(
     Ok(())
 }
 
+/// Give `dir` the keyring of the kept copy `kept` when it has none. A
+/// rotation carries the keyring into the new copy, so a kept copy and the
+/// copy it was replaced by share one; a kept copy under another keyring is
+/// an error, since its records would not open here.
+pub(super) fn carry_keyring(kept: &Path, dir: &Path) -> io::Result<()> {
+    let Some(theirs) = Keyring::load(kept).map_err(io::Error::other)? else {
+        return Ok(());
+    };
+    match Keyring::load(dir).map_err(io::Error::other)? {
+        None => theirs.store(dir).map_err(io::Error::other),
+        Some(ours) if ours.id() == theirs.id() => Ok(()),
+        Some(_) => Err(invalid(format!(
+            "{}: the kept copy {} was sealed under another keyring",
+            dir.display(),
+            kept.display()
+        ))),
+    }
+}
+
 /// Present in a copy while a finished staging log moves into it. A start of
 /// the adoption over it rolls forward.
 pub const ADOPTING: &str = "base-adopting";
@@ -959,7 +987,8 @@ fn open_under(
     config: &LogConfig,
     lock: DirLock,
 ) -> io::Result<FrameStore> {
-    FrameStore::open_holding(dir, label, FrameStoreConfig::from(config), lock)
+    let config = config.keyed_in(dir)?;
+    FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)
         .map_err(io::Error::other)
 }
 
