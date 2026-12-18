@@ -10,6 +10,7 @@ pub(crate) async fn run_encryption_key_contract(store: &MetadataStore) {
     a_tenant_has_none_until_one_is_added(store).await;
     each_added_key_becomes_current_and_the_old_ones_stay(store).await;
     a_kid_is_added_once(store).await;
+    a_tenant_holds_a_bounded_number_of_keys(store).await;
     a_missing_tenant_gets_no_key(store).await;
     deleting_the_tenant_drops_its_keys(store).await;
 }
@@ -88,6 +89,28 @@ async fn a_kid_is_added_once(store: &MetadataStore) {
         vec![key("same", 1)],
         "the refused key was kept"
     );
+}
+
+async fn a_tenant_holds_a_bounded_number_of_keys(store: &MetadataStore) {
+    let tenant_id = format!("{TENANT}-bound");
+    tenant(store, &tenant_id).await;
+    let max = crate::store::memory::MAX_KEYS_PER_TENANT;
+    for n in 0..max {
+        store
+            .add_tenant_encryption_key(&tenant_id, key(&format!("k{n}"), n as i64))
+            .await
+            .expect("within the limit");
+    }
+    let over = store
+        .add_tenant_encryption_key(&tenant_id, key("one-too-many", 99))
+        .await;
+    assert!(matches!(over, Err(StoreError::Conflict(_))), "{over:?}");
+    let stored = store
+        .get_tenant_encryption_keys(&tenant_id)
+        .await
+        .expect("read");
+    assert_eq!(stored.keys.len(), max);
+    assert_eq!(stored.current, format!("k{}", max - 1), "current unchanged");
 }
 
 async fn a_missing_tenant_gets_no_key(store: &MetadataStore) {

@@ -266,8 +266,9 @@ A tenant has no key until `POST /v1/tenants/{t}/encryption-keys` makes one
 call is what turns encryption on. The control plane generates the pair,
 seals it under the root's public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`)
 and stores the sealed form; each later call adds a version and makes it
-current. The cluster in the context is the metadata group's id, empty for
-the in-memory store: the id brokers already check at start
+current, up to 16 versions per tenant (a 17th answers `409`; the check is in
+apply, so every replica refuses together). The cluster in the context is the
+metadata group's id, empty for the in-memory store: the id brokers already check at start
 (`controlplane_group`). Brokers read every tenant's sealed keys at once
 with `GET /v1/encryption-keys` (one tenant's with
 `GET /v1/tenants/{t}/encryption-keys`); both need `node.view`.
