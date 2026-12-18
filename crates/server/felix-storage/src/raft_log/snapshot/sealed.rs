@@ -42,16 +42,27 @@ pub(super) fn chunks(body: u64) -> u64 {
     body.div_ceil(CHUNK_LEN as u64).max(1)
 }
 
-/// The length of a sealed file whose metadata and data are `body` bytes.
-pub(super) fn file_len(body: u64) -> u64 {
-    (SEAL_HEADER_LEN + HEADER_LEN) as u64 + body + chunks(body) * TAG_LEN as u64
+/// The length of a sealed file whose metadata and data are `body` bytes, or
+/// `None` past `u64`: a damaged header can declare any length.
+pub(super) fn file_len(body: u64) -> Option<u64> {
+    chunks(body)
+        .checked_mul(TAG_LEN as u64)?
+        .checked_add(body)?
+        .checked_add((SEAL_HEADER_LEN + HEADER_LEN) as u64)
 }
 
-/// The metadata and data length a snapshot header declares.
-fn body_len(header: &[u8; HEADER_LEN]) -> u64 {
+/// The metadata and data length a snapshot header declares, or `None` past
+/// `u64`.
+fn body_len(header: &[u8; HEADER_LEN]) -> Option<u64> {
     let meta = u32::from_be_bytes(header[24..28].try_into().expect("4 bytes"));
     let data = u64::from_be_bytes(header[28..36].try_into().expect("8 bytes"));
-    u64::from(meta) + data
+    u64::from(meta).checked_add(data)
+}
+
+/// The body length a snapshot header declares, when a sealed file of that
+/// body fits in `u64`.
+fn sealed_body_len(header: &[u8; HEADER_LEN]) -> Option<u64> {
+    body_len(header).filter(|&body| file_len(body).is_some())
 }
 
 fn aad(seal_header: &[u8; SEAL_HEADER_LEN], header: &[u8; HEADER_LEN]) -> Vec<u8> {
@@ -89,7 +100,8 @@ impl Sealer {
         seal_header[4..6].copy_from_slice(&FORMAT.to_be_bytes());
         seal_header[6..10].copy_from_slice(&key_id.to_be_bytes());
         seal_header[10..].copy_from_slice(salt.as_bytes());
-        let body_len = body_len(header);
+        let body_len = sealed_body_len(header)
+            .ok_or_else(|| invalid("a snapshot too large to seal".to_owned()))?;
         Ok(Self {
             key,
             aad: aad(&seal_header, header),
@@ -162,8 +174,8 @@ pub(super) fn seal(
     parts: &[&[u8]],
 ) -> io::Result<Vec<u8>> {
     let mut sealer = Sealer::new(keyring, header)?;
-    let body = body_len(header);
-    let mut out = Vec::with_capacity(file_len(body) as usize);
+    let len = file_len(sealer.body_len).expect("checked by the sealer");
+    let mut out = Vec::with_capacity(len as usize);
     out.extend_from_slice(sealer.seal_header());
     out.extend_from_slice(header);
     for part in parts {
@@ -209,7 +221,8 @@ impl Opener {
                 "{what} is sealed under data key {key_id}, which its keyring lacks"
             ))
         })?;
-        let body = body_len(header);
+        let body = sealed_body_len(header)
+            .ok_or_else(|| invalid(format!("{what} declares a length past any file")))?;
         Ok(Self {
             key,
             aad: aad(seal_header, header),
@@ -255,14 +268,16 @@ pub(super) fn open(keys: Option<&OpenKeyring>, bytes: &[u8], what: &str) -> io::
         .ok_or_else(damaged)?
         .try_into()
         .expect("sliced to length");
-    if bytes.len() as u64 != file_len(body_len(header)) {
+    let body = sealed_body_len(header)
+        .ok_or_else(|| invalid(format!("{what} declares a length past any file")))?;
+    if Some(bytes.len() as u64) != file_len(body) {
         return Err(invalid(format!(
             "{what} is {} bytes, not what its header declares",
             bytes.len()
         )));
     }
     let mut opener = Opener::new(keys, seal_header, header, what)?;
-    let mut out = Vec::with_capacity(HEADER_LEN + body_len(header) as usize);
+    let mut out = Vec::with_capacity(HEADER_LEN + body as usize);
     out.extend_from_slice(header);
     let mut at = SEAL_HEADER_LEN + HEADER_LEN;
     let mut chunk = Vec::new();

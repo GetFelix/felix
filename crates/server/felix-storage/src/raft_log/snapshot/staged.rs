@@ -539,11 +539,15 @@ fn open_body(
         None
     };
     let decoded = decode_header(&header).ok_or_else(damaged)?;
-    let body = decoded.meta_len as u64 + decoded.data_len;
+    // A damaged header can declare any length, so the sums are checked.
+    let body = (decoded.meta_len as u64)
+        .checked_add(decoded.data_len)
+        .ok_or_else(damaged)?;
     let expected = match opener {
         Some(_) => sealed::file_len(body),
-        None => HEADER_LEN as u64 + body,
-    };
+        None => (HEADER_LEN as u64).checked_add(body),
+    }
+    .ok_or_else(damaged)?;
     if file.metadata()?.len() != expected {
         return Err(damaged());
     }

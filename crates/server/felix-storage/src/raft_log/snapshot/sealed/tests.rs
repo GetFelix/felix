@@ -40,7 +40,7 @@ fn bodies_of_every_size_open_to_what_was_sealed() {
         let header = header(7, meta.len(), data.len());
         let sealed = seal(&keys, &header, &[&meta, &data]).expect("seal");
         assert_eq!(
-            sealed.len() as u64,
+            Some(sealed.len() as u64),
             file_len((meta.len() + data.len()) as u64),
             "{data_len}"
         );
@@ -177,4 +177,36 @@ fn a_body_reader_streams_the_plaintext_and_checks_the_last_chunk() {
         assert_eq!(got, data, "{data_len}");
         reader.finish().expect("finish");
     }
+}
+
+/// A damaged header can declare lengths whose sum, or whose sealed file
+/// length, is past `u64`; reading one fails instead of overflowing.
+#[test]
+fn a_header_declaring_a_length_past_any_file_is_refused() {
+    let keys = keyring();
+    let sealed = seal(&keys, &header(7, 8, 8), &[&body(8, 1), &body(8, 2)]).expect("seal");
+    for (meta, data) in [
+        (u32::MAX, u64::MAX),
+        (0, u64::MAX),
+        (0, u64::MAX - 100),
+        (1, u64::MAX - (u64::MAX / CHUNK_LEN as u64)),
+    ] {
+        let mut damaged = sealed.clone();
+        let at = SEAL_HEADER_LEN;
+        damaged[at + 24..at + 28].copy_from_slice(&meta.to_be_bytes());
+        damaged[at + 28..at + 36].copy_from_slice(&data.to_be_bytes());
+        let err = open(Some(&keys), &damaged, "test").expect_err("past any file");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{meta} {data}");
+        let seal_header: &[u8; SEAL_HEADER_LEN] = damaged[..at].try_into().expect("seal header");
+        let header: &[u8; HEADER_LEN] = damaged[at..at + HEADER_LEN].try_into().expect("header");
+        assert!(Opener::new(Some(&keys), seal_header, header, "test").is_err());
+    }
+    // The fuzz target's crash: a seal header followed by one declaring
+    // `u32` plus `u64::MAX` bytes.
+    let found = [
+        70, 88, 83, 78, 184, 179, 83, 83, 0, 1, 0, 0, 0, 0, 88, 179, 83, 83, 0, 1, 0, 0, 0, 0, 88,
+        0, 0, 0, 200, 37, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 200,
+        37, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0,
+    ];
+    assert!(open(Some(&keys), &found, "test").is_err());
 }
