@@ -245,6 +245,10 @@ The backends, in the order they ship:
   TLS rule.
 - **PKCS#11**, later, for HSMs.
 
+An unwrapped tenant key is held in memory for as long as the node serves
+the tenant, and data keys for as long as the shard is open. Unwrapping
+happens at open, not per read.
+
 ### Sealing a tenant key
 
 A custody backend wraps 32-byte keys, and a tenant key's private half is
@@ -263,15 +267,11 @@ call is what turns encryption on. The control plane generates the pair,
 seals it under the root's public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`)
 and stores the sealed form; each later call adds a version and makes it
 current, up to 16 versions per tenant (a 17th answers `409`; the check is in
-apply, so every replica refuses together). The cluster in the context is the metadata group's id, empty for
-the in-memory store: the id brokers already check at start
+apply, so every replica refuses together). The cluster in the context is the
+metadata group's id, empty for the in-memory store: the id brokers already check at start
 (`controlplane_group`). Brokers read every tenant's sealed keys at once
 with `GET /v1/encryption-keys` (one tenant's with
 `GET /v1/tenants/{t}/encryption-keys`); both need `node.view`.
-
-An unwrapped tenant key is held in memory for as long as the node serves
-the tenant, and data keys for as long as the shard is open. Unwrapping
-happens at open, not per read.
 
 ## Rotation and re-encryption
 

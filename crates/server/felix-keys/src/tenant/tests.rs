@@ -136,6 +136,7 @@ fn a_rewrap_moves_it_to_a_new_root_and_keeps_the_key() {
     assert_eq!(moved.root(), new.root_id());
     assert_eq!(moved.id(), sealed.id());
     assert!(moved.open(&old, CONTEXT).is_err());
+    assert!(moved.open(&new, b"other").is_err());
     assert!(same_pair(&private, &moved.open(&new, CONTEXT).unwrap()));
     assert!(sealed.rewrap(&old, &new, b"other").is_err());
 }
