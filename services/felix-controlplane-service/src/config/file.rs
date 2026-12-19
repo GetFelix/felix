@@ -46,6 +46,7 @@ pub(super) struct ControlPlaneConfigOverride {
     shard_restore_after_ms: Option<u64>,
     shutdown_drain_timeout_ms: Option<u64>,
     shutdown_predrain_ms: Option<u64>,
+    encryption_root_public_key_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +127,9 @@ impl ControlPlaneConfig {
         }
         if let Some(value) = override_cfg.region_id {
             config.region_id = value;
+        }
+        if let Some(value) = override_cfg.encryption_root_public_key_file {
+            config.encryption_root_public_key_file = Some(value);
         }
         if let Some(value) = override_cfg.shard_engine {
             super::shard_engine::refuse_retired_shard_engine(&value)?;

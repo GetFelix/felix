@@ -30,6 +30,7 @@ use crate::auth::admin::{
     GroupingRequest, PolicyRequest, RevokeRefreshTokensRequest, RevokeRefreshTokensResponse,
 };
 use crate::auth::delegate::{self, TokenDelegateRequest, TokenDelegateResponse};
+use crate::auth::encryption_keys;
 use crate::auth::exchange::{self, TokenExchangeRequest, TokenExchangeResponse};
 use crate::auth::idp_registry::IdpIssuerConfig;
 use crate::auth::jwks::{self, JwksResponse};
@@ -37,12 +38,13 @@ use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::signing_keys::{self, SigningKeysResponse};
 use crate::model::{
     Cache, CacheChange, CacheChangeOp, CacheKey, CachePatchRequest, ConsistencyLevel, DeclaredDead,
-    DeliveryGuarantee, MoveReason, Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey,
-    Node, NodeCapacity, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest, NodeSpec,
-    NodeStatus, PlacedInEpoch, Readmitted, RetentionPolicy, SealReport, SealedSideLog,
-    ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind,
-    ShardState, ShardSwitch, Stream, StreamChange, StreamChangeOp, StreamKey, StreamKind,
-    StreamPatchRequest, StreamRouting, Tenant, TenantChange, TenantChangeOp,
+    DeliveryGuarantee, EncryptionKeysSnapshot, MoveReason, Namespace, NamespaceChange,
+    NamespaceChangeOp, NamespaceKey, Node, NodeCapacity, NodeChange, NodeChangeOp, NodeLifecycle,
+    NodePatchRequest, NodeSpec, NodeStatus, PlacedInEpoch, Readmitted, RetentionPolicy, SealReport,
+    SealedSideLog, ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey,
+    ShardKind, ShardState, ShardSwitch, Stream, StreamChange, StreamChangeOp, StreamKey,
+    StreamKind, StreamPatchRequest, StreamRouting, Tenant, TenantChange, TenantChangeOp,
+    TenantEncryptionKey, TenantEncryptionKeys,
 };
 
 #[derive(OpenApi)]
@@ -76,6 +78,9 @@ use crate::model::{
         signing_keys::stage_signing_key,
         signing_keys::activate_signing_key,
         signing_keys::retire_signing_key,
+        encryption_keys::all_encryption_keys,
+        encryption_keys::list_encryption_keys,
+        encryption_keys::add_encryption_key,
         tenants::list_tenants,
         tenants::create_tenant,
         tenants::delete_tenant,
@@ -281,6 +286,9 @@ use crate::model::{
         crate::auth::revocation::PrincipalRevocation,
         crate::auth::revocation::PrincipalRevocationChangesResponse,
         SigningKeysResponse,
+        EncryptionKeysSnapshot,
+        TenantEncryptionKey,
+        TenantEncryptionKeys,
         PolicyRule,
         GroupingRule,
         PolicyListResponse,

@@ -4,6 +4,7 @@
 //! payloads used by the API and store layers.
 mod cache;
 mod delete_fence;
+mod encryption_key;
 mod incarnation;
 pub(crate) mod mount;
 mod namespace;
@@ -20,6 +21,7 @@ pub(crate) use cache::{
     deleted_cache_payload,
 };
 pub use delete_fence::{FencedShard, IssuedTargets, StreamDeleteFence};
+pub use encryption_key::{EncryptionKeysSnapshot, TenantEncryptionKey, TenantEncryptionKeys};
 pub(crate) use felix_authz::validate_identifier;
 pub(crate) use incarnation::{next_incarnation, proposed_incarnation};
 pub use namespace::{Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey};

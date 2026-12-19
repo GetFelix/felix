@@ -647,6 +647,11 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
+        MetaCommand::AddTenantEncryptionKey { tenant_id, key } => store
+            .apply_add_tenant_encryption_key(&tenant_id, key)
+            .await
+            .map(|keys| MetaResponse::EncryptionKeys { keys })
+            .map_err(Into::into),
         MetaCommand::StageSigningKey { tenant_id, key } => store
             .apply_stage_signing_key(&tenant_id, key)
             .await

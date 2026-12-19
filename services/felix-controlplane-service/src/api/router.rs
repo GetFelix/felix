@@ -322,6 +322,15 @@ pub fn build_router(state: AppState) -> Router {
                 .post(auth::signing_keys::stage_signing_key),
         )
         .route(
+            "/v1/encryption-keys",
+            axum::routing::get(auth::encryption_keys::all_encryption_keys),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/encryption-keys",
+            axum::routing::get(auth::encryption_keys::list_encryption_keys)
+                .post(auth::encryption_keys::add_encryption_key),
+        )
+        .route(
             "/v1/tenants/{tenant_id}/signing-keys/{kid}",
             axum::routing::delete(auth::signing_keys::retire_signing_key),
         )

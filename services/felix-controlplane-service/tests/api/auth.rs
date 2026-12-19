@@ -3,6 +3,7 @@
 mod admin;
 mod bootstrap;
 mod bootstrap_mtls;
+mod encryption_keys;
 mod exchange;
 mod jwks;
 mod lifecycle;

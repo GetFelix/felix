@@ -66,6 +66,7 @@ async fn setup() -> (App, Arc<MetadataStore>, TenantSigningKeys) {
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
     (build_router(state).into_service(), store, keys)
 }

@@ -1200,6 +1200,24 @@ pub(crate) async fn purge_expired_refresh_tokens(
     count_of(port, MetaCommand::PurgeExpiredRefreshTokens { before_secs }).await
 }
 
+pub(crate) async fn add_tenant_encryption_key(
+    port: &dyn Propose,
+    tenant_id: &str,
+    key: crate::model::TenantEncryptionKey,
+) -> StoreResult<crate::model::TenantEncryptionKeys> {
+    // Below level 64 the proposal is refused with the upgrade hint.
+    match port
+        .propose(MetaCommand::AddTenantEncryptionKey {
+            tenant_id: tenant_id.to_string(),
+            key,
+        })
+        .await?
+    {
+        MetaResponse::EncryptionKeys { keys } => Ok(keys),
+        _ => Err(unexpected_shape("encryption keys")),
+    }
+}
+
 pub(crate) async fn claim_jti(
     port: &dyn Propose,
     issuer: &str,

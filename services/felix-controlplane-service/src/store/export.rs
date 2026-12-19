@@ -93,6 +93,11 @@ pub struct ExportedState {
         skip_serializing_if = "crate::auth::jti::UsedJtiState::is_empty"
     )]
     pub(super) used_jtis: crate::auth::jti::UsedJtiState,
+    /// Each tenant's sealed encryption keys (level 64). Kept across a
+    /// restore or migration, or every keyring wrapped to them would stop
+    /// opening. Absent from older snapshots and left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) tenant_encryption_keys: Vec<(String, crate::model::TenantEncryptionKeys)>,
     /// Stream tombstones, ordered by name. Kept across a restore or
     /// migration, or a broker that missed a delete would keep the deleted
     /// stream's data. Absent from older snapshots and left out while empty,
@@ -261,6 +266,7 @@ pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedSta
 
     let mut idp_issuers = Vec::new();
     let mut tenant_signing_keys = Vec::new();
+    let mut tenant_encryption_keys = Vec::new();
     let mut rbac_policies = Vec::new();
     let mut rbac_groupings = Vec::new();
     let mut auth_bootstrapped = Vec::new();
@@ -271,6 +277,11 @@ pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedSta
         }
         match store.get_tenant_signing_keys(tenant_id).await {
             Ok(keys) => tenant_signing_keys.push((tenant_id.clone(), keys)),
+            Err(StoreError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+        match store.get_tenant_encryption_keys(tenant_id).await {
+            Ok(keys) => tenant_encryption_keys.push((tenant_id.clone(), keys)),
             Err(StoreError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
@@ -418,6 +429,7 @@ pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedSta
         // Dropping them would let a token used against the source store
         // exchange again within its lifetime.
         used_jtis: store.used_jtis().await?,
+        tenant_encryption_keys,
         stream_tombstones: store.stream_tombstones().await?,
         cache_tombstones: store.cache_tombstones().await?,
         deleted_stream_names: store.deleted_stream_names().await?,

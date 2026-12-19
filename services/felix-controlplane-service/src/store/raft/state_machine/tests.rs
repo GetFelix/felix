@@ -324,6 +324,16 @@ fn script() -> Vec<MetaCommand> {
         tenant_id: "t-b".to_string(),
         kid: "kid-9".to_string(),
     });
+    for (tenant_id, kid) in [("t-b", "ek-1"), ("t-c", "ek-1"), ("t-b", "ek-2")] {
+        commands.push(MetaCommand::AddTenantEncryptionKey {
+            tenant_id: tenant_id.to_string(),
+            key: crate::model::TenantEncryptionKey {
+                kid: kid.to_string(),
+                sealed: format!("sealed-{tenant_id}-{kid}"),
+                created_at_secs: 1_700_000_000,
+            },
+        });
+    }
     for id in ["rt-2", "rt-1"] {
         commands.push(MetaCommand::InsertRefreshToken {
             token: crate::auth::refresh_token::RefreshToken {

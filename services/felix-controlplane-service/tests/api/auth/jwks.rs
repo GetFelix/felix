@@ -71,6 +71,7 @@ async fn jwks_endpoint_returns_keys_for_tenant() {
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
     let app = build_router(state).into_service();
 
@@ -129,6 +130,7 @@ async fn jwks_endpoint_missing_tenant_returns_404() {
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
     let app = build_router(state).into_service();
 

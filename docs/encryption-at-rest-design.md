@@ -233,7 +233,8 @@ The backends, in the order they ship:
   readable by the broker's user only; Felix refuses to load it if group
   or other users can read it. `wrap`
   needs only the public half, so a member that never opens anything can be
-  given only that.
+  given only that, as a public key file of its own. The control plane is
+  such a member: it seals tenant keys and never opens one.
 - **OpenBao or Vault transit.** An `aes256-gcm96` key, called with the
   context as the transit context. The wrap inside the KMS is symmetric, so
   it is already quantum-safe. The data key crosses the network on the way in
@@ -259,6 +260,18 @@ the seal bind the public key's id and the cluster and tenant, so a sealed
 key moved to another tenant, or paired with another public half, does not
 open. A root rotation rewraps only the key-encryption key. The encoding is
 in `crates/server/felix-keys/src/tenant.rs`.
+
+A tenant has no key until `POST /v1/tenants/{t}/encryption-keys` makes one
+(metadata level 64), and a tenant with none is stored in the clear, so that
+call is what turns encryption on. The control plane generates the pair,
+seals it under the root's public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`)
+and stores the sealed form; each later call adds a version and makes it
+current, up to 16 versions per tenant (a 17th answers `409`; the check is in
+apply, so every replica refuses together). The cluster in the context is the
+metadata group's id, empty for the in-memory store: the id brokers already check at start
+(`controlplane_group`). Brokers read every tenant's sealed keys at once
+with `GET /v1/encryption-keys` (one tenant's with
+`GET /v1/tenants/{t}/encryption-keys`); both need `node.view`.
 
 ## Rotation and re-encryption
 

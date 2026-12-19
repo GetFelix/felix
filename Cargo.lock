@@ -1163,6 +1163,7 @@ dependencies = [
  "ed25519-dalek",
  "felix-authz",
  "felix-common",
+ "felix-keys",
  "felix-router",
  "felix-storage",
  "futures-util",

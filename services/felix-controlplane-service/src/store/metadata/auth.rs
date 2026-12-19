@@ -113,6 +113,35 @@ impl MetadataStore {
         writes::set_tenant_signing_keys(self.port(), tenant_id, keys).await
     }
 
+    /// The tenant's sealed encryption keys. `NotFound` when it has none.
+    pub async fn get_tenant_encryption_keys(
+        &self,
+        tenant_id: &str,
+    ) -> StoreResult<crate::model::TenantEncryptionKeys> {
+        self.applied()?.get_tenant_encryption_keys(tenant_id).await
+    }
+
+    /// Every tenant's sealed encryption keys, by tenant. A tenant with none
+    /// is absent.
+    pub async fn all_tenant_encryption_keys(
+        &self,
+    ) -> StoreResult<std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys>> {
+        Ok(self.applied()?.all_tenant_encryption_keys().await)
+    }
+
+    /// Add a version of the tenant's encryption key and make it current.
+    /// `key` is generated and sealed by the caller, so every member stores
+    /// the same bytes. `NotFound` when the tenant does not exist; `Conflict`
+    /// when the `kid` is already in use, or the group is below the level
+    /// that keeps encryption keys.
+    pub async fn add_tenant_encryption_key(
+        &self,
+        tenant_id: &str,
+        key: crate::model::TenantEncryptionKey,
+    ) -> StoreResult<crate::model::TenantEncryptionKeys> {
+        writes::add_tenant_encryption_key(self.port(), tenant_id, key).await
+    }
+
     /// Add `key` to the tenant's verification keys without signing with it.
     ///
     /// The first step of a rotation: the key is published in the JWKS so

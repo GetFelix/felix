@@ -339,6 +339,7 @@ async fn spawn_controlplane() -> Result<(SocketAddr, JoinHandle<()>)> {
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
 
     let app = build_router(state.clone()).merge(build_bootstrap_router(state));

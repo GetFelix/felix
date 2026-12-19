@@ -90,6 +90,7 @@ impl ControlPlane {
             move_policy: Default::default(),
             new_cluster: Default::default(),
             audit: Default::default(),
+            encryption_root: None,
         };
 
         let refuse = Arc::new(AtomicBool::new(false));

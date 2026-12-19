@@ -47,6 +47,7 @@ fn bootstrap_state(enabled: bool, tokens: Vec<String>) -> (Arc<MetadataStore>, A
         move_policy: Default::default(),
         new_cluster: Default::default(),
         audit: Default::default(),
+        encryption_root: None,
     };
     (store, state)
 }

@@ -7,7 +7,11 @@
 //! file's permissions are.
 //!
 //! A custody made from the public half alone can wrap but not open, for a
-//! member that writes keys it never reads.
+//! member that writes keys it never reads. The public half has a file of its
+//! own: `FLKP`, version `u16` 1, suite `u16` 1, the ML-KEM-1024
+//! encapsulation key (1568 bytes), the uncompressed P-384 point (97 bytes),
+//! then a CRC-32, the same way. It holds nothing secret, so it is not held
+//! to the key file's permissions.
 
 use std::path::Path;
 
@@ -23,6 +27,11 @@ const VERSION: u16 = 1;
 const SUITE: u16 = 1;
 const HEADER_LEN: usize = 8;
 const FILE_LEN: usize = HEADER_LEN + MLKEM_DECAPSULATION_KEY_LEN + P384_PRIVATE_KEY_LEN + 4;
+const PUBLIC_MAGIC: [u8; 4] = *b"FLKP";
+/// The ML-KEM-1024 encapsulation key and the uncompressed P-384 point.
+const MLKEM_ENCAPSULATION_KEY_LEN: usize = 1568;
+const P384_PUBLIC_KEY_LEN: usize = 97;
+const PUBLIC_FILE_LEN: usize = HEADER_LEN + MLKEM_ENCAPSULATION_KEY_LEN + P384_PUBLIC_KEY_LEN + 4;
 
 /// A root key held in a local file.
 #[derive(Debug)]
@@ -140,6 +149,71 @@ impl LocalCustody {
     /// The public half, which can be given to members that only wrap.
     pub fn public_key(&self) -> &HybridPublicKey {
         &self.public
+    }
+
+    /// Read a public key file into a custody that wraps but cannot open.
+    pub fn load_public(path: &Path) -> Result<Self, KeyError> {
+        let bytes = std::fs::read(path).map_err(|source| KeyError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::from_public_file_bytes(&bytes)
+    }
+
+    /// Write the public half's file to `path`, which must not exist.
+    pub fn save_public(&self, path: &Path) -> Result<(), KeyError> {
+        use std::io::Write;
+        let io = |source| KeyError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(io)?;
+        file.write_all(&self.public_file_bytes()).map_err(io)?;
+        file.sync_all().map_err(io)
+    }
+
+    /// Decode a public key file's bytes into a wrap-only custody.
+    pub fn from_public_file_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
+        let malformed = |reason| KeyError::Malformed {
+            what: "root public key file",
+            reason,
+        };
+        if bytes.len() != PUBLIC_FILE_LEN {
+            return Err(malformed("wrong length"));
+        }
+        if bytes[0..4] != PUBLIC_MAGIC {
+            return Err(malformed("bad magic"));
+        }
+        if u16::from_be_bytes([bytes[4], bytes[5]]) != VERSION {
+            return Err(malformed("unknown version"));
+        }
+        let suite = u16::from_be_bytes([bytes[6], bytes[7]]);
+        if suite != SUITE {
+            return Err(KeyError::UnknownSuite(suite));
+        }
+        let (body, crc) = bytes.split_at(PUBLIC_FILE_LEN - 4);
+        if crc32fast::hash(body).to_be_bytes() != crc {
+            return Err(malformed("checksum mismatch"));
+        }
+        let (mlkem, ecdh) = body[HEADER_LEN..].split_at(MLKEM_ENCAPSULATION_KEY_LEN);
+        Ok(Self::wrap_only(HybridPublicKey::from_bytes(mlkem, ecdh)?))
+    }
+
+    /// The public half's file bytes.
+    pub fn public_file_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PUBLIC_FILE_LEN);
+        out.extend_from_slice(&PUBLIC_MAGIC);
+        out.extend_from_slice(&VERSION.to_be_bytes());
+        out.extend_from_slice(&SUITE.to_be_bytes());
+        out.extend_from_slice(self.public.mlkem_bytes());
+        out.extend_from_slice(self.public.ecdh_bytes());
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
     }
 }
 
