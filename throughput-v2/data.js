@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797644471846,
+  "lastUpdate": 1797646641859,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87776,6 +87776,58 @@ window.BENCHMARK_DATA = {
             "range": "77020.81",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 857236.74\nmean: 823742.93\nstdev: 77020.81\ncv: 9.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7ac681ab1391c9a66a37d66e47b4a3fbb15ff804",
+          "message": "keys: hold the encryption root key in OpenBao or Vault transit (#3952)\n\n* keys: hold the encryption root key in OpenBao or Vault transit\n\nTransitCustody (felix-keys, feature `transit`) wraps and opens keys with an\naes256-gcm96 transit key created with derived=true, passing the wrap\ncontext as the transit context so a key wrapped for one tenant does not\nopen for another. The wrapped form is FLTW, version 1, then the transit\nciphertext, so a file wrap and a transit wrap are never confused.\n\nThe connection to the KMS offers only hybrid post-quantum key exchange,\nsince data keys cross it; FELIX_ENCRYPTION_TRANSIT_ALLOW_CLASSICAL_TLS\nopts out. Plain http is accepted only on loopback. The token is read from\na file on every call so an agent can renew it.\n\nThe blocking HTTP client runs a runtime of its own that may not be made\nor dropped on an async thread, so it lives on a thread the custody owns,\nand callers on a runtime (tenant key loading in the broker, sealing in the\ncontrol plane) now make the calls on a blocking thread.\n\nBrokers and the control plane take FELIX_ENCRYPTION_TRANSIT_ADDR, _KEY,\n_MOUNT, _TOKEN_FILE, _CA_FILE and _ALLOW_CLASSICAL_TLS in place of the\nroot key file; setting both is refused. KeyError gains a Custody variant\nfor the backend's own refusals.\n\nSpec-Unaffected: key custody and configuration only; no modelled state changes.\n\n* keys: transit custody follows no redirects, reads the KMS's refusal by status, wipes key buffers\n\nThe client takes no proxy and no redirect, so a 3xx cannot carry the token\nor a data key to another host. A failed decrypt reads as a refused\nciphertext only for a 400 that says so; a missing transit key is a custody\nerror. The request body and the decrypt response are built and parsed in\nwiped buffers; the copies reqwest holds while sending and reading are not.\n\nSpec-Unaffected: key custody client, no protocol or TLA state change\n\n* Merge peer/hybrid-kx into keys/openbao-transit\n\nSpec-Unaffected: merge of reviewed fixes\n\n* docs: point the FsyncMode citation at its line again\n\nconfig.rs grew above the enum, so the replication-engine citation\npointed at the wrong line and the doc evidence check failed.\n\nSpec-Unaffected: docs citation only",
+          "timestamp": "2026-12-19T02:10:23Z",
+          "tree_id": "d26d95455e49389e13f792231fad95375a64823d",
+          "url": "https://github.com/GetFelix/felix/commit/7ac681ab1391c9a66a37d66e47b4a3fbb15ff804"
+        },
+        "date": 1797646641191,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 536987.07,
+            "range": "24114.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 536987.07\nmean: 546271.30\nstdev: 24114.52\ncv: 4.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 536987.07,
+            "range": "24114.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 536987.07\nmean: 546271.30\nstdev: 24114.52\ncv: 4.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129359.05,
+            "range": "436.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129359.05\nmean: 129245.90\nstdev: 436.56\ncv: 0.34%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1293590.54,
+            "range": "4365.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1293590.54\nmean: 1292458.94\nstdev: 4365.62\ncv: 0.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
