@@ -7,7 +7,10 @@
   and `rotate`, which reseals every tenant key under the new root through
   `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65), while
   `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES` lets brokers open keys under
-  either root.
+  either root. `rotate --check` confirms no version is left under the old
+  root before it is destroyed. Brokers move their kept copy of a deleted
+  tenant's keys to the new root themselves, and one they can no longer open
+  is logged and left out instead of refusing the start.
   `felix-broker reencrypt` seals a stopped broker's shards again under a
   fresh data key and drops the older ones, for a data key believed exposed.
   `felix_storage_plaintext_segments` counts segments written in the clear

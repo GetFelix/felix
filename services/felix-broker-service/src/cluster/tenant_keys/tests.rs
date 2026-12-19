@@ -94,7 +94,7 @@ fn a_rotation_adds_a_current_key_and_keeps_the_old_one() {
 }
 
 #[test]
-fn a_rotation_rewraps_open_keyrings_after_it_is_applied_and_reports_none_left_behind() {
+fn a_rewrap_pass_after_a_rotation_rewraps_open_keyrings_and_reports_none_left_behind() {
     use felix_storage::encryption::KeyringSource;
     let root = LocalCustody::generate().unwrap();
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
@@ -114,18 +114,14 @@ fn a_rotation_rewraps_open_keyrings_after_it_is_applied_and_reports_none_left_be
     assert_eq!(keys.wrapped_to(), Some(first_id));
     let data_keys = keys.current().key_ids().collect::<Vec<_>>();
 
-    let hook = Arc::clone(&source);
-    let report = Arc::clone(&status);
-    store.after_apply(move || {
-        hook.rewrap_open_shards();
-        report.keyrings_on_older_keys(hook.wrapped_to_older_keys().values().sum());
-    });
+    store.rewrap(Arc::clone(&source));
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         store
             .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
             .unwrap();
+        store.rewrap_open_shards();
     });
     assert_eq!(
         keys.wrapped_to(),
@@ -440,11 +436,77 @@ async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
         shutdown.clone(),
     ));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while store.current("t1").unwrap().public_key().id() != second_id {
+    // The copy is written just after the keys are taken.
+    while store.current("t1").unwrap().public_key().id() != second_id
+        || read(dir.path()).unwrap().as_ref() != Some(&rotated)
+    {
         assert!(tokio::time::Instant::now() < deadline, "rotation not taken");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(read(dir.path()).unwrap(), Some(rotated));
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(1), follower)
+        .await
+        .expect("stops on shutdown")
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rewrap_that_failed_is_retried_after_an_unchanged_refresh() {
+    use felix_storage::encryption::KeyringSource;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&first], &first),
+    )]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let status = store.status_handle();
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    let shard = dir.path().join("shard");
+    let keys = shards.open(&shard, "t1").unwrap().unwrap();
+    assert_eq!(keys.wrapped_to(), Some(first_id));
+
+    // The keyring cannot be stored while its directory is read-only, so the
+    // rewrap after the rotation fails.
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    let shutdown = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_millis(10),
+        shutdown.clone(),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while status.report().keyrings_on_older_keys != 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rewrap did not fail"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(keys.wrapped_to(), Some(first_id));
+
+    // Every refresh from here on answers the same keys.
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while status.report().keyrings_on_older_keys != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the failed rewrap was not tried again"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(keys.wrapped_to(), Some(second_id));
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(1), follower)
         .await
@@ -601,14 +663,17 @@ async fn a_tenant_made_after_the_start_gets_no_plaintext_shard_while_it_is_unkno
             }
         }
     }
-    assert!(
-        read(dir.path())
-            .unwrap()
-            .unwrap()
-            .tenants
-            .contains_key("keyed"),
-        "the new key is kept in the copy"
-    );
+    // The copy is written just after the keys are taken.
+    while !read(dir.path())
+        .unwrap()
+        .is_some_and(|copy| copy.tenants.contains_key("keyed"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the new key is kept in the copy"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     shutdown.cancel();
     follower.await.unwrap();
 }
@@ -836,4 +901,202 @@ fn a_none_in_flight_while_a_tenant_appears_is_discarded() {
     status.tenant_added("t1");
     store.mark_plaintext("t1", asked_at);
     assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+}
+
+fn store_under(root: Arc<dyn KeyCustody>) -> Arc<TenantKeyStore> {
+    let store = TenantKeyStore::new(root, CLUSTER);
+    store.seal_when(|| true);
+    Arc::new(store)
+}
+
+/// `key` rewrapped from `from` to `to`, as `encryption-root rotate` puts it.
+fn rewrapped(key: &Sealed, from: &LocalCustody, to: &LocalCustody, tenant: &str) -> Sealed {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&key.sealed)
+        .unwrap();
+    let moved = SealedTenantKey::decode(&bytes)
+        .unwrap()
+        .rewrap(from, to, &SealedTenantKey::context(CLUSTER, tenant))
+        .unwrap();
+    Sealed {
+        kid: key.kid.clone(),
+        sealed: base64::engine::general_purpose::STANDARD.encode(moved.encode()),
+    }
+}
+
+fn root_of(key: &Sealed) -> KeyId {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&key.sealed)
+        .unwrap();
+    SealedTenantKey::decode(&bytes).unwrap().root()
+}
+
+/// The documented root rotation with a deleted tenant: the control plane
+/// stops listing t2, so `rotate` never moves it, but the broker's copy keeps
+/// it. A start under both roots moves the copy's entry, so the start after
+/// the old root is gone still opens it.
+#[tokio::test]
+async fn a_root_rotation_moves_a_deleted_tenants_kept_key_so_the_last_restart_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (k1, id1) = sealed(&old, CLUSTER, "t1");
+    let (k2, id2) = sealed(&old, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&k2], &k2)),
+    ]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    load(
+        &store_under(old.clone()),
+        &source(base_url.clone(), dir.path()),
+    )
+    .await
+    .unwrap();
+
+    // t2 is deleted; brokers restart holding both roots (step 2).
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&k1], &k1))]));
+    let both: Arc<dyn KeyCustody> = Arc::new(felix_keys::RootSet::new(
+        new.clone(),
+        vec![old.clone() as Arc<dyn KeyCustody>],
+    ));
+    load(&store_under(both), &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        root_of(&copy.tenants["t2"].keys[0]),
+        new.root_id(),
+        "the dropped tenant's entry is moved to the new root"
+    );
+
+    // `rotate` moves t1 (step 4); brokers restart without the old root (step 5).
+    let moved = rewrapped(&k1, &old, &new, "t1");
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&moved], &moved))]));
+    let store = store_under(new.clone());
+    load(&store, &source(base_url, dir.path())).await.unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id1);
+    match store.status("t2") {
+        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), id2),
+        _ => panic!("the deleted tenant's key must still open"),
+    }
+}
+
+/// A deleted tenant's kept key under a root no longer held does not refuse
+/// the start, and its shards stay refused; a listed one still refuses it.
+#[tokio::test]
+async fn a_dropped_tenants_key_under_a_removed_root_is_left_out_but_a_listed_one_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let new_id = new.root_id();
+    let (k1, id1) = sealed(&old, CLUSTER, "t1");
+    let (k2, _) = sealed(&old, CLUSTER, "t2");
+    // The copy from before the rotation: t2 never moved.
+    let before = snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&k2], &k2)),
+    ]);
+    write(dir.path(), &before).unwrap();
+    let moved = rewrapped(&k1, &old, &new, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&moved], &moved),
+    )]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let new: Arc<dyn KeyCustody> = Arc::new(new);
+    let store = store_under(Arc::clone(&new));
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id1);
+    assert!(
+        matches!(store.status("t2"), TenantStatus::Unknown),
+        "never plaintext"
+    );
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        copy.tenants["t2"], before.tenants["t2"],
+        "the entry is kept"
+    );
+    assert_eq!(root_of(&copy.tenants["t1"].keys[0]), new_id);
+
+    // The same start while the control plane still lists t2 under the old root.
+    let dir = tempfile::tempdir().unwrap();
+    *body.write() = answer(&before);
+    let err = load(&store_under(new), &source(base_url, dir.path()))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("do not open"), "{err:#}");
+}
+
+/// With the control plane down, which tenants it lists is unknown, so every
+/// kept key must open, and the error says how to start.
+#[tokio::test]
+async fn a_start_without_the_control_plane_refuses_a_copy_under_a_removed_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&old, CLUSTER, "t1");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&key], &key))])).unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let store = store(LocalCustody::generate().unwrap());
+    let err = load(&store, &source(base_url, dir.path()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES"),
+        "{err:#}"
+    );
+}
+
+/// A running broker that holds both roots moves a tenant the control plane
+/// stops listing to the new root at its next refresh, though nothing else
+/// in the answer changed.
+#[tokio::test]
+async fn a_refresh_under_both_roots_moves_a_newly_dropped_tenants_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (k1, _) = sealed(&old, CLUSTER, "t1");
+    let (k2, id2) = sealed(&old, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&k2], &k2)),
+    ]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let both: Arc<dyn KeyCustody> = Arc::new(felix_keys::RootSet::new(
+        new.clone(),
+        vec![old.clone() as Arc<dyn KeyCustody>],
+    ));
+    let store = store_under(both);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&k1], &k1))]));
+    let mut last = read(dir.path()).unwrap();
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert_eq!(root_of(&copy.tenants["t2"].keys[0]), new.root_id());
+    assert_eq!(root_of(&copy.tenants["t1"].keys[0]), old.root_id());
+    // The moved entry opens under the new root alone.
+    let opened = store_under(new.clone());
+    let only_t2 = snapshot(vec![("t2", copy.tenants["t2"].clone())]);
+    opened.apply(&only_t2).unwrap();
+    assert_eq!(opened.current("t2").unwrap().public_key().id(), id2);
+}
+
+#[test]
+fn a_dropped_tenant_left_out_is_reported_once() {
+    let store = store(LocalCustody::generate().unwrap());
+    let (key, _) = sealed(&LocalCustody::generate().unwrap(), CLUSTER, "t2");
+    let gone = snapshot(vec![("t2", tenant(&[&key], &key))]);
+    let dropped = vec!["t2".to_string()];
+    store.apply_dropped(&gone, &dropped).unwrap();
+    store.apply_dropped(&gone, &dropped).unwrap();
+    assert!(!store.first_unopened("t2"), "already counted");
+    assert!(store.first_unopened("t3"));
 }

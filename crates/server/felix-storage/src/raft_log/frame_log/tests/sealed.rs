@@ -292,7 +292,11 @@ fn segments_rolled_after_a_rotation_take_the_new_key() {
     let dir = new_dir();
     let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
     let mut log = open_sealed(dir.path(), &keys).expect("open");
-    append(&mut log, &history(1, 20)).expect("append");
+    for entry in history(1, 20) {
+        append(&mut log, &[entry]).expect("append");
+        // A roll only starts a rotation; let it land before the next.
+        keys.settle();
+    }
     let rolled = segment_files(dir.path()).len();
     assert!(rolled > 2, "the log rolled");
     let held = keys.current().key_ids().count();
@@ -314,6 +318,7 @@ fn segments_rolled_after_a_rotation_take_the_new_key() {
     // A purge that removes the last segments under the oldest keys drops
     // those keys, and what is left still reads, before and after a reopen.
     log.purge_through(Index::new(12)).expect("purge");
+    keys.settle();
     let left = segment_files(dir.path()).len();
     assert!(left < rolled, "the purge removed segments");
     let after = keys.current().key_ids().count();
@@ -321,7 +326,9 @@ fn segments_rolled_after_a_rotation_take_the_new_key() {
         after < held,
         "the purged segments' keys went: {after} of {held}"
     );
-    assert!(after <= left, "{after} keys for {left} segments");
+    // One more than the segments: the last roll started a rotation whose
+    // key no segment uses yet.
+    assert!(after <= left + 1, "{after} keys for {left} segments");
     assert_eq!(entries(&log, 13, 21), history(13, 20));
     drop(log);
     drop(keys);
@@ -372,11 +379,18 @@ fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
     drop(log);
     drop(keys);
 
+    // A receive a crash cut short: never read, and removed when the log opens.
+    let whole = std::fs::read(dir.path().join(crate::raft_log::snapshot::FILE_NAME)).expect("read");
+    let receive = dir.path().join(crate::raft_log::snapshot::RECEIVE_NAME);
+    std::fs::write(&receive, &whole[..100]).expect("a cut receive");
+
     let keys = source
         .open(dir.path(), "t")
         .expect("reopen")
         .expect("sealed");
     let done = crate::encryption::reencrypt_shard(dir.path(), &keys).expect("reencrypt");
+    assert_eq!(done.removed, 1, "{done:?}");
+    assert!(!receive.exists());
     assert_eq!(done.dropped, before, "{done:?}");
     assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![done.key]);
     assert_eq!(

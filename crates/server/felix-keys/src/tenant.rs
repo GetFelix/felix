@@ -151,6 +151,14 @@ impl SealedTenantKey {
         &self.public
     }
 
+    /// Whether `other` is this key pair with the same sealed private half,
+    /// whatever root wraps it: what [`SealedTenantKey::rewrap`] keeps. Lets
+    /// something without the root check that a reseal did not swap the
+    /// private half.
+    pub fn same_sealed_pair(&self, other: &Self) -> bool {
+        self.public.id() == other.public.id() && self.sealed == other.sealed
+    }
+
     /// The encoded form the module docs describe.
     pub fn encode(&self) -> Vec<u8> {
         let parts: [&[u8]; 4] = [

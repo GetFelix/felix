@@ -21,11 +21,22 @@
 //! would write in the clear. Such a tenant keeps its keys and stays
 //! encrypting, the copy in the data directory keeps its entry, and the
 //! broker warns. Older keys stay held too, because a shard's keyring names
-//! the key it was wrapped to. After each refresh the broker rewraps every
-//! open shard's keyring to its tenant's current key, and a shard opened later
-//! is rewrapped as it opens; [`Status`] counts the open keyrings still on an
-//! older key, which the older key must outlive. (The broker is not told when
-//! a tenant is deleted, so nothing drops a tenant's keys.)
+//! the key it was wrapped to. After each refresh pass the broker rewraps
+//! every open shard's keyring still on an older key, and a shard opened later
+//! is rewrapped as it opens. [`Status`] counts the open keyrings still on an
+//! older key. Closed shards and kept, staged or offloaded copies are not
+//! counted, so the count is not a signal that an older key can be dropped.
+//! (The broker is not told when a tenant is deleted, so nothing drops a
+//! tenant's keys.)
+//!
+//! A root rotation reseals only what the control plane lists, so this
+//! broker moves its own copy of a tenant no longer listed: once such a key
+//! is open, its entry is rewrapped under the current root, which it can be
+//! while the earlier root is still held. One that is under a root this
+//! broker no longer holds is logged and left out at start, and its shards
+//! stay refused, rather than refusing the start: the control plane no
+//! longer vouches for it. A key the control plane does list still refuses
+//! the start when it does not open.
 //!
 //! A tenant is plaintext only when the control plane has said it has no key.
 //! One the broker has not heard of answers [`TenantStatus::Unknown`], so the
@@ -49,7 +60,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
-use felix_storage::encryption::{TenantKeys, TenantStatus};
+use felix_storage::encryption::{KeyringSource, TenantKeys, TenantStatus};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -66,6 +77,10 @@ const REFRESH_ERRORS_TOTAL: &str = "felix_tenant_keys_refresh_errors_total";
 
 /// Held tenants an answer from the control plane left out.
 const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total";
+
+/// Keys of tenants the control plane no longer lists that did not open, so
+/// were left out: after a root rotation, a key under a root no longer held.
+const DROPPED_UNOPENED_TOTAL: &str = "felix_tenant_keys_dropped_unopened_total";
 
 /// Tenants a shard open was refused for while their status was unknown.
 const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
@@ -130,7 +145,8 @@ pub(crate) struct Status {
     /// Those already logged since the control plane last became unreachable.
     warned: Mutex<HashSet<String>>,
     unreachable: AtomicBool,
-    /// Open keyrings wrapped to an older tenant key, after the last rewrap.
+    /// Open keyrings wrapped to an older tenant key, after the last rewrap
+    /// pass.
     on_older_keys: std::sync::atomic::AtomicUsize,
 }
 
@@ -141,7 +157,8 @@ pub(crate) struct StatusReport {
     pub(crate) control_plane_reachable: bool,
     /// Open shards whose keyrings are still wrapped to a tenant key older
     /// than their tenant's current one. Zero once a tenant key rotation has
-    /// reached every open shard here.
+    /// reached every open shard here; closed shards and copies are not
+    /// counted.
     pub(crate) keyrings_on_older_keys: usize,
 }
 
@@ -251,9 +268,13 @@ pub(crate) struct TenantKeyStore {
     /// happened since the ask: see [`Self::mark_plaintext`].
     forgotten: std::sync::atomic::AtomicU64,
     status: Arc<Status>,
+    /// Dropped tenants already reported as left out.
+    unopened: Mutex<HashSet<String>>,
     wake: Notify,
-    /// Run after every refresh that was applied: the rewrap of open keyrings.
-    after_apply: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// The open shards' keyrings, rewrapped after each refresh pass.
+    shards: OnceLock<Arc<KeyringSource>>,
+    /// Wakes [`rewraps`]: a refresh pass ran or an open could not rewrap.
+    rewrap_wanted: Notify,
 }
 
 impl TenantKeyStore {
@@ -280,8 +301,10 @@ impl TenantKeyStore {
             listed: RwLock::new(HashSet::new()),
             forgotten: std::sync::atomic::AtomicU64::new(0),
             status,
+            unopened: Mutex::new(HashSet::new()),
             wake: Notify::new(),
-            after_apply: OnceLock::new(),
+            shards: OnceLock::new(),
+            rewrap_wanted: Notify::new(),
         }
     }
 
@@ -290,10 +313,28 @@ impl TenantKeyStore {
         &self.cluster
     }
 
-    /// Run `then` after every refresh is applied, such as the rewrap of open
-    /// keyrings to a tenant's new key. Set once; a later call is ignored.
-    pub(crate) fn after_apply(&self, then: impl Fn() + Send + Sync + 'static) {
-        let _ = self.after_apply.set(Box::new(then));
+    /// Rewrap the open shards of `shards` to their tenants' current keys
+    /// after each refresh pass, and count those left on an older key. Set
+    /// once; a later call is ignored.
+    pub(crate) fn rewrap(&self, shards: Arc<KeyringSource>) {
+        let _ = self.shards.set(shards);
+    }
+
+    /// Rewrap every open keyring wrapped to an older tenant key, and count
+    /// those still on one. Costs no I/O when none is.
+    pub(crate) fn rewrap_open_shards(&self) {
+        let Some(shards) = self.shards.get() else {
+            return;
+        };
+        let done = shards.rewrap_open_shards();
+        if done.rewrapped > 0 {
+            tracing::info!(
+                keyrings = done.rewrapped,
+                "rewrapped shard keyrings to their tenants' current keys"
+            );
+        }
+        let older: usize = shards.wrapped_to_older_keys().values().sum();
+        self.status.keyrings_on_older_keys(older);
     }
 
     /// Make new keyrings only while `may` answers true. Set once; a later
@@ -361,13 +402,28 @@ impl TenantKeyStore {
         Arc::clone(&self.status)
     }
 
+    /// [`Self::apply_dropped`] with no tenant dropped, so every key that
+    /// does not open is an error. An offline tool takes its copy this way.
+    pub(crate) fn apply(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
+        self.apply_dropped(snapshot, &[])
+    }
+
     /// Take `snapshot` as what the control plane says now.
     ///
     /// Each tenant is taken whole or not at all: when one of its keys does
     /// not open, that tenant keeps what it had and the error is returned
     /// with the others. A tenant the snapshot does not list is left as it
     /// is: see the module comment.
-    pub(crate) fn apply(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
+    ///
+    /// `dropped` names the tenants in `snapshot` the control plane no longer
+    /// lists. A key of theirs that does not open is logged, not returned:
+    /// after a root rotation it may be under a root no longer held. The
+    /// tenant stays unknown, so its shards are refused.
+    fn apply_dropped(
+        &self,
+        snapshot: &Snapshot,
+        dropped: &[String],
+    ) -> Result<(), Vec<anyhow::Error>> {
         let mut errors = Vec::new();
         let mut opened = HashMap::new();
         {
@@ -376,6 +432,20 @@ impl TenantKeyStore {
                 match self.open_tenant(tenant, sealed, held.get(tenant)) {
                     Ok(next) => {
                         opened.insert(tenant.clone(), next);
+                    }
+                    Err(err) if dropped.contains(tenant) => {
+                        if self.first_unopened(tenant) {
+                            metrics::counter!(DROPPED_UNOPENED_TOTAL).increment(1);
+                            tracing::error!(
+                                tenant,
+                                error = format!("{err:#}"),
+                                "a tenant the control plane no longer lists has a key that does \
+                                 not open under the root keys held; leaving it out, and its \
+                                 shards will not open"
+                            );
+                        } else {
+                            tracing::debug!(tenant, error = format!("{err:#}"), "still left out");
+                        }
                     }
                     Err(err) => errors.push(err),
                 }
@@ -406,14 +476,69 @@ impl TenantKeyStore {
         drop(held);
         drop(plaintext);
         drop(unresolved);
-        if let Some(then) = self.after_apply.get() {
-            then();
-        }
+        self.rewrap_wanted.notify_one();
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+
+    /// Whether `tenant` is reported as a dropped tenant left out for the
+    /// first time in this process: it is counted and logged once.
+    fn first_unopened(&self, tenant: &str) -> bool {
+        self.unopened.lock().insert(tenant.to_owned())
+    }
+
+    /// Rewrap each held key of the `dropped` tenants in `snapshot` that is not
+    /// under the current root, so the copy outlives the earlier root. Only a
+    /// key that opened here is touched, and a rewrap keeps the sealed private
+    /// half, so the entry opens exactly when the one it replaces did. Returns
+    /// how many moved.
+    fn rewrap_dropped(&self, snapshot: &mut Snapshot, dropped: &[String]) -> usize {
+        let held = self.held.read();
+        let current = self.root.root_id();
+        let mut moved = 0;
+        for tenant in dropped {
+            let (Some(entry), Some(opened)) = (snapshot.tenants.get_mut(tenant), held.get(tenant))
+            else {
+                continue;
+            };
+            let context = SealedTenantKey::context(&self.cluster, tenant);
+            for key in &mut entry.keys {
+                let Some(sealed) = base64::engine::general_purpose::STANDARD
+                    .decode(&key.sealed)
+                    .ok()
+                    .and_then(|bytes| SealedTenantKey::decode(&bytes).ok())
+                else {
+                    continue;
+                };
+                if sealed.root() == current || !opened.keys.contains_key(&sealed.id()) {
+                    continue;
+                }
+                match sealed.rewrap(self.root.as_ref(), self.root.as_ref(), &context) {
+                    Ok(rewrapped) => {
+                        key.sealed =
+                            base64::engine::general_purpose::STANDARD.encode(rewrapped.encode());
+                        moved += 1;
+                        tracing::info!(
+                            tenant,
+                            kid = key.kid,
+                            "moved a key of a tenant the control plane no longer lists to the \
+                             current root key"
+                        );
+                    }
+                    Err(err) => tracing::warn!(
+                        tenant,
+                        kid = key.kid,
+                        error = %err,
+                        "cannot move a key of a tenant the control plane no longer lists to \
+                         the current root key"
+                    ),
+                }
+            }
+        }
+        moved
     }
 
     /// `tenant`'s keys after `sealed`: what `before` held, plus every key not
@@ -499,6 +624,10 @@ impl TenantKeys for TenantKeyStore {
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
         self.held.read().get(tenant)?.keys.get(&id).cloned()
+    }
+
+    fn rewrap_failed(&self, _tenant: &str) {
+        self.rewrap_wanted.notify_one();
     }
 }
 
@@ -599,22 +728,22 @@ const FIRST_FETCH_RETRY: Duration = Duration::from_secs(1);
 pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result<()> {
     let copy = read(&source.root)?;
     let deadline = Instant::now() + FIRST_FETCH_BUDGET;
-    let snapshot = loop {
+    let (snapshot, dropped, reached) = loop {
         match fetch(&source.client, &source.base_url, source.credential.as_ref()).await {
             Ok(fresh) => {
                 store.status.reached(true);
-                let snapshot = match &copy {
+                let (snapshot, dropped) = match &copy {
                     Some(copy) => {
                         let (merged, dropped) = keep_dropped(copy, &fresh);
                         warn_dropped(&dropped);
-                        merged
+                        (merged, dropped)
                     }
-                    None => fresh,
+                    None => (fresh, Vec::new()),
                 };
                 if copy.as_ref() != Some(&snapshot) {
                     write(&source.root, &snapshot)?;
                 }
-                break snapshot;
+                break (snapshot, dropped, true);
             }
             Err(err) => match &copy {
                 Some(copy) => {
@@ -624,7 +753,9 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
                         "cannot read tenant encryption keys from the control plane; \
                          using the copy in the data directory"
                     );
-                    break copy.clone();
+                    // Which tenants it still lists is unknown, so every key
+                    // must open.
+                    break (copy.clone(), Vec::new(), false);
                 }
                 None if Instant::now() >= deadline => {
                     return Err(err).context(
@@ -636,10 +767,25 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
             },
         }
     };
-    apply(store, snapshot).await?.map_err(|errors| {
+    let applied = apply(store, snapshot.clone(), dropped.clone()).await?;
+    applied.map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
-        anyhow::anyhow!("tenant encryption keys do not open: {}", lines.join("; "))
-    })
+        let hint = if reached {
+            ""
+        } else {
+            " (the control plane did not answer: after a root rotation, start with it \
+             reachable or with the earlier root in FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES)"
+        };
+        anyhow::anyhow!(
+            "tenant encryption keys do not open{hint}: {}",
+            lines.join("; ")
+        )
+    })?;
+    let (rewrapped, moved) = rewrap_dropped(store, snapshot, dropped).await?;
+    if moved > 0 {
+        write(&source.root, &rewrapped)?;
+    }
+    Ok(())
 }
 
 /// [`TenantKeyStore::apply`] on a blocking thread: opening a key may ask a
@@ -647,11 +793,31 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
 async fn apply(
     store: &Arc<TenantKeyStore>,
     snapshot: Snapshot,
+    dropped: Vec<String>,
 ) -> Result<Result<(), Vec<anyhow::Error>>> {
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.apply(&snapshot))
+    tokio::task::spawn_blocking(move || store.apply_dropped(&snapshot, &dropped))
         .await
         .context("open tenant encryption keys")
+}
+
+/// [`TenantKeyStore::rewrap_dropped`] on a blocking thread, for the same
+/// reason. Returns `snapshot` with the moved entries, and how many moved.
+async fn rewrap_dropped(
+    store: &Arc<TenantKeyStore>,
+    mut snapshot: Snapshot,
+    dropped: Vec<String>,
+) -> Result<(Snapshot, usize)> {
+    if dropped.is_empty() {
+        return Ok((snapshot, 0));
+    }
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        let moved = store.rewrap_dropped(&mut snapshot, &dropped);
+        (snapshot, moved)
+    })
+    .await
+    .context("move tenant encryption keys to the current root")
 }
 
 /// Ask the control plane every `interval` until `shutdown`, taking and
@@ -668,6 +834,7 @@ pub(crate) async fn follow(
     let mut last_dropped: Vec<String> = Vec::new();
     let mut retry_at = Backoff::default();
     let mut last_refresh: Option<Instant> = None;
+    tokio::spawn(rewraps(Arc::clone(&store), shutdown.clone()));
     loop {
         let woken = tokio::select! {
             () = shutdown.cancelled() => return,
@@ -685,6 +852,9 @@ pub(crate) async fn follow(
         // resolve must not stop the others' rotations being taken.
         last_refresh = Some(Instant::now());
         let refreshed = refresh(&store, &source, &mut last, &mut last_dropped).await;
+        // Every pass, changed or not: a rewrap that failed is tried again and
+        // the count of keyrings on older keys follows shards that closed.
+        store.rewrap_wanted.notify_one();
         let result = match (resolved, refreshed) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
@@ -711,6 +881,23 @@ pub(crate) async fn follow(
                     tracing::debug!(error = format!("{err:#}"), "tenant key refresh failed");
                 }
             }
+        }
+    }
+}
+
+/// Rewrap open keyrings each time it is asked, until `shutdown`, on a
+/// blocking thread of its own: each rewrap syncs a file, and the refresher
+/// must not wait on them before it resolves the next tenant. Asks that come
+/// while one runs make one more pass.
+async fn rewraps(store: Arc<TenantKeyStore>, shutdown: CancellationToken) {
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = store.rewrap_wanted.notified() => {}
+        }
+        let store = Arc::clone(&store);
+        if let Err(err) = tokio::task::spawn_blocking(move || store.rewrap_open_shards()).await {
+            tracing::warn!(error = %err, "keyring rewrap pass failed");
         }
     }
 }
@@ -750,7 +937,7 @@ async fn resolve_unresolved(
                 let fresh = Snapshot {
                     tenants: BTreeMap::from([(tenant.clone(), keys)]),
                 };
-                match apply(store, fresh.clone()).await {
+                match apply(store, fresh.clone(), Vec::new()).await {
                     Ok(Ok(())) => {}
                     Ok(Err(errors)) => {
                         failed.extend(errors);
@@ -819,21 +1006,24 @@ async fn refresh(
     last_dropped: &mut Vec<String>,
 ) -> Result<()> {
     let fresh = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
-    let snapshot = match last.as_ref() {
+    let (snapshot, dropped) = match last.as_ref() {
         Some(before) => {
             let (merged, dropped) = keep_dropped(before, &fresh);
             if *last_dropped != dropped {
                 warn_dropped(&dropped);
-                *last_dropped = dropped;
+                last_dropped.clone_from(&dropped);
             }
+            // Before the comparison: a dropped tenant's keys are held from
+            // an earlier apply, and moving them changes the copy.
+            let (merged, _) = rewrap_dropped(store, merged, dropped.clone()).await?;
             if merged == *before {
                 return Ok(());
             }
-            merged
+            (merged, dropped)
         }
-        None => fresh,
+        None => (fresh, Vec::new()),
     };
-    let applied = apply(store, snapshot.clone()).await?;
+    let applied = apply(store, snapshot.clone(), dropped).await?;
     // Kept even when a tenant's key did not open: the next start checks
     // every key again and refuses rather than use one that does not.
     write(&source.root, &snapshot)?;

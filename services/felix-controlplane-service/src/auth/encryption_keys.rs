@@ -16,7 +16,8 @@
 //! A root rotation moves each version to the new root without changing the
 //! key pair: something that holds the old root's private half reseals it and
 //! puts it back with `PUT .../encryption-keys/{kid}`, which accepts only the
-//! same pair sealed under the root the control plane now holds.
+//! same pair and sealed private half under the root the control plane now
+//! holds.
 use axum::Json;
 use axum::extract::{Json as JsonBody, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -78,7 +79,11 @@ pub async fn all_encryption_keys(
         .all_tenant_encryption_keys()
         .await
         .map_err(|err| api_internal("failed to read encryption keys", &err))?;
-    Ok(Json(EncryptionKeysSnapshot { tenants }))
+    let root = state
+        .encryption_root
+        .as_ref()
+        .map(|root| root.root_id().to_string());
+    Ok(Json(EncryptionKeysSnapshot { tenants, root }))
 }
 
 /// Generate a new encryption key version for the tenant, sealed under the
@@ -141,7 +146,7 @@ pub async fn add_encryption_key(
     Ok((StatusCode::CREATED, Json(keys)))
 }
 
-/// Replace version `kid`'s sealed form with the same key pair sealed under
+/// Replace version `kid`'s sealed form with the same key pair rewrapped under
 /// the current root key: one step of a root rotation. Needs `tenant.manage`
 /// on the cluster, not a tenant's: a form brokers cannot open would stop the
 /// tenant's shards opening, and only the operator rotating the root has one
@@ -157,7 +162,7 @@ pub async fn add_encryption_key(
     request_body = ResealEncryptionKeyRequest,
     responses(
         (status = 200, body = TenantEncryptionKeys),
-        (status = 400, description = "Not the version's key pair, or not sealed under the current root key"),
+        (status = 400, description = "Not the version's key pair or sealed private half, or not under the current root key"),
         (status = 403),
         (status = 404, description = "No such tenant or version, or no root key is configured"),
         (status = 409, description = "A member is below the metadata level that reseals")
@@ -176,7 +181,15 @@ pub async fn reseal_encryption_key(
              or FELIX_ENCRYPTION_TRANSIT_ADDR",
         ));
     };
-    check_reseal(&request.sealed, &kid, root.root_id())?;
+    let keys = answer(state.store.get_tenant_encryption_keys(&tenant_id).await)?.0;
+    let stored = keys
+        .keys
+        .iter()
+        .find(|version| version.kid == kid)
+        .ok_or_else(|| api_not_found("encryption key not found"))?;
+    // Every accepted reseal keeps the sealed private half, so a reseal racing
+    // this one cannot change what is compared here.
+    check_reseal(&request.sealed, &stored.sealed, &kid, root.root_id())?;
     answer(
         state
             .store
@@ -185,13 +198,19 @@ pub async fn reseal_encryption_key(
     )
 }
 
-/// `sealed` is version `kid`'s key pair, sealed under the root `root`. The
-/// private half is not checked: only the root's holder can open it.
-fn check_reseal(sealed: &str, kid: &str, root: felix_keys::KeyId) -> Result<(), ApiError> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(sealed)
-        .map_err(|_| api_validation_error("sealed is not base64"))?;
-    let key = SealedTenantKey::decode(&bytes).map_err(|err| {
+/// `sealed` is version `kid`'s key pair under the root `root`, with the same
+/// sealed private half as `stored`: a reseal only rewraps the key that seals
+/// it. Checking the sealed private half is byte-identical keeps a PUT from
+/// swapping in another ciphertext. The wrapped key-encryption key is not
+/// checked: only the new root's holder can, so `rotate --check` with the
+/// new key file opens every version before the old root is destroyed.
+fn check_reseal(
+    sealed: &str,
+    stored: &str,
+    kid: &str,
+    root: felix_keys::KeyId,
+) -> Result<(), ApiError> {
+    let key = decode_sealed(sealed).map_err(|err| {
         api_validation_error(&format!("sealed is not a sealed tenant key: {err}"))
     })?;
     if key.id().to_string() != kid {
@@ -206,7 +225,24 @@ fn check_reseal(sealed: &str, kid: &str, root: felix_keys::KeyId) -> Result<(), 
             key.root()
         )));
     }
+    let stored = decode_sealed(stored).map_err(|err| {
+        tracing::error!(%kid, error = %err, "a stored tenant encryption key does not decode");
+        api_internal_message("the stored encryption key does not decode")
+    })?;
+    if !stored.same_sealed_pair(&key) {
+        return Err(api_validation_error(&format!(
+            "sealed does not carry version {kid}'s sealed private half: a reseal must rewrap \
+             the stored key, not seal it again"
+        )));
+    }
     Ok(())
+}
+
+fn decode_sealed(sealed: &str) -> Result<SealedTenantKey, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(sealed)
+        .map_err(|_| "not base64".to_string())?;
+    SealedTenantKey::decode(&bytes).map_err(|err| err.to_string())
 }
 
 /// The cluster a seal binds: the metadata group's id, or empty for a store
@@ -257,9 +293,11 @@ mod tests {
         let encode =
             |key: &SealedTenantKey| base64::engine::general_purpose::STANDARD.encode(key.encode());
         let kid = under_old.id().to_string();
+        let stored = encode(&under_old);
 
-        check_reseal(&encode(&moved), &kid, new.root_id()).expect("same key, current root");
-        let err = check_reseal(&encode(&under_old), &kid, new.root_id()).unwrap_err();
+        check_reseal(&encode(&moved), &stored, &kid, new.root_id())
+            .expect("same key, current root");
+        let err = check_reseal(&encode(&under_old), &stored, &kid, new.root_id()).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(
             err.body.message.contains("not the current root"),
@@ -269,15 +307,26 @@ mod tests {
 
         let other =
             SealedTenantKey::seal(&HybridPrivateKey::generate().unwrap(), &new, &context).unwrap();
-        let err = check_reseal(&encode(&other), &kid, new.root_id()).unwrap_err();
+        let err = check_reseal(&encode(&other), &stored, &kid, new.root_id()).unwrap_err();
         assert!(
             err.body.message.contains(&format!("not {kid}")),
             "{}",
             err.body.message
         );
 
+        // The right pair under the right root, but sealed again: the private
+        // half is not the stored ciphertext, so nothing proves it opens.
+        let resealed = SealedTenantKey::seal(&private, &new, &context).unwrap();
+        let err = check_reseal(&encode(&resealed), &stored, &kid, new.root_id()).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.body.message.contains("sealed private half"),
+            "{}",
+            err.body.message
+        );
+
         for garbage in ["not base64!", "AAAA"] {
-            let err = check_reseal(garbage, &kid, new.root_id()).unwrap_err();
+            let err = check_reseal(garbage, &stored, &kid, new.root_id()).unwrap_err();
             assert_eq!(err.status, StatusCode::BAD_REQUEST, "{garbage}");
         }
     }

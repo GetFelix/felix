@@ -2796,17 +2796,25 @@ shard does not open there. New segments use the newest entry. An entry may
 be removed only once no segment names it, and the newest entry is never
 removed.
 
-The newest entry rotates. Before a log makes a segment, it adds a fresh
-entry when the newest is 7 days old or the shard's keys have sealed 256 GiB
-since the last rotation (`RotationPolicy`), and the new segment is sealed
-under it. The rotation reads the file again, adds the entry, stores and
-syncs the file, and only then publishes the key, so no segment names a key
-that is not on disk; it is refused, with nothing written, when the file on
-disk is another keyring or lacks a key the shard holds. The byte count is
-kept in memory, so a restart starts it again, and the age bounds every key.
-A rotation that fails is logged and the segment is sealed under the newest
-key there is. Every log of a shard shares one open keyring, so a key one
-log adds is the one the others read. The code is in
+The newest entry rotates. When a log makes a segment and the newest entry
+is 7 days old or the shard's keys have sealed 256 GiB since the last
+rotation (`RotationPolicy`), it starts a rotation on a thread of its own and
+seals the segment under the newest key there is now. The segments it makes
+after the rotation lands use the new key, so the file and directory syncs
+never sit on the append path. The rotation reads the file again under the
+shard's rotation lock, checks again that one is due, adds the entry, stores
+and syncs the file, and only then publishes the key, so no segment names a
+key that is not on disk and two logs due at once add one key. It is
+refused, with nothing written, when the file on disk is another keyring or
+lacks a key the shard holds; a refused or failed rotation is logged and not
+tried again for a minute. A store that fails after its rename has put the
+new file in place, so the keys are read back from the file and those are
+used, keeping memory and disk the same. The byte count is kept in memory, so a restart
+starts it again, and the age bounds every key. Every log of a shard shares
+one open keyring, so a key one log adds is the one the others read: opens
+of one shard directory are serialized, and the second compares the file
+with the open keys under the rotation lock, so it is answered the same
+handle even while a rotation is storing its key. The code is in
 [`encryption/segment_keys.rs`](../crates/server/felix-storage/src/encryption/segment_keys.rs).
 
 An entry goes once no file names it, so deleting data destroys its key. A
@@ -2814,12 +2822,20 @@ rotation, a retention pass that removed segments, and a Raft purge that
 removed the last segment under a key each read which keys the shard's files
 name: a segment's seal, a sealed snapshot's or sealed file's key id, in the
 shard's directory with everything under it (a staging log) and in the
-copies `.kept/` holds for it. Entries older than the newest that no file
-names are removed and the keyring is stored, synced. The newest, and any
-key a log may be sealing under now, always stays. When the scan cannot be
-sure, nothing is removed: a file it cannot read, a segment header that does
-not decode (one being made), or a shard with an `offload.manifest`, whose
-copies in the object store name keys no local file does. The scan is in
+copies `.kept/` holds for it. The rotation and the purge do it on the
+rotation's own thread, so neither holds up a log. Compaction's deletes
+do not start one, so a key whose last segment compaction removed waits for
+the next of those. Entries that no file
+names are removed and the keyring is stored, synced. The newest always
+stays, and so does the key of any writer that took the keys and has not yet
+written the bytes that name its key. A writer holds what it took until
+then, and the held copies are checked before the files are scanned, so a
+writer that lets go in between has already written its file. That is also
+why an empty file, such as a spare segment, can count as naming no key. When the scan cannot be sure, nothing
+is removed: a file it cannot read, a segment header that does not decode
+(torn by a crash or still being written), or a shard with an
+`offload.manifest`, whose copies in the object store name keys no local
+file does. The scan is in
 [`encryption/named.rs`](../crates/server/felix-storage/src/encryption/named.rs).
 
 A stopped shard can be re-encrypted (`felix-broker reencrypt`): its
@@ -2831,7 +2847,13 @@ record at the same position with the same header; only each body, its tag
 and the checksum change. A snapshot and a file replaced whole are sealed
 anew. The older entries then go as any unnamed entry does. A
 `.reencrypting` file a crash left behind is removed by the next run, which
-starts with another fresh entry and finishes the job. The code is in
+starts with another fresh entry and finishes the job. So is a temporary
+the broker was replacing a file through (`head.tmp`, `producers.tmp`,
+`producers.forgotten.tmp`, `raft-floor.tmp`, `keys.idx.tmp`,
+`raft-snapshot.tmp`, `raft-snapshot.recv`): it is sealed for the final
+name, never read, and superseded by the file it was replacing. A snapshot
+is resealed a 64 KiB chunk at a time. A subdirectory with a keyring of its
+own is a shard of its own and is not rewritten with its parent. The code is in
 [`encryption/reencrypt.rs`](../crates/server/felix-storage/src/encryption/reencrypt.rs).
 
 A provider opens a shard's keyring as it opens the shard. A shard with a
