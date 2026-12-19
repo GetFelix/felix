@@ -403,7 +403,10 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   they are and keep the keys they name, and a shard with offloaded segments
   is refused. A shard that fails is reported and the run goes on to the
   next, exiting non-zero at the end. With `--tenant`, a shard whose tenant
-  cannot be told is reported as skipped rather than failed. A temporary a
+  cannot be told is reported as skipped rather than failed. A tenant key in
+  the copy that no longer opens, such as a deleted tenant's after a root
+  rotation, is reported and left out: its shards fail, and naming that
+  tenant with `--tenant` is refused. A temporary a
   crash left beside a file being replaced (`head.tmp`,
   `raft-snapshot.recv` and the like) is removed, as the broker would. A
   crash can also tear a segment's tail, which only the broker's startup
