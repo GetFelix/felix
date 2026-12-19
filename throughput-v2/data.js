@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797646641859,
+  "lastUpdate": 1797658233075,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87828,6 +87828,58 @@ window.BENCHMARK_DATA = {
             "range": "4365.62",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1293590.54\nmean: 1292458.94\nstdev: 4365.62\ncv: 0.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4626efa6d86c3c2fb57e3b61cd7404438df1f3d3",
+          "message": "encryption: fail closed for a recreated tenant, and recognize a refused keyring on restore (#3966)\n\n* encryption: fail closed for a recreated tenant, recognize a refused keyring on restore\n\nA tenant deleted and made again could stay plaintext: a \"no key\" answer taken\nwhile it was gone was never cleared when it reappeared with a key. The broker\nnow drops that answer and discards any in flight when a tenant is added, so\nthe tenant is unknown until asked again.\n\nkeyed_in_as wrapped the whole storage error, so a refused keyring was not\nrecognized on the Raft restore path. It now passes an I/O error through as\nkeyed_in does.\n\nSpec-Unaffected: no change to the replication or consensus model\n\n* encryption: a tenant snapshot also tells the key store a tenant appeared\n\nA tenant deleted and made again while the change feed was missed is still\nregistered when catalog sync re-seeds, so the add hook never fired and a\nstale plaintext mark survived. The snapshot now announces every tenant it\nlists.\n\nSpec-Unaffected: no change to the replication or consensus model\n\n* docs: follow FsyncMode to its new line\n\nSpec-Unaffected: docs citation only",
+          "timestamp": "2026-12-19T05:22:36Z",
+          "tree_id": "47d51b63128d2cb6f534b2a8d7aa3a3839c3af68",
+          "url": "https://github.com/GetFelix/felix/commit/4626efa6d86c3c2fb57e3b61cd7404438df1f3d3"
+        },
+        "date": 1797658232342,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 547819.38,
+            "range": "28227.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 547819.38\nmean: 544156.44\nstdev: 28227.16\ncv: 5.19%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 547819.38,
+            "range": "28227.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 547819.38\nmean: 544156.44\nstdev: 28227.16\ncv: 5.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129663.73,
+            "range": "11831.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129663.73\nmean: 124136.18\nstdev: 11831.26\ncv: 9.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1296637.28,
+            "range": "118312.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1296637.28\nmean: 1241361.79\nstdev: 118312.61\ncv: 9.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
