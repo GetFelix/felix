@@ -126,6 +126,7 @@ async fn every_mode_refuses_a_directory_an_open_log_holds() {
         warmup_records: 0,
         config: config.clone(),
         label: "held".to_string(),
+        encrypt: false,
     })
     .await;
     assert!(named(benched), "bench was let into a held directory");
@@ -139,4 +140,41 @@ async fn every_mode_refuses_a_directory_an_open_log_holds() {
     })
     .await
     .expect("verify once the holder closed");
+}
+
+#[tokio::test]
+async fn an_encrypted_bench_leaves_only_sealed_records() {
+    let dir = tempfile::tempdir().expect("dir");
+    bench(BenchArgs {
+        dir: dir.path().to_path_buf(),
+        records: 200,
+        payload_bytes: 64,
+        batch: 4,
+        concurrency: 1,
+        warmup_records: 0,
+        config: felix_storage::log::LogConfig {
+            fsync_mode: FsyncMode::None,
+            ..Default::default()
+        },
+        label: "sealed".to_string(),
+        encrypt: true,
+    })
+    .await
+    .expect("bench");
+    let mut segments = 0;
+    for entry in std::fs::read_dir(dir.path()).expect("dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|ext| ext == "log") {
+            segments += 1;
+            let bytes = std::fs::read(&path).expect("read");
+            let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+            assert_eq!(
+                version,
+                felix_storage::segment::frame::SEALED_FORMAT_VERSION,
+                "{}",
+                path.display()
+            );
+        }
+    }
+    assert!(segments > 0, "the bench wrote a segment");
 }

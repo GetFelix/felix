@@ -49,6 +49,8 @@ bench OPTIONS:
     --concurrency <N>             Concurrent publishers [default: 1]
     --warmup-records <N>          Records to discard before measuring [default: 2000]
     --label <TEXT>                Name for this run in the JSON output
+    --encrypt                     Seal every record under a fresh keyring, as a
+                                  tenant with an encryption key does
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +98,8 @@ pub(crate) struct BenchArgs {
     pub warmup_records: u64,
     pub config: LogConfig,
     pub label: String,
+    /// Seal the log under a keyring made for the run.
+    pub encrypt: bool,
 }
 
 /// Parse `args` (excluding the program name).
@@ -143,6 +147,7 @@ pub(crate) fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, 
                 warmup_records: flags.number("--warmup-records")?.unwrap_or(2_000),
                 config,
                 label: flags.text("--label").unwrap_or_else(|| "run".to_string()),
+                encrypt: flags.flag("--encrypt"),
             };
             flags.finish()?;
             Ok(Command::Bench(parsed))

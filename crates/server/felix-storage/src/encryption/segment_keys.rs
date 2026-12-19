@@ -58,6 +58,14 @@ struct Shared {
     rotator: Option<Rotator>,
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(rotator) = &self.rotator {
+            super::plaintext::closed(&rotator.dir);
+        }
+    }
+}
+
 /// What a rotation needs to add a key and store it.
 struct Rotator {
     dir: PathBuf,
@@ -91,6 +99,7 @@ impl SegmentKeys {
         policy: RotationPolicy,
         now_ms: fn() -> u64,
     ) -> Self {
+        super::plaintext::opened(&dir);
         Self::with(
             keys,
             stored.newest_created_ms(),
@@ -207,9 +216,13 @@ impl SegmentKeys {
     /// names any more, in the shard's directory or its kept copies. Answers
     /// how many were dropped: none when the scan could not be sure.
     pub fn prune(&self) -> Result<usize, KeyringError> {
-        self.update(|rotator, stored, open, newest| {
+        let pruned = self.update(|rotator, stored, open, newest| {
             Ok((prune_unnamed(rotator, stored, open, newest)?, None))
-        })
+        });
+        if let Some(rotator) = &self.0.rotator {
+            super::plaintext::measure_later(&rotator.dir);
+        }
+        pruned
     }
 
     /// Change the keyring under the rotation lock: read it again from disk,

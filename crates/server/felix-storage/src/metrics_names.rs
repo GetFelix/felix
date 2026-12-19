@@ -67,6 +67,9 @@ pub const SEGMENT_RESERVE_FAILED_TOTAL: &str = "felix_storage_segment_reserve_fa
 pub const SEGMENT_ROLL_DISCARDED_TOTAL: &str = "felix_storage_segment_roll_discarded_total";
 /// Segments currently on disk for a shard.
 pub const SEGMENT_COUNT: &str = "felix_storage_segment_count";
+/// Segments still in the clear under the shards open with a keyring that
+/// rotates, as last measured.
+pub const PLAINTEXT_SEGMENTS: &str = "felix_storage_plaintext_segments";
 /// Shard directories a Raft rotation moved aside that are still on disk, as
 /// of the last rotation or reclaim pass. Not labelled: with several data roots
 /// in one process it shows the one measured last.

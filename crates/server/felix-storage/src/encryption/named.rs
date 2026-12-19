@@ -65,7 +65,7 @@ pub fn named_keys(dir: &Path) -> io::Result<Named> {
                 )));
             }
             match key_of(&path)? {
-                Key::None => {}
+                Key::None | Key::Plain => {}
                 Key::Names(id) => {
                     keys.insert(id);
                 }
@@ -78,8 +78,37 @@ pub fn named_keys(dir: &Path) -> io::Result<Named> {
     Ok(Named::Exactly(keys))
 }
 
+/// How many segments under the shard directory `dir` are in the clear: a
+/// shard that gained a keyring keeps its older segments as they were until
+/// retention or a re-encryption removes them. Kept copies are not counted.
+/// A file that cannot be read, or whose header does not decode, counts as
+/// neither.
+pub(crate) fn plaintext_segments(dir: &Path) -> io::Result<u64> {
+    let mut count = 0;
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        let entries = match crate::fs::read_dir(&next) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() && matches!(key_of(&entry.path())?, Key::Plain) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
 enum Key {
     None,
+    /// A segment in the clear.
+    Plain,
     Names(DataKeyId),
     Unsure(&'static str),
 }
@@ -103,12 +132,12 @@ fn classify(prefix: &[u8]) -> Key {
         if let Ok(header) = FrameSegmentHeader::decode(prefix) {
             return header
                 .seal
-                .map_or(Key::None, |seal| Key::Names(seal.key_id));
+                .map_or(Key::Plain, |seal| Key::Names(seal.key_id));
         }
         if let Ok(header) = SegmentHeader::decode(prefix) {
             return header
                 .seal
-                .map_or(Key::None, |seal| Key::Names(seal.key_id));
+                .map_or(Key::Plain, |seal| Key::Names(seal.key_id));
         }
         return Key::Unsure("a segment header that does not decode");
     }

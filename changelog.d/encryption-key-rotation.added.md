@@ -10,3 +10,6 @@
   either root.
   `felix-broker reencrypt` seals a stopped broker's shards again under a
   fresh data key and drops the older ones, for a data key believed exposed.
+  `felix_storage_plaintext_segments` counts segments written in the clear
+  before a shard's tenant had a key, and `felix-log-tool bench --encrypt`
+  measures the sealed record log.

@@ -192,7 +192,11 @@ pub(crate) fn generation_of(payload: &[u8]) -> Option<u64> {
 
 /// Measure append latency and throughput under one durability policy.
 pub(crate) async fn bench(args: BenchArgs) -> Result<(), Failure> {
-    let log = Arc::new(DiskLog::open(&args.dir, "log-tool", args.config.clone()).map_err(fail)?);
+    let mut config = args.config.clone();
+    if args.encrypt {
+        config.keys = Some(run_keys()?);
+    }
+    let log = Arc::new(DiskLog::open(&args.dir, "log-tool", config).map_err(fail)?);
 
     // Warm up before measuring: the first appends pay for segment creation,
     // preallocation and page-cache faults that steady state does not.
@@ -223,9 +227,10 @@ pub(crate) async fn bench(args: BenchArgs) -> Result<(), Failure> {
     emit(
         &mut stdout,
         &format!(
-            r#"{{"event":"bench","label":{:?},"fsync":{:?},"records":{},"batch":{},"payload_bytes":{},"concurrency":{},"seconds":{:.6},"records_per_second":{:.1},"appends":{appends},"latency_us":{{"p50":{:.1},"p90":{:.1},"p99":{:.1},"p999":{:.1},"max":{:.1}}}}}"#,
+            r#"{{"event":"bench","label":{:?},"fsync":{:?},"encrypted":{},"records":{},"batch":{},"payload_bytes":{},"concurrency":{},"seconds":{:.6},"records_per_second":{:.1},"appends":{appends},"latency_us":{{"p50":{:.1},"p90":{:.1},"p99":{:.1},"p999":{:.1},"max":{:.1}}}}}"#,
             args.label,
             describe_fsync(args.config.fsync_mode),
+            args.encrypt,
             args.records,
             args.batch,
             args.payload_bytes,
@@ -240,6 +245,17 @@ pub(crate) async fn bench(args: BenchArgs) -> Result<(), Failure> {
         ),
     );
     Ok(())
+}
+
+/// Keys for a sealed bench run: a keyring with one data key, wrapped to a
+/// tenant key made for the run and dropped with it. The run measures the
+/// seal on the append path, so nothing needs to open the log again.
+fn run_keys() -> Result<felix_storage::encryption::SegmentKeys, Failure> {
+    let tenant = felix_keys::HybridPrivateKey::generate()
+        .map_err(|err| format!("make a tenant key: {err}"))?;
+    let (_, keys) = felix_storage::encryption::Keyring::create(b"log-tool", tenant.public_key(), 0)
+        .map_err(|err| format!("make a keyring: {err}"))?;
+    Ok(felix_storage::encryption::SegmentKeys::new(keys))
 }
 
 /// Drive `records` appends across `concurrency` tasks, returning per-append
