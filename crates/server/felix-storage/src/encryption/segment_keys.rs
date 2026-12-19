@@ -190,6 +190,7 @@ impl SegmentKeys {
         let Some(rotator) = &self.0.rotator else {
             return;
         };
+        let _running = Running(&rotator.running);
         match self.rotate_if_due() {
             Ok(Some(id)) => {
                 tracing::info!(keyring = ?self.id(), key = id, "rotated the newest data key");
@@ -197,7 +198,6 @@ impl SegmentKeys {
             Ok(None) => {}
             Err(err) => self.failed(rotator, &err),
         }
-        rotator.running.store(false, Ordering::Release);
     }
 
     fn failed(&self, rotator: &Rotator, err: &KeyringError) {
@@ -249,6 +249,22 @@ impl SegmentKeys {
     }
 
     fn rotate_locked(&self, rotator: &Rotator) -> Result<DataKeyId, KeyringError> {
+        self.update_locked(rotator, add_key)
+    }
+
+    /// Change the keyring, with the rotation lock held: read it again from
+    /// disk, check it is still this keyring with every key held here, apply
+    /// `change`, store it synced, then publish it. `change` answers its
+    /// result and, when it added a key, when.
+    fn update_locked<T>(
+        &self,
+        rotator: &Rotator,
+        change: impl FnOnce(
+            &Rotator,
+            &mut Keyring,
+            &mut OpenKeyring,
+        ) -> Result<(T, Option<u64>), KeyringError>,
+    ) -> Result<T, KeyringError> {
         let mut stored = Keyring::load(&rotator.dir)?.ok_or(KeyringError::Replaced)?;
         if stored.id() != self.0.id {
             return Err(KeyringError::Replaced);
@@ -259,14 +275,49 @@ impl SegmentKeys {
         if current.key_ids().any(|id| open.get(id).is_none()) {
             return Err(KeyringError::Replaced);
         }
-        let now = (rotator.now_ms)();
-        let id = stored.add_key(&mut open, &rotator.scope, rotator.tenant.public_key(), now)?;
-        stored.store(&rotator.dir)?;
+        let before = stored.clone();
+        let (out, added_at) = change(rotator, &mut stored, &mut open)?;
+        if stored != before
+            && let Err(err) = stored.store(&rotator.dir)
+        {
+            // The store may have failed after its rename, leaving the new
+            // file in place. Publish whatever the file holds, so the keys
+            // here and on disk agree.
+            self.reload(rotator);
+            return Err(err);
+        }
+        self.publish(open, added_at);
+        Ok(out)
+    }
+
+    /// Make `open` the current keys. `added_at` is when a key was added to
+    /// it, which restarts the age and byte count.
+    fn publish(&self, mut open: OpenKeyring, added_at: Option<u64>) {
         open.share_sealed_counter(&self.0.sealed_bytes);
         *self.0.current.write() = Arc::new(open);
-        self.0.newest_created_ms.store(now, Ordering::Relaxed);
-        self.0.sealed_bytes.store(0, Ordering::Relaxed);
-        Ok(id)
+        if let Some(at) = added_at {
+            self.0.newest_created_ms.store(at, Ordering::Relaxed);
+            self.0.sealed_bytes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Publish the keyring as the file holds it now, when it is still this
+    /// one. Left as it is when the file cannot be read or opened.
+    fn reload(&self, rotator: &Rotator) {
+        let reloaded = Keyring::load(&rotator.dir)
+            .ok()
+            .flatten()
+            .and_then(|stored| {
+                (stored.id() == self.0.id)
+                    .then(|| stored.open(&rotator.scope, &rotator.tenant).ok())
+                    .flatten()
+                    .map(|open| (stored.newest_created_ms(), open))
+            });
+        let Some((made, open)) = reloaded else {
+            return;
+        };
+        let added = open.newest().0 != self.current().newest().0;
+        self.publish(open, added.then_some(made));
     }
 
     /// Whether the keyring stored in `dir` is these keys as they are now:
@@ -279,6 +330,27 @@ impl SegmentKeys {
             return Ok(false);
         };
         Ok(stored.id() == self.0.id && self.current().key_ids().eq(stored.key_ids()))
+    }
+}
+
+/// The change a rotation makes: a fresh key, made the newest.
+fn add_key(
+    rotator: &Rotator,
+    stored: &mut Keyring,
+    open: &mut OpenKeyring,
+) -> Result<(DataKeyId, Option<u64>), KeyringError> {
+    let now = (rotator.now_ms)();
+    let id = stored.add_key(open, &rotator.scope, rotator.tenant.public_key(), now)?;
+    Ok((id, Some(now)))
+}
+
+/// Clears a background job's running flag when it ends, a panic included,
+/// so the next due rotation can start one.
+struct Running<'a>(&'a AtomicBool);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
