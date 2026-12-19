@@ -62,7 +62,7 @@ mod flush;
 #[cfg(feature = "fuzzing")]
 pub(crate) mod fuzzing;
 mod head;
-mod offload;
+pub(crate) mod offload;
 mod producers;
 mod provider;
 mod recovery;

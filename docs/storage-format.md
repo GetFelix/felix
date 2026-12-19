@@ -2809,6 +2809,19 @@ key there is. Every log of a shard shares one open keyring, so a key one
 log adds is the one the others read. The code is in
 [`encryption/segment_keys.rs`](../crates/server/felix-storage/src/encryption/segment_keys.rs).
 
+An entry goes once no file names it, so deleting data destroys its key. A
+rotation, a retention pass that removed segments, and a Raft purge that
+removed the last segment under a key each read which keys the shard's files
+name: a segment's seal, a sealed snapshot's or sealed file's key id, in the
+shard's directory with everything under it (a staging log) and in the
+copies `.kept/` holds for it. Entries older than the newest that no file
+names are removed and the keyring is stored, synced. The newest, and any
+key a log may be sealing under now, always stays. When the scan cannot be
+sure, nothing is removed: a file it cannot read, a segment header that does
+not decode (one being made), or a shard with an `offload.manifest`, whose
+copies in the object store name keys no local file does. The scan is in
+[`encryption/named.rs`](../crates/server/felix-storage/src/encryption/named.rs).
+
 A provider opens a shard's keyring as it opens the shard. A shard with a
 `keyring` opens it with the tenant key the file names, current or older,
 and is refused when the node no longer holds that key. A shard without one

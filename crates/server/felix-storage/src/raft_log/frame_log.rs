@@ -1615,8 +1615,38 @@ impl FrameLog {
     /// that also holds later ones. The active segment is never removed, nor
     /// a sealed one whose seal is pending: its flush holds its file.
     pub fn purge_through(&mut self, index: Index) -> Result<()> {
+        let keys_before = self.segment_key_ids();
         let dropped = self.drop_through(index)?;
-        remove_segments(&self.dir, &dropped)
+        remove_segments(&self.dir, &dropped)?;
+        // The last segment under a key went: a key no file names goes too.
+        if !keys_before.is_subset(&self.segment_key_ids())
+            && let Some(keys) = &self.config.keys
+        {
+            match keys.prune() {
+                Ok(0) | Err(crate::encryption::KeyringError::NotRotating) => {}
+                Ok(dropped) => tracing::info!(
+                    log = %self.label,
+                    keys = dropped,
+                    "dropped data keys no segment names"
+                ),
+                Err(err) => tracing::warn!(
+                    log = %self.label,
+                    error = %err,
+                    "could not drop data keys no segment names"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// The data keys this log's segments are sealed under.
+    fn segment_key_ids(&self) -> std::collections::BTreeSet<crate::encryption::DataKeyId> {
+        self.sealed
+            .iter()
+            .map(|sealed| &sealed.header)
+            .chain(std::iter::once(self.active.header()))
+            .filter_map(|header| header.seal.as_ref().map(|seal| seal.key_id))
+            .collect()
     }
 
     /// [`Self::purge_through`], leaving the files on disk: the first index

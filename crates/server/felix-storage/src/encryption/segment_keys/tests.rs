@@ -146,6 +146,9 @@ fn a_reopened_shard_holds_every_key_a_rotation_stored() {
     let dir = tempdir().unwrap();
     let source = source(now, days(7));
     let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    // A sealed file under key 1 keeps it through both rotations.
+    let sealed = crate::encryption::FileSeal::seal(&keys.current(), "head", b"x").unwrap();
+    std::fs::write(dir.path().join("head"), sealed).unwrap();
     keys.rotate().unwrap();
     keys.rotate().unwrap();
     drop(keys);
@@ -154,6 +157,48 @@ fn a_reopened_shard_holds_every_key_a_rotation_stored() {
     let ids: Vec<_> = reopened.current().key_ids().collect();
     assert_eq!(ids, vec![1, 2, 3]);
     assert_eq!(reopened.current().newest().0, 3);
+}
+
+#[test]
+fn a_key_no_file_names_is_dropped_and_one_a_file_names_stays() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    keys.rotate().unwrap(); // 1, 2
+    let named_by_2 = crate::encryption::FileSeal::seal(&keys.current(), "head", b"x").unwrap();
+    std::fs::write(dir.path().join("head"), named_by_2).unwrap();
+    keys.rotate().unwrap(); // 1 unnamed and older than 2: dropped; 3 added
+    keys.rotate().unwrap(); // 2 named; 3 the newest before: both stay; 4 added
+    assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![2, 3, 4]);
+    assert_eq!(stored_ids(dir.path()), vec![2, 3, 4]);
+
+    std::fs::remove_file(dir.path().join("head")).unwrap();
+    assert_eq!(keys.prune().unwrap(), 2, "2 and 3 no longer named");
+    assert_eq!(stored_ids(dir.path()), vec![4], "the newest always stays");
+    assert_eq!(keys.prune().unwrap(), 0);
+}
+
+#[test]
+fn nothing_is_dropped_when_the_scan_is_unsure() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    keys.rotate().unwrap();
+    keys.rotate().unwrap();
+    std::fs::write(dir.path().join("offload.manifest"), b"segments elsewhere").unwrap();
+    assert_eq!(keys.prune().unwrap(), 0);
+    keys.rotate().unwrap();
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![2, 3, 4],
+        "pruned before the manifest, not after"
+    );
 }
 
 #[test]

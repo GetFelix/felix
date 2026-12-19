@@ -308,6 +308,27 @@ fn segments_rolled_after_a_rotation_take_the_new_key() {
         .expect("reopen")
         .expect("sealed");
     assert_eq!(keys.current().key_ids().count(), held, "every key stored");
-    let log = open_sealed(dir.path(), &keys).expect("reopen");
+    let mut log = open_sealed(dir.path(), &keys).expect("reopen");
     assert_eq!(entries(&log, 1, 21), history(1, 20));
+
+    // A purge that removes the last segments under the oldest keys drops
+    // those keys, and what is left still reads, before and after a reopen.
+    log.purge_through(Index::new(12)).expect("purge");
+    let left = segment_files(dir.path()).len();
+    assert!(left < rolled, "the purge removed segments");
+    let after = keys.current().key_ids().count();
+    assert!(
+        after < held,
+        "the purged segments' keys went: {after} of {held}"
+    );
+    assert!(after <= left, "{after} keys for {left} segments");
+    assert_eq!(entries(&log, 13, 21), history(13, 20));
+    drop(log);
+    drop(keys);
+    let keys = source
+        .open(dir.path(), "t")
+        .expect("reopen")
+        .expect("sealed");
+    let log = open_sealed(dir.path(), &keys).expect("reopen");
+    assert_eq!(entries(&log, 13, 21), history(13, 20));
 }

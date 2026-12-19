@@ -153,11 +153,42 @@ impl SegmentKeys {
         self.rotate().map(Some)
     }
 
-    /// Add a fresh data key and make it the newest, now. The keyring is read
-    /// again from disk under the lock and the key added to that copy, so a
-    /// key another handle stored is kept. Refused when these keys do not
-    /// rotate or the keyring on disk is not this one.
+    /// Add a fresh data key and make it the newest, now, dropping first the
+    /// older keys no file names any more. The keyring is read again from
+    /// disk under the lock and changed there, so a key another handle stored
+    /// is kept. Refused when these keys do not rotate or the keyring on disk
+    /// is not this one.
     pub fn rotate(&self) -> Result<DataKeyId, KeyringError> {
+        self.update(|rotator, stored, open, newest| {
+            prune_unnamed(rotator, stored, open, newest)?;
+            let now = (rotator.now_ms)();
+            let id = stored.add_key(open, &rotator.scope, rotator.tenant.public_key(), now)?;
+            Ok((id, Some(now)))
+        })
+    }
+
+    /// Drop the keys older than the newest that no segment or sealed file
+    /// names any more, in the shard's directory or its kept copies. Answers
+    /// how many were dropped: none when the scan could not be sure.
+    pub fn prune(&self) -> Result<usize, KeyringError> {
+        self.update(|rotator, stored, open, newest| {
+            Ok((prune_unnamed(rotator, stored, open, newest)?, None))
+        })
+    }
+
+    /// Change the keyring under the rotation lock: read it again from disk,
+    /// check it is still this keyring with every key held here, apply
+    /// `change`, store it synced, then publish it. `change` answers its
+    /// result and, when it added a key, when.
+    fn update<T>(
+        &self,
+        change: impl FnOnce(
+            &Rotator,
+            &mut Keyring,
+            &mut OpenKeyring,
+            DataKeyId,
+        ) -> Result<(T, Option<u64>), KeyringError>,
+    ) -> Result<T, KeyringError> {
         let Some(rotator) = &self.0.rotator else {
             return Err(KeyringError::NotRotating);
         };
@@ -172,15 +203,46 @@ impl SegmentKeys {
         if current.key_ids().any(|id| open.get(id).is_none()) {
             return Err(KeyringError::Replaced);
         }
-        let now = (rotator.now_ms)();
-        let id = stored.add_key(&mut open, &rotator.scope, rotator.tenant.public_key(), now)?;
-        stored.store(&rotator.dir)?;
+        let before = stored.clone();
+        let newest = open.newest().0;
+        let (out, added_at) = change(rotator, &mut stored, &mut open, newest)?;
+        if stored != before {
+            stored.store(&rotator.dir)?;
+        }
         open.share_sealed_counter(&self.0.sealed_bytes);
         *self.0.current.write() = Arc::new(open);
-        self.0.newest_created_ms.store(now, Ordering::Relaxed);
-        self.0.sealed_bytes.store(0, Ordering::Relaxed);
-        Ok(id)
+        if let Some(at) = added_at {
+            self.0.newest_created_ms.store(at, Ordering::Relaxed);
+            self.0.sealed_bytes.store(0, Ordering::Relaxed);
+        }
+        Ok(out)
     }
+}
+
+/// Remove from `stored` and `open` every key older than `newest` that no
+/// file names. A log making a segment now seals under `newest` or a later
+/// key, so those stay whatever the scan saw.
+fn prune_unnamed(
+    rotator: &Rotator,
+    stored: &mut Keyring,
+    open: &mut OpenKeyring,
+    newest: DataKeyId,
+) -> Result<usize, KeyringError> {
+    let named = match super::named::named_keys(&rotator.dir)? {
+        super::named::Named::Exactly(named) => named,
+        super::named::Named::Unsure(why) => {
+            tracing::debug!(dir = %rotator.dir.display(), %why, "kept every data key");
+            return Ok(0);
+        }
+    };
+    let unnamed: Vec<DataKeyId> = stored
+        .key_ids()
+        .filter(|id| *id < newest && !named.contains(id))
+        .collect();
+    for id in &unnamed {
+        stored.remove_key(open, *id)?;
+    }
+    Ok(unnamed.len())
 }
 
 /// [`SegmentKeys`] that do not keep the keyring open.
