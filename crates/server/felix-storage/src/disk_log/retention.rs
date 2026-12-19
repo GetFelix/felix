@@ -145,12 +145,36 @@ impl LogInner {
             if outcome.segments_deleted > 0 {
                 metrics::gauge!(metrics_names::RETENTION_BASE_OFFSET)
                     .set(outcome.base_offset as f64);
+                inner.drop_unnamed_keys();
             }
             Ok(outcome)
         })
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))??;
         offloaded.map(|_| retained)
+    }
+
+    /// Drop the data keys no file names any more, now that retention removed
+    /// segments: deleting data destroys its key. A failure is logged and the
+    /// keys stay until the next try.
+    fn drop_unnamed_keys(&self) {
+        let Some(keys) = &self.config.keys else {
+            return;
+        };
+        match keys.prune() {
+            Ok(0) => {}
+            Ok(dropped) => tracing::info!(
+                shard = %self.label,
+                keys = dropped,
+                "dropped data keys no segment names"
+            ),
+            Err(crate::encryption::KeyringError::NotRotating) => {}
+            Err(err) => tracing::warn!(
+                shard = %self.label,
+                error = %err,
+                "could not drop data keys no segment names"
+            ),
+        }
     }
 
     /// See [`crate::DiskLog::retention_cut`]. On a blocking thread.

@@ -184,11 +184,10 @@ impl SegmentSet {
         let descriptor = self.active.seal()?;
         let base_offset = self.active.next_offset();
         let id = self.next_segment_id.fetch_add(1, Ordering::AcqRel);
-        let header = new_header(
-            base_offset,
-            now_micros(),
-            self.config.keyring_for_new_segment().as_deref(),
-        )?;
+        // Held until the header naming its key is written: a held key is
+        // never pruned (see `SegmentKeys`).
+        let keys = self.config.keyring_for_new_segment();
+        let header = new_header(base_offset, now_micros(), keys.as_deref())?;
         let mut replacement = SegmentWriter::create_with_header(
             &self.dir,
             id,

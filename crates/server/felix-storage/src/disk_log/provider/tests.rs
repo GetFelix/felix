@@ -931,6 +931,77 @@ async fn segments_rolled_after_a_rotation_seal_under_the_new_key_and_all_read_ba
 }
 
 #[tokio::test]
+async fn keys_of_segments_retention_removed_leave_the_keyring_and_the_rest_reads() {
+    let dir = tempdir().expect("dir");
+    let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    let tenants = Arc::new(OneTenant(Arc::clone(&key)));
+    let config = LogConfig {
+        segment_size_bytes: 4096,
+        retention_bytes: Some(8192),
+        keyrings: Some(crate::encryption::Keyrings::new(
+            crate::encryption::KeyringSource::new("cluster", tenants).with_rotation(
+                // Never due on its own: the test rotates by hand, so which
+                // segments a key covers does not hang on when a background
+                // rotation lands.
+                crate::encryption::RotationPolicy {
+                    max_age: std::time::Duration::from_secs(1 << 40),
+                    max_bytes: u64::MAX,
+                },
+            ),
+        )),
+        ..config()
+    };
+    let provider = DiskLogProvider::new(dir.path(), config).expect("provider");
+    let log = provider.open_shard(&shard("orders")).expect("open");
+    let payload = |n: u64| format!("kept-{n:03}-{}", "y".repeat(300));
+    let keys = log.config().keys.clone().expect("a keyring");
+    for n in 0..20 {
+        log.append(&[record(&payload(n))]).await.expect("append");
+    }
+    // Segments from the next roll on take key 2; retention keeps far less
+    // than the 60 records written after it, so every segment under key 1 goes.
+    assert_eq!(keys.rotate().expect("rotate"), 2);
+    for n in 20..80 {
+        log.append(&[record(&payload(n))]).await.expect("append");
+    }
+    let before = keys.current().key_ids().count();
+    assert_eq!(before, 2);
+    let outcome = log.enforce_retention_now().await.expect("retention");
+    assert!(outcome.segments_deleted > 0, "retention removed segments");
+    let first = log.base_offset();
+    assert!(first > 0);
+
+    // Retention dropped the key of the segments it removed.
+    let held = keys.current().key_ids().count();
+    assert_eq!(
+        keys.current().key_ids().collect::<Vec<_>>(),
+        vec![2],
+        "the removed segments' key goes: {held} of {before}"
+    );
+    assert_eq!(keys.prune().expect("prune"), 0, "nothing left to drop");
+    let segments = std::fs::read_dir(log.dir())
+        .expect("dir")
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
+        })
+        .count();
+    assert!(held <= segments + 1, "{held} keys for {segments} segments");
+
+    let read = log
+        .read_range(ReadRange {
+            start: first,
+            max_bytes: 1 << 20,
+        })
+        .await
+        .expect("the retained records still read")
+        .records;
+    assert_eq!(&read[0].payload[..], payload(first).as_bytes());
+    provider.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn a_shard_of_a_tenant_without_a_key_stays_plaintext() {
     let dir = tempdir().expect("dir");
     let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));

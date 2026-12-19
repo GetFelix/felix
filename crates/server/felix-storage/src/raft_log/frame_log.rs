@@ -71,13 +71,18 @@ impl FrameLogConfig {
     }
 
     /// The header of a new segment at `start`, sealed under the newest data
-    /// key with a fresh salt when the log has a keyring, and the key its
-    /// frames are sealed under.
+    /// key with a fresh salt when the log has a keyring, the key its frames
+    /// are sealed under, and the keys it came from. Hold those until the
+    /// header is written: a held key is never pruned (see `SegmentKeys`).
     fn new_header(
         &self,
         start: LogStart,
         switched: bool,
-    ) -> Result<(FrameSegmentHeader, Option<SegmentKey>)> {
+    ) -> Result<(
+        FrameSegmentHeader,
+        Option<SegmentKey>,
+        Option<std::sync::Arc<OpenKeyring>>,
+    )> {
         let keyring = self.keys.as_ref().map(SegmentKeys::for_new_segment);
         let seal = match &keyring {
             Some(keys) => Some(SegmentSeal {
@@ -95,7 +100,7 @@ impl FrameLogConfig {
             switched,
         };
         let key = header.segment_key(keyring.as_deref())?;
-        Ok((header, key))
+        Ok((header, key, keyring))
     }
 
     /// Open the segment at `path` for reads, sealed or not.
@@ -1248,7 +1253,7 @@ impl FrameLog {
         // second try would trip over, so it stops the log.
         let next = blank
             .and_then(|blank| {
-                let (header, key) = self.config.new_header(start, switched)?;
+                let (header, key, _held) = self.config.new_header(start, switched)?;
                 let index = blank.path().with_extension(&INDEX_SUFFIX[1..]);
                 FrameWriter::activate(blank, &index, header, key, self.config.index_spacing_bytes)
                     .map(|writer| reserving(writer, &self.config))
@@ -1612,8 +1617,29 @@ impl FrameLog {
     /// that also holds later ones. The active segment is never removed, nor
     /// a sealed one whose seal is pending: its flush holds its file.
     pub fn purge_through(&mut self, index: Index) -> Result<()> {
+        let keys_before = self.segment_key_ids();
         let dropped = self.drop_through(index)?;
-        remove_segments(&self.dir, &dropped)
+        remove_segments(&self.dir, &dropped)?;
+        // The last segment under a key went: a key no file names goes too.
+        // The scan and the keyring sync run off this log's lock.
+        if !keys_before.is_subset(&self.segment_key_ids())
+            && let Some(keys) = &self.config.keys
+        {
+            keys.prune_in_background();
+        }
+        Ok(())
+    }
+
+    /// The data keys this log's segments are sealed under.
+    pub(crate) fn segment_key_ids(
+        &self,
+    ) -> std::collections::BTreeSet<crate::encryption::DataKeyId> {
+        self.sealed
+            .iter()
+            .map(|sealed| &sealed.header)
+            .chain(std::iter::once(self.active.header()))
+            .filter_map(|header| header.seal.as_ref().map(|seal| seal.key_id))
+            .collect()
     }
 
     /// [`Self::purge_through`], leaving the files on disk: the first index
@@ -2158,7 +2184,7 @@ fn create_segment(
     start: LogStart,
     switched: bool,
 ) -> Result<FrameWriter> {
-    let (header, key) = config.new_header(start, switched)?;
+    let (header, key, _held) = config.new_header(start, switched)?;
     let writer = FrameWriter::create(
         &segment_path(dir, start.index),
         &index_path(dir, start.index),

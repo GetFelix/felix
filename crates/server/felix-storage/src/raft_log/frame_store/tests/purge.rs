@@ -112,3 +112,53 @@ async fn a_segment_a_crash_left_behind_a_purge_is_never_read() {
         "the next purge left the leftover"
     );
 }
+
+/// **A purge that removes the last segments under a key drops the key.**
+/// Each segment is sealed under a key of its own, so the purge leaves keys
+/// no file names; they go in the background, off the log's lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_drops_the_keys_of_the_segments_it_removed() {
+    use std::sync::Arc;
+
+    use felix_keys::{HybridPrivateKey, KeyId};
+
+    struct OneKey(Arc<HybridPrivateKey>);
+    impl crate::encryption::TenantKeys for OneKey {
+        fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+            (self.0.public_key().id() == id).then(|| Arc::clone(&self.0))
+        }
+    }
+    let tenant = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+    let source = crate::encryption::KeyringSource::new("cluster", Arc::new(OneKey(tenant)))
+        .with_rotation(crate::encryption::RotationPolicy {
+            max_age: Duration::from_secs(1 << 40),
+            max_bytes: 1,
+        });
+    let dir = tempdir().expect("dir");
+    let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.keys = Some(keys.clone());
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
+    store.set_ceiling_wait_for_tests(BOUND);
+    for at in 0..40 {
+        put(&store, at, 1).await;
+        // A roll only starts a rotation; let it land before the next.
+        keys.settle();
+    }
+    store.sync().await.expect("sync");
+    keys.settle();
+    let before: Vec<_> = keys.current().key_ids().collect();
+    assert!(before.len() > 2, "segments under several keys: {before:?}");
+
+    store.trim_before(Index::new(30)).await.expect("purge");
+    keys.settle();
+    let after: Vec<_> = keys.current().key_ids().collect();
+    assert!(
+        after.len() < before.len() && after[0] > before[0],
+        "the purged segments' keys went: {before:?} -> {after:?}"
+    );
+    store.close().await.expect("close");
+}

@@ -16,6 +16,7 @@
 
 mod body_key;
 mod keyring;
+mod named;
 mod segment_keys;
 mod source;
 
@@ -23,6 +24,7 @@ pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, SnapshotKey, TAG
 pub use keyring::{
     DataKeyId, KEYRING_FILE, Keyring, KeyringError, KeyringId, MAX_DATA_KEYS, OpenKeyring,
 };
+pub use named::{Named, named_keys};
 pub use segment_keys::{RotationPolicy, SegmentKeys};
 pub use source::{
     KeyringSource, Keyrings, ShardKeyringError, TenantKeys, TenantStatus, refused_keyring, scope,
