@@ -308,6 +308,11 @@ impl TenantKeyStore {
         }
     }
 
+    /// The cluster its keys are sealed for.
+    pub(crate) fn cluster(&self) -> &str {
+        &self.cluster
+    }
+
     /// Rewrap the open shards of `shards` to their tenants' current keys
     /// after each refresh pass, and count those left on an older key. Set
     /// once; a later call is ignored.
@@ -397,8 +402,8 @@ impl TenantKeyStore {
         Arc::clone(&self.status)
     }
 
-    /// [`Self::apply_dropped`] with no tenant dropped.
-    #[cfg(test)]
+    /// [`Self::apply_dropped`] with no tenant dropped, so every key that
+    /// does not open is an error. An offline tool takes its copy this way.
     pub(crate) fn apply(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
         self.apply_dropped(snapshot, &[])
     }

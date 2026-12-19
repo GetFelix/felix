@@ -540,6 +540,20 @@ fn decode_owned(bytes: Bytes) -> Option<StoredSnapshot> {
     })
 }
 
+/// A sealed snapshot file, `len` bytes read from `input`, written to `out`
+/// sealed again under `new`'s newest key, a chunk at a time, for a
+/// re-encryption. `what` names it in errors.
+pub(crate) fn reseal_sealed(
+    old: &OpenKeyring,
+    new: &OpenKeyring,
+    input: &mut impl io::Read,
+    len: u64,
+    out: &mut impl io::Write,
+    what: &str,
+) -> io::Result<()> {
+    sealed::reseal(old, new, input, len, out, what)
+}
+
 /// The snapshot stored in `dir`, opened under `keys` when it is sealed.
 pub(crate) fn read(dir: &Path, keys: Option<&OpenKeyring>) -> io::Result<Option<StoredSnapshot>> {
     let Some(mut bytes) = state_file::load(dir, FILE_NAME)? else {

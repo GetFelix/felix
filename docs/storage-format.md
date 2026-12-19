@@ -2841,6 +2841,24 @@ is removed: a file it cannot read, a segment header that does not decode
 file does. The scan is in
 [`encryption/named.rs`](../crates/server/felix-storage/src/encryption/named.rs).
 
+A stopped shard can be re-encrypted (`felix-broker reencrypt`): its
+keyring gets a fresh entry, stored first, and every file under it that
+names an older entry is written again beside itself as
+`<name>.reencrypting`, synced and renamed over it. A segment keeps its
+header but for the seal (the new key id and a new salt) and every frame or
+record at the same position with the same header; only each body, its tag
+and the checksum change. A snapshot and a file replaced whole are sealed
+anew. The older entries then go as any unnamed entry does. A
+`.reencrypting` file a crash left behind is removed by the next run, which
+starts with another fresh entry and finishes the job. So is a temporary
+the broker was replacing a file through (`head.tmp`, `producers.tmp`,
+`producers.forgotten.tmp`, `raft-floor.tmp`, `keys.idx.tmp`,
+`raft-snapshot.tmp`, `raft-snapshot.recv`): it is sealed for the final
+name, never read, and superseded by the file it was replacing. A snapshot
+is resealed a 64 KiB chunk at a time. A subdirectory with a keyring of its
+own is a shard of its own and is not rewritten with its parent. The code is in
+[`encryption/reencrypt.rs`](../crates/server/felix-storage/src/encryption/reencrypt.rs).
+
 A provider opens a shard's keyring as it opens the shard. A shard with a
 `keyring` opens it with the tenant key the file names, current or older,
 and is refused when the node no longer holds that key. One wrapped to an

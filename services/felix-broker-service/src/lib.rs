@@ -74,6 +74,7 @@ pub mod config;
 pub mod encryption_root;
 pub mod inspect;
 pub mod node;
+pub mod reencrypt;
 
 pub mod observability;
 pub mod restore;

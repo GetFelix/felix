@@ -339,3 +339,79 @@ fn segments_rolled_after_a_rotation_take_the_new_key() {
     let log = open_sealed(dir.path(), &keys).expect("reopen");
     assert_eq!(entries(&log, 13, 21), history(13, 20));
 }
+
+#[test]
+fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
+    struct OneKey(std::sync::Arc<HybridPrivateKey>);
+    impl crate::encryption::TenantKeys for OneKey {
+        fn current(&self, _: &str) -> Option<std::sync::Arc<HybridPrivateKey>> {
+            Some(std::sync::Arc::clone(&self.0))
+        }
+        fn by_id(
+            &self,
+            _: &str,
+            id: felix_keys::KeyId,
+        ) -> Option<std::sync::Arc<HybridPrivateKey>> {
+            (self.0.public_key().id() == id).then(|| std::sync::Arc::clone(&self.0))
+        }
+    }
+    let tenant = std::sync::Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+    let source =
+        crate::encryption::KeyringSource::new("cluster", std::sync::Arc::new(OneKey(tenant)))
+            .with_rotation(crate::encryption::RotationPolicy {
+                max_age: std::time::Duration::from_secs(1 << 40),
+                max_bytes: 1,
+            });
+    let dir = new_dir();
+    let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
+    let mut log = open_sealed(dir.path(), &keys).expect("open");
+    append(&mut log, &history(1, 20)).expect("append");
+    let snapshot = crate::raft_log::snapshot::StoredSnapshot {
+        last: None,
+        meta: bytes::Bytes::from_static(b"snapshot meta"),
+        data: bytes::Bytes::from(b"snapshot data ".repeat(9000)),
+    };
+    crate::raft_log::snapshot::store_in(dir.path(), Some(&keys.current()), &snapshot)
+        .expect("store the snapshot");
+    // A rotation still running in the background would add a key after
+    // this count.
+    keys.settle();
+    let before = keys.current().key_ids().count();
+    assert!(before > 2, "the log rotated");
+    log.sync().expect("sync");
+    drop(log);
+    drop(keys);
+
+    // A receive a crash cut short: never read, and removed when the log opens.
+    let whole = std::fs::read(dir.path().join(crate::raft_log::snapshot::FILE_NAME)).expect("read");
+    let receive = dir.path().join(crate::raft_log::snapshot::RECEIVE_NAME);
+    std::fs::write(&receive, &whole[..100]).expect("a cut receive");
+
+    let keys = source
+        .open(dir.path(), "t")
+        .expect("reopen")
+        .expect("sealed");
+    let done = crate::encryption::reencrypt_shard(dir.path(), &keys).expect("reencrypt");
+    assert_eq!(done.removed, 1, "{done:?}");
+    assert!(!receive.exists());
+    assert_eq!(done.dropped, before, "{done:?}");
+    assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![done.key]);
+    assert_eq!(
+        crate::encryption::named_keys(dir.path()).expect("scan"),
+        crate::encryption::Named::Exactly([done.key].into()),
+    );
+    assert!(!in_the_clear(dir.path(), b"record 1"));
+    let read = crate::raft_log::snapshot::read(dir.path(), Some(&keys.current()))
+        .expect("read the snapshot")
+        .expect("a snapshot");
+    assert_eq!(read.meta, snapshot.meta);
+    assert_eq!(read.data, snapshot.data);
+    drop(keys);
+
+    let keys = source
+        .open(dir.path(), "t")
+        .expect("reopen")
+        .expect("sealed");
+    let log = open_sealed(dir.path(), &keys).expect("reopen");
+    assert_eq!(entries(&log, 1, 21), history(1, 20));
+}

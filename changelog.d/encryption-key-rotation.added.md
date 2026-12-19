@@ -11,3 +11,5 @@
   root before it is destroyed. Brokers move their kept copy of a deleted
   tenant's keys to the new root themselves, and one they can no longer open
   is logged and left out instead of refusing the start.
+  `felix-broker reencrypt` seals a stopped broker's shards again under a
+  fresh data key and drops the older ones, for a data key believed exposed.

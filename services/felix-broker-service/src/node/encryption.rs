@@ -98,6 +98,60 @@ pub(super) async fn keyrings(
     }))
 }
 
+/// The tenant keys the copy under `root` holds, opened with the configured
+/// root keys, for a tool that works on a stopped broker's data directory.
+/// Every tenant that opened counts as encrypting, as the copy only lists
+/// those with keys. `None` when no root key is configured or there is no
+/// copy.
+pub(crate) fn offline_keys(config: &BrokerConfig, root: &Path) -> Result<Option<OfflineKeys>> {
+    let Some(custody) = custody(config)? else {
+        return Ok(None);
+    };
+    let Some(copy) = tenant_keys::read(root)? else {
+        return Ok(None);
+    };
+    let store = Arc::new(TenantKeyStore::with_status(
+        custody.custody,
+        cluster(root)?,
+        Arc::default(),
+    ));
+    store.seal_when(|| true);
+    let mut opened = Vec::new();
+    let mut unopened = Vec::new();
+    // One tenant at a time: a key that no longer opens, such as a deleted
+    // tenant's after a root rotation, leaves only that tenant out, as it
+    // does when the broker starts.
+    for (tenant, keys) in copy.tenants {
+        let one = tenant_keys::Snapshot {
+            tenants: [(tenant.clone(), keys)].into(),
+        };
+        match store.apply(&one) {
+            Ok(()) => opened.push(tenant),
+            Err(errors) => {
+                for err in &errors {
+                    eprintln!("{err:#}; its shards cannot be opened");
+                }
+                unopened.push(tenant);
+            }
+        }
+    }
+    Ok(Some(OfflineKeys {
+        store,
+        opened,
+        unopened,
+    }))
+}
+
+/// What [`offline_keys`] opened.
+pub(crate) struct OfflineKeys {
+    pub(crate) store: Arc<TenantKeyStore>,
+    /// Tenants whose keys opened.
+    pub(crate) opened: Vec<String>,
+    /// Tenants the copy lists whose keys did not open under the root keys
+    /// held.
+    pub(crate) unopened: Vec<String>,
+}
+
 /// The root key and where it is held, for the start-up log.
 struct Root {
     custody: Arc<dyn KeyCustody>,

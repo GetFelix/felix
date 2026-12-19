@@ -393,10 +393,28 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   `min_decryption_version` is raised.
 - **Re-encryption** is only needed when a data key itself is believed
   exposed. Rotating the key stops new data using it, and retention ages out
-  the old data. For a stream that keeps data for a long time,
-  `felixctl storage reencrypt` rewrites its sealed segments into new files
-  under a new key and swaps them in by rename, the way a frame copy does,
-  then drops the old key.
+  the old data. For data kept a long time, `felix-broker reencrypt` runs on
+  a stopped broker's data directory: each sealed shard's keyring gets a
+  fresh data key, every segment, snapshot and sealed file under an older
+  key is sealed again under it and swapped in by rename, and the older keys
+  are dropped once no file names them
+  (`felix_storage::encryption::reencrypt_shard`). A segment keeps every
+  frame or record at the same position with the same header, so indexes
+  and durable marks still point at the same bytes. It opens the tenant keys
+  from the broker's copy with the broker's own root key settings, and
+  `--tenant` limits it to some tenants. Copies under `.kept/` are left as
+  they are and keep the keys they name, and a shard with offloaded segments
+  is refused. A shard that fails is reported and the run goes on to the
+  next, exiting non-zero at the end. With `--tenant`, a shard whose tenant
+  cannot be told is reported as skipped rather than failed. A tenant key in
+  the copy that no longer opens, such as a deleted tenant's after a root
+  rotation, is reported and left out: its shards fail, and naming that
+  tenant with `--tenant` is refused. A temporary a
+  crash left beside a file being replaced (`head.tmp`,
+  `raft-snapshot.recv` and the like) is removed, as the broker would. A
+  crash can also tear a segment's tail, which only the broker's startup
+  repairs: the tool reports that segment as damaged and leaves it, so start
+  the broker once, stop it, and run the tool again.
 - **Turning encryption on** for a node that already has data writes new
   segments encrypted and leaves the old ones as they are, readable, until
   retention or `reencrypt` removes them. A gauge counts plaintext segments
@@ -590,6 +608,6 @@ Each is a branch with its own tests, smallest first.
 6. Tenant keys in the metadata store (a new metadata level), broker
    configuration and the custody wiring.
 7. Hybrid-only peer TLS, and the OpenBao transit backend.
-8. Rotation commands, `felixctl storage reencrypt`, metrics, the gate cells
+8. Rotation commands, `felix-broker reencrypt`, metrics, the gate cells
    and `--encrypt` on the bench.
 9. Offload: upload a copy of the keyring beside the segments it covers.
