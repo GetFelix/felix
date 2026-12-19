@@ -95,14 +95,19 @@ pub fn refused_keyring(err: &io::Error) -> Option<&KeyringError> {
 /// Each shard directory has one open handle at a time: a second open of a
 /// directory whose keyring is already open, unchanged on disk, answers the
 /// same [`SegmentKeys`], so a rotation one log makes is seen by every log of
-/// the shard.
+/// the shard. Opens of one directory take its slot's lock for the whole
+/// look-up, open and insert, so two at once cannot make two handles whose
+/// rotations would overwrite each other's file.
 pub struct KeyringSource {
     cluster: String,
     tenants: Arc<dyn TenantKeys>,
     now_ms: fn() -> u64,
     rotation: RotationPolicy,
-    open: Arc<Mutex<HashMap<PathBuf, WeakSegmentKeys>>>,
+    open: Arc<Mutex<HashMap<PathBuf, Slot>>>,
 }
+
+/// The open handle of one shard directory, locked across each open of it.
+type Slot = Arc<Mutex<WeakSegmentKeys>>;
 
 impl KeyringSource {
     /// A source for the shards of `cluster`, under the tenant keys in
@@ -134,29 +139,41 @@ impl KeyringSource {
 
     /// The keys of every shard open now, with its directory.
     pub fn open_shards(&self) -> Vec<(PathBuf, SegmentKeys)> {
-        let mut open = self.open.lock();
-        open.retain(|_, keys| keys.upgrade().is_some());
-        open.iter()
-            .filter_map(|(dir, keys)| Some((dir.clone(), keys.upgrade()?)))
+        let slots: Vec<(PathBuf, Slot)> = {
+            let mut open = self.open.lock();
+            Self::clear_closed(&mut open);
+            open.iter()
+                .map(|(dir, slot)| (dir.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        slots
+            .into_iter()
+            .filter_map(|(dir, slot)| Some((dir, slot.lock().upgrade()?)))
             .collect()
     }
 
-    /// The open handle for `dir` when it is still `stored`: the same keyring
-    /// holding the same keys.
-    fn already_open(&self, dir: &Path, stored: &Keyring) -> Option<SegmentKeys> {
-        let keys = self.open.lock().get(dir)?.upgrade()?;
-        let current = keys.current();
-        (keys.id() == stored.id() && current.key_ids().eq(stored.key_ids())).then_some(keys)
-    }
-
-    fn keep_open(&self, dir: &Path, keys: &SegmentKeys) {
+    /// The slot for `dir`, made if there is none.
+    fn slot(&self, dir: &Path) -> Slot {
         let mut open = self.open.lock();
-        open.insert(dir.to_path_buf(), keys.downgrade());
         // Closed shards leave entries behind; clearing them at each doubling
         // keeps the map near the number open at a constant cost per open.
         if open.len() >= 64 && open.len().is_power_of_two() {
-            open.retain(|_, keys| keys.upgrade().is_some());
+            Self::clear_closed(&mut open);
         }
+        Arc::clone(
+            open.entry(dir.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(WeakSegmentKeys::none()))),
+        )
+    }
+
+    /// Drop the slots of closed shards. A slot someone else holds is kept:
+    /// they may be opening it, and a second slot for one directory would let
+    /// two opens race.
+    fn clear_closed(open: &mut HashMap<PathBuf, Slot>) {
+        open.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.try_lock().is_none_or(|keys| keys.upgrade().is_some())
+        });
     }
 
     fn rotating(
@@ -167,7 +184,7 @@ impl KeyringSource {
         scope: Vec<u8>,
         key: Arc<HybridPrivateKey>,
     ) -> SegmentKeys {
-        let keys = SegmentKeys::rotating(
+        SegmentKeys::rotating(
             open,
             stored,
             dir.to_path_buf(),
@@ -175,9 +192,7 @@ impl KeyringSource {
             key,
             self.rotation,
             self.now_ms,
-        );
-        self.keep_open(dir, &keys);
-        keys
+        )
     }
 
     /// The keyring of the shard in `dir`, which belongs to `tenant`.
@@ -205,11 +220,29 @@ impl KeyringSource {
         tenant: &str,
         status: impl FnOnce() -> TenantStatus,
     ) -> Result<Option<SegmentKeys>, KeyringError> {
+        let slot = self.slot(dir);
+        let mut held = slot.lock();
+        if let Some(keys) = held.upgrade()
+            && keys.is_stored_in(dir)?
+        {
+            return Ok(Some(keys));
+        }
+        let keys = self.open_new(dir, tenant, status)?;
+        if let Some(keys) = &keys {
+            *held = keys.downgrade();
+        }
+        Ok(keys)
+    }
+
+    /// A new handle for `dir`, under its slot's lock.
+    fn open_new(
+        &self,
+        dir: &Path,
+        tenant: &str,
+        status: impl FnOnce() -> TenantStatus,
+    ) -> Result<Option<SegmentKeys>, KeyringError> {
         let scope = scope(&self.cluster, tenant);
         if let Some(keyring) = Keyring::load(dir)? {
-            if let Some(keys) = self.already_open(dir, &keyring) {
-                return Ok(Some(keys));
-            }
             let wrapped_to = keyring.tenant_key();
             let key = self
                 .tenants

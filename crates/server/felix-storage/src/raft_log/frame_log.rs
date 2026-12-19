@@ -78,10 +78,7 @@ impl FrameLogConfig {
         start: LogStart,
         switched: bool,
     ) -> Result<(FrameSegmentHeader, Option<SegmentKey>)> {
-        let keyring = self
-            .keys
-            .as_ref()
-            .map(crate::encryption::rotated_for_new_segment);
+        let keyring = self.keys.as_ref().map(SegmentKeys::for_new_segment);
         let seal = match &keyring {
             Some(keys) => Some(SegmentSeal {
                 key_id: keys.newest().0,

@@ -209,3 +209,147 @@ fn keys_opened_for_a_copy_do_not_rotate() {
     assert!(matches!(copy.rotate(), Err(KeyringError::NotRotating)));
     assert_eq!(copy.rotate_if_due().unwrap(), None);
 }
+
+#[test]
+fn a_new_segment_never_waits_for_a_rotation_and_a_later_one_takes_its_key() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    assert_eq!(
+        keys.for_new_segment().newest().0,
+        1,
+        "sealed under the old key"
+    );
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![1, 2]);
+    assert_eq!(keys.for_new_segment().newest().0, 2);
+}
+
+#[test]
+fn a_failed_rotation_is_not_retried_until_the_backoff_passes() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let ours = Keyring::load(dir.path()).unwrap().unwrap();
+    std::fs::remove_file(dir.path().join(crate::encryption::KEYRING_FILE)).unwrap();
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(keys.current().newest().0, 1, "the rotation failed");
+
+    // The keyring is back, but the next segments do not try again yet.
+    ours.store(dir.path()).unwrap();
+    NOW.store(8 * DAY_MS + 59_000, Ordering::Relaxed);
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![1],
+        "no retry inside the backoff"
+    );
+
+    NOW.store(8 * DAY_MS + 61_000, Ordering::Relaxed);
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![1, 2]);
+    assert_eq!(keys.current().newest().0, 2);
+}
+
+#[test]
+fn logs_due_at_once_add_one_key_between_them() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    for round in 0..8u64 {
+        NOW.store(DAY_MS + round * 10 * DAY_MS, Ordering::Relaxed);
+        let dir = tempdir().unwrap();
+        let source = source(now, days(7));
+        let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+        NOW.store(DAY_MS + round * 10 * DAY_MS + 8 * DAY_MS, Ordering::Relaxed);
+
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let added: Vec<_> = (0..4)
+            .map(|_| {
+                let keys = keys.clone();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    keys.rotate_if_due().unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(added, vec![2], "round {round}");
+        assert_eq!(stored_ids(dir.path()), vec![1, 2], "round {round}");
+    }
+}
+
+#[test]
+fn opens_of_one_shard_at_once_share_one_handle() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    for round in 0..8 {
+        let dir = tempdir().unwrap();
+        let source = Arc::new(source(now, days(7)));
+        drop(source.open(dir.path(), "acme").unwrap().expect("sealed"));
+
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let opened: Vec<SegmentKeys> = (0..4)
+            .map(|_| {
+                let source = Arc::clone(&source);
+                let dir = dir.path().to_path_buf();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    source.open(&dir, "acme").unwrap().expect("sealed")
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(
+            opened.iter().all(|keys| *keys == opened[0]),
+            "round {round}: one handle per directory"
+        );
+    }
+}
+
+#[test]
+fn an_open_during_a_rotation_answers_the_same_handle() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = Arc::new(source(now, days(7)));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let rotating = {
+        let keys = keys.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                keys.rotate().unwrap();
+            }
+        })
+    };
+    while !rotating.is_finished() {
+        let again = source.open(dir.path(), "acme").unwrap().expect("sealed");
+        assert!(again == keys, "a second handle for an open shard");
+    }
+    rotating.join().unwrap();
+    assert_eq!(stored_ids(dir.path()).len(), 21);
+}

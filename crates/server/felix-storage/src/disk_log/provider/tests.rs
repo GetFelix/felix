@@ -890,10 +890,12 @@ async fn segments_rolled_after_a_rotation_seal_under_the_new_key_and_all_read_ba
         .collect();
     let provider = DiskLogProvider::new(dir.path(), rotating(&key)).expect("provider");
     let log = provider.open_shard(&shard("orders")).expect("open");
+    let keys = log.config().keys.clone().expect("a keyring");
     for payload in &payloads {
         log.append(&[record(payload)]).await.expect("append");
+        // A roll only starts a rotation; let it land before the next.
+        keys.settle();
     }
-    let keys = log.config().keys.clone().expect("a keyring");
     let held = keys.current().key_ids().count();
     assert!(held > 2, "rolled segments rotated the key, holds {held}");
     provider.shutdown().await.expect("shutdown");

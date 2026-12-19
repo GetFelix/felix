@@ -2796,17 +2796,23 @@ shard does not open there. New segments use the newest entry. An entry may
 be removed only once no segment names it, and the newest entry is never
 removed.
 
-The newest entry rotates. Before a log makes a segment, it adds a fresh
-entry when the newest is 7 days old or the shard's keys have sealed 256 GiB
-since the last rotation (`RotationPolicy`), and the new segment is sealed
-under it. The rotation reads the file again, adds the entry, stores and
-syncs the file, and only then publishes the key, so no segment names a key
-that is not on disk; it is refused, with nothing written, when the file on
-disk is another keyring or lacks a key the shard holds. The byte count is
-kept in memory, so a restart starts it again, and the age bounds every key.
-A rotation that fails is logged and the segment is sealed under the newest
-key there is. Every log of a shard shares one open keyring, so a key one
-log adds is the one the others read. The code is in
+The newest entry rotates. When a log makes a segment and the newest entry
+is 7 days old or the shard's keys have sealed 256 GiB since the last
+rotation (`RotationPolicy`), it starts a rotation on a thread of its own and
+seals the segment under the newest key there is now. The segments it makes
+after the rotation lands use the new key, so the file and directory syncs
+never sit on the append path. The rotation reads the file again under the
+shard's rotation lock, checks again that one is due, adds the entry, stores
+and syncs the file, and only then publishes the key, so no segment names a
+key that is not on disk and two logs due at once add one key. It is
+refused, with nothing written, when the file on disk is another keyring or
+lacks a key the shard holds; a refused or failed rotation is logged and not
+tried again for a minute. The byte count is kept in memory, so a restart
+starts it again, and the age bounds every key. Every log of a shard shares
+one open keyring, so a key one log adds is the one the others read: opens
+of one shard directory are serialized, and the second compares the file
+with the open keys under the rotation lock, so it is answered the same
+handle even while a rotation is storing its key. The code is in
 [`encryption/segment_keys.rs`](../crates/server/felix-storage/src/encryption/segment_keys.rs).
 
 A provider opens a shard's keyring as it opens the shard. A shard with a

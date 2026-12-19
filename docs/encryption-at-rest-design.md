@@ -321,9 +321,10 @@ keyring in the directory it settles on (`docs/storage-format.md`,
 ## Rotation and re-encryption
 
 - **Data keys** rotate per shard after 7 days or 256 GiB written, whichever
-  is first, and on request. The new key is added to the keyring and the next
-  segment uses it (see `docs/storage-format.md`, "`keyring`: a shard's
-  wrapped data keys"). An old key is removed from the keyring once the last
+  is first, and on request. The new key is added to the keyring in the
+  background, off the append path, and the segments made after it use it
+  (see `docs/storage-format.md`, "`keyring`: a shard's wrapped data
+  keys"). An old key is removed from the keyring once the last
   segment that names it is deleted by retention, a Raft purge or compaction.
   Deleting data therefore destroys its key soon after.
 - **Tenant keys** rotate on request. The control plane adds a new version,
