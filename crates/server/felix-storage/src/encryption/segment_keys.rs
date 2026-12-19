@@ -29,11 +29,14 @@ use super::keyring::{DataKeyId, Keyring, KeyringError, KeyringId, OpenKeyring};
 /// since the last rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RotationPolicy {
-    /// The newest key's age at which the next segment gets a new key.
+    /// The newest key's age at which the next segment gets a new key. A
+    /// rotation is asked for only by a new segment, so this bounds how long
+    /// new segments keep taking one key: a shard that starts no segment
+    /// keeps its key however old it gets.
     pub max_age: Duration,
     /// The bytes sealed since the last rotation at which the next segment
     /// gets a new key. Counted in memory, so a restart starts the count
-    /// again; `max_age` still bounds every key.
+    /// again; `max_age` still bounds the segments one key is given to.
     pub max_bytes: u64,
 }
 
@@ -111,6 +114,16 @@ impl Rotator {
         }
         let previous = self.previous.lock().clone()?;
         (previous.public_key().id() == named).then_some(previous)
+    }
+
+    /// Drop the requests no job will serve, when a job could not start or
+    /// panicked. A new segment asks again while a rotation is due, and the
+    /// next purge or rotation prunes; left set, they would make a later
+    /// prune-only wake rotate.
+    fn drop_requests(&self) {
+        self.rotation_asked.store(false, Ordering::Release);
+        self.prunes_served
+            .fetch_max(self.prunes_asked.load(Ordering::Acquire), Ordering::AcqRel);
     }
 }
 
@@ -242,6 +255,7 @@ impl SegmentKeys {
             .name("keyring-rotate".to_owned())
             .spawn(move || keys.in_background());
         if let Err(err) = spawned {
+            rotator.drop_requests();
             rotator.running.store(false, Ordering::Release);
             self.failed(rotator, &KeyringError::Io(err));
         }
@@ -251,7 +265,7 @@ impl SegmentKeys {
         let Some(rotator) = &self.0.rotator else {
             return;
         };
-        let _panic = ClearOnPanic(&rotator.running);
+        let _panic = ClearOnPanic(rotator);
         let pending = || {
             rotator.prunes_asked.load(Ordering::Acquire)
                 > rotator.prunes_served.load(Ordering::Acquire)
@@ -259,7 +273,8 @@ impl SegmentKeys {
         loop {
             // Only a new segment asks for a rotation: a prune of the keys of
             // removed files must not add one.
-            if rotator.rotation_asked.swap(false, Ordering::AcqRel) && !self.backing_off(rotator) {
+            // A request that lands during a backoff stays for after it.
+            if !self.backing_off(rotator) && rotator.rotation_asked.swap(false, Ordering::AcqRel) {
                 // Read before the rotation's scan starts: a request after
                 // this may come after the scan and is not served by it.
                 let asked = rotator.prunes_asked.load(Ordering::Acquire);
@@ -294,11 +309,16 @@ impl SegmentKeys {
             rotator.running.store(false, Ordering::Release);
             // A prune or rotation asked for after the checks above would
             // otherwise wait for the next request.
-            let more = pending() || rotator.rotation_asked.load(Ordering::Acquire);
+            let more = pending() || self.rotation_waiting(rotator);
             if !more || rotator.running.swap(true, Ordering::AcqRel) {
                 return;
             }
         }
+    }
+
+    /// A rotation was asked for and no backoff holds it back.
+    fn rotation_waiting(&self, rotator: &Rotator) -> bool {
+        rotator.rotation_asked.load(Ordering::Acquire) && !self.backing_off(rotator)
     }
 
     fn failed(&self, rotator: &Rotator, err: &KeyringError) {
@@ -318,7 +338,7 @@ impl SegmentKeys {
     pub(crate) fn settle(&self) {
         if let Some(rotator) = &self.0.rotator {
             while rotator.running.load(Ordering::Acquire)
-                || rotator.rotation_asked.load(Ordering::Acquire)
+                || self.rotation_waiting(rotator)
                 || rotator.prunes_asked.load(Ordering::Acquire)
                     > rotator.prunes_served.load(Ordering::Acquire)
             {
@@ -569,15 +589,16 @@ fn prune_unnamed(
     Ok(unnamed.len())
 }
 
-/// Clears a background job's running flag if it panics, so the next due
-/// rotation can start one. On a normal exit the job clears it itself: by
+/// Clears a background job's running flag and drops the requests it would
+/// have served if it panics, so the next due rotation can start one. On a normal exit the job clears it itself: by
 /// then the flag may belong to the next job.
-struct ClearOnPanic<'a>(&'a AtomicBool);
+struct ClearOnPanic<'a>(&'a Rotator);
 
 impl Drop for ClearOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.store(false, Ordering::Release);
+            self.0.drop_requests();
+            self.0.running.store(false, Ordering::Release);
         }
     }
 }

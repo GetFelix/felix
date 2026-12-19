@@ -659,3 +659,71 @@ fn a_prune_asked_for_during_a_rotation_is_not_lost() {
         "the prune asked for ran after it"
     );
 }
+
+#[test]
+fn requests_that_land_while_a_job_panics_are_dropped_not_left_pending() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    let during = keys.clone();
+    crate::disk_log::crash_point::probe_under(dir.path(), move || {
+        // Asked for while the job runs, so no new thread starts for them.
+        during.for_new_segment();
+        during.prune_in_background();
+        panic!("a fault in the store");
+    });
+    keys.for_new_segment();
+    let (done, settled) = std::sync::mpsc::channel();
+    let waiting = keys.clone();
+    std::thread::spawn(move || {
+        waiting.settle();
+        let _ = done.send(());
+    });
+    let outcome = settled.recv_timeout(Duration::from_secs(5));
+    crate::disk_log::crash_point::unprobe(dir.path());
+    assert!(
+        outcome.is_ok(),
+        "a request left pending with no job to serve it"
+    );
+    let rotator = keys.0.rotator.as_ref().unwrap();
+    assert!(!rotator.rotation_asked.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_rotation_asked_for_during_a_backoff_waits_for_it_to_pass() {
+    static NOW: AtomicU64 = AtomicU64::new(8 * DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(1));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let rotator = keys.0.rotator.as_ref().unwrap();
+    // A request that raced a failure: asked, then the backoff began.
+    rotator.rotation_asked.store(true, Ordering::Release);
+    rotator.retry_at_ms.store(9 * DAY_MS, Ordering::Release);
+
+    NOW.store(8 * DAY_MS + 1, Ordering::Relaxed);
+    keys.prune_in_background();
+    keys.settle();
+    assert!(
+        rotator.rotation_asked.load(Ordering::Acquire),
+        "kept for after the backoff"
+    );
+    assert_eq!(keys.current().newest().0, 1);
+
+    NOW.store(9 * DAY_MS, Ordering::Relaxed);
+    keys.prune_in_background();
+    keys.settle();
+    assert_eq!(
+        keys.current().newest().0,
+        2,
+        "served once the backoff passed"
+    );
+}
