@@ -236,11 +236,23 @@ async fn a_root_rotation_reseals_a_key_under_the_current_root() {
         ))
         .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "no such version");
+
+    // The right pair under the right root, sealed again rather than rewrapped:
+    // the private half is not the stored ciphertext, so it could be anything.
+    let resealed = encode(&SealedTenantKey::seal(&private, &new, &context).unwrap());
+    let response = app
+        .clone()
+        .oneshot(reseal(&kid, &resealed, &operator))
+        .await
+        .unwrap();
     assert_eq!(
         response.status(),
         StatusCode::BAD_REQUEST,
-        "another key's id"
+        "a different sealed private half"
     );
+    let stored = store.get_tenant_encryption_keys("t1").await.unwrap();
+    assert_eq!(stored.keys[0].sealed, encode(&under_old), "left as it was");
 
     let response = app
         .clone()

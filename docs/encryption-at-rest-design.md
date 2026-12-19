@@ -343,8 +343,8 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   the root it names (`RootSet`); new tenant keys are sealed under the new
   root. Each version is moved with
   `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65), which
-  takes only the same key pair sealed under the root the control plane now
-  holds, from an operator with `tenant.manage` on the cluster. The old file
+  takes only the same key pair, with the same sealed private half, rewrapped
+  under the root the control plane now holds, from an operator with `tenant.manage` on the cluster. The old file
   is removed once no tenant key names it. The operator tool that reseals
   every version is not built yet.
 - **Re-encryption** is only needed when a data key itself is believed
