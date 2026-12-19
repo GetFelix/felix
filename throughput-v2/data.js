@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797632651908,
+  "lastUpdate": 1797644471846,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87724,6 +87724,58 @@ window.BENCHMARK_DATA = {
             "range": "23919.24",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1631161.17\nmean: 1628988.52\nstdev: 23919.24\ncv: 1.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a2f08f0698badec885a8540c2c9a8cd0f8722ad9",
+          "message": "client: a shard read moves off a broker in use that no longer answers (#3959)\n\n* client: a shard read moves off a broker in use that no longer answers\n\nfollow_shard starts from the client in use and, on a failure, only forgot a\ncached route or followed a redirect. A read whose client in use pointed at a\ndead broker therefore dialled that broker again on every retry until the\nreconnect policy gave up, and the next call did the same: publishes and cache\nrequests replace the connection, but nothing on the shard read path did. A\ncluster client lost its reads for good once its first seed went down.\n\nA read (read, subscribe_range, offset_for_time and the consumer-group reads)\nnow replaces the client in use once when that broker does not answer, and asks\nthe new one. Writes through follow_shard (commit, group acks) are not sent\nagain, since they may have landed.\n\nThis is what failed the felixd nightly scale run whenever broker-1, its first\nseed, was the broker killed for the failover phase (GetFelix/felixd#371).\n\n* client: name the group reads that move, drop the redundant guard, test commit stays put\n\nSpec-Unaffected: client only\n\n* client: pin the broker in use before the commit test shuts it down\n\nSpec-Unaffected: client only",
+          "timestamp": "2026-12-19T01:31:30Z",
+          "tree_id": "0c8fad4f6362a3581094441443ff25ab4d3c0b99",
+          "url": "https://github.com/GetFelix/felix/commit/a2f08f0698badec885a8540c2c9a8cd0f8722ad9"
+        },
+        "date": 1797644471111,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 357397.72,
+            "range": "14486.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357397.72\nmean: 357284.44\nstdev: 14486.54\ncv: 4.05%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 357397.72,
+            "range": "14486.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357397.72\nmean: 357284.44\nstdev: 14486.54\ncv: 4.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 85723.67,
+            "range": "7702.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 85723.67\nmean: 82374.29\nstdev: 7702.08\ncv: 9.35%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 857236.74,
+            "range": "77020.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 857236.74\nmean: 823742.93\nstdev: 77020.81\ncv: 9.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
