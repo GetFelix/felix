@@ -499,6 +499,15 @@ impl Broker {
         let _ = self.tenant_added.set(TenantRemoved(Arc::new(hook)));
     }
 
+    /// Tell the [`Self::on_tenant_added`] hook that a snapshot lists `tenant`,
+    /// registered already or not: a delete and a create the feed missed look
+    /// like no change, and what was learned about the old tenant is stale.
+    pub fn tenant_listed(&self, tenant_id: &str) {
+        if let Some(hook) = self.tenant_added.get() {
+            (hook.0)(tenant_id);
+        }
+    }
+
     /// Ask `reads` before a read on an engine's log that could start below
     /// a head trim's floor. Only the first call counts.
     pub fn set_follower_reads(&self, reads: Arc<dyn FollowerReads>) {

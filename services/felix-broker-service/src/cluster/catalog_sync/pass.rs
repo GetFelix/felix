@@ -84,6 +84,9 @@ pub(super) async fn sync_into(
                 }
                 state.provisional.tenants.clear();
                 for tenant in snapshot.items {
+                    // Told even when it is registered already: a tenant deleted
+                    // and made again while the feed was missed looks unchanged.
+                    broker.tenant_listed(&tenant.tenant_id);
                     broker.register_tenant(tenant.tenant_id).await?;
                 }
                 state.next_tenant_seq = snapshot.next_seq;
