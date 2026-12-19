@@ -128,7 +128,7 @@ impl SegmentSet {
                 checksum_tail: self.config.repair_checksum_tail,
                 unsynced_from: None,
             },
-            self.config.keyring(),
+            self.config.keyring().as_deref(),
         )?;
         self.active = SegmentWriter::reopen(
             &self.dir,
@@ -224,7 +224,7 @@ impl SegmentSet {
             self.config.index_spacing_bytes,
             ScanStart::Full,
             TailRepair::default(),
-            self.config.keyring(),
+            self.config.keyring().as_deref(),
         )?;
         Ok(kept.last_generation.or_else(before))
     }
@@ -275,7 +275,11 @@ impl SegmentSet {
             let mut created = SegmentWriter::create_with_header(
                 &self.dir,
                 id,
-                new_header(base_offset, now_micros(), self.config.keyring())?,
+                new_header(
+                    base_offset,
+                    now_micros(),
+                    self.config.keyring_for_new_segment().as_deref(),
+                )?,
                 (
                     self.config.reserve_limit_bytes(),
                     self.config.index_spacing_bytes,

@@ -66,8 +66,8 @@ pub struct FrameLogConfig {
 }
 
 impl FrameLogConfig {
-    fn keyring(&self) -> Option<&OpenKeyring> {
-        self.keys.as_ref().map(|keys| &*keys.0)
+    fn keyring(&self) -> Option<std::sync::Arc<OpenKeyring>> {
+        self.keys.as_ref().map(SegmentKeys::current)
     }
 
     /// The header of a new segment at `start`, sealed under the newest data
@@ -78,7 +78,8 @@ impl FrameLogConfig {
         start: LogStart,
         switched: bool,
     ) -> Result<(FrameSegmentHeader, Option<SegmentKey>)> {
-        let seal = match self.keyring() {
+        let keyring = self.keys.as_ref().map(SegmentKeys::for_new_segment);
+        let seal = match &keyring {
             Some(keys) => Some(SegmentSeal {
                 key_id: keys.newest().0,
                 salt: SegmentSalt::generate()
@@ -93,13 +94,13 @@ impl FrameLogConfig {
             created_at_micros: now_micros(),
             switched,
         };
-        let key = header.segment_key(self.keyring())?;
+        let key = header.segment_key(keyring.as_deref())?;
         Ok((header, key))
     }
 
     /// Open the segment at `path` for reads, sealed or not.
     fn reader(&self, path: &Path, first: Index, label: &str) -> Result<FrameReader> {
-        FrameReader::open_with(path, first.get(), label, self.keyring())
+        FrameReader::open_with(path, first.get(), label, self.keyring().as_deref())
     }
 }
 

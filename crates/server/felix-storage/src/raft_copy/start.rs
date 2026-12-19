@@ -473,7 +473,7 @@ pub(super) async fn start_with(
                         base.base_end()
                     )));
                 }
-                copy_kept(kept, dir, config.keyring(), &step)?;
+                copy_kept(kept, dir, config.keyring().as_deref(), &step)?;
                 record_last = held::read(dir, &label, index_spacing_bytes)?
                     .last_record
                     .map(|(index, _)| index.get());
@@ -534,7 +534,7 @@ pub(super) async fn start_with(
         }
     }
     if let Some(floor) = &start.floor {
-        carried_floor::raise(dir, config.keyring(), floor.clone())?;
+        carried_floor::raise(dir, config.keyring().as_deref(), floor.clone())?;
         step()?;
     }
     // After the floor is raised, so a stream snapshot carries it to a
@@ -601,7 +601,7 @@ pub(super) async fn start_with(
         let generation = crate::raft_log::generation_of(term)?;
         crate::raft_log::snapshot::store_in(
             dir,
-            config.keyring(),
+            config.keyring().as_deref(),
             &folded.unwrap_or_else(|| StoredSnapshot {
                 last: Some(SnapshotId {
                     term,

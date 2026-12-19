@@ -7,15 +7,18 @@
 //! with each private half unwrapped by the root key's custody; tests answer
 //! from memory.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use felix_keys::{HybridPrivateKey, KeyId};
+use parking_lot::Mutex;
 
-use super::SegmentKeys;
 use super::keyring::{Keyring, KeyringError};
+use super::segment_keys::WeakSegmentKeys;
+use super::{RotationPolicy, SegmentKeys};
 
 /// What a node knows about whether a tenant's data is encrypted.
 #[derive(Clone)]
@@ -88,11 +91,23 @@ pub fn refused_keyring(err: &io::Error) -> Option<&KeyringError> {
 }
 
 /// Opens or makes the keyring of each shard a provider opens.
+///
+/// Each shard directory has one open handle at a time: a second open of a
+/// directory whose keyring is already open, unchanged on disk, answers the
+/// same [`SegmentKeys`], so a rotation one log makes is seen by every log of
+/// the shard. Opens of one directory take its slot's lock for the whole
+/// look-up, open and insert, so two at once cannot make two handles whose
+/// rotations would overwrite each other's file.
 pub struct KeyringSource {
     cluster: String,
     tenants: Arc<dyn TenantKeys>,
     now_ms: fn() -> u64,
+    rotation: RotationPolicy,
+    open: Arc<Mutex<HashMap<PathBuf, Slot>>>,
 }
+
+/// The open handle of one shard directory, locked across each open of it.
+type Slot = Arc<Mutex<WeakSegmentKeys>>;
 
 impl KeyringSource {
     /// A source for the shards of `cluster`, under the tenant keys in
@@ -102,7 +117,82 @@ impl KeyringSource {
             cluster: cluster.into(),
             tenants,
             now_ms: unix_ms,
+            rotation: RotationPolicy::default(),
+            open: Arc::default(),
         }
+    }
+
+    /// This source with each shard's newest data key rotating under
+    /// `policy` instead of the default.
+    #[must_use]
+    pub fn with_rotation(mut self, policy: RotationPolicy) -> Self {
+        self.rotation = policy;
+        self
+    }
+
+    /// This source reading the time from `now_ms`, for a test.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, now_ms: fn() -> u64) -> Self {
+        self.now_ms = now_ms;
+        self
+    }
+
+    /// The keys of every shard open now, with its directory.
+    pub fn open_shards(&self) -> Vec<(PathBuf, SegmentKeys)> {
+        let slots: Vec<(PathBuf, Slot)> = {
+            let mut open = self.open.lock();
+            Self::clear_closed(&mut open);
+            open.iter()
+                .map(|(dir, slot)| (dir.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        slots
+            .into_iter()
+            .filter_map(|(dir, slot)| Some((dir, slot.lock().upgrade()?)))
+            .collect()
+    }
+
+    /// The slot for `dir`, made if there is none.
+    fn slot(&self, dir: &Path) -> Slot {
+        let mut open = self.open.lock();
+        // Closed shards leave entries behind; clearing them at each doubling
+        // keeps the map near the number open at a constant cost per open.
+        if open.len() >= 64 && open.len().is_power_of_two() {
+            Self::clear_closed(&mut open);
+        }
+        Arc::clone(
+            open.entry(dir.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(WeakSegmentKeys::none()))),
+        )
+    }
+
+    /// Drop the slots of closed shards. A slot someone else holds is kept:
+    /// they may be opening it, and a second slot for one directory would let
+    /// two opens race.
+    fn clear_closed(open: &mut HashMap<PathBuf, Slot>) {
+        open.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.try_lock().is_none_or(|keys| keys.upgrade().is_some())
+        });
+    }
+
+    fn rotating(
+        &self,
+        open: super::OpenKeyring,
+        stored: &Keyring,
+        dir: &Path,
+        scope: Vec<u8>,
+        key: Arc<HybridPrivateKey>,
+    ) -> SegmentKeys {
+        SegmentKeys::rotating(
+            open,
+            stored,
+            dir.to_path_buf(),
+            scope,
+            key,
+            self.rotation,
+            self.now_ms,
+        )
     }
 
     /// The keyring of the shard in `dir`, which belongs to `tenant`.
@@ -130,6 +220,27 @@ impl KeyringSource {
         tenant: &str,
         status: impl FnOnce() -> TenantStatus,
     ) -> Result<Option<SegmentKeys>, KeyringError> {
+        let slot = self.slot(dir);
+        let mut held = slot.lock();
+        if let Some(keys) = held.upgrade()
+            && keys.is_stored_in(dir)?
+        {
+            return Ok(Some(keys));
+        }
+        let keys = self.open_new(dir, tenant, status)?;
+        if let Some(keys) = &keys {
+            *held = keys.downgrade();
+        }
+        Ok(keys)
+    }
+
+    /// A new handle for `dir`, under its slot's lock.
+    fn open_new(
+        &self,
+        dir: &Path,
+        tenant: &str,
+        status: impl FnOnce() -> TenantStatus,
+    ) -> Result<Option<SegmentKeys>, KeyringError> {
         let scope = scope(&self.cluster, tenant);
         if let Some(keyring) = Keyring::load(dir)? {
             let wrapped_to = keyring.tenant_key();
@@ -138,7 +249,7 @@ impl KeyringSource {
                 .by_id(tenant, wrapped_to)
                 .ok_or(KeyringError::MissingTenantKey(wrapped_to))?;
             let open = keyring.open(&scope, &key)?;
-            return Ok(Some(SegmentKeys::new(open)));
+            return Ok(Some(self.rotating(open, &keyring, dir, scope, key)));
         }
         let key = match status() {
             TenantStatus::Encrypts(key) => key,
@@ -152,7 +263,7 @@ impl KeyringSource {
         // keyring in it.
         crate::io::create_dir_all_durable(dir)?;
         keyring.store(dir)?;
-        Ok(Some(SegmentKeys::new(open)))
+        Ok(Some(self.rotating(open, &keyring, dir, scope, key)))
     }
 
     /// A source that answers `tenant`'s status as it is now for as long as it
@@ -167,6 +278,8 @@ impl KeyringSource {
                 status: self.tenants.status(tenant),
             }),
             now_ms: self.now_ms,
+            rotation: self.rotation,
+            open: Arc::clone(&self.open),
         }
     }
 

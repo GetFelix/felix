@@ -402,8 +402,20 @@ impl LogConfig {
 
 impl LogConfig {
     /// The keyring sealed segments are read and written under, if any.
-    pub(crate) fn keyring(&self) -> Option<&crate::encryption::OpenKeyring> {
-        self.keys.as_ref().map(|keys| &*keys.0)
+    pub(crate) fn keyring(&self) -> Option<std::sync::Arc<crate::encryption::OpenKeyring>> {
+        self.keys
+            .as_ref()
+            .map(crate::encryption::SegmentKeys::current)
+    }
+
+    /// The keys a new segment is sealed under: [`Self::keyring`]. Starts a
+    /// background rotation when the newest key is due for one.
+    pub(crate) fn keyring_for_new_segment(
+        &self,
+    ) -> Option<std::sync::Arc<crate::encryption::OpenKeyring>> {
+        self.keys
+            .as_ref()
+            .map(crate::encryption::SegmentKeys::for_new_segment)
     }
 
     /// This configuration for the shard of `tenant` in `dir`: with that

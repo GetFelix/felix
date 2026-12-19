@@ -35,7 +35,12 @@ impl FrameProducers {
         tail: Offset,
         mut read: impl FnMut() -> crate::Result<Vec<LogRecord>>,
     ) -> crate::Result<Self> {
-        let saved = load_forgotten(dir, keys.as_ref().map(|keys| &*keys.0))?;
+        let saved = load_forgotten(
+            dir,
+            keys.as_ref()
+                .map(crate::encryption::SegmentKeys::current)
+                .as_deref(),
+        )?;
         let mut state = ProducerState {
             raft: true,
             ..ProducerState::default()
@@ -184,7 +189,14 @@ impl FrameProducers {
 
     fn save(&mut self, current: SavedForgotten) -> crate::Result<()> {
         if self.saved != current {
-            store_forgotten(&self.dir, self.keys.as_ref().map(|keys| &*keys.0), &current)?;
+            store_forgotten(
+                &self.dir,
+                self.keys
+                    .as_ref()
+                    .map(crate::encryption::SegmentKeys::current)
+                    .as_deref(),
+                &current,
+            )?;
             self.saved = current;
         }
         Ok(())

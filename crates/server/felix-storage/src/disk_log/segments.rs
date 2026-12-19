@@ -73,7 +73,7 @@ impl Drop for SegmentSet {
 
 impl SegmentSet {
     /// The keyring this log seals under, if it has one.
-    pub(super) fn keyring(&self) -> Option<&crate::encryption::OpenKeyring> {
+    pub(super) fn keyring(&self) -> Option<std::sync::Arc<crate::encryption::OpenKeyring>> {
         self.config.keyring()
     }
 

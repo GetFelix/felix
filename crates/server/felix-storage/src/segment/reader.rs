@@ -262,7 +262,11 @@ impl SegmentReader {
     fn read_header(&self, shard_label: &str) -> Result<&(u64, Option<SegmentKey>)> {
         let mut buf = [0u8; SEALED_SEGMENT_HEADER_LEN as usize];
         let read = read_at(&self.file, &mut buf, 0)?;
-        let keys = self.keys.as_ref().map(|keys| &*keys.0);
+        let held = self
+            .keys
+            .as_ref()
+            .map(crate::encryption::SegmentKeys::current);
+        let keys = held.as_deref();
         let checked = SegmentHeader::decode(&buf[..read])
             .and_then(|header| Ok((header.encoded_len(), header.segment_key(keys)?)))
             .map_err(|err: Corruption| {

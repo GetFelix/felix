@@ -845,16 +845,13 @@ async fn a_shard_of_an_encrypting_tenant_is_sealed_under_its_own_keyring() {
 
     let other = provider.open_shard(&shard("refunds")).expect("open");
     let other_keys = other.config().keys.clone().expect("a keyring");
-    assert_ne!(keys.0.id(), other_keys.0.id(), "one keyring per shard");
+    assert_ne!(keys.id(), other_keys.id(), "one keyring per shard");
     provider.shutdown().await.expect("shutdown");
     assert!(!in_the_clear(dir.path(), b"secret-order-payload"));
 
     let reopened = DiskLogProvider::new(dir.path(), keyring_config(&key)).expect("provider");
     let log = reopened.open_shard(&shard("orders")).expect("reopen");
-    assert_eq!(
-        log.config().keys.as_ref().map(|k| k.0.id()),
-        Some(keys.0.id())
-    );
+    assert_eq!(log.config().keys.as_ref().map(|k| k.id()), Some(keys.id()));
     let read = log
         .read_range(ReadRange {
             start: 0,
@@ -865,6 +862,71 @@ async fn a_shard_of_an_encrypting_tenant_is_sealed_under_its_own_keyring() {
         .records;
     assert_eq!(read.len(), 1);
     assert_eq!(&read[0].payload[..], b"secret-order-payload");
+    reopened.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn segments_rolled_after_a_rotation_seal_under_the_new_key_and_all_read_back() {
+    let dir = tempdir().expect("dir");
+    let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    // Every bytes sealed bring a rotation, so each rolled segment gets a key.
+    let rotating = |key: &Arc<felix_keys::HybridPrivateKey>| {
+        let tenants = Arc::new(OneTenant(Arc::clone(key)));
+        LogConfig {
+            segment_size_bytes: 4096,
+            keyrings: Some(crate::encryption::Keyrings::new(
+                crate::encryption::KeyringSource::new("cluster", tenants).with_rotation(
+                    crate::encryption::RotationPolicy {
+                        max_age: std::time::Duration::from_secs(1 << 40),
+                        max_bytes: 1,
+                    },
+                ),
+            )),
+            ..config()
+        }
+    };
+    let payloads: Vec<String> = (0..40)
+        .map(|n| format!("rotated-payload-{n:03}-{}", "x".repeat(300)))
+        .collect();
+    let provider = DiskLogProvider::new(dir.path(), rotating(&key)).expect("provider");
+    let log = provider.open_shard(&shard("orders")).expect("open");
+    let keys = log.config().keys.clone().expect("a keyring");
+    for payload in &payloads {
+        log.append(&[record(payload)]).await.expect("append");
+        // A roll only starts a rotation; let it land before the next.
+        keys.settle();
+    }
+    let held = keys.current().key_ids().count();
+    assert!(held > 2, "rolled segments rotated the key, holds {held}");
+    provider.shutdown().await.expect("shutdown");
+    assert!(!in_the_clear(dir.path(), b"rotated-payload"));
+
+    let reopened = DiskLogProvider::new(dir.path(), rotating(&key)).expect("provider");
+    let log = reopened.open_shard(&shard("orders")).expect("reopen");
+    assert_eq!(
+        log.config()
+            .keys
+            .as_ref()
+            .map(|keys| keys.current().key_ids().count()),
+        Some(held),
+        "every key was stored"
+    );
+    let mut read = Vec::new();
+    while read.len() < payloads.len() {
+        let batch = log
+            .read_range(ReadRange {
+                start: u64::try_from(read.len()).expect("small"),
+                max_bytes: 1 << 20,
+            })
+            .await
+            .expect("read")
+            .records;
+        assert!(!batch.is_empty(), "read stalled at {}", read.len());
+        read.extend(batch);
+    }
+    for (record, payload) in read.iter().zip(&payloads) {
+        assert_eq!(&record.payload[..], payload.as_bytes());
+    }
     reopened.shutdown().await.expect("shutdown");
 }
 

@@ -44,7 +44,8 @@ impl FrameHead {
             })
             .collect();
         let mut head = Head::new(entries);
-        let keyring = keys.as_ref().map(|keys| &*keys.0);
+        let held = keys.as_ref().map(crate::encryption::SegmentKeys::current);
+        let keyring = held.as_deref();
         if let Some(carried) = carried_floor::load(dir, keyring).map_err(StorageError::Io)? {
             head.carry(entry_of(carried));
         }
@@ -123,7 +124,11 @@ impl FrameHead {
 
     /// See [`crate::DiskLog::carry_floor`]: on disk before it applies.
     pub(crate) fn carry(&mut self, carried: CarriedFloor) -> Result<()> {
-        let keyring = self.keys.as_ref().map(|keys| &*keys.0);
+        let held = self
+            .keys
+            .as_ref()
+            .map(crate::encryption::SegmentKeys::current);
+        let keyring = held.as_deref();
         let kept = carried_floor::raise(&self.dir, keyring, carried).map_err(StorageError::Io)?;
         self.head.carry(entry_of(kept));
         Ok(())

@@ -206,7 +206,8 @@ async fn a_snapshot_end_is_read_from_a_sealed_snapshot() {
         SnapshotStore::open_with(dir.path(), Some(ends), Some(keys.clone())).expect("open");
     assert_eq!(reopened.covered_end(), end);
     assert_eq!(
-        crate::raft_log::snapshot::end_in(dir.path(), Some(&keys.0), Some(ends)).expect("end"),
+        crate::raft_log::snapshot::end_in(dir.path(), Some(&keys.current()), Some(ends))
+            .expect("end"),
         end
     );
 }

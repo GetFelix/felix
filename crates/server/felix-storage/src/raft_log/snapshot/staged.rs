@@ -77,7 +77,7 @@ impl StagedSnapshot {
         // The file's first bytes: the seal header when sealed, then the
         // snapshot header and the metadata, sealed or not.
         let mut sealer = match shared.keyring() {
-            Some(keys) => Some(Box::new(Sealer::new(keys, &header)?)),
+            Some(keys) => Some(Box::new(Sealer::new(&keys, &header)?)),
             None => None,
         };
         let mut start = Vec::with_capacity(SEAL_HEADER_LEN + HEADER_LEN + meta.len());
@@ -258,7 +258,11 @@ impl StagedSnapshot {
         self.file = Some(file);
         let mut bytes = bytes?;
         if sealed::is_sealed(&bytes) {
-            bytes = sealed::open(self.shared.keyring(), &bytes, "a received snapshot")?;
+            bytes = sealed::open(
+                self.shared.keyring().as_deref(),
+                &bytes,
+                "a received snapshot",
+            )?;
         }
         let snapshot = decode_owned(Bytes::from(bytes))
             .ok_or_else(|| invalid("a received snapshot does not decode".to_string()))?;
@@ -277,7 +281,7 @@ impl StagedSnapshot {
             let path = self.shared.dir.join(RECEIVE_NAME);
             let shared = Arc::clone(&self.shared);
             let reader = felix_common::blocking::spawn(move || {
-                StoredReader::open_path(&path, shared.keyring())
+                StoredReader::open_path(&path, shared.keyring().as_deref())
             })
             .await
             .map_err(io::Error::other)??;
@@ -334,7 +338,7 @@ impl StagedSnapshot {
                 let prefix = match shared.ends {
                     Some(_) => data_prefix(
                         &shared.dir.join(RECEIVE_NAME),
-                        shared.keyring(),
+                        shared.keyring().as_deref(),
                         meta_len as usize,
                         prefix_len,
                     )?,
@@ -396,7 +400,7 @@ impl StoredReader {
     pub(super) async fn open(shared: Arc<Shared>) -> io::Result<Option<Self>> {
         felix_common::blocking::spawn(move || {
             let _stored = shared.stored.lock();
-            Self::open_path(&shared.dir.join(FILE_NAME), shared.keyring())
+            Self::open_path(&shared.dir.join(FILE_NAME), shared.keyring().as_deref())
         })
         .await
         .map_err(io::Error::other)?

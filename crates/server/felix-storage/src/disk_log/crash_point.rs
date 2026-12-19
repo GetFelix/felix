@@ -78,35 +78,40 @@ fn stop_or_count(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 type Probe = Box<dyn FnMut() + Send>;
 
+/// One probe per directory, so tests running at once keep their own.
 #[cfg(test)]
-static PROBE: parking_lot::Mutex<Option<(std::path::PathBuf, Probe)>> =
-    parking_lot::Mutex::new(None);
+static PROBES: parking_lot::Mutex<Vec<(std::path::PathBuf, Probe)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Run `probe` at every step of a write in or below `dir`, until
 /// [`unprobe`], so a test can look at the files between two steps.
 #[cfg(test)]
 pub(crate) fn probe_under(dir: &Path, probe: impl FnMut() + Send + 'static) {
-    *PROBE.lock() = Some((dir.to_path_buf(), Box::new(probe)));
+    let mut probes = PROBES.lock();
+    probes.retain(|(under, _)| under != dir);
+    probes.push((dir.to_path_buf(), Box::new(probe)));
 }
 
+/// Stop the probe [`probe_under`] set for `dir`.
 #[cfg(test)]
-pub(crate) fn unprobe() {
-    PROBE.lock().take();
+pub(crate) fn unprobe(dir: &Path) {
+    PROBES.lock().retain(|(under, _)| under != dir);
 }
 
 #[cfg(test)]
 fn run_probe(dir: &Path) {
     // Taken out while it runs, so a step it reaches itself does not run it
     // again.
-    let mut slot = PROBE.lock();
-    let Some((under, mut probe)) = slot.take_if(|(under, _)| dir.starts_with(under)) else {
+    let mut probes = PROBES.lock();
+    let Some(at) = probes.iter().position(|(under, _)| dir.starts_with(under)) else {
         return;
     };
-    drop(slot);
+    let (under, mut probe) = probes.swap_remove(at);
+    drop(probes);
     probe();
-    let mut slot = PROBE.lock();
-    if slot.is_none() {
-        *slot = Some((under, probe));
+    let mut probes = PROBES.lock();
+    if !probes.iter().any(|(other, _)| *other == under) {
+        probes.push((under, probe));
     }
 }
 

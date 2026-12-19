@@ -16,44 +16,19 @@
 
 mod body_key;
 mod keyring;
+mod segment_keys;
 mod source;
 
 pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, SnapshotKey, TAG_LEN};
 pub use keyring::{
     DataKeyId, KEYRING_FILE, Keyring, KeyringError, KeyringId, MAX_DATA_KEYS, OpenKeyring,
 };
+pub use segment_keys::{RotationPolicy, SegmentKeys};
 pub use source::{
     KeyringSource, Keyrings, ShardKeyringError, TenantKeys, TenantStatus, refused_keyring, scope,
 };
 
-use std::sync::Arc;
-
 use crate::error::{Corruption, CorruptionKind};
-
-/// The keyring a log seals its segments under, shared by its shard. Two are
-/// equal only when they are the same keyring.
-#[derive(Clone)]
-pub struct SegmentKeys(pub Arc<OpenKeyring>);
-
-impl SegmentKeys {
-    pub fn new(keys: OpenKeyring) -> Self {
-        Self(Arc::new(keys))
-    }
-}
-
-impl std::fmt::Debug for SegmentKeys {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl PartialEq for SegmentKeys {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for SegmentKeys {}
 
 /// The bytes to store for a file replaced whole: sealed under `keys` when
 /// there is a keyring, as given otherwise.
