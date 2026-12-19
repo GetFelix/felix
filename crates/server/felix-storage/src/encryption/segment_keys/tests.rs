@@ -495,6 +495,45 @@ fn a_background_job_that_panics_does_not_stop_later_ones() {
 }
 
 #[test]
+fn a_prune_alone_drops_keys_and_adds_none_while_a_rotation_is_due() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(
+        now,
+        RotationPolicy {
+            max_age: Duration::from_secs(u64::MAX / 2_000),
+            max_bytes: 1,
+        },
+    );
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    keys.rotate().unwrap();
+    // Bytes sealed under key 2 make a rotation due, but no new segment has
+    // asked for one.
+    let current = keys.current();
+    let salt = SegmentSalt::generate().unwrap();
+    let key = SegmentKey::derive(&current, current.newest().0, 0, &salt).unwrap();
+    let mut body = vec![0u8; 10];
+    key.seal(0, b"header", &mut body);
+    assert!(keys.rotation_due());
+
+    keys.prune_in_background();
+    keys.settle();
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![2],
+        "key 1 went and none was added"
+    );
+    assert_eq!(keys.current().newest().0, 2);
+
+    // The next segment asks for the rotation that is due.
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![2, 3]);
+}
+
+#[test]
 fn a_prune_asked_for_during_a_rotation_is_not_lost() {
     static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
     fn now() -> u64 {
