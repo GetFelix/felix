@@ -219,7 +219,7 @@ impl PeerPool {
         progress_within: Duration,
     ) -> Result<Arc<Self>> {
         let addr = "0.0.0.0:0".parse().expect("literal address");
-        let client_config = tls::client_config(tls.as_deref())?;
+        let client_config = tls::client_config(tls.as_deref(), config.hybrid_key_exchange_only)?;
         // A control endpoint stays on its runtime even with the QUIC I/O
         // runtime pool on, where it would share a thread with every other
         // client endpoint.

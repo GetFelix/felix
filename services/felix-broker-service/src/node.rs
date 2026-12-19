@@ -216,6 +216,7 @@ where
     );
     let mut config = config;
     offer_client_certs(&mut config);
+    hybrid_peer_key_exchange(&mut config, durable_config.is_some());
     if let Some(membership) = config.membership.as_mut() {
         membership.durable_storage = durable_config.is_some();
     }
@@ -985,6 +986,19 @@ where
 fn offer_client_certs(config: &mut crate::config::BrokerConfig) {
     if let Some(peer) = config.peer_transport.as_mut() {
         peer.client_certs = config.client_tls.bind_subject;
+    }
+}
+
+/// Use only hybrid post-quantum key exchange on peer links when this broker
+/// encrypts at rest: it has a root key and durable storage to seal. Entries
+/// and snapshots cross those links decoded, so a classical exchange recorded
+/// now would expose what the disk keeps sealed once it can be broken. Every Felix build offers a hybrid group first, so
+/// this refuses no Felix peer.
+fn hybrid_peer_key_exchange(config: &mut crate::config::BrokerConfig, durable: bool) {
+    // A root key without durable storage encrypts nothing (`encryption::keyrings`).
+    let encrypted = durable && config.encryption_root_key_file.is_some();
+    if let Some(peer) = config.peer_transport.as_mut() {
+        peer.hybrid_key_exchange_only = encrypted;
     }
 }
 

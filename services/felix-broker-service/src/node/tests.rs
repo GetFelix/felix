@@ -325,6 +325,37 @@ fn client_certs_are_offered_exactly_when_the_broker_binds_subjects() {
     );
 }
 
+/// **Peer links use only hybrid key exchange exactly when the broker
+/// encrypts at rest.** Off, the default list still offers a hybrid group
+/// first; on, a classical one is refused.
+#[test]
+fn peer_links_are_hybrid_only_exactly_when_the_broker_encrypts() {
+    let hybrid_only = |root_key: bool, durable: bool| {
+        let mut config = crate::config::BrokerConfig {
+            peer_transport: Some(felix_replication::peer::PeerTransportConfig::default()),
+            encryption_root_key_file: root_key.then(|| "root.key".into()),
+            ..crate::config::BrokerConfig::default()
+        };
+        hybrid_peer_key_exchange(&mut config, durable);
+        config
+            .peer_transport
+            .expect("peer transport")
+            .hybrid_key_exchange_only
+    };
+    assert!(
+        hybrid_only(true, true),
+        "an encrypting broker must refuse classical"
+    );
+    assert!(
+        !hybrid_only(false, true),
+        "a broker that does not encrypt keeps the default list"
+    );
+    assert!(
+        !hybrid_only(true, false),
+        "a root key with no durable storage encrypts nothing"
+    );
+}
+
 /// Point a standalone durable broker at `data`, answering probes on
 /// `metrics`. Its control plane does not answer and it has no token, so it
 /// opens storage without one and never becomes ready.

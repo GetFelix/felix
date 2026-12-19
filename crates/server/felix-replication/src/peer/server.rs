@@ -226,6 +226,9 @@ pub struct PeerServer {
     /// Where the listener bound, and its QUIC settings, for a second one.
     bind: std::net::SocketAddr,
     quic: felix_transport::TransportConfig,
+    /// [`super::PeerTransportConfig::hybrid_key_exchange_only`], for the
+    /// control listener.
+    hybrid_only: bool,
     control: Option<ControlListener>,
 }
 
@@ -266,7 +269,7 @@ impl PeerServer {
         let quic = config.quic_transport();
         let server = QuicServer::bind(
             config.bind,
-            tls::server_config(tls.as_deref())?,
+            tls::server_config(tls.as_deref(), config.hybrid_key_exchange_only)?,
             quic.clone(),
         )
         .context("bind internal QUIC listener")?;
@@ -288,6 +291,7 @@ impl PeerServer {
             raft: None,
             bind: config.bind,
             quic,
+            hybrid_only: config.hybrid_key_exchange_only,
             control: None,
         })
     }
@@ -304,7 +308,7 @@ impl PeerServer {
         let _on = runtime.enter();
         let server = QuicServer::bind_on_current_runtime(
             std::net::SocketAddr::new(self.bind.ip(), 0),
-            tls::server_config(self.tls.as_deref())?,
+            tls::server_config(self.tls.as_deref(), self.hybrid_only)?,
             self.quic.clone(),
         )
         .context("bind internal Raft control listener")?;

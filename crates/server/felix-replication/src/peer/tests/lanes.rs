@@ -121,7 +121,7 @@ async fn greet_as(
 pub(super) async fn connect(listener: &Listener) -> felix_transport::QuicConnection {
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");

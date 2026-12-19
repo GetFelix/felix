@@ -157,7 +157,7 @@ async fn a_frame_kind_this_broker_does_not_know_is_refused_without_ending_the_st
 
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");
@@ -231,7 +231,7 @@ async fn the_listener_refuses_past_its_inbound_connection_limit() {
 
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
         TransportConfig::default(),
     )
     .expect("bind");

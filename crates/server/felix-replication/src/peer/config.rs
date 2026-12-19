@@ -160,6 +160,13 @@ pub struct PeerTransportConfig {
     /// to client certificates, since only then does it check a forwarded
     /// chain; any other owner is sent forwards exactly as before.
     pub client_certs: bool,
+    /// Offer and accept only hybrid post-quantum key exchange on peer
+    /// connections ([`super::tls::HYBRID_KX_GROUPS`]). A broker that
+    /// encrypts at rest sets it: entries and snapshots cross this link
+    /// decoded, so a classical exchange recorded now could be broken later
+    /// and expose what the disk keeps sealed. Every Felix build offers
+    /// `X25519MLKEM768` first, so this refuses no Felix peer.
+    pub hybrid_key_exchange_only: bool,
 }
 
 /// Where a broker's peer identity comes from. All three or none: a listener
@@ -197,6 +204,7 @@ impl Default for PeerTransportConfig {
             #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
             partition_file: None,
             client_certs: false,
+            hybrid_key_exchange_only: false,
         }
     }
 }

@@ -385,7 +385,12 @@ data and keys in flight:
 - Peer connections carry decoded entries and snapshots. Felix's rustls
   provider already offers `X25519MLKEM768` first, but falls back to a
   classical group if the peer does not offer it. With encryption at rest on,
-  the peer listener and dialer offer hybrid groups only.
+  the peer listener and dialer offer hybrid groups only
+  (`PeerTransportConfig::hybrid_key_exchange_only`, set from the root key
+  file): `X25519MLKEM768`, `SECP256R1MLKEM768` and `SECP384R1MLKEM1024`, in
+  that order. A broker without encryption still offers `X25519MLKEM768`
+  first, so the two agree on it and turning encryption on refuses no Felix
+  peer.
 - The connection to a KMS carries data keys. It must negotiate a hybrid
   group unless the operator opts out by name.
 - Client connections carry payloads, which are the client's to protect.
