@@ -341,8 +341,12 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   as their root key and the old one in
   `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`, and open each tenant key under
   the root it names (`RootSet`); new tenant keys are sealed under the new
-  root. The old file is removed once no tenant key names it. The reseal
-  command and the operator tool are not built yet.
+  root. Each version is moved with
+  `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65), which
+  takes only the same key pair sealed under the root the control plane now
+  holds, from an operator with `tenant.manage` on the cluster. The old file
+  is removed once no tenant key names it. The operator tool that reseals
+  every version is not built yet.
 - **Re-encryption** is only needed when a data key itself is believed
   exposed. Rotating the key stops new data using it, and retention ages out
   the old data. For a stream that keeps data for a long time,

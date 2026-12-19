@@ -142,6 +142,20 @@ impl MetadataStore {
         writes::add_tenant_encryption_key(self.port(), tenant_id, key).await
     }
 
+    /// Replace the sealed form of the tenant's key version `kid`: the same
+    /// key pair sealed under another root key, in a root rotation. The
+    /// caller checks that `sealed` is that pair. `NotFound` when the tenant
+    /// or version does not exist; `Conflict` when the group is below the
+    /// level that reseals.
+    pub async fn reseal_tenant_encryption_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+        sealed: String,
+    ) -> StoreResult<crate::model::TenantEncryptionKeys> {
+        writes::reseal_tenant_encryption_key(self.port(), tenant_id, kid, sealed).await
+    }
+
     /// Add `key` to the tenant's verification keys without signing with it.
     ///
     /// The first step of a rotation: the key is published in the JWKS so

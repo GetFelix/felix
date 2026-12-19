@@ -12,21 +12,29 @@
 //! in-memory store) and the tenant, so a sealed key copied to another tenant
 //! or another cluster does not open. See "Sealing a tenant key" in
 //! `docs/encryption-at-rest-design.md`.
+//!
+//! A root rotation moves each version to the new root without changing the
+//! key pair: something that holds the old root's private half reseals it and
+//! puts it back with `PUT .../encryption-keys/{kid}`, which accepts only the
+//! same pair sealed under the root the control plane now holds.
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Json as JsonBody, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, SealedTenantKey};
 
 use crate::api::AppState;
 use crate::api::ensure_tenant_exists;
+use crate::api::error::api_validation_error;
 use crate::api::error::{
     ApiError, api_conflict, api_error, api_internal, api_internal_message, api_not_enabled,
     api_not_found,
 };
 use crate::auth::bearer::{require_cluster_action, require_tenant_action};
 use crate::auth::rbac::authorize::{ACTION_NODE_VIEW, ACTION_TENANT_MANAGE, ParsedObject};
-use crate::model::{EncryptionKeysSnapshot, TenantEncryptionKey, TenantEncryptionKeys};
+use crate::model::{
+    EncryptionKeysSnapshot, ResealEncryptionKeyRequest, TenantEncryptionKey, TenantEncryptionKeys,
+};
 use crate::store::identity::{GroupIdentity, IdentityPending};
 use crate::store::{StoreError, StoreResult};
 
@@ -133,6 +141,74 @@ pub async fn add_encryption_key(
     Ok((StatusCode::CREATED, Json(keys)))
 }
 
+/// Replace version `kid`'s sealed form with the same key pair sealed under
+/// the current root key: one step of a root rotation. Needs `tenant.manage`
+/// on the cluster, not a tenant's: a form brokers cannot open would stop the
+/// tenant's shards opening, and only the operator rotating the root has one
+/// to give.
+#[utoipa::path(
+    put,
+    path = "/v1/tenants/{tenant_id}/encryption-keys/{kid}",
+    tag = "auth",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant identifier"),
+        ("kid" = String, Path, description = "The key version to reseal")
+    ),
+    request_body = ResealEncryptionKeyRequest,
+    responses(
+        (status = 200, body = TenantEncryptionKeys),
+        (status = 400, description = "Not the version's key pair, or not sealed under the current root key"),
+        (status = 403),
+        (status = 404, description = "No such tenant or version, or no root key is configured"),
+        (status = 409, description = "A member is below the metadata level that reseals")
+    )
+)]
+pub async fn reseal_encryption_key(
+    Path((tenant_id, kid)): Path<(String, String)>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    JsonBody(request): JsonBody<ResealEncryptionKeyRequest>,
+) -> Result<Json<TenantEncryptionKeys>, ApiError> {
+    require_cluster_action(&state, &headers, ACTION_TENANT_MANAGE).await?;
+    let Some(root) = state.encryption_root.clone() else {
+        return Err(api_not_enabled(
+            "encryption at rest is not configured: set FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE \
+             or FELIX_ENCRYPTION_TRANSIT_ADDR",
+        ));
+    };
+    check_reseal(&request.sealed, &kid, root.root_id())?;
+    answer(
+        state
+            .store
+            .reseal_tenant_encryption_key(&tenant_id, &kid, request.sealed)
+            .await,
+    )
+}
+
+/// `sealed` is version `kid`'s key pair, sealed under the root `root`. The
+/// private half is not checked: only the root's holder can open it.
+fn check_reseal(sealed: &str, kid: &str, root: felix_keys::KeyId) -> Result<(), ApiError> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(sealed)
+        .map_err(|_| api_validation_error("sealed is not base64"))?;
+    let key = SealedTenantKey::decode(&bytes).map_err(|err| {
+        api_validation_error(&format!("sealed is not a sealed tenant key: {err}"))
+    })?;
+    if key.id().to_string() != kid {
+        return Err(api_validation_error(&format!(
+            "sealed holds key {}, not {kid}",
+            key.id()
+        )));
+    }
+    if key.root() != root {
+        return Err(api_validation_error(&format!(
+            "sealed is under root key {}, not the current root {root}",
+            key.root()
+        )));
+    }
+    Ok(())
+}
+
 /// The cluster a seal binds: the metadata group's id, or empty for a store
 /// with no group. A group that has not recorded one yet is asked again.
 async fn cluster_id(state: &AppState) -> Result<String, ApiError> {
@@ -168,6 +244,43 @@ fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reseal_must_be_the_same_key_under_the_current_root() {
+        use felix_keys::{HybridPrivateKey, KeyCustody, LocalCustody};
+        let old = LocalCustody::generate().unwrap();
+        let new = LocalCustody::generate().unwrap();
+        let private = HybridPrivateKey::generate().unwrap();
+        let context = SealedTenantKey::context("group-a", "t1");
+        let under_old = SealedTenantKey::seal(&private, &old, &context).unwrap();
+        let moved = under_old.rewrap(&old, &new, &context).unwrap();
+        let encode =
+            |key: &SealedTenantKey| base64::engine::general_purpose::STANDARD.encode(key.encode());
+        let kid = under_old.id().to_string();
+
+        check_reseal(&encode(&moved), &kid, new.root_id()).expect("same key, current root");
+        let err = check_reseal(&encode(&under_old), &kid, new.root_id()).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.body.message.contains("not the current root"),
+            "{}",
+            err.body.message
+        );
+
+        let other =
+            SealedTenantKey::seal(&HybridPrivateKey::generate().unwrap(), &new, &context).unwrap();
+        let err = check_reseal(&encode(&other), &kid, new.root_id()).unwrap_err();
+        assert!(
+            err.body.message.contains(&format!("not {kid}")),
+            "{}",
+            err.body.message
+        );
+
+        for garbage in ["not base64!", "AAAA"] {
+            let err = check_reseal(garbage, &kid, new.root_id()).unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{garbage}");
+        }
+    }
 
     #[test]
     fn a_group_without_an_identity_yet_is_503_not_ready() {

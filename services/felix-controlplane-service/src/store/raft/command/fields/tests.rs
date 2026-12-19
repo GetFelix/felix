@@ -973,6 +973,11 @@ fn commands() -> Vec<MetaCommand> {
             tenant_id: s("t"),
             key: encryption_key(),
         },
+        MetaCommand::ResealTenantEncryptionKey {
+            tenant_id: s("t"),
+            kid: s("k"),
+            sealed: s("b"),
+        },
     ]
 }
 
@@ -1046,6 +1051,7 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::RotateRefreshToken { .. } => "rotate_refresh_token",
         MetaCommand::ClaimJti { .. } => "claim_jti",
         MetaCommand::AddTenantEncryptionKey { .. } => "add_tenant_encryption_key",
+        MetaCommand::ResealTenantEncryptionKey { .. } => "reseal_tenant_encryption_key",
     }
 }
 

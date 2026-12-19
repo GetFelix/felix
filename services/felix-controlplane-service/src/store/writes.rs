@@ -1218,6 +1218,26 @@ pub(crate) async fn add_tenant_encryption_key(
     }
 }
 
+pub(crate) async fn reseal_tenant_encryption_key(
+    port: &dyn Propose,
+    tenant_id: &str,
+    kid: &str,
+    sealed: String,
+) -> StoreResult<crate::model::TenantEncryptionKeys> {
+    // Below level 65 the proposal is refused with the upgrade hint.
+    match port
+        .propose(MetaCommand::ResealTenantEncryptionKey {
+            tenant_id: tenant_id.to_string(),
+            kid: kid.to_string(),
+            sealed,
+        })
+        .await?
+    {
+        MetaResponse::EncryptionKeys { keys } => Ok(keys),
+        _ => Err(unexpected_shape("encryption keys")),
+    }
+}
+
 pub(crate) async fn claim_jti(
     port: &dyn Propose,
     issuer: &str,

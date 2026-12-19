@@ -1358,6 +1358,15 @@ impl InMemoryStore {
         encryption_keys::add(self, tenant_id, key).await
     }
 
+    pub(crate) async fn apply_reseal_tenant_encryption_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+        sealed: String,
+    ) -> StoreResult<crate::model::TenantEncryptionKeys> {
+        encryption_keys::reseal(self, tenant_id, kid, sealed).await
+    }
+
     pub(crate) async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {
         auth::tenant_auth_is_bootstrapped(self, tenant_id).await
     }
