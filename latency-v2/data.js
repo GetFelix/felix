@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797644467802,
+  "lastUpdate": 1797646638662,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111474,6 +111474,72 @@ window.BENCHMARK_DATA = {
             "range": "198.75",
             "unit": "us",
             "extra": "trials: 5\nmedian: 528.00\nmean: 621.40\nstdev: 198.75\ncv: 31.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7ac681ab1391c9a66a37d66e47b4a3fbb15ff804",
+          "message": "keys: hold the encryption root key in OpenBao or Vault transit (#3952)\n\n* keys: hold the encryption root key in OpenBao or Vault transit\n\nTransitCustody (felix-keys, feature `transit`) wraps and opens keys with an\naes256-gcm96 transit key created with derived=true, passing the wrap\ncontext as the transit context so a key wrapped for one tenant does not\nopen for another. The wrapped form is FLTW, version 1, then the transit\nciphertext, so a file wrap and a transit wrap are never confused.\n\nThe connection to the KMS offers only hybrid post-quantum key exchange,\nsince data keys cross it; FELIX_ENCRYPTION_TRANSIT_ALLOW_CLASSICAL_TLS\nopts out. Plain http is accepted only on loopback. The token is read from\na file on every call so an agent can renew it.\n\nThe blocking HTTP client runs a runtime of its own that may not be made\nor dropped on an async thread, so it lives on a thread the custody owns,\nand callers on a runtime (tenant key loading in the broker, sealing in the\ncontrol plane) now make the calls on a blocking thread.\n\nBrokers and the control plane take FELIX_ENCRYPTION_TRANSIT_ADDR, _KEY,\n_MOUNT, _TOKEN_FILE, _CA_FILE and _ALLOW_CLASSICAL_TLS in place of the\nroot key file; setting both is refused. KeyError gains a Custody variant\nfor the backend's own refusals.\n\nSpec-Unaffected: key custody and configuration only; no modelled state changes.\n\n* keys: transit custody follows no redirects, reads the KMS's refusal by status, wipes key buffers\n\nThe client takes no proxy and no redirect, so a 3xx cannot carry the token\nor a data key to another host. A failed decrypt reads as a refused\nciphertext only for a 400 that says so; a missing transit key is a custody\nerror. The request body and the decrypt response are built and parsed in\nwiped buffers; the copies reqwest holds while sending and reading are not.\n\nSpec-Unaffected: key custody client, no protocol or TLA state change\n\n* Merge peer/hybrid-kx into keys/openbao-transit\n\nSpec-Unaffected: merge of reviewed fixes\n\n* docs: point the FsyncMode citation at its line again\n\nconfig.rs grew above the enum, so the replication-engine citation\npointed at the wrong line and the doc evidence check failed.\n\nSpec-Unaffected: docs citation only",
+          "timestamp": "2026-12-19T02:10:23Z",
+          "tree_id": "d26d95455e49389e13f792231fad95375a64823d",
+          "url": "https://github.com/GetFelix/felix/commit/7ac681ab1391c9a66a37d66e47b4a3fbb15ff804"
+        },
+        "date": 1797646621419,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.20\nstdev: 0.84\ncv: 1.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 114,
+            "range": "3.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 114.00\nmean: 115.00\nstdev: 3.16\ncv: 2.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 142,
+            "range": "63.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 168.20\nstdev: 63.80\ncv: 37.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 80.40\nstdev: 0.89\ncv: 1.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 172,
+            "range": "5.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 173.80\nstdev: 5.36\ncv: 3.08%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 420,
+            "range": "143.05",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 420.00\nmean: 404.60\nstdev: 143.05\ncv: 35.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
