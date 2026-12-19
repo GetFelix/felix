@@ -985,3 +985,53 @@ async fn a_start_without_the_control_plane_refuses_a_copy_under_a_removed_root()
         "{err:#}"
     );
 }
+
+/// A running broker that holds both roots moves a tenant the control plane
+/// stops listing to the new root at its next refresh, though nothing else
+/// in the answer changed.
+#[tokio::test]
+async fn a_refresh_under_both_roots_moves_a_newly_dropped_tenants_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (k1, _) = sealed(&old, CLUSTER, "t1");
+    let (k2, id2) = sealed(&old, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&k2], &k2)),
+    ]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let both: Arc<dyn KeyCustody> = Arc::new(felix_keys::RootSet::new(
+        new.clone(),
+        vec![old.clone() as Arc<dyn KeyCustody>],
+    ));
+    let store = store_under(both);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&k1], &k1))]));
+    let mut last = read(dir.path()).unwrap();
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert_eq!(root_of(&copy.tenants["t2"].keys[0]), new.root_id());
+    assert_eq!(root_of(&copy.tenants["t1"].keys[0]), old.root_id());
+    // The moved entry opens under the new root alone.
+    let opened = store_under(new.clone());
+    let only_t2 = snapshot(vec![("t2", copy.tenants["t2"].clone())]);
+    opened.apply(&only_t2).unwrap();
+    assert_eq!(opened.current("t2").unwrap().public_key().id(), id2);
+}
+
+#[test]
+fn a_dropped_tenant_left_out_is_reported_once() {
+    let store = store(LocalCustody::generate().unwrap());
+    let (key, _) = sealed(&LocalCustody::generate().unwrap(), CLUSTER, "t2");
+    let gone = snapshot(vec![("t2", tenant(&[&key], &key))]);
+    let dropped = vec!["t2".to_string()];
+    store.apply_dropped(&gone, &dropped).unwrap();
+    store.apply_dropped(&gone, &dropped).unwrap();
+    assert!(!store.first_unopened("t2"), "already counted");
+    assert!(store.first_unopened("t3"));
+}

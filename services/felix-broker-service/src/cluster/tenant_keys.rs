@@ -264,6 +264,8 @@ pub(crate) struct TenantKeyStore {
     /// happened since the ask: see [`Self::mark_plaintext`].
     forgotten: std::sync::atomic::AtomicU64,
     status: Arc<Status>,
+    /// Dropped tenants already reported as left out.
+    unopened: Mutex<HashSet<String>>,
     wake: Notify,
     /// Run after every refresh that was applied: the rewrap of open keyrings.
     after_apply: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -293,6 +295,7 @@ impl TenantKeyStore {
             listed: RwLock::new(HashSet::new()),
             forgotten: std::sync::atomic::AtomicU64::new(0),
             status,
+            unopened: Mutex::new(HashSet::new()),
             wake: Notify::new(),
             after_apply: OnceLock::new(),
         }
@@ -401,14 +404,18 @@ impl TenantKeyStore {
                         opened.insert(tenant.clone(), next);
                     }
                     Err(err) if dropped.contains(tenant) => {
-                        metrics::counter!(DROPPED_UNOPENED_TOTAL).increment(1);
-                        tracing::error!(
-                            tenant,
-                            error = format!("{err:#}"),
-                            "a tenant the control plane no longer lists has a key that does not \
-                             open under the root keys held; leaving it out, and its shards will \
-                             not open"
-                        );
+                        if self.first_unopened(tenant) {
+                            metrics::counter!(DROPPED_UNOPENED_TOTAL).increment(1);
+                            tracing::error!(
+                                tenant,
+                                error = format!("{err:#}"),
+                                "a tenant the control plane no longer lists has a key that does \
+                                 not open under the root keys held; leaving it out, and its \
+                                 shards will not open"
+                            );
+                        } else {
+                            tracing::debug!(tenant, error = format!("{err:#}"), "still left out");
+                        }
                     }
                     Err(err) => errors.push(err),
                 }
@@ -447,6 +454,12 @@ impl TenantKeyStore {
         } else {
             Err(errors)
         }
+    }
+
+    /// Whether `tenant` is reported as a dropped tenant left out for the
+    /// first time in this process: it is counted and logged once.
+    fn first_unopened(&self, tenant: &str) -> bool {
+        self.unopened.lock().insert(tenant.to_owned())
     }
 
     /// Rewrap each held key of the `dropped` tenants in `snapshot` that is not

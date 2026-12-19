@@ -132,6 +132,7 @@ async fn a_rotation_reseals_only_the_versions_under_the_old_root() {
             already: 1,
             other_roots: 1,
             failed: Vec::new(),
+            unverified: 1,
             root_known: true,
         }
     );
@@ -267,4 +268,76 @@ async fn check_passes_only_when_nothing_is_left_under_the_old_root() {
         report.verdict(true).is_err(),
         "a check needs the control plane's root"
     );
+}
+
+#[tokio::test]
+async fn check_with_the_new_key_file_opens_versions_already_under_it() {
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let (good, _) = sealed_under(&new, "t1");
+    // Under NEW's id but sealed for another tenant: it does not open here.
+    let (bad, _) = sealed_under(&new, "t3");
+    let (target, _stop) = control_plane(
+        listing(&new, vec![("t1", vec![good.clone()]), ("t2", vec![bad])]),
+        Arc::default(),
+    )
+    .await;
+    let report = rotate(&target, &old, &new, true).await.unwrap();
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert!(report.verdict(true).is_err());
+
+    let public = LocalCustody::from_public_file_bytes(&new.public_file_bytes()).unwrap();
+    let report = rotate(&target, &old, &public, true).await.unwrap();
+    assert!(report.failed.is_empty());
+    assert_eq!(report.unverified, 2);
+}
+
+#[tokio::test]
+async fn a_put_that_fails_is_reported_and_the_rest_still_move() {
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let (k1, _) = sealed_under(&old, "t1");
+    let (k2, _) = sealed_under(&old, "t2");
+    let listed = serde_json::to_value(listing(
+        &new,
+        vec![("t1", vec![k1]), ("t2", vec![k2.clone()])],
+    ))
+    .unwrap();
+    let app = Router::new()
+        .route(
+            "/v1/cluster/identity",
+            get(|| async { Json(serde_json::json!({ "group_id": "group-a" })) }),
+        )
+        .route(
+            "/v1/encryption-keys",
+            get(move || {
+                let listed = listed.clone();
+                async move { Json(listed) }
+            }),
+        )
+        .route(
+            "/v1/tenants/{tenant}/encryption-keys/{kid}",
+            put(
+                |UrlPath((tenant, _kid)): UrlPath<(String, String)>| async move {
+                    if tenant == "t1" {
+                        axum::http::StatusCode::CONFLICT
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                },
+            ),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_stop, _handle) = spawn_axum_with_shutdown(listener, app);
+    wait_for_listen(addr).await.unwrap();
+    let target = Target {
+        client: reqwest::Client::new(),
+        base_url: format!("http://{addr}"),
+        token: "operator".to_string(),
+    };
+    let report = rotate(&target, &old, &new, false).await.unwrap();
+    assert_eq!(report.moved, vec![("t2".to_string(), k2.kid)]);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert!(report.verdict(false).is_err());
 }

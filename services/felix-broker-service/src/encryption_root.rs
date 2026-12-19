@@ -217,6 +217,9 @@ pub(crate) struct Report {
     pub(crate) other_roots: usize,
     /// Versions that could not be read or resealed, with why.
     pub(crate) failed: Vec<String>,
+    /// Versions under NEW that could not be opened to check them, because
+    /// NEW was given as its public half.
+    pub(crate) unverified: usize,
     /// Whether the control plane said which root it seals under.
     pub(crate) root_known: bool,
 }
@@ -233,6 +236,13 @@ impl Report {
             self.already,
             self.other_roots
         );
+        if self.unverified > 0 {
+            println!(
+                "{} version(s) under the new root not opened: give NEW's key file, not its \
+                 .pub, to check them",
+                self.unverified
+            );
+        }
         for failure in &self.failed {
             eprintln!("failed {failure}");
         }
@@ -315,6 +325,16 @@ pub(crate) async fn rotate(
             };
             if sealed.root() == to.root_id() {
                 report.already += 1;
+                // The control plane cannot check the wrapped key, so with
+                // NEW's key file this is where a bad reseal shows.
+                match sealed.open(to, &context) {
+                    Ok(_) => {}
+                    Err(felix_keys::KeyError::WrapOnly) => report.unverified += 1,
+                    Err(err) => report.failed.push(format!(
+                        "{tenant}/{}: under NEW but does not open: {err}",
+                        key.kid
+                    )),
+                }
                 continue;
             }
             if sealed.root() != from.root_id() {
@@ -338,8 +358,9 @@ pub(crate) async fn rotate(
                     continue;
                 }
             };
-            if !dry_run {
-                put(target, tenant, &key.kid, &moved).await?;
+            if !dry_run && let Err(err) = put(target, tenant, &key.kid, &moved).await {
+                report.failed.push(format!("{tenant}/{}: {err:#}", key.kid));
+                continue;
             }
             report.moved.push((tenant.clone(), key.kid.clone()));
         }

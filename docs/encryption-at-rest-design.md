@@ -362,9 +362,12 @@ keyring in the directory it settles on (`docs/storage-format.md`,
      Each broker also moves its own copy of a tenant the control plane no
      longer lists (a deleted tenant, whose keys it keeps) to the new root,
      at its next refresh while it holds both roots.
-  5. `rotate --check` with the same arguments must exit 0: it moves nothing
+  5. `rotate --check --from old.key --to new.key` must exit 0: it moves nothing
      and fails while any version is under the old root or a root that is
      neither, or the control plane does not say it seals under the new one.
+     Given `new.key` itself rather than `new.key.pub`, it also opens every
+     version under the new root, since the control plane cannot check the
+     wrapped key a reseal carries.
   6. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
      and the old file is destroyed. A broker that was down through step 4
      needs the control plane reachable when it starts: its copy still names
