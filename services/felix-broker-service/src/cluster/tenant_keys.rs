@@ -1,0 +1,738 @@
+//! The tenant encryption keys this broker opens shards under.
+//!
+//! The control plane stores each tenant's key pairs sealed under the
+//! cluster's root key (`GET /v1/encryption-keys`). This broker holds the
+//! root's private half (`FELIX_ENCRYPTION_ROOT_KEY_FILE`), opens each sealed
+//! key once, and keeps the opened keys in memory for
+//! [`felix_storage::encryption::KeyringSource`], which asks for them
+//! synchronously while a shard opens.
+//!
+//! The sealed form is also kept in the data directory ([`FILE_NAME`]), so a
+//! start while the control plane is down still opens encrypted shards: a
+//! sealed key is useless without the root key, so the copy needs no more care
+//! than the data beside it. Every key is checked when it is read, from either
+//! place, so a key that does not open under this cluster and tenant is never
+//! used.
+//!
+//! What the control plane last said is authoritative for which key is
+//! current. A tenant that has a key never loses it by being left out of an
+//! answer: an empty or shrunken list is more likely a control plane that
+//! lost state than a tenant that stopped encrypting, and a shard opened then
+//! would write in the clear. Such a tenant keeps its keys and stays
+//! encrypting, the copy in the data directory keeps its entry, and the
+//! broker warns. Older keys stay held too, because a shard's keyring names
+//! the key it was wrapped to, and a rotation does not rewrap existing
+//! keyrings. (The broker is not told when a tenant is deleted, so nothing
+//! drops a tenant's keys.)
+//!
+//! A tenant is plaintext only when the control plane has said it has no key.
+//! One the broker has not heard of answers [`TenantStatus::Unknown`], so the
+//! shard's open is refused, and the refresher is woken to ask about that
+//! tenant; the open succeeds on retry.
+//!
+//! A shard that opened before its tenant had a key stays plaintext until it
+//! next opens: the keyring is made when a shard opens, not when a key
+//! arrives.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use base64::Engine as _;
+use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
+use felix_storage::encryption::{TenantKeys, TenantStatus};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::cluster::credential::NodeCredential;
+
+/// The sealed keys' copy in the data directory.
+pub(crate) const FILE_NAME: &str = "tenant_keys";
+
+/// Refreshes that failed, for any reason, including a key that would not
+/// open.
+const REFRESH_ERRORS_TOTAL: &str = "felix_tenant_keys_refresh_errors_total";
+
+/// Held tenants an answer from the control plane left out.
+const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total";
+
+/// Tenants a shard open was refused for while their status was unknown.
+const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
+
+/// When each tenant that failed to resolve may be asked about again.
+#[derive(Default)]
+struct Backoff {
+    at: HashMap<String, Instant>,
+    /// The store's deletion count the entries were made under.
+    generation: u64,
+}
+
+/// How long a tenant whose keys would not resolve waits before it is asked
+/// about again.
+const TENANT_RETRY: Duration = Duration::from_secs(30);
+
+/// How often a refresh that keeps failing is warned about again.
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// What `GET /v1/encryption-keys` answers, and what [`FILE_NAME`] holds.
+/// Fields the broker does not use (a key's creation time) are dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Snapshot {
+    #[serde(default)]
+    pub(crate) tenants: BTreeMap<String, Tenant>,
+}
+
+/// One tenant's sealed keys, oldest first, and which is current.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Tenant {
+    pub(crate) current: String,
+    pub(crate) keys: Vec<Sealed>,
+}
+
+/// One sealed key: its id and the base64 of [`SealedTenantKey::encode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Sealed {
+    pub(crate) kid: String,
+    pub(crate) sealed: String,
+}
+
+/// A tenant's opened keys.
+#[derive(Default)]
+struct Held {
+    current: Option<KeyId>,
+    keys: HashMap<KeyId, Arc<HybridPrivateKey>>,
+}
+
+/// What an operator can read of the store: the tenants whose shards are being
+/// refused for want of an answer, and whether the control plane answered the
+/// last time it was asked. Shared with the status listener.
+#[derive(Default)]
+pub(crate) struct Status {
+    /// The store this reports for, to forget a deleted tenant in it.
+    store: std::sync::OnceLock<std::sync::Weak<TenantKeyStore>>,
+    /// Tenants a shard open was refused for while unknown, until resolved.
+    pending: Mutex<HashSet<String>>,
+    /// Those already logged since the control plane last became unreachable.
+    warned: Mutex<HashSet<String>>,
+    unreachable: AtomicBool,
+}
+
+/// [`Status`] as the status listener answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct StatusReport {
+    pub(crate) unresolved_tenants: usize,
+    pub(crate) control_plane_reachable: bool,
+}
+
+impl Status {
+    /// Report for `store`, whose state a deleted tenant is cleared from.
+    pub(crate) fn attach(&self, store: &Arc<TenantKeyStore>) {
+        let _ = self.store.set(Arc::downgrade(store));
+    }
+
+    /// The control plane deleted `tenant`: a tenant made again under the same
+    /// id starts unknown. Held keys stay.
+    pub(crate) fn tenant_deleted(&self, tenant: &str) {
+        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
+            store.forget_tenant(tenant);
+        }
+    }
+
+    pub(crate) fn report(&self) -> StatusReport {
+        StatusReport {
+            unresolved_tenants: self.pending.lock().len(),
+            control_plane_reachable: !self.unreachable.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether the last ask of the control plane was answered.
+    fn reached(&self, reached: bool) {
+        let was_unreachable = self.unreachable.swap(!reached, Ordering::Relaxed);
+        if !reached && !was_unreachable {
+            // A new outage: say again which tenants it is refusing.
+            self.warned.lock().clear();
+        }
+    }
+
+    /// A shard of `tenant` was refused because its status is unknown. Logged
+    /// once per tenant per outage; no key material is involved.
+    fn refused(&self, tenant: &str) {
+        let mut pending = self.pending.lock();
+        let new = pending.insert(tenant.to_owned());
+        let count = pending.len();
+        drop(pending);
+        if new {
+            metrics::gauge!(UNRESOLVED_TENANTS).set(count as f64);
+        }
+        if self.warned.lock().insert(tenant.to_owned()) {
+            let reason = if self.unreachable.load(Ordering::Relaxed) {
+                "control plane unreachable"
+            } else {
+                "tenant not yet resolved"
+            };
+            tracing::warn!(
+                tenant,
+                reason,
+                "refusing to open shards of a tenant not known to encrypt or not; they open \
+                 once the control plane has answered for it"
+            );
+        }
+    }
+
+    /// `tenants` are known now: encrypting, or plaintext.
+    fn resolved<'a>(&self, tenants: impl IntoIterator<Item = &'a String>) {
+        let mut pending = self.pending.lock();
+        let mut warned = self.warned.lock();
+        let mut changed = false;
+        for tenant in tenants {
+            changed |= pending.remove(tenant);
+            warned.remove(tenant);
+        }
+        if changed {
+            metrics::gauge!(UNRESOLVED_TENANTS).set(pending.len() as f64);
+        }
+    }
+}
+
+/// The opened tenant keys, under one root key and cluster.
+pub(crate) struct TenantKeyStore {
+    root: Arc<dyn KeyCustody>,
+    cluster: String,
+    held: RwLock<HashMap<String, Held>>,
+    /// Tenants the control plane has said have no key.
+    plaintext: RwLock<HashSet<String>>,
+    /// Tenants asked about while unknown, for the refresher to resolve.
+    unresolved: Mutex<HashSet<String>>,
+    /// Tenants any snapshot listed, whether or not their keys opened. The
+    /// control plane has said these have a key, so a per-tenant answer of
+    /// "none" that was in flight meanwhile is stale.
+    listed: RwLock<HashSet<String>>,
+    /// Counts tenant deletions. A per-tenant answer is taken only if none
+    /// happened since the ask: see [`Self::mark_plaintext`].
+    forgotten: std::sync::atomic::AtomicU64,
+    status: Arc<Status>,
+    wake: Notify,
+}
+
+impl TenantKeyStore {
+    /// An empty store whose keys are opened with `root`, for `cluster` (the
+    /// metadata group's id, empty when the control plane has none).
+    #[cfg(test)]
+    pub(crate) fn new(root: Arc<dyn KeyCustody>, cluster: impl Into<String>) -> Self {
+        Self::with_status(root, cluster, Arc::default())
+    }
+
+    /// [`Self::new`], reporting into `status`.
+    pub(crate) fn with_status(
+        root: Arc<dyn KeyCustody>,
+        cluster: impl Into<String>,
+        status: Arc<Status>,
+    ) -> Self {
+        Self {
+            root,
+            cluster: cluster.into(),
+            held: RwLock::new(HashMap::new()),
+            plaintext: RwLock::new(HashSet::new()),
+            unresolved: Mutex::new(HashSet::new()),
+            listed: RwLock::new(HashSet::new()),
+            forgotten: std::sync::atomic::AtomicU64::new(0),
+            status,
+            wake: Notify::new(),
+        }
+    }
+
+    /// Record that the control plane says `tenant` has no key. Refused for a
+    /// tenant a snapshot listed, held or not: that answer is newer than a
+    /// per-tenant "none" that was in flight, and a key that failed to open
+    /// is not plaintext. Refused too when a tenant was deleted since
+    /// `asked_at` (a [`Self::generation`] read before the ask): the tenant
+    /// may have been made again with a key, and the answer is about the old one.
+    fn mark_plaintext(&self, tenant: &str, asked_at: u64) {
+        // The plaintext lock first, as `apply` takes it: the check and the
+        // insert see one snapshot.
+        let mut plaintext = self.plaintext.write();
+        if self.listed.read().contains(tenant) || self.generation() != asked_at {
+            return;
+        }
+        plaintext.insert(tenant.to_owned());
+        drop(plaintext);
+        self.unresolved.lock().remove(tenant);
+        self.status.resolved([&tenant.to_owned()]);
+    }
+
+    /// How many tenant deletions the store has seen.
+    fn generation(&self) -> u64 {
+        self.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Clear what the store has learned about `tenant`'s status: that a
+    /// snapshot listed it, that it was asked about, that it is pending. Its
+    /// held keys stay.
+    fn forget_tenant(&self, tenant: &str) {
+        let mut plaintext = self.plaintext.write();
+        self.forgotten
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.listed.write().remove(tenant);
+        // Plaintext too: a tenant made again under the id is asked about anew.
+        plaintext.remove(tenant);
+        drop(plaintext);
+        self.unresolved.lock().remove(tenant);
+        self.status.resolved([&tenant.to_owned()]);
+    }
+
+    /// The status the store reports into.
+    #[cfg(test)]
+    pub(crate) fn status_handle(&self) -> Arc<Status> {
+        Arc::clone(&self.status)
+    }
+
+    /// Take `snapshot` as what the control plane says now.
+    ///
+    /// Each tenant is taken whole or not at all: when one of its keys does
+    /// not open, that tenant keeps what it had and the error is returned
+    /// with the others. A tenant the snapshot does not list is left as it
+    /// is: see the module comment.
+    pub(crate) fn apply(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
+        let mut errors = Vec::new();
+        let mut opened = HashMap::new();
+        {
+            let held = self.held.read();
+            for (tenant, sealed) in &snapshot.tenants {
+                match self.open_tenant(tenant, sealed, held.get(tenant)) {
+                    Ok(next) => {
+                        opened.insert(tenant.clone(), next);
+                    }
+                    Err(err) => errors.push(err),
+                }
+            }
+        }
+        let mut held = self.held.write();
+        let mut plaintext = self.plaintext.write();
+        let mut unresolved = self.unresolved.lock();
+        // Listed means the control plane says it has a key, whether or not
+        // that key opened here.
+        let mut listed = self.listed.write();
+        for tenant in snapshot.tenants.keys() {
+            plaintext.remove(tenant);
+            unresolved.remove(tenant);
+            listed.insert(tenant.clone());
+        }
+        drop(listed);
+        // A listed tenant whose key did not open stays unknown, so it is
+        // still refused; only a tenant that opened is resolved.
+        self.status.resolved(
+            opened
+                .keys()
+                .filter(|tenant| snapshot.tenants.contains_key(*tenant)),
+        );
+        for (tenant, next) in opened {
+            held.insert(tenant, next);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// `tenant`'s keys after `sealed`: what `before` held, plus every key not
+    /// held yet, opened.
+    fn open_tenant(&self, tenant: &str, sealed: &Tenant, before: Option<&Held>) -> Result<Held> {
+        let context = SealedTenantKey::context(&self.cluster, tenant);
+        let mut keys = before.map(|held| held.keys.clone()).unwrap_or_default();
+        let mut current = None;
+        for entry in &sealed.keys {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&entry.sealed)
+                .with_context(|| format!("tenant {tenant}: key {} is not base64", entry.kid))?;
+            let key = SealedTenantKey::decode(&bytes)
+                .with_context(|| format!("tenant {tenant}: key {} does not decode", entry.kid))?;
+            let id = key.id();
+            anyhow::ensure!(
+                id.to_string() == entry.kid,
+                "tenant {tenant}: key {} is sealed as {id}",
+                entry.kid
+            );
+            if let std::collections::hash_map::Entry::Vacant(slot) = keys.entry(id) {
+                let private = key.open(self.root.as_ref(), &context).with_context(|| {
+                    format!(
+                        "tenant {tenant}: key {} does not open under this root key for cluster \
+                         {:?}",
+                        entry.kid, self.cluster
+                    )
+                })?;
+                slot.insert(Arc::new(private));
+            }
+            if entry.kid == sealed.current {
+                current = Some(id);
+            }
+        }
+        anyhow::ensure!(
+            current.is_some(),
+            "tenant {tenant}: the current key {} is not among its keys",
+            sealed.current
+        );
+        Ok(Held { current, keys })
+    }
+}
+
+impl TenantKeys for TenantKeyStore {
+    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
+        let held = self.held.read();
+        let entry = held.get(tenant)?;
+        entry.keys.get(&entry.current?).cloned()
+    }
+
+    fn status(&self, tenant: &str) -> TenantStatus {
+        if let Some(key) = self.current(tenant) {
+            return TenantStatus::Encrypts(key);
+        }
+        // Held without a usable current key: not plaintext.
+        if self.held.read().contains_key(tenant) {
+            return TenantStatus::Unknown;
+        }
+        if self.plaintext.read().contains(tenant) {
+            return TenantStatus::Plaintext;
+        }
+        let new = self.unresolved.lock().insert(tenant.to_owned());
+        self.status.refused(tenant);
+        if new {
+            self.wake.notify_one();
+        }
+        TenantStatus::Unknown
+    }
+
+    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+        self.held.read().get(tenant)?.keys.get(&id).cloned()
+    }
+}
+
+/// `fresh`, plus every tenant of `before` it leaves out, with that tenant's
+/// entry as `before` has it. The tenants left out are returned too.
+///
+/// What is kept on disk and held in memory: an answer that lists fewer
+/// tenants than the broker knows is never taken as those tenants having
+/// stopped encrypting.
+fn keep_dropped(before: &Snapshot, fresh: &Snapshot) -> (Snapshot, Vec<String>) {
+    let mut merged = fresh.clone();
+    let mut dropped = Vec::new();
+    for (tenant, entry) in &before.tenants {
+        if !merged.tenants.contains_key(tenant) {
+            merged.tenants.insert(tenant.clone(), entry.clone());
+            dropped.push(tenant.clone());
+        }
+    }
+    (merged, dropped)
+}
+
+fn warn_dropped(dropped: &[String]) {
+    if dropped.is_empty() {
+        return;
+    }
+    metrics::counter!(TENANTS_DROPPED_TOTAL).increment(dropped.len() as u64);
+    tracing::warn!(
+        tenants = ?dropped,
+        "the control plane no longer lists tenants that had encryption keys; keeping their \
+         keys and treating them as encrypting"
+    );
+}
+
+/// The copy under `root`, or `None` when there is none yet.
+pub(crate) fn read(root: &Path) -> Result<Option<Snapshot>> {
+    let path = root.join(FILE_NAME);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("parse {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Keep `snapshot` under `root`, durably: a crash leaves the old copy or this
+/// one.
+pub(crate) fn write(root: &Path, snapshot: &Snapshot) -> Result<()> {
+    let bytes = serde_json::to_vec(snapshot).context("encode tenant keys")?;
+    crate::cluster::controlplane_group::write_file_bytes(root, FILE_NAME, &bytes)
+}
+
+/// What the control plane says now.
+pub(crate) async fn fetch(
+    client: &reqwest::Client,
+    base_url: &str,
+    credential: Option<&NodeCredential>,
+) -> Result<Snapshot> {
+    let url = format!("{}/v1/encryption-keys", base_url.trim_end_matches('/'));
+    let request = match credential {
+        Some(credential) => client.get(url).bearer_auth(credential.bearer()),
+        None => client.get(url),
+    };
+    request
+        .send()
+        .await
+        .context("encryption keys request")?
+        .error_for_status()
+        .context("encryption keys status")?
+        .json()
+        .await
+        .context("encryption keys body")
+}
+
+/// Where a broker's tenant keys come from.
+pub(crate) struct Source {
+    pub(crate) client: reqwest::Client,
+    pub(crate) base_url: String,
+    pub(crate) credential: Option<NodeCredential>,
+    /// The data directory the copy is kept in.
+    pub(crate) root: PathBuf,
+}
+
+/// How long a start with no copy waits for the control plane's answer.
+const FIRST_FETCH_BUDGET: Duration = Duration::from_secs(30);
+/// How long to wait between those asks.
+const FIRST_FETCH_RETRY: Duration = Duration::from_secs(1);
+
+/// Fill `store` before any shard opens.
+///
+/// The control plane is asked first, and its answer kept. When it cannot be
+/// reached, the copy is used; with no copy either, the start is refused
+/// after [`FIRST_FETCH_BUDGET`]: opening shards without their tenants' keys
+/// would write data in the clear that should be sealed.
+///
+/// Any key that does not open refuses the start, from either place: the root
+/// key or the cluster is not the one the keys were sealed for.
+pub(crate) async fn load(store: &TenantKeyStore, source: &Source) -> Result<()> {
+    let copy = read(&source.root)?;
+    let deadline = Instant::now() + FIRST_FETCH_BUDGET;
+    let snapshot = loop {
+        match fetch(&source.client, &source.base_url, source.credential.as_ref()).await {
+            Ok(fresh) => {
+                store.status.reached(true);
+                let snapshot = match &copy {
+                    Some(copy) => {
+                        let (merged, dropped) = keep_dropped(copy, &fresh);
+                        warn_dropped(&dropped);
+                        merged
+                    }
+                    None => fresh,
+                };
+                if copy.as_ref() != Some(&snapshot) {
+                    write(&source.root, &snapshot)?;
+                }
+                break snapshot;
+            }
+            Err(err) => match &copy {
+                Some(copy) => {
+                    store.status.reached(false);
+                    tracing::warn!(
+                        error = format!("{err:#}"),
+                        "cannot read tenant encryption keys from the control plane; \
+                         using the copy in the data directory"
+                    );
+                    break copy.clone();
+                }
+                None if Instant::now() >= deadline => {
+                    return Err(err).context(
+                        "no tenant encryption keys: the control plane did not answer and the \
+                         data directory has no copy",
+                    );
+                }
+                None => tokio::time::sleep(FIRST_FETCH_RETRY).await,
+            },
+        }
+    };
+    store.apply(&snapshot).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
+        anyhow::anyhow!("tenant encryption keys do not open: {}", lines.join("; "))
+    })
+}
+
+/// Ask the control plane every `interval` until `shutdown`, taking and
+/// keeping each answer. A key that does not open is logged, and its tenant
+/// keeps the keys it had.
+pub(crate) async fn follow(
+    store: Arc<TenantKeyStore>,
+    source: Source,
+    interval: Duration,
+    shutdown: CancellationToken,
+) {
+    let mut last: Option<Snapshot> = read(&source.root).ok().flatten();
+    let mut last_warned: Option<Instant> = None;
+    let mut last_dropped: Vec<String> = Vec::new();
+    let mut retry_at = Backoff::default();
+    let mut last_refresh: Option<Instant> = None;
+    loop {
+        let woken = tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(interval) => false,
+            () = store.wake.notified() => true,
+        };
+        let (asked, resolved) = resolve_unresolved(&store, &source, &mut last, &mut retry_at).await;
+        // A wake from a shard open that asked nothing new is not a reason to
+        // fetch every tenant's keys again before the interval is up.
+        let due = !woken || asked > 0 || last_refresh.is_none_or(|at| at.elapsed() >= interval);
+        if !due {
+            continue;
+        }
+        // Whatever the per-tenant asks found: one tenant that will not
+        // resolve must not stop the others' rotations being taken.
+        last_refresh = Some(Instant::now());
+        let refreshed = refresh(&store, &source, &mut last, &mut last_dropped).await;
+        let result = match (resolved, refreshed) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+            (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}; {second:#}")),
+        };
+        store.status.reached(result.is_ok());
+        match result {
+            Ok(()) => {
+                if last_warned.take().is_some() {
+                    tracing::info!("tenant encryption keys refresh again");
+                }
+            }
+            Err(err) => {
+                metrics::counter!(REFRESH_ERRORS_TOTAL).increment(1);
+                let now = Instant::now();
+                if last_warned.is_none_or(|warned| now.duration_since(warned) >= WARN_EVERY) {
+                    last_warned = Some(now);
+                    tracing::warn!(
+                        error = format!("{err:#}"),
+                        "cannot refresh tenant encryption keys; shards that open meanwhile \
+                         use the keys already held"
+                    );
+                } else {
+                    tracing::debug!(error = format!("{err:#}"), "tenant key refresh failed");
+                }
+            }
+        }
+    }
+}
+
+/// Ask about each tenant that opened a shard while unknown: its keys when it
+/// has some, none when the control plane says it has none. Any other answer
+/// leaves it unknown, and the next open asks again.
+///
+/// A tenant that failed is not asked about again for [`TENANT_RETRY`], so one
+/// that keeps failing does not cost a fetch every pass. Returns how many were
+/// asked, with the failures.
+async fn resolve_unresolved(
+    store: &TenantKeyStore,
+    source: &Source,
+    last: &mut Option<Snapshot>,
+    retry_at: &mut Backoff,
+) -> (usize, Result<()>) {
+    let now = Instant::now();
+    // A deleted tenant made again must not wait out its old failures.
+    if retry_at.generation != store.generation() {
+        retry_at.generation = store.generation();
+        retry_at.at.clear();
+    }
+    retry_at.at.retain(|_, at| *at > now);
+    let asked: Vec<String> = store
+        .unresolved
+        .lock()
+        .drain()
+        .filter(|tenant| !retry_at.at.contains_key(tenant))
+        .collect();
+    let count = asked.len();
+    let mut failed = Vec::new();
+    for tenant in asked {
+        let asked_at = store.generation();
+        match fetch_tenant(source, &tenant).await {
+            Ok(Some(keys)) => {
+                let fresh = Snapshot {
+                    tenants: BTreeMap::from([(tenant.clone(), keys)]),
+                };
+                if let Err(errors) = store.apply(&fresh) {
+                    failed.extend(errors);
+                    retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
+                    continue;
+                }
+                let mut kept = last.take().or_else(|| read(&source.root).ok().flatten());
+                let kept = kept.get_or_insert_with(Snapshot::default);
+                kept.tenants.extend(fresh.tenants);
+                if let Err(err) = write(&source.root, kept) {
+                    failed.push(err);
+                    continue;
+                }
+                *last = Some(kept.clone());
+            }
+            Ok(None) => store.mark_plaintext(&tenant, asked_at),
+            Err(err) => {
+                failed.push(err.context(format!("tenant {tenant}")));
+                retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
+            }
+        }
+    }
+    let result = match failed.len() {
+        0 => Ok(()),
+        _ => {
+            let lines: Vec<String> = failed.iter().map(|err| format!("{err:#}")).collect();
+            Err(anyhow::anyhow!("{}", lines.join("; ")))
+        }
+    };
+    (count, result)
+}
+
+/// One tenant's keys, or `None` when the control plane has none for it.
+async fn fetch_tenant(source: &Source, tenant: &str) -> Result<Option<Tenant>> {
+    let mut url = reqwest::Url::parse(&source.base_url).context("control plane url")?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("control plane url cannot take a path"))?
+        .pop_if_empty()
+        .extend(["v1", "tenants", tenant, "encryption-keys"]);
+    let request = match &source.credential {
+        Some(credential) => source.client.get(url).bearer_auth(credential.bearer()),
+        None => source.client.get(url),
+    };
+    let response = request.send().await.context("encryption keys request")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    response
+        .error_for_status()
+        .context("encryption keys status")?
+        .json()
+        .await
+        .map(Some)
+        .context("encryption keys body")
+}
+
+async fn refresh(
+    store: &TenantKeyStore,
+    source: &Source,
+    last: &mut Option<Snapshot>,
+    last_dropped: &mut Vec<String>,
+) -> Result<()> {
+    let fresh = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
+    let snapshot = match last.as_ref() {
+        Some(before) => {
+            let (merged, dropped) = keep_dropped(before, &fresh);
+            if *last_dropped != dropped {
+                warn_dropped(&dropped);
+                *last_dropped = dropped;
+            }
+            if merged == *before {
+                return Ok(());
+            }
+            merged
+        }
+        None => fresh,
+    };
+    let applied = store.apply(&snapshot);
+    // Kept even when a tenant's key did not open: the next start checks
+    // every key again and refuses rather than use one that does not.
+    write(&source.root, &snapshot)?;
+    *last = Some(snapshot);
+    applied.map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
+        anyhow::anyhow!("{}", lines.join("; "))
+    })
+}
+
+#[cfg(test)]
+mod tests;

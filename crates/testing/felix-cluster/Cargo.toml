@@ -30,6 +30,10 @@ rcgen = { workspace = true, features = ["x509-parser"] }
 # The clock fault seam the in-process control plane reads time through.
 felix-common = { path = "../../server/felix-common", version = "0.9.0-preview.0" }
 felix-controlplane-service = { path = "../../../services/felix-controlplane-service", version = "0.9.0-preview.0" }
+# The encryption root key and the tenant key sealed under it, for
+# `ClusterConfig::encrypted`.
+felix-keys = { path = "../../server/felix-keys" }
+base64 = { workspace = true }
 felix-client = { path = "../../sdk/felix-client", version = "0.9.0-preview.0" }
 felix-transport = { path = "../../protocol/felix-transport", version = "0.9.0-preview.0" }
 felix-wire = { path = "../../protocol/felix-wire", version = "0.9.0-preview.0" }

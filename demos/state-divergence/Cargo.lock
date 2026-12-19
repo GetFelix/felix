@@ -975,6 +975,7 @@ dependencies = [
  "felix-client",
  "felix-common",
  "felix-kafka",
+ "felix-keys",
  "felix-mqtt",
  "felix-replication",
  "felix-router",

@@ -18,6 +18,8 @@ use serial_test::serial;
 
 #[path = "raft_shards/cancel.rs"]
 mod cancel;
+#[path = "raft_shards/encryption.rs"]
+mod encryption;
 #[path = "raft_shards/moves.rs"]
 mod moves;
 #[path = "raft_shards/reform.rs"]

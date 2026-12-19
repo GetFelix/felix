@@ -142,12 +142,18 @@ fn remove_mark(root: &Path) -> Result<()> {
 }
 
 fn write_file(root: &Path, name: &str, contents: &str) -> Result<()> {
+    write_file_bytes(root, name, contents.as_bytes())
+}
+
+/// Write `contents` to `name` under `root` through a temporary file, synced
+/// and renamed, so a crash leaves the old file or this one.
+pub(crate) fn write_file_bytes(root: &Path, name: &str, contents: &[u8]) -> Result<()> {
     std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
     let path = root.join(name);
     let temporary = path.with_extension("tmp");
     let mut file = std::fs::File::create(&temporary)
         .with_context(|| format!("create {}", temporary.display()))?;
-    file.write_all(contents.as_bytes())
+    file.write_all(contents)
         .and_then(|()| file.sync_all())
         .with_context(|| format!("write {}", temporary.display()))?;
     drop(file);

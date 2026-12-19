@@ -581,6 +581,10 @@ fn opened(result: std::result::Result<StreamLog, Unopened>) -> Option<StreamLog>
             tracing::warn!(error = %err, "could not open a shard log");
             None
         }
+        Err(Unopened::Failed(err @ BrokerError::TenantKeyUnavailable(_))) => {
+            tracing::warn!(error = %err, "refused to open a shard log; retried when its tenant's key arrives");
+            None
+        }
         Err(Unopened::Failed(err)) => {
             tracing::debug!(error = %err, "could not open a shard log");
             None

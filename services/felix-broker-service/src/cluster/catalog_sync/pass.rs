@@ -8,7 +8,7 @@ use anyhow::Result;
 use felix_broker::{Broker, BrokerError};
 
 use super::SyncState;
-use super::apply::{apply_cache_upsert, apply_namespace_create, apply_stream_upsert};
+use super::apply::{apply_cache_upsert, apply_namespace_create, apply_or_park, retry_parked};
 use super::fetch::*;
 use super::wire::*;
 use crate::cluster::controlplane_group::Refusal;
@@ -223,6 +223,7 @@ pub(super) async fn sync_into(
     }
 
     // 4. Seed streams after caches.
+    let reseeded = !state.seeded.streams;
     if !state.seeded.streams {
         match fetch_snapshot(source, bearer).await {
             Ok(snapshot) => {
@@ -273,10 +274,14 @@ pub(super) async fn sync_into(
                          its view; unregistered it and kept its data"
                     );
                 }
+                // The snapshot is the whole catalog: what was parked and is
+                // not in it is gone.
+                state.parked.clear();
                 for stream in snapshot.items {
                     let metadata = stream.metadata()?;
-                    apply_stream_upsert(
+                    apply_or_park(
                         broker,
+                        state,
                         stream.tenant_id,
                         stream.namespace,
                         stream.stream,
@@ -325,6 +330,7 @@ pub(super) async fn sync_into(
                         }
                         TenantChangeOp::Deleted => {
                             let _ = broker.remove_tenant(&change.tenant_id).await?;
+                            state.parked.retain(|key, _| key.0 != change.tenant_id);
                         }
                     }
                     if let Some(seq) = applied {
@@ -377,6 +383,9 @@ pub(super) async fn sync_into(
                             }
                         }
                         NamespaceChangeOp::Deleted => {
+                            state.parked.retain(|key, _| {
+                                !(key.0 == change.key.tenant_id && key.1 == change.key.namespace)
+                            });
                             match broker
                                 .remove_namespace(&change.key.tenant_id, &change.key.namespace)
                                 .await
@@ -485,6 +494,10 @@ pub(super) async fn sync_into(
     }
 
     // 4. Apply stream changes last so existence checks have up-to-date scopes.
+    // Not in the pass that just parked them.
+    if !reseeded {
+        retry_parked(broker, state).await?;
+    }
     for _ in 0..MAX_PAGES_PER_FEED {
         match fetch_changes(source, bearer, state.next_stream_seq).await {
             Ok(changes) => {
@@ -506,8 +519,9 @@ pub(super) async fn sync_into(
                         StreamChangeOp::Created | StreamChangeOp::Updated => {
                             if let Some(stream) = change.stream {
                                 let metadata = stream.metadata()?;
-                                apply_stream_upsert(
+                                apply_or_park(
                                     broker,
+                                    state,
                                     stream.tenant_id,
                                     stream.namespace,
                                     stream.stream,
@@ -527,6 +541,11 @@ pub(super) async fn sync_into(
                                 .as_ref()
                                 .map(|stream| stream.incarnation)
                                 .filter(|incarnation| *incarnation != 0));
+                            state.parked.remove(&(
+                                change.key.tenant_id.clone(),
+                                change.key.namespace.clone(),
+                                change.key.stream.clone(),
+                            ));
                             match broker
                                 .remove_stream_from_catalog(
                                     &change.key.tenant_id,

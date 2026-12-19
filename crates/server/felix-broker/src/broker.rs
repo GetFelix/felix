@@ -60,6 +60,16 @@ const DEFAULT_SUB_QUEUE_POLICY: SubQueuePolicy = SubQueuePolicy::DropNew;
 const DEFAULT_SUB_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_REPLAY_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// What a [`Broker`] calls when a tenant is removed.
+#[derive(Clone)]
+pub(crate) struct TenantRemoved(pub(crate) Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for TenantRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TenantRemoved")
+    }
+}
+
 /// In-process broker for pub/sub messaging.
 ///
 /// ```
@@ -165,6 +175,8 @@ pub struct Broker {
     /// Asked before a read on an engine's log that could start below a
     /// head trim's floor.
     follower_reads: std::sync::OnceLock<Arc<dyn FollowerReads>>,
+    /// Told when a tenant is removed from the registry.
+    tenant_removed: std::sync::OnceLock<TenantRemoved>,
     /// Whether a follower of a shard on Raft serves reads that could start
     /// below a floor, once the node says. Unset sends them to the leader.
     raft_follower_reads: std::sync::OnceLock<NodeGate>,
@@ -266,6 +278,7 @@ impl Broker {
             engine_streams: std::sync::atomic::AtomicBool::new(false),
             engine_logs: std::sync::OnceLock::new(),
             follower_reads: std::sync::OnceLock::new(),
+            tenant_removed: std::sync::OnceLock::new(),
             raft_follower_reads: std::sync::OnceLock::new(),
             head_trims: std::sync::OnceLock::new(),
             raft_head_trims: std::sync::OnceLock::new(),
@@ -469,6 +482,12 @@ impl Broker {
     /// call counts.
     pub fn set_engine_logs(&self, logs: Arc<dyn EngineLogs>) {
         let _ = self.engine_logs.set(logs);
+    }
+
+    /// Call `hook` with the tenant's id whenever a tenant is removed. Set
+    /// once; a later call is ignored.
+    pub fn on_tenant_removed(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.tenant_removed.set(TenantRemoved(Arc::new(hook)));
     }
 
     /// Ask `reads` before a read on an engine's log that could start below

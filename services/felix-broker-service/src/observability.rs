@@ -74,6 +74,9 @@ pub(crate) fn init_observability(service_name: &str) -> PrometheusHandle {
 /// - `/ready`: readiness probe, gated on `readiness`.
 /// - `/replication/halted`: replicas replication has stopped for.
 /// - `/backup/offsets`: the committed offsets a backup point records.
+/// - `/encryption/tenant-keys`: with tenant encryption on, how many tenants'
+///   shards are refused for want of an answer, and whether the control plane
+///   answered the last key refresh.
 ///
 /// Runs until `shutdown` resolves, then stops accepting new requests and lets
 /// in-flight ones finish. Returns an I/O error if serving fails.
@@ -83,13 +86,17 @@ pub(crate) async fn serve_metrics<F>(
     readiness: Readiness,
     halted: std::sync::Arc<felix_replication::halted::HaltedReplicas>,
     backup: backup::BackupOffsets,
+    tenant_keys: Option<std::sync::Arc<crate::cluster::tenant_keys::Status>>,
     shutdown: F,
 ) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     // Read-only for the same reason `/replication/halted` is.
-    let router = health_router(handle, readiness, halted).merge(backup::router(backup));
+    let mut router = health_router(handle, readiness, halted).merge(backup::router(backup));
+    if let Some(status) = tenant_keys {
+        router = router.merge(tenant_keys_router(status));
+    }
     axum::serve(listener, router.into_make_service())
         .with_graceful_shutdown(shutdown)
         .await
@@ -198,6 +205,16 @@ fn health_router(
             "/replication/halted",
             axum::routing::get(move || async move { axum::Json(halted.snapshot()) }),
         )
+}
+
+/// `GET /encryption/tenant-keys`, read-only like the other listings here.
+pub(crate) fn tenant_keys_router(
+    status: std::sync::Arc<crate::cluster::tenant_keys::Status>,
+) -> axum::Router {
+    axum::Router::new().route(
+        "/encryption/tenant-keys",
+        axum::routing::get(move || async move { axum::Json(status.report()) }),
+    )
 }
 
 /// What `/ready` answers. A poisoned log refuses writes until it is

@@ -435,6 +435,45 @@ impl ControlPlane {
     /// Credentials for `tenant_id`, signed with this control plane's keys.
     ///
     /// They stay valid across [`Self::restart`], which keeps the keys.
+    /// Make an encryption root key under `dir` and give `tenant_id` a key
+    /// sealed under it, as `POST /v1/tenants/{t}/encryption-keys` does.
+    /// Answers the root key file, for the brokers. Only on the in-memory
+    /// store, which has no metadata group: the cluster the key is sealed for
+    /// is empty.
+    pub(crate) async fn seal_tenant_key(
+        &self,
+        tenant_id: &str,
+        dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf> {
+        anyhow::ensure!(
+            self.memory.is_some(),
+            "an encrypted cluster needs the in-memory control plane"
+        );
+        let root = felix_keys::LocalCustody::generate().context("generate the root key")?;
+        let path = dir.join("encryption-root.key");
+        root.save(&path).context("save the root key")?;
+        let private = felix_keys::HybridPrivateKey::generate().context("generate a tenant key")?;
+        let sealed = felix_keys::SealedTenantKey::seal(
+            &private,
+            &root,
+            &felix_keys::SealedTenantKey::context("", tenant_id),
+        )
+        .context("seal the tenant key")?;
+        use base64::Engine as _;
+        self.store
+            .add_tenant_encryption_key(
+                tenant_id,
+                felix_controlplane_service::model::TenantEncryptionKey {
+                    kid: sealed.id().to_string(),
+                    sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
+                    created_at_secs: 0,
+                },
+            )
+            .await
+            .context("store the tenant key")?;
+        Ok(path)
+    }
+
     pub fn credentials(&self, tenant_id: &str) -> Credentials {
         Credentials::new(self.keys.clone(), tenant_id, TOKEN_TTL)
     }

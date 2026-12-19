@@ -44,7 +44,12 @@ impl Broker {
         if !guard.contains_key(tenant_id) {
             return Ok(false);
         }
-        Ok(guard.remove(tenant_id).is_some())
+        let removed = guard.remove(tenant_id).is_some();
+        drop(guard);
+        if removed && let Some(hook) = self.tenant_removed.get() {
+            (hook.0)(tenant_id);
+        }
+        Ok(removed)
     }
 
     /// Register a namespace under a registered tenant. `false` if it was

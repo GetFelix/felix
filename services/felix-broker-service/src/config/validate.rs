@@ -66,6 +66,7 @@ impl BrokerConfig {
         self.validate_io_runtime_covers_every_listener()?;
         self.validate_credential_can_outlive_itself()?;
         self.validate_peers_are_authenticated()?;
+        self.validate_encryption_has_a_control_plane()?;
         self.client_tls.validate()?;
         super::tls::validate_controlplane_ca(
             self.controlplane_ca.as_deref(),
@@ -159,6 +160,19 @@ impl BrokerConfig {
                  runtime",
                 self.quic_listeners,
                 self.server_endpoints(),
+            );
+        }
+        Ok(())
+    }
+
+    /// A root key opens the tenant keys the control plane stores; with no
+    /// control plane there are none to open.
+    fn validate_encryption_has_a_control_plane(&self) -> Result<()> {
+        if self.encryption_root_key_file.is_some() && self.controlplane_url.is_none() {
+            anyhow::bail!(
+                "FELIX_ENCRYPTION_ROOT_KEY_FILE is set but FELIX_CONTROLPLANE_URL is not: \
+                 the tenant encryption keys the root key opens are stored in the control \
+                 plane, so without one no shard would ever be encrypted"
             );
         }
         Ok(())

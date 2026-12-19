@@ -75,6 +75,9 @@ felix-mqtt = { path = "../../crates/server/felix-mqtt", version = "0.9.0-preview
 felix-transport = { path = "../../crates/protocol/felix-transport", version = "0.9.0-preview.0" }
 felix-wire = { path = "../../crates/protocol/felix-wire", version = "0.9.0-preview.0" }
 felix-storage = { path = "../../crates/server/felix-storage", version = "0.9.0-preview.0" }
+# Opens the tenant encryption keys the control plane stores sealed, with the
+# root key this broker holds.
+felix-keys = { path = "../../crates/server/felix-keys" }
 # The per-shard Raft engine is the only shard engine; see docs/per-shard-raft.md.
 felix-replication = { path = "../../crates/server/felix-replication", version = "0.9.0-preview.0", features = ["raft"] }
 bytes = { workspace = true }

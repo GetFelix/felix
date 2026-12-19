@@ -21,6 +21,7 @@
 //! why.
 
 mod cluster;
+mod encryption;
 mod from_view;
 mod handoff;
 mod identity;
@@ -424,6 +425,22 @@ where
         &membership_client,
         &group_refused,
     );
+    // After the group is recorded (each tenant key is sealed for it), and
+    // before any shard opens: a shard of a tenant with a key makes its
+    // keyring when it opens.
+    let tenant_key_status = Arc::new(crate::cluster::tenant_keys::Status::default());
+    let mut durable_config = durable_config;
+    if let Some(durable) = durable_config.as_mut() {
+        durable.log.keyrings = tokio::select! {
+            keyrings = encryption::keyrings(&config, durable_root.as_deref(), &credential, &sync_shutdown, &tenant_key_status) => keyrings?,
+            () = shutdown.as_mut() => {
+                tracing::info!("stopped before the tenant keys were read; nothing was opened");
+                sync_shutdown.cancel();
+                peer_shutdown.cancel();
+                return Ok(());
+            }
+        };
+    }
     let stored =
         startup::open_storage(&config, durable_config.zip(run.lock()), registered.as_ref())?;
     run.opened(
@@ -648,6 +665,10 @@ where
                 node_id: config.membership.as_ref().map(|m| m.node_id.clone()),
                 ingress: ingress_router.clone(),
             },
+            config
+                .encryption_root_key_file
+                .is_some()
+                .then(|| Arc::clone(&tenant_key_status)),
             async move { metrics_shutdown.cancelled().await },
         ))
     };
@@ -746,6 +767,11 @@ where
     // registered yet" from incarnation 0 and learn when it changes.
     let (registered, registered_watch) = tokio::sync::watch::channel(None);
     let (seeded_tx, seeded_rx) = tokio::sync::oneshot::channel();
+    // A tenant the control plane deletes starts unknown if it is made again.
+    broker.on_tenant_removed({
+        let status = Arc::clone(&tenant_key_status);
+        move |tenant| status.tenant_deleted(tenant)
+    });
     let controlplane_task = sync::spawn_catalog_sync(
         &config,
         &broker,

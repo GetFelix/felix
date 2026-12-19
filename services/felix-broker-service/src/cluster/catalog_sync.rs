@@ -242,6 +242,8 @@ struct SyncState {
     provisional: Provisional,
     /// The metadata group snapshots must come from, when the directory has one.
     group: Option<Guard>,
+    /// Streams whose tenant's key is unavailable, applied again each pass.
+    parked: std::collections::BTreeMap<(String, String, String), felix_broker::StreamMetadata>,
 }
 
 impl SyncState {
@@ -277,6 +279,7 @@ impl SyncState {
             behind: BehindFeeds::default(),
             provisional: Provisional::default(),
             group: None,
+            parked: std::collections::BTreeMap::new(),
         }
     }
 }
