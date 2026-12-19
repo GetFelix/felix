@@ -541,6 +541,17 @@ fn decode_owned(bytes: Bytes) -> Option<StoredSnapshot> {
 }
 
 /// The snapshot stored in `dir`, opened under `keys` when it is sealed.
+/// A sealed snapshot file's bytes sealed again under `new`'s newest key, for
+/// a re-encryption. `what` names it in errors.
+pub(crate) fn reseal_sealed(
+    old: &OpenKeyring,
+    new: &OpenKeyring,
+    bytes: &[u8],
+    what: &str,
+) -> io::Result<Vec<u8>> {
+    sealed::reseal(old, new, bytes, what)
+}
+
 pub(crate) fn read(dir: &Path, keys: Option<&OpenKeyring>) -> io::Result<Option<StoredSnapshot>> {
     let Some(mut bytes) = state_file::load(dir, FILE_NAME)? else {
         return Ok(None);

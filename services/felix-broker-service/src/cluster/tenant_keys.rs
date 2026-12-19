@@ -285,6 +285,11 @@ impl TenantKeyStore {
         }
     }
 
+    /// The cluster its keys are sealed for.
+    pub(crate) fn cluster(&self) -> &str {
+        &self.cluster
+    }
+
     /// Run `then` after every refresh is applied, such as the rewrap of open
     /// keyrings to a tenant's new key. Set once; a later call is ignored.
     pub(crate) fn after_apply(&self, then: impl Fn() + Send + Sync + 'static) {

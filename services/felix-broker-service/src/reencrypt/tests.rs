@@ -1,0 +1,174 @@
+use base64::Engine as _;
+use felix_keys::LocalCustody;
+use felix_storage::encryption::{Keyrings, Named, named_keys};
+use felix_storage::log::{AppendOnlyLog as _, AppendRecord, LogConfig, ReadRange, ShardKey};
+
+use super::*;
+use crate::cluster::{controlplane_group, tenant_keys};
+use crate::config::BrokerConfig;
+
+/// A stopped broker's data directory under `dir`: a root key, the copy of
+/// tenant `t1`'s key, and one sealed shard of `t1` whose data keys rotated
+/// as it was written. Answers its config and the shard's directory.
+async fn data_dir(dir: &Path) -> (BrokerConfig, PathBuf, Vec<String>) {
+    let root = LocalCustody::generate().unwrap();
+    root.save(&dir.join("root.key")).unwrap();
+    controlplane_group::write(dir, "group-a").unwrap();
+    let private = felix_keys::HybridPrivateKey::generate().unwrap();
+    let sealed = felix_keys::SealedTenantKey::seal(
+        &private,
+        &root,
+        &felix_keys::SealedTenantKey::context("group-a", "t1"),
+    )
+    .unwrap();
+    let kid = sealed.id().to_string();
+    tenant_keys::write(
+        dir,
+        &tenant_keys::Snapshot {
+            tenants: [(
+                "t1".to_string(),
+                tenant_keys::Tenant {
+                    current: kid.clone(),
+                    keys: vec![tenant_keys::Sealed {
+                        kid,
+                        sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
+                    }],
+                },
+            )]
+            .into(),
+        },
+    )
+    .unwrap();
+    let config = BrokerConfig {
+        encryption_root_key_file: Some(dir.join("root.key")),
+        ..BrokerConfig::default()
+    };
+    let (store, _) = crate::node::encryption::offline_keys(&config, dir)
+        .unwrap()
+        .unwrap();
+    let source = KeyringSource::new("group-a", store as _).with_rotation(
+        felix_storage::encryption::RotationPolicy {
+            max_age: std::time::Duration::from_secs(1 << 40),
+            max_bytes: 1,
+        },
+    );
+    let provider = felix_storage::disk_log::DiskLogProvider::new(
+        dir.join("shards"),
+        LogConfig {
+            segment_size_bytes: 4096,
+            keyrings: Some(Keyrings::new(source)),
+            ..LogConfig::default()
+        },
+    )
+    .unwrap();
+    let log = provider
+        .open_shard(&ShardKey {
+            tenant: "t1".into(),
+            namespace: "ns".into(),
+            stream: "s".into(),
+            shard: 0,
+        })
+        .unwrap();
+    let payloads: Vec<String> = (0..30)
+        .map(|n| format!("payload-{n:03}-{}", "p".repeat(300)))
+        .collect();
+    for payload in &payloads {
+        log.append(&[AppendRecord {
+            payload: bytes::Bytes::copy_from_slice(payload.as_bytes()),
+            timestamp_micros: 1,
+            mark: Default::default(),
+            publisher: None,
+            headers: None,
+        }])
+        .await
+        .unwrap();
+    }
+    let shard_dir = log.dir().to_path_buf();
+    drop(log);
+    provider.shutdown().await.unwrap();
+    (config, shard_dir, payloads)
+}
+
+#[tokio::test]
+async fn a_stopped_brokers_shards_are_sealed_again_under_one_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, payloads) = data_dir(dir.path()).await;
+    let before = Keyring::load(&shard_dir)
+        .unwrap()
+        .unwrap()
+        .key_ids()
+        .count();
+    assert!(before > 2, "the shard's keys rotated");
+
+    let err = reencrypt(&config, dir.path(), &["nobody".to_string()]).unwrap_err();
+    assert!(format!("{err:#}").contains("nobody"), "{err:#}");
+
+    let failed = reencrypt(&config, dir.path(), &[]).unwrap();
+    assert_eq!(failed, 0);
+    let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
+    let ids: Vec<_> = keyring.key_ids().collect();
+    assert_eq!(ids.len(), 1, "only the new key is left");
+    assert_eq!(
+        named_keys(&shard_dir).unwrap(),
+        Named::Exactly([ids[0]].into())
+    );
+
+    // The broker opens it and reads every record back.
+    let (store, _) = crate::node::encryption::offline_keys(&config, dir.path())
+        .unwrap()
+        .unwrap();
+    let provider = felix_storage::disk_log::DiskLogProvider::new(
+        dir.path().join("shards"),
+        LogConfig {
+            keyrings: Some(Keyrings::new(KeyringSource::new("group-a", store as _))),
+            ..LogConfig::default()
+        },
+    )
+    .unwrap();
+    let log = provider
+        .open_shard(&ShardKey {
+            tenant: "t1".into(),
+            namespace: "ns".into(),
+            stream: "s".into(),
+            shard: 0,
+        })
+        .unwrap();
+    let mut read = Vec::new();
+    while read.len() < payloads.len() {
+        let batch = log
+            .read_range(ReadRange {
+                start: read.len() as u64,
+                max_bytes: 1 << 20,
+            })
+            .await
+            .unwrap()
+            .records;
+        assert!(!batch.is_empty(), "read stalled at {}", read.len());
+        read.extend(batch);
+    }
+    for (record, payload) in read.iter().zip(&payloads) {
+        assert_eq!(&record.payload[..], payload.as_bytes());
+    }
+    drop(log);
+    provider.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_running_broker_holds_the_lock_and_nothing_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, _) = data_dir(dir.path()).await;
+    let before = std::fs::read(shard_dir.join(felix_storage::encryption::KEYRING_FILE)).unwrap();
+    let _running = crate::node::storage::lock_root(dir.path()).unwrap();
+    assert!(reencrypt(&config, dir.path(), &[]).is_err());
+    assert_eq!(
+        std::fs::read(shard_dir.join(felix_storage::encryption::KEYRING_FILE)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn without_a_root_key_there_is_nothing_to_reencrypt() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = reencrypt(&BrokerConfig::default(), dir.path(), &[]).unwrap_err();
+    assert!(format!("{err:#}").contains("no root key"), "{err:#}");
+}

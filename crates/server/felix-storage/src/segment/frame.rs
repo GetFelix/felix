@@ -1247,6 +1247,35 @@ pub fn seal_frame(
     Ok(4 + sealed_len)
 }
 
+/// The sealed frame at the front of `buf`, at byte `position` of its
+/// segment, sealed again under `new` in place of `old`: the same header at
+/// the same position, its body sealed under the new key and its checksum
+/// taken again. The length does not change, so every later frame keeps its
+/// position too. The old body is checked and opened first.
+pub(crate) fn reseal_frame(
+    buf: &[u8],
+    position: u64,
+    old: &SegmentKey,
+    new: &SegmentKey,
+) -> DecodeResult<Vec<u8>> {
+    let header = decode_frame_header(buf)?;
+    let sealed = verify_sealed_frame(&header, buf)?;
+    let header_len = header.header_len() as usize;
+    let aad = &buf[..header_len - 8];
+    let mut body = sealed.to_vec();
+    let plain = old.open(position, aad, &mut body)?.len();
+    body.truncate(plain);
+    let tag = new.seal_in_place(position, aad, &mut body);
+    let mut out = Vec::with_capacity(header.total_len as usize);
+    out.extend_from_slice(&buf[..header_len]);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&tag);
+    let checksum = crc32(&[&out[..header_len - 4], &out[header_len..]]);
+    out[header_len - 4..header_len].copy_from_slice(&checksum.to_be_bytes());
+    debug_assert_eq!(out.len() as u64, header.total_len);
+    Ok(out)
+}
+
 /// [`decode_frame_after`] for a frame of a sealed segment, at byte
 /// `position` of it: the checksum is checked over the ciphertext first, as
 /// for any frame, and then the body is opened under `key`.

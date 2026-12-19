@@ -1003,3 +1003,143 @@ async fn a_shard_of_a_tenant_without_a_key_stays_plaintext() {
     provider.shutdown().await.expect("shutdown");
     assert!(in_the_clear(dir.path(), b"open-payload"));
 }
+
+#[tokio::test]
+async fn a_reencrypted_shard_names_one_new_key_and_reads_back() {
+    let dir = tempdir().expect("dir");
+    let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    let tenants = Arc::new(OneTenant(Arc::clone(&key)));
+    let rotating = |tenants: &Arc<OneTenant>| LogConfig {
+        segment_size_bytes: 4096,
+        keyrings: Some(crate::encryption::Keyrings::new(
+            crate::encryption::KeyringSource::new("cluster", Arc::clone(tenants) as _)
+                .with_rotation(crate::encryption::RotationPolicy {
+                    max_age: std::time::Duration::from_secs(1 << 40),
+                    max_bytes: 1,
+                }),
+        )),
+        ..config()
+    };
+    let payloads: Vec<String> = (0..40)
+        .map(|n| format!("reencrypted-{n:03}-{}", "z".repeat(300)))
+        .collect();
+    let provider = DiskLogProvider::new(dir.path(), rotating(&tenants)).expect("provider");
+    let log = provider.open_shard(&shard("orders")).expect("open");
+    for payload in &payloads {
+        log.append(&[record(payload)]).await.expect("append");
+    }
+    let shard_dir = log.dir().to_path_buf();
+    let before: Vec<_> = log
+        .config()
+        .keys
+        .as_ref()
+        .expect("a keyring")
+        .current()
+        .key_ids()
+        .collect();
+    assert!(before.len() > 2, "rotations gave segments their own keys");
+    drop(log);
+    provider.shutdown().await.expect("shutdown");
+    // A run a crash stopped mid-file leaves this beside the file.
+    std::fs::write(shard_dir.join("head.reencrypting"), b"torn").expect("leftover");
+
+    let keys = crate::encryption::KeyringSource::new("cluster", Arc::clone(&tenants) as _)
+        .open(&shard_dir, "t")
+        .expect("open the keyring")
+        .expect("a sealed shard");
+    let done = crate::encryption::reencrypt_shard(&shard_dir, &keys).expect("reencrypt");
+    assert!(done.rewritten >= before.len(), "{done:?}");
+    assert_eq!(done.dropped, before.len(), "every older key went: {done:?}");
+    assert!(done.kept.is_empty(), "{done:?}");
+    assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![done.key]);
+    assert_eq!(
+        crate::encryption::named_keys(&shard_dir).expect("scan"),
+        crate::encryption::Named::Exactly([done.key].into()),
+    );
+    assert!(!shard_dir.join("head.reencrypting").exists());
+    assert!(!in_the_clear(dir.path(), b"reencrypted-"));
+    drop(keys);
+
+    let reopened = DiskLogProvider::new(dir.path(), rotating(&tenants)).expect("provider");
+    let log = reopened.open_shard(&shard("orders")).expect("reopen");
+    let mut read = Vec::new();
+    while read.len() < payloads.len() {
+        let batch = log
+            .read_range(ReadRange {
+                start: u64::try_from(read.len()).expect("small"),
+                max_bytes: 1 << 20,
+            })
+            .await
+            .expect("read")
+            .records;
+        assert!(!batch.is_empty(), "read stalled at {}", read.len());
+        read.extend(batch);
+    }
+    for (record, payload) in read.iter().zip(&payloads) {
+        assert_eq!(&record.payload[..], payload.as_bytes());
+    }
+    reopened.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_reencryption_refuses_offloaded_shards_and_stops_at_a_damaged_segment() {
+    let dir = tempdir().expect("dir");
+    let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    let tenants = Arc::new(OneTenant(Arc::clone(&key)));
+    let config = LogConfig {
+        segment_size_bytes: 4096,
+        keyrings: Some(crate::encryption::Keyrings::new(
+            crate::encryption::KeyringSource::new("cluster", Arc::clone(&tenants) as _),
+        )),
+        ..config()
+    };
+    let provider = DiskLogProvider::new(dir.path(), config).expect("provider");
+    let log = provider.open_shard(&shard("orders")).expect("open");
+    for n in 0..20 {
+        log.append(&[record(&format!("damaged-{n:03}-{}", "q".repeat(300)))])
+            .await
+            .expect("append");
+    }
+    let shard_dir = log.dir().to_path_buf();
+    drop(log);
+    provider.shutdown().await.expect("shutdown");
+    let keys = || {
+        crate::encryption::KeyringSource::new("cluster", Arc::clone(&tenants) as _)
+            .open(&shard_dir, "t")
+            .expect("open the keyring")
+            .expect("a sealed shard")
+    };
+
+    let manifest = shard_dir.join(crate::disk_log::offload::manifest::FILE_NAME);
+    std::fs::write(&manifest, b"{}").expect("manifest");
+    let held = keys();
+    let before = held.current().key_ids().count();
+    let err = crate::encryption::reencrypt_shard(&shard_dir, &held).expect_err("offloaded");
+    assert!(err.to_string().contains("offloaded"), "{err}");
+    assert_eq!(held.current().key_ids().count(), before, "no key was added");
+    std::fs::remove_file(&manifest).expect("remove");
+    drop(held);
+
+    // A sealed body flipped on disk does not open, so the run stops and the
+    // damaged segment stays as it was.
+    let segment = std::fs::read_dir(&shard_dir)
+        .expect("dir")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .min()
+        .expect("a segment");
+    let mut bytes = std::fs::read(&segment).expect("read");
+    let last = bytes.len() - 20;
+    bytes[last] ^= 0xff;
+    std::fs::write(&segment, &bytes).expect("damage");
+    let err = crate::encryption::reencrypt_shard(&shard_dir, &keys()).expect_err("damaged");
+    assert!(
+        err.to_string().contains(&segment.display().to_string()),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&segment).expect("read"),
+        bytes,
+        "left as it was"
+    );
+}

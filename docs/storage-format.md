@@ -2822,6 +2822,18 @@ not decode (one being made), or a shard with an `offload.manifest`, whose
 copies in the object store name keys no local file does. The scan is in
 [`encryption/named.rs`](../crates/server/felix-storage/src/encryption/named.rs).
 
+A stopped shard can be re-encrypted (`felix-broker reencrypt`): its
+keyring gets a fresh entry, stored first, and every file under it that
+names an older entry is written again beside itself as
+`<name>.reencrypting`, synced and renamed over it. A segment keeps its
+header but for the seal (the new key id and a new salt) and every frame or
+record at the same position with the same header; only each body, its tag
+and the checksum change. A snapshot and a file replaced whole are sealed
+anew. The older entries then go as any unnamed entry does. A
+`.reencrypting` file a crash left behind is removed by the next run, which
+starts with another fresh entry and finishes the job. The code is in
+[`encryption/reencrypt.rs`](../crates/server/felix-storage/src/encryption/reencrypt.rs).
+
 A provider opens a shard's keyring as it opens the shard. A shard with a
 `keyring` opens it with the tenant key the file names, current or older,
 and is refused when the node no longer holds that key. One wrapped to an

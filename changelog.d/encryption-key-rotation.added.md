@@ -8,3 +8,5 @@
   `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65), while
   `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES` lets brokers open keys under
   either root.
+  `felix-broker reencrypt` seals a stopped broker's shards again under a
+  fresh data key and drops the older ones, for a data key believed exposed.

@@ -291,6 +291,19 @@ pub(super) fn open(keys: Option<&OpenKeyring>, bytes: &[u8], what: &str) -> io::
     Ok(out)
 }
 
+/// The sealed snapshot file `bytes`, opened under `old` and sealed again
+/// under `new`'s newest key with a fresh salt. `what` names it in errors.
+pub(super) fn reseal(
+    old: &OpenKeyring,
+    new: &OpenKeyring,
+    bytes: &[u8],
+    what: &str,
+) -> io::Result<Vec<u8>> {
+    let plain = open(Some(old), bytes, what)?;
+    let header: &[u8; HEADER_LEN] = plain[..HEADER_LEN].try_into().expect("opened whole");
+    seal(new, header, &[&plain[HEADER_LEN..]])
+}
+
 /// A snapshot file's metadata and data read as plaintext, from just after
 /// its header, whether it was sealed or kept in the clear. Blocking.
 pub(super) struct Body {

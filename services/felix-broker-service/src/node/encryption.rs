@@ -110,6 +110,39 @@ pub(super) async fn keyrings(
     }))
 }
 
+/// The tenant keys the copy under `root` holds, opened with the configured
+/// root keys, for a tool that works on a stopped broker's data directory.
+/// Every listed tenant counts as encrypting, as the copy only lists those
+/// with keys. `None` when no root key is configured or there is no copy.
+pub(crate) fn offline_keys(
+    config: &BrokerConfig,
+    root: &Path,
+) -> Result<Option<(Arc<TenantKeyStore>, Vec<String>)>> {
+    let Some(custody) = custody(config)? else {
+        return Ok(None);
+    };
+    let Some(copy) = tenant_keys::read(root)? else {
+        return Ok(None);
+    };
+    let store = Arc::new(TenantKeyStore::with_status(
+        custody.custody,
+        cluster(root)?,
+        Arc::default(),
+    ));
+    store.seal_when(|| true);
+    store.apply(&copy).map_err(|errors| {
+        anyhow::anyhow!(
+            "tenant keys in the copy do not open: {}",
+            errors
+                .iter()
+                .map(|err| format!("{err:#}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    Ok(Some((store, copy.tenants.into_keys().collect())))
+}
+
 /// The root key and where it is held, for the start-up log.
 struct Root {
     custody: Arc<dyn KeyCustody>,

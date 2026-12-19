@@ -21,7 +21,7 @@
 //! why.
 
 mod cluster;
-mod encryption;
+pub(crate) mod encryption;
 mod from_view;
 mod handoff;
 mod identity;

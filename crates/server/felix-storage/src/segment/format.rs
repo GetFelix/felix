@@ -678,6 +678,34 @@ pub fn decode_sealed_record(
     decode_sealed_record_after(RecordHeader::decode(buf)?, buf, position, key)
 }
 
+/// The sealed record at the front of `buf`, at byte `position` of its
+/// segment, sealed again under `new` in place of `old`: the same header and
+/// tag, its body sealed under the new key and its checksum taken again. The
+/// length does not change, so every later record keeps its position.
+pub(crate) fn reseal_record(
+    buf: &[u8],
+    position: u64,
+    old: &SegmentKey,
+    new: &SegmentKey,
+) -> DecodeResult<Vec<u8>> {
+    let header = RecordHeader::decode(buf)?;
+    let (tag, sealed) = checked_record(&header, buf)?;
+    let aad = record_aad(buf, tag);
+    let mut body = sealed.to_vec();
+    let plain = old.open(position, &aad, &mut body)?.len();
+    body.truncate(plain);
+    let sealed_tag = new.seal_in_place(position, &aad, &mut body);
+    let header_len = RECORD_HEADER_LEN as usize;
+    let mut out = Vec::with_capacity(header.encoded_len() as usize);
+    out.extend_from_slice(&buf[..header.payload_start()]);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&sealed_tag);
+    let checksum = crc32(&[&out[..header_len - 4], &out[header_len..]]);
+    out[header_len - 4..header_len].copy_from_slice(&checksum.to_be_bytes());
+    debug_assert_eq!(out.len() as u64, header.encoded_len());
+    Ok(out)
+}
+
 /// A sealed record's associated data: its header up to `header_crc`, then
 /// its tag. The tag stays in the clear, since scans read the producer marks
 /// and trim floors in it, so it is authenticated with the body instead.
