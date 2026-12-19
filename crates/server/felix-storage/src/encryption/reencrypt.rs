@@ -118,7 +118,12 @@ pub fn reencrypt_shard(dir: &Path, keys: &SegmentKeys) -> io::Result<Reencrypted
     done.dropped = keys
         .prune()
         .map_err(|err| io::Error::other(format!("prune {}: {err}", dir.display())))?;
-    let kept = named_by_kept_copies(dir)?;
+    // Only for the report: the shard is done, so a scan that fails leaves
+    // every older key reported as remaining.
+    let kept = named_by_kept_copies(dir).unwrap_or_else(|err| {
+        tracing::warn!(dir = %dir.display(), error = %err, "could not scan the kept copies");
+        BTreeSet::new()
+    });
     for id in keys.current().key_ids().filter(|id| *id != key) {
         if kept.contains(&id) {
             done.kept.push(id);

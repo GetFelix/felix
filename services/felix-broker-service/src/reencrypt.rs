@@ -103,26 +103,36 @@ pub(crate) fn reencrypt(
     let mut ran = Ran::default();
     // Deepest first, so a shard nested in another names only its new key by
     // the time the outer one's older keys are pruned.
-    for dir in shard_dirs(root)?.into_iter().rev() {
+    let (dirs, unlisted) = shard_dirs(root);
+    for err in &unlisted {
+        eprintln!("{err:#}; shards under it were not re-encrypted");
+    }
+    ran.failed += unlisted.len();
+    for dir in dirs.into_iter().rev() {
         let tenant = match tenant_of(&dir, store.as_ref(), &known) {
             Ok(Some(tenant)) => tenant,
-            unknown => {
-                let why = match unknown {
-                    Err(err) => format!("{err:#}"),
-                    _ => "its tenant key is not held".to_string(),
-                };
-                // With tenants named, a shard whose tenant cannot be told
-                // may well be someone else's: report it, but it is no failure.
-                if tenants.is_empty() {
-                    eprintln!("{}: {why}; not re-encrypted", dir.display());
-                    ran.failed += 1;
-                } else {
-                    eprintln!(
-                        "{}: {why}, so its tenant is unknown; skipped",
-                        dir.display()
-                    );
-                    ran.skipped += 1;
-                }
+            // With tenants named, a shard whose keyring is wrapped to a key
+            // this directory does not hold is someone else's.
+            Ok(None) if !tenants.is_empty() => {
+                eprintln!(
+                    "{}: its tenant key is not held, so it is no tenant named; skipped",
+                    dir.display()
+                );
+                ran.skipped += 1;
+                continue;
+            }
+            Ok(None) => {
+                eprintln!(
+                    "{}: its tenant key is not held; not re-encrypted",
+                    dir.display()
+                );
+                ran.failed += 1;
+                continue;
+            }
+            // An unreadable keyring may be a named tenant's own: a failure.
+            Err(err) => {
+                eprintln!("{}: {err:#}; not re-encrypted", dir.display());
+                ran.failed += 1;
                 continue;
             }
         };
@@ -184,23 +194,34 @@ fn report(done: &Reencrypted) -> String {
 }
 
 /// Every directory under `root` with a keyring, nested ones included, but
-/// the copies `.kept/` holds.
-fn shard_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+/// the copies `.kept/` holds, and the directories that could not be listed.
+fn shard_dirs(root: &Path) -> (Vec<PathBuf>, Vec<anyhow::Error>) {
     let mut found = Vec::new();
+    let mut unlisted = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         if dir.join(felix_storage::encryption::KEYRING_FILE).is_file() {
             found.push(dir.clone());
         }
-        for entry in std::fs::read_dir(&dir).with_context(|| format!("list {}", dir.display()))? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() && entry.file_name() != ".kept" {
-                pending.push(entry.path());
+        let listed = (|| -> std::io::Result<Vec<PathBuf>> {
+            let mut subdirs = Vec::new();
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() && entry.file_name() != ".kept" {
+                    subdirs.push(entry.path());
+                }
+            }
+            Ok(subdirs)
+        })();
+        match listed {
+            Ok(subdirs) => pending.extend(subdirs),
+            Err(err) => {
+                unlisted.push(anyhow::Error::new(err).context(format!("list {}", dir.display())))
             }
         }
     }
     found.sort();
-    Ok(found)
+    (found, unlisted)
 }
 
 /// The tenant whose key the keyring in `dir` is wrapped to.

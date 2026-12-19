@@ -227,6 +227,25 @@ async fn with_tenants_named_a_shard_of_an_unknown_tenant_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let (config, shard_dir, _) = data_dir(dir.path()).await;
     foreign_shard(dir.path());
+
+    let ran = reencrypt(&config, dir.path(), &["t1".to_string()]).unwrap();
+    assert_eq!(
+        ran,
+        Ran {
+            done: 1,
+            failed: 0,
+            skipped: 1
+        }
+    );
+    let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
+    assert_eq!(keyring.key_ids().count(), 1);
+}
+
+#[tokio::test]
+async fn with_tenants_named_an_unreadable_keyring_still_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, _) = data_dir(dir.path()).await;
+    // It may be t1's own shard, so its key may still be on disk.
     let broken = dir.path().join("shards").join("broken");
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(
@@ -240,8 +259,37 @@ async fn with_tenants_named_a_shard_of_an_unknown_tenant_is_skipped() {
         ran,
         Ran {
             done: 1,
-            failed: 0,
-            skipped: 2
+            failed: 1,
+            skipped: 0
+        }
+    );
+    let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
+    assert_eq!(keyring.key_ids().count(), 1, "t1's shard was still done");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_that_cannot_be_listed_fails_the_run_but_not_the_others() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, _) = data_dir(dir.path()).await;
+    let locked = dir.path().join("shards").join("locked");
+    std::fs::create_dir_all(locked.join("inside")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as root: permissions do not stop a listing.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let ran = reencrypt(&config, dir.path(), &[]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ran.unwrap(),
+        Ran {
+            done: 1,
+            failed: 1,
+            skipped: 0
         }
     );
     let keyring = Keyring::load(&shard_dir).unwrap().unwrap();

@@ -1123,12 +1123,33 @@ async fn a_reencryption_refuses_offloaded_shards_and_stops_at_a_damaged_segment(
 
     let manifest = shard_dir.join(crate::disk_log::offload::manifest::FILE_NAME);
     std::fs::write(&manifest, b"{}").expect("manifest");
+    let leftover = shard_dir.join("head.reencrypting");
+    std::fs::write(&leftover, b"torn").expect("leftover");
+    let snapshot = |dir: &std::path::Path| {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|entry| {
+                let path = entry.expect("entry").path();
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                (path, bytes)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let untouched = snapshot(&shard_dir);
     let held = keys();
     let before = held.current().key_ids().count();
     let err = crate::encryption::reencrypt_shard(&shard_dir, &held).expect_err("offloaded");
     assert!(err.to_string().contains("offloaded"), "{err}");
     assert_eq!(held.current().key_ids().count(), before, "no key was added");
+    assert_eq!(
+        snapshot(&shard_dir),
+        untouched,
+        "the refusal changed nothing"
+    );
     std::fs::remove_file(&manifest).expect("remove");
+    std::fs::remove_file(&leftover).expect("remove");
     drop(held);
 
     // A sealed body flipped on disk does not open, so the run stops and the
