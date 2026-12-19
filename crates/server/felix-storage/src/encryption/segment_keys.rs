@@ -416,6 +416,12 @@ impl SegmentKeys {
             .wrapping(&stored)
             .ok_or(KeyringError::MissingTenantKey(stored.tenant_key()))?;
         let mut open = stored.open(&rotator.scope, &tenant)?;
+        // The key that opened the file is the one it is wrapped to, even
+        // after a failed store that could not be read back.
+        let held = std::mem::replace(&mut *rotator.tenant.write(), Arc::clone(&tenant));
+        if !Arc::ptr_eq(&held, &tenant) {
+            *rotator.previous.lock() = Some(held);
+        }
         // The file must still hold every key a segment may name.
         let current = self.current();
         if current.key_ids().any(|id| open.get(id).is_none()) {
