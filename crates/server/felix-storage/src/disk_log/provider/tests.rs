@@ -955,6 +955,8 @@ async fn keys_of_segments_retention_removed_leave_the_keyring_and_the_rest_reads
         log.append(&[record(&payload(n))]).await.expect("append");
     }
     let keys = log.config().keys.clone().expect("a keyring");
+    // A roll starts its rotation on a thread of its own; count once it lands.
+    keys.settle();
     let before = keys.current().key_ids().count();
     let outcome = log.enforce_retention_now().await.expect("retention");
     assert!(outcome.segments_deleted > 0, "retention removed segments");
@@ -962,6 +964,7 @@ async fn keys_of_segments_retention_removed_leave_the_keyring_and_the_rest_reads
     assert!(first > 0);
 
     // Retention dropped the keys of the segments it removed.
+    keys.settle();
     let held = keys.current().key_ids().count();
     assert!(
         held < before,
