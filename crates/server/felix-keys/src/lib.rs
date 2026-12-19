@@ -8,7 +8,7 @@
 mod custody;
 mod tenant;
 
-pub use custody::{KeyCustody, LocalCustody};
+pub use custody::{KeyCustody, LocalCustody, RootSet};
 #[cfg(feature = "transit")]
 pub use custody::{TransitCustody, TransitSettings};
 pub use felix_suite::{

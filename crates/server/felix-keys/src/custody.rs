@@ -6,10 +6,12 @@
 //! keys are unwrapped when a shard opens, on the open pool, never on a read.
 
 mod local;
+mod set;
 #[cfg(feature = "transit")]
 mod transit;
 
 pub use local::LocalCustody;
+pub use set::RootSet;
 #[cfg(feature = "transit")]
 pub use transit::{TransitCustody, TransitSettings};
 
@@ -28,4 +30,17 @@ pub trait KeyCustody: Send + Sync {
 
     /// Open a key [`KeyCustody::wrap`] wrapped.
     fn unwrap(&self, wrapped: &[u8], context: &[u8]) -> Result<SecretKey, KeyError>;
+
+    /// Open a key that names `root` as the root key it was wrapped under. A
+    /// custody that holds one root key ignores the hint; [`RootSet`] asks
+    /// the root it names.
+    fn unwrap_from(
+        &self,
+        root: KeyId,
+        wrapped: &[u8],
+        context: &[u8],
+    ) -> Result<SecretKey, KeyError> {
+        let _ = root;
+        self.unwrap(wrapped, context)
+    }
 }

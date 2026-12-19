@@ -379,6 +379,27 @@ fn transit() -> felix_keys::TransitSettings {
     }
 }
 
+/// Earlier root keys only open, so they need a current root to replace
+/// them; a KMS root can replace a file one.
+#[test]
+fn previous_root_keys_need_a_current_root() {
+    let alone = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        encryption_previous_root_key_files: vec!["old.key".into()],
+        ..BrokerConfig::default()
+    };
+    let message = format!("{:#}", alone.validate().expect_err("no current root"));
+    assert!(message.contains("without a current root key"), "{message}");
+
+    let onto_transit = BrokerConfig {
+        encryption_transit: Some(transit()),
+        ..alone
+    };
+    onto_transit
+        .validate()
+        .expect("a file root moving to a KMS root");
+}
+
 /// The root key is in one place: a file or a KMS, never both, and either
 /// needs the control plane that stores the tenant keys it opens.
 #[test]

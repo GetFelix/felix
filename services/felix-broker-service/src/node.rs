@@ -686,10 +686,7 @@ where
                 node_id: config.membership.as_ref().map(|m| m.node_id.clone()),
                 ingress: ingress_router.clone(),
             },
-            config
-                .encryption_root_key_file
-                .is_some()
-                .then(|| Arc::clone(&tenant_key_status)),
+            config.encrypts().then(|| Arc::clone(&tenant_key_status)),
             async move { metrics_shutdown.cancelled().await },
         ))
     };

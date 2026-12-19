@@ -93,7 +93,8 @@ impl SealedTenantKey {
         context: &[u8],
     ) -> Result<HybridPrivateKey, KeyError> {
         let id = self.public.id();
-        let kek = custody.unwrap(&self.wrapped_kek, &bound(KEK_LABEL, id, context))?;
+        let kek =
+            custody.unwrap_from(self.root, &self.wrapped_kek, &bound(KEK_LABEL, id, context))?;
         let mut sealed = Zeroizing::new(self.sealed.clone());
         let opened = aead(&kek)?
             .open_in_place(
@@ -126,7 +127,7 @@ impl SealedTenantKey {
         context: &[u8],
     ) -> Result<Self, KeyError> {
         let kek_context = bound(KEK_LABEL, self.public.id(), context);
-        let kek = from.unwrap(&self.wrapped_kek, &kek_context)?;
+        let kek = from.unwrap_from(self.root, &self.wrapped_kek, &kek_context)?;
         Ok(Self {
             root: to.root_id(),
             public: self.public.clone(),

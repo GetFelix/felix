@@ -140,6 +140,10 @@ pub struct BrokerConfig {
     /// of [`BrokerConfig::encryption_root_key_file`].
     /// `FELIX_ENCRYPTION_TRANSIT_ADDR` and its companions.
     pub encryption_transit: Option<felix_keys::TransitSettings>,
+    /// Earlier root key files (`FLKK`) that open tenant keys but seal none,
+    /// held while a root rotation moves the tenant keys to the current root.
+    /// `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`, comma-separated.
+    pub encryption_previous_root_key_files: Vec<std::path::PathBuf>,
     /// Cluster membership identity, when this broker joins one.
     pub membership: Option<MembershipConfig>,
     /// Broker-internal transport, present only when this broker joins a cluster.
@@ -513,6 +517,7 @@ impl Default for BrokerConfig {
             node_token_file: None,
             encryption_root_key_file: None,
             encryption_transit: None,
+            encryption_previous_root_key_files: Vec::new(),
             controlplane_sync_interval_ms: 2000,
             start_without_controlplane: false,
             controlplane_startup_wait_ms: DEFAULT_CONTROLPLANE_STARTUP_WAIT_MS,
