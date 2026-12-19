@@ -334,6 +334,11 @@ fn script() -> Vec<MetaCommand> {
             },
         });
     }
+    commands.push(MetaCommand::ResealTenantEncryptionKey {
+        tenant_id: "t-b".to_string(),
+        kid: "ek-1".to_string(),
+        sealed: "resealed-t-b-ek-1".to_string(),
+    });
     for id in ["rt-2", "rt-1"] {
         commands.push(MetaCommand::InsertRefreshToken {
             token: crate::auth::refresh_token::RefreshToken {

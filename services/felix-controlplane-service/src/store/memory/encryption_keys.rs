@@ -1,4 +1,4 @@
-//! Tenant encryption keys: add a version, read them.
+//! Tenant encryption keys: add a version, reseal one, read them.
 use super::InMemoryStore;
 use crate::model::{TenantEncryptionKey, TenantEncryptionKeys};
 use crate::store::{StoreError, StoreResult};
@@ -58,5 +58,27 @@ pub(super) async fn add(
     }
     keys.current = key.kid.clone();
     keys.keys.push(key);
+    Ok(keys.clone())
+}
+
+/// Replace the sealed form of version `kid` with `sealed`. The version keeps
+/// its place, its age and whether it is current: only the root key it is
+/// sealed under changes. `NotFound` when the tenant or the version is gone.
+pub(super) async fn reseal(
+    store: &InMemoryStore,
+    tenant_id: &str,
+    kid: &str,
+    sealed: String,
+) -> StoreResult<TenantEncryptionKeys> {
+    let mut all = store.tenant_encryption_keys.write().await;
+    let keys = all
+        .get_mut(tenant_id)
+        .ok_or_else(|| StoreError::NotFound("encryption keys".into()))?;
+    let version = keys
+        .keys
+        .iter_mut()
+        .find(|existing| existing.kid == kid)
+        .ok_or_else(|| StoreError::NotFound("encryption key".into()))?;
+    version.sealed = sealed;
     Ok(keys.clone())
 }

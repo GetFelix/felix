@@ -873,10 +873,11 @@ async fn floor_of_is_the_floor_apply_raises() {
         );
         seen.insert(raises);
     }
-    let top = crate::store::raft::TENANT_ENCRYPTION_KEYS_LEVEL;
+    let keys = crate::store::raft::TENANT_ENCRYPTION_KEYS_LEVEL;
+    let top = crate::store::raft::TENANT_KEY_RESEAL_LEVEL;
     assert_eq!(target.join_floor(), top);
     assert!(
-        seen.contains(&3) && seen.contains(&10) && seen.contains(&top),
+        seen.contains(&3) && seen.contains(&10) && seen.contains(&keys) && seen.contains(&top),
         "{seen:?}"
     );
 }

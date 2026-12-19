@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 64;
+pub const METADATA_VERSION: u16 = 65;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -713,6 +713,15 @@ pub enum MetaCommand {
         tenant_id: String,
         key: crate::model::TenantEncryptionKey,
     },
+    /// Replace the sealed form of the tenant key version `kid` with `sealed`,
+    /// the same key pair sealed under another root key: one step of a root
+    /// rotation. Level 65. The proposer checks the new form names the same
+    /// key and the current root; apply keeps the version's place and age.
+    ResealTenantEncryptionKey {
+        tenant_id: String,
+        kid: String,
+        sealed: String,
+    },
 }
 
 impl MetaCommand {
@@ -882,6 +891,10 @@ impl MetaCommand {
             // A member before level 64 would refuse the entry and keep no
             // key where the others hold one.
             Self::AddTenantEncryptionKey { .. } => super::TENANT_ENCRYPTION_KEYS_LEVEL,
+            // A member before level 65 would refuse the entry and keep the
+            // old sealed form, which a broker holding only the new root
+            // cannot open.
+            Self::ResealTenantEncryptionKey { .. } => super::TENANT_KEY_RESEAL_LEVEL,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }

@@ -161,3 +161,118 @@ async fn a_tenant_may_hold_sixteen_keys_and_no_more() {
     let stored = store.get_tenant_encryption_keys("t1").await.unwrap();
     assert_eq!(stored.keys.len(), 16);
 }
+
+fn reseal(kid: &str, sealed: &str, token: &str) -> Request<Body> {
+    add_auth(
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/tenants/t1/encryption-keys/{kid}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "sealed": sealed }).to_string(),
+            ))
+            .unwrap(),
+        token,
+    )
+}
+
+/// A root rotation: the control plane now holds the new root's public half,
+/// and a key sealed under the old root is put back sealed under the new one.
+#[tokio::test]
+async fn a_root_rotation_reseals_a_key_under_the_current_root() {
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let public: Arc<dyn KeyCustody> =
+        Arc::new(LocalCustody::from_public_file_bytes(&new.public_file_bytes()).unwrap());
+    let (app, store, keys) = setup_with_root(Some(public)).await;
+    let context = SealedTenantKey::context("", "t1");
+    let private = felix_keys::HybridPrivateKey::generate().unwrap();
+    let under_old = SealedTenantKey::seal(&private, &old, &context).unwrap();
+    let kid = under_old.id().to_string();
+    let encode =
+        |key: &SealedTenantKey| base64::engine::general_purpose::STANDARD.encode(key.encode());
+    store
+        .add_tenant_encryption_key(
+            "t1",
+            felix_controlplane_service::model::TenantEncryptionKey {
+                kid: kid.clone(),
+                sealed: encode(&under_old),
+                created_at_secs: 7,
+            },
+        )
+        .await
+        .unwrap();
+    let moved = encode(&under_old.rewrap(&old, &new, &context).unwrap());
+
+    let tenant_manager = token(&keys, vec!["tenant.manage:tenant:t1"]);
+    let response = app
+        .clone()
+        .oneshot(reseal(&kid, &moved, &tenant_manager))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "a tenant's manager does not hold the root"
+    );
+
+    let operator = token(&keys, vec!["tenant.manage:cluster:*"]);
+    let response = app
+        .clone()
+        .oneshot(reseal(&kid, &encode(&under_old), &operator))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "still under the old root"
+    );
+    let response = app
+        .clone()
+        .oneshot(reseal(
+            "00000000000000000000000000000000",
+            &moved,
+            &operator,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "no such version");
+
+    // The right pair under the right root, sealed again rather than rewrapped:
+    // the private half is not the stored ciphertext, so it could be anything.
+    let resealed = encode(&SealedTenantKey::seal(&private, &new, &context).unwrap());
+    let response = app
+        .clone()
+        .oneshot(reseal(&kid, &resealed, &operator))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "a different sealed private half"
+    );
+    let stored = store.get_tenant_encryption_keys("t1").await.unwrap();
+    assert_eq!(stored.keys[0].sealed, encode(&under_old), "left as it was");
+
+    let response = app
+        .clone()
+        .oneshot(reseal(&kid, &moved, &operator))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = store.get_tenant_encryption_keys("t1").await.unwrap();
+    assert_eq!(stored.keys.len(), 1);
+    assert_eq!(
+        stored.keys[0].created_at_secs, 7,
+        "the version keeps its age"
+    );
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&stored.keys[0].sealed)
+        .unwrap();
+    let sealed = SealedTenantKey::decode(&bytes).unwrap();
+    assert_eq!(sealed.root(), new.root_id());
+    assert_eq!(
+        sealed.open(&new, &context).unwrap().public_key().id(),
+        private.public_key().id()
+    );
+}

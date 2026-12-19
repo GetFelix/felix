@@ -13,6 +13,7 @@ pub(crate) async fn run_encryption_key_contract(store: &MetadataStore) {
     a_tenant_holds_a_bounded_number_of_keys(store).await;
     a_missing_tenant_gets_no_key(store).await;
     deleting_the_tenant_drops_its_keys(store).await;
+    a_reseal_replaces_only_the_sealed_form(store).await;
 }
 
 fn key(kid: &str, at: i64) -> TenantEncryptionKey {
@@ -136,5 +137,56 @@ async fn deleting_the_tenant_drops_its_keys(store: &MetadataStore) {
     assert!(
         matches!(none, Err(StoreError::NotFound(_))),
         "a recreated tenant inherited the old keys: {none:?}"
+    );
+}
+
+async fn a_reseal_replaces_only_the_sealed_form(store: &MetadataStore) {
+    let tenant_id = format!("{TENANT}-reseal");
+    tenant(store, &tenant_id).await;
+    for (kid, at) in [("k1", 1), ("k2", 2)] {
+        store
+            .add_tenant_encryption_key(&tenant_id, key(kid, at))
+            .await
+            .expect("add");
+    }
+    let keys = store
+        .reseal_tenant_encryption_key(&tenant_id, "k1", "under-new-root".to_string())
+        .await
+        .expect("reseal");
+    assert_eq!(
+        keys.current, "k2",
+        "a reseal does not change the current version"
+    );
+    assert_eq!(
+        keys.keys,
+        vec![
+            TenantEncryptionKey {
+                sealed: "under-new-root".to_string(),
+                ..key("k1", 1)
+            },
+            key("k2", 2),
+        ]
+    );
+    assert_eq!(
+        store
+            .get_tenant_encryption_keys(&tenant_id)
+            .await
+            .expect("read"),
+        keys
+    );
+
+    let missing = store
+        .reseal_tenant_encryption_key(&tenant_id, "k9", "x".to_string())
+        .await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+    let no_tenant = store
+        .reseal_tenant_encryption_key(&format!("{TENANT}-nobody"), "k1", "x".to_string())
+        .await;
+    assert!(
+        matches!(no_tenant, Err(StoreError::NotFound(_))),
+        "{no_tenant:?}"
     );
 }

@@ -168,6 +168,10 @@ pub(crate) const RAFT_BATCH_ENTRIES_LEVEL: u16 = 63;
 /// keys (`MetaCommand::AddTenantEncryptionKey`).
 pub(crate) const TENANT_ENCRYPTION_KEYS_LEVEL: u16 = 64;
 
+/// The metadata level whose members replace a tenant key's sealed form in a
+/// root rotation (`MetaCommand::ResealTenantEncryptionKey`).
+pub(crate) const TENANT_KEY_RESEAL_LEVEL: u16 = 65;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;

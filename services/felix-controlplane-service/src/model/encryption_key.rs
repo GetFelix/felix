@@ -35,3 +35,12 @@ pub struct TenantEncryptionKeys {
     /// Every version a keyring may still name, the current one included.
     pub keys: Vec<TenantEncryptionKey>,
 }
+
+/// A tenant key version rewrapped under another root key, for
+/// `PUT /v1/tenants/{t}/encryption-keys/{kid}` in a root rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResealEncryptionKeyRequest {
+    /// The same key pair, with the same sealed private half, rewrapped under
+    /// the current root key, base64.
+    pub sealed: String,
+}

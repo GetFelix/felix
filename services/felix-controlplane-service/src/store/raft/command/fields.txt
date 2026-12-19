@@ -2127,3 +2127,7 @@
 64 snapshot.state.tenant_encryption_keys[][].keys[].created_at_secs
 64 snapshot.state.tenant_encryption_keys[][].keys[].kid
 64 snapshot.state.tenant_encryption_keys[][].keys[].sealed
+65 reseal_tenant_encryption_key
+65 reseal_tenant_encryption_key.kid
+65 reseal_tenant_encryption_key.sealed
+65 reseal_tenant_encryption_key.tenant_id
