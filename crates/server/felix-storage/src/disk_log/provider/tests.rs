@@ -1027,8 +1027,12 @@ async fn a_reencrypted_shard_names_one_new_key_and_reads_back() {
         .collect();
     let provider = DiskLogProvider::new(dir.path(), rotating(&tenants)).expect("provider");
     let log = provider.open_shard(&shard("orders")).expect("open");
+    let keys = log.config().keys.clone().expect("a keyring");
     for payload in &payloads {
         log.append(&[record(payload)]).await.expect("append");
+        // Rotations run in the background; settled, the next segment takes
+        // the new key, and none is still being added when `before` is read.
+        keys.settle();
     }
     let shard_dir = log.dir().to_path_buf();
     let before: Vec<_> = log

@@ -373,6 +373,9 @@ fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
     };
     crate::raft_log::snapshot::store_in(dir.path(), Some(&keys.current()), &snapshot)
         .expect("store the snapshot");
+    // A rotation still running in the background would add a key after
+    // this count.
+    keys.settle();
     let before = keys.current().key_ids().count();
     assert!(before > 2, "the log rotated");
     log.sync().expect("sync");
