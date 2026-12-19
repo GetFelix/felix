@@ -406,10 +406,12 @@ cost can be measured with the rest of the storage budgets.
   one replica's copy.
 - **Keys in a `keyring` file beside the segments, not in segment headers.**
   Rotating a tenant key rewrites small files; segments are never rewritten.
-- **A new crate, `felix-keys`, holds the suites, key types and custody
-  backends.** Both the broker and the control plane need them, and keeping
-  the cryptography in one small crate with one dependency makes it easy to
-  review and fuzz. It is not published.
+- **Two small crates hold the cryptography.** `felix-suite` (Apache-2.0)
+  holds the suites, key types and the wrapped-key encoding, because the
+  clients' end-to-end encryption uses the same wrap. `felix-keys` (AGPL-3.0)
+  holds the custody backends on top of it, for the broker and the control
+  plane. Each is small with one cryptographic dependency, which keeps them
+  easy to review and fuzz. `felix-keys` is not published.
 - **Off by default in 0.9.0.** It is a new format with a downgrade marker,
   so turning it on should be an operator's choice until a release has run
   it.
@@ -431,9 +433,9 @@ cost can be measured with the rest of the storage budgets.
 
 Each is a branch with its own tests, smallest first.
 
-1. `felix-keys`: suite 1 wrap and unwrap, key types, the wrapped-key
-   encoding, the custody trait and the local-file backend, with a fuzz
-   target for the decoder.
+1. `felix-suite` and `felix-keys`: suite 1 wrap and unwrap, key types and
+   the wrapped-key encoding in `felix-suite`; the custody trait and the
+   local-file backend in `felix-keys`, with a fuzz target for each decoder.
 2. `felix-storage`: the `keyring` file, segment key derivation and the body
    cipher, with crash-point tests for the ordering rules.
 3. Frame segments version 10: writer, scan, reader, the new-segment-after-cut

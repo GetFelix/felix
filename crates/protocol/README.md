@@ -1,6 +1,6 @@
 # Protocol
 
-How peers talk. All three crates are Apache-2.0 so that anyone can build a
+How peers talk, and the suites that keep it secret. All four crates are Apache-2.0 so that anyone can build a
 client or a server without taking on a copyleft dependency.
 
 - [`felix-wire`](felix-wire) is the frame codec: the frame header, the
@@ -15,5 +15,9 @@ client or a server without taking on a copyleft dependency.
   for the broker's MQTT listener. It does no I/O, enforces its size limits
   while decoding, and is not published to crates.io. `docs/mqtt-design.md`
   explains where it fits.
+- [`felix-suite`](felix-suite) is the cryptographic suites: the hybrid
+  ML-KEM-1024 and P-384 key wrap, key ids and the wrapped-key encoding that
+  encryption at rest and end-to-end encryption share. It does no I/O; root key
+  custody is `felix-keys` on the server.
 
 None depends on any other crate in this repository.

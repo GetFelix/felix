@@ -1,19 +1,14 @@
-//! Keys for Felix's encryption at rest: the secret key type, the hybrid
-//! post-quantum wrap that protects one key under another, and the custody
-//! seam that holds the root key.
+//! Custody of the root key for Felix's encryption at rest: the seam that
+//! holds it, and the local key file.
 //!
-//! The design is in `docs/encryption-at-rest-design.md`. Every primitive comes
-//! from `aws-lc-rs`, the library rustls already links. A wrapped key names
-//! its suite, so a suite can be added or retired without a format change.
+//! The key types and the hybrid post-quantum wrap are in `felix-suite`,
+//! shared with the clients, and re-exported here. The design is in
+//! `docs/encryption-at-rest-design.md`.
 
 mod custody;
-mod error;
-mod hybrid;
-mod secret;
-mod wrapped;
 
 pub use custody::{KeyCustody, LocalCustody};
-pub use error::KeyError;
-pub use hybrid::{HybridPrivateKey, HybridPublicKey};
-pub use secret::{KeyId, SECRET_KEY_LEN, SecretKey};
-pub use wrapped::{Suite, WRAPPED_KEY_LEN, WrappedKey};
+pub use felix_suite::{
+    HybridPrivateKey, HybridPublicKey, KeyError, KeyId, SECRET_KEY_LEN, SecretKey, Suite,
+    WRAPPED_KEY_LEN, WrappedKey,
+};

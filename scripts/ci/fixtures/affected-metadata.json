@@ -74,6 +74,26 @@
   },
   {
    "dependencies": [],
+   "id": "felix-suite",
+   "manifest_path": "crates/protocol/felix-suite/Cargo.toml",
+   "name": "felix-suite",
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "src_path": "crates/protocol/felix-suite/src/lib.rs"
+    },
+    {
+     "kind": [
+      "test"
+     ],
+     "src_path": "crates/protocol/felix-suite/tests/suite1_vector.rs"
+    }
+   ]
+  },
+  {
+   "dependencies": [],
    "id": "felix-common",
    "manifest_path": "crates/server/felix-common/Cargo.toml",
    "name": "felix-common",
@@ -113,7 +133,12 @@
    ]
   },
   {
-   "dependencies": [],
+   "dependencies": [
+    {
+     "name": "felix-suite",
+     "path": "crates/protocol/felix-suite"
+    }
+   ],
    "id": "felix-keys",
    "manifest_path": "crates/server/felix-keys/Cargo.toml",
    "name": "felix-keys",
@@ -1310,6 +1335,7 @@
   "felix-wire",
   "felix-transport",
   "felix-mqtt-wire",
+  "felix-suite",
   "felix-common",
   "felix-authz",
   "felix-keys",

@@ -36,6 +36,7 @@ APACHE = {
     "felix-transport",
     "felix-common",
     "felix-mqtt-wire",
+    "felix-suite",
 }
 COPYLEFT = {
     "felix-broker",
@@ -82,7 +83,11 @@ NOT_PUBLISHABLE = {
 # Publishable crates the release workflow does not publish yet. They are held
 # to every other rule here; only the publish-order check skips them. Take a
 # crate out of this set in the change that adds it to the workflow's list.
-RELEASE_PENDING: set[str] = set()
+RELEASE_PENDING: set[str] = {
+    # The client will wrap with it for end-to-end encryption; it joins the
+    # publish list in the change that makes felix-client depend on it.
+    "felix-suite",
+}
 
 # crates.io hard requirement is `description`; the rest are discoverability
 # fields we want set before a first publish rather than bolted on after.

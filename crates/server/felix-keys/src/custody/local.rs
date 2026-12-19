@@ -13,10 +13,10 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use crate::hybrid::{MLKEM_DECAPSULATION_KEY_LEN, P384_PRIVATE_KEY_LEN};
 use crate::{
     HybridPrivateKey, HybridPublicKey, KeyCustody, KeyError, KeyId, SecretKey, WrappedKey,
 };
+use felix_suite::{MLKEM_DECAPSULATION_KEY_LEN, P384_PRIVATE_KEY_LEN};
 
 const MAGIC: [u8; 4] = *b"FLKK";
 const VERSION: u16 = 1;
