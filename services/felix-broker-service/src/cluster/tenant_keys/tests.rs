@@ -94,7 +94,7 @@ fn a_rotation_adds_a_current_key_and_keeps_the_old_one() {
 }
 
 #[test]
-fn a_rotation_rewraps_open_keyrings_after_it_is_applied_and_reports_none_left_behind() {
+fn a_rewrap_pass_after_a_rotation_rewraps_open_keyrings_and_reports_none_left_behind() {
     use felix_storage::encryption::KeyringSource;
     let root = LocalCustody::generate().unwrap();
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
@@ -114,18 +114,14 @@ fn a_rotation_rewraps_open_keyrings_after_it_is_applied_and_reports_none_left_be
     assert_eq!(keys.wrapped_to(), Some(first_id));
     let data_keys = keys.current().key_ids().collect::<Vec<_>>();
 
-    let hook = Arc::clone(&source);
-    let report = Arc::clone(&status);
-    store.after_apply(move || {
-        hook.rewrap_open_shards();
-        report.keyrings_on_older_keys(hook.wrapped_to_older_keys().values().sum());
-    });
+    store.rewrap(Arc::clone(&source));
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         store
             .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
             .unwrap();
+        store.rewrap_open_shards();
     });
     assert_eq!(
         keys.wrapped_to(),
@@ -445,6 +441,70 @@ async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(read(dir.path()).unwrap(), Some(rotated));
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(1), follower)
+        .await
+        .expect("stops on shutdown")
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rewrap_that_failed_is_retried_after_an_unchanged_refresh() {
+    use felix_storage::encryption::KeyringSource;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&first], &first),
+    )]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let status = store.status_handle();
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    let shard = dir.path().join("shard");
+    let keys = shards.open(&shard, "t1").unwrap().unwrap();
+    assert_eq!(keys.wrapped_to(), Some(first_id));
+
+    // The keyring cannot be stored while its directory is read-only, so the
+    // rewrap after the rotation fails.
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    let shutdown = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_millis(10),
+        shutdown.clone(),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while status.report().keyrings_on_older_keys != 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rewrap did not fail"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(keys.wrapped_to(), Some(first_id));
+
+    // Every refresh from here on answers the same keys.
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while status.report().keyrings_on_older_keys != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the failed rewrap was not tried again"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(keys.wrapped_to(), Some(second_id));
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(1), follower)
         .await
