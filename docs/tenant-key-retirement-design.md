@@ -1,0 +1,511 @@
+# Retiring old tenant encryption keys: design
+
+Status: proposed for 0.9.0 (#3953). It extends "Rotation and re-encryption"
+in [`encryption-at-rest-design.md`](encryption-at-rest-design.md), which
+explains the keys involved.
+
+A tenant key rotation adds a version and makes it current. Every broker
+then rewraps its keyrings to the new version, but the older versions stay
+in the control plane for good, up to 16 per tenant. Retiring a version
+removes its sealed private half from the control plane and from every
+broker's copy, so data wrapped only to it can no longer be opened by
+anyone who later gets the root key.
+
+A retire cannot be undone. If a broker still has one keyring wrapped to the
+retired version, that shard copy is unreadable from then on. So the control
+plane retires a version only when every registered node has said, in a
+report it can trust, that it holds no keyring wrapped to it.
+
+## What was decided
+
+Three decisions were made on the issue, and the rest of this design follows
+from them:
+
+1. A version is retired only once every registered node reports that it
+   holds no keyring wrapped to it. A broker that encrypts must run with a
+   node id. No retire happens on an operator's word.
+2. Copies offloaded to the object store are held by no node, so a version
+   is not retired while any of the tenant's shards has offloaded segments
+   sealed under it. Re-encrypting or removing those segments clears the way.
+3. The cap stays at 16 versions per tenant. If 0.9 is short on time,
+   retirement does not ship, and nothing in 0.9 may make adding it later
+   need a migration.
+
+A node's report has to count the keyrings of open and closed shards, the
+copies under `.kept/` and the staged Raft data, and a registered node that
+has not reported since the version stopped being current blocks the retire.
+
+## Where keyrings live on a broker
+
+A keyring is the `keyring` file in a shard directory
+(`crates/server/felix-storage/src/encryption/keyring.rs`). Its header holds,
+in the clear, the keyring id and the id of the tenant key version every
+entry is wrapped to (bytes 24 to 40). Reading which version a keyring needs
+takes no key, only a read of the file and its CRC.
+
+A broker's data root can hold keyrings in these places:
+
+| Place | Opened by | Rewrapped today |
+| --- | --- | --- |
+| A shard directory open now | the log that serves it | yes, after each refresh pass and as it opens |
+| A shard directory not open now | nothing until the shard opens again | no |
+| `.kept/<shard>.<copy id>/`, a Raft copy rotation moved aside | a later start that copies it back (`raft_copy/start.rs`, `carry_keyring`) | no |
+| A same-node copy being built (`raft_log/frame_copy.rs`) | the copy, which renames it into place | no |
+| `.deleted/<dir>`, a deleted stream waiting for removal | nothing | no |
+
+Two kinds of staged Raft data have no keyring of their own. A learner's
+base pull writes `base-staging/` inside the shard directory, and
+`Staging::begin` refuses to start unless the staging log is sealed under the
+shard's own keyring (`raft_copy/staging.rs`). A snapshot received from a
+peer is written to `raft-snapshot.recv` in the shard directory, sealed under
+the same keyring (`raft_log/snapshot/staged.rs`). Both need exactly the
+keyring of the directory they sit in, so counting and rewrapping that
+keyring covers them.
+
+A copy under `.kept/` carries the keyring of the shard it came from, with
+the same keyring id. The shard's own keyring keeps every data key a kept
+copy names (`encryption/named.rs` scans `.kept/` before it prunes), so a kept
+keyring can be rewrapped on its own, and a kept copy that is copied back
+later opens either way.
+
+Offloaded segments in the object store are the shard's sealed segments,
+byte for byte. Today they open through the shard's local keyring, which
+also never prunes a key while the shard has offloaded segments. Uploading a
+keyring copy beside them is step 9 of the encryption design's next steps;
+once that ships, an object store copy needs the version its keyring copy
+was wrapped to when it was uploaded.
+
+## The census: what a broker counts
+
+A census is one count of every keyring a broker holds, by tenant key
+version. A broker takes one:
+
+- once at start, after its storage roots are admitted and before it
+  reports itself ready;
+- after every rewrap pass that follows a change in a tenant's current key;
+- every 10 minutes otherwise, so a keyring that a rewrap could not move is
+  still seen.
+
+It walks every data root the broker opens (the durable root and its
+`caches/` and `counters/` roots) and decodes every file named `keyring`
+anywhere under them, except under `.deleted/`. This finds closed shards,
+kept copies and copies being built without opening any of them, and it
+cannot miss a new place a later change puts a keyring in. Counting too much
+is safe: it only delays a retire. A keyring that does not decode makes the
+census incomplete, and an incomplete census blocks every retire until it is
+fixed, since the version it needs is unknown.
+
+The walk runs on a blocking thread at a low rate. A keyring is a few KiB,
+so ten thousand shards cost tens of MiB of reads per census.
+
+Two things can change what is on disk while the walk runs, and both are
+fenced:
+
+- **A directory moves during the walk.** A copy rotation renames a shard
+  directory into `.kept/`, and a same-node copy renames its building
+  directory into place. A walk that lists the source after the rename and
+  the destination before it would miss the keyring. Every such rename in
+  `felix-storage` raises a counter in the process, and a walk that saw the
+  counter move is thrown away and run again. Only the broker writes its data
+  root while it runs, so a counter in the process sees every move.
+- **A shard makes a new keyring during the walk.** `KeyringSource::open_new`
+  reads the tenant's current key, stores a new keyring wrapped to it and
+  then publishes the open handle. A shard that read the current key before
+  a refresh changed it could store its keyring after the walk passed its
+  directory. So the creation path holds a shared lock from reading the
+  status until the handle is published, and the census takes that lock
+  exclusively for a moment after the walk to add the open handles'
+  versions (`SegmentKeys::wrapped_to`). Every keyring made with an older
+  current key is then either on disk before the walk reached it or open
+  when the handles are read.
+
+The census also counts, for each version, the shards with offloaded
+segments under it. Each offload manifest entry
+(`disk_log/offload/manifest.rs`) records the tenant key version the shard's
+keyring was wrapped to when that segment was uploaded, which needs a new
+manifest version. A shard counts toward every version its entries name. An
+entry written before the field existed names no version; such a shard makes
+the census report its tenant as unsure, which blocks every retire for that
+tenant until retention removes those entries. Until keyring copies are
+uploaded, this is stronger than strictly needed: the objects only open
+through the local keyring, which is rewrapped. It is kept so that the rule
+does not change on the day the copies ship.
+
+### What a broker reports
+
+The census goes to the control plane in a new call,
+`PUT /v1/nodes/{node_id}/tenant-key-census`:
+
+```json
+{
+  "incarnation": 7,
+  "registered_at_millis": 1798000000000,
+  "storage_id": "a3f0...",
+  "keys_seq": 42,
+  "complete": true,
+  "older": [
+    { "kid": "9c1e...", "keyrings": 3, "offloaded": 0 }
+  ],
+  "unsure_tenants": []
+}
+```
+
+`older` lists each tenant key version, other than its tenant's current one,
+that some keyring or offloaded segment on this node needs. A version absent
+from it is needed by nothing here. A version is named by its id, which is
+unique across tenants, so the report names no tenant except in
+`unsure_tenants`.
+
+`keys_seq` says how fresh the broker's view of the keys was. The control
+plane keeps a counter that every key add and every retire raises, and
+`GET /v1/encryption-keys` answers it as `seq`. The broker reports the `seq`
+of the last answer it applied before the census started. A broker without a
+root key creates no keyring, but it still reads `seq` from the same call so
+its report carries one. A broker without durable storage reports an empty
+census.
+
+A separate call, rather than a field on the heartbeat, keeps liveness free
+of a write that can fail for reasons of its own, and matches how Raft copy
+ids and Raft floors are reported. The broker sends the census when it
+changed, and again whenever the control plane answers that it holds none
+for the broker's current registration. The control plane writes it to the
+metadata log only when it differs from the one held, so a steady fleet
+writes nothing.
+
+### Which reports count
+
+The control plane keeps one census per node record. It takes a report only
+when all of these hold, and answers 409 otherwise:
+
+- the caller holds `node.manage` over the node, as for every broker call;
+- `incarnation` and `registered_at_millis` are the node record's, so a late
+  report from an earlier process, or from a node deleted and added again,
+  is refused;
+- `storage_id` is the one the node registered under;
+- `keys_seq` is not above the store's own counter.
+
+A registration clears the node's census. A new process may be running on a
+data directory restored from a backup, so what the last process counted
+says nothing about it.
+
+## Getting keyrings off an older version
+
+Retiring needs every keyring moved off the version, so the rewrap task
+grows to cover everything the census counts. After each pass over the open
+shards (`KeyringSource::rewrap_open_shards`), the broker walks the data
+roots as the census does and rewraps every keyring still wrapped to an
+older version of its tenant:
+
+- **A shard directory** is rewrapped under the directory's slot lock in
+  `KeyringSource`, the lock every open of that directory takes. If the shard
+  is open, its handle's `rewrap` runs as today. If not, the keyring is
+  loaded, opened with the older version, rewrapped with `Keyring::rewrap`
+  and stored through `state_file::store`, while no open can start.
+- **A copy under `.kept/`** is rewrapped the same way, under the slot lock
+  of the shard directory it belongs to. The start path that reads kept
+  copies (`raft_copy/start.rs`) takes the same lock from this step on. The store replaces the file whole, so any reader
+  sees the old keyring or the new one, and both open while the older
+  version is held.
+- **A copy being built** is skipped. It is renamed into place by the copy
+  that is running, and the next pass rewraps it there. The census still
+  counts it.
+
+The tenant a keyring belongs to, which its wrapping context needs, comes
+from the version it is wrapped to: the broker holds every version by
+tenant.
+
+Each rewrap syncs a file, so the pass is paced (64 keyrings a second by
+default) and skips a keyring whose rewrap failed until the next pass. A
+failure is counted in `felix_tenant_keys_rewrap_at_rest_failed_total` and
+logged with the directory.
+
+Offloaded segments are not rewritten by any of this. Retention removing
+them clears the way. `felix-broker reencrypt` refuses a shard with
+offloaded segments today, and teaching it to rewrite the objects is a later
+change.
+
+## Retiring a version
+
+`DELETE /v1/tenants/{tenant_id}/encryption-keys/{kid}` retires a version,
+matching `DELETE /v1/tenants/{t}/signing-keys/{kid}`. It needs
+`tenant.manage:cluster:*`, as resealing does: the check depends on every
+node in the cluster, and a tenant administrator should not be able to
+destroy a key on the strength of a fleet they cannot see.
+
+`GET /v1/tenants/{tenant_id}/encryption-keys/{kid}/retirement` runs the
+same check without writing, and answers what blocks the retire:
+
+```json
+{
+  "kid": "9c1e...",
+  "retirable": false,
+  "blocking": [
+    { "node_id": "broker-2", "reason": "holds_keyrings", "keyrings": 3 },
+    { "node_id": "broker-5", "reason": "report_predates_rotation" }
+  ]
+}
+```
+
+It needs `node.view:cluster:*` or `tenant.manage:cluster:*`.
+
+### When a retire is refused
+
+The rules are checked when the retire command is applied, so every
+metadata replica decides the same way against the same state, as the
+16-version cap is. The proposer checks them too, to answer early. A retire
+answers 409 with the blocking list when:
+
+- any metadata member is below level 66;
+- the version is the tenant's current one. A current version can never be
+  retired;
+- there is no registered node at all, since an empty fleet has proven
+  nothing;
+- any node record, in any lifecycle (`live`, `draining`, `down` or `left`),
+  has no census from its current registration (`never_reported`);
+- its census has `keys_seq` below the sequence at which the version stopped
+  being current (`report_predates_rotation`);
+- its census is not complete (`incomplete`);
+- its census names the version in `older`, with keyrings
+  (`holds_keyrings`) or offloaded segments (`holds_offloaded`);
+- its census lists the version's tenant in `unsure_tenants`
+  (`unsure`).
+
+A `down` or `left` node blocks like any other. Its disk can come back, and
+whatever it held is still there. Its last census still counts if it was
+taken after the version stopped being current, since a stopped process
+writes nothing; a start registers again, which clears it. A node whose disk
+is truly gone is declared dead
+(`POST /v1/nodes/{node_id}/declare-dead`), which refuses every later
+registration under its storage id. A declared-dead node no longer blocks a
+retire: no keyring on that disk can ever be read by Felix again, so there
+is nothing left to protect.
+
+A node record can also be deleted once it serves nothing. At level 66 a
+delete is refused (409) while the node's census would block retiring any
+non-current version, unless the node was declared dead. Otherwise deleting
+a down node's record would take its keyrings out of the check while its
+disk could still come back.
+
+`keys_seq` closes the gap between a rotation and a broker hearing of it.
+The add that makes version Y current records, on the version it replaces,
+the sequence at which it stopped being current (`superseded_seq`). A census
+taken from keys at or above that sequence was taken by a broker that no
+longer made keyrings wrapped to the old version, and the creation lock
+above makes sure every keyring it made earlier was counted. A version that
+stopped being current before level 66 counts as superseded at sequence 1,
+the first one any level-66 answer carries.
+
+### What a retire changes
+
+The retire command removes the version's sealed private half from the
+store and leaves a tombstone in its place: the id, its creation time and
+when it was retired. The store does not keep the sealed form, so a
+snapshot or export taken after the retire cannot open it. A retire of a
+version already retired answers 200 with the same state, so a retried call
+is harmless. An unknown version answers 404.
+
+The 16-version cap counts versions that are not retired, so a retire frees
+a slot. Tombstones are a few dozen bytes each and are kept until the tenant
+is deleted.
+
+`GET /v1/encryption-keys` lists the tombstones per tenant as `retired`,
+left out while empty, with `seq` at the top level. A broker that predates
+this ignores both fields.
+
+### What a broker does with a retired version
+
+A broker today keeps every version it ever opened in memory, and keeps a
+tenant's entry in its `tenant_keys` copy as the control plane last listed
+it. A version missing from an answer is not proof that it was retired: a
+control plane restored from an older backup lists fewer versions too. So
+the broker drops a version only when the answer names it under `retired`,
+and keeps, as now, a version that is merely missing.
+
+On seeing a version retired, the broker checks its own last census. If the
+census names no keyring under it, the broker drops the opened key from
+memory and the sealed entry from its copy. If it does, the retire raced
+with something (see the next section): the broker keeps the version, both
+in memory and in its copy, rewraps those keyrings, and logs an error naming
+each directory. `felix_tenant_keys_retired_still_held` counts such versions
+until the next census finds none, and then the broker drops it.
+
+## Races
+
+**A node rewraps, reports zero, then gets an old keyring back.** Within one
+process the only ways to get a keyring are to make one, copy one or restore
+one. Making one uses the current key, which is not the retired one once
+`keys_seq` has passed the rotation. Copying one, from `.kept/` or into a
+building directory, copies a file the census counted. A restore of a
+backup of the data directory needs the broker stopped, so the next start
+registers again, which clears the census.
+
+The case that is left is a backup restored while the node is stopped and
+the retire lands before it starts again. A whole-directory backup carries
+its own `tenant_keys` copy, which still holds the version's sealed form.
+At start the broker opens the copy, its census finds keyrings under a
+retired version, and the rule above keeps the version long enough to
+rewrap them. That recovery needs the root key that sealed the copy. A
+backup restored without its copy, or after a root rotation dropped the old
+root, loses those shard copies. A Raft shard repairs a lost replica from
+its peers, as for a lost disk; a shard with a single copy is lost. The
+operator page says to take new broker backups after a retire.
+
+**A new node registers during a retire.** The check runs in apply against
+one state. A registration applied before the retire has no census and
+blocks it. One applied after it comes from a broker that read the keys
+after the retire, so it never makes a keyring under the retired version.
+If that broker's disk came from somewhere else and holds one anyway, the
+rule for a broker that still holds a retired version applies.
+
+**A shard moves between nodes.** Data keys never leave a node, so a move
+makes a new keyring under the current version on the target, and the old
+node keeps its directory until it deletes it. Each node's census covers
+its own disk, and nothing about the move is counted twice or missed.
+
+**A control plane restored from an older backup.** An import replaces the
+store's keys with the backup's, as it does today. It also clears every
+census, so every node reports again before any retire, and it sets the
+key counter above both the backup's and the store's own, so no report
+taken before the import can pass for one taken after. A version retired
+after the backup was taken comes back with its sealed form; that is
+harmless, and it can be retired again. Like an erase, a retire is complete
+only once metadata backups from before it are gone or the root that sealed
+them is rotated out.
+
+**A rotation during a retire.** A retire only ever removes a version that
+is not current, and an add only makes the new version current. The two
+commands do not touch the same state, so either order is fine.
+
+## Brokers that encrypt need a node id
+
+A broker without `FELIX_NODE_ID` does not register, so it cannot report a
+census, and the control plane cannot know what it holds. A broker that has
+a root key (`FELIX_ENCRYPTION_ROOT_KEY_FILE` or
+`FELIX_ENCRYPTION_TRANSIT_ADDR`) and durable storage now refuses to start
+without one, in `validate_encryption_has_a_control_plane`
+(`services/felix-broker-service/src/config/validate.rs`), with:
+
+```text
+an encryption root key is set but FELIX_NODE_ID is not: a tenant key can be
+retired only once every node reports which keys its keyrings are wrapped to,
+and a broker reports as a registered node. Set FELIX_NODE_ID, with
+FELIX_NODE_ADVERTISE_ADDR and a node credential (FELIX_NODE_TOKEN or
+FELIX_NODE_TOKEN_FILE)
+```
+
+Encryption at rest is new in 0.9, so no released broker encrypts without a
+node id, and this refuses nothing that worked before. A root key without
+durable storage is warned about and ignored, as today, and needs no node
+id. The environment variable reference
+(`docs-site/src/content/docs/reference/environment-variables.md`) and the
+upgrade notes say so.
+
+This check ships in 0.9 even if retirement does not. If 0.9 allowed
+encrypting brokers without a node id, adding retirement in 0.10 would need
+those brokers reconfigured first.
+
+## Operator flow
+
+1. Rotate: `POST /v1/tenants/{t}/encryption-keys`.
+2. Wait. Each broker takes the new version at its next refresh, rewraps its
+   open keyrings, then its closed and kept ones, and reports a census.
+   `GET /encryption/tenant-keys` on a broker's metrics listener shows its
+   last census and whether the control plane took it.
+3. Check: `GET /v1/tenants/{t}/encryption-keys/{kid}/retirement`. Each
+   blocking node has a reason. A down node comes back or is declared dead.
+   Offloaded segments wait for retention.
+4. Retire: `DELETE /v1/tenants/{t}/encryption-keys/{kid}`.
+5. Take new backups of broker data directories. A backup from before the
+   retire can only be read with the copy of the tenant keys inside it.
+
+The broker exports:
+
+| Metric | What it shows |
+| --- | --- |
+| `felix_tenant_keys_keyrings_on_older_keys` | open keyrings on an older version, as today |
+| `felix_tenant_keys_census_keyrings_on_older_keys` | every keyring the last census counted on an older version |
+| `felix_tenant_keys_census_offloaded_on_older_keys` | shards with offloaded segments on an older version |
+| `felix_tenant_keys_census_age_seconds` | time since the last complete census |
+| `felix_tenant_keys_census_refused_total` | census reports the control plane refused |
+| `felix_tenant_keys_rewrap_at_rest_failed_total` | closed or kept keyrings a pass could not rewrap |
+| `felix_tenant_keys_retired_still_held` | retired versions this broker still needs |
+
+`felix_tenant_keys_retired_still_held` is worth an alert: a nonzero value
+means a retire went through while a keyring still needed the version. The
+control plane writes every retire, and every refusal, to its audit log with
+the caller and the blocking list.
+
+## A TLA+ model
+
+The check is a snapshot taken across many processes and compared later,
+and every way it can go wrong is an interleaving: a keyring made from a
+stale current key, a directory renamed mid-walk, a report from a process
+that has since restarted, a node deleted between its report and the retire,
+an import. That is the kind of property the existing models in
+`docs/formal/` check well, and a retire that is wrong loses data for good.
+So a small model, `FelixTenantKeyRetire.tla`, comes before the retire
+endpoint.
+
+It models two nodes, one tenant and three versions. Actions: rotate; make
+a keyring under a node's view of the current key; refresh a node's view;
+rewrap one keyring; move a keyring into `.kept/` and copy one back; a
+census as separate steps (read the sequence, walk, read the handles);
+report; restart, optionally restoring the disk and its key copy from an
+earlier state; delete a node record; declare a node dead; import an older
+control-plane state; retire.
+
+The invariant: every keyring on a disk that can still register is wrapped
+to a version that is not retired, or to one its node still holds under the
+salvage rule. Each fence gets a configuration with it removed that must
+produce a counterexample: no creation lock, no `keys_seq` check, no clear on
+registration, no delete refusal, no census clear on import, and no rename
+counter. TLC runs on the GCP box or in Actions, not on a laptop.
+
+## Plan
+
+Each step is one pull request with its tests. Steps 1 to 5 are safe to
+ship alone: none removes anything, and each is useful without the rest.
+Step 7 is the only one that can lose data, and it waits for step 6.
+
+1. **Node id for encrypting brokers.** The config check and its error,
+   the environment variable reference, the upgrade notes, a changelog
+   fragment. Tests: a root key with durable storage and no node id is
+   refused; with no durable storage it is not. This one must ship in 0.9.
+2. **The census in storage.** `felix_storage::encryption::census`: the
+   walk, the rename counter and retry, the creation lock in
+   `KeyringSource`, and counts by version. The broker shows it on
+   `GET /encryption/tenant-keys` with the census gauges. Tests: a closed
+   shard, a kept copy and a building copy are counted; `.deleted/` is not;
+   a keyring that does not decode makes the census incomplete; a rename
+   during the walk makes it walk again; a keyring made during the walk under
+   an older current key is counted.
+3. **Rewrap at rest.** Closed shards and kept copies, under the slot lock,
+   paced. Tests: after a rotation and one pass, a closed shard and a kept
+   copy open under the new version alone; an open of the shard during its
+   rewrap waits and then opens; a failed store leaves a keyring that still
+   opens.
+4. **Offloaded segments by version.** The manifest version with the tenant
+   key per entry, and the census's `offloaded` count and unsure tenants.
+   Tests: an upload records the keyring's version, a rewrap does not
+   change it, retention removing the last entry clears it, and an old
+   manifest reads as unsure.
+5. **Reports at level 66.** The key counter and `superseded_seq`, the
+   census call with its fencing, the census cleared by a registration and
+   by an import, the node delete refusal, the read-only retirement check,
+   and the broker sending its census. Tests: a report from an earlier
+   incarnation, another storage id or a future `keys_seq` is refused; a
+   registration clears the census; the retirement check names each reason.
+6. **The TLA+ model** and its configurations, with a pointer from this
+   page.
+7. **Retire.** The retire command at level 66 with its checks in apply, the
+   tombstone, `retired` in the key answers, the broker dropping a retired
+   version and keeping one it still needs, the API page and this page's
+   status. Tests: one per refusal rule; a retried retire; an end-to-end run
+   that rotates, retires and restarts a broker with every shard opening; a
+   broker that still holds a keyring under a retired version keeps the key
+   and rewraps it.
+
+If 0.9 runs short, it ships steps 1 to 5 or fewer, and 0.10 adds the rest.
+Every field steps 4 and 5 add has a default that means "not known yet",
+and every rule treats "not known" as blocking, so nothing written by 0.9
+needs to be migrated.
