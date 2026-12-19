@@ -240,7 +240,7 @@ segments would write every record twice. Here is how decoupled that leaves the
 Raft log from Felix's write path and format.
 
 **Durability stays where it is.** Fsync modes (`FsyncMode`,
-`crates/server/felix-storage/src/log/config.rs:544` `FsyncMode`), group commit
+`crates/server/felix-storage/src/log/config.rs:551` `FsyncMode`), group commit
 (`disk_log/sync.rs`, one flush serves every waiter), the flush itself
 (`disk_log/flush.rs:27` `flush`), the io_uring flusher (`io/uring_fsync.rs`),
 `F_FULLFSYNC` on macOS (`io.rs:334` `F_FULLFSYNC`) and preallocation (`io.rs:211` `preallocate`) all live
