@@ -103,8 +103,14 @@ async fn a_stopped_brokers_shards_are_sealed_again_under_one_new_key() {
     let err = reencrypt(&config, dir.path(), &["nobody".to_string()]).unwrap_err();
     assert!(format!("{err:#}").contains("nobody"), "{err:#}");
 
-    let failed = reencrypt(&config, dir.path(), &[]).unwrap();
-    assert_eq!(failed, 0);
+    let ran = reencrypt(&config, dir.path(), &[]).unwrap();
+    assert_eq!(
+        ran,
+        Ran {
+            done: 1,
+            ..Ran::default()
+        }
+    );
     let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
     let ids: Vec<_> = keyring.key_ids().collect();
     assert_eq!(ids.len(), 1, "only the new key is left");
@@ -171,4 +177,73 @@ fn without_a_root_key_there_is_nothing_to_reencrypt() {
     let dir = tempfile::tempdir().unwrap();
     let err = reencrypt(&BrokerConfig::default(), dir.path(), &[]).unwrap_err();
     assert!(format!("{err:#}").contains("no root key"), "{err:#}");
+}
+
+/// A shard directory beside `t1`'s whose keyring is wrapped to a tenant key
+/// this data directory does not hold.
+fn foreign_shard(root: &Path) -> PathBuf {
+    let dir = root
+        .join("shards")
+        .join("gone")
+        .join("ns")
+        .join("s")
+        .join("0");
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = felix_keys::HybridPrivateKey::generate().unwrap();
+    let (keyring, _) = Keyring::create(b"scope", other.public_key(), 0).unwrap();
+    keyring.store(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn a_shard_of_an_unknown_tenant_fails_the_run_but_not_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, _) = data_dir(dir.path()).await;
+    foreign_shard(dir.path());
+    // An unreadable keyring is reported too, and the run goes on past it.
+    let broken = dir.path().join("shards").join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(
+        broken.join(felix_storage::encryption::KEYRING_FILE),
+        b"junk",
+    )
+    .unwrap();
+
+    let ran = reencrypt(&config, dir.path(), &[]).unwrap();
+    assert_eq!(
+        ran,
+        Ran {
+            done: 1,
+            failed: 2,
+            skipped: 0
+        }
+    );
+    let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
+    assert_eq!(keyring.key_ids().count(), 1, "t1's shard was still done");
+}
+
+#[tokio::test]
+async fn with_tenants_named_a_shard_of_an_unknown_tenant_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, _) = data_dir(dir.path()).await;
+    foreign_shard(dir.path());
+    let broken = dir.path().join("shards").join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(
+        broken.join(felix_storage::encryption::KEYRING_FILE),
+        b"junk",
+    )
+    .unwrap();
+
+    let ran = reencrypt(&config, dir.path(), &["t1".to_string()]).unwrap();
+    assert_eq!(
+        ran,
+        Ran {
+            done: 1,
+            failed: 0,
+            skipped: 2
+        }
+    );
+    let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
+    assert_eq!(keyring.key_ids().count(), 1);
 }

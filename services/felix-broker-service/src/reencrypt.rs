@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use felix_storage::encryption::{Keyring, KeyringSource, TenantKeys, reencrypt_shard};
+use felix_storage::encryption::{Keyring, KeyringSource, Reencrypted, TenantKeys, reencrypt_shard};
 
 const USAGE: &str = "\
 usage: felix-broker reencrypt [--dir DIR] [--tenant TENANT]...
@@ -21,7 +21,11 @@ seals its files again under it, then drops the older keys. Run it with the
 broker stopped, configured as the broker is (FELIX_ENCRYPTION_ROOT_KEY_FILE
 or FELIX_ENCRYPTION_TRANSIT_ADDR). --tenant limits it to those tenants'
 shards. DIR defaults to FELIX_DURABLE_STORAGE_DIR. Copies kept under .kept/
-are left as they are, and keep the keys they name.";
+are left as they are, and keep the keys they name.
+
+A shard that fails is reported and the run goes on; it exits non-zero if any
+failed. A segment whose tail a crash tore reports as damaged: start the
+broker once, which repairs the tail, stop it, and run this again.";
 
 /// Run `reencrypt`; `args` starts after the subcommand.
 pub fn run(args: Vec<String>) -> Result<()> {
@@ -49,20 +53,37 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 .root
         }
     };
-    let failed = reencrypt(&config, &root, &tenants)?;
-    if failed > 0 {
-        bail!("{failed} shard(s) were not re-encrypted; see above");
+    let ran = reencrypt(&config, &root, &tenants)?;
+    if ran.failed > 0 {
+        bail!(
+            "{} shard(s) were not re-encrypted; see above. A shard reported damaged \
+             after a crash may only have a torn tail: start the broker once to repair it, \
+             stop it, and run this again",
+            ran.failed
+        );
     }
     Ok(())
 }
 
+/// How a run went, shard by shard.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ran {
+    /// Shards re-encrypted.
+    pub(crate) done: usize,
+    /// Shards that failed, each reported on stderr.
+    pub(crate) failed: usize,
+    /// Shards whose tenant could not be told, passed over because only
+    /// named tenants were asked for.
+    pub(crate) skipped: usize,
+}
+
 /// Re-encrypt the sealed shards under `root`, or only `tenants`' when any
-/// are named. Answers how many shards failed, each reported on stderr.
+/// are named. A shard that fails is reported and the run goes on.
 pub(crate) fn reencrypt(
     config: &crate::config::BrokerConfig,
     root: &Path,
     tenants: &[String],
-) -> Result<usize> {
+) -> Result<Ran> {
     anyhow::ensure!(
         root.is_dir(),
         "{} is not a directory; is it a broker's data directory?",
@@ -79,12 +100,31 @@ pub(crate) fn reencrypt(
         );
     }
     let source = KeyringSource::new(store.cluster(), std::sync::Arc::clone(&store) as _);
-    let mut failed = 0;
-    for dir in shard_dirs(root)? {
-        let Some(tenant) = tenant_of(&dir, store.as_ref(), &known)? else {
-            eprintln!("{}: its tenant key is not held; skipped", dir.display());
-            failed += 1;
-            continue;
+    let mut ran = Ran::default();
+    // Deepest first, so a shard nested in another names only its new key by
+    // the time the outer one's older keys are pruned.
+    for dir in shard_dirs(root)?.into_iter().rev() {
+        let tenant = match tenant_of(&dir, store.as_ref(), &known) {
+            Ok(Some(tenant)) => tenant,
+            unknown => {
+                let why = match unknown {
+                    Err(err) => format!("{err:#}"),
+                    _ => "its tenant key is not held".to_string(),
+                };
+                // With tenants named, a shard whose tenant cannot be told
+                // may well be someone else's: report it, but it is no failure.
+                if tenants.is_empty() {
+                    eprintln!("{}: {why}; not re-encrypted", dir.display());
+                    ran.failed += 1;
+                } else {
+                    eprintln!(
+                        "{}: {why}, so its tenant is unknown; skipped",
+                        dir.display()
+                    );
+                    ran.skipped += 1;
+                }
+                continue;
+            }
         };
         if !tenants.is_empty() && !tenants.contains(&tenant) {
             continue;
@@ -94,46 +134,63 @@ pub(crate) fn reencrypt(
             Ok(None) => continue,
             Err(err) => {
                 eprintln!("{}: {err}", dir.display());
-                failed += 1;
+                ran.failed += 1;
                 continue;
             }
         };
         match reencrypt_shard(&dir, &keys) {
-            Ok(done) => println!(
-                "{}: data key {}, {} file(s) sealed again, {} key(s) dropped{}{}",
-                dir.display(),
-                done.key,
-                done.rewritten,
-                done.dropped,
-                if done.plaintext > 0 {
-                    format!(", {} segment(s) still in the clear", done.plaintext)
-                } else {
-                    String::new()
-                },
-                if done.kept.is_empty() {
-                    String::new()
-                } else {
-                    format!(", keys {:?} kept for copies under .kept/", done.kept)
-                },
-            ),
+            Ok(done) => {
+                ran.done += 1;
+                println!("{}: {}", dir.display(), report(&done));
+            }
             Err(err) => {
                 eprintln!("{}: {err}", dir.display());
-                failed += 1;
+                ran.failed += 1;
             }
         }
     }
-    Ok(failed)
+    Ok(ran)
 }
 
-/// Every directory under `root` with a keyring, but the copies `.kept/`
-/// holds.
+/// One line on what a shard's re-encryption did.
+fn report(done: &Reencrypted) -> String {
+    let mut line = format!(
+        "data key {}, {} file(s) sealed again, {} key(s) dropped",
+        done.key, done.rewritten, done.dropped
+    );
+    if done.plaintext > 0 {
+        line += &format!(", {} segment(s) still in the clear", done.plaintext);
+    }
+    if done.removed > 0 {
+        line += &format!(", {} leftover temporary file(s) removed", done.removed);
+    }
+    if !done.kept.is_empty() {
+        line += &format!(", keys {:?} kept for copies under .kept/", done.kept);
+    }
+    if !done.remaining.is_empty() {
+        line += &format!(
+            ", keys {:?} still held: a file under a nested keyring names the same id, \
+             or a file could not be read",
+            done.remaining
+        );
+    }
+    for nested in &done.nested {
+        line += &format!(
+            ", {} has its own keyring and is a shard of its own",
+            nested.display()
+        );
+    }
+    line
+}
+
+/// Every directory under `root` with a keyring, nested ones included, but
+/// the copies `.kept/` holds.
 fn shard_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         if dir.join(felix_storage::encryption::KEYRING_FILE).is_file() {
-            found.push(dir);
-            continue;
+            found.push(dir.clone());
         }
         for entry in std::fs::read_dir(&dir).with_context(|| format!("list {}", dir.display()))? {
             let entry = entry?;
