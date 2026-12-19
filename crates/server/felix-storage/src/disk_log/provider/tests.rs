@@ -940,9 +940,12 @@ async fn keys_of_segments_retention_removed_leave_the_keyring_and_the_rest_reads
         retention_bytes: Some(8192),
         keyrings: Some(crate::encryption::Keyrings::new(
             crate::encryption::KeyringSource::new("cluster", tenants).with_rotation(
+                // Never due on its own: the test rotates by hand, so which
+                // segments a key covers does not hang on when a background
+                // rotation lands.
                 crate::encryption::RotationPolicy {
                     max_age: std::time::Duration::from_secs(1 << 40),
-                    max_bytes: 1,
+                    max_bytes: u64::MAX,
                 },
             ),
         )),
@@ -951,24 +954,29 @@ async fn keys_of_segments_retention_removed_leave_the_keyring_and_the_rest_reads
     let provider = DiskLogProvider::new(dir.path(), config).expect("provider");
     let log = provider.open_shard(&shard("orders")).expect("open");
     let payload = |n: u64| format!("kept-{n:03}-{}", "y".repeat(300));
-    for n in 0..40 {
+    let keys = log.config().keys.clone().expect("a keyring");
+    for n in 0..20 {
         log.append(&[record(&payload(n))]).await.expect("append");
     }
-    let keys = log.config().keys.clone().expect("a keyring");
-    // A roll starts its rotation on a thread of its own; count once it lands.
-    keys.settle();
+    // Segments from the next roll on take key 2; retention keeps far less
+    // than the 60 records written after it, so every segment under key 1 goes.
+    assert_eq!(keys.rotate().expect("rotate"), 2);
+    for n in 20..80 {
+        log.append(&[record(&payload(n))]).await.expect("append");
+    }
     let before = keys.current().key_ids().count();
+    assert_eq!(before, 2);
     let outcome = log.enforce_retention_now().await.expect("retention");
     assert!(outcome.segments_deleted > 0, "retention removed segments");
     let first = log.base_offset();
     assert!(first > 0);
 
-    // Retention dropped the keys of the segments it removed.
-    keys.settle();
+    // Retention dropped the key of the segments it removed.
     let held = keys.current().key_ids().count();
-    assert!(
-        held < before,
-        "the removed segments' keys go: {held} of {before}"
+    assert_eq!(
+        keys.current().key_ids().collect::<Vec<_>>(),
+        vec![2],
+        "the removed segments' key goes: {held} of {before}"
     );
     assert_eq!(keys.prune().expect("prune"), 0, "nothing left to drop");
     let segments = std::fs::read_dir(log.dir())

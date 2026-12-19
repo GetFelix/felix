@@ -325,7 +325,10 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   is first, and on request. The new key is added to the keyring in the
   background, off the append path, and the segments made after it use it
   (see `docs/storage-format.md`, "`keyring`: a shard's wrapped data
-  keys"). An old key is removed from the keyring once the last
+  keys"). Only a new segment asks for a rotation, so the limits bound the
+  segments one key is given to: an idle shard that starts no segment keeps
+  its key however old it gets, and the data under it is no more than it
+  was. An old key is removed from the keyring once the last
   segment that names it is deleted by retention or a Raft purge. Deleting
   data therefore destroys its key soon after. Compaction of a cache or
   counter log deletes segments without that step, so a key whose last
