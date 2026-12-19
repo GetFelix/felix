@@ -487,7 +487,7 @@ fn a_background_job_that_panics_does_not_stop_later_ones() {
     crate::disk_log::crash_point::probe_under(dir.path(), || panic!("a fault in the store"));
     keys.for_new_segment();
     assert!(!running(&keys), "the panic left the job marked running");
-    crate::disk_log::crash_point::unprobe();
+    crate::disk_log::crash_point::unprobe(dir.path());
 
     keys.for_new_segment();
     keys.settle();
