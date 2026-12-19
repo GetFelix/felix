@@ -436,11 +436,13 @@ async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
         shutdown.clone(),
     ));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while store.current("t1").unwrap().public_key().id() != second_id {
+    // The copy is written just after the keys are taken.
+    while store.current("t1").unwrap().public_key().id() != second_id
+        || read(dir.path()).unwrap().as_ref() != Some(&rotated)
+    {
         assert!(tokio::time::Instant::now() < deadline, "rotation not taken");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(read(dir.path()).unwrap(), Some(rotated));
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(1), follower)
         .await
@@ -661,14 +663,17 @@ async fn a_tenant_made_after_the_start_gets_no_plaintext_shard_while_it_is_unkno
             }
         }
     }
-    assert!(
-        read(dir.path())
-            .unwrap()
-            .unwrap()
-            .tenants
-            .contains_key("keyed"),
-        "the new key is kept in the copy"
-    );
+    // The copy is written just after the keys are taken.
+    while !read(dir.path())
+        .unwrap()
+        .is_some_and(|copy| copy.tenants.contains_key("keyed"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the new key is kept in the copy"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     shutdown.cancel();
     follower.await.unwrap();
 }
