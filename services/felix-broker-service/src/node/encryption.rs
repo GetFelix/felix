@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use felix_keys::{KeyCustody, LocalCustody};
+use felix_keys::{KeyCustody, LocalCustody, TransitCustody};
 use felix_storage::encryption::{KeyringSource, Keyrings};
 use tokio_util::sync::CancellationToken;
 
@@ -44,14 +44,17 @@ pub(super) async fn keyrings(
     shutdown: &CancellationToken,
     status: &Arc<tenant_keys::Status>,
 ) -> Result<Option<Encryption>> {
-    let Some(path) = &config.encryption_root_key_file else {
+    if !config.encrypts() {
         return Ok(None);
-    };
+    }
     let Some(root) = durable_root else {
         tracing::warn!(
-            "FELIX_ENCRYPTION_ROOT_KEY_FILE is set but durable storage is off: nothing is \
+            "an encryption root key is set but durable storage is off: nothing is \
              written to disk to encrypt"
         );
+        return Ok(None);
+    };
+    let Some(custody) = custody(config)? else {
         return Ok(None);
     };
     // `validate` refuses a root key without a control plane.
@@ -59,13 +62,9 @@ pub(super) async fn keyrings(
         .controlplane_url
         .clone()
         .context("a root key needs a control plane")?;
-    let custody: Arc<dyn KeyCustody> = Arc::new(
-        LocalCustody::load(path)
-            .with_context(|| format!("load the encryption root key {}", path.display()))?,
-    );
     let cluster = cluster(root)?;
     let store = Arc::new(TenantKeyStore::with_status(
-        custody,
+        custody.custody,
         cluster.clone(),
         Arc::clone(status),
     ));
@@ -80,7 +79,7 @@ pub(super) async fn keyrings(
     status.attach(&store);
     tenant_keys::load(&store, &source()?).await?;
     tracing::info!(
-        root_key = %path.display(),
+        root_key = %custody.describe,
         "tenant encryption keys loaded; shards of a tenant with a key open encrypted"
     );
     tokio::spawn(tenant_keys::follow(
@@ -94,6 +93,39 @@ pub(super) async fn keyrings(
         keyrings,
         keys: store,
     }))
+}
+
+/// The root key and where it is held, for the start-up log.
+struct Root {
+    custody: Arc<dyn KeyCustody>,
+    describe: String,
+}
+
+/// The root key the configuration names, from a file or a transit KMS.
+/// Neither is `None`; `validate` refuses both.
+fn custody(config: &BrokerConfig) -> Result<Option<Root>> {
+    if let Some(path) = &config.encryption_root_key_file {
+        let custody = LocalCustody::load(path)
+            .with_context(|| format!("load the encryption root key {}", path.display()))?;
+        return Ok(Some(Root {
+            custody: Arc::new(custody),
+            describe: path.display().to_string(),
+        }));
+    }
+    if let Some(settings) = &config.encryption_transit {
+        // Building the client blocks on nothing, but the first call does:
+        // `tenant_keys` opens keys on a blocking thread.
+        let custody = TransitCustody::new(settings.clone())
+            .with_context(|| format!("reach the encryption root key in {}", settings.address))?;
+        return Ok(Some(Root {
+            custody: Arc::new(custody),
+            describe: format!(
+                "{}/v1/{}/keys/{}",
+                settings.address, settings.mount, settings.key
+            ),
+        }));
+    }
+    Ok(None)
 }
 
 /// The metadata group the directory at `root` was admitted under: its id, or

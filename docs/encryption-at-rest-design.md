@@ -240,7 +240,15 @@ The backends, in the order they ship:
   it is already quantum-safe. The data key crosses the network on the way in
   and out, so the TLS connection to the KMS must negotiate a hybrid
   post-quantum group; Felix refuses a classical one unless the operator
-  says otherwise (see "Channels that carry keys").
+  says otherwise (see "Channels that carry keys"). `TransitCustody` in
+  `felix-keys` (feature `transit`) wraps to `FLTW`, version 1, then the
+  transit ciphertext, so a file wrap and a transit wrap are never confused.
+  Its blocking HTTP client lives on a thread of its own, because that
+  client runs a runtime that may not be made or dropped on an async thread;
+  callers on a runtime make the calls on a blocking thread. The token is
+  read from a file on every call so an agent can renew it. Configured with
+  the `FELIX_ENCRYPTION_TRANSIT_ADDR` family of settings on brokers and the
+  control plane alike.
 - **AWS KMS**, with the context as the encryption context, under the same
   TLS rule.
 - **PKCS#11**, later, for HSMs.

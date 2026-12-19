@@ -39,10 +39,10 @@ fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
     }
 }
 
-fn store(root: LocalCustody) -> TenantKeyStore {
+fn store(root: LocalCustody) -> Arc<TenantKeyStore> {
     let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
     store.seal_when(|| true);
-    store
+    Arc::new(store)
 }
 
 #[test]

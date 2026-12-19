@@ -2332,6 +2332,45 @@ post-quantum key exchange (`X25519MLKEM768` and the other ML-KEM hybrids),
 since entries cross them decoded. Every Felix build offers that group
 first, so this refuses no Felix peer.
 
+### `FELIX_ENCRYPTION_TRANSIT_ADDR`
+
+**Description**: Holds the encryption root key in OpenBao or Vault instead
+of a file: the address of the KMS whose transit engine holds it. Set this or
+`FELIX_ENCRYPTION_ROOT_KEY_FILE`, not both. The broker opens tenant keys by
+asking the KMS to decrypt them, and the control plane seals new ones by
+asking it to encrypt, with the same settings. The transit key must be an
+`aes256-gcm96` key created with `derived=true`, because each wrap is bound
+to its cluster and tenant through the transit context. Its policy needs
+`update` on `<mount>/encrypt/<key>` for the control plane and on
+`<mount>/decrypt/<key>` for brokers.
+
+**Type**: URL. `https`, or `http` on a loopback host only, since data keys
+cross this connection.
+
+**Default**: unset
+
+**Example**:
+```bash
+export FELIX_ENCRYPTION_TRANSIT_ADDR="https://bao.internal:8200"
+export FELIX_ENCRYPTION_TRANSIT_KEY="felix-root"
+export FELIX_ENCRYPTION_TRANSIT_TOKEN_FILE="/run/openbao/token"
+```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `FELIX_ENCRYPTION_TRANSIT_KEY` | required | The transit key's name. |
+| `FELIX_ENCRYPTION_TRANSIT_MOUNT` | `transit` | The transit engine's mount path. |
+| `FELIX_ENCRYPTION_TRANSIT_TOKEN_FILE` | required | A file holding the KMS token. Read again on every call, so an agent that renews the token into the file needs no restart. |
+| `FELIX_ENCRYPTION_TRANSIT_CA_FILE` | platform trust store | PEM certificates to trust for the KMS instead. |
+| `FELIX_ENCRYPTION_TRANSIT_PROXY_URL` | unset | Reach the KMS through this proxy, for a network where the KMS is only reachable that way. Unset, no proxy is used, and the `HTTP_PROXY` family of variables is ignored. Use an `https` KMS address so the proxy carries only TLS. Redirects are never followed. |
+| `FELIX_ENCRYPTION_TRANSIT_ALLOW_CLASSICAL_TLS` | `false` | Accept a classical TLS key exchange with the KMS. Off, the connection offers only hybrid post-quantum groups (`X25519MLKEM768` first), which OpenBao and Vault built with Go 1.24 or later negotiate by default. |
+
+**Behaviour**: Calls are made when tenant keys arrive or a new one is
+made, never on a read or write, and time out after 10 seconds. A KMS that
+refuses or cannot be reached at startup stops the broker the same way a key
+file that does not open does; afterwards the broker keeps the keys it holds
+and retries on the next refresh.
+
 ## Next Steps
 
 - **Full configuration details**: [Configuration Reference](/reference/configuration/)
@@ -2368,6 +2407,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_CONTROLPLANE_OIDC_ALLOWED_ALGORITHMS` | `ES256,RS256` | Comma-separated JWS algorithms accepted from an upstream IdP: any of `ES256`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`. Setting it replaces the default, so it can narrow it. |
 | `FELIX_CONTROLPLANE_OIDC_ALLOW_INSECURE_HTTP` | `false` | Allow plain-HTTP IdP discovery and JWKS URLs on any host. Without it only `https` is accepted, plus `http` on a loopback host. For development: a JWKS fetched over plain HTTP can be replaced in transit, and whoever replaces it can mint tokens for the tenant. Also implies `FELIX_CONTROLPLANE_OIDC_ALLOW_PRIVATE_IDP`. |
 | `FELIX_CONTROLPLANE_OIDC_ALLOW_PRIVATE_IDP` | `false` | Allow IdP discovery and JWKS URLs that are, or resolve to, private, link-local or unique-local addresses. Without it those are refused (loopback is always allowed), so an issuer config cannot make the control plane fetch from internal services or a cloud metadata endpoint. |
+| `FELIX_ENCRYPTION_TRANSIT_ADDR` | unset | Seal tenant keys under a root key held in OpenBao or Vault transit, in place of `FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`. Takes the same settings as the broker, `FELIX_ENCRYPTION_TRANSIT_KEY` and the rest ([above](#felix_encryption_transit_addr)); the control plane needs only `encrypt` on the key. |
 | `FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE` | unset | The public half of the encryption root key, as a root public key file (`FLKP`). The control plane seals each tenant's encryption key under it and never holds the private half, so it cannot open what it stores. Unset, `POST /v1/tenants/{t}/encryption-keys` answers `404` and tenants stay unencrypted. A file that does not load stops startup. Config file key: `encryption_root_public_key_file`. |
 | `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` | `900` | Lifetime of a Felix access token minted by the token exchange, or less when the upstream IdP token expires sooner. The default is short to limit the damage if a token leaks. Raise refresh frequency, not the TTL: a long-running process should refresh its token instead of holding a long-lived one. |
 | `FELIX_REFRESH_REUSE_GRACE_SECONDS` | `30` | How long after a refresh token is spent a retry with it, with the right secret, still gets a working token while its replacement is unused, instead of revoking the chain. Covers a refresh whose answer was lost and two concurrent refreshes. Replay detection is blind for this long. `0` turns it off. |

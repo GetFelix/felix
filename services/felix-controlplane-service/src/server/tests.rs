@@ -36,6 +36,7 @@ fn config() -> ControlPlaneConfig {
         readiness_timeout_ms: DEFAULT_READINESS_TIMEOUT_MS,
         readiness_cache_ttl_ms: DEFAULT_READINESS_CACHE_TTL_MS,
         encryption_root_public_key_file: None,
+        encryption_transit: None,
     }
 }
 
@@ -598,4 +599,40 @@ async fn a_member_under_a_certificate_that_is_not_its_own_does_not_start() {
         format!("{err:#}").contains("issued to raft member 2"),
         "{err:#}"
     );
+}
+
+/// A transit root is set up without calling the KMS, and the state that
+/// holds it is made and dropped on the runtime without a panic.
+#[tokio::test]
+async fn build_state_holds_a_transit_root_and_drops_it_on_the_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings = felix_keys::TransitSettings {
+        address: "http://127.0.0.1:1".to_string(),
+        mount: "transit".to_string(),
+        key: "felix-root".to_string(),
+        token_file: dir.path().join("token"),
+        ca_file: None,
+        allow_classical_tls: false,
+        proxy_url: None,
+    };
+    let (state, _raft) = build_state(
+        ControlPlaneConfig {
+            encryption_transit: Some(settings.clone()),
+            ..config()
+        },
+        Readiness::ready(),
+        &Default::default(),
+    )
+    .await
+    .expect("state");
+    let root = state.encryption_root.clone().expect("a root");
+    use felix_keys::KeyCustody as _;
+    assert_eq!(
+        root.root_id(),
+        felix_keys::TransitCustody::new(settings)
+            .expect("custody")
+            .root_id()
+    );
+    drop(root);
+    drop(state);
 }

@@ -107,6 +107,10 @@ pub struct ControlPlaneConfig {
     /// The encryption root key's public half (`FLKP`), which tenant keys are
     /// sealed under. Unset turns tenant encryption keys off.
     pub encryption_root_public_key_file: Option<std::path::PathBuf>,
+    /// The encryption root key as an OpenBao or Vault transit key, in place
+    /// of the public key file. The control plane only seals under it.
+    /// `FELIX_ENCRYPTION_TRANSIT_ADDR` and its companions.
+    pub encryption_transit: Option<felix_keys::TransitSettings>,
 }
 
 impl ControlPlaneConfig {
@@ -126,6 +130,12 @@ impl ControlPlaneConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.encryption_root_public_key_file.is_some() && self.encryption_transit.is_some() {
+            return Err(anyhow!(
+                "FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE and FELIX_ENCRYPTION_TRANSIT_ADDR are both \
+                 set: the root key is held in one place"
+            ));
+        }
         if matches!(self.storage, StorageBackend::Raft) {
             let raft = self.raft.as_ref().ok_or_else(|| {
                 anyhow!(

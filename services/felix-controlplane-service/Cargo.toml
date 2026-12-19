@@ -67,7 +67,7 @@ uuid = { workspace = true }
 # The Raft log, vote, snapshot and member file (`src/raft/store.rs`): the
 # same storage engine the broker uses (docs/metadata-raft-design.md).
 # The root key custody that tenant keys are sealed under (`src/auth/encryption_keys.rs`).
-felix-keys = { path = "../../crates/server/felix-keys" }
+felix-keys = { path = "../../crates/server/felix-keys", features = ["transit"] }
 felix-storage = { path = "../../crates/server/felix-storage", version = "0.9.0-preview.0", features = ["raft"] }
 bytes = { workspace = true }
 

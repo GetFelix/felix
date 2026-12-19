@@ -32,6 +32,11 @@ pub enum KeyError {
     /// such as an encapsulation with a valid key.
     #[error("cryptographic operation failed: {0}")]
     Crypto(&'static str),
+    /// The custody backend holding the root key, such as a KMS, refused or
+    /// could not be reached. The message is the backend's, and never holds
+    /// key bytes.
+    #[error("key custody: {0}")]
+    Custody(String),
     /// Reading or writing a key file failed.
     #[error("key file {path}: {source}")]
     Io {

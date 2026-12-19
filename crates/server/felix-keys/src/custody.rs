@@ -6,8 +6,12 @@
 //! keys are unwrapped when a shard opens, on the open pool, never on a read.
 
 mod local;
+#[cfg(feature = "transit")]
+mod transit;
 
 pub use local::LocalCustody;
+#[cfg(feature = "transit")]
+pub use transit::{TransitCustody, TransitSettings};
 
 use crate::{KeyError, KeyId, SecretKey};
 

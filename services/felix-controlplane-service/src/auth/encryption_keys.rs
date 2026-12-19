@@ -102,19 +102,28 @@ pub async fn add_encryption_key(
     ensure_tenant_exists(&state, &tenant_id).await?;
     let Some(root) = state.encryption_root.clone() else {
         return Err(api_not_enabled(
-            "encryption at rest is not configured: set FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE",
+            "encryption at rest is not configured: set FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE \
+             or FELIX_ENCRYPTION_TRANSIT_ADDR",
         ));
     };
     let cluster = cluster_id(&state).await?;
     let context = SealedTenantKey::context(&cluster, &tenant_id);
     // Generated here, not in the store: under Raft every replica applies the
-    // command, and they must all install the same key.
-    let sealed = HybridPrivateKey::generate()
-        .and_then(|private| SealedTenantKey::seal(&private, root.as_ref(), &context))
-        .map_err(|err| {
-            tracing::error!(error = %err, "failed to make a tenant encryption key");
-            api_internal_message("failed to make a tenant encryption key")
-        })?;
+    // command, and they must all install the same key. On a blocking thread,
+    // since a transit root seals by asking its KMS.
+    let sealed = tokio::task::spawn_blocking(move || {
+        HybridPrivateKey::generate()
+            .and_then(|private| SealedTenantKey::seal(&private, root.as_ref(), &context))
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "tenant key sealing stopped");
+        api_internal_message("failed to make a tenant encryption key")
+    })?
+    .map_err(|err| {
+        tracing::error!(error = %err, "failed to make a tenant encryption key");
+        api_internal_message("failed to make a tenant encryption key")
+    })?;
     let key = TenantEncryptionKey {
         kid: sealed.id().to_string(),
         sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
