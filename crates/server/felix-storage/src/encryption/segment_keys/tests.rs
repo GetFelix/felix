@@ -586,6 +586,45 @@ fn a_background_job_that_panics_does_not_stop_later_ones() {
 }
 
 #[test]
+fn a_prune_alone_drops_keys_and_adds_none_while_a_rotation_is_due() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(
+        now,
+        RotationPolicy {
+            max_age: Duration::from_secs(u64::MAX / 2_000),
+            max_bytes: 1,
+        },
+    );
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    keys.rotate().unwrap();
+    // Bytes sealed under key 2 make a rotation due, but no new segment has
+    // asked for one.
+    let current = keys.current();
+    let salt = SegmentSalt::generate().unwrap();
+    let key = SegmentKey::derive(&current, current.newest().0, 0, &salt).unwrap();
+    let mut body = vec![0u8; 10];
+    key.seal(0, b"header", &mut body);
+    assert!(keys.rotation_due());
+
+    keys.prune_in_background();
+    keys.settle();
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![2],
+        "key 1 went and none was added"
+    );
+    assert_eq!(keys.current().newest().0, 2);
+
+    // The next segment asks for the rotation that is due.
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![2, 3]);
+}
+
+#[test]
 fn a_prune_asked_for_during_a_rotation_is_not_lost() {
     static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
     fn now() -> u64 {
@@ -667,4 +706,72 @@ fn a_prune_that_fails_still_counts_the_plaintext_segments_again() {
     assert!(keys.prune().is_err());
     crate::encryption::plaintext::settle();
     assert_eq!(crate::encryption::plaintext::count_of(dir.path()), Some(1));
+}
+
+#[test]
+fn requests_that_land_while_a_job_panics_are_dropped_not_left_pending() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    let during = keys.clone();
+    crate::disk_log::crash_point::probe_under(dir.path(), move || {
+        // Asked for while the job runs, so no new thread starts for them.
+        during.for_new_segment();
+        during.prune_in_background();
+        panic!("a fault in the store");
+    });
+    keys.for_new_segment();
+    let (done, settled) = std::sync::mpsc::channel();
+    let waiting = keys.clone();
+    std::thread::spawn(move || {
+        waiting.settle();
+        let _ = done.send(());
+    });
+    let outcome = settled.recv_timeout(Duration::from_secs(5));
+    crate::disk_log::crash_point::unprobe(dir.path());
+    assert!(
+        outcome.is_ok(),
+        "a request left pending with no job to serve it"
+    );
+    let rotator = keys.0.rotator.as_ref().unwrap();
+    assert!(!rotator.rotation_asked.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_rotation_asked_for_during_a_backoff_waits_for_it_to_pass() {
+    static NOW: AtomicU64 = AtomicU64::new(8 * DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(1));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let rotator = keys.0.rotator.as_ref().unwrap();
+    // A request that raced a failure: asked, then the backoff began.
+    rotator.rotation_asked.store(true, Ordering::Release);
+    rotator.retry_at_ms.store(9 * DAY_MS, Ordering::Release);
+
+    NOW.store(8 * DAY_MS + 1, Ordering::Relaxed);
+    keys.prune_in_background();
+    keys.settle();
+    assert!(
+        rotator.rotation_asked.load(Ordering::Acquire),
+        "kept for after the backoff"
+    );
+    assert_eq!(keys.current().newest().0, 1);
+
+    NOW.store(9 * DAY_MS, Ordering::Relaxed);
+    keys.prune_in_background();
+    keys.settle();
+    assert_eq!(
+        keys.current().newest().0,
+        2,
+        "served once the backoff passed"
+    );
 }
