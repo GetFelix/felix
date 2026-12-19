@@ -85,6 +85,10 @@ struct Rotator {
     /// A background rotation or prune has been started and has not
     /// finished.
     running: AtomicBool,
+    /// A new segment found a rotation due and asked for one. A wake that
+    /// only asks for a prune does not rotate, so dropping the keys of
+    /// removed files never adds a key that no segment uses yet.
+    rotation_asked: AtomicBool,
     /// Prunes asked for in the background, counted.
     prunes_asked: AtomicU64,
     /// How many of `prunes_asked` a scan that started after them has
@@ -148,6 +152,7 @@ impl SegmentKeys {
                 prunes_asked: AtomicU64::new(0),
                 prunes_served: AtomicU64::new(0),
                 retry_at_ms: AtomicU64::new(0),
+                rotation_asked: AtomicBool::new(false),
             }),
         )
     }
@@ -219,6 +224,7 @@ impl SegmentKeys {
             return;
         };
         if self.rotation_due() && !self.backing_off(rotator) {
+            rotator.rotation_asked.store(true, Ordering::Release);
             self.start_background(rotator);
         }
     }
@@ -251,7 +257,9 @@ impl SegmentKeys {
                 > rotator.prunes_served.load(Ordering::Acquire)
         };
         loop {
-            if !self.backing_off(rotator) {
+            // Only a new segment asks for a rotation: a prune of the keys of
+            // removed files must not add one.
+            if rotator.rotation_asked.swap(false, Ordering::AcqRel) && !self.backing_off(rotator) {
                 // Read before the rotation's scan starts: a request after
                 // this may come after the scan and is not served by it.
                 let asked = rotator.prunes_asked.load(Ordering::Acquire);
@@ -284,9 +292,10 @@ impl SegmentKeys {
                 rotator.prunes_served.fetch_max(asked, Ordering::AcqRel);
             }
             rotator.running.store(false, Ordering::Release);
-            // A prune asked for after the check above would otherwise wait
-            // for the next request.
-            if !pending() || rotator.running.swap(true, Ordering::AcqRel) {
+            // A prune or rotation asked for after the checks above would
+            // otherwise wait for the next request.
+            let more = pending() || rotator.rotation_asked.load(Ordering::Acquire);
+            if !more || rotator.running.swap(true, Ordering::AcqRel) {
                 return;
             }
         }
@@ -309,6 +318,7 @@ impl SegmentKeys {
     pub(crate) fn settle(&self) {
         if let Some(rotator) = &self.0.rotator {
             while rotator.running.load(Ordering::Acquire)
+                || rotator.rotation_asked.load(Ordering::Acquire)
                 || rotator.prunes_asked.load(Ordering::Acquire)
                     > rotator.prunes_served.load(Ordering::Acquire)
             {
