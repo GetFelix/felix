@@ -18,8 +18,9 @@ use crate::metrics_names;
 
 #[derive(Default)]
 struct State {
-    /// Each open shard's count as last measured.
-    counts: HashMap<PathBuf, u64>,
+    /// Each open shard's count as last measured, and the generation of the
+    /// scan that measured it.
+    counts: HashMap<PathBuf, (u64, Generation)>,
     /// Handles open now on each shard; a measure that ends after the last
     /// one closed is dropped. Counted, since a shard can be opened again
     /// before an older handle on it is dropped.
@@ -28,12 +29,15 @@ struct State {
     queued: VecDeque<PathBuf>,
     /// The shards in `queued`, so a shard is queued once without a search.
     in_queue: HashSet<PathBuf>,
-    /// Shards a prune counted since their background measure started, whose
-    /// older result is dropped.
-    counted: HashSet<PathBuf>,
+    /// The generation the next scan takes.
+    next_generation: Generation,
     /// Whether a thread is measuring.
     measuring: bool,
 }
+
+/// When a scan started, so of two scans of one shard the later one's count
+/// stands whichever finishes last: the count only falls between scans.
+pub(crate) type Generation = u64;
 
 static STATE: LazyLock<parking_lot::Mutex<State>> = LazyLock::new(Default::default);
 
@@ -53,13 +57,13 @@ pub(crate) fn closed(dir: &Path) {
     if *handles == 0 {
         state.open.remove(dir);
         state.counts.remove(dir);
-        state.counted.remove(dir);
         publish(&state);
     }
 }
 
-/// Measure `dir` in the background.
-fn measure_later(dir: &Path) {
+/// Measure `dir` in the background, such as after a prune that failed
+/// before its scan counted it.
+pub(crate) fn measure_later(dir: &Path) {
     let start = {
         let mut state = STATE.lock();
         if !state.open.contains_key(dir) {
@@ -87,29 +91,41 @@ fn measure_later(dir: &Path) {
     }
 }
 
-/// `dir` was just counted at `count`, by a prune's scan.
-pub(crate) fn measured(dir: &Path, count: u64) {
+/// The generation for a scan starting now.
+pub(crate) fn generation() -> Generation {
+    let mut state = STATE.lock();
+    state.next_generation += 1;
+    state.next_generation
+}
+
+/// `dir` counted `count` in the scan that took `generation`. Dropped when a
+/// later scan's count is already in.
+pub(crate) fn measured(dir: &Path, generation: Generation, count: u64) {
     let mut state = STATE.lock();
     if !state.open.contains_key(dir) {
         return;
     }
-    state.counts.insert(dir.to_path_buf(), count);
-    state.counted.insert(dir.to_path_buf());
+    if let Some((_, had)) = state.counts.get(dir)
+        && *had > generation
+    {
+        return;
+    }
+    state.counts.insert(dir.to_path_buf(), (count, generation));
     publish(&state);
 }
 
 fn measure_until_idle() {
     let _slot = Slot;
     loop {
-        let next = {
+        let (next, generation) = {
             let mut state = STATE.lock();
             let Some(next) = state.queued.pop_front() else {
                 state.measuring = false;
                 return;
             };
             state.in_queue.remove(&next);
-            state.counted.remove(&next);
-            next
+            state.next_generation += 1;
+            (next, state.next_generation)
         };
         let count = match super::named::plaintext_segments(&next) {
             Ok(count) => count,
@@ -118,17 +134,12 @@ fn measure_until_idle() {
                 continue;
             }
         };
-        let mut state = STATE.lock();
-        // A prune's scan during this one saw fewer files, or as many.
-        if state.open.contains_key(&next) && !state.counted.contains(&next) {
-            state.counts.insert(next, count);
-            publish(&state);
-        }
+        measured(&next, generation, count);
     }
 }
 
 fn publish(state: &State) {
-    let total: u64 = state.counts.values().sum();
+    let total: u64 = state.counts.values().map(|(count, _)| count).sum();
     metrics::gauge!(metrics_names::PLAINTEXT_SEGMENTS).set(total as f64);
 }
 
@@ -146,7 +157,7 @@ impl Drop for Slot {
 /// Every shard's count, for tests.
 #[cfg(test)]
 pub(crate) fn count_of(dir: &Path) -> Option<u64> {
-    STATE.lock().counts.get(dir).copied()
+    STATE.lock().counts.get(dir).map(|(count, _)| *count)
 }
 
 /// Wait until no measure is queued or running, for tests.
@@ -167,3 +178,6 @@ pub(crate) fn settle() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
+
+#[cfg(test)]
+mod tests;
