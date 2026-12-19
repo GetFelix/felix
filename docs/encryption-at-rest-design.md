@@ -344,18 +344,34 @@ keyring in the directory it settles on (`docs/storage-format.md`,
      `FELIX_ENCRYPTION_ROOT_KEY_FILE` and the old file in
      `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`. They open each tenant key
      under the root it names (`RootSet`), so keys under either open.
-  3. The control plane is restarted with `new.key.pub`, so new tenant keys
-     are sealed under the new root.
+  3. Every control-plane member is restarted with `new.key.pub`, so new
+     tenant keys are sealed under the new root. A member still on the old
+     public half would go on sealing new keys under the old root.
   4. `felix-broker encryption-root rotate --from old.key --to new.key.pub`
-     reads every version, reseals each one still under the old root (the
-     same key pair; only its key-encryption key is wrapped again) and puts
-     it back with `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata
-     level 65). The control plane takes only the same key pair, with the same
-     sealed private half, under the root it now holds, from an operator with `tenant.manage` on the
-     cluster. `--dry-run` lists what is left, and a second run moves
-     nothing once all are done.
-  5. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
-     and the old file is destroyed. Copies of the old sealed forms remain in
+     first checks that the control plane seals under the new root
+     (`GET /v1/encryption-keys` answers the member's root id) and refuses
+     otherwise. It then reads every version, reseals each one still under
+     the old root (the same key pair; only its key-encryption key is
+     wrapped again) and puts it back with
+     `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65). The
+     control plane takes only the same key pair, with the same sealed
+     private half, under the root it now holds, from an operator with
+     `tenant.manage` on the cluster. A version that does not decode or
+     open is reported and skipped, and the run exits non-zero. `--dry-run`
+     lists what is left, and a second run moves nothing once all are done.
+     Each broker also moves its own copy of a tenant the control plane no
+     longer lists (a deleted tenant, whose keys it keeps) to the new root,
+     at its next refresh while it holds both roots.
+  5. `rotate --check` with the same arguments must exit 0: it moves nothing
+     and fails while any version is under the old root or a root that is
+     neither, or the control plane does not say it seals under the new one.
+  6. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
+     and the old file is destroyed. A broker that was down through step 4
+     needs the control plane reachable when it starts: its copy still names
+     the old root, and it refuses to start on a key it cannot open, except
+     for a tenant the control plane no longer lists, which it logs
+     (`felix_tenant_keys_dropped_unopened_total`) and leaves out, with that
+     tenant's shards refused. Copies of the old sealed forms remain in
      metadata snapshots and backups taken before step 4, wrapped to the old
      root, so they are unreadable once it is gone.
 

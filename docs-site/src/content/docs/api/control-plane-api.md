@@ -324,9 +324,10 @@ sealed form.
   `node.view:cluster:*`. The sealed keys, for brokers; `404` when the tenant
   has none.
 - `GET /v1/encryption-keys` -> requires `node.view:cluster:*`. Every
-  tenant's sealed keys in one read, `{"tenants": {"<tenant_id>": {...}}}`;
-  a tenant with none is absent. A broker reads this at start and on each
-  refresh.
+  tenant's sealed keys in one read, `{"tenants": {"<tenant_id>": {...}},
+  "root": "<root key id>"}`; a tenant with none is absent. `root` is the id
+  of the root key the answering member seals new keys under, absent when it
+  has none. A broker reads this at start and on each refresh.
 - `PUT /v1/tenants/{tenant_id}/encryption-keys/{kid}` -> requires
   `tenant.manage:cluster:*`. Body `{"sealed": "<base64>"}`: version `kid`'s
   key rewrapped under the root key the control plane now holds, one step of

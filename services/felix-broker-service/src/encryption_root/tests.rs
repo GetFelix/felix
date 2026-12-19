@@ -29,10 +29,10 @@ fn generate_writes_a_key_file_and_its_public_half_once() {
 
 type Puts = Arc<Mutex<Vec<(String, String, String)>>>;
 
-/// A control plane that answers the identity and key snapshot, and records
+/// A control plane that answers the identity and key listing, and records
 /// every reseal.
 async fn control_plane(
-    snapshot: Snapshot,
+    snapshot: Listing,
     puts: Puts,
 ) -> (Target, tokio::sync::oneshot::Sender<()>) {
     let snapshot = serde_json::to_value(&snapshot).unwrap();
@@ -101,7 +101,8 @@ async fn a_rotation_reseals_only_the_versions_under_the_old_root() {
     let (t1_old, t1_private) = sealed_under(&old, "t1");
     let (t1_new, _) = sealed_under(&new, "t1");
     let (t2_other, _) = sealed_under(&other, "t2");
-    let snapshot = Snapshot {
+    let snapshot = Listing {
+        root: Some(new.root_id().to_string()),
         tenants: [
             (
                 "t1".to_string(),
@@ -130,6 +131,8 @@ async fn a_rotation_reseals_only_the_versions_under_the_old_root() {
             moved: vec![("t1".to_string(), t1_old.kid.clone())],
             already: 1,
             other_roots: 1,
+            failed: Vec::new(),
+            root_known: true,
         }
     );
     assert!(puts.lock().unwrap().is_empty(), "a dry run writes nothing");
@@ -156,7 +159,112 @@ async fn a_rotation_reseals_only_the_versions_under_the_old_root() {
 #[tokio::test]
 async fn a_rotation_to_the_same_root_is_refused() {
     let root = LocalCustody::generate().unwrap();
-    let (target, _stop) = control_plane(Snapshot::default(), Arc::default()).await;
+    let (target, _stop) = control_plane(Listing::default(), Arc::default()).await;
     let err = rotate(&target, &root, &root, true).await.unwrap_err();
     assert!(format!("{err:#}").contains("same key"), "{err:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn generate_that_cannot_write_the_public_half_says_to_delete_the_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("root.key");
+    // Not there for `exists`, but the exclusive create of the .pub fails.
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("root.key.pub"))
+        .unwrap();
+    let err = generate(&out).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("delete {}", out.display())),
+        "{err:#}"
+    );
+}
+
+fn listing(root: &LocalCustody, tenants: Vec<(&str, Vec<Sealed>)>) -> Listing {
+    Listing {
+        root: Some(root.root_id().to_string()),
+        tenants: tenants
+            .into_iter()
+            .map(|(tenant, keys)| {
+                (
+                    tenant.to_string(),
+                    Tenant {
+                        current: keys[0].kid.clone(),
+                        keys,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_control_plane_sealing_under_another_root_is_refused_before_any_reseal() {
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let (key, _) = sealed_under(&old, "t1");
+    let puts: Puts = Arc::default();
+    // A member still on the old public half.
+    let (target, _stop) =
+        control_plane(listing(&old, vec![("t1", vec![key])]), Arc::clone(&puts)).await;
+    let err = rotate(&target, &old, &new, false).await.unwrap_err();
+    assert!(format!("{err:#}").contains("public half"), "{err:#}");
+    assert!(puts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_version_that_does_not_decode_is_reported_and_the_rest_still_move() {
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let (good, _) = sealed_under(&old, "t2");
+    let bad = Sealed {
+        kid: "00000000000000000000000000000000".to_string(),
+        sealed: "AAAA".to_string(),
+    };
+    let puts: Puts = Arc::default();
+    let (target, _stop) = control_plane(
+        listing(&new, vec![("t1", vec![bad]), ("t2", vec![good.clone()])]),
+        Arc::clone(&puts),
+    )
+    .await;
+    let report = rotate(&target, &old, &new, false).await.unwrap();
+    assert_eq!(report.moved, vec![("t2".to_string(), good.kid)]);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert_eq!(puts.lock().unwrap().len(), 1);
+    assert!(report.verdict(false).is_err(), "a failure exits non-zero");
+}
+
+#[tokio::test]
+async fn check_passes_only_when_nothing_is_left_under_the_old_root() {
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let (left, _) = sealed_under(&old, "t1");
+    let (moved, _) = sealed_under(&new, "t2");
+    let (target, _stop) = control_plane(
+        listing(&new, vec![("t1", vec![left]), ("t2", vec![moved.clone()])]),
+        Arc::default(),
+    )
+    .await;
+    let report = rotate(&target, &old, &new, true).await.unwrap();
+    assert!(
+        report.verdict(false).is_ok(),
+        "a dry run with work left is fine"
+    );
+    assert!(
+        report.verdict(true).is_err(),
+        "a check with work left is not"
+    );
+
+    let (target, _stop) =
+        control_plane(listing(&new, vec![("t2", vec![moved])]), Arc::default()).await;
+    let report = rotate(&target, &old, &new, true).await.unwrap();
+    report.verdict(true).unwrap();
+
+    let mut unknown = listing(&new, Vec::new());
+    unknown.root = None;
+    let (target, _stop) = control_plane(unknown, Arc::default()).await;
+    let report = rotate(&target, &old, &new, true).await.unwrap();
+    assert!(
+        report.verdict(true).is_err(),
+        "a check needs the control plane's root"
+    );
 }
