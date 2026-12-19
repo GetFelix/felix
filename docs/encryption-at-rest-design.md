@@ -337,16 +337,32 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   `keyrings_on_older_keys` counts the open keyrings still on an older key.
   The control plane's retirement of the old version is not built yet.
 - **The root key** rotates by rewrapping each tenant key's private half, one
-  metadata command per tenant. While that runs, brokers hold the new root
-  as their root key and the old one in
-  `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`, and open each tenant key under
-  the root it names (`RootSet`); new tenant keys are sealed under the new
-  root. Each version is moved with
-  `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65), which
-  takes only the same key pair sealed under the root the control plane now
-  holds, from an operator with `tenant.manage` on the cluster. The old file
-  is removed once no tenant key names it. The operator tool that reseals
-  every version is not built yet.
+  metadata command per tenant key version. With a root key file:
+  1. `felix-broker encryption-root generate --out new.key` writes the new
+     key file and `new.key.pub`.
+  2. Brokers are restarted, one at a time, with `new.key` as
+     `FELIX_ENCRYPTION_ROOT_KEY_FILE` and the old file in
+     `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`. They open each tenant key
+     under the root it names (`RootSet`), so keys under either open.
+  3. The control plane is restarted with `new.key.pub`, so new tenant keys
+     are sealed under the new root.
+  4. `felix-broker encryption-root rotate --from old.key --to new.key.pub`
+     reads every version, reseals each one still under the old root (the
+     same key pair; only its key-encryption key is wrapped again) and puts
+     it back with `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata
+     level 65). The control plane takes only the same key pair sealed under
+     the root it now holds, from an operator with `tenant.manage` on the
+     cluster. `--dry-run` lists what is left, and a second run moves
+     nothing once all are done.
+  5. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
+     and the old file is destroyed. Copies of the old sealed forms remain in
+     metadata snapshots and backups taken before step 4, wrapped to the old
+     root, so they are unreadable once it is gone.
+
+  A transit root rotates inside the KMS (`vault write -f
+  transit/keys/<key>/rotate`): its key keeps its name, so the root id is
+  unchanged, and the KMS opens what earlier versions wrapped until its
+  `min_decryption_version` is raised.
 - **Re-encryption** is only needed when a data key itself is believed
   exposed. Rotating the key stops new data using it, and retention ages out
   the old data. For a stream that keeps data for a long time,
