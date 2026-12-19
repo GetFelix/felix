@@ -90,10 +90,18 @@ pub(crate) fn reencrypt(
         root.display()
     );
     let _lock = crate::node::storage::lock_root(root)?;
-    let (store, known) = crate::node::encryption::offline_keys(config, root)?.context(
+    let crate::node::encryption::OfflineKeys {
+        store,
+        opened: known,
+        unopened,
+    } = crate::node::encryption::offline_keys(config, root)?.context(
         "no root key is configured, or the data directory keeps no tenant keys: nothing is sealed",
     )?;
     for tenant in tenants {
+        anyhow::ensure!(
+            !unopened.contains(tenant),
+            "tenant {tenant}'s key does not open under the root keys configured"
+        );
         anyhow::ensure!(
             known.contains(tenant),
             "tenant {tenant} has no encryption key in this data directory"

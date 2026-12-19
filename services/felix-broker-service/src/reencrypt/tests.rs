@@ -43,9 +43,10 @@ async fn data_dir(dir: &Path) -> (BrokerConfig, PathBuf, Vec<String>) {
         encryption_root_key_file: Some(dir.join("root.key")),
         ..BrokerConfig::default()
     };
-    let (store, _) = crate::node::encryption::offline_keys(&config, dir)
+    let store = crate::node::encryption::offline_keys(&config, dir)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .store;
     let source = KeyringSource::new("group-a", store as _).with_rotation(
         felix_storage::encryption::RotationPolicy {
             max_age: std::time::Duration::from_secs(1 << 40),
@@ -120,9 +121,10 @@ async fn a_stopped_brokers_shards_are_sealed_again_under_one_new_key() {
     );
 
     // The broker opens it and reads every record back.
-    let (store, _) = crate::node::encryption::offline_keys(&config, dir.path())
+    let store = crate::node::encryption::offline_keys(&config, dir.path())
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .store;
     let provider = felix_storage::disk_log::DiskLogProvider::new(
         dir.path().join("shards"),
         LogConfig {
@@ -294,4 +296,68 @@ async fn a_directory_that_cannot_be_listed_fails_the_run_but_not_the_others() {
     );
     let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
     assert_eq!(keyring.key_ids().count(), 1);
+}
+
+/// Adds to the copy under `dir` a tenant `gone` whose key is sealed under a
+/// root this broker no longer holds, as a deleted tenant's key is after a
+/// root rotation.
+fn tenant_under_another_root(dir: &Path) {
+    let old_root = LocalCustody::generate().unwrap();
+    let private = felix_keys::HybridPrivateKey::generate().unwrap();
+    let sealed = felix_keys::SealedTenantKey::seal(
+        &private,
+        &old_root,
+        &felix_keys::SealedTenantKey::context("group-a", "gone"),
+    )
+    .unwrap();
+    let kid = sealed.id().to_string();
+    let mut copy = tenant_keys::read(dir).unwrap().unwrap();
+    copy.tenants.insert(
+        "gone".to_string(),
+        tenant_keys::Tenant {
+            current: kid.clone(),
+            keys: vec![tenant_keys::Sealed {
+                kid,
+                sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
+            }],
+        },
+    );
+    tenant_keys::write(dir, &copy).unwrap();
+}
+
+#[tokio::test]
+async fn a_key_that_no_longer_opens_does_not_stop_the_other_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, _) = data_dir(dir.path()).await;
+    tenant_under_another_root(dir.path());
+
+    let ran = reencrypt(&config, dir.path(), &["t1".to_string()]).unwrap();
+    assert_eq!(
+        ran,
+        Ran {
+            done: 1,
+            ..Ran::default()
+        }
+    );
+    assert_eq!(
+        Keyring::load(&shard_dir)
+            .unwrap()
+            .unwrap()
+            .key_ids()
+            .count(),
+        1
+    );
+    let ran = reencrypt(&config, dir.path(), &[]).unwrap();
+    assert_eq!(
+        ran,
+        Ran {
+            done: 1,
+            ..Ran::default()
+        },
+        "the tenant has no shards here, so nothing failed"
+    );
+
+    // Asked for by name, it cannot be done.
+    let err = reencrypt(&config, dir.path(), &["gone".to_string()]).unwrap_err();
+    assert!(format!("{err:#}").contains("does not open"), "{err:#}");
 }
