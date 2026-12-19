@@ -682,7 +682,7 @@ impl Client {
         Fut: Future<Output = Result<T>>,
     {
         self.paced_since(started, read, |deadline| {
-            self.follow_shard(key.clone(), deadline, &op)
+            self.follow_shard(key.clone(), read, deadline, &op)
         })
         .await
     }
@@ -693,10 +693,13 @@ impl Client {
     /// Starts from the broker that last served the shard, or the client in use
     /// when there is none. The remembered broker is forgotten on any failure,
     /// so the next call asks afresh instead of repeating a question to a broker
-    /// that has stopped answering or lost the shard.
+    /// that has stopped answering or lost the shard. A `read` whose client
+    /// in use does not answer at all replaces that client once and asks the
+    /// new one; anything else may have been applied, so it is not sent again.
     pub(crate) async fn follow_shard<T, F, Fut>(
         &self,
         key: ShardKey,
+        read: bool,
         deadline: Option<Instant>,
         op: F,
     ) -> Result<T>
@@ -712,6 +715,7 @@ impl Client {
         };
         let mut visited: Vec<String> = Vec::new();
         let mut went_back = false;
+        let mut reconnected = false;
         let mut asked: Vec<SocketAddr> = vec![client.dialled()];
 
         for _ in 0..=MAX_REDIRECTS {
@@ -725,6 +729,23 @@ impl Client {
             self.group_routes.write().await.remove(&key);
             if expired(deadline) {
                 return Err(error);
+            }
+            // The broker in use did not answer: replace it once rather than
+            // dial it on every retry. `reconnect` is a no-op if another task did.
+            if read
+                && !reconnected
+                && visited.is_empty()
+                && super::retry::wants_reconnect(&error)
+                && !error.is::<crate::NotLeaderError>()
+                && !error.is::<crate::SubscribeCursorError>()
+            {
+                reconnected = true;
+                if let Err(err) = self.reconnect(&client).await {
+                    return Err(error.context(format!("and no other broker answered: {err:#}")));
+                }
+                client = self.client().await;
+                asked = vec![client.dialled()];
+                continue;
             }
             // A remembered or redirected-to leader that answers
             // `shard_unavailable` or `draining` has lost the shard since it was

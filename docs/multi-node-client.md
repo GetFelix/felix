@@ -206,6 +206,12 @@ producer holds an `Arc` of its client and sends from a task of its own, so a
 caller that stops waiting does not cancel a publish or leave its sequence in
 doubt. See `docs/protocol.md`, "Idempotent producers".
 
+**A read moves to a broker that answers.** `read`, `subscribe_range`,
+`offset_for_time`, group describe and dead-letter listing start from the broker in use;
+when it does not answer at all, the call replaces the connection once, as
+`publish` does, and asks again from the new one. A read applies nothing, so
+asking again is safe.
+
 **A single-shard subscription does not survive a failover.** It is bound to the
 connection it was created on. Record `Event.offset` as you go and resubscribe
 from `offset + 1`; that is what offsets are for, and it is the only way to
