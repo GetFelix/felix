@@ -12,9 +12,15 @@
 //! base pull's staging log, and the copies a Raft copy rotation moved into
 //! `.kept/`, whose records a re-form start can bring back. It answers
 //! [`Named::Unsure`] whenever it cannot be sure: a file it cannot read, a
-//! segment header that does not decode (one being made has a torn header),
-//! or a shard whose segments were offloaded, since a copy in the object
-//! store names keys no local file does. A keyring is never pruned then.
+//! segment header that does not decode (a torn one, left by a crash or
+//! still being written), or a shard whose segments were offloaded, since a
+//! copy in the object store names keys no local file does. A keyring is
+//! never pruned then.
+//!
+//! A file too short to start with a magic, such as an empty spare segment or
+//! one just created, names no key. That is safe because a writer holds the
+//! keys it seals under until the bytes naming its key are written, and
+//! [`super::SegmentKeys`] never drops the newest key of keys still held.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};

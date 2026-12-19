@@ -76,8 +76,11 @@ impl StagedSnapshot {
         crc.update(&meta);
         // The file's first bytes: the seal header when sealed, then the
         // snapshot header and the metadata, sealed or not.
-        let mut sealer = match shared.keyring() {
-            Some(keys) => Some(Box::new(Sealer::new(&keys, &header)?)),
+        // Held until the file's first bytes, which name the key, are
+        // written: a held key is never pruned (see `SegmentKeys`).
+        let held = shared.keyring();
+        let mut sealer = match &held {
+            Some(keys) => Some(Box::new(Sealer::new(keys, &header)?)),
             None => None,
         };
         let mut start = Vec::with_capacity(SEAL_HEADER_LEN + HEADER_LEN + meta.len());
@@ -106,6 +109,7 @@ impl StagedSnapshot {
                     .truncate(true)
                     .open(dir.join(RECEIVE_NAME))?;
                 file.write_all(&start)?;
+                drop(held);
                 Ok::<_, io::Error>(file)
             })();
             if created.is_err() {

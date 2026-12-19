@@ -161,3 +161,94 @@ fn a_batch_is_never_split_across_segments() {
     // All three landed together in the new segment.
     assert_eq!(descriptors.last().expect("active").base_offset, 1);
 }
+
+/// **A background roll seals its new segment under a rotated key.** The
+/// async log rolls through `commit_roll`, so a rotation started only by the
+/// inline `roll` would never reach a shard whose spare is always ready.
+#[test]
+fn a_background_roll_starts_a_due_rotation_and_a_later_one_takes_the_key() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use felix_keys::{HybridPrivateKey, KeyId};
+
+    use crate::disk_log::segments::test_support::config;
+    use crate::encryption::{KeyringSource, RotationPolicy, TenantKeys};
+    use crate::log::LogConfig;
+    use crate::segment::{SegmentHeader, SegmentWriter};
+
+    struct OneKey(Arc<HybridPrivateKey>);
+    impl TenantKeys for OneKey {
+        fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+            (self.0.public_key().id() == id).then(|| Arc::clone(&self.0))
+        }
+    }
+    static NOW: AtomicU64 = AtomicU64::new(1_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    fn active_key_id(set: &SegmentSet) -> Option<u32> {
+        let bytes = std::fs::read(set.active().path()).expect("read");
+        SegmentHeader::decode(&bytes)
+            .expect("header")
+            .seal
+            .map(|seal| seal.key_id)
+    }
+
+    let tenant = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+    let source = KeyringSource::new("cluster", Arc::new(OneKey(tenant)))
+        .with_rotation(RotationPolicy {
+            max_age: std::time::Duration::from_secs(60),
+            max_bytes: u64::MAX,
+        })
+        .with_clock(now);
+    let keys_dir = tempdir().expect("dir");
+    let keys = source
+        .open(keys_dir.path(), "t")
+        .expect("open")
+        .expect("sealed");
+    let dir = tempdir().expect("dir");
+    let config = LogConfig {
+        keys: Some(keys.clone()),
+        ..config(4096)
+    };
+    let active =
+        SegmentWriter::create(dir.path(), 0, 0, 1, 0, config.index_spacing_bytes).expect("create");
+    let mut set = SegmentSet::new(
+        dir.path().to_path_buf(),
+        "t/ns/s/0".to_string(),
+        config,
+        Vec::new(),
+        active,
+        crate::disk_log::sealed::SealedFiles::new(16),
+    )
+    .expect("set");
+
+    let background_roll = |set: &mut SegmentSet, payload: &str| {
+        set.append(&[record(payload)]).expect("append");
+        let prepared = set.roll_plan().build().expect("prepare");
+        match set.commit_roll(prepared).expect("commit") {
+            RollOutcome::Installed(mut retired) => retired.seal().expect("seal"),
+            RollOutcome::Stale(_) => panic!("nothing moved the tail"),
+        };
+    };
+    background_roll(&mut set, "a");
+    assert_eq!(active_key_id(&set), Some(1));
+
+    NOW.store(1_000 + 61_000, Ordering::Relaxed);
+    background_roll(&mut set, "b");
+    assert_eq!(
+        active_key_id(&set),
+        Some(1),
+        "the roll does not wait for it"
+    );
+    keys.settle();
+    assert_eq!(keys.current().newest().0, 2, "the roll started a rotation");
+
+    background_roll(&mut set, "c");
+    assert_eq!(active_key_id(&set), Some(2));
+    assert_eq!(read_all(&set, 0), ["a", "b", "c"]);
+}
