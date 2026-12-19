@@ -661,6 +661,54 @@ fn a_prune_asked_for_during_a_rotation_is_not_lost() {
 }
 
 #[test]
+fn a_rotation_counts_the_plaintext_segments_again() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    for base in [0u64, 2] {
+        let header = crate::segment::format::SegmentHeader::new(base, 1).encode();
+        std::fs::write(dir.path().join(format!("{base:020}.log")), header).unwrap();
+    }
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    crate::encryption::plaintext::settle();
+    assert_eq!(crate::encryption::plaintext::count_of(dir.path()), Some(2));
+
+    std::fs::remove_file(dir.path().join(format!("{:020}.log", 0))).unwrap();
+    keys.rotate().unwrap();
+    crate::encryption::plaintext::settle();
+    assert_eq!(
+        crate::encryption::plaintext::count_of(dir.path()),
+        Some(1),
+        "a rotation prunes, and a prune counts again"
+    );
+}
+
+#[test]
+fn a_prune_that_fails_still_counts_the_plaintext_segments_again() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    for base in [0u64, 2] {
+        let header = crate::segment::format::SegmentHeader::new(base, 1).encode();
+        std::fs::write(dir.path().join(format!("{base:020}.log")), header).unwrap();
+    }
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    crate::encryption::plaintext::settle();
+    assert_eq!(crate::encryption::plaintext::count_of(dir.path()), Some(2));
+
+    std::fs::remove_file(dir.path().join(format!("{:020}.log", 0))).unwrap();
+    // The keyring gone from disk: the prune fails before its scan.
+    std::fs::remove_file(dir.path().join(crate::encryption::KEYRING_FILE)).unwrap();
+    assert!(keys.prune().is_err());
+    crate::encryption::plaintext::settle();
+    assert_eq!(crate::encryption::plaintext::count_of(dir.path()), Some(1));
+}
+
+#[test]
 fn requests_that_land_while_a_job_panics_are_dropped_not_left_pending() {
     static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
     fn now() -> u64 {

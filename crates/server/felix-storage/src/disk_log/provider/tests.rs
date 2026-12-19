@@ -1220,3 +1220,82 @@ async fn a_reencryption_refuses_offloaded_shards_and_stops_at_a_damaged_segment(
         "left as it was"
     );
 }
+
+/// Segment files under `dir` written in the clear (format 9).
+fn plaintext_segment_files(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .expect("dir")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .filter(|path| {
+            let bytes = std::fs::read(path).expect("read");
+            u16::from_be_bytes([bytes[4], bytes[5]]) != 10
+        })
+        .count() as u64
+}
+
+#[tokio::test]
+async fn the_plaintext_gauge_counts_a_sealing_shards_old_segments_until_they_go() {
+    let dir = tempdir().expect("dir");
+    let plain = LogConfig {
+        segment_size_bytes: 4096,
+        ..config()
+    };
+    let provider = DiskLogProvider::new(dir.path(), plain).expect("provider");
+    let log = provider.open_shard(&shard("orders")).expect("open");
+    for n in 0..20 {
+        log.append(&[record(&format!("before-{n:03}-{}", "b".repeat(300)))])
+            .await
+            .expect("append");
+    }
+    let shard_dir = log.dir().to_path_buf();
+    drop(log);
+    provider.shutdown().await.expect("shutdown");
+    let before = plaintext_segment_files(&shard_dir);
+    assert!(before > 1, "several segments in the clear");
+
+    let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
+    let sealing = LogConfig {
+        segment_size_bytes: 4096,
+        retention_bytes: Some(8192),
+        keyrings: Some(crate::encryption::Keyrings::new(
+            crate::encryption::KeyringSource::new("cluster", Arc::new(OneTenant(key)) as _),
+        )),
+        ..config()
+    };
+    let provider = DiskLogProvider::new(dir.path(), sealing).expect("provider");
+    let log = provider.open_shard(&shard("orders")).expect("reopen");
+    crate::encryption::plaintext::settle();
+    assert_eq!(
+        crate::encryption::plaintext::count_of(&shard_dir),
+        Some(plaintext_segment_files(&shard_dir)),
+        "counted as the shard opened"
+    );
+
+    for n in 0..20 {
+        log.append(&[record(&format!("after-{n:03}-{}", "a".repeat(300)))])
+            .await
+            .expect("append");
+    }
+    let outcome = log.enforce_retention_now().await.expect("retention");
+    assert!(outcome.segments_deleted > 0, "retention removed segments");
+    crate::encryption::plaintext::settle();
+    let left = plaintext_segment_files(&shard_dir);
+    assert!(
+        left < before,
+        "retention removed old segments: {left} of {before}"
+    );
+    assert_eq!(
+        crate::encryption::plaintext::count_of(&shard_dir),
+        Some(left)
+    );
+
+    drop(log);
+    provider.shutdown().await.expect("shutdown");
+    drop(provider);
+    assert_eq!(
+        crate::encryption::plaintext::count_of(&shard_dir),
+        None,
+        "a closed shard leaves the count"
+    );
+}

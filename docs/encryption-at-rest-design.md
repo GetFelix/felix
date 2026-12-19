@@ -417,8 +417,9 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   the broker once, stop it, and run the tool again.
 - **Turning encryption on** for a node that already has data writes new
   segments encrypted and leaves the old ones as they are, readable, until
-  retention or `reencrypt` removes them. A gauge counts plaintext segments
-  so the operator can see when none are left.
+  retention removes them. `felix_storage_plaintext_segments` counts them,
+  over the shards open with a keyring, so the operator can see when none
+  are left (`encryption/plaintext.rs`).
 - **Erasing a tenant** destroys its tenant key: the metadata command removes
   the wrapped private half and every node drops its copy. Copies of the
   wrapped private half in old metadata log entries, snapshots and backups
@@ -537,8 +538,9 @@ already plaintext in memory). Against the release gate in
 - Each frame or record grows by its 16-byte tag. At 1 KiB that is 1.6% more
   bytes written.
 
-`felix-log-tool bench` gains an `--encrypt` switch, so the record log's
-cost can be measured with the rest of the storage budgets.
+`felix-log-tool bench --encrypt` seals the record log under a keyring made
+for the run, so the record log's cost can be measured with the rest of the
+storage budgets. Its JSON line says `"encrypted": true`.
 
 ## Decisions
 

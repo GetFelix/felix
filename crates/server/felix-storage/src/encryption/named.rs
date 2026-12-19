@@ -46,46 +46,101 @@ pub enum Named {
 
 /// The keys named under the shard directory `dir` and its kept copies.
 pub fn named_keys(dir: &Path) -> io::Result<Named> {
+    Ok(scan(dir)?.named)
+}
+
+/// What one pass over a shard found.
+pub(crate) struct Scan {
+    /// The keys its files name.
+    pub(crate) named: Named,
+    /// Its segments in the clear, as [`plaintext_segments`] counts them.
+    pub(crate) plaintext: u64,
+}
+
+/// The keys named under the shard directory `dir` and its kept copies, and
+/// the plaintext segments under `dir`, in one pass, so a prune does not walk
+/// the shard twice. An unsure file stops nothing: the count still needs the
+/// rest.
+pub(crate) fn scan(dir: &Path) -> io::Result<Scan> {
     let mut keys = BTreeSet::new();
-    let mut dirs = vec![dir.to_path_buf()];
+    let mut unsure = None;
+    let mut plaintext = 0;
+    // Kept copies are not counted as plaintext.
+    let mut dirs = vec![(dir.to_path_buf(), false)];
     #[cfg(feature = "raft")]
     for kept in crate::raft_copy::kept_copies(dir)? {
-        dirs.push(kept.path);
+        dirs.push((kept.path, true));
     }
-    while let Some(next) = dirs.pop() {
+    while let Some((next, kept)) = dirs.pop() {
         for entry in crate::fs::read_dir(&next)? {
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                dirs.push(path);
+                dirs.push((path, kept));
                 continue;
             }
             if !kind.is_file() {
                 continue;
             }
             if entry.file_name() == crate::disk_log::offload::manifest::FILE_NAME {
-                return Ok(Named::Unsure(format!(
-                    "{}: offloaded segments may name keys no local file does",
-                    path.display()
-                )));
+                unsure.get_or_insert_with(|| {
+                    format!(
+                        "{}: offloaded segments may name keys no local file does",
+                        path.display()
+                    )
+                });
+                continue;
             }
             match key_of(&path)? {
                 Key::None => {}
+                Key::Plain => plaintext += u64::from(!kept),
                 Key::Names(id) => {
                     keys.insert(id);
                 }
                 Key::Unsure(why) => {
-                    return Ok(Named::Unsure(format!("{}: {why}", path.display())));
+                    unsure.get_or_insert_with(|| format!("{}: {why}", path.display()));
                 }
             }
         }
     }
-    Ok(Named::Exactly(keys))
+    Ok(Scan {
+        named: unsure.map_or(Named::Exactly(keys), Named::Unsure),
+        plaintext,
+    })
+}
+
+/// How many segments under the shard directory `dir` are in the clear: a
+/// shard that gained a keyring keeps its older segments as they were until
+/// retention or a re-encryption removes them. Kept copies are not counted.
+/// A file that cannot be read, or whose header does not decode, counts as
+/// neither.
+pub(crate) fn plaintext_segments(dir: &Path) -> io::Result<u64> {
+    let mut count = 0;
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        let entries = match crate::fs::read_dir(&next) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() && matches!(key_of(&entry.path())?, Key::Plain) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 enum Key {
     None,
+    /// A segment in the clear.
+    Plain,
     Names(DataKeyId),
     Unsure(&'static str),
 }
@@ -109,12 +164,12 @@ fn classify(prefix: &[u8]) -> Key {
         if let Ok(header) = FrameSegmentHeader::decode(prefix) {
             return header
                 .seal
-                .map_or(Key::None, |seal| Key::Names(seal.key_id));
+                .map_or(Key::Plain, |seal| Key::Names(seal.key_id));
         }
         if let Ok(header) = SegmentHeader::decode(prefix) {
             return header
                 .seal
-                .map_or(Key::None, |seal| Key::Names(seal.key_id));
+                .map_or(Key::Plain, |seal| Key::Names(seal.key_id));
         }
         return Key::Unsure("a segment header that does not decode");
     }

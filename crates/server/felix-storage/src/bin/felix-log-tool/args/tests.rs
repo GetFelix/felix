@@ -166,6 +166,17 @@ fn verify_and_bench_parse_their_own_options() {
     assert_eq!(bench.records, 1000);
     assert_eq!(bench.concurrency, 8);
     assert_eq!(bench.label, "on_commit-c8");
+    assert!(!bench.encrypt, "off unless asked");
+}
+
+#[test]
+fn bench_takes_encrypt() {
+    let Command::Bench(bench) =
+        parse(args(&["bench", "--dir", "/tmp/a", "--encrypt"])).expect("parse")
+    else {
+        panic!("expected bench");
+    };
+    assert!(bench.encrypt);
 }
 
 #[test]

@@ -68,6 +68,14 @@ struct Shared {
     rotator: Option<Rotator>,
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(rotator) = &self.rotator {
+            super::plaintext::closed(&rotator.dir);
+        }
+    }
+}
+
 /// What a rotation needs to add a key and store it.
 struct Rotator {
     dir: PathBuf,
@@ -149,6 +157,7 @@ impl SegmentKeys {
         policy: RotationPolicy,
         now_ms: fn() -> u64,
     ) -> Self {
+        super::plaintext::opened(&dir);
         Self::with(
             keys,
             stored.newest_created_ms(),
@@ -359,7 +368,7 @@ impl SegmentKeys {
         if !self.rotation_due() {
             return Ok(None);
         }
-        self.update_locked(rotator, add_key).map(Some)
+        counted(rotator, self.update_locked(rotator, add_key)).map(Some)
     }
 
     /// Add a fresh data key and make it the newest, now, dropping first the
@@ -372,7 +381,7 @@ impl SegmentKeys {
             return Err(KeyringError::NotRotating);
         };
         let _one = rotator.lock.lock();
-        self.update_locked(rotator, add_key)
+        counted(rotator, self.update_locked(rotator, add_key))
     }
 
     /// The tenant these keys belong to, for keys that rotate.
@@ -418,9 +427,12 @@ impl SegmentKeys {
             return Err(KeyringError::NotRotating);
         };
         let _one = rotator.lock.lock();
-        self.update_locked(rotator, |rotator, stored, open, in_use| {
-            Ok((prune_unnamed(rotator, stored, open, in_use)?, None))
-        })
+        counted(
+            rotator,
+            self.update_locked(rotator, |rotator, stored, open, in_use| {
+                Ok((prune_unnamed(rotator, stored, open, in_use)?, None))
+            }),
+        )
     }
 
     /// Change the keyring, with the rotation lock held: read it again from
@@ -549,6 +561,16 @@ impl SegmentKeys {
     }
 }
 
+/// `pruned`, the outcome of a change that prunes. One that failed may not
+/// have reached the scan that updates the plaintext gauge, so the shard is
+/// measured again apart.
+fn counted<T>(rotator: &Rotator, pruned: Result<T, KeyringError>) -> Result<T, KeyringError> {
+    if pruned.is_err() {
+        super::plaintext::measure_later(&rotator.dir);
+    }
+    pruned
+}
+
 /// The change a rotation makes: a fresh key, made the newest, after the
 /// keys no file names are dropped.
 fn add_key(
@@ -572,7 +594,12 @@ fn prune_unnamed(
     open: &mut OpenKeyring,
     in_use: &BTreeSet<DataKeyId>,
 ) -> Result<usize, KeyringError> {
-    let named = match super::named::named_keys(&rotator.dir)? {
+    let generation = super::plaintext::generation();
+    let scan = super::named::scan(&rotator.dir)?;
+    // Every prune follows segments that may have gone (a rotation, a
+    // retention pass, a purge), so the gauge takes the count this scan made.
+    super::plaintext::measured(&rotator.dir, generation, scan.plaintext);
+    let named = match scan.named {
         super::named::Named::Exactly(named) => named,
         super::named::Named::Unsure(why) => {
             tracing::debug!(dir = %rotator.dir.display(), %why, "kept every data key");

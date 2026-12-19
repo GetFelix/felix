@@ -17,6 +17,7 @@
 mod body_key;
 mod keyring;
 mod named;
+pub(crate) mod plaintext;
 mod reencrypt;
 mod segment_keys;
 mod source;
