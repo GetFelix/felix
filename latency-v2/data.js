@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797632648392,
+  "lastUpdate": 1797644467802,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111408,6 +111408,72 @@ window.BENCHMARK_DATA = {
             "range": "62.03",
             "unit": "us",
             "extra": "trials: 5\nmedian: 339.00\nmean: 311.80\nstdev: 62.03\ncv: 19.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a2f08f0698badec885a8540c2c9a8cd0f8722ad9",
+          "message": "client: a shard read moves off a broker in use that no longer answers (#3959)\n\n* client: a shard read moves off a broker in use that no longer answers\n\nfollow_shard starts from the client in use and, on a failure, only forgot a\ncached route or followed a redirect. A read whose client in use pointed at a\ndead broker therefore dialled that broker again on every retry until the\nreconnect policy gave up, and the next call did the same: publishes and cache\nrequests replace the connection, but nothing on the shard read path did. A\ncluster client lost its reads for good once its first seed went down.\n\nA read (read, subscribe_range, offset_for_time and the consumer-group reads)\nnow replaces the client in use once when that broker does not answer, and asks\nthe new one. Writes through follow_shard (commit, group acks) are not sent\nagain, since they may have landed.\n\nThis is what failed the felixd nightly scale run whenever broker-1, its first\nseed, was the broker killed for the failover phase (GetFelix/felixd#371).\n\n* client: name the group reads that move, drop the redundant guard, test commit stays put\n\nSpec-Unaffected: client only\n\n* client: pin the broker in use before the commit test shuts it down\n\nSpec-Unaffected: client only",
+          "timestamp": "2026-12-19T01:31:30Z",
+          "tree_id": "0c8fad4f6362a3581094441443ff25ab4d3c0b99",
+          "url": "https://github.com/GetFelix/felix/commit/a2f08f0698badec885a8540c2c9a8cd0f8722ad9"
+        },
+        "date": 1797644444773,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 145,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 145.00\nmean: 145.20\nstdev: 0.45\ncv: 0.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 199,
+            "range": "2.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 199.00\nmean: 200.00\nstdev: 2.00\ncv: 1.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 281,
+            "range": "202.03",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 281.00\nmean: 414.00\nstdev: 202.03\ncv: 48.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 186,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 186.00\nmean: 185.80\nstdev: 0.45\ncv: 0.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 376,
+            "range": "15.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 376.00\nmean: 378.60\nstdev: 15.55\ncv: 4.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 528,
+            "range": "198.75",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 528.00\nmean: 621.40\nstdev: 198.75\ncv: 31.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
