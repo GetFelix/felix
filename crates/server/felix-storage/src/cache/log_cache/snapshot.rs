@@ -59,7 +59,9 @@ impl CacheShard {
         felix_common::blocking::spawn(move || {
             index_snapshot::write_temporary(
                 &dir,
-                keys.as_ref().map(|k| &*k.0),
+                keys.as_ref()
+                    .map(crate::encryption::SegmentKeys::current)
+                    .as_deref(),
                 &header,
                 &mut entries,
             )
@@ -99,7 +101,14 @@ impl CacheShard {
         let dir = self.dir.clone();
         let keys = state.log.config().keys.clone();
         let loaded = felix_common::blocking::spawn(move || {
-            load(&dir, keys.as_ref().map(|k| &*k.0), base, stop)
+            load(
+                &dir,
+                keys.as_ref()
+                    .map(crate::encryption::SegmentKeys::current)
+                    .as_deref(),
+                base,
+                stop,
+            )
         })
         .await
         .unwrap_or_else(|err| Err(Rejected(format!("the load failed: {err}"))));

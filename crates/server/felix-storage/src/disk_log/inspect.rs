@@ -387,7 +387,7 @@ fn inspect_segment(
 ) -> Result<SegmentReport> {
     let path = dir.join(segment_file_name(id));
     let size_bytes = crate::fs::metadata(&path)?.len();
-    let header = read_segment_header(&path, id, label, config.keyring());
+    let header = read_segment_header(&path, id, label, config.keyring().as_deref());
     let mut report = SegmentReport {
         id,
         size_bytes,
@@ -427,7 +427,7 @@ fn inspect_segment(
         config.index_spacing_bytes,
         ScanStart::Full,
         strict,
-        config.keyring(),
+        config.keyring().as_deref(),
     ) {
         Ok(outcome) => {
             report.records = Some(outcome.record_count);

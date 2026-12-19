@@ -219,7 +219,7 @@ pub(super) fn rebuild(
     let base = segments.base_offset();
     let tail = segments.tail_offset();
     let active_base = segments.active().base_offset();
-    let saved = load(dir, segments.keyring()).filter(|(as_of, entries)| {
+    let saved = load(dir, segments.keyring().as_deref()).filter(|(as_of, entries)| {
         *as_of <= tail
             && entries.iter().all(|entry| entry.offset < *as_of)
             && verified(segments, entries, base)

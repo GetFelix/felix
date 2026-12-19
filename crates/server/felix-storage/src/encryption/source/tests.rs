@@ -61,11 +61,11 @@ fn source(held: &Arc<Held>) -> KeyringSource {
 }
 
 fn same(a: &SegmentKeys, b: &SegmentKeys) -> bool {
-    a.0.id() == b.0.id()
-        && a.0.key_ids().eq(b.0.key_ids())
-        && a.0
-            .key_ids()
-            .all(|id| a.0.get(id).unwrap().expose() == b.0.get(id).unwrap().expose())
+    let (a, b) = (a.current(), b.current());
+    a.id() == b.id()
+        && a.key_ids().eq(b.key_ids())
+        && a.key_ids()
+            .all(|id| a.get(id).unwrap().expose() == b.get(id).unwrap().expose())
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn a_shard_of_an_encrypted_tenant_gets_a_stored_keyring_that_reopens() {
     let stored = Keyring::load(&dir)
         .unwrap()
         .expect("stored before open returns");
-    assert_eq!(stored.id(), made.0.id());
+    assert_eq!(stored.id(), made.id());
     assert_eq!(stored.tenant_key(), tenant_key.public_key().id());
 
     let reopened = source.open(&dir, "t1").unwrap().expect("a keyring");

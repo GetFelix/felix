@@ -12,6 +12,8 @@
 //! at one position; the segment writer keeps that rule.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::hkdf::{HKDF_SHA384, KeyType, Salt};
@@ -68,6 +70,8 @@ impl fmt::Debug for SegmentSalt {
 /// The key one segment file's bodies are sealed under.
 pub struct SegmentKey {
     key: LessSafeKey,
+    /// The keyring's count of bytes sealed, for its rotation schedule.
+    sealed: Arc<AtomicU64>,
 }
 
 impl SegmentKey {
@@ -90,12 +94,14 @@ impl SegmentKey {
         ];
         Some(Self {
             key: expand(data_key, salt.as_bytes(), &info),
+            sealed: keyring.sealed_counter(),
         })
     }
 
     /// Seal `body` in place, as the bytes at `position` described by
     /// `header`. Appends the tag.
     pub fn seal(&self, position: u64, header: &[u8], body: &mut Vec<u8>) {
+        self.count(body.len());
         self.key
             .seal_in_place_append_tag(position_nonce(position), Aad::from(header), body)
             .expect("AES-GCM seals any body a segment holds");
@@ -104,6 +110,7 @@ impl SegmentKey {
     /// [`Self::seal`] of a body already in place, for a caller that has
     /// room after it: encrypts `body` and returns the tag to put after it.
     pub fn seal_in_place(&self, position: u64, header: &[u8], body: &mut [u8]) -> [u8; TAG_LEN] {
+        self.count(body.len());
         let tag = self
             .key
             .seal_in_place_separate_tag(position_nonce(position), Aad::from(header), body)
@@ -111,6 +118,11 @@ impl SegmentKey {
         let mut out = [0u8; TAG_LEN];
         out.copy_from_slice(tag.as_ref());
         out
+    }
+
+    fn count(&self, len: usize) {
+        self.sealed
+            .fetch_add(u64::try_from(len).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     /// Open a body sealed at `position` under `header`, in place. Returns the

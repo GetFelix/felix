@@ -69,11 +69,11 @@ pub async fn restore_copy(
     // refused copy is left as it was found. Only offsets are compared here,
     // since after the offset-rule marker an index can be past the offset
     // its entry starts at. `cut_to` checks again against the exact index.
-    if let Some(why) = ends_past_the_point(dir, config.keyring(), point, ends)? {
+    if let Some(why) = ends_past_the_point(dir, config.keyring().as_deref(), point, ends)? {
         return Err(refuse(why));
     }
     let log = FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)?;
-    let cut = cut_to(&log, dir, config.keyring(), point, term, refuse).await;
+    let cut = cut_to(&log, dir, config.keyring().as_deref(), point, term, refuse).await;
     log.close().await?;
     cut
 }

@@ -148,7 +148,8 @@ pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
     retrying(dir, || {
         let label = label_of(dir);
         let (_, actions) = plan(dir, &label, config)?;
-        let segments = list_segments(dir, &label, &actions, config.keyring())?;
+        let keyring = config.keyring();
+        let segments = list_segments(dir, &label, &actions, keyring.as_deref())?;
         let mut walk = Walk::new(
             dir,
             &actions,
@@ -156,7 +157,7 @@ pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
             false,
             0,
             u64::MAX,
-            config.keyring(),
+            keyring.as_deref(),
         );
         for segment in &segments {
             walk.segment(segment)?;
@@ -189,7 +190,7 @@ fn read_once(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Result<Rec
         MAX_AROUND
     });
     let (startup, actions) = plan(dir, &label, config)?;
-    let segments = list_segments(dir, &label, &actions, config.keyring())?;
+    let segments = list_segments(dir, &label, &actions, config.keyring().as_deref())?;
     let seek = |segment: SegmentId| Seek {
         segment,
         position: SEGMENT_HEADER_LEN,
@@ -234,6 +235,7 @@ fn read_once(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Result<Rec
             .unwrap_or(0)
     };
 
+    let keyring = config.keyring();
     let mut walk = Walk::new(
         dir,
         &actions,
@@ -241,7 +243,7 @@ fn read_once(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Result<Rec
         true,
         lo,
         hi,
-        config.keyring(),
+        keyring.as_deref(),
     );
     walk.payload = query.payload;
     for segment in &segments[first..] {

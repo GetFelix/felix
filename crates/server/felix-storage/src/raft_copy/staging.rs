@@ -48,7 +48,7 @@ impl StagingStore for FrameStore {
     }
 
     fn sealed_under(config: &FrameStoreConfig) -> Option<crate::encryption::KeyringId> {
-        config.frames.keys.as_ref().map(|keys| keys.0.id())
+        config.frames.keys.as_ref().map(|keys| keys.id())
     }
 
     fn close_staging(&self) -> impl Future<Output = crate::Result<()>> + Send {

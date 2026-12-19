@@ -855,14 +855,14 @@ pub(super) fn rebuild(
     let base = segments.base_offset();
     let tail = segments.tail_offset();
     let keys = segments.keyring();
-    let (mut state, from) = match load(dir, keys)? {
+    let (mut state, from) = match load(dir, keys.as_deref())? {
         Some((state, as_of)) if base <= as_of && as_of <= tail => (state, as_of),
         _ => (ProducerState::default(), base),
     };
     state.raft = raft;
     // Not in the records and maybe not in the snapshot: see
     // `store_forgotten`.
-    let saved = load_forgotten(dir, keys)?;
+    let saved = load_forgotten(dir, keys.as_deref())?;
     state.restore(saved.clone());
     state.prune(base);
 

@@ -24,6 +24,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use felix_keys::{HybridPrivateKey, HybridPublicKey, KeyError, KeyId, SecretKey, WrappedKey};
 
@@ -110,6 +112,12 @@ pub enum KeyringError {
     /// The shard has no keyring and the node cannot tell whether the tenant
     /// encrypts, so opening would risk writing plaintext.
     UnknownTenantKey(String),
+    /// A rotation was asked of keys that do not rotate: a copy's, or a
+    /// test's.
+    NotRotating,
+    /// The shard's keyring file is gone, is another keyring, or lacks a key
+    /// these keys hold, so a rotation would lose a key. Nothing was written.
+    Replaced,
     Io(io::Error),
 }
 
@@ -136,6 +144,11 @@ impl fmt::Display for KeyringError {
             KeyringError::UnknownTenantKey(tenant) => write!(
                 f,
                 "tenant {tenant} has no keyring here and the node does not know whether it encrypts"
+            ),
+            KeyringError::NotRotating => write!(f, "these keys do not rotate"),
+            KeyringError::Replaced => write!(
+                f,
+                "the keyring on disk is not the one open here, so it was not rotated"
             ),
             KeyringError::Io(err) => write!(f, "keyring: {err}"),
         }
@@ -181,9 +194,16 @@ pub struct Keyring {
 }
 
 /// A keyring's data keys unwrapped, held in memory while the shard is open.
+///
+/// A clone shares the keys, so a rotation can publish a new one with a key
+/// added while segments opened under the old one keep reading.
+#[derive(Clone)]
 pub struct OpenKeyring {
     id: KeyringId,
-    keys: BTreeMap<DataKeyId, SecretKey>,
+    keys: BTreeMap<DataKeyId, Arc<SecretKey>>,
+    /// Bytes sealed under these keys, for the rotation schedule. Shared by
+    /// clones and by every segment key derived from them.
+    sealed: Arc<AtomicU64>,
 }
 
 impl OpenKeyring {
@@ -197,17 +217,27 @@ impl OpenKeyring {
             .keys
             .last_key_value()
             .expect("an open keyring always holds a key");
-        (*id, key)
+        (*id, &**key)
     }
 
     /// The key a segment header or sealed file names.
     pub fn get(&self, id: DataKeyId) -> Option<&SecretKey> {
-        self.keys.get(&id)
+        self.keys.get(&id).map(|key| &**key)
     }
 
     /// The ids it holds, oldest first.
     pub fn key_ids(&self) -> impl Iterator<Item = DataKeyId> + '_ {
         self.keys.keys().copied()
+    }
+
+    /// The counter of bytes sealed under these keys.
+    pub(crate) fn sealed_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.sealed)
+    }
+
+    /// Count bytes sealed under these keys on `counter` from now on.
+    pub(crate) fn share_sealed_counter(&mut self, counter: &Arc<AtomicU64>) {
+        self.sealed = Arc::clone(counter);
     }
 }
 
@@ -240,6 +270,7 @@ impl Keyring {
         let mut open = OpenKeyring {
             id,
             keys: BTreeMap::new(),
+            sealed: Arc::default(),
         };
         keyring.add_key(&mut open, scope, tenant, now_ms)?;
         Ok((keyring, open))
@@ -285,7 +316,7 @@ impl Keyring {
             created_ms: now_ms,
             wrapped: wrapped.encode(),
         });
-        open.keys.insert(id, key);
+        open.keys.insert(id, Arc::new(key));
         Ok(id)
     }
 
@@ -346,9 +377,13 @@ impl Keyring {
         for entry in &self.entries {
             let wrapped = WrappedKey::decode(&entry.wrapped)?;
             let key = tenant.unwrap(&wrapped, &context(scope, self.id, entry.id))?;
-            keys.insert(entry.id, key);
+            keys.insert(entry.id, Arc::new(key));
         }
-        Ok(OpenKeyring { id: self.id, keys })
+        Ok(OpenKeyring {
+            id: self.id,
+            keys,
+            sealed: Arc::default(),
+        })
     }
 
     fn check_tenant(&self, given: KeyId) -> Result<(), KeyringError> {

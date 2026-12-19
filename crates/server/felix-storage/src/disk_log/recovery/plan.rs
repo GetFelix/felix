@@ -257,7 +257,7 @@ impl<'a> View<'a> {
             self.config.index_spacing_bytes,
             start,
             repair,
-            self.config.keyring(),
+            self.config.keyring().as_deref(),
         )
     }
 
@@ -327,7 +327,7 @@ impl<'a> View<'a> {
                 &self.path(following),
                 following,
                 self.label,
-                self.config.keyring(),
+                self.config.keyring().as_deref(),
             );
             match (previous_end, following) {
                 (Ok(end), Ok(header)) if header.may_follow(end) => {}
@@ -520,7 +520,7 @@ impl<'a> View<'a> {
             &self.path(active_id),
             active_id,
             self.label,
-            self.config.keyring(),
+            self.config.keyring().as_deref(),
         )
         .is_ok_and(|header| header.base_offset == retired.next_offset);
         if !continues {
@@ -649,7 +649,12 @@ impl<'a> View<'a> {
         // The header alone establishes the base offset every other check is
         // relative to, and proves the file is ours before anything else is
         // trusted.
-        let header = read_segment_header(&self.path(id), id, self.label, self.config.keyring())?;
+        let header = read_segment_header(
+            &self.path(id),
+            id,
+            self.label,
+            self.config.keyring().as_deref(),
+        )?;
         let base_offset = header.base_offset;
 
         let last = self.index_last(id, base_offset);

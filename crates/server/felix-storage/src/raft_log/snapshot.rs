@@ -168,8 +168,8 @@ struct Shared {
 }
 
 impl Shared {
-    fn keyring(&self) -> Option<&OpenKeyring> {
-        self.keys.as_ref().map(|keys| &*keys.0)
+    fn keyring(&self) -> Option<std::sync::Arc<OpenKeyring>> {
+        self.keys.as_ref().map(SegmentKeys::current)
     }
 
     /// What `covered` holds for a stored snapshot of `last` whose data
@@ -220,7 +220,12 @@ impl SnapshotStore {
         keys: Option<SegmentKeys>,
     ) -> io::Result<Self> {
         let dir = dir.into();
-        let snapshot = read(&dir, keys.as_ref().map(|keys| &*keys.0))?;
+        let snapshot = read(
+            &dir,
+            keys.as_ref()
+                .map(crate::encryption::SegmentKeys::current)
+                .as_deref(),
+        )?;
         let covered = snapshot.as_ref().and_then(|snapshot| {
             let end = ends.and_then(|ends| ends(prefix(&snapshot.data)));
             snapshot.last.map(|last| (last, end))
@@ -367,7 +372,7 @@ impl SnapshotStore {
         let shared = Arc::clone(&self.shared);
         felix_common::blocking::spawn(move || {
             let _stored = shared.stored.lock();
-            read(&shared.dir, shared.keyring())
+            read(&shared.dir, shared.keyring().as_deref())
         })
         .await
         .map_err(io::Error::other)?
@@ -389,7 +394,7 @@ impl SnapshotStore {
             if stored.is_some_and(|stored| index(stored) > index(snapshot.last)) {
                 return Ok(false);
             }
-            store_in(&shared.dir, shared.keyring(), &snapshot)?;
+            store_in(&shared.dir, shared.keyring().as_deref(), &snapshot)?;
             *stored = Some(snapshot.last);
             *shared.covered.lock() = shared.covering(snapshot.last, &snapshot.data);
             Ok(true)

@@ -7,15 +7,18 @@
 //! with each private half unwrapped by the root key's custody; tests answer
 //! from memory.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use felix_keys::{HybridPrivateKey, KeyId};
+use parking_lot::Mutex;
 
-use super::SegmentKeys;
 use super::keyring::{Keyring, KeyringError};
+use super::segment_keys::WeakSegmentKeys;
+use super::{RotationPolicy, SegmentKeys};
 
 /// What a node knows about whether a tenant's data is encrypted.
 #[derive(Clone)]
@@ -88,10 +91,17 @@ pub fn refused_keyring(err: &io::Error) -> Option<&KeyringError> {
 }
 
 /// Opens or makes the keyring of each shard a provider opens.
+///
+/// Each shard directory has one open handle at a time: a second open of a
+/// directory whose keyring is already open, unchanged on disk, answers the
+/// same [`SegmentKeys`], so a rotation one log makes is seen by every log of
+/// the shard.
 pub struct KeyringSource {
     cluster: String,
     tenants: Arc<dyn TenantKeys>,
     now_ms: fn() -> u64,
+    rotation: RotationPolicy,
+    open: Arc<Mutex<HashMap<PathBuf, WeakSegmentKeys>>>,
 }
 
 impl KeyringSource {
@@ -102,7 +112,72 @@ impl KeyringSource {
             cluster: cluster.into(),
             tenants,
             now_ms: unix_ms,
+            rotation: RotationPolicy::default(),
+            open: Arc::default(),
         }
+    }
+
+    /// This source with each shard's newest data key rotating under
+    /// `policy` instead of the default.
+    #[must_use]
+    pub fn with_rotation(mut self, policy: RotationPolicy) -> Self {
+        self.rotation = policy;
+        self
+    }
+
+    /// This source reading the time from `now_ms`, for a test.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, now_ms: fn() -> u64) -> Self {
+        self.now_ms = now_ms;
+        self
+    }
+
+    /// The keys of every shard open now, with its directory.
+    pub fn open_shards(&self) -> Vec<(PathBuf, SegmentKeys)> {
+        let mut open = self.open.lock();
+        open.retain(|_, keys| keys.upgrade().is_some());
+        open.iter()
+            .filter_map(|(dir, keys)| Some((dir.clone(), keys.upgrade()?)))
+            .collect()
+    }
+
+    /// The open handle for `dir` when it is still `stored`: the same keyring
+    /// holding the same keys.
+    fn already_open(&self, dir: &Path, stored: &Keyring) -> Option<SegmentKeys> {
+        let keys = self.open.lock().get(dir)?.upgrade()?;
+        let current = keys.current();
+        (keys.id() == stored.id() && current.key_ids().eq(stored.key_ids())).then_some(keys)
+    }
+
+    fn keep_open(&self, dir: &Path, keys: &SegmentKeys) {
+        let mut open = self.open.lock();
+        open.insert(dir.to_path_buf(), keys.downgrade());
+        // Closed shards leave entries behind; clearing them at each doubling
+        // keeps the map near the number open at a constant cost per open.
+        if open.len() >= 64 && open.len().is_power_of_two() {
+            open.retain(|_, keys| keys.upgrade().is_some());
+        }
+    }
+
+    fn rotating(
+        &self,
+        open: super::OpenKeyring,
+        stored: &Keyring,
+        dir: &Path,
+        scope: Vec<u8>,
+        key: Arc<HybridPrivateKey>,
+    ) -> SegmentKeys {
+        let keys = SegmentKeys::rotating(
+            open,
+            stored,
+            dir.to_path_buf(),
+            scope,
+            key,
+            self.rotation,
+            self.now_ms,
+        );
+        self.keep_open(dir, &keys);
+        keys
     }
 
     /// The keyring of the shard in `dir`, which belongs to `tenant`.
@@ -132,13 +207,16 @@ impl KeyringSource {
     ) -> Result<Option<SegmentKeys>, KeyringError> {
         let scope = scope(&self.cluster, tenant);
         if let Some(keyring) = Keyring::load(dir)? {
+            if let Some(keys) = self.already_open(dir, &keyring) {
+                return Ok(Some(keys));
+            }
             let wrapped_to = keyring.tenant_key();
             let key = self
                 .tenants
                 .by_id(tenant, wrapped_to)
                 .ok_or(KeyringError::MissingTenantKey(wrapped_to))?;
             let open = keyring.open(&scope, &key)?;
-            return Ok(Some(SegmentKeys::new(open)));
+            return Ok(Some(self.rotating(open, &keyring, dir, scope, key)));
         }
         let key = match status() {
             TenantStatus::Encrypts(key) => key,
@@ -152,7 +230,7 @@ impl KeyringSource {
         // keyring in it.
         crate::io::create_dir_all_durable(dir)?;
         keyring.store(dir)?;
-        Ok(Some(SegmentKeys::new(open)))
+        Ok(Some(self.rotating(open, &keyring, dir, scope, key)))
     }
 
     /// A source that answers `tenant`'s status as it is now for as long as it
@@ -167,6 +245,8 @@ impl KeyringSource {
                 status: self.tenants.status(tenant),
             }),
             now_ms: self.now_ms,
+            rotation: self.rotation,
+            open: Arc::clone(&self.open),
         }
     }
 
