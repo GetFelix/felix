@@ -72,8 +72,14 @@ struct Shared {
 struct Rotator {
     dir: PathBuf,
     scope: Vec<u8>,
+    /// The tenant the shard belongs to.
+    tenant_name: String,
     /// The tenant key the keyring is wrapped to.
-    tenant: Arc<HybridPrivateKey>,
+    tenant: RwLock<Arc<HybridPrivateKey>>,
+    /// The key a rewrap moved the keyring off, until a store is known to
+    /// have landed. A store can fail after its rename, so the file may name
+    /// either one.
+    previous: Mutex<Option<Arc<HybridPrivateKey>>>,
     policy: RotationPolicy,
     now_ms: fn() -> u64,
     /// One rotation at a time. The open registry also takes it, to compare
@@ -98,6 +104,18 @@ struct Rotator {
 }
 
 impl Rotator {
+    /// The tenant key `stored` is wrapped to, of the ones held here, made
+    /// the one [`SegmentKeys::wrapped_to`] answers.
+    fn wrapping(&self, stored: &Keyring) -> Option<Arc<HybridPrivateKey>> {
+        let named = stored.tenant_key();
+        let tenant = Arc::clone(&self.tenant.read());
+        if tenant.public_key().id() == named {
+            return Some(tenant);
+        }
+        let previous = self.previous.lock().clone()?;
+        (previous.public_key().id() == named).then_some(previous)
+    }
+
     /// Drop the requests no job will serve, when a job could not start or
     /// panicked. A new segment asks again while a rotation is due, and the
     /// next purge or rotation prunes; left set, they would make a later
@@ -118,13 +136,15 @@ impl SegmentKeys {
         Self::with(keys, 0, None)
     }
 
-    /// Keys for the shard in `dir`, opened from `stored` with `tenant`, whose
-    /// newest key rotates under `policy`.
+    /// Keys for the shard of `tenant_name` in `dir`, opened from `stored`
+    /// with `tenant`, whose newest key rotates under `policy`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotating(
         keys: OpenKeyring,
         stored: &Keyring,
         dir: PathBuf,
         scope: Vec<u8>,
+        tenant_name: String,
         tenant: Arc<HybridPrivateKey>,
         policy: RotationPolicy,
         now_ms: fn() -> u64,
@@ -135,7 +155,9 @@ impl SegmentKeys {
             Some(Rotator {
                 dir,
                 scope,
-                tenant,
+                tenant_name,
+                tenant: RwLock::new(tenant),
+                previous: Mutex::new(None),
                 policy,
                 now_ms,
                 lock: Mutex::new(()),
@@ -353,6 +375,41 @@ impl SegmentKeys {
         self.update_locked(rotator, add_key)
     }
 
+    /// The tenant these keys belong to, for keys that rotate.
+    pub fn tenant(&self) -> Option<&str> {
+        self.0.rotator.as_ref().map(|r| r.tenant_name.as_str())
+    }
+
+    /// The id of the tenant key the keyring is wrapped to, for keys that
+    /// rotate.
+    pub fn wrapped_to(&self) -> Option<felix_keys::KeyId> {
+        self.0
+            .rotator
+            .as_ref()
+            .map(|r| r.tenant.read().public_key().id())
+    }
+
+    /// Wrap the keyring's data keys to `tenant` instead, for a tenant key
+    /// rotation, and store it. The data keys and the keyring's id stay, so
+    /// every segment still opens and no data is rewritten. Answers whether
+    /// anything changed: nothing does when the keyring is already wrapped
+    /// to `tenant`.
+    pub fn rewrap(&self, tenant: Arc<HybridPrivateKey>) -> Result<bool, KeyringError> {
+        let Some(rotator) = &self.0.rotator else {
+            return Err(KeyringError::NotRotating);
+        };
+        let _one = rotator.lock.lock();
+        self.update_locked(rotator, |rotator, stored, open, _| {
+            if stored.tenant_key() == tenant.public_key().id() {
+                return Ok((false, None));
+            }
+            *stored = stored.rewrap(open, &rotator.scope, tenant.public_key())?;
+            let old = std::mem::replace(&mut *rotator.tenant.write(), tenant);
+            *rotator.previous.lock() = Some(old);
+            Ok((true, None))
+        })
+    }
+
     /// Drop the keys older than the newest that no segment or sealed file
     /// names any more, in the shard's directory or its kept copies. Answers
     /// how many were dropped: none when the scan could not be sure.
@@ -385,7 +442,16 @@ impl SegmentKeys {
         if stored.id() != self.0.id {
             return Err(KeyringError::Replaced);
         }
-        let mut open = stored.open(&rotator.scope, &rotator.tenant)?;
+        let tenant = rotator
+            .wrapping(&stored)
+            .ok_or(KeyringError::MissingTenantKey(stored.tenant_key()))?;
+        let mut open = stored.open(&rotator.scope, &tenant)?;
+        // The key that opened the file is the one it is wrapped to, even
+        // after a failed store that could not be read back.
+        let held = std::mem::replace(&mut *rotator.tenant.write(), Arc::clone(&tenant));
+        if !Arc::ptr_eq(&held, &tenant) {
+            *rotator.previous.lock() = Some(held);
+        }
         // The file must still hold every key a segment may name.
         let current = self.current();
         if current.key_ids().any(|id| open.get(id).is_none()) {
@@ -399,11 +465,20 @@ impl SegmentKeys {
         if stored != before
             && let Err(err) = stored.store(&rotator.dir)
         {
+            // Taken as not landed until the file says otherwise, so a rewrap
+            // is tried again; both tenant keys stay to open the file with.
+            let attempted = std::mem::replace(&mut *rotator.tenant.write(), Arc::clone(&tenant));
+            if !Arc::ptr_eq(&attempted, &tenant) {
+                *rotator.previous.lock() = Some(attempted);
+            }
             // The store may have failed after its rename, leaving the new
             // file in place. Publish whatever the file holds, so the keys
             // here and on disk agree.
             self.reload(rotator);
             return Err(err);
+        }
+        if stored != before {
+            *rotator.previous.lock() = None;
         }
         self.publish(open, added_at);
         Ok(out)
@@ -429,7 +504,12 @@ impl SegmentKeys {
             .flatten()
             .and_then(|stored| {
                 (stored.id() == self.0.id)
-                    .then(|| stored.open(&rotator.scope, &rotator.tenant).ok())
+                    .then(|| {
+                        let tenant = rotator.wrapping(&stored)?;
+                        let open = stored.open(&rotator.scope, &tenant).ok()?;
+                        *rotator.tenant.write() = tenant;
+                        Some(open)
+                    })
                     .flatten()
                     .map(|open| (stored.newest_created_ms(), open))
             });
@@ -479,7 +559,8 @@ fn add_key(
 ) -> Result<(DataKeyId, Option<u64>), KeyringError> {
     prune_unnamed(rotator, stored, open, in_use)?;
     let now = (rotator.now_ms)();
-    let id = stored.add_key(open, &rotator.scope, rotator.tenant.public_key(), now)?;
+    let tenant = Arc::clone(&rotator.tenant.read());
+    let id = stored.add_key(open, &rotator.scope, tenant.public_key(), now)?;
     Ok((id, Some(now)))
 }
 

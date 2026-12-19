@@ -305,8 +305,9 @@ its shards are refused until the control plane has answered once: the broker
 fails closed and never opens one in the clear. The broker warns once per tenant
 per outage (reason `control plane unreachable` or `tenant not yet resolved`),
 and the metrics listener's `GET /encryption/tenant-keys` reports
-`unresolved_tenants` and `control_plane_reachable`, with the gauge
-`felix_tenant_keys_unresolved_tenants`. A stream whose tenant is unresolved is
+`unresolved_tenants`, `control_plane_reachable` and `keyrings_on_older_keys`,
+with the gauges `felix_tenant_keys_unresolved_tenants` and
+`felix_tenant_keys_keyrings_on_older_keys`. A stream whose tenant is unresolved is
 skipped by the catalog sync and applied once the tenant resolves, so it does
 not hold up other tenants' streams or readiness. A tenant the control plane
 deletes is forgotten as unknown or listed, so one made again under the same id
@@ -326,13 +327,24 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   (see `docs/storage-format.md`, "`keyring`: a shard's wrapped data
   keys"). Only a new segment asks for a rotation, so the limits bound the
   segments one key is given to: an idle shard that starts no segment keeps
-  its key however old it gets, and the data under it is no more than it was. An old key is removed from the keyring once the last
-  segment that names it is deleted by retention, a Raft purge or compaction.
-  Deleting data therefore destroys its key soon after.
-- **Tenant keys** rotate on request. The control plane adds a new version,
-  every node rewraps its keyrings for that tenant (a small file each) and
-  reports the version it holds, and the old private half is destroyed once
-  every keyring reports the new one. No data is rewritten.
+  its key however old it gets, and the data under it is no more than it
+  was. An old key is removed from the keyring once the last
+  segment that names it is deleted by retention or a Raft purge. Deleting
+  data therefore destroys its key soon after. Compaction of a cache or
+  counter log deletes segments without that step, so a key whose last
+  segment compaction removed stays until the shard's next rotation or a
+  retention pass that deletes a segment.
+- **Tenant keys** rotate on request. The control plane adds a new version
+  and every node rewraps its keyrings for that tenant (a small file each).
+  No data is rewritten. On a broker, each refresh pass rewraps every open
+  shard's keyring still on an older key
+  (`KeyringSource::rewrap_open_shards`), so a rewrap that failed is tried
+  again at the next pass, and a shard opened later is rewrapped as it opens;
+  the data keys inside are unchanged. `keyrings_on_older_keys` counts only
+  the open shards' keyrings still on an older key. Closed shards, `.kept/`
+  copies, staged Raft snapshots and offloaded copies are neither rewrapped
+  nor counted, so a 0 there does not mean an older tenant key can be
+  destroyed. Retiring an old version safely is not built yet (#3953).
 - **The root key** rotates by rewrapping each tenant key's private half, one
   metadata command per tenant.
 - **Re-encryption** is only needed when a data key itself is believed

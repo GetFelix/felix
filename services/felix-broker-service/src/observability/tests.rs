@@ -418,7 +418,7 @@ async fn the_tenant_key_status_lists_unresolved_tenants_and_reachability() {
     .expect("body");
     assert_eq!(
         body,
-        r#"{"unresolved_tenants":0,"control_plane_reachable":true}"#
+        r#"{"unresolved_tenants":0,"control_plane_reachable":true,"keyrings_on_older_keys":0}"#
     );
     let _ = shutdown_tx.send(());
     let _ = handle.await;

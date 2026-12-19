@@ -15,6 +15,7 @@ struct Held {
     current: Mutex<HashMap<String, Arc<HybridPrivateKey>>>,
     all: Mutex<HashMap<(String, KeyId), Arc<HybridPrivateKey>>>,
     unknown: Mutex<std::collections::HashSet<String>>,
+    rewraps_failed: Mutex<Vec<String>>,
 }
 
 impl Held {
@@ -53,6 +54,10 @@ impl TenantKeys for Held {
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
         self.all.lock().get(&(tenant.to_string(), id)).cloned()
+    }
+
+    fn rewrap_failed(&self, tenant: &str) {
+        self.rewraps_failed.lock().push(tenant.to_owned());
     }
 }
 
@@ -254,4 +259,93 @@ fn a_refused_raft_open_stays_recognizable() {
         Some(KeyringError::UnknownTenantKey(_))
     ));
     assert!(crate::error::StorageError::Io(refused).key_unavailable());
+}
+
+fn data_keys_equal(a: &crate::encryption::OpenKeyring, b: &crate::encryption::OpenKeyring) -> bool {
+    a.id() == b.id()
+        && a.key_ids().eq(b.key_ids())
+        && a.key_ids()
+            .all(|id| a.get(id).unwrap().expose() == b.get(id).unwrap().expose())
+}
+
+#[test]
+fn a_tenant_key_rotation_rewraps_open_keyrings_and_keeps_their_data_keys() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate("t1");
+    let dir = tempdir().unwrap();
+    let source = source(&held);
+    let keys = source.open(dir.path(), "t1").unwrap().unwrap();
+    let data_keys = keys.current();
+    assert!(source.wrapped_to_older_keys().is_empty());
+
+    let new = held.rotate("t1");
+    let older = source.wrapped_to_older_keys();
+    assert_eq!(
+        older.into_iter().collect::<Vec<_>>(),
+        vec![(("t1".to_string(), old.public_key().id().to_string()), 1)]
+    );
+    assert_eq!(
+        source.rewrap_open_shards(),
+        Rewrapped {
+            rewrapped: 1,
+            failed: 0
+        }
+    );
+    let stored = Keyring::load(dir.path()).unwrap().unwrap();
+    assert_eq!(stored.tenant_key(), new.public_key().id());
+    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+    assert!(source.wrapped_to_older_keys().is_empty());
+    assert!(
+        data_keys_equal(&data_keys, &keys.current()),
+        "no data key changes"
+    );
+    assert_eq!(source.rewrap_open_shards(), Rewrapped::default());
+
+    // The old tenant key can go: the keyring opens under the new one alone.
+    held.forget("t1", old.public_key().id());
+    drop(keys);
+    let reopened = source.open(dir.path(), "t1").unwrap().unwrap();
+    assert!(data_keys_equal(&data_keys, &reopened.current()));
+    // A rotation after the rewrap wraps the new data key to the new key.
+    reopened.rotate().unwrap();
+    drop(reopened);
+    let again = source.open(dir.path(), "t1").unwrap().unwrap();
+    assert_eq!(again.current().key_ids().count(), 2);
+}
+
+#[test]
+fn a_keyring_wrapped_to_an_older_tenant_key_is_rewrapped_as_it_opens() {
+    let held = Arc::new(Held::default());
+    held.rotate("t1");
+    let dir = tempdir().unwrap();
+    let source = source(&held);
+    let made = source.open(dir.path(), "t1").unwrap().unwrap();
+    let data_keys = made.current();
+    drop(made);
+
+    let new = held.rotate("t1");
+    let reopened = source.open(dir.path(), "t1").unwrap().unwrap();
+    let stored = Keyring::load(dir.path()).unwrap().unwrap();
+    assert_eq!(stored.tenant_key(), new.public_key().id());
+    assert!(data_keys_equal(&data_keys, &reopened.current()));
+    assert!(held.rewraps_failed.lock().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shard_that_opens_but_cannot_be_rewrapped_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let held = Arc::new(Held::default());
+    let old = held.rotate("t1");
+    let dir = tempdir().unwrap();
+    let source = source(&held);
+    drop(source.open(dir.path(), "t1").unwrap().unwrap());
+
+    held.rotate("t1");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let opened = source.open(dir.path(), "t1");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let keys = opened.unwrap().expect("the shard opens on its older key");
+    assert_eq!(keys.wrapped_to(), Some(old.public_key().id()));
+    assert_eq!(*held.rewraps_failed.lock(), ["t1"]);
 }

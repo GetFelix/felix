@@ -59,6 +59,11 @@ pub trait TenantKeys: Send + Sync {
     /// wrapped before the tenant's key rotated. `None` when the node no
     /// longer holds it.
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>>;
+
+    /// A shard of `tenant` opened on a keyring wrapped to an older key and
+    /// could not be rewrapped to the current one. The default does nothing;
+    /// an implementation that counts such keyrings recounts them.
+    fn rewrap_failed(&self, _tenant: &str) {}
 }
 
 /// A shard's keyring open that was refused, with the shard's directory. It
@@ -182,6 +187,7 @@ impl KeyringSource {
         stored: &Keyring,
         dir: &Path,
         scope: Vec<u8>,
+        tenant: &str,
         key: Arc<HybridPrivateKey>,
     ) -> SegmentKeys {
         SegmentKeys::rotating(
@@ -189,10 +195,64 @@ impl KeyringSource {
             stored,
             dir.to_path_buf(),
             scope,
+            tenant.to_owned(),
             key,
             self.rotation,
             self.now_ms,
         )
+    }
+
+    /// Wrap `keys` to their tenant's current key when they are wrapped to an
+    /// older one, after a tenant key rotation. Answers whether they were.
+    fn rewrap_to_current(&self, keys: &SegmentKeys) -> Result<bool, KeyringError> {
+        let Some(tenant) = keys.tenant() else {
+            return Ok(false);
+        };
+        let Some(current) = self.tenants.current(tenant) else {
+            return Ok(false);
+        };
+        if keys.wrapped_to() == Some(current.public_key().id()) {
+            return Ok(false);
+        }
+        keys.rewrap(current)
+    }
+
+    /// Wrap every open shard's keyring to its tenant's current key, after a
+    /// tenant key rotation. A shard opened later is wrapped as it opens.
+    pub fn rewrap_open_shards(&self) -> Rewrapped {
+        let mut done = Rewrapped::default();
+        for (dir, keys) in self.open_shards() {
+            match self.rewrap_to_current(&keys) {
+                Ok(true) => done.rewrapped += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(dir = %dir.display(), error = %err, "could not rewrap a keyring to its tenant's current key");
+                    done.failed += 1;
+                }
+            }
+        }
+        done
+    }
+
+    /// The open shards whose keyrings are wrapped to a tenant key other than
+    /// their tenant's current one, counted by tenant and key id: the older
+    /// keys a node still needs.
+    pub fn wrapped_to_older_keys(&self) -> std::collections::BTreeMap<(String, String), usize> {
+        let mut out = std::collections::BTreeMap::new();
+        for (_, keys) in self.open_shards() {
+            let (Some(tenant), Some(wrapped)) = (keys.tenant(), keys.wrapped_to()) else {
+                continue;
+            };
+            let current = self
+                .tenants
+                .current(tenant)
+                .map(|key| key.public_key().id());
+            if current.is_some_and(|current| current != wrapped) {
+                *out.entry((tenant.to_owned(), wrapped.to_string()))
+                    .or_insert(0) += 1;
+            }
+        }
+        out
     }
 
     /// The keyring of the shard in `dir`, which belongs to `tenant`.
@@ -249,7 +309,14 @@ impl KeyringSource {
                 .by_id(tenant, wrapped_to)
                 .ok_or(KeyringError::MissingTenantKey(wrapped_to))?;
             let open = keyring.open(&scope, &key)?;
-            return Ok(Some(self.rotating(open, &keyring, dir, scope, key)));
+            let keys = self.rotating(open, &keyring, dir, scope, tenant, key);
+            // Wrapped before the tenant's key rotated: wrap it to the
+            // current one now. The shard opens either way.
+            if let Err(err) = self.rewrap_to_current(&keys) {
+                tracing::warn!(dir = %dir.display(), error = %err, "could not rewrap a keyring to its tenant's current key");
+                self.tenants.rewrap_failed(tenant);
+            }
+            return Ok(Some(keys));
         }
         let key = match status() {
             TenantStatus::Encrypts(key) => key,
@@ -263,7 +330,7 @@ impl KeyringSource {
         // keyring in it.
         crate::io::create_dir_all_durable(dir)?;
         keyring.store(dir)?;
-        Ok(Some(self.rotating(open, &keyring, dir, scope, key)))
+        Ok(Some(self.rotating(open, &keyring, dir, scope, tenant, key)))
     }
 
     /// A source that answers `tenant`'s status as it is now for as long as it
@@ -295,6 +362,15 @@ impl KeyringSource {
     }
 }
 
+/// What [`KeyringSource::rewrap_open_shards`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rewrapped {
+    /// Keyrings wrapped to their tenant's current key.
+    pub rewrapped: usize,
+    /// Keyrings that could not be; they keep their wrap and are tried again.
+    pub failed: usize,
+}
+
 /// [`KeyringSource::pinned`]'s tenant keys.
 struct PinnedTenant {
     inner: Arc<dyn TenantKeys>,
@@ -317,6 +393,10 @@ impl TenantKeys for PinnedTenant {
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
         self.inner.by_id(tenant, id)
+    }
+
+    fn rewrap_failed(&self, tenant: &str) {
+        self.inner.rewrap_failed(tenant);
     }
 }
 

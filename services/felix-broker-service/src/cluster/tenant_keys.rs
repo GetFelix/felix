@@ -21,9 +21,13 @@
 //! would write in the clear. Such a tenant keeps its keys and stays
 //! encrypting, the copy in the data directory keeps its entry, and the
 //! broker warns. Older keys stay held too, because a shard's keyring names
-//! the key it was wrapped to, and a rotation does not rewrap existing
-//! keyrings. (The broker is not told when a tenant is deleted, so nothing
-//! drops a tenant's keys.)
+//! the key it was wrapped to. After each refresh pass the broker rewraps
+//! every open shard's keyring still on an older key, and a shard opened later
+//! is rewrapped as it opens. [`Status`] counts the open keyrings still on an
+//! older key. Closed shards and kept, staged or offloaded copies are not
+//! counted, so the count is not a signal that an older key can be dropped.
+//! (The broker is not told when a tenant is deleted, so nothing drops a
+//! tenant's keys.)
 //!
 //! A tenant is plaintext only when the control plane has said it has no key.
 //! One the broker has not heard of answers [`TenantStatus::Unknown`], so the
@@ -47,7 +51,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
-use felix_storage::encryption::{TenantKeys, TenantStatus};
+use felix_storage::encryption::{KeyringSource, TenantKeys, TenantStatus};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -67,6 +71,10 @@ const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total
 
 /// Tenants a shard open was refused for while their status was unknown.
 const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
+
+/// Open shards whose keyrings are wrapped to a tenant key older than their
+/// tenant's current one.
+const KEYRINGS_ON_OLDER_KEYS: &str = "felix_tenant_keys_keyrings_on_older_keys";
 
 /// When each tenant that failed to resolve may be asked about again.
 #[derive(Default)]
@@ -124,6 +132,9 @@ pub(crate) struct Status {
     /// Those already logged since the control plane last became unreachable.
     warned: Mutex<HashSet<String>>,
     unreachable: AtomicBool,
+    /// Open keyrings wrapped to an older tenant key, after the last rewrap
+    /// pass.
+    on_older_keys: std::sync::atomic::AtomicUsize,
 }
 
 /// [`Status`] as the status listener answers it.
@@ -131,6 +142,11 @@ pub(crate) struct Status {
 pub(crate) struct StatusReport {
     pub(crate) unresolved_tenants: usize,
     pub(crate) control_plane_reachable: bool,
+    /// Open shards whose keyrings are still wrapped to a tenant key older
+    /// than their tenant's current one. Zero once a tenant key rotation has
+    /// reached every open shard here; closed shards and copies are not
+    /// counted.
+    pub(crate) keyrings_on_older_keys: usize,
 }
 
 impl Status {
@@ -159,7 +175,15 @@ impl Status {
         StatusReport {
             unresolved_tenants: self.pending.lock().len(),
             control_plane_reachable: !self.unreachable.load(Ordering::Relaxed),
+            keyrings_on_older_keys: self.on_older_keys.load(Ordering::Relaxed),
         }
+    }
+
+    /// `count` open keyrings are wrapped to an older tenant key after a
+    /// rewrap.
+    pub(crate) fn keyrings_on_older_keys(&self, count: usize) {
+        self.on_older_keys.store(count, Ordering::Relaxed);
+        metrics::gauge!(KEYRINGS_ON_OLDER_KEYS).set(count as f64);
     }
 
     /// Whether the last ask of the control plane was answered.
@@ -232,6 +256,10 @@ pub(crate) struct TenantKeyStore {
     forgotten: std::sync::atomic::AtomicU64,
     status: Arc<Status>,
     wake: Notify,
+    /// The open shards' keyrings, rewrapped after each refresh pass.
+    shards: OnceLock<Arc<KeyringSource>>,
+    /// Wakes [`rewraps`]: a refresh pass ran or an open could not rewrap.
+    rewrap_wanted: Notify,
 }
 
 impl TenantKeyStore {
@@ -259,7 +287,33 @@ impl TenantKeyStore {
             forgotten: std::sync::atomic::AtomicU64::new(0),
             status,
             wake: Notify::new(),
+            shards: OnceLock::new(),
+            rewrap_wanted: Notify::new(),
         }
+    }
+
+    /// Rewrap the open shards of `shards` to their tenants' current keys
+    /// after each refresh pass, and count those left on an older key. Set
+    /// once; a later call is ignored.
+    pub(crate) fn rewrap(&self, shards: Arc<KeyringSource>) {
+        let _ = self.shards.set(shards);
+    }
+
+    /// Rewrap every open keyring wrapped to an older tenant key, and count
+    /// those still on one. Costs no I/O when none is.
+    pub(crate) fn rewrap_open_shards(&self) {
+        let Some(shards) = self.shards.get() else {
+            return;
+        };
+        let done = shards.rewrap_open_shards();
+        if done.rewrapped > 0 {
+            tracing::info!(
+                keyrings = done.rewrapped,
+                "rewrapped shard keyrings to their tenants' current keys"
+            );
+        }
+        let older: usize = shards.wrapped_to_older_keys().values().sum();
+        self.status.keyrings_on_older_keys(older);
     }
 
     /// Make new keyrings only while `may` answers true. Set once; a later
@@ -369,6 +423,10 @@ impl TenantKeyStore {
         for (tenant, next) in opened {
             held.insert(tenant, next);
         }
+        drop(held);
+        drop(plaintext);
+        drop(unresolved);
+        self.rewrap_wanted.notify_one();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -459,6 +517,10 @@ impl TenantKeys for TenantKeyStore {
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
         self.held.read().get(tenant)?.keys.get(&id).cloned()
+    }
+
+    fn rewrap_failed(&self, _tenant: &str) {
+        self.rewrap_wanted.notify_one();
     }
 }
 
@@ -628,6 +690,7 @@ pub(crate) async fn follow(
     let mut last_dropped: Vec<String> = Vec::new();
     let mut retry_at = Backoff::default();
     let mut last_refresh: Option<Instant> = None;
+    tokio::spawn(rewraps(Arc::clone(&store), shutdown.clone()));
     loop {
         let woken = tokio::select! {
             () = shutdown.cancelled() => return,
@@ -645,6 +708,9 @@ pub(crate) async fn follow(
         // resolve must not stop the others' rotations being taken.
         last_refresh = Some(Instant::now());
         let refreshed = refresh(&store, &source, &mut last, &mut last_dropped).await;
+        // Every pass, changed or not: a rewrap that failed is tried again and
+        // the count of keyrings on older keys follows shards that closed.
+        store.rewrap_wanted.notify_one();
         let result = match (resolved, refreshed) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
@@ -671,6 +737,23 @@ pub(crate) async fn follow(
                     tracing::debug!(error = format!("{err:#}"), "tenant key refresh failed");
                 }
             }
+        }
+    }
+}
+
+/// Rewrap open keyrings each time it is asked, until `shutdown`, on a
+/// blocking thread of its own: each rewrap syncs a file, and the refresher
+/// must not wait on them before it resolves the next tenant. Asks that come
+/// while one runs make one more pass.
+async fn rewraps(store: Arc<TenantKeyStore>, shutdown: CancellationToken) {
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = store.rewrap_wanted.notified() => {}
+        }
+        let store = Arc::clone(&store);
+        if let Err(err) = tokio::task::spawn_blocking(move || store.rewrap_open_shards()).await {
+            tracing::warn!(error = %err, "keyring rewrap pass failed");
         }
     }
 }
