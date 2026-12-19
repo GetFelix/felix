@@ -725,3 +725,61 @@ fn a_none_answer_from_before_a_tenant_was_deleted_does_not_make_it_plaintext() {
     store.mark_plaintext("t1", store.generation());
     assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
 }
+
+#[tokio::test]
+async fn a_tenant_found_without_a_key_while_deleted_is_not_plaintext_once_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let source = source(base_url, dir.path());
+    let store = Arc::new(store(root));
+    let status = store.status_handle();
+    status.attach(&store);
+    let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into());
+    broker.on_tenant_removed({
+        let status = Arc::clone(&status);
+        move |tenant| status.tenant_deleted(tenant)
+    });
+    broker.on_tenant_added({
+        let status = Arc::clone(&status);
+        move |tenant| status.tenant_added(tenant)
+    });
+    let (mut last, mut retry_at) = (None, Backoff::default());
+
+    // Deleted, then asked about while the control plane has no such tenant:
+    // the answer is taken, since it is current.
+    broker.register_tenant("t1").await.unwrap();
+    broker.remove_tenant("t1").await.unwrap();
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    resolve_unresolved(&store, &source, &mut last, &mut retry_at)
+        .await
+        .1
+        .unwrap();
+    assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
+
+    // Made again with a key: no longer plaintext, and then it resolves.
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&key], &key))]));
+    broker.register_tenant("t1").await.unwrap();
+    assert!(
+        !matches!(store.status("t1"), TenantStatus::Plaintext),
+        "a recreated tenant stayed plaintext"
+    );
+    resolve_unresolved(&store, &source, &mut last, &mut retry_at)
+        .await
+        .1
+        .unwrap();
+    assert!(matches!(store.status("t1"), TenantStatus::Encrypts(_)));
+}
+
+#[test]
+fn a_none_in_flight_while_a_tenant_appears_is_discarded() {
+    let store = Arc::new(store(LocalCustody::generate().unwrap()));
+    let status = store.status_handle();
+    status.attach(&store);
+    let asked_at = store.generation();
+    status.tenant_added("t1");
+    store.mark_plaintext("t1", asked_at);
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+}

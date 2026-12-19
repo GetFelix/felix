@@ -177,6 +177,8 @@ pub struct Broker {
     follower_reads: std::sync::OnceLock<Arc<dyn FollowerReads>>,
     /// Told when a tenant is removed from the registry.
     tenant_removed: std::sync::OnceLock<TenantRemoved>,
+    /// Told when a tenant is added to the registry.
+    tenant_added: std::sync::OnceLock<TenantRemoved>,
     /// Whether a follower of a shard on Raft serves reads that could start
     /// below a floor, once the node says. Unset sends them to the leader.
     raft_follower_reads: std::sync::OnceLock<NodeGate>,
@@ -279,6 +281,7 @@ impl Broker {
             engine_logs: std::sync::OnceLock::new(),
             follower_reads: std::sync::OnceLock::new(),
             tenant_removed: std::sync::OnceLock::new(),
+            tenant_added: std::sync::OnceLock::new(),
             raft_follower_reads: std::sync::OnceLock::new(),
             head_trims: std::sync::OnceLock::new(),
             raft_head_trims: std::sync::OnceLock::new(),
@@ -488,6 +491,12 @@ impl Broker {
     /// once; a later call is ignored.
     pub fn on_tenant_removed(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
         let _ = self.tenant_removed.set(TenantRemoved(Arc::new(hook)));
+    }
+
+    /// Call `hook` with the tenant's id whenever a tenant is added. Set
+    /// once; a later call is ignored.
+    pub fn on_tenant_added(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.tenant_added.set(TenantRemoved(Arc::new(hook)));
     }
 
     /// Ask `reads` before a read on an engine's log that could start below

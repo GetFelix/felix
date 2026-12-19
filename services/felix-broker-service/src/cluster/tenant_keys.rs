@@ -147,6 +147,14 @@ impl Status {
         }
     }
 
+    /// `tenant` appeared in the catalog: it may have a key now, so a "no key"
+    /// answer taken or in flight before this is not trusted.
+    pub(crate) fn tenant_added(&self, tenant: &str) {
+        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
+            store.tenant_appeared(tenant);
+        }
+    }
+
     pub(crate) fn report(&self) -> StatusReport {
         StatusReport {
             unresolved_tenants: self.pending.lock().len(),
@@ -300,6 +308,17 @@ impl TenantKeyStore {
         drop(plaintext);
         self.unresolved.lock().remove(tenant);
         self.status.resolved([&tenant.to_owned()]);
+    }
+
+    /// Drop the plaintext mark of `tenant` and discard any per-tenant answer
+    /// in flight: a tenant that was deleted and made again may have a key the
+    /// earlier "none" does not know of. It is asked about anew on its next
+    /// open, and is unknown until then.
+    fn tenant_appeared(&self, tenant: &str) {
+        let mut plaintext = self.plaintext.write();
+        self.forgotten
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        plaintext.remove(tenant);
     }
 
     /// The status the store reports into.

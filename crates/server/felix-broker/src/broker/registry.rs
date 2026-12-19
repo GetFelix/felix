@@ -23,7 +23,11 @@ impl Broker {
         if guard.contains_key(&tenant_id) {
             return Ok(false);
         }
-        guard.insert(tenant_id, ());
+        guard.insert(tenant_id.clone(), ());
+        drop(guard);
+        if let Some(hook) = self.tenant_added.get() {
+            (hook.0)(&tenant_id);
+        }
         Ok(true)
     }
 

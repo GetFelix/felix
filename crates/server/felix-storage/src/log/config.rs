@@ -278,6 +278,16 @@ impl Retention {
     }
 }
 
+/// An `Io` error goes through as it is, so a refused keyring open stays
+/// recognizable to `refused_keyring` and `StorageError::key_unavailable`.
+#[cfg(feature = "raft")]
+fn io_passthrough(err: StorageError) -> std::io::Error {
+    match err {
+        StorageError::Io(err) => err,
+        other => std::io::Error::other(other),
+    }
+}
+
 impl LogConfig {
     /// The retention bounds this configuration sets.
     pub fn retention(&self) -> Retention {
@@ -449,10 +459,7 @@ impl LogConfig {
         match &self.tenant {
             // An `Io` error goes through as it is, so a refused keyring open
             // stays recognizable to `refused_keyring`.
-            Some(tenant) => config.for_shard(dir, tenant).map_err(|err| match err {
-                StorageError::Io(err) => err,
-                other => std::io::Error::other(other),
-            }),
+            Some(tenant) => config.for_shard(dir, tenant).map_err(io_passthrough),
             None => Ok(config),
         }
     }
@@ -490,7 +497,7 @@ impl LogConfig {
             Some(tenant) => self
                 .clone()
                 .for_shard_with(dir, tenant, status)
-                .map_err(std::io::Error::other),
+                .map_err(io_passthrough),
             None => Ok(self.clone()),
         }
     }
