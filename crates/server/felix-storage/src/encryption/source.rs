@@ -59,6 +59,11 @@ pub trait TenantKeys: Send + Sync {
     /// wrapped before the tenant's key rotated. `None` when the node no
     /// longer holds it.
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>>;
+
+    /// A shard of `tenant` opened on a keyring wrapped to an older key and
+    /// could not be rewrapped to the current one. The default does nothing;
+    /// an implementation that counts such keyrings recounts them.
+    fn rewrap_failed(&self, _tenant: &str) {}
 }
 
 /// A shard's keyring open that was refused, with the shard's directory. It
@@ -309,6 +314,7 @@ impl KeyringSource {
             // current one now. The shard opens either way.
             if let Err(err) = self.rewrap_to_current(&keys) {
                 tracing::warn!(dir = %dir.display(), error = %err, "could not rewrap a keyring to its tenant's current key");
+                self.tenants.rewrap_failed(tenant);
             }
             return Ok(Some(keys));
         }
@@ -387,6 +393,10 @@ impl TenantKeys for PinnedTenant {
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
         self.inner.by_id(tenant, id)
+    }
+
+    fn rewrap_failed(&self, tenant: &str) {
+        self.inner.rewrap_failed(tenant);
     }
 }
 

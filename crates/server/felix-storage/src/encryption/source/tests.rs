@@ -15,6 +15,7 @@ struct Held {
     current: Mutex<HashMap<String, Arc<HybridPrivateKey>>>,
     all: Mutex<HashMap<(String, KeyId), Arc<HybridPrivateKey>>>,
     unknown: Mutex<std::collections::HashSet<String>>,
+    rewraps_failed: Mutex<Vec<String>>,
 }
 
 impl Held {
@@ -53,6 +54,10 @@ impl TenantKeys for Held {
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
         self.all.lock().get(&(tenant.to_string(), id)).cloned()
+    }
+
+    fn rewrap_failed(&self, tenant: &str) {
+        self.rewraps_failed.lock().push(tenant.to_owned());
     }
 }
 
@@ -323,4 +328,24 @@ fn a_keyring_wrapped_to_an_older_tenant_key_is_rewrapped_as_it_opens() {
     let stored = Keyring::load(dir.path()).unwrap().unwrap();
     assert_eq!(stored.tenant_key(), new.public_key().id());
     assert!(data_keys_equal(&data_keys, &reopened.current()));
+    assert!(held.rewraps_failed.lock().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shard_that_opens_but_cannot_be_rewrapped_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let held = Arc::new(Held::default());
+    let old = held.rotate("t1");
+    let dir = tempdir().unwrap();
+    let source = source(&held);
+    drop(source.open(dir.path(), "t1").unwrap().unwrap());
+
+    held.rotate("t1");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let opened = source.open(dir.path(), "t1");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let keys = opened.unwrap().expect("the shard opens on its older key");
+    assert_eq!(keys.wrapped_to(), Some(old.public_key().id()));
+    assert_eq!(*held.rewraps_failed.lock(), ["t1"]);
 }

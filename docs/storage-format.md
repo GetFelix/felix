@@ -2821,7 +2821,9 @@ removed the last segment under a key each read which keys the shard's files
 name: a segment's seal, a sealed snapshot's or sealed file's key id, in the
 shard's directory with everything under it (a staging log) and in the
 copies `.kept/` holds for it. The rotation and the purge do it on the
-rotation's own thread, so neither holds up a log. Entries that no file
+rotation's own thread, so neither holds up a log. Compaction's deletes
+do not start one, so a key whose last segment compaction removed waits for
+the next of those. Entries that no file
 names are removed and the keyring is stored, synced. The newest always
 stays, and so does the key of any writer that took the keys and has not yet
 written the bytes that name its key. A writer holds what it took until
