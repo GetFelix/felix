@@ -161,3 +161,18 @@ fn the_context_names_the_cluster_and_tenant_without_ambiguity() {
         SealedTenantKey::context("a", "bc")
     );
 }
+
+#[test]
+fn a_rewrap_keeps_the_sealed_pair_and_a_reseal_does_not() {
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let (private, sealed) = sealed(&old);
+    let moved = sealed.rewrap(&old, &new, CONTEXT).unwrap();
+    assert!(sealed.same_sealed_pair(&moved));
+    // Sealing the same pair again draws a fresh key-encryption key, so the
+    // ciphertext differs even though the pair is the same.
+    let resealed = SealedTenantKey::seal(&private, &new, CONTEXT).unwrap();
+    assert!(!sealed.same_sealed_pair(&resealed));
+    let (_, other) = self::sealed(&new);
+    assert!(!sealed.same_sealed_pair(&other));
+}

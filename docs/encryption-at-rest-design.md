@@ -350,8 +350,8 @@ keyring in the directory it settles on (`docs/storage-format.md`,
      reads every version, reseals each one still under the old root (the
      same key pair; only its key-encryption key is wrapped again) and puts
      it back with `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata
-     level 65). The control plane takes only the same key pair sealed under
-     the root it now holds, from an operator with `tenant.manage` on the
+     level 65). The control plane takes only the same key pair, with the same
+     sealed private half, under the root it now holds, from an operator with `tenant.manage` on the
      cluster. `--dry-run` lists what is left, and a second run moves
      nothing once all are done.
   5. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
