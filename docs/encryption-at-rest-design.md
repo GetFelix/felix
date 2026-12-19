@@ -305,8 +305,9 @@ its shards are refused until the control plane has answered once: the broker
 fails closed and never opens one in the clear. The broker warns once per tenant
 per outage (reason `control plane unreachable` or `tenant not yet resolved`),
 and the metrics listener's `GET /encryption/tenant-keys` reports
-`unresolved_tenants` and `control_plane_reachable`, with the gauge
-`felix_tenant_keys_unresolved_tenants`. A stream whose tenant is unresolved is
+`unresolved_tenants`, `control_plane_reachable` and `keyrings_on_older_keys`,
+with the gauges `felix_tenant_keys_unresolved_tenants` and
+`felix_tenant_keys_keyrings_on_older_keys`. A stream whose tenant is unresolved is
 skipped by the catalog sync and applied once the tenant resolves, so it does
 not hold up other tenants' streams or readiness. A tenant the control plane
 deletes is forgotten as unknown or listed, so one made again under the same id
@@ -329,7 +330,12 @@ keyring in the directory it settles on (`docs/storage-format.md`,
 - **Tenant keys** rotate on request. The control plane adds a new version,
   every node rewraps its keyrings for that tenant (a small file each) and
   reports the version it holds, and the old private half is destroyed once
-  every keyring reports the new one. No data is rewritten.
+  every keyring reports the new one. No data is rewritten. On a broker, each
+  refresh that brings a new current key is followed by a rewrap of every open
+  shard's keyring (`KeyringSource::rewrap_open_shards`), and a shard opened
+  later is rewrapped as it opens; the data keys inside are unchanged.
+  `keyrings_on_older_keys` counts the open keyrings still on an older key.
+  The control plane's retirement of the old version is not built yet.
 - **The root key** rotates by rewrapping each tenant key's private half, one
   metadata command per tenant.
 - **Re-encryption** is only needed when a data key itself is believed

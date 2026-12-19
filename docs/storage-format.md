@@ -2824,7 +2824,13 @@ copies in the object store name keys no local file does. The scan is in
 
 A provider opens a shard's keyring as it opens the shard. A shard with a
 `keyring` opens it with the tenant key the file names, current or older,
-and is refused when the node no longer holds that key. A shard without one
+and is refused when the node no longer holds that key. One wrapped to an
+older tenant key is then rewrapped to the current one: every entry is
+wrapped again under the new key, the data keys inside unchanged, and the
+file is stored and synced; a rewrap that fails is logged and the shard opens
+on the older key. A tenant key rotation reaches shards already open the same
+way, when the provider is asked to rewrap them
+(`KeyringSource::rewrap_open_shards`). A shard without one
 gets a new keyring, stored and synced before the shard writes anything,
 when its tenant has a key, and stays plaintext otherwise. The code is in
 [`encryption/source.rs`](../crates/server/felix-storage/src/encryption/source.rs).

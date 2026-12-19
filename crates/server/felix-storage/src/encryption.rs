@@ -27,7 +27,8 @@ pub use keyring::{
 pub use named::{Named, named_keys};
 pub use segment_keys::{RotationPolicy, SegmentKeys};
 pub use source::{
-    KeyringSource, Keyrings, ShardKeyringError, TenantKeys, TenantStatus, refused_keyring, scope,
+    KeyringSource, Keyrings, Rewrapped, ShardKeyringError, TenantKeys, TenantStatus,
+    refused_keyring, scope,
 };
 
 use crate::error::{Corruption, CorruptionKind};

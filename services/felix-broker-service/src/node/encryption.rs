@@ -89,6 +89,21 @@ pub(super) async fn keyrings(
         shutdown.clone(),
     ));
     let keyrings = Keyrings::new(KeyringSource::new(cluster, Arc::clone(&store) as _));
+    // A tenant key rotation reaches every open shard at the next refresh, on
+    // the refresher's blocking thread; failures are retried at the next one.
+    let source_for_rewrap = Arc::clone(&keyrings.0);
+    let rewrap_status = Arc::clone(status);
+    store.after_apply(move || {
+        let done = source_for_rewrap.rewrap_open_shards();
+        if done.rewrapped > 0 {
+            tracing::info!(
+                keyrings = done.rewrapped,
+                "rewrapped shard keyrings to their tenants' current keys"
+            );
+        }
+        let older: usize = source_for_rewrap.wrapped_to_older_keys().values().sum();
+        rewrap_status.keyrings_on_older_keys(older);
+    });
     Ok(Some(Encryption {
         keyrings,
         keys: store,

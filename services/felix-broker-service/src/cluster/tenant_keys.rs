@@ -21,9 +21,11 @@
 //! would write in the clear. Such a tenant keeps its keys and stays
 //! encrypting, the copy in the data directory keeps its entry, and the
 //! broker warns. Older keys stay held too, because a shard's keyring names
-//! the key it was wrapped to, and a rotation does not rewrap existing
-//! keyrings. (The broker is not told when a tenant is deleted, so nothing
-//! drops a tenant's keys.)
+//! the key it was wrapped to. After each refresh the broker rewraps every
+//! open shard's keyring to its tenant's current key, and a shard opened later
+//! is rewrapped as it opens; [`Status`] counts the open keyrings still on an
+//! older key, which the older key must outlive. (The broker is not told when
+//! a tenant is deleted, so nothing drops a tenant's keys.)
 //!
 //! A tenant is plaintext only when the control plane has said it has no key.
 //! One the broker has not heard of answers [`TenantStatus::Unknown`], so the
@@ -67,6 +69,10 @@ const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total
 
 /// Tenants a shard open was refused for while their status was unknown.
 const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
+
+/// Open shards whose keyrings are wrapped to a tenant key older than their
+/// tenant's current one.
+const KEYRINGS_ON_OLDER_KEYS: &str = "felix_tenant_keys_keyrings_on_older_keys";
 
 /// When each tenant that failed to resolve may be asked about again.
 #[derive(Default)]
@@ -124,6 +130,8 @@ pub(crate) struct Status {
     /// Those already logged since the control plane last became unreachable.
     warned: Mutex<HashSet<String>>,
     unreachable: AtomicBool,
+    /// Open keyrings wrapped to an older tenant key, after the last rewrap.
+    on_older_keys: std::sync::atomic::AtomicUsize,
 }
 
 /// [`Status`] as the status listener answers it.
@@ -131,6 +139,10 @@ pub(crate) struct Status {
 pub(crate) struct StatusReport {
     pub(crate) unresolved_tenants: usize,
     pub(crate) control_plane_reachable: bool,
+    /// Open shards whose keyrings are still wrapped to a tenant key older
+    /// than their tenant's current one. Zero once a tenant key rotation has
+    /// reached every open shard here.
+    pub(crate) keyrings_on_older_keys: usize,
 }
 
 impl Status {
@@ -159,7 +171,15 @@ impl Status {
         StatusReport {
             unresolved_tenants: self.pending.lock().len(),
             control_plane_reachable: !self.unreachable.load(Ordering::Relaxed),
+            keyrings_on_older_keys: self.on_older_keys.load(Ordering::Relaxed),
         }
+    }
+
+    /// `count` open keyrings are wrapped to an older tenant key after a
+    /// rewrap.
+    pub(crate) fn keyrings_on_older_keys(&self, count: usize) {
+        self.on_older_keys.store(count, Ordering::Relaxed);
+        metrics::gauge!(KEYRINGS_ON_OLDER_KEYS).set(count as f64);
     }
 
     /// Whether the last ask of the control plane was answered.
@@ -232,6 +252,8 @@ pub(crate) struct TenantKeyStore {
     forgotten: std::sync::atomic::AtomicU64,
     status: Arc<Status>,
     wake: Notify,
+    /// Run after every refresh that was applied: the rewrap of open keyrings.
+    after_apply: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl TenantKeyStore {
@@ -259,7 +281,14 @@ impl TenantKeyStore {
             forgotten: std::sync::atomic::AtomicU64::new(0),
             status,
             wake: Notify::new(),
+            after_apply: OnceLock::new(),
         }
+    }
+
+    /// Run `then` after every refresh is applied, such as the rewrap of open
+    /// keyrings to a tenant's new key. Set once; a later call is ignored.
+    pub(crate) fn after_apply(&self, then: impl Fn() + Send + Sync + 'static) {
+        let _ = self.after_apply.set(Box::new(then));
     }
 
     /// Make new keyrings only while `may` answers true. Set once; a later
@@ -368,6 +397,12 @@ impl TenantKeyStore {
         );
         for (tenant, next) in opened {
             held.insert(tenant, next);
+        }
+        drop(held);
+        drop(plaintext);
+        drop(unresolved);
+        if let Some(then) = self.after_apply.get() {
+            then();
         }
         if errors.is_empty() {
             Ok(())

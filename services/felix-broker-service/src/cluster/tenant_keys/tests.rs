@@ -94,6 +94,60 @@ fn a_rotation_adds_a_current_key_and_keeps_the_old_one() {
 }
 
 #[test]
+fn a_rotation_rewraps_open_keyrings_after_it_is_applied_and_reports_none_left_behind() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let status = store.status_handle();
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    let keys = source
+        .open(&dir.path().join("shard"), "t1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(keys.wrapped_to(), Some(first_id));
+    let data_keys = keys.current().key_ids().collect::<Vec<_>>();
+
+    let hook = Arc::clone(&source);
+    let report = Arc::clone(&status);
+    store.after_apply(move || {
+        hook.rewrap_open_shards();
+        report.keyrings_on_older_keys(hook.wrapped_to_older_keys().values().sum());
+    });
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        store
+            .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+            .unwrap();
+    });
+    assert_eq!(
+        keys.wrapped_to(),
+        Some(second_id),
+        "rewrapped by the refresh"
+    );
+    assert_eq!(
+        keys.current().key_ids().collect::<Vec<_>>(),
+        data_keys,
+        "a rewrap keeps the data keys"
+    );
+    assert_eq!(status.report().keyrings_on_older_keys, 0);
+    assert!(
+        handle
+            .render()
+            .contains("felix_tenant_keys_keyrings_on_older_keys 0"),
+        "{}",
+        handle.render()
+    );
+}
+
+#[test]
 fn a_tenant_no_longer_listed_keeps_encrypting() {
     let root = LocalCustody::generate().unwrap();
     let (key, id) = sealed(&root, CLUSTER, "t1");

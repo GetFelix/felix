@@ -62,8 +62,10 @@ struct Shared {
 struct Rotator {
     dir: PathBuf,
     scope: Vec<u8>,
+    /// The tenant the shard belongs to.
+    tenant_name: String,
     /// The tenant key the keyring is wrapped to.
-    tenant: Arc<HybridPrivateKey>,
+    tenant: RwLock<Arc<HybridPrivateKey>>,
     policy: RotationPolicy,
     now_ms: fn() -> u64,
     /// One rotation at a time.
@@ -76,13 +78,15 @@ impl SegmentKeys {
         Self::with(keys, 0, None)
     }
 
-    /// Keys for the shard in `dir`, opened from `stored` with `tenant`, whose
-    /// newest key rotates under `policy`.
+    /// Keys for the shard of `tenant_name` in `dir`, opened from `stored`
+    /// with `tenant`, whose newest key rotates under `policy`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotating(
         keys: OpenKeyring,
         stored: &Keyring,
         dir: PathBuf,
         scope: Vec<u8>,
+        tenant_name: String,
         tenant: Arc<HybridPrivateKey>,
         policy: RotationPolicy,
         now_ms: fn() -> u64,
@@ -93,7 +97,8 @@ impl SegmentKeys {
             Some(Rotator {
                 dir,
                 scope,
-                tenant,
+                tenant_name,
+                tenant: RwLock::new(tenant),
                 policy,
                 now_ms,
                 lock: Mutex::new(()),
@@ -162,8 +167,39 @@ impl SegmentKeys {
         self.update(|rotator, stored, open, newest| {
             prune_unnamed(rotator, stored, open, newest)?;
             let now = (rotator.now_ms)();
-            let id = stored.add_key(open, &rotator.scope, rotator.tenant.public_key(), now)?;
+            let tenant = Arc::clone(&rotator.tenant.read());
+            let id = stored.add_key(open, &rotator.scope, tenant.public_key(), now)?;
             Ok((id, Some(now)))
+        })
+    }
+
+    /// The tenant these keys belong to, for keys that rotate.
+    pub fn tenant(&self) -> Option<&str> {
+        self.0.rotator.as_ref().map(|r| r.tenant_name.as_str())
+    }
+
+    /// The id of the tenant key the keyring is wrapped to, for keys that
+    /// rotate.
+    pub fn wrapped_to(&self) -> Option<felix_keys::KeyId> {
+        self.0
+            .rotator
+            .as_ref()
+            .map(|r| r.tenant.read().public_key().id())
+    }
+
+    /// Wrap the keyring's data keys to `tenant` instead, for a tenant key
+    /// rotation, and store it. The data keys and the keyring's id stay, so
+    /// every segment still opens and no data is rewritten. Answers whether
+    /// anything changed: nothing does when the keyring is already wrapped
+    /// to `tenant`.
+    pub fn rewrap(&self, tenant: Arc<HybridPrivateKey>) -> Result<bool, KeyringError> {
+        self.update(|rotator, stored, open, _| {
+            if stored.tenant_key() == tenant.public_key().id() {
+                return Ok((false, None));
+            }
+            *stored = stored.rewrap(open, &rotator.scope, tenant.public_key())?;
+            *rotator.tenant.write() = tenant;
+            Ok((true, None))
         })
     }
 
@@ -197,7 +233,8 @@ impl SegmentKeys {
         if stored.id() != self.0.id {
             return Err(KeyringError::Replaced);
         }
-        let mut open = stored.open(&rotator.scope, &rotator.tenant)?;
+        let tenant = Arc::clone(&rotator.tenant.read());
+        let mut open = stored.open(&rotator.scope, &tenant)?;
         // The file must still hold every key a segment may name.
         let current = self.current();
         if current.key_ids().any(|id| open.get(id).is_none()) {
@@ -206,8 +243,13 @@ impl SegmentKeys {
         let before = stored.clone();
         let newest = open.newest().0;
         let (out, added_at) = change(rotator, &mut stored, &mut open, newest)?;
-        if stored != before {
-            stored.store(&rotator.dir)?;
+        if stored != before
+            && let Err(err) = stored.store(&rotator.dir)
+        {
+            // The file still wraps to the key it named: a rewrap's new
+            // tenant key must not open it next time.
+            *rotator.tenant.write() = tenant;
+            return Err(err);
         }
         open.share_sealed_counter(&self.0.sealed_bytes);
         *self.0.current.write() = Arc::new(open);
