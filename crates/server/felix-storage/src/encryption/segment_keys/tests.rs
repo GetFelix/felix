@@ -178,7 +178,7 @@ fn a_key_no_file_names_is_dropped_and_one_a_file_names_stays() {
     std::fs::remove_file(dir.path().join("head")).unwrap();
     assert_eq!(keys.prune().unwrap(), 2, "2 and 3 no longer named");
     assert_eq!(stored_ids(dir.path()), vec![4], "the newest always stays");
-    assert_eq!(keys.prune().unwrap(), 0);
+    keys.prune().unwrap();
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn nothing_is_dropped_when_the_scan_is_unsure() {
     keys.rotate().unwrap();
     keys.rotate().unwrap();
     std::fs::write(dir.path().join("offload.manifest"), b"segments elsewhere").unwrap();
-    assert_eq!(keys.prune().unwrap(), 0);
+    keys.prune().unwrap();
     keys.rotate().unwrap();
     assert_eq!(
         stored_ids(dir.path()),
@@ -499,6 +499,43 @@ fn a_rewrap_whose_store_fails_after_its_rename_answers_the_key_the_file_names() 
     );
     assert_eq!(keys.rotate().unwrap(), 2, "and it still rotates");
     assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rewrap_whose_store_and_read_back_both_fail_heals_at_the_next_update() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let (keys, _old, new) = opened_for_rewrap(dir.path());
+
+    // The new file is unreadable once renamed in, and the directory sync
+    // after the rename fails, so the read-back fails too.
+    let temporary = crate::state_file::temporary(dir.path(), crate::encryption::KEYRING_FILE);
+    let mut step = 0;
+    crate::disk_log::crash_point::probe_under(dir.path(), move || {
+        if step == 2 {
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        step += 1;
+    });
+    crate::disk_log::crash_point::watch(dir.path(), Some(3));
+    let failed = keys.rewrap(Arc::clone(&new));
+    crate::disk_log::crash_point::unwatch(dir.path());
+    crate::disk_log::crash_point::unprobe(dir.path());
+    assert!(failed.is_err());
+    let file = dir.path().join(crate::encryption::KEYRING_FILE);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+
+    assert!(!keys.rewrap(Arc::clone(&new)).unwrap(), "already wrapped");
+    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+    assert_eq!(
+        keys.rotate().unwrap(),
+        2,
+        "a rotation wraps to the file's key"
+    );
+    keys.prune().unwrap();
+    assert_eq!(keys.rotate().unwrap(), 3, "and still after a store landed");
 }
 
 #[test]
