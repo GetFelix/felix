@@ -2810,7 +2810,10 @@ lacks a key the shard holds; a refused or failed rotation is logged and not
 tried again for a minute. A store that fails after its rename has put the
 new file in place, so the keys are read back from the file and those are
 used, keeping memory and disk the same. The byte count is kept in memory, so a restart
-starts it again, and the age bounds every key. Every log of a shard shares
+starts it again, and the age still bounds how long new segments keep
+taking one key. Only a new segment asks for a rotation, so a shard that
+starts no segment keeps its key however old it gets; a prune alone never
+adds a key. Every log of a shard shares
 one open keyring, so a key one log adds is the one the others read: opens
 of one shard directory are serialized, and the second compares the file
 with the open keys under the rotation lock, so it is answered the same
