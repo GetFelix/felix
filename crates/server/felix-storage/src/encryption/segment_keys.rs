@@ -284,7 +284,10 @@ impl SegmentKeys {
     #[cfg(test)]
     pub(crate) fn settle(&self) {
         if let Some(rotator) = &self.0.rotator {
-            while rotator.running.load(Ordering::Acquire) {
+            while rotator.running.load(Ordering::Acquire)
+                || rotator.prunes_asked.load(Ordering::Acquire)
+                    > rotator.prunes_served.load(Ordering::Acquire)
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
