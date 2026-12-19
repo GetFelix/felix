@@ -260,6 +260,9 @@ impl SegmentReader {
     #[cold]
     #[inline(never)]
     fn read_header(&self, shard_label: &str) -> Result<&(u64, Option<SegmentKey>)> {
+        // Read lazily, so a segment removed since its plan was made may have
+        // lost its key too. That corruption is never reported: removing a
+        // segment moves the log's generation and the read is planned again.
         let mut buf = [0u8; SEALED_SEGMENT_HEADER_LEN as usize];
         let read = read_at(&self.file, &mut buf, 0)?;
         let held = self

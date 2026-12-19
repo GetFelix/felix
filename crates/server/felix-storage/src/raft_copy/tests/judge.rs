@@ -766,7 +766,7 @@ async fn a_rotation_holds_the_copy_directory_at_every_step() {
     let opened = copies
         .open_copy(SHARD, &dir, "t/ns/orders/0", config())
         .await;
-    crash_point::unprobe();
+    crash_point::unprobe(&parent);
     let opened = opened.expect("rotated");
     let rotation = opened.rotation.clone().expect("rotated");
     assert_eq!(rotation.replaced, Some(old));
@@ -844,7 +844,7 @@ async fn an_open_that_takes_the_new_directory_first_fails_the_rotation_and_the_n
     let refused = copies
         .open_copy(SHARD, &dir, "t/ns/orders/0", config())
         .await;
-    crash_point::unprobe();
+    crash_point::unprobe(&parent);
     assert!(
         refused.as_ref().is_err_and(is_busy),
         "the rotation went on in a directory another open holds"

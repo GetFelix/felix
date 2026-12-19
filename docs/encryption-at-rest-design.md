@@ -322,20 +322,26 @@ keyring in the directory it settles on (`docs/storage-format.md`,
 ## Rotation and re-encryption
 
 - **Data keys** rotate per shard after 7 days or 256 GiB written, whichever
-  is first, and on request. The new key is added to the keyring and the next
-  segment uses it (see `docs/storage-format.md`, "`keyring`: a shard's
-  wrapped data keys"). An old key is removed from the keyring once the last
-  segment that names it is deleted by retention, a Raft purge or compaction.
-  Deleting data therefore destroys its key soon after.
-- **Tenant keys** rotate on request. The control plane adds a new version,
-  every node rewraps its keyrings for that tenant (a small file each) and
-  reports the version it holds, and the old private half is destroyed once
-  every keyring reports the new one. No data is rewritten. On a broker, each
-  refresh that brings a new current key is followed by a rewrap of every open
-  shard's keyring (`KeyringSource::rewrap_open_shards`), and a shard opened
-  later is rewrapped as it opens; the data keys inside are unchanged.
-  `keyrings_on_older_keys` counts the open keyrings still on an older key.
-  The control plane's retirement of the old version is not built yet.
+  is first, and on request. The new key is added to the keyring in the
+  background, off the append path, and the segments made after it use it
+  (see `docs/storage-format.md`, "`keyring`: a shard's wrapped data
+  keys"). An old key is removed from the keyring once the last
+  segment that names it is deleted by retention or a Raft purge. Deleting
+  data therefore destroys its key soon after. Compaction of a cache or
+  counter log deletes segments without that step, so a key whose last
+  segment compaction removed stays until the shard's next rotation or a
+  retention pass that deletes a segment.
+- **Tenant keys** rotate on request. The control plane adds a new version
+  and every node rewraps its keyrings for that tenant (a small file each).
+  No data is rewritten. On a broker, each refresh pass rewraps every open
+  shard's keyring still on an older key
+  (`KeyringSource::rewrap_open_shards`), so a rewrap that failed is tried
+  again at the next pass, and a shard opened later is rewrapped as it opens;
+  the data keys inside are unchanged. `keyrings_on_older_keys` counts only
+  the open shards' keyrings still on an older key. Closed shards, `.kept/`
+  copies, staged Raft snapshots and offloaded copies are neither rewrapped
+  nor counted, so a 0 there does not mean an older tenant key can be
+  destroyed. Retiring an old version safely is not built yet (#3953).
 - **The root key** rotates by rewrapping each tenant key's private half, one
   metadata command per tenant key version. With a root key file:
   1. `felix-broker encryption-root generate --out new.key` writes the new
@@ -344,18 +350,37 @@ keyring in the directory it settles on (`docs/storage-format.md`,
      `FELIX_ENCRYPTION_ROOT_KEY_FILE` and the old file in
      `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`. They open each tenant key
      under the root it names (`RootSet`), so keys under either open.
-  3. The control plane is restarted with `new.key.pub`, so new tenant keys
-     are sealed under the new root.
+  3. Every control-plane member is restarted with `new.key.pub`, so new
+     tenant keys are sealed under the new root. A member still on the old
+     public half would go on sealing new keys under the old root.
   4. `felix-broker encryption-root rotate --from old.key --to new.key.pub`
-     reads every version, reseals each one still under the old root (the
-     same key pair; only its key-encryption key is wrapped again) and puts
-     it back with `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata
-     level 65). The control plane takes only the same key pair sealed under
-     the root it now holds, from an operator with `tenant.manage` on the
-     cluster. `--dry-run` lists what is left, and a second run moves
-     nothing once all are done.
-  5. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
-     and the old file is destroyed. Copies of the old sealed forms remain in
+     first checks that the control plane seals under the new root
+     (`GET /v1/encryption-keys` answers the member's root id) and refuses
+     otherwise. It then reads every version, reseals each one still under
+     the old root (the same key pair; only its key-encryption key is
+     wrapped again) and puts it back with
+     `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65). The
+     control plane takes only the same key pair, with the same sealed
+     private half, under the root it now holds, from an operator with
+     `tenant.manage` on the cluster. A version that does not decode or
+     open is reported and skipped, and the run exits non-zero. `--dry-run`
+     lists what is left, and a second run moves nothing once all are done.
+     Each broker also moves its own copy of a tenant the control plane no
+     longer lists (a deleted tenant, whose keys it keeps) to the new root,
+     at its next refresh while it holds both roots.
+  5. `rotate --check --from old.key --to new.key` must exit 0: it moves nothing
+     and fails while any version is under the old root or a root that is
+     neither, or the control plane does not say it seals under the new one.
+     Given `new.key` itself rather than `new.key.pub`, it also opens every
+     version under the new root, since the control plane cannot check the
+     wrapped key a reseal carries.
+  6. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
+     and the old file is destroyed. A broker that was down through step 4
+     needs the control plane reachable when it starts: its copy still names
+     the old root, and it refuses to start on a key it cannot open, except
+     for a tenant the control plane no longer lists, which it logs
+     (`felix_tenant_keys_dropped_unopened_total`) and leaves out, with that
+     tenant's shards refused. Copies of the old sealed forms remain in
      metadata snapshots and backups taken before step 4, wrapped to the old
      root, so they are unreadable once it is gone.
 

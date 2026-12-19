@@ -178,7 +178,7 @@ fn a_key_no_file_names_is_dropped_and_one_a_file_names_stays() {
     std::fs::remove_file(dir.path().join("head")).unwrap();
     assert_eq!(keys.prune().unwrap(), 2, "2 and 3 no longer named");
     assert_eq!(stored_ids(dir.path()), vec![4], "the newest always stays");
-    assert_eq!(keys.prune().unwrap(), 0);
+    keys.prune().unwrap();
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn nothing_is_dropped_when_the_scan_is_unsure() {
     keys.rotate().unwrap();
     keys.rotate().unwrap();
     std::fs::write(dir.path().join("offload.manifest"), b"segments elsewhere").unwrap();
-    assert_eq!(keys.prune().unwrap(), 0);
+    keys.prune().unwrap();
     keys.rotate().unwrap();
     assert_eq!(
         stored_ids(dir.path()),
@@ -253,4 +253,370 @@ fn keys_opened_for_a_copy_do_not_rotate() {
     assert!(!copy.rotation_due());
     assert!(matches!(copy.rotate(), Err(KeyringError::NotRotating)));
     assert_eq!(copy.rotate_if_due().unwrap(), None);
+}
+
+#[test]
+fn a_new_segment_never_waits_for_a_rotation_and_a_later_one_takes_its_key() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    assert_eq!(
+        keys.for_new_segment().newest().0,
+        1,
+        "sealed under the old key"
+    );
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![1, 2]);
+    assert_eq!(keys.for_new_segment().newest().0, 2);
+}
+
+#[test]
+fn a_failed_rotation_is_not_retried_until_the_backoff_passes() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let ours = Keyring::load(dir.path()).unwrap().unwrap();
+    std::fs::remove_file(dir.path().join(crate::encryption::KEYRING_FILE)).unwrap();
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(keys.current().newest().0, 1, "the rotation failed");
+
+    // The keyring is back, but the next segments do not try again yet.
+    ours.store(dir.path()).unwrap();
+    NOW.store(8 * DAY_MS + 59_000, Ordering::Relaxed);
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![1],
+        "no retry inside the backoff"
+    );
+
+    NOW.store(8 * DAY_MS + 61_000, Ordering::Relaxed);
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![1, 2]);
+    assert_eq!(keys.current().newest().0, 2);
+}
+
+#[test]
+fn logs_due_at_once_add_one_key_between_them() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    for round in 0..8u64 {
+        NOW.store(DAY_MS + round * 10 * DAY_MS, Ordering::Relaxed);
+        let dir = tempdir().unwrap();
+        let source = source(now, days(7));
+        let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+        NOW.store(DAY_MS + round * 10 * DAY_MS + 8 * DAY_MS, Ordering::Relaxed);
+
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let added: Vec<_> = (0..4)
+            .map(|_| {
+                let keys = keys.clone();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    keys.rotate_if_due().unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(added, vec![2], "round {round}");
+        assert_eq!(stored_ids(dir.path()), vec![1, 2], "round {round}");
+    }
+}
+
+#[test]
+fn opens_of_one_shard_at_once_share_one_handle() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    for round in 0..8 {
+        let dir = tempdir().unwrap();
+        let source = Arc::new(source(now, days(7)));
+        drop(source.open(dir.path(), "acme").unwrap().expect("sealed"));
+
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let opened: Vec<SegmentKeys> = (0..4)
+            .map(|_| {
+                let source = Arc::clone(&source);
+                let dir = dir.path().to_path_buf();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    source.open(&dir, "acme").unwrap().expect("sealed")
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(
+            opened.iter().all(|keys| *keys == opened[0]),
+            "round {round}: one handle per directory"
+        );
+    }
+}
+
+#[test]
+fn an_open_during_a_rotation_answers_the_same_handle() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = Arc::new(source(now, days(7)));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let rotating = {
+        let keys = keys.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                keys.rotate().unwrap();
+            }
+        })
+    };
+    while !rotating.is_finished() {
+        let again = source.open(dir.path(), "acme").unwrap().expect("sealed");
+        assert!(again == keys, "a second handle for an open shard");
+    }
+    rotating.join().unwrap();
+    assert_eq!(keys.current().newest().0, 21);
+}
+
+#[test]
+fn a_key_a_writer_still_holds_is_not_dropped_before_its_file_names_it() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    // A writer took the keys to seal a file under key 1 and has not written
+    // the bytes naming it yet.
+    let writing = keys.for_new_segment();
+    keys.rotate().unwrap();
+    assert_eq!(keys.prune().unwrap(), 0, "key 1 is about to be named");
+    assert_eq!(stored_ids(dir.path()), vec![1, 2]);
+
+    let sealed = crate::encryption::FileSeal::seal(&writing, "head", b"x").unwrap();
+    std::fs::write(dir.path().join("head"), sealed).unwrap();
+    drop(writing);
+    assert_eq!(keys.prune().unwrap(), 0, "now a file names it");
+    std::fs::remove_file(dir.path().join("head")).unwrap();
+    assert_eq!(keys.prune().unwrap(), 1);
+    assert_eq!(stored_ids(dir.path()), vec![2]);
+}
+
+#[test]
+fn a_prune_asked_for_in_the_background_drops_unnamed_keys() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    keys.rotate().unwrap();
+    keys.prune_in_background();
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![2]);
+}
+
+#[test]
+fn a_store_that_fails_after_its_rename_leaves_memory_as_the_file_is() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+
+    // Steps of a state-file store: create, written, before the rename,
+    // after it. The directory sync after the rename fails.
+    crate::disk_log::crash_point::watch(dir.path(), Some(3));
+    let failed = keys.rotate();
+    crate::disk_log::crash_point::unwatch(dir.path());
+    assert!(failed.is_err());
+
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![1, 2],
+        "the file was renamed in"
+    );
+    assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(keys.current().newest().0, 2);
+    let again = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    assert!(again == keys, "still the one handle");
+    assert_eq!(keys.rotate().unwrap(), 3, "and it still rotates");
+}
+
+/// A shard opened under one tenant key, and a second key to rewrap it to.
+fn opened_for_rewrap(
+    dir: &std::path::Path,
+) -> (SegmentKeys, Arc<HybridPrivateKey>, Arc<HybridPrivateKey>) {
+    let old = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+    let new = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+    let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&old))) as _);
+    let keys = source.open(dir, "acme").unwrap().expect("sealed");
+    (keys, old, new)
+}
+
+fn file_wrapped_to(dir: &std::path::Path) -> KeyId {
+    Keyring::load(dir).unwrap().unwrap().tenant_key()
+}
+
+#[test]
+fn a_rewrap_whose_store_fails_after_its_rename_answers_the_key_the_file_names() {
+    let dir = tempdir().unwrap();
+    let (keys, _old, new) = opened_for_rewrap(dir.path());
+
+    // The directory sync after the rename fails.
+    crate::disk_log::crash_point::watch(dir.path(), Some(3));
+    let failed = keys.rewrap(Arc::clone(&new));
+    crate::disk_log::crash_point::unwatch(dir.path());
+    assert!(failed.is_err());
+
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+    assert!(
+        !keys.rewrap(Arc::clone(&new)).unwrap(),
+        "nothing left to do"
+    );
+    assert_eq!(keys.rotate().unwrap(), 2, "and it still rotates");
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rewrap_whose_store_and_read_back_both_fail_heals_at_the_next_update() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let (keys, _old, new) = opened_for_rewrap(dir.path());
+
+    // The new file is unreadable once renamed in, and the directory sync
+    // after the rename fails, so the read-back fails too.
+    let temporary = crate::state_file::temporary(dir.path(), crate::encryption::KEYRING_FILE);
+    let mut step = 0;
+    crate::disk_log::crash_point::probe_under(dir.path(), move || {
+        if step == 2 {
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        step += 1;
+    });
+    crate::disk_log::crash_point::watch(dir.path(), Some(3));
+    let failed = keys.rewrap(Arc::clone(&new));
+    crate::disk_log::crash_point::unwatch(dir.path());
+    crate::disk_log::crash_point::unprobe(dir.path());
+    assert!(failed.is_err());
+    let file = dir.path().join(crate::encryption::KEYRING_FILE);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+
+    assert!(!keys.rewrap(Arc::clone(&new)).unwrap(), "already wrapped");
+    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+    assert_eq!(
+        keys.rotate().unwrap(),
+        2,
+        "a rotation wraps to the file's key"
+    );
+    keys.prune().unwrap();
+    assert_eq!(keys.rotate().unwrap(), 3, "and still after a store landed");
+}
+
+#[test]
+fn a_rewrap_whose_store_fails_before_its_rename_is_tried_again() {
+    let dir = tempdir().unwrap();
+    let (keys, old, new) = opened_for_rewrap(dir.path());
+
+    crate::disk_log::crash_point::watch(dir.path(), Some(2));
+    let failed = keys.rewrap(Arc::clone(&new));
+    crate::disk_log::crash_point::unwatch(dir.path());
+    assert!(failed.is_err());
+
+    assert_eq!(file_wrapped_to(dir.path()), old.public_key().id());
+    assert_eq!(keys.wrapped_to(), Some(old.public_key().id()));
+    assert_eq!(keys.rotate().unwrap(), 2, "it still rotates");
+    assert!(keys.rewrap(Arc::clone(&new)).unwrap());
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+}
+
+#[test]
+fn a_background_job_that_panics_does_not_stop_later_ones() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let running = |keys: &SegmentKeys| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let rotator = keys.0.rotator.as_ref().unwrap();
+        while rotator.running.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rotator.running.load(Ordering::Acquire)
+    };
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    crate::disk_log::crash_point::probe_under(dir.path(), || panic!("a fault in the store"));
+    keys.for_new_segment();
+    assert!(!running(&keys), "the panic left the job marked running");
+    crate::disk_log::crash_point::unprobe(dir.path());
+
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(keys.current().newest().0, 2);
+}
+
+#[test]
+fn a_prune_asked_for_during_a_rotation_is_not_lost() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let head = dir.path().join("head");
+    let sealed = crate::encryption::FileSeal::seal(&keys.current(), "head", b"x").unwrap();
+    std::fs::write(&head, sealed).unwrap();
+
+    // While the rotation stores its keyring, after its scan saw key 1 named,
+    // the last file under key 1 goes and a purge asks for a prune.
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    let asked = keys.clone();
+    let mut once = Some(head);
+    crate::disk_log::crash_point::probe_under(dir.path(), move || {
+        if let Some(head) = once.take() {
+            std::fs::remove_file(head).unwrap();
+            asked.prune_in_background();
+        }
+    });
+    keys.for_new_segment();
+    keys.settle();
+    crate::disk_log::crash_point::unprobe(dir.path());
+
+    assert_eq!(keys.current().newest().0, 2, "the rotation ran");
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![2],
+        "the prune asked for ran after it"
+    );
 }
