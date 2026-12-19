@@ -564,7 +564,7 @@ tasks:
           cd crates/server/felix-storage/fuzz &&
           cargo +nightly fuzz run {{.ITEM}}
           -- -max_total_time={{.SECONDS}}
-      - for: ["wrapped_key", "key_file"]
+      - for: ["wrapped_key", "key_file", "tenant_key"]
         cmd: >
           cd crates/server/felix-keys/fuzz &&
           cargo +nightly fuzz run {{.ITEM}}

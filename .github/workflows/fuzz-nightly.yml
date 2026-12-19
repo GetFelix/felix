@@ -77,6 +77,7 @@ jobs:
           - { target: raft_snapshot, dir: crates/server/felix-storage/fuzz }
           - { target: wrapped_key, dir: crates/server/felix-keys/fuzz }
           - { target: key_file, dir: crates/server/felix-keys/fuzz }
+          - { target: tenant_key, dir: crates/server/felix-keys/fuzz }
     env:
       TARGET: ${{ matrix.target }}
       SECONDS_PER_TARGET: ${{ inputs.seconds || '1500' }}
