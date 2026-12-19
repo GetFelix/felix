@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797658233075,
+  "lastUpdate": 1797722903536,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87880,6 +87880,58 @@ window.BENCHMARK_DATA = {
             "range": "118312.61",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1296637.28\nmean: 1241361.79\nstdev: 118312.61\ncv: 9.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d4cbbce3baca0d597a066c6c51a1f4590dbaf521",
+          "message": "storage: count plaintext segments of sealing shards; bench --encrypt (#3975)\n\n* storage: count plaintext segments of sealing shards; bench --encrypt\n\nA shard that gains a keyring keeps its older segments in the clear until\nretention removes them, and nothing told an operator when none were left.\n\nfelix_storage_plaintext_segments counts the segments still in the clear\nunder the shards open with a rotating keyring. Each shard is measured in\nthe background (one coalescing thread, like the kept-copy gauges) when its\nkeyring handle is made and again after every prune, which runs after a\nrotation, a retention pass that removed segments and a Raft purge: the\nmoments a segment can go. Nothing new is written in the clear once a shard\nhas a keyring, so the count only falls between measures. A shard leaves\nthe count when its last keyring handle drops; handles are counted, since a\nshard can be opened again before an older handle goes. The walk reuses the\nnamed-key scan's header classification (plaintext_segments).\n\nfelix-log-tool bench --encrypt seals the record log under a keyring made\nfor the run, and the JSON line carries \"encrypted\", so the seal's cost on\nthe append path can be measured next to the other storage budgets.\n\nTesting: a shard written in the clear and reopened with a keyring is\ncounted on open, falls as retention removes its old segments, and leaves\nthe count once closed; the bench writes only sealed segments with\n--encrypt, and parses the flag.\n\nSpec-Unaffected: a gauge and a benchmark switch; no format or protocol change\n\n* storage: count plaintext segments in every prune's scan\n\nA rotation prunes through add_key, not prune(), so it never re-measured\nthe plaintext gauge. The count now comes from the scan that every prune\nalready makes (rotation, background rotation, retention, purge), which\nalso drops the second walk of the shard. A background measure a prune\novertook no longer overwrites the fresher count, and the measure queue\nis a VecDeque with a set, so many shards opening at once queue in O(1).\n\na_rotation_counts_the_plaintext_segments_again failed without the fix\n(count stayed 2 after one plaintext segment went and the keys rotated).\n\n* storage: order plaintext gauge counts, and count again after a failed prune\n\nA prune that failed before its scan (keyring replaced or unreadable,\ntenant key missing, scan error) left the gauge counting segments\nretention had removed; it now queues a background measure. Each scan\ntakes a generation when it starts, and a count from an older scan no\nlonger replaces one from a newer scan that finished first.\n\nWithout the fixes, a_prune_that_fails_still_counts_the_plaintext_segments_again\n(count stayed 2) and an_older_scan_finishing_last_does_not_replace_a_newer_count\n(older count 5 replaced 1) failed.",
+          "timestamp": "2026-12-19T23:15:56Z",
+          "tree_id": "0bee07d806d5024b427eef13ab853ec1b4ec41f4",
+          "url": "https://github.com/GetFelix/felix/commit/d4cbbce3baca0d597a066c6c51a1f4590dbaf521"
+        },
+        "date": 1797722902806,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 544051.07,
+            "range": "35526.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544051.07\nmean: 533351.19\nstdev: 35526.70\ncv: 6.66%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 544051.07,
+            "range": "35526.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544051.07\nmean: 533351.19\nstdev: 35526.70\ncv: 6.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 131213.38,
+            "range": "1119.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 131213.38\nmean: 131107.94\nstdev: 1119.93\ncv: 0.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1312133.8,
+            "range": "11199.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1312133.80\nmean: 1311079.41\nstdev: 11199.33\ncv: 0.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
