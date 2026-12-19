@@ -1,0 +1,1 @@
+- A tenant deleted and made again no longer stays plaintext when the new tenant has a key: the broker drops its "no key" answer when the tenant appears and asks again, and a shard opened meanwhile is refused. A refused keyring is also recognized when a Raft copy is restored.

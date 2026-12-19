@@ -229,3 +229,29 @@ fn a_refused_open_is_told_apart_from_an_io_fault() {
     // A plain I/O fault carries no keyring error.
     assert!(refused_keyring(&io::Error::other("disk")).is_none());
 }
+
+/// The Raft restore path opens through `keyed_in_as`; a refused keyring must
+/// still be recognizable there.
+#[cfg(feature = "raft")]
+#[test]
+fn a_refused_raft_open_stays_recognizable() {
+    use crate::log::LogConfig;
+
+    let held = Arc::new(Held::default());
+    held.unknown.lock().insert("t1".into());
+    let config = LogConfig {
+        keyrings: Some(Keyrings::new(source(&held))),
+        tenant: Some(Arc::from("t1")),
+        ..LogConfig::default()
+    };
+    let root = tempdir().unwrap();
+    let dir = root.path().join("shard");
+
+    let status = config.tenant_status();
+    let refused = config.keyed_in_as(&dir, status).unwrap_err();
+    assert!(matches!(
+        refused_keyring(&refused),
+        Some(KeyringError::UnknownTenantKey(_))
+    ));
+    assert!(crate::error::StorageError::Io(refused).key_unavailable());
+}

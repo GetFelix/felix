@@ -793,6 +793,11 @@ where
         let status = Arc::clone(&tenant_key_status);
         move |tenant| status.tenant_deleted(tenant)
     });
+    // ... and one that appears drops any "no key" answer taken before it did.
+    broker.on_tenant_added({
+        let status = Arc::clone(&tenant_key_status);
+        move |tenant| status.tenant_added(tenant)
+    });
     let controlplane_task = sync::spawn_catalog_sync(
         &config,
         &broker,

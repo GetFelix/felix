@@ -214,3 +214,30 @@ async fn parents_created_from_the_view_go_when_the_snapshot_lacks_them() -> Resu
     assert!(!broker.stream_exists("t2", "ns", "orphan").await);
     Ok(())
 }
+
+/// A tenant deleted and made again while the feed was missed is registered
+/// already when the snapshot lists it, so only the snapshot can tell the
+/// tenant-key store its "no key" answer is stale.
+#[tokio::test]
+async fn a_snapshot_listing_a_registered_tenant_tells_the_added_hook() -> Result<()> {
+    let seen = StdArc::new(AtomicUsize::new(0));
+    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
+    broker.on_tenant_added({
+        let seen = StdArc::clone(&seen);
+        move |tenant| {
+            assert_eq!(tenant, "t1");
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    broker.register_tenant("t1").await?;
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "registered now");
+
+    let (addr, stop, handle) = serve_router(restored_control_plane()).await?;
+    let source = HttpSource::new(build_test_client()?, format!("http://{addr}"));
+    let mut state = SyncState::new();
+    sync_into(&broker, &source, None, &mut state).await?;
+    let _ = stop.send(());
+    handle.await?;
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "told by the snapshot too");
+    Ok(())
+}
