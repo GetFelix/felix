@@ -2820,12 +2820,18 @@ rotation, a retention pass that removed segments, and a Raft purge that
 removed the last segment under a key each read which keys the shard's files
 name: a segment's seal, a sealed snapshot's or sealed file's key id, in the
 shard's directory with everything under it (a staging log) and in the
-copies `.kept/` holds for it. Entries older than the newest that no file
-names are removed and the keyring is stored, synced. The newest, and any
-key a log may be sealing under now, always stays. When the scan cannot be
-sure, nothing is removed: a file it cannot read, a segment header that does
-not decode (one being made), or a shard with an `offload.manifest`, whose
-copies in the object store name keys no local file does. The scan is in
+copies `.kept/` holds for it. The rotation and the purge do it on the
+rotation's own thread, so neither holds up a log. Entries that no file
+names are removed and the keyring is stored, synced. The newest always
+stays, and so does the key of any writer that took the keys and has not yet
+written the bytes that name its key. A writer holds what it took until
+then, and the held copies are checked before the files are scanned, so a
+writer that lets go in between has already written its file. That is also
+why an empty file, such as a spare segment, can count as naming no key. When the scan cannot be sure, nothing
+is removed: a file it cannot read, a segment header that does not decode
+(torn by a crash or still being written), or a shard with an
+`offload.manifest`, whose copies in the object store name keys no local
+file does. The scan is in
 [`encryption/named.rs`](../crates/server/felix-storage/src/encryption/named.rs).
 
 A provider opens a shard's keyring as it opens the shard. A shard with a

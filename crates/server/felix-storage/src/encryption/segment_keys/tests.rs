@@ -396,5 +396,43 @@ fn an_open_during_a_rotation_answers_the_same_handle() {
         assert!(again == keys, "a second handle for an open shard");
     }
     rotating.join().unwrap();
-    assert_eq!(stored_ids(dir.path()).len(), 21);
+    assert_eq!(keys.current().newest().0, 21);
+}
+
+#[test]
+fn a_key_a_writer_still_holds_is_not_dropped_before_its_file_names_it() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    // A writer took the keys to seal a file under key 1 and has not written
+    // the bytes naming it yet.
+    let writing = keys.for_new_segment();
+    keys.rotate().unwrap();
+    assert_eq!(keys.prune().unwrap(), 0, "key 1 is about to be named");
+    assert_eq!(stored_ids(dir.path()), vec![1, 2]);
+
+    let sealed = crate::encryption::FileSeal::seal(&writing, "head", b"x").unwrap();
+    std::fs::write(dir.path().join("head"), sealed).unwrap();
+    drop(writing);
+    assert_eq!(keys.prune().unwrap(), 0, "now a file names it");
+    std::fs::remove_file(dir.path().join("head")).unwrap();
+    assert_eq!(keys.prune().unwrap(), 1);
+    assert_eq!(stored_ids(dir.path()), vec![2]);
+}
+
+#[test]
+fn a_prune_asked_for_in_the_background_drops_unnamed_keys() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    keys.rotate().unwrap();
+    keys.prune_in_background();
+    keys.settle();
+    assert_eq!(stored_ids(dir.path()), vec![2]);
 }
