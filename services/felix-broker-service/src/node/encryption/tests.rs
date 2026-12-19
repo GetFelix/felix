@@ -223,3 +223,122 @@ async fn a_transit_root_that_cannot_be_reached_stops_the_start() {
     let message = format!("{err:#}");
     assert!(message.contains("must be https"), "{message}");
 }
+
+/// A copy holding `t1` sealed under `t1_root` and `t2` under `t2_root`, for
+/// group-a. Answers both tenant key ids.
+fn copy_with_two_roots(
+    dir: &Path,
+    t1_root: &LocalCustody,
+    t2_root: &LocalCustody,
+) -> (felix_keys::KeyId, felix_keys::KeyId) {
+    use base64::Engine as _;
+    let mut tenants = std::collections::BTreeMap::new();
+    let mut ids = Vec::new();
+    for (tenant, root) in [("t1", t1_root), ("t2", t2_root)] {
+        let private = felix_keys::HybridPrivateKey::generate().unwrap();
+        let sealed = felix_keys::SealedTenantKey::seal(
+            &private,
+            root,
+            &felix_keys::SealedTenantKey::context("group-a", tenant),
+        )
+        .unwrap();
+        let kid = sealed.id().to_string();
+        ids.push(sealed.id());
+        tenants.insert(
+            tenant.to_string(),
+            tenant_keys::Tenant {
+                current: kid.clone(),
+                keys: vec![tenant_keys::Sealed {
+                    kid,
+                    sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
+                }],
+            },
+        );
+    }
+    tenant_keys::write(dir, &tenant_keys::Snapshot { tenants }).unwrap();
+    (ids[0], ids[1])
+}
+
+#[tokio::test]
+async fn during_a_root_rotation_tenant_keys_open_under_the_old_root_and_the_new() {
+    use felix_storage::encryption::TenantKeys as _;
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    old.save(&dir.path().join("old.key")).unwrap();
+    new.save(&dir.path().join("new.key")).unwrap();
+    controlplane_group::write(dir.path(), "group-a").unwrap();
+    let (t1, t2) = copy_with_two_roots(dir.path(), &old, &new);
+
+    // Nothing listens there, so the copy is used.
+    let only_new = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        encryption_root_key_file: Some(dir.path().join("new.key")),
+        controlplane_sync_interval_ms: 60_000,
+        ..BrokerConfig::default()
+    };
+    let err = keyrings(
+        &only_new,
+        Some(dir.path()),
+        &None,
+        &shutdown,
+        &Default::default(),
+    )
+    .await
+    .expect_err("a key under the old root does not open without it");
+    assert!(format!("{err:#}").contains("t1"), "{err:#}");
+
+    let both = BrokerConfig {
+        encryption_previous_root_key_files: vec![dir.path().join("old.key")],
+        ..only_new
+    };
+    let encryption = keyrings(
+        &both,
+        Some(dir.path()),
+        &None,
+        &shutdown,
+        &Default::default(),
+    )
+    .await
+    .unwrap()
+    .expect("keyrings");
+    shutdown.cancel();
+    assert!(
+        encryption.keys.by_id("t1", t1).is_some(),
+        "under the old root"
+    );
+    assert!(
+        encryption.keys.by_id("t2", t2).is_some(),
+        "under the new root"
+    );
+}
+
+#[tokio::test]
+async fn a_previous_root_key_that_does_not_load_stops_the_start() {
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    LocalCustody::generate()
+        .unwrap()
+        .save(&dir.path().join("root.key"))
+        .unwrap();
+    let config = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        encryption_root_key_file: Some(dir.path().join("root.key")),
+        encryption_previous_root_key_files: vec![dir.path().join("missing.key")],
+        ..BrokerConfig::default()
+    };
+    let err = keyrings(
+        &config,
+        Some(dir.path()),
+        &None,
+        &shutdown,
+        &Default::default(),
+    )
+    .await
+    .expect_err("refused");
+    assert!(
+        format!("{err:#}").contains("load the previous encryption root key"),
+        "{err:#}"
+    );
+}

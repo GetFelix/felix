@@ -2332,6 +2332,29 @@ post-quantum key exchange (`X25519MLKEM768` and the other ML-KEM hybrids),
 since entries cross them decoded. Every Felix build offers that group
 first, so this refuses no Felix peer.
 
+### `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
+
+**Description**: Earlier encryption root key files (`FLKK`, mode `0600`),
+comma-separated, held while a root rotation moves the tenant keys to the
+current root. The broker opens a tenant key under whichever root it names,
+the current one or one of these, and seals nothing under them.
+
+**Type**: Comma-separated paths
+
+**Default**: unset
+
+**Example**:
+```bash
+export FELIX_ENCRYPTION_ROOT_KEY_FILE="/etc/felix/encryption-root-2027.key"
+export FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES="/etc/felix/encryption-root.key"
+```
+
+**Behaviour**: Needs a current root, `FELIX_ENCRYPTION_ROOT_KEY_FILE` or
+`FELIX_ENCRYPTION_TRANSIT_ADDR`, so a file root can also move to a KMS one.
+A file that does not load stops startup. Remove it once every tenant key
+is sealed under the current root; see "Rotation and re-encryption" in the
+encryption at rest design.
+
 ### `FELIX_ENCRYPTION_TRANSIT_ADDR`
 
 **Description**: Holds the encryption root key in OpenBao or Vault instead

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use felix_keys::{KeyCustody, LocalCustody, TransitCustody};
+use felix_keys::{KeyCustody, LocalCustody, RootSet, TransitCustody};
 use felix_storage::encryption::{KeyringSource, Keyrings};
 use tokio_util::sync::CancellationToken;
 
@@ -116,9 +116,36 @@ struct Root {
     describe: String,
 }
 
-/// The root key the configuration names, from a file or a transit KMS.
-/// Neither is `None`; `validate` refuses both.
+/// The root key the configuration names, from a file or a transit KMS,
+/// with the earlier root files that still open tenant keys during a root
+/// rotation. Neither is `None`; `validate` refuses both.
 fn custody(config: &BrokerConfig) -> Result<Option<Root>> {
+    let Some(current) = current_custody(config)? else {
+        return Ok(None);
+    };
+    if config.encryption_previous_root_key_files.is_empty() {
+        return Ok(Some(current));
+    }
+    let mut previous: Vec<Arc<dyn KeyCustody>> = Vec::new();
+    let mut named = Vec::new();
+    for path in &config.encryption_previous_root_key_files {
+        let custody = LocalCustody::load(path)
+            .with_context(|| format!("load the previous encryption root key {}", path.display()))?;
+        previous.push(Arc::new(custody));
+        named.push(path.display().to_string());
+    }
+    Ok(Some(Root {
+        custody: Arc::new(RootSet::new(current.custody, previous)),
+        describe: format!(
+            "{}, opening keys under {} too",
+            current.describe,
+            named.join(", ")
+        ),
+    }))
+}
+
+/// The root key new tenant keys are sealed under.
+fn current_custody(config: &BrokerConfig) -> Result<Option<Root>> {
     if let Some(path) = &config.encryption_root_key_file {
         let custody = LocalCustody::load(path)
             .with_context(|| format!("load the encryption root key {}", path.display()))?;

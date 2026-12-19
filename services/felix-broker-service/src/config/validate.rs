@@ -174,6 +174,13 @@ impl BrokerConfig {
                  the root key is held in one place"
             );
         }
+        if !self.encryption_previous_root_key_files.is_empty() && !self.encrypts() {
+            anyhow::bail!(
+                "FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES is set without a current root key: \
+                 set FELIX_ENCRYPTION_ROOT_KEY_FILE or FELIX_ENCRYPTION_TRANSIT_ADDR to the \
+                 root the earlier ones are being replaced by"
+            );
+        }
         if self.encrypts() && self.controlplane_url.is_none() {
             anyhow::bail!(
                 "an encryption root key is set but FELIX_CONTROLPLANE_URL is not: \
