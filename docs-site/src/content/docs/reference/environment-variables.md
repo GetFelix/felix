@@ -2323,8 +2323,10 @@ keys in `tenant_keys` under the storage directory and starts from it when
 the control plane does not answer. With neither, it retries for 30 seconds
 and then stops. It reads the keys again every
 `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`. A shard opened before its tenant had
-a key stays in the clear until it opens again. The control plane holds only
-the public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`).
+a key stays in the clear until it opens again. In a cluster nothing is
+sealed until the fleet has finalized `encrypted_storage`
+([Upgrades](/deployment/upgrades/#encrypted_storage)). The control plane
+holds only the public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`).
 
 ## Next Steps
 

@@ -387,14 +387,14 @@ supports and the ones an operator has enabled:
   "enabled": [], "serving_nodes": 3 }
 ```
 
-A broker reports twenty-seven features: `generation_start`, `majority_ack`,
+A broker reports twenty-eight features: `generation_start`, `majority_ack`,
 `lease_free_reads`, `jump_hash_routing`, `atomic_commit`,
 `publisher_principal`, `fenced_caches`, `stream_incarnations`,
 `group_cursor_dependencies`, `cache_incarnations`, `head_trim`,
 `raft_head_trim`, `record_headers`, `raft_record_headers`,
 `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
-`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform`, `raft_abandon`, `raft_memory_shards`, `raft_snapshot_offsets`, `raft_reform_offsets`, `raft_batch_entries` and `raft_cache_batch_entries`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
-Every feature but `publisher_principal`, `raft_written_commit`, `raft_batch_entries` and `raft_cache_batch_entries` is the 0.8 baseline: registration answers 409 `below_baseline`, before anything is finalized, for a broker that does not report all of them, since such a broker predates 0.8.
+`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform`, `raft_abandon`, `raft_memory_shards`, `raft_snapshot_offsets`, `raft_reform_offsets`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
+Every feature but `publisher_principal`, `raft_written_commit`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage` is the 0.8 baseline: registration answers 409 `below_baseline`, before anything is finalized, for a broker that does not report all of them, since such a broker predates 0.8.
 `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them.
 Two more, `joint_fence` and `replica_election`, belonged to the 0.7 replica election, which is gone with the 0.7 replication protocol. No broker reports the capability they need, so the finalize is refused (see
 [Retired settings](/release-notes/upgrading-to-0-8/#retired-settings)).

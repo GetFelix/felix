@@ -288,6 +288,9 @@ broker has not heard of is refused as unavailable until the control plane
 answers for it. A
 shard is sealed from the first segment it creates after its tenant has a
 key, so one opened before that stays in the clear until it opens again.
+A cluster member makes no new keyring before its fleet has finalized
+`encrypted_storage` (`TenantKeyStore::seal_when`).
+
 After a restart with the control plane unreachable, the copy lists only
 tenants that have keys, so a tenant not known to encrypt reads as unknown and
 its shards are refused until the control plane has answered once: the broker
@@ -362,10 +365,17 @@ nothing that needs a key and stays unready, naming the backend, rather than
 serving some shards and not others. A KMS outage after startup does not
 affect open shards: their keys are in memory.
 
-A pre-0.9 build cannot read version 10 segments. The first encrypted write
-leaves an `encrypted-storage` marker at the durable root, as `record-headers`
-does, and older builds refuse to start on it rather than taking an encrypted
-segment for a damaged one.
+A pre-0.9 build cannot read version 10 segments: it would take one for a
+damaged segment. So sealing waits for the `encrypted_storage` fleet feature.
+Until it is finalized a broker makes no new keyring, though a shard that
+already has one opens under it. A new cluster finalizes it at its first
+registration; a cluster upgraded from 0.8 leaves it to the operator, so the
+upgrade can be rolled back until then. Once it is finalized the control plane
+refuses a broker that does not report it, before that broker opens its
+storage. The first encrypted write leaves an `encrypted-storage` marker at the
+durable root, as `record-headers` does, and a directory with the marker
+refuses to join a fleet without the feature
+(`cluster::membership::join_refusal`).
 
 ## Channels that carry keys
 

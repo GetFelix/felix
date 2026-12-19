@@ -40,7 +40,31 @@ fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
 }
 
 fn store(root: LocalCustody) -> TenantKeyStore {
-    TenantKeyStore::new(Arc::new(root), CLUSTER)
+    let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
+    store.seal_when(|| true);
+    store
+}
+
+#[test]
+fn no_new_keyring_is_made_until_sealing_is_allowed_but_old_ones_open() {
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+        .unwrap();
+    assert!(store.current("t1").is_none(), "no gate yet");
+    assert!(store.by_id("t1", id).is_some(), "a keyring on disk opens");
+
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = Arc::clone(&allowed);
+    store.seal_when(move || gate.load(std::sync::atomic::Ordering::Acquire));
+    assert!(store.current("t1").is_none(), "fleet has not finalized");
+    allowed.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id);
+
+    store.seal_when(|| false);
+    assert!(store.current("t1").is_some(), "the first gate stays");
 }
 
 #[test]
@@ -372,6 +396,61 @@ async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
         .await
         .expect("stops on shutdown")
         .unwrap();
+}
+
+#[test]
+fn before_the_fleet_seals_every_tenant_is_plaintext() {
+    let root = LocalCustody::generate().unwrap();
+    let (good, _) = sealed(&root, CLUSTER, "t1");
+    let (other_cluster, _) = sealed(&root, "group-b", "t2");
+    let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
+    store
+        .apply(&snapshot(vec![
+            ("t1", tenant(&[&good], &good)),
+            ("t2", tenant(&[&other_cluster], &other_cluster)),
+        ]))
+        .unwrap_err();
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = Arc::clone(&ready);
+    store.seal_when(move || gate.load(std::sync::atomic::Ordering::SeqCst));
+    for tenant in ["t1", "t2"] {
+        assert!(
+            matches!(store.status(tenant), TenantStatus::Plaintext),
+            "{tenant}: no keyring is made, so none is needed to open"
+        );
+    }
+    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(store.status("t1"), TenantStatus::Encrypts(_)));
+    assert!(matches!(store.status("t2"), TenantStatus::Unknown));
+}
+
+#[test]
+fn before_the_gate_is_set_every_tenant_is_unknown_and_nothing_opens() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (good, _) = sealed(&root, CLUSTER, "t1");
+    let store = Arc::new(TenantKeyStore::new(Arc::new(root), CLUSTER));
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&good], &good))]))
+        .unwrap();
+    for tenant in ["t1", "never-heard-of"] {
+        assert!(
+            matches!(store.status(tenant), TenantStatus::Unknown),
+            "{tenant}: a log that opens before the gate is set must be refused"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let shard = dir.path().join("shard");
+    let source = KeyringSource::new(CLUSTER, store);
+    let err = source.open(&shard, "t1").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            felix_storage::encryption::KeyringError::UnknownTenantKey(_)
+        ),
+        "{err}"
+    );
+    assert!(!shard.exists(), "a refused open creates nothing");
 }
 
 #[tokio::test]

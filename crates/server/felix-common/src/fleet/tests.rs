@@ -239,6 +239,7 @@ fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_written_co
             .copied()
             .collect::<Vec<_>>(),
         vec![
+            ENCRYPTED_STORAGE.name(),
             PUBLISHER_PRINCIPAL.name(),
             RAFT_BATCH_ENTRIES.name(),
             RAFT_CACHE_BATCH_ENTRIES.name(),
@@ -355,6 +356,9 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         "raft_batch_entries" => Off::FailsClosed,
         // Off, a leader writes each cache write as an entry of its own.
         "raft_cache_batch_entries" => Off::FailsClosed,
+        // Off, a shard without a keyring opens plaintext, which every build
+        // reads; one with a keyring still opens under it.
+        "encrypted_storage" => Off::FailsClosed,
         // Read by the control plane, which refuses an abandon until it is
         // finalized.
         "raft_abandon"

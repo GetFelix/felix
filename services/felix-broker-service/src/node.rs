@@ -430,9 +430,10 @@ where
     // keyring when it opens.
     let tenant_key_status = Arc::new(crate::cluster::tenant_keys::Status::default());
     let mut durable_config = durable_config;
+    let mut tenant_keys = None;
     if let Some(durable) = durable_config.as_mut() {
-        durable.log.keyrings = tokio::select! {
-            keyrings = encryption::keyrings(&config, durable_root.as_deref(), &credential, &sync_shutdown, &tenant_key_status) => keyrings?,
+        let encryption = tokio::select! {
+            encryption = encryption::keyrings(&config, durable_root.as_deref(), &credential, &sync_shutdown, &tenant_key_status) => encryption?,
             () = shutdown.as_mut() => {
                 tracing::info!("stopped before the tenant keys were read; nothing was opened");
                 sync_shutdown.cancel();
@@ -440,6 +441,10 @@ where
                 return Ok(());
             }
         };
+        if let Some(encryption) = encryption {
+            durable.log.keyrings = Some(encryption.keyrings);
+            tenant_keys = Some(encryption.keys);
+        }
     }
     let stored =
         startup::open_storage(&config, durable_config.zip(run.lock()), registered.as_ref())?;
@@ -493,6 +498,21 @@ where
         None if standalone_raft => crate::shards::raft::standalone::fleet_of_one(),
         None => felix_common::fleet::FleetGate::new(reported),
     });
+    // A sealed segment is one an older build takes for damage, so a cluster
+    // member makes new keyrings once its fleet has finalized
+    // `encrypted_storage`; a lone broker has no older peer. The fleet is
+    // known only after storage opens, so until this is set every tenant
+    // answers unknown and a shard that opens first is refused, not written
+    // in the clear. Nothing opens a tenant's shard before then: the stores
+    // open their shards on first use, and Raft shards start below.
+    if let Some(keys) = &tenant_keys {
+        if config.membership.is_some() {
+            let fleet = Arc::clone(&fleet);
+            keys.seal_when(move || fleet.supports(felix_common::fleet::ENCRYPTED_STORAGE));
+        } else {
+            keys.seal_when(|| true);
+        }
+    }
     // One engine for every user: client listeners, the Kafka and MQTT writes,
     // forwarded writes, the read bounds and the peer handler.
     let engine = Arc::new(

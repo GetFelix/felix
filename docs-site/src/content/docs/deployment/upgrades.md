@@ -159,8 +159,10 @@ records included, before it refuses to start.
 
 **Every 0.8 cluster starts with them finalized.** There is no older build to
 roll back to, so the control plane finalizes every feature its brokers
-report, in order, except two. `publisher_principal` stays an opt-in because
-it grows every record by its publisher's id. `raft_written_commit` relaxes
+report, in order, except three. `publisher_principal` stays an opt-in because
+it grows every record by its publisher's id. `encrypted_storage` is
+finalized only on a new cluster ([below](#encrypted_storage)).
+`raft_written_commit` relaxes
 how often Raft logs fsync, so the control plane finalizes it only on a new
 cluster: one whose shards were never placed on a broker, whose control plane
 was never restored from a backup, and whose brokers have not registered
@@ -173,8 +175,8 @@ no broker reports them, so neither can be finalized. If a control-plane
 member is still starting when the brokers register, the control plane
 retries in the background for up to ten minutes and then logs a warning;
 its placement passes keep trying after that. The runbook below applies to
-`publisher_principal`, to `raft_written_commit` on a cluster that is not new,
-and to features added after 0.8.
+`publisher_principal`, to `raft_written_commit` and `encrypted_storage` on a
+cluster that is not new, and to features added after 0.8.
 
 #### The 0.8 baseline
 
@@ -592,6 +594,19 @@ cluster finalizes it right after that one. A build with only
 `raft_batch_entries` refuses a packed cache entry, so this is a feature of its
 own. Until it is finalized each cache write is an entry. A broker built before
 it is refused at registration once it is finalized.
+
+#### `encrypted_storage`
+
+Once finalized, a broker with `FELIX_ENCRYPTION_ROOT_KEY_FILE` seals the shards
+of each tenant that has an encryption key: a shard gets a keyring when it next
+opens, and its new segments are encrypted. A build before 0.9 takes an
+encrypted segment for a damaged one, so until it is finalized no broker makes a
+new keyring, and a data directory that holds an encrypted segment is refused by
+a fleet without it. A shard that already has a keyring keeps opening under it.
+
+- A new cluster starts with it finalized.
+- A cluster upgraded from 0.8 waits for you. Finalize it once you no longer
+  want to roll back; from then on no broker may run a build before 0.9.
 
 - A new cluster starts with both finalized.
 

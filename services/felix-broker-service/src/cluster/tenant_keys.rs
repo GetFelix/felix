@@ -33,10 +33,15 @@
 //! A shard that opened before its tenant had a key stays plaintext until it
 //! next opens: the keyring is made when a shard opens, not when a key
 //! arrives.
+//!
+//! No new keyring is made until [`TenantKeyStore::seal_when`] says so: a
+//! cluster member waits for its fleet to finalize `encrypted_storage`, since
+//! a build that predates it takes a sealed segment for damage. A keyring
+//! already on disk opens either way.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -203,6 +208,9 @@ pub(crate) struct TenantKeyStore {
     root: Arc<dyn KeyCustody>,
     cluster: String,
     held: RwLock<HashMap<String, Held>>,
+    /// Whether a new keyring may be made now. Unset, none is, and every
+    /// tenant answers unknown.
+    seals: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Tenants the control plane has said have no key.
     plaintext: RwLock<HashSet<String>>,
     /// Tenants asked about while unknown, for the refresher to resolve.
@@ -236,12 +244,22 @@ impl TenantKeyStore {
             root,
             cluster: cluster.into(),
             held: RwLock::new(HashMap::new()),
+            seals: OnceLock::new(),
             plaintext: RwLock::new(HashSet::new()),
             unresolved: Mutex::new(HashSet::new()),
             listed: RwLock::new(HashSet::new()),
             forgotten: std::sync::atomic::AtomicU64::new(0),
             status,
             wake: Notify::new(),
+        }
+    }
+
+    /// Make new keyrings only while `may` answers true. Set once; a later
+    /// call is ignored. Until it is set every tenant is unknown, so a shard
+    /// that opens first is refused rather than written in the clear.
+    pub(crate) fn seal_when(&self, may: impl Fn() -> bool + Send + Sync + 'static) {
+        if self.seals.set(Box::new(may)).is_err() {
+            tracing::warn!("tenant key sealing gate set twice; keeping the first");
         }
     }
 
@@ -382,12 +400,26 @@ impl TenantKeyStore {
 
 impl TenantKeys for TenantKeyStore {
     fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
+        if !self.seals.get().is_some_and(|may| may()) {
+            return None;
+        }
         let held = self.held.read();
         let entry = held.get(tenant)?;
         entry.keys.get(&entry.current?).cloned()
     }
 
     fn status(&self, tenant: &str) -> TenantStatus {
+        // Not set yet: nothing is known about whether new data may be sealed,
+        // so no shard without a keyring may open.
+        let Some(may) = self.seals.get() else {
+            return TenantStatus::Unknown;
+        };
+        // The fleet has not finalized sealed storage: an older peer would
+        // take a sealed segment for damage, so no new keyring is made and a
+        // shard without one stays plaintext until the fleet is ready.
+        if !may() {
+            return TenantStatus::Plaintext;
+        }
         if let Some(key) = self.current(tenant) {
             return TenantStatus::Encrypts(key);
         }
