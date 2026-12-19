@@ -71,6 +71,7 @@ pub mod shards;
 
 pub mod allocator;
 pub mod config;
+pub mod encryption_root;
 pub mod inspect;
 pub mod node;
 

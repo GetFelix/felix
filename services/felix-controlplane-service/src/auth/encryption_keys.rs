@@ -79,7 +79,11 @@ pub async fn all_encryption_keys(
         .all_tenant_encryption_keys()
         .await
         .map_err(|err| api_internal("failed to read encryption keys", &err))?;
-    Ok(Json(EncryptionKeysSnapshot { tenants }))
+    let root = state
+        .encryption_root
+        .as_ref()
+        .map(|root| root.root_id().to_string());
+    Ok(Json(EncryptionKeysSnapshot { tenants, root }))
 }
 
 /// Generate a new encryption key version for the tenant, sealed under the

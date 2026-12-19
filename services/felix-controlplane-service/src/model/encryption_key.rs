@@ -25,6 +25,10 @@ pub struct TenantEncryptionKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EncryptionKeysSnapshot {
     pub tenants: std::collections::BTreeMap<String, TenantEncryptionKeys>,
+    /// The id of the root key the answering member seals new keys under,
+    /// absent when it has none. A root rotation checks it before and after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 /// A tenant's encryption key versions, oldest first.

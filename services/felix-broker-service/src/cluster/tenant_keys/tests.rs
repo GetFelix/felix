@@ -902,3 +902,201 @@ fn a_none_in_flight_while_a_tenant_appears_is_discarded() {
     store.mark_plaintext("t1", asked_at);
     assert!(matches!(store.status("t1"), TenantStatus::Unknown));
 }
+
+fn store_under(root: Arc<dyn KeyCustody>) -> Arc<TenantKeyStore> {
+    let store = TenantKeyStore::new(root, CLUSTER);
+    store.seal_when(|| true);
+    Arc::new(store)
+}
+
+/// `key` rewrapped from `from` to `to`, as `encryption-root rotate` puts it.
+fn rewrapped(key: &Sealed, from: &LocalCustody, to: &LocalCustody, tenant: &str) -> Sealed {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&key.sealed)
+        .unwrap();
+    let moved = SealedTenantKey::decode(&bytes)
+        .unwrap()
+        .rewrap(from, to, &SealedTenantKey::context(CLUSTER, tenant))
+        .unwrap();
+    Sealed {
+        kid: key.kid.clone(),
+        sealed: base64::engine::general_purpose::STANDARD.encode(moved.encode()),
+    }
+}
+
+fn root_of(key: &Sealed) -> KeyId {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&key.sealed)
+        .unwrap();
+    SealedTenantKey::decode(&bytes).unwrap().root()
+}
+
+/// The documented root rotation with a deleted tenant: the control plane
+/// stops listing t2, so `rotate` never moves it, but the broker's copy keeps
+/// it. A start under both roots moves the copy's entry, so the start after
+/// the old root is gone still opens it.
+#[tokio::test]
+async fn a_root_rotation_moves_a_deleted_tenants_kept_key_so_the_last_restart_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (k1, id1) = sealed(&old, CLUSTER, "t1");
+    let (k2, id2) = sealed(&old, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&k2], &k2)),
+    ]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    load(
+        &store_under(old.clone()),
+        &source(base_url.clone(), dir.path()),
+    )
+    .await
+    .unwrap();
+
+    // t2 is deleted; brokers restart holding both roots (step 2).
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&k1], &k1))]));
+    let both: Arc<dyn KeyCustody> = Arc::new(felix_keys::RootSet::new(
+        new.clone(),
+        vec![old.clone() as Arc<dyn KeyCustody>],
+    ));
+    load(&store_under(both), &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        root_of(&copy.tenants["t2"].keys[0]),
+        new.root_id(),
+        "the dropped tenant's entry is moved to the new root"
+    );
+
+    // `rotate` moves t1 (step 4); brokers restart without the old root (step 5).
+    let moved = rewrapped(&k1, &old, &new, "t1");
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&moved], &moved))]));
+    let store = store_under(new.clone());
+    load(&store, &source(base_url, dir.path())).await.unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id1);
+    match store.status("t2") {
+        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), id2),
+        _ => panic!("the deleted tenant's key must still open"),
+    }
+}
+
+/// A deleted tenant's kept key under a root no longer held does not refuse
+/// the start, and its shards stay refused; a listed one still refuses it.
+#[tokio::test]
+async fn a_dropped_tenants_key_under_a_removed_root_is_left_out_but_a_listed_one_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = LocalCustody::generate().unwrap();
+    let new = LocalCustody::generate().unwrap();
+    let new_id = new.root_id();
+    let (k1, id1) = sealed(&old, CLUSTER, "t1");
+    let (k2, _) = sealed(&old, CLUSTER, "t2");
+    // The copy from before the rotation: t2 never moved.
+    let before = snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&k2], &k2)),
+    ]);
+    write(dir.path(), &before).unwrap();
+    let moved = rewrapped(&k1, &old, &new, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&moved], &moved),
+    )]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let new: Arc<dyn KeyCustody> = Arc::new(new);
+    let store = store_under(Arc::clone(&new));
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id1);
+    assert!(
+        matches!(store.status("t2"), TenantStatus::Unknown),
+        "never plaintext"
+    );
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        copy.tenants["t2"], before.tenants["t2"],
+        "the entry is kept"
+    );
+    assert_eq!(root_of(&copy.tenants["t1"].keys[0]), new_id);
+
+    // The same start while the control plane still lists t2 under the old root.
+    let dir = tempfile::tempdir().unwrap();
+    *body.write() = answer(&before);
+    let err = load(&store_under(new), &source(base_url, dir.path()))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("do not open"), "{err:#}");
+}
+
+/// With the control plane down, which tenants it lists is unknown, so every
+/// kept key must open, and the error says how to start.
+#[tokio::test]
+async fn a_start_without_the_control_plane_refuses_a_copy_under_a_removed_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&old, CLUSTER, "t1");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&key], &key))])).unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let store = store(LocalCustody::generate().unwrap());
+    let err = load(&store, &source(base_url, dir.path()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES"),
+        "{err:#}"
+    );
+}
+
+/// A running broker that holds both roots moves a tenant the control plane
+/// stops listing to the new root at its next refresh, though nothing else
+/// in the answer changed.
+#[tokio::test]
+async fn a_refresh_under_both_roots_moves_a_newly_dropped_tenants_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (k1, _) = sealed(&old, CLUSTER, "t1");
+    let (k2, id2) = sealed(&old, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&k2], &k2)),
+    ]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let both: Arc<dyn KeyCustody> = Arc::new(felix_keys::RootSet::new(
+        new.clone(),
+        vec![old.clone() as Arc<dyn KeyCustody>],
+    ));
+    let store = store_under(both);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&k1], &k1))]));
+    let mut last = read(dir.path()).unwrap();
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert_eq!(root_of(&copy.tenants["t2"].keys[0]), new.root_id());
+    assert_eq!(root_of(&copy.tenants["t1"].keys[0]), old.root_id());
+    // The moved entry opens under the new root alone.
+    let opened = store_under(new.clone());
+    let only_t2 = snapshot(vec![("t2", copy.tenants["t2"].clone())]);
+    opened.apply(&only_t2).unwrap();
+    assert_eq!(opened.current("t2").unwrap().public_key().id(), id2);
+}
+
+#[test]
+fn a_dropped_tenant_left_out_is_reported_once() {
+    let store = store(LocalCustody::generate().unwrap());
+    let (key, _) = sealed(&LocalCustody::generate().unwrap(), CLUSTER, "t2");
+    let gone = snapshot(vec![("t2", tenant(&[&key], &key))]);
+    let dropped = vec!["t2".to_string()];
+    store.apply_dropped(&gone, &dropped).unwrap();
+    store.apply_dropped(&gone, &dropped).unwrap();
+    assert!(!store.first_unopened("t2"), "already counted");
+    assert!(store.first_unopened("t3"));
+}

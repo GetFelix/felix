@@ -87,6 +87,11 @@ async fn an_added_key_is_sealed_to_the_root_for_this_tenant() {
     let snapshot: serde_json::Value = read_json(response).await;
     assert_eq!(snapshot["tenants"]["t1"], rotated);
     assert_eq!(snapshot["tenants"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        snapshot["root"],
+        serde_json::json!(root.root_id().to_string()),
+        "the root this member seals under"
+    );
 
     let stored = store.get_tenant_encryption_keys("t1").await.unwrap();
     for key in &stored.keys {

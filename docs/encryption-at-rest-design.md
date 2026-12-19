@@ -346,16 +346,51 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   nor counted, so a 0 there does not mean an older tenant key can be
   destroyed. Retiring an old version safely is not built yet (#3953).
 - **The root key** rotates by rewrapping each tenant key's private half, one
-  metadata command per tenant. While that runs, brokers hold the new root
-  as their root key and the old one in
-  `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`, and open each tenant key under
-  the root it names (`RootSet`); new tenant keys are sealed under the new
-  root. Each version is moved with
-  `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65), which
-  takes only the same key pair, with the same sealed private half, rewrapped
-  under the root the control plane now holds, from an operator with `tenant.manage` on the cluster. The old file
-  is removed once no tenant key names it. The operator tool that reseals
-  every version is not built yet.
+  metadata command per tenant key version. With a root key file:
+  1. `felix-broker encryption-root generate --out new.key` writes the new
+     key file and `new.key.pub`.
+  2. Brokers are restarted, one at a time, with `new.key` as
+     `FELIX_ENCRYPTION_ROOT_KEY_FILE` and the old file in
+     `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`. They open each tenant key
+     under the root it names (`RootSet`), so keys under either open.
+  3. Every control-plane member is restarted with `new.key.pub`, so new
+     tenant keys are sealed under the new root. A member still on the old
+     public half would go on sealing new keys under the old root.
+  4. `felix-broker encryption-root rotate --from old.key --to new.key.pub`
+     first checks that the control plane seals under the new root
+     (`GET /v1/encryption-keys` answers the member's root id) and refuses
+     otherwise. It then reads every version, reseals each one still under
+     the old root (the same key pair; only its key-encryption key is
+     wrapped again) and puts it back with
+     `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65). The
+     control plane takes only the same key pair, with the same sealed
+     private half, under the root it now holds, from an operator with
+     `tenant.manage` on the cluster. A version that does not decode or
+     open is reported and skipped, and the run exits non-zero. `--dry-run`
+     lists what is left, and a second run moves nothing once all are done.
+     Each broker also moves its own copy of a tenant the control plane no
+     longer lists (a deleted tenant, whose keys it keeps) to the new root,
+     at its next refresh while it holds both roots.
+  5. `rotate --check --from old.key --to new.key` must exit 0: it moves nothing
+     and fails while any version is under the old root or a root that is
+     neither, or the control plane does not say it seals under the new one.
+     Given `new.key` itself rather than `new.key.pub`, it also opens every
+     version under the new root, since the control plane cannot check the
+     wrapped key a reseal carries.
+  6. Brokers are restarted without `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES`
+     and the old file is destroyed. A broker that was down through step 4
+     needs the control plane reachable when it starts: its copy still names
+     the old root, and it refuses to start on a key it cannot open, except
+     for a tenant the control plane no longer lists, which it logs
+     (`felix_tenant_keys_dropped_unopened_total`) and leaves out, with that
+     tenant's shards refused. Copies of the old sealed forms remain in
+     metadata snapshots and backups taken before step 4, wrapped to the old
+     root, so they are unreadable once it is gone.
+
+  A transit root rotates inside the KMS (`vault write -f
+  transit/keys/<key>/rotate`): its key keeps its name, so the root id is
+  unchanged, and the KMS opens what earlier versions wrapped until its
+  `min_decryption_version` is raised.
 - **Re-encryption** is only needed when a data key itself is believed
   exposed. Rotating the key stops new data using it, and retention ages out
   the old data. For a stream that keeps data for a long time,

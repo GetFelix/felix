@@ -73,6 +73,11 @@ async fn run() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("restore-point") {
         return felix_broker_service::restore::run(std::env::args().skip(2).collect()).await;
     }
+    // Offline: reads a root key file and talks only to the control plane.
+    if std::env::args().nth(1).as_deref() == Some("encryption-root") {
+        return felix_broker_service::encryption_root::run(std::env::args().skip(2).collect())
+            .await;
+    }
     if std::env::args().nth(1).as_deref() == Some("rotate-storage-id") {
         return felix_broker_service::rotate_storage::run(std::env::args().skip(2).collect());
     }
@@ -107,6 +112,7 @@ usage: felix-broker                 start a broker, configured by environment
        felix-broker inspect ...     read a data directory, offline
        felix-broker restore-point --point FILE [--node NODE]
        felix-broker rotate-storage-id [--dir DIR]
+       felix-broker encryption-root generate|rotate ...
        felix-broker --help
 
 Settings: https://docs.getfelix.dev/reference/environment-variables/
