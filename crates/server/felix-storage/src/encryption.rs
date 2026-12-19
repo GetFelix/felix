@@ -65,22 +65,3 @@ pub(crate) fn open_whole_file(
         })),
     }
 }
-
-/// The keys a new segment is sealed under: `keys` after a rotation when one
-/// is due. A rotation that fails is logged and the segment is sealed under
-/// the newest key there is, which is still sound: rotation only limits how
-/// much one key seals.
-pub(crate) fn rotated_for_new_segment(keys: &SegmentKeys) -> std::sync::Arc<OpenKeyring> {
-    match keys.rotate_if_due() {
-        Ok(Some(id)) => {
-            tracing::info!(keyring = ?keys.id(), key = id, "rotated the newest data key")
-        }
-        Ok(None) => {}
-        Err(err) => tracing::warn!(
-            keyring = ?keys.id(),
-            error = %err,
-            "could not rotate the newest data key; sealing under the current one"
-        ),
-    }
-    keys.current()
-}

@@ -9,11 +9,13 @@
 //! `docs/encryption-at-rest-design.md`).
 //!
 //! A rotation stores the keyring with the new key, synced, before the key is
-//! published, so no segment names a key that is not on disk.
+//! published, so no segment names a key that is not on disk. It runs on a
+//! thread of its own: a log making a segment only starts one, so the file
+//! and directory syncs never sit on the append path.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use felix_keys::HybridPrivateKey;
@@ -66,9 +68,19 @@ struct Rotator {
     tenant: Arc<HybridPrivateKey>,
     policy: RotationPolicy,
     now_ms: fn() -> u64,
-    /// One rotation at a time.
+    /// One rotation at a time. The open registry also takes it, to compare
+    /// the file with the keys in memory while neither can change.
     lock: Mutex<()>,
+    /// A background rotation has been started and has not finished.
+    running: AtomicBool,
+    /// No background rotation starts before this time, in milliseconds
+    /// since the epoch. Set after one fails, so a broken keyring is not
+    /// retried on every segment.
+    retry_at_ms: AtomicU64,
 }
+
+/// How long after a failed background rotation the next may start.
+const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
 
 impl SegmentKeys {
     /// Keys that never rotate, for a copy or a test.
@@ -97,6 +109,8 @@ impl SegmentKeys {
                 policy,
                 now_ms,
                 lock: Mutex::new(()),
+                running: AtomicBool::new(false),
+                retry_at_ms: AtomicU64::new(0),
             }),
         )
     }
@@ -144,13 +158,82 @@ impl SegmentKeys {
         now.saturating_sub(made) >= max_age_ms || self.sealed_bytes() >= rotator.policy.max_bytes
     }
 
-    /// Add a fresh key when one is due, for the log about to make a segment.
-    /// `None` when none was due or these keys do not rotate.
+    /// The keys a new segment is sealed under: the current ones. When a
+    /// rotation is due this also starts one in the background, and a later
+    /// segment gets the new key. Never waits on the keyring file.
+    pub fn for_new_segment(&self) -> Arc<OpenKeyring> {
+        self.start_rotation_if_due();
+        self.current()
+    }
+
+    fn start_rotation_if_due(&self) {
+        let Some(rotator) = &self.0.rotator else {
+            return;
+        };
+        if !self.rotation_due()
+            || (rotator.now_ms)() < rotator.retry_at_ms.load(Ordering::Relaxed)
+            || rotator.running.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let keys = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("keyring-rotate".to_owned())
+            .spawn(move || keys.rotate_in_background());
+        if let Err(err) = spawned {
+            rotator.running.store(false, Ordering::Release);
+            self.failed(rotator, &KeyringError::Io(err));
+        }
+    }
+
+    fn rotate_in_background(&self) {
+        let Some(rotator) = &self.0.rotator else {
+            return;
+        };
+        match self.rotate_if_due() {
+            Ok(Some(id)) => {
+                tracing::info!(keyring = ?self.id(), key = id, "rotated the newest data key");
+            }
+            Ok(None) => {}
+            Err(err) => self.failed(rotator, &err),
+        }
+        rotator.running.store(false, Ordering::Release);
+    }
+
+    fn failed(&self, rotator: &Rotator, err: &KeyringError) {
+        let retry = u64::try_from(RETRY_AFTER_FAILURE.as_millis()).unwrap_or(u64::MAX);
+        rotator
+            .retry_at_ms
+            .store((rotator.now_ms)().saturating_add(retry), Ordering::Relaxed);
+        tracing::warn!(
+            keyring = ?self.id(),
+            error = %err,
+            "could not rotate the newest data key; new segments keep the current one"
+        );
+    }
+
+    /// Wait for a background rotation to finish, for a test.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        if let Some(rotator) = &self.0.rotator {
+            while rotator.running.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Add a fresh key now when one is due. `None` when none was due or
+    /// these keys do not rotate. Whether one is due is decided again under
+    /// the rotation lock, so two callers at once add one key, not two.
     pub fn rotate_if_due(&self) -> Result<Option<DataKeyId>, KeyringError> {
+        let Some(rotator) = &self.0.rotator else {
+            return Ok(None);
+        };
+        let _one = rotator.lock.lock();
         if !self.rotation_due() {
             return Ok(None);
         }
-        self.rotate().map(Some)
+        self.rotate_locked(rotator).map(Some)
     }
 
     /// Add a fresh data key and make it the newest, now, dropping first the
@@ -193,6 +276,10 @@ impl SegmentKeys {
             return Err(KeyringError::NotRotating);
         };
         let _one = rotator.lock.lock();
+        self.rotate_locked(rotator)
+    }
+
+    fn rotate_locked(&self, rotator: &Rotator) -> Result<DataKeyId, KeyringError> {
         let mut stored = Keyring::load(&rotator.dir)?.ok_or(KeyringError::Replaced)?;
         if stored.id() != self.0.id {
             return Err(KeyringError::Replaced);
@@ -216,6 +303,18 @@ impl SegmentKeys {
             self.0.sealed_bytes.store(0, Ordering::Relaxed);
         }
         Ok(out)
+    }
+
+    /// Whether the keyring stored in `dir` is these keys as they are now:
+    /// the same keyring holding the same keys. Read under the rotation lock,
+    /// so a rotation between storing the file and publishing its key is not
+    /// mistaken for a different keyring.
+    pub(crate) fn is_stored_in(&self, dir: &std::path::Path) -> Result<bool, KeyringError> {
+        let _one = self.0.rotator.as_ref().map(|rotator| rotator.lock.lock());
+        let Some(stored) = Keyring::load(dir)? else {
+            return Ok(false);
+        };
+        Ok(stored.id() == self.0.id && self.current().key_ids().eq(stored.key_ids()))
     }
 }
 
@@ -249,6 +348,11 @@ fn prune_unnamed(
 pub(crate) struct WeakSegmentKeys(std::sync::Weak<Shared>);
 
 impl WeakSegmentKeys {
+    /// A handle to no keys.
+    pub(crate) fn none() -> Self {
+        Self(std::sync::Weak::new())
+    }
+
     /// The keys, while some log still holds them.
     pub(crate) fn upgrade(&self) -> Option<SegmentKeys> {
         self.0.upgrade().map(SegmentKeys)

@@ -151,7 +151,7 @@ impl SegmentSet {
         let mut replacement = prepared.blank.activate(
             self.active.next_offset(),
             now_micros(),
-            self.config.keyring().as_deref(),
+            self.config.keyring_for_new_segment().as_deref(),
         )?;
         replacement.continue_generations(self.active.last_generation());
         self.bump_next_segment_id(replacement.id() + 1);

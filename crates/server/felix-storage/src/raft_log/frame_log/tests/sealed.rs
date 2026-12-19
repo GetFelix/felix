@@ -292,7 +292,11 @@ fn segments_rolled_after_a_rotation_take_the_new_key() {
     let dir = new_dir();
     let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
     let mut log = open_sealed(dir.path(), &keys).expect("open");
-    append(&mut log, &history(1, 20)).expect("append");
+    for entry in history(1, 20) {
+        append(&mut log, &[entry]).expect("append");
+        // A roll only starts a rotation; let it land before the next.
+        keys.settle();
+    }
     let rolled = segment_files(dir.path()).len();
     assert!(rolled > 2, "the log rolled");
     let held = keys.current().key_ids().count();
