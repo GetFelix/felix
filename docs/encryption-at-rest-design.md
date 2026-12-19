@@ -322,20 +322,26 @@ keyring in the directory it settles on (`docs/storage-format.md`,
 ## Rotation and re-encryption
 
 - **Data keys** rotate per shard after 7 days or 256 GiB written, whichever
-  is first, and on request. The new key is added to the keyring and the next
-  segment uses it (see `docs/storage-format.md`, "`keyring`: a shard's
-  wrapped data keys"). An old key is removed from the keyring once the last
-  segment that names it is deleted by retention, a Raft purge or compaction.
-  Deleting data therefore destroys its key soon after.
-- **Tenant keys** rotate on request. The control plane adds a new version,
-  every node rewraps its keyrings for that tenant (a small file each) and
-  reports the version it holds, and the old private half is destroyed once
-  every keyring reports the new one. No data is rewritten. On a broker, each
-  refresh that brings a new current key is followed by a rewrap of every open
-  shard's keyring (`KeyringSource::rewrap_open_shards`), and a shard opened
-  later is rewrapped as it opens; the data keys inside are unchanged.
-  `keyrings_on_older_keys` counts the open keyrings still on an older key.
-  The control plane's retirement of the old version is not built yet.
+  is first, and on request. The new key is added to the keyring in the
+  background, off the append path, and the segments made after it use it
+  (see `docs/storage-format.md`, "`keyring`: a shard's wrapped data
+  keys"). An old key is removed from the keyring once the last
+  segment that names it is deleted by retention or a Raft purge. Deleting
+  data therefore destroys its key soon after. Compaction of a cache or
+  counter log deletes segments without that step, so a key whose last
+  segment compaction removed stays until the shard's next rotation or a
+  retention pass that deletes a segment.
+- **Tenant keys** rotate on request. The control plane adds a new version
+  and every node rewraps its keyrings for that tenant (a small file each).
+  No data is rewritten. On a broker, each refresh pass rewraps every open
+  shard's keyring still on an older key
+  (`KeyringSource::rewrap_open_shards`), so a rewrap that failed is tried
+  again at the next pass, and a shard opened later is rewrapped as it opens;
+  the data keys inside are unchanged. `keyrings_on_older_keys` counts only
+  the open shards' keyrings still on an older key. Closed shards, `.kept/`
+  copies, staged Raft snapshots and offloaded copies are neither rewrapped
+  nor counted, so a 0 there does not mean an older tenant key can be
+  destroyed. Retiring an old version safely is not built yet (#3953).
 - **The root key** rotates by rewrapping each tenant key's private half, one
   metadata command per tenant. While that runs, brokers hold the new root
   as their root key and the old one in

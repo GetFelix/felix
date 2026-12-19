@@ -2213,7 +2213,7 @@ impl RaftStore for FrameStore {
                     let Some(purged) = before.prev() else {
                         return Ok(());
                     };
-                    let dropped = {
+                    let (dropped, last_under_a_key) = {
                         let _seal = inner.seal.lock();
                         let mut log = inner.log.write();
                         // The forgotten batches are saved first: once the
@@ -2222,10 +2222,11 @@ impl RaftStore for FrameStore {
                             .producers
                             .lock()
                             .prune(log.oldest_after_purge(purged).offset)?;
+                        let keys_before = log.segment_key_ids();
                         let dropped = inner.poison_on("a purge", log.drop_through(purged))?;
                         inner.moved(&log);
                         inner.keep_head(&log);
-                        dropped
+                        (dropped, !keys_before.is_subset(&log.segment_key_ids()))
                     };
                     // Unlinked and synced off the log's lock, so appends and
                     // reads never wait on the device for a purge (#3263).
@@ -2233,7 +2234,13 @@ impl RaftStore for FrameStore {
                     inner.gates.hold_unlink();
                     // A failure stops the log: the segments are off its list,
                     // and a later reset would leave them beside its new base.
-                    inner.poison_on("a purge", remove_segments(&inner.dir, &dropped))
+                    inner.poison_on("a purge", remove_segments(&inner.dir, &dropped))?;
+                    // The last segment under a key went: a key no file names
+                    // goes too.
+                    if last_under_a_key && let Some(keys) = &inner.config.frames.keys {
+                        keys.prune_in_background();
+                    }
+                    Ok(())
                 })
                 .await
         }
