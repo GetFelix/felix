@@ -196,9 +196,10 @@ pub async fn reseal_encryption_key(
 
 /// `sealed` is version `kid`'s key pair under the root `root`, with the same
 /// sealed private half as `stored`: a reseal only rewraps the key that seals
-/// it. The control plane cannot open the private half, but checking it is
-/// byte-identical keeps a PUT from replacing the only good copy with one
-/// nothing can open.
+/// it. Checking the sealed private half is byte-identical keeps a PUT from
+/// swapping in another ciphertext. The wrapped key-encryption key is not
+/// checked: only the new root's holder can, so `rotate --check` with the
+/// new key file opens every version before the old root is destroyed.
 fn check_reseal(
     sealed: &str,
     stored: &str,

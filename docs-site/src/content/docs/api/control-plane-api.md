@@ -332,7 +332,9 @@ sealed form.
   key rewrapped under the root key the control plane now holds, one step of
   a root rotation. Only the wrap around the private half changes: the public
   half and the sealed private half must match the stored version byte for
-  byte. The version keeps its age and whether it is current. `400` when
+  byte. The wrapped key that opens it is not checked, since the control
+  plane cannot unwrap it; `felix-broker encryption-root rotate --check` with
+  the new key file does. The version keeps its age and whether it is current. `400` when
   `sealed` is not that key pair, carries a different sealed private half, or
   is not under the current root; `404` for a missing tenant or version, or with code `not_enabled`
   when no root key is configured; `409` until every control-plane member is
