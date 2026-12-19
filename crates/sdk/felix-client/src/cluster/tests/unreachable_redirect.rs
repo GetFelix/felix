@@ -116,6 +116,7 @@ async fn an_unreachable_owner_is_a_coded_retryable_error() -> Result<()> {
     let err = cluster
         .follow_shard(
             ("t1".into(), "default".into(), "orders".into(), 0),
+            false,
             None,
             |client| async move {
                 client
