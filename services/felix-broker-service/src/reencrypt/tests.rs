@@ -10,6 +10,9 @@ use crate::config::BrokerConfig;
 /// A stopped broker's data directory under `dir`: a root key, the copy of
 /// tenant `t1`'s key, and one sealed shard of `t1` whose data keys rotated
 /// as it was written. Answers its config and the shard's directory.
+///
+/// The keys rotate by hand under a policy that never falls due, so no
+/// rotation runs in the background to change the keyring after this returns.
 async fn data_dir(dir: &Path) -> (BrokerConfig, PathBuf, Vec<String>) {
     let root = LocalCustody::generate().unwrap();
     root.save(&dir.join("root.key")).unwrap();
@@ -50,7 +53,7 @@ async fn data_dir(dir: &Path) -> (BrokerConfig, PathBuf, Vec<String>) {
     let source = KeyringSource::new("group-a", store as _).with_rotation(
         felix_storage::encryption::RotationPolicy {
             max_age: std::time::Duration::from_secs(1 << 40),
-            max_bytes: 1,
+            max_bytes: u64::MAX,
         },
     );
     let provider = felix_storage::disk_log::DiskLogProvider::new(
@@ -73,7 +76,11 @@ async fn data_dir(dir: &Path) -> (BrokerConfig, PathBuf, Vec<String>) {
     let payloads: Vec<String> = (0..30)
         .map(|n| format!("payload-{n:03}-{}", "p".repeat(300)))
         .collect();
-    for payload in &payloads {
+    let keys = log.config().keys.clone().expect("a sealed shard");
+    for (n, payload) in payloads.iter().enumerate() {
+        if n % 5 == 4 {
+            keys.rotate().unwrap();
+        }
         log.append(&[AppendRecord {
             payload: bytes::Bytes::copy_from_slice(payload.as_bytes()),
             timestamp_micros: 1,
