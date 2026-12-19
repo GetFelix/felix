@@ -396,14 +396,10 @@ impl SegmentKeys {
         let Some(rotator) = &self.0.rotator else {
             return Err(KeyringError::NotRotating);
         };
-        let pruned = {
-            let _one = rotator.lock.lock();
-            self.update_locked(rotator, |rotator, stored, open, in_use| {
-                Ok((prune_unnamed(rotator, stored, open, in_use)?, None))
-            })
-        };
-        super::plaintext::measure_later(&rotator.dir);
-        pruned
+        let _one = rotator.lock.lock();
+        self.update_locked(rotator, |rotator, stored, open, in_use| {
+            Ok((prune_unnamed(rotator, stored, open, in_use)?, None))
+        })
     }
 
     /// Change the keyring, with the rotation lock held: read it again from
@@ -555,7 +551,11 @@ fn prune_unnamed(
     open: &mut OpenKeyring,
     in_use: &BTreeSet<DataKeyId>,
 ) -> Result<usize, KeyringError> {
-    let named = match super::named::named_keys(&rotator.dir)? {
+    let scan = super::named::scan(&rotator.dir)?;
+    // Every prune follows segments that may have gone (a rotation, a
+    // retention pass, a purge), so the gauge takes the count this scan made.
+    super::plaintext::measured(&rotator.dir, scan.plaintext);
+    let named = match scan.named {
         super::named::Named::Exactly(named) => named,
         super::named::Named::Unsure(why) => {
             tracing::debug!(dir = %rotator.dir.display(), %why, "kept every data key");

@@ -4,13 +4,13 @@
 //! older ones as they were, readable, until retention or a re-encryption
 //! removes them. The gauge counts those, over the shards open with a keyring
 //! that rotates, so an operator can see when none are left. Each shard is
-//! measured in the background when it opens and again after its keys are
-//! pruned (a rotation, a retention pass or a purge), which is when one of
-//! its segments may have gone; no new plaintext segment is written once a
-//! shard has a keyring, so the count only falls between measures. A shard
-//! leaves the count when its keys are dropped.
+//! measured in the background when it opens, and again by the scan every
+//! prune of its keys makes (a rotation, a retention pass or a purge), which
+//! is when one of its segments may have gone; no new plaintext segment is
+//! written once a shard has a keyring, so the count only falls between
+//! measures. A shard leaves the count when its keys are dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -25,7 +25,12 @@ struct State {
     /// before an older handle on it is dropped.
     open: HashMap<PathBuf, usize>,
     /// Shards waiting to be measured, oldest first, each once.
-    queued: Vec<PathBuf>,
+    queued: VecDeque<PathBuf>,
+    /// The shards in `queued`, so a shard is queued once without a search.
+    in_queue: HashSet<PathBuf>,
+    /// Shards a prune counted since their background measure started, whose
+    /// older result is dropped.
+    counted: HashSet<PathBuf>,
     /// Whether a thread is measuring.
     measuring: bool,
 }
@@ -48,19 +53,20 @@ pub(crate) fn closed(dir: &Path) {
     if *handles == 0 {
         state.open.remove(dir);
         state.counts.remove(dir);
+        state.counted.remove(dir);
         publish(&state);
     }
 }
 
-/// Measure `dir` again in the background, after a segment may have gone.
-pub(crate) fn measure_later(dir: &Path) {
+/// Measure `dir` in the background.
+fn measure_later(dir: &Path) {
     let start = {
         let mut state = STATE.lock();
         if !state.open.contains_key(dir) {
             return;
         }
-        if !state.queued.iter().any(|queued| queued == dir) {
-            state.queued.push(dir.to_path_buf());
+        if state.in_queue.insert(dir.to_path_buf()) {
+            state.queued.push_back(dir.to_path_buf());
         }
         !std::mem::replace(&mut state.measuring, true)
     };
@@ -81,16 +87,29 @@ pub(crate) fn measure_later(dir: &Path) {
     }
 }
 
+/// `dir` was just counted at `count`, by a prune's scan.
+pub(crate) fn measured(dir: &Path, count: u64) {
+    let mut state = STATE.lock();
+    if !state.open.contains_key(dir) {
+        return;
+    }
+    state.counts.insert(dir.to_path_buf(), count);
+    state.counted.insert(dir.to_path_buf());
+    publish(&state);
+}
+
 fn measure_until_idle() {
     let _slot = Slot;
     loop {
         let next = {
             let mut state = STATE.lock();
-            if state.queued.is_empty() {
+            let Some(next) = state.queued.pop_front() else {
                 state.measuring = false;
                 return;
-            }
-            state.queued.remove(0)
+            };
+            state.in_queue.remove(&next);
+            state.counted.remove(&next);
+            next
         };
         let count = match super::named::plaintext_segments(&next) {
             Ok(count) => count,
@@ -100,7 +119,8 @@ fn measure_until_idle() {
             }
         };
         let mut state = STATE.lock();
-        if state.open.contains_key(&next) {
+        // A prune's scan during this one saw fewer files, or as many.
+        if state.open.contains_key(&next) && !state.counted.contains(&next) {
             state.counts.insert(next, count);
             publish(&state);
         }
