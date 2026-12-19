@@ -436,3 +436,150 @@ fn a_prune_asked_for_in_the_background_drops_unnamed_keys() {
     keys.settle();
     assert_eq!(stored_ids(dir.path()), vec![2]);
 }
+
+#[test]
+fn a_store_that_fails_after_its_rename_leaves_memory_as_the_file_is() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+
+    // Steps of a state-file store: create, written, before the rename,
+    // after it. The directory sync after the rename fails.
+    crate::disk_log::crash_point::watch(dir.path(), Some(3));
+    let failed = keys.rotate();
+    crate::disk_log::crash_point::unwatch(dir.path());
+    assert!(failed.is_err());
+
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![1, 2],
+        "the file was renamed in"
+    );
+    assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(keys.current().newest().0, 2);
+    let again = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    assert!(again == keys, "still the one handle");
+    assert_eq!(keys.rotate().unwrap(), 3, "and it still rotates");
+}
+
+/// A shard opened under one tenant key, and a second key to rewrap it to.
+fn opened_for_rewrap(
+    dir: &std::path::Path,
+) -> (SegmentKeys, Arc<HybridPrivateKey>, Arc<HybridPrivateKey>) {
+    let old = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+    let new = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+    let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&old))) as _);
+    let keys = source.open(dir, "acme").unwrap().expect("sealed");
+    (keys, old, new)
+}
+
+fn file_wrapped_to(dir: &std::path::Path) -> KeyId {
+    Keyring::load(dir).unwrap().unwrap().tenant_key()
+}
+
+#[test]
+fn a_rewrap_whose_store_fails_after_its_rename_answers_the_key_the_file_names() {
+    let dir = tempdir().unwrap();
+    let (keys, _old, new) = opened_for_rewrap(dir.path());
+
+    // The directory sync after the rename fails.
+    crate::disk_log::crash_point::watch(dir.path(), Some(3));
+    let failed = keys.rewrap(Arc::clone(&new));
+    crate::disk_log::crash_point::unwatch(dir.path());
+    assert!(failed.is_err());
+
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+    assert!(
+        !keys.rewrap(Arc::clone(&new)).unwrap(),
+        "nothing left to do"
+    );
+    assert_eq!(keys.rotate().unwrap(), 2, "and it still rotates");
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+}
+
+#[test]
+fn a_rewrap_whose_store_fails_before_its_rename_is_tried_again() {
+    let dir = tempdir().unwrap();
+    let (keys, old, new) = opened_for_rewrap(dir.path());
+
+    crate::disk_log::crash_point::watch(dir.path(), Some(2));
+    let failed = keys.rewrap(Arc::clone(&new));
+    crate::disk_log::crash_point::unwatch(dir.path());
+    assert!(failed.is_err());
+
+    assert_eq!(file_wrapped_to(dir.path()), old.public_key().id());
+    assert_eq!(keys.wrapped_to(), Some(old.public_key().id()));
+    assert_eq!(keys.rotate().unwrap(), 2, "it still rotates");
+    assert!(keys.rewrap(Arc::clone(&new)).unwrap());
+    assert_eq!(file_wrapped_to(dir.path()), new.public_key().id());
+    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+}
+
+#[test]
+fn a_background_job_that_panics_does_not_stop_later_ones() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let running = |keys: &SegmentKeys| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let rotator = keys.0.rotator.as_ref().unwrap();
+        while rotator.running.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rotator.running.load(Ordering::Acquire)
+    };
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    crate::disk_log::crash_point::probe_under(dir.path(), || panic!("a fault in the store"));
+    keys.for_new_segment();
+    assert!(!running(&keys), "the panic left the job marked running");
+    crate::disk_log::crash_point::unprobe(dir.path());
+
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(keys.current().newest().0, 2);
+}
+
+#[test]
+fn a_prune_asked_for_during_a_rotation_is_not_lost() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let head = dir.path().join("head");
+    let sealed = crate::encryption::FileSeal::seal(&keys.current(), "head", b"x").unwrap();
+    std::fs::write(&head, sealed).unwrap();
+
+    // While the rotation stores its keyring, after its scan saw key 1 named,
+    // the last file under key 1 goes and a purge asks for a prune.
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    let asked = keys.clone();
+    let mut once = Some(head);
+    crate::disk_log::crash_point::probe_under(dir.path(), move || {
+        if let Some(head) = once.take() {
+            std::fs::remove_file(head).unwrap();
+            asked.prune_in_background();
+        }
+    });
+    keys.for_new_segment();
+    keys.settle();
+    crate::disk_log::crash_point::unprobe(dir.path());
+
+    assert_eq!(keys.current().newest().0, 2, "the rotation ran");
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![2],
+        "the prune asked for ran after it"
+    );
+}
