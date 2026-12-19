@@ -2831,7 +2831,13 @@ record at the same position with the same header; only each body, its tag
 and the checksum change. A snapshot and a file replaced whole are sealed
 anew. The older entries then go as any unnamed entry does. A
 `.reencrypting` file a crash left behind is removed by the next run, which
-starts with another fresh entry and finishes the job. The code is in
+starts with another fresh entry and finishes the job. So is a temporary
+the broker was replacing a file through (`head.tmp`, `producers.tmp`,
+`producers.forgotten.tmp`, `raft-floor.tmp`, `keys.idx.tmp`,
+`raft-snapshot.tmp`, `raft-snapshot.recv`): it is sealed for the final
+name, never read, and superseded by the file it was replacing. A snapshot
+is resealed a 64 KiB chunk at a time. A subdirectory with a keyring of its
+own is a shard of its own and is not rewritten with its parent. The code is in
 [`encryption/reencrypt.rs`](../crates/server/felix-storage/src/encryption/reencrypt.rs).
 
 A provider opens a shard's keyring as it opens the shard. A shard with a

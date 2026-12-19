@@ -372,11 +372,18 @@ fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
     drop(log);
     drop(keys);
 
+    // A receive a crash cut short: never read, and removed when the log opens.
+    let whole = std::fs::read(dir.path().join(crate::raft_log::snapshot::FILE_NAME)).expect("read");
+    let receive = dir.path().join(crate::raft_log::snapshot::RECEIVE_NAME);
+    std::fs::write(&receive, &whole[..100]).expect("a cut receive");
+
     let keys = source
         .open(dir.path(), "t")
         .expect("reopen")
         .expect("sealed");
     let done = crate::encryption::reencrypt_shard(dir.path(), &keys).expect("reencrypt");
+    assert_eq!(done.removed, 1, "{done:?}");
+    assert!(!receive.exists());
     assert_eq!(done.dropped, before, "{done:?}");
     assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![done.key]);
     assert_eq!(

@@ -17,10 +17,17 @@
 //! readable under the keyring on disk, and a second run finishes the job.
 //!
 //! Not rewritten: a Raft copy's kept copies under `.kept/`, which carry their
-//! own copy of the keyring, so an older key they name stays until they go;
-//! and a shard with offloaded segments, whose copies in the object store
-//! cannot be rewritten here, is refused.
+//! own copy of the keyring, so an older key they name stays until they go; a
+//! subdirectory with a keyring of its own, which is a shard of its own and
+//! is reported; and a shard with offloaded segments, whose copies in the
+//! object store cannot be rewritten here, is refused.
+//!
+//! A crash can leave the temporary a whole file was being replaced through
+//! (`head.tmp`, `raft-snapshot.recv` and the like). It is sealed for the
+//! file's final name and is never read: the broker overwrites or removes it.
+//! Since the file it was replacing supersedes it, it is removed here too.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +42,19 @@ use crate::segment::frame::{FrameSegmentHeader, SegmentSeal, decode_frame_header
 /// The suffix a file is written under before it replaces the original.
 const REWRITING: &str = ".reencrypting";
 
+/// Temporaries the broker writes a sealed whole file through before renaming
+/// it into place. A leftover one is never read: the next store overwrites
+/// it, and a Raft snapshot's are removed when the log opens.
+const LEFTOVER_TEMPORARIES: &[&str] = &[
+    "head.tmp",
+    "producers.tmp",
+    "producers.forgotten.tmp",
+    "raft-floor.tmp",
+    "keys.idx.tmp",
+    "raft-snapshot.tmp",
+    "raft-snapshot.recv",
+];
+
 /// What a re-encryption did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Reencrypted {
@@ -46,15 +66,25 @@ pub struct Reencrypted {
     pub plaintext: usize,
     /// Data keys the keyring dropped once no file named them.
     pub dropped: usize,
-    /// Older data keys still in the keyring, named by a kept copy.
+    /// Older data keys still in the keyring because a copy under `.kept/`
+    /// names them.
     pub kept: Vec<DataKeyId>,
+    /// Older data keys still in the keyring that no kept copy names: a file
+    /// in a subdirectory with its own keyring names the same id, or the
+    /// scan for named keys could not be sure.
+    pub remaining: Vec<DataKeyId>,
+    /// Subdirectories with a keyring of their own, not rewritten here.
+    pub nested: Vec<PathBuf>,
+    /// Leftover temporaries removed.
+    pub removed: usize,
 }
 
 /// Rotate `keys` to a fresh data key and seal every file under `dir` that
 /// names an older one again under it. `keys` is the shard's rotating handle
 /// over the keyring in `dir`, and nothing else may have the shard open.
 pub fn reencrypt_shard(dir: &Path, keys: &SegmentKeys) -> io::Result<Reencrypted> {
-    if offloaded(dir)? {
+    let found = files(dir)?;
+    if found.offloaded {
         return Err(io::Error::other(format!(
             "{}: its offloaded segments cannot be rewritten here",
             dir.display()
@@ -66,9 +96,19 @@ pub fn reencrypt_shard(dir: &Path, keys: &SegmentKeys) -> io::Result<Reencrypted
     let keyring = keys.current();
     let mut done = Reencrypted {
         key,
+        nested: found.nested,
         ..Reencrypted::default()
     };
-    for path in files(dir)? {
+    for path in &found.leftover {
+        match std::fs::remove_file(path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => done.removed += 1,
+        }
+    }
+    if !found.leftover.is_empty() {
+        crate::io::sync_dir(dir)?;
+    }
+    for path in found.files {
         match rewrite(&path, &keyring, key)? {
             Outcome::Rewritten => done.rewritten += 1,
             Outcome::Plaintext => done.plaintext += 1,
@@ -78,25 +118,57 @@ pub fn reencrypt_shard(dir: &Path, keys: &SegmentKeys) -> io::Result<Reencrypted
     done.dropped = keys
         .prune()
         .map_err(|err| io::Error::other(format!("prune {}: {err}", dir.display())))?;
-    done.kept = keys.current().key_ids().filter(|id| *id != key).collect();
+    let kept = named_by_kept_copies(dir)?;
+    for id in keys.current().key_ids().filter(|id| *id != key) {
+        if kept.contains(&id) {
+            done.kept.push(id);
+        } else {
+            done.remaining.push(id);
+        }
+    }
     Ok(done)
 }
 
-/// Whether the shard's segments were offloaded.
-fn offloaded(dir: &Path) -> io::Result<bool> {
-    let manifest = crate::disk_log::offload::manifest::FILE_NAME;
-    Ok(files(dir)?
-        .iter()
-        .any(|path| path.file_name().is_some_and(|name| name == manifest)))
+/// The keys the shard's copies under `.kept/` name. A kept copy the scan is
+/// unsure of names none here, so its keys are reported as remaining.
+#[cfg(feature = "raft")]
+fn named_by_kept_copies(dir: &Path) -> io::Result<BTreeSet<DataKeyId>> {
+    let mut named = BTreeSet::new();
+    for kept in crate::raft_copy::kept_copies(dir)? {
+        if let super::Named::Exactly(keys) = super::named_keys(&kept.path)? {
+            named.extend(keys);
+        }
+    }
+    Ok(named)
+}
+
+#[cfg(not(feature = "raft"))]
+fn named_by_kept_copies(_dir: &Path) -> io::Result<BTreeSet<DataKeyId>> {
+    Ok(BTreeSet::new())
+}
+
+/// What is under a shard directory.
+#[derive(Default)]
+struct Found {
+    /// Files that may name a key.
+    files: Vec<PathBuf>,
+    /// Temporaries a crash left, to remove.
+    leftover: Vec<PathBuf>,
+    /// Subdirectories with a keyring of their own.
+    nested: Vec<PathBuf>,
+    /// Whether the shard's segments were offloaded.
+    offloaded: bool,
 }
 
 /// Every file under `dir`, but the keyring and anything under a directory
-/// with a keyring of its own. A file a crash left half rewritten is removed.
-fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
+/// with a keyring of its own.
+fn files(dir: &Path) -> io::Result<Found> {
+    let manifest = crate::disk_log::offload::manifest::FILE_NAME;
+    let mut found = Found::default();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
         if next != dir && next.join(KEYRING_FILE).exists() {
+            found.nested.push(next);
             continue;
         }
         for entry in std::fs::read_dir(&next)? {
@@ -106,15 +178,21 @@ fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
             if kind.is_dir() {
                 pending.push(path);
             } else if kind.is_file() && entry.file_name() != KEYRING_FILE {
-                if entry.file_name().to_string_lossy().ends_with(REWRITING) {
-                    std::fs::remove_file(&path)?;
-                    continue;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == manifest {
+                    found.offloaded = true;
                 }
-                found.push(path);
+                if name.ends_with(REWRITING) || LEFTOVER_TEMPORARIES.contains(&name.as_ref()) {
+                    found.leftover.push(path);
+                } else {
+                    found.files.push(path);
+                }
             }
         }
     }
-    found.sort();
+    found.files.sort();
+    found.nested.sort();
     Ok(found)
 }
 
@@ -133,8 +211,28 @@ const SNAPSHOT_MAGIC: [u8; 4] = *b"FXSN";
 
 /// Seal the file at `path` again under `key` when it names another key.
 fn rewrite(path: &Path, keyring: &OpenKeyring, key: DataKeyId) -> io::Result<Outcome> {
-    let bytes = std::fs::read(path)?;
     let what = path.display().to_string();
+    let mut prefix = Vec::with_capacity(10);
+    {
+        use std::io::Read;
+        std::fs::File::open(path)?
+            .take(10)
+            .read_to_end(&mut prefix)?;
+    }
+    // A snapshot can be large, so it is streamed a chunk at a time. Segments
+    // are bounded by the segment size, and whole files are small.
+    if !prefix.starts_with(&SEGMENT_MAGIC.to_be_bytes()) && prefix.starts_with(&SNAPSHOT_MAGIC) {
+        let named = prefix
+            .get(6..10)
+            .map(|id| u32::from_be_bytes(id.try_into().expect("4 bytes")))
+            .ok_or_else(|| io::Error::other(format!("{what}: a sealed snapshot cut short")))?;
+        if named == key {
+            return Ok(Outcome::Current);
+        }
+        replace_with(path, |out| snapshot(keyring, path, out, &what))?;
+        return Ok(Outcome::Rewritten);
+    }
+    let bytes = std::fs::read(path)?;
     let damaged = |err: crate::Corruption| io::Error::other(format!("{what}: {err}"));
     let (named, sealed): (Option<DataKeyId>, Option<Vec<u8>>) =
         if bytes.starts_with(&SEGMENT_MAGIC.to_be_bytes()) {
@@ -172,15 +270,6 @@ fn rewrite(path: &Path, keyring: &OpenKeyring, key: DataKeyId) -> io::Result<Out
                     .map_err(|err| io::Error::other(format!("{what}: {err}")))?;
                 (named, Some(sealed))
             }
-        } else if bytes.starts_with(&SNAPSHOT_MAGIC) {
-            let named = bytes
-                .get(6..10)
-                .map(|id| u32::from_be_bytes(id.try_into().expect("4 bytes")));
-            if named == Some(key) {
-                (named, None)
-            } else {
-                (named, Some(snapshot(keyring, &bytes, &what)?))
-            }
         } else {
             return Ok(Outcome::Other);
         };
@@ -188,19 +277,35 @@ fn rewrite(path: &Path, keyring: &OpenKeyring, key: DataKeyId) -> io::Result<Out
         (None, _) => Ok(Outcome::Plaintext),
         (Some(_), None) => Ok(Outcome::Current),
         (Some(_), Some(sealed)) => {
-            replace(path, &sealed)?;
+            replace_with(path, |out| {
+                use std::io::Write;
+                out.write_all(&sealed)
+            })?;
             Ok(Outcome::Rewritten)
         }
     }
 }
 
 #[cfg(feature = "raft")]
-fn snapshot(keyring: &OpenKeyring, bytes: &[u8], what: &str) -> io::Result<Vec<u8>> {
-    crate::raft_log::snapshot::reseal_sealed(keyring, keyring, bytes, what)
+fn snapshot(
+    keyring: &OpenKeyring,
+    path: &Path,
+    out: &mut impl io::Write,
+    what: &str,
+) -> io::Result<()> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut input = io::BufReader::new(file);
+    crate::raft_log::snapshot::reseal_sealed(keyring, keyring, &mut input, len, out, what)
 }
 
 #[cfg(not(feature = "raft"))]
-fn snapshot(_keyring: &OpenKeyring, _bytes: &[u8], what: &str) -> io::Result<Vec<u8>> {
+fn snapshot(
+    _keyring: &OpenKeyring,
+    _path: &Path,
+    _out: &mut impl io::Write,
+    what: &str,
+) -> io::Result<()> {
     Err(io::Error::other(format!(
         "{what}: a Raft snapshot, which this build cannot read"
     )))
@@ -269,17 +374,27 @@ fn segment_key(keyring: &OpenKeyring, seal: SegmentSeal, first: u64) -> DecodeRe
     })
 }
 
-/// Replace `path` with `bytes`: written beside it, synced, renamed over it,
-/// and the directory synced.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replace `path` with what `write` writes: written beside it, synced,
+/// renamed over it, and the directory synced. Nothing is renamed when
+/// `write` fails, and the file beside it is removed.
+fn replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut io::BufWriter<std::fs::File>) -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Write;
     let mut beside = path.as_os_str().to_owned();
     beside.push(REWRITING);
     let beside = PathBuf::from(beside);
-    let mut file = std::fs::File::create(&beside)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
+    let written = (|| {
+        let mut out = io::BufWriter::new(std::fs::File::create(&beside)?);
+        write(&mut out)?;
+        out.flush()?;
+        out.get_ref().sync_all()
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&beside);
+        return Err(err);
+    }
     std::fs::rename(&beside, path)?;
     crate::io::sync_dir(path.parent().expect("a file has a directory"))
 }

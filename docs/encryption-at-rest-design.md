@@ -376,7 +376,14 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   from the broker's copy with the broker's own root key settings, and
   `--tenant` limits it to some tenants. Copies under `.kept/` are left as
   they are and keep the keys they name, and a shard with offloaded segments
-  is refused.
+  is refused. A shard that fails is reported and the run goes on to the
+  next, exiting non-zero at the end. With `--tenant`, a shard whose tenant
+  cannot be told is reported as skipped rather than failed. A temporary a
+  crash left beside a file being replaced (`head.tmp`,
+  `raft-snapshot.recv` and the like) is removed, as the broker would. A
+  crash can also tear a segment's tail, which only the broker's startup
+  repairs: the tool reports that segment as damaged and leaves it, so start
+  the broker once, stop it, and run the tool again.
 - **Turning encryption on** for a node that already has data writes new
   segments encrypted and leaves the old ones as they are, readable, until
   retention or `reencrypt` removes them. A gauge counts plaintext segments
@@ -570,6 +577,6 @@ Each is a branch with its own tests, smallest first.
 6. Tenant keys in the metadata store (a new metadata level), broker
    configuration and the custody wiring.
 7. Hybrid-only peer TLS, and the OpenBao transit backend.
-8. Rotation commands, `felixctl storage reencrypt`, metrics, the gate cells
+8. Rotation commands, `felix-broker reencrypt`, metrics, the gate cells
    and `--encrypt` on the bench.
 9. Offload: upload a copy of the keyring beside the segments it covers.

@@ -1042,6 +1042,11 @@ async fn a_reencrypted_shard_names_one_new_key_and_reads_back() {
     provider.shutdown().await.expect("shutdown");
     // A run a crash stopped mid-file leaves this beside the file.
     std::fs::write(shard_dir.join("head.reencrypting"), b"torn").expect("leftover");
+    // A store a crash stopped before its rename leaves a temporary sealed
+    // for the final name, which opens under no other.
+    let head = std::fs::read(shard_dir.join("head")).expect("a sealed head file");
+    assert!(crate::encryption::FileSeal::is_sealed(&head));
+    std::fs::write(shard_dir.join("head.tmp"), &head).expect("leftover");
 
     let keys = crate::encryption::KeyringSource::new("cluster", Arc::clone(&tenants) as _)
         .open(&shard_dir, "t")
@@ -1057,6 +1062,12 @@ async fn a_reencrypted_shard_names_one_new_key_and_reads_back() {
         crate::encryption::Named::Exactly([done.key].into()),
     );
     assert!(!shard_dir.join("head.reencrypting").exists());
+    assert!(!shard_dir.join("head.tmp").exists());
+    assert_eq!(done.removed, 2, "{done:?}");
+    assert!(
+        done.remaining.is_empty() && done.nested.is_empty(),
+        "{done:?}"
+    );
     assert!(!in_the_clear(dir.path(), b"reencrypted-"));
     drop(keys);
 
@@ -1128,9 +1139,37 @@ async fn a_reencryption_refuses_offloaded_shards_and_stops_at_a_damaged_segment(
         .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
         .min()
         .expect("a segment");
-    let mut bytes = std::fs::read(&segment).expect("read");
+    let original = std::fs::read(&segment).expect("read");
+    let mut bytes = original.clone();
     let last = bytes.len() - 20;
     bytes[last] ^= 0xff;
+    std::fs::write(&segment, &bytes).expect("damage");
+    let err = crate::encryption::reencrypt_shard(&shard_dir, &keys()).expect_err("damaged");
+    assert!(
+        err.to_string().contains(&segment.display().to_string()),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&segment).expect("read"),
+        bytes,
+        "left as it was"
+    );
+
+    // A body that does not open under a checksum that still holds: the
+    // checksum is taken again over the flipped ciphertext.
+    let mut bytes = original;
+    let header = crate::segment::format::SegmentHeader::decode(&bytes).expect("header");
+    let at = header.encoded_len() as usize;
+    let record = crate::segment::format::RecordHeader::decode(&bytes[at..]).expect("record");
+    let len = record.encoded_len() as usize;
+    let header_len = crate::segment::format::RECORD_HEADER_LEN as usize;
+    // The last body byte, just before the tag.
+    bytes[at + len - crate::encryption::TAG_LEN - 1] ^= 0xff;
+    let sum = {
+        let rec = &bytes[at..at + len];
+        crate::segment::format::crc32(&[&rec[..header_len - 4], &rec[header_len..]])
+    };
+    bytes[at + header_len - 4..at + header_len].copy_from_slice(&sum.to_be_bytes());
     std::fs::write(&segment, &bytes).expect("damage");
     let err = crate::encryption::reencrypt_shard(&shard_dir, &keys()).expect_err("damaged");
     assert!(

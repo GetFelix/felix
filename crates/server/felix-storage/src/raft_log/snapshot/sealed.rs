@@ -291,17 +291,54 @@ pub(super) fn open(keys: Option<&OpenKeyring>, bytes: &[u8], what: &str) -> io::
     Ok(out)
 }
 
-/// The sealed snapshot file `bytes`, opened under `old` and sealed again
-/// under `new`'s newest key with a fresh salt. `what` names it in errors.
+/// The sealed snapshot file read from `input`, `len` bytes long, opened
+/// under `old` and written to `out` sealed again under `new`'s newest key
+/// with a fresh salt, a chunk at a time, so only one chunk is held. `what`
+/// names it in errors.
 pub(super) fn reseal(
     old: &OpenKeyring,
     new: &OpenKeyring,
-    bytes: &[u8],
+    input: &mut impl Read,
+    len: u64,
+    out: &mut impl io::Write,
     what: &str,
-) -> io::Result<Vec<u8>> {
-    let plain = open(Some(old), bytes, what)?;
-    let header: &[u8; HEADER_LEN] = plain[..HEADER_LEN].try_into().expect("opened whole");
-    seal(new, header, &[&plain[HEADER_LEN..]])
+) -> io::Result<()> {
+    let cut = |err: io::Error| {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            invalid(format!("{what} is cut short"))
+        } else {
+            err
+        }
+    };
+    let mut seal_header = [0u8; SEAL_HEADER_LEN];
+    let mut header = [0u8; HEADER_LEN];
+    input.read_exact(&mut seal_header).map_err(cut)?;
+    input.read_exact(&mut header).map_err(cut)?;
+    let body = sealed_body_len(&header)
+        .ok_or_else(|| invalid(format!("{what} declares a length past any file")))?;
+    if Some(len) != file_len(body) {
+        return Err(invalid(format!(
+            "{what} is {len} bytes, not what its header declares"
+        )));
+    }
+    let mut opener = Opener::new(Some(old), &seal_header, &header, what)?;
+    let mut sealer = Sealer::new(new, &header)?;
+    out.write_all(sealer.seal_header())?;
+    out.write_all(&header)?;
+    let mut chunk = Vec::new();
+    let mut sealed = Vec::new();
+    while let Some(next) = opener.next_len() {
+        chunk.resize(next, 0);
+        input.read_exact(&mut chunk).map_err(cut)?;
+        opener
+            .open(&mut chunk)
+            .map_err(|err| invalid(format!("{what}: {err}")))?;
+        sealer.push(&chunk, &mut sealed)?;
+        out.write_all(&sealed)?;
+        sealed.clear();
+    }
+    sealer.finish(&mut sealed)?;
+    out.write_all(&sealed)
 }
 
 /// A snapshot file's metadata and data read as plaintext, from just after
