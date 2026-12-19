@@ -436,3 +436,60 @@ fn a_prune_asked_for_in_the_background_drops_unnamed_keys() {
     keys.settle();
     assert_eq!(stored_ids(dir.path()), vec![2]);
 }
+
+#[test]
+fn a_store_that_fails_after_its_rename_leaves_memory_as_the_file_is() {
+    fn now() -> u64 {
+        DAY_MS
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+
+    // Steps of a state-file store: create, written, before the rename,
+    // after it. The directory sync after the rename fails.
+    crate::disk_log::crash_point::watch(dir.path(), Some(3));
+    let failed = keys.rotate();
+    crate::disk_log::crash_point::unwatch(dir.path());
+    assert!(failed.is_err());
+
+    assert_eq!(
+        stored_ids(dir.path()),
+        vec![1, 2],
+        "the file was renamed in"
+    );
+    assert_eq!(keys.current().key_ids().collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(keys.current().newest().0, 2);
+    let again = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    assert!(again == keys, "still the one handle");
+    assert_eq!(keys.rotate().unwrap(), 3, "and it still rotates");
+}
+
+#[test]
+fn a_background_job_that_panics_does_not_stop_later_ones() {
+    static NOW: AtomicU64 = AtomicU64::new(DAY_MS);
+    fn now() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    let dir = tempdir().unwrap();
+    let source = source(now, days(7));
+    let keys = source.open(dir.path(), "acme").unwrap().expect("sealed");
+    let running = |keys: &SegmentKeys| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let rotator = keys.0.rotator.as_ref().unwrap();
+        while rotator.running.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rotator.running.load(Ordering::Acquire)
+    };
+
+    NOW.store(8 * DAY_MS, Ordering::Relaxed);
+    crate::disk_log::crash_point::probe_under(dir.path(), || panic!("a fault in the store"));
+    keys.for_new_segment();
+    assert!(!running(&keys), "the panic left the job marked running");
+    crate::disk_log::crash_point::unprobe();
+
+    keys.for_new_segment();
+    keys.settle();
+    assert_eq!(keys.current().newest().0, 2);
+}

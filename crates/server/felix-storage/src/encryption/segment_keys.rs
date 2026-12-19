@@ -79,8 +79,11 @@ struct Rotator {
     /// A background rotation or prune has been started and has not
     /// finished.
     running: AtomicBool,
-    /// A background prune was asked for and has not started.
-    prune_wanted: AtomicBool,
+    /// Prunes asked for in the background, counted.
+    prunes_asked: AtomicU64,
+    /// How many of `prunes_asked` a scan that started after them has
+    /// served.
+    prunes_served: AtomicU64,
     /// No background rotation starts before this time, in milliseconds
     /// since the epoch. Set after one fails, so a broken keyring is not
     /// retried on every segment.
@@ -118,7 +121,8 @@ impl SegmentKeys {
                 now_ms,
                 lock: Mutex::new(()),
                 running: AtomicBool::new(false),
-                prune_wanted: AtomicBool::new(false),
+                prunes_asked: AtomicU64::new(0),
+                prunes_served: AtomicU64::new(0),
                 retry_at_ms: AtomicU64::new(0),
             }),
         )
@@ -182,7 +186,7 @@ impl SegmentKeys {
         let Some(rotator) = &self.0.rotator else {
             return;
         };
-        rotator.prune_wanted.store(true, Ordering::Release);
+        rotator.prunes_asked.fetch_add(1, Ordering::AcqRel);
         self.start_background(rotator);
     }
 
@@ -217,19 +221,27 @@ impl SegmentKeys {
         let Some(rotator) = &self.0.rotator else {
             return;
         };
+        let _panic = ClearOnPanic(&rotator.running);
+        let pending = || {
+            rotator.prunes_asked.load(Ordering::Acquire)
+                > rotator.prunes_served.load(Ordering::Acquire)
+        };
         loop {
             if !self.backing_off(rotator) {
+                // Read before the rotation's scan starts: a request after
+                // this may come after the scan and is not served by it.
+                let asked = rotator.prunes_asked.load(Ordering::Acquire);
                 match self.rotate_if_due() {
                     Ok(Some(id)) => {
-                        // A rotation prunes first, so a prune asked for is done.
-                        rotator.prune_wanted.store(false, Ordering::Release);
+                        rotator.prunes_served.fetch_max(asked, Ordering::AcqRel);
                         tracing::info!(keyring = ?self.id(), key = id, "rotated the newest data key");
                     }
                     Ok(None) => {}
                     Err(err) => self.failed(rotator, &err),
                 }
             }
-            if rotator.prune_wanted.swap(false, Ordering::AcqRel) {
+            if pending() {
+                let asked = rotator.prunes_asked.load(Ordering::Acquire);
                 match self.prune() {
                     Ok(0) => {}
                     Ok(dropped) => tracing::info!(
@@ -243,13 +255,14 @@ impl SegmentKeys {
                         "could not drop data keys no file names"
                     ),
                 }
+                // Served even when it failed: the next purge or rotation
+                // tries again.
+                rotator.prunes_served.fetch_max(asked, Ordering::AcqRel);
             }
             rotator.running.store(false, Ordering::Release);
             // A prune asked for after the check above would otherwise wait
             // for the next request.
-            if !rotator.prune_wanted.load(Ordering::Acquire)
-                || rotator.running.swap(true, Ordering::AcqRel)
-            {
+            if !pending() || rotator.running.swap(true, Ordering::AcqRel) {
                 return;
             }
         }
@@ -348,9 +361,22 @@ impl SegmentKeys {
         let in_use = self.in_use(open.newest().0);
         let before = stored.clone();
         let (out, added_at) = change(rotator, &mut stored, &mut open, &in_use)?;
-        if stored != before {
-            stored.store(&rotator.dir)?;
+        if stored != before
+            && let Err(err) = stored.store(&rotator.dir)
+        {
+            // The store may have failed after its rename, leaving the new
+            // file in place. Publish whatever the file holds, so the keys
+            // here and on disk agree.
+            self.reload(rotator);
+            return Err(err);
         }
+        self.publish(open, added_at);
+        Ok(out)
+    }
+
+    /// Make `open` the current keys. `added_at` is when a key was added to
+    /// it, which restarts the age and byte count.
+    fn publish(&self, mut open: OpenKeyring, added_at: Option<u64>) {
         open.share_sealed_counter(&self.0.sealed_bytes);
         let replaced = std::mem::replace(&mut *self.0.current.write(), Arc::new(open));
         self.0.handed_out.lock().push(Arc::downgrade(&replaced));
@@ -358,11 +384,31 @@ impl SegmentKeys {
             self.0.newest_created_ms.store(at, Ordering::Relaxed);
             self.0.sealed_bytes.store(0, Ordering::Relaxed);
         }
-        Ok(out)
     }
 
-    /// The keys a writer may be sealing a new file under now: `newest`, and
-    /// the newest key of every older copy of these keys someone still holds.
+    /// Publish the keyring as the file holds it now, when it is still this
+    /// one. Left as it is when the file cannot be read or opened.
+    fn reload(&self, rotator: &Rotator) {
+        let reloaded = Keyring::load(&rotator.dir)
+            .ok()
+            .flatten()
+            .and_then(|stored| {
+                (stored.id() == self.0.id)
+                    .then(|| stored.open(&rotator.scope, &rotator.tenant).ok())
+                    .flatten()
+                    .map(|open| (stored.newest_created_ms(), open))
+            });
+        let Some((made, open)) = reloaded else {
+            return;
+        };
+        let added = open.newest().0 != self.current().newest().0;
+        self.publish(open, added.then_some(made));
+    }
+
+    /// The keys a writer may be sealing a new file under now: `newest` (the
+    /// file's), the newest of the current keys, and the newest of every
+    /// older copy someone still holds. The file's and the current newest
+    /// differ only after a store that failed and could not be read back.
     fn in_use(&self, newest: DataKeyId) -> BTreeSet<DataKeyId> {
         let mut handed_out = self.0.handed_out.lock();
         handed_out.retain(|keys| keys.strong_count() > 0);
@@ -371,6 +417,7 @@ impl SegmentKeys {
             .filter_map(|keys| Some(keys.upgrade()?.newest().0))
             .collect();
         in_use.insert(newest);
+        in_use.insert(self.current().newest().0);
         in_use
     }
 
@@ -424,6 +471,19 @@ fn prune_unnamed(
         stored.remove_key(open, *id)?;
     }
     Ok(unnamed.len())
+}
+
+/// Clears a background job's running flag if it panics, so the next due
+/// rotation can start one. On a normal exit the job clears it itself: by
+/// then the flag may belong to the next job.
+struct ClearOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for ClearOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// [`SegmentKeys`] that do not keep the keyring open.

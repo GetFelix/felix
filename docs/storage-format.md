@@ -2807,7 +2807,9 @@ and syncs the file, and only then publishes the key, so no segment names a
 key that is not on disk and two logs due at once add one key. It is
 refused, with nothing written, when the file on disk is another keyring or
 lacks a key the shard holds; a refused or failed rotation is logged and not
-tried again for a minute. The byte count is kept in memory, so a restart
+tried again for a minute. A store that fails after its rename has put the
+new file in place, so the keys are read back from the file and those are
+used, keeping memory and disk the same. The byte count is kept in memory, so a restart
 starts it again, and the age bounds every key. Every log of a shard shares
 one open keyring, so a key one log adds is the one the others read: opens
 of one shard directory are serialized, and the second compares the file
