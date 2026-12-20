@@ -901,10 +901,8 @@ impl TenantKeyStore {
     /// A version `live` lists as a key again, after a control plane was
     /// restored from an older export, is no longer retired here. Run as an
     /// answer arrives, before it applies, so a census finishing meanwhile
-    /// cannot drop the version once the answer has put it back. Returns
-    /// whether a dropped version came back, which the caller must apply
-    /// even when its copy is unchanged.
-    fn unretire(&self, live: &Snapshot) -> bool {
+    /// cannot drop the version once the answer has put it back.
+    fn unretire(&self, live: &Snapshot) {
         let listed = |tenant: &str, kid: &str| {
             live.tenants
                 .get(tenant)
@@ -913,10 +911,28 @@ impl TenantKeyStore {
         self.retired_seen
             .lock()
             .retain(|(tenant, kid)| !listed(tenant, kid));
-        let mut dropped = self.dropped.write();
-        let before = dropped.len();
-        dropped.retain(|(tenant, kid)| !listed(tenant, kid));
-        dropped.len() != before
+        self.dropped
+            .write()
+            .retain(|(tenant, kid)| !listed(tenant, kid));
+    }
+
+    /// Whether `live` lists a version that a held tenant, not behind, lacks:
+    /// one a census dropped before the answer listing it again applied. The
+    /// answer must then apply even when the copy is unchanged.
+    fn lacks_listed(&self, live: &Snapshot) -> bool {
+        let behind = self.applied.lock().behind.clone();
+        let held = self.held.read();
+        live.tenants.iter().any(|(tenant, entry)| {
+            !behind.contains(tenant)
+                && held.get(tenant).is_some_and(|have| {
+                    entry.keys.iter().any(|key| {
+                        !have
+                            .keys
+                            .keys()
+                            .any(|version| version.to_string() == key.kid)
+                    })
+                })
+        })
     }
 
     /// An answer that applied named `retired`. Kept only for tenants it
@@ -979,9 +995,10 @@ impl TenantKeyStore {
         let mut held = self.held.write();
         // An answer during the census may have listed the version again (a
         // control plane restored from an older backup): it is no longer
-        // retired, and dropping it now would never be undone.
-        let still = self.retired_seen.lock().clone();
+        // retired. Read under `dropped`, so `unretire` either cleared it
+        // first or finds it in `dropped` afterwards.
         let mut gone = self.dropped.write();
+        let still = self.retired_seen.lock().clone();
         for (tenant, kid) in drop {
             if !still.contains(&(tenant.clone(), kid.clone())) {
                 continue;
@@ -1896,7 +1913,7 @@ async fn refresh(
         snapshot: fresh,
         seq,
     } = answer;
-    let unretired = store.unretire(&fresh);
+    store.unretire(&fresh);
     let (snapshot, kept) = match last.as_ref() {
         Some(before) => {
             let (merged, kept) = keep_dropped(before, &fresh, &store.dropped.read().clone());
@@ -1907,7 +1924,7 @@ async fn refresh(
             // Before the comparison: a kept key is held from an earlier
             // apply, and moving it changes the copy.
             let (merged, _) = rewrap_dropped(store, merged, kept.clone()).await?;
-            if merged == *before && !unretired {
+            if merged == *before && !store.lacks_listed(&fresh) {
                 store.answered_same(&fresh);
                 if let Some(seq) = seq {
                     store.answered_unchanged(seq, fresh.tenants.keys());

@@ -2170,6 +2170,66 @@ async fn a_dropped_version_listed_again_is_held_again() {
     assert!(store.retired_seen().is_empty());
 }
 
+/// A listed version missing from memory is held again on the next answer,
+/// though the copy did not change.
+#[tokio::test]
+async fn a_listed_version_missing_from_memory_is_held_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    let both = snapshot(vec![("t1", tenant(&[&first, &second], &second))]);
+    let body = Arc::new(RwLock::new(answer_at(&both, 2)));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    let mut last = read(dir.path()).unwrap();
+    store
+        .held
+        .write()
+        .get_mut("t1")
+        .unwrap()
+        .keys
+        .retain(|version, _| *version != first_id);
+    *body.write() = answer_at(last.as_ref().unwrap(), 2);
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(store.by_id("t1", first_id).is_some());
+}
+
+/// `salvage` reads the retired set under `dropped`: an `unretire` racing
+/// it either clears the version before it is read or finds it dropped.
+#[test]
+fn salvage_reads_the_retired_set_under_the_dropped_lock() {
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    let key = ("t1".to_string(), first.kid.clone());
+    let seen: Retired = [key.clone()].into();
+    store.retired_seen.lock().clone_from(&seen);
+
+    // Hold `dropped` so salvage waits on it, then clear the retired set as
+    // `unretire` does first, and let salvage go on.
+    let gate = store.dropped.write();
+    let census = Census::default();
+    let racing = {
+        let store = Arc::clone(&store);
+        let seen = seen.clone();
+        std::thread::spawn(move || store.salvage(&seen, &census))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    store.retired_seen.lock().remove(&key);
+    drop(gate);
+    assert!(racing.join().unwrap().is_empty());
+    assert!(store.by_id("t1", first_id).is_some());
+}
+
 /// A retired version named for a tenant whose newest key does not open
 /// here is not noted: that tenant is behind, so its answer did not apply.
 #[tokio::test]
