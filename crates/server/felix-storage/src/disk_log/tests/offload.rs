@@ -870,4 +870,39 @@ mod key_versions {
         assert!(keys.versions.is_empty());
         log.shutdown().await.expect("shutdown");
     }
+
+    #[tokio::test]
+    async fn a_plaintext_shard_that_offloaded_is_not_unsure_once_it_gets_a_keyring() {
+        let dir = tempdir().expect("dir");
+        let plain = offload_config(dir.path(), None);
+        let log = filled_log(dir.path(), &plain).await;
+        log.enforce_retention_now().await.expect("pass");
+        log.shutdown().await.expect("shutdown");
+        drop(log);
+        let file = dir.path().join("log").join(manifest::FILE_NAME);
+        let version =
+            || u16::from_be_bytes(std::fs::read(&file).unwrap()[4..6].try_into().unwrap());
+        assert_eq!(version(), 1);
+
+        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+        let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&key))) as _);
+        for round in 0..2 {
+            // The first open makes the keyring; the second finds it.
+            let keys = source
+                .open(&dir.path().join("log"), "acme")
+                .expect("keyring")
+                .expect("sealed");
+            let config = LogConfig {
+                keys: Some(keys),
+                ..plain.clone()
+            };
+            let log = DiskLog::open(dir.path().join("log"), LABEL, config).expect("open");
+            let named = log.offloaded_tenant_keys();
+            assert!(!named.unsure, "round {round}");
+            assert!(named.versions.is_empty());
+            log.shutdown().await.expect("shutdown");
+            drop(log);
+            assert_eq!(version(), 2, "explicit tags, so no later open guesses");
+        }
+    }
 }

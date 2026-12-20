@@ -2491,7 +2491,9 @@ them. They are what the tenant key census counts for offloaded segments, so
 a version is not retired while an entry names it. A version 1 entry has no
 tag. It reads as "no tenant key" when the shard has no keyring and as "not
 known" when it has one, and a shard with a not-known entry makes the census
-report its tenant as unsure. Today only a truncation or a reset removes an
+report its tenant as unsure. When a plaintext shard gets its keyring, the
+open that makes it rewrites the file as version 2 with its entries tagged
+"no tenant key", so later opens do not guess. Today only a truncation or a reset removes an
 entry. Retention does not
 ([#3983](https://github.com/GetFelix/felix/issues/3983)), so the version
 stays pinned, which blocks a retire and loses nothing.

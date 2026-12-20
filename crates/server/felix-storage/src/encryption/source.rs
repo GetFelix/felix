@@ -330,7 +330,9 @@ impl KeyringSource {
         // keyring in it.
         crate::io::create_dir_all_durable(dir)?;
         keyring.store(dir)?;
-        Ok(Some(self.rotating(open, &keyring, dir, scope, tenant, key)))
+        let keys = self.rotating(open, &keyring, dir, scope, tenant, key);
+        keys.mark_created();
+        Ok(Some(keys))
     }
 
     /// A source that answers `tenant`'s status as it is now for as long as it

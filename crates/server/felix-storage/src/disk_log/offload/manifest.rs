@@ -89,10 +89,22 @@ impl ManifestEntry {
 /// A shard's offloaded segments, ordered by base offset and never
 /// overlapping. Gaps are allowed: a segment retention deleted while offload was
 /// off was never copied.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Manifest {
     entries: Vec<ManifestEntry>,
+    /// Written as version 2 even with no tenant key named: set for a shard
+    /// that was plaintext and got a keyring, whose entries are then explicit.
+    keyed: bool,
 }
+
+/// Equal when the entries are: the file's version does not change what it says.
+impl PartialEq for Manifest {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for Manifest {}
 
 impl Manifest {
     pub(crate) fn entries(&self) -> &[ManifestEntry] {
@@ -183,10 +195,11 @@ impl Manifest {
     /// storage. Until then the bytes are version 1, so a broker that predates
     /// version 2 can still open a shard whose offload never met a key.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let keyed = self
-            .entries
-            .iter()
-            .any(|entry| matches!(entry.uploaded_under, UploadedUnder::Tenant(_)));
+        let keyed = self.keyed
+            || self
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.uploaded_under, UploadedUnder::Tenant(_)));
         if !keyed {
             return self.encode_v1();
         }
@@ -325,6 +338,7 @@ impl Manifest {
                 })
                 .ok()?;
         }
+        manifest.keyed = version == VERSION;
         reader.bytes.is_empty().then_some(manifest)
     }
 }
@@ -361,16 +375,29 @@ pub(crate) fn load(dir: &Path) -> Result<Manifest> {
     load_as(dir, UploadedUnder::Unknown)
 }
 
-/// [`load`] for a shard that does or does not have a keyring.
-pub(crate) fn load_for(dir: &Path, has_keyring: bool) -> Result<Manifest> {
-    load_as(
-        dir,
-        if has_keyring {
-            UploadedUnder::Unknown
-        } else {
-            UploadedUnder::NoTenantKey
-        },
-    )
+/// [`load`] for a shard opened with `keys`.
+///
+/// Version 1 entries were uploaded with no keyring, unless the shard already
+/// had one before this open. When this open made the keyring, they are
+/// rewritten now as version 2 with explicit tags, so a later open never has
+/// to guess. Finalizing encrypted storage already rules out a rollback.
+pub(crate) fn load_for(
+    dir: &Path,
+    keys: Option<&crate::encryption::SegmentKeys>,
+) -> Result<Manifest> {
+    let Some(keys) = keys else {
+        return load_as(dir, UploadedUnder::NoTenantKey);
+    };
+    if !keys.created_unclaimed() {
+        return load_as(dir, UploadedUnder::Unknown);
+    }
+    let mut manifest = load_as(dir, UploadedUnder::NoTenantKey)?;
+    if !manifest.entries.is_empty() {
+        manifest.keyed = true;
+        store(dir, &manifest)?;
+    }
+    keys.claim_created();
+    Ok(manifest)
 }
 
 /// [`load`], reading version 1 entries as `v1_entries`. A shard with no
