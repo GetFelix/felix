@@ -126,11 +126,17 @@ fenced:
   the older version after the walk passed it. So every keyring write in
   `felix-storage` that can change which version a file is wrapped to (a
   new keyring, a rewrap, a copy of a keyring file, a carried keyring) and
-  every rename of a directory that holds one records the directory in a
-  small change log and raises a counter, after the operation completes. A
-  data key rotation keeps the wrap and records nothing. A walk that saw the
+  every rename of a directory that holds one names its directories as a
+  change in flight before the operation starts, and records them in a
+  small change log, raising a counter, once it ends, landed or not. A
+  data key rotation keeps the wrap and records nothing. The census's last
+  look, under the exclusive creation lock, finds the log quiet and nothing
+  in flight under its roots before it counts. A change in flight makes it
+  wait (up to 2 s, then the census is incomplete); a walk that saw the
   counter move re-reads only the directories in the log since it started,
-  so a busy node does not make it start over. Re-reads are bounded: if the
+  so a busy node does not make it start over. Recording only after the
+  operation is not enough: the walk can list `.kept/` before a rename into
+  it and the shard directory after, and finish before the record lands. Re-reads are bounded: if the
   log overflowed, or the walk has re-read three rounds and changes keep
   coming, the census is reported incomplete and tried again at the next
   interval. Only the broker writes
@@ -394,10 +400,14 @@ storage id is already refused once the node is declared dead. It can then
 be deleted.
 
 A node record can also be deleted once it serves nothing. At level 66 a
-delete is refused (409) while the node's census would block retiring any
-non-current version, unless the node was declared dead. Otherwise deleting
-a down node's record would take its keyrings out of the check while its
-disk could still come back.
+delete is refused (409), unless the node was declared dead, while the
+node has no census from its current registration, its census is
+incomplete or lists a tenant as unsure, or it names any version at all in
+`older`, the current one included. Otherwise deleting a down node's record
+would take its keyrings out of the check while its disk could still come
+back. Checking only versions that are not current is not enough: a node
+holding keyrings under the current version, or one that never reported,
+could be deleted, and that version rotated and retired without it.
 
 `keys_seq` closes the gap between a rotation and a broker hearing of it.
 The add that makes version Y current records, on the version it replaces,
@@ -618,21 +628,11 @@ registration that does not send the storage id it rotated from. TLC runs on the 
 
 The model is [`docs/formal/FelixTenantKeyRetire.tla`](formal/FelixTenantKeyRetire.tla),
 and [its section of the formal README](formal/README.md#retiring-a-tenant-key-version)
-lists each configuration and what it found. It found two holes in the rules
-above, and its passing configurations include a fix for each:
-
-- A rename or carried keyring records itself in the change log after it
-  completes, so the census's last read of the counter can fall in between:
-  the walk lists `.kept/` before a copy rotation renames the shard into it
-  and the shard directory after, finds nothing in the log, and the version
-  is retired with the kept keyring under it. The write and its record have
-  to be one step to the census, for example by holding the creation lock
-  shared across both.
-- A delete is refused only while the census would block a version that is
-  not current. A stopped node with keyrings under the current version, or
-  with no census at all, can be deleted; the version is then rotated and
-  retired without it, and the node comes back. The delete has to be refused
-  while the census is missing or names any version.
+lists each configuration and what it found. It found two holes in an
+earlier version of these rules, both fixed above: a change recorded only
+after it ended (`FelixTenantKeyRetireRecordAfter`), now named in flight
+before it starts, and a delete refusal that looked only at versions that
+are not current (`FelixTenantKeyRetireDeleteCurrent`).
 
 Taking out one of four fences alone loses nothing, because another one
 covers it. The handle registry and recording the change under the creation
@@ -653,7 +653,8 @@ metadata level. Step 7 is the only one that can lose data.
    refused; with no durable storage it is not. This one must ship in 0.9.
 2. **The census in storage.** `felix_storage::encryption::census`: the
    walk, the change log and counter on keyring writes that can change a
-   wrap and on renames, the partial re-read and its bound, pinned sources
+   wrap and on renames, each change named in flight before it starts and
+   waited for by the census's last look, the partial re-read and its bound, pinned sources
    that keep only whether a tenant encrypts, the creation lock and handle
    registry in `KeyringSource` with the lock order above, a live read of
    the current key in `open_new` that refuses when the pin and the live
@@ -663,7 +664,8 @@ metadata level. Step 7 is the only one that can lose data.
    gauges. Tests: a closed shard, a kept copy and a building copy are
    counted; `.deleted/` is not; a keyring that does not decode makes the
    census incomplete; a rename or a keyring store during the walk makes it
-   re-read that directory; a data key rotation during the walk does not; a
+   re-read that directory; a census whose last look finds a rename in flight
+   waits for it; a data key rotation during the walk does not; a
    keyring made during the walk by a source pinned before a rotation is
    counted and is wrapped to the version current at its store; a census
    running while opens run does not deadlock (a test that holds a slot
@@ -691,11 +693,15 @@ metadata level. Step 7 is the only one that can lose data.
    of node records the backup lacks and the union of declared-dead
    directories, a dead storage id refused under any node id and as the
    id a registration rotated from,
-   declare-dead for a node with no storage id, the node delete refusal,
+   declare-dead for a node with no storage id, the node delete refusal
+   (no census, an incomplete or unsure one, or any version named, the
+   current one included),
    the read-only retirement check, and the broker sending its census.
    Tests: a report from an earlier incarnation, another storage id or a
    future `keys_seq` is refused; a registration clears the census; a
-   registration that rotated from a dead storage id is refused; an
+   registration that rotated from a dead storage id is refused; a delete
+   of a node that never reported, or whose census names only the current
+   version, is refused; an
    import keeps a node record and a dead declaration the backup lacks; the
    retirement check names each reason.
 7. **Retire at level 67.** It depends on #3978, the broker's per-version

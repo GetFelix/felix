@@ -998,6 +998,7 @@ expectations=(
   "FelixTenantKeyRetireLevels pass"
   "FelixTenantKeyRetireReachRetire violates NeverRetires"
   "FelixTenantKeyRetireReachSalvage violates NeverSalvages"
+  "FelixTenantKeyRetireInFlight pass"
   "FelixTenantKeyRetireRecordAfter violates RetireSafe"
   "FelixTenantKeyRetireDeleteCurrent violates RetireSafe"
   "FelixTenantKeyRetireCreationLock violates RetireSafe"

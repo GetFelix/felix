@@ -847,6 +847,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireLevels.cfg` | one broker from metadata level 65, a key that may fail to open | pass the same |
 | `FelixTenantKeyRetireReachRetire.cfg` | witness: a version is retired | violate `NeverRetires` |
 | `FelixTenantKeyRetireReachSalvage.cfg` | witness: a broker runs registered on a disk restored with a keyring under a retired version | violate `NeverSalvages` |
+| `FelixTenantKeyRetireInFlight.cfg` | one broker with a keyring made, moved into `.kept/` and copied back and a frame copy, under the census code's in-flight changes (`census::Change`) | pass the same |
 | `FelixTenantKeyRetireRecordAfter.cfg` | the design as written: a rename records itself in the change log after it completes | violate `RetireSafe` |
 | `FelixTenantKeyRetireDeleteCurrent.cfg` | the design as written: a delete is refused only for a census that blocks a version not current | violate `RetireSafe` |
 | `FelixTenantKeyRetireCreationLock.cfg` | no creation lock | violate `RetireSafe` |
@@ -3784,20 +3785,23 @@ and no offloaded entry of it is wrapped to a retired version, unless the disk
 was restored, or never registered, at a time the control plane could not know
 about it. That case is the salvage rule's, and `KeysKept` checks the rule.
 
-The model found two holes, and the passing configurations include a fix for
-each (`Fixes`):
+The model found two holes in the first version of the design, and the
+passing configurations include a fix for each (`Fixes`):
 
-- A rename into `.kept/`, or a carried keyring, records itself in the change
-  log after it completes, as the design says. The census's last read of the
-  counter can land in between: the walk lists `.kept/` before the rename and
-  the shard directory after it, finds nothing in the log, and the version is
-  retired with the kept keyring under it (`RecordAfter`). The fix,
-  `record_with_op`, makes a write and its record one step to the census, for
-  example by holding the creation lock shared across both.
-- A record delete is refused only while its census would block a version that
-  is not current. A stopped node holding keyrings under the current version,
-  or with no census at all, is deleted; the version is rotated and retired
-  without it, and the node comes back (`DeleteCurrent`). The fix,
+- A rename into `.kept/`, or a carried keyring, recorded itself in the change
+  log only after it completed. The census's last read of the counter can land
+  in between: the walk lists `.kept/` before the rename and the shard
+  directory after it, finds nothing in the log, and the version is retired
+  with the kept keyring under it (`RecordAfter`). Two fixes pass.
+  `record_with_op` makes a write and its record one step to the census.
+  `in_flight_wait` is what the census code does (`census::Change`): a change
+  is named in flight before it starts and recorded after it ends, and the
+  census's last look, under the exclusive creation lock, waits while one is
+  in flight and gives up as incomplete if it lasts (`InFlight`).
+- A record delete was refused only while its census would block a version
+  that is not current. A stopped node holding keyrings under the current
+  version, or with no census at all, is deleted; the version is rotated and
+  retired without it, and the node comes back (`DeleteCurrent`). The fix,
   `delete_counts_current`, refuses the delete while the census is missing or
   names any version.
 

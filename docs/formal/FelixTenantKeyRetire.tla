@@ -101,6 +101,7 @@ FenceNames == {
 
 FixNames == {
     "record_with_op",           \* a rename or keyring write and its change-log record are one step to the census
+    "in_flight_wait",           \* a change is named in flight before it starts; the census's last look waits for it
     "delete_counts_current"     \* a record is not deleted while its census names any version
 }
 
@@ -200,7 +201,11 @@ Logged(d, ls) == IF cen[d].ph = "idle" THEN {} ELSE clog[d] \cup ls
 
 \* A keyring write that can change a wrap, or a rename of a directory holding
 \* one, recorded after it completes: as a later step (`pend`), or with the
-\* write when fixed.
+\* write under `record_with_op`. Under `in_flight_wait` (`census::Change`)
+\* `pend` is the change named in flight from before the operation until its
+\* record. Naming it before the write adds nothing here: the census's last
+\* look cannot fall in between, and a walk reading the old state there reads
+\* what it would have read before the change began.
 Note(d, ls) ==
     IF ~Has("change_counter") THEN UNCHANGED << clog, pend >>
     ELSE IF Fixed("record_with_op")
@@ -730,6 +735,18 @@ CenGiveUp(d) ==
     /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, pend, copying,
                     msg, lastClean >>
 
+\* A change still in flight after the wait: incomplete, not sent.
+CenWaitOut(d) ==
+    /\ Fixed("in_flight_wait")
+    /\ cen[d].ph = "walk"
+    /\ cen[d].todo = {}
+    /\ pend[d] /= {}
+    /\ cen' = [cen EXCEPT ![d] = CenIdle]
+    /\ clog' = [clog EXCEPT ![d] = {}]
+    /\ UNCHANGED << cpv, diskv, ghostv >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, pend, copying,
+                    msg, lastClean >>
+
 \* Only without the fence: the counter is read before the exclusive lock.
 CenCheck(d) ==
     /\ ~Has("counter_under_exclusive")
@@ -747,6 +764,7 @@ CenFinal(d) ==
     /\ IF Has("counter_under_exclusive")
        THEN cen[d].ph = "walk" /\ cen[d].todo = {} /\ clog[d] = {}
        ELSE cen[d].ph = "checked"
+    /\ Fixed("in_flight_wait") => pend[d] = {}
     /\ Has("creation_lock") => Holders(d) = {}
     /\ LET seen == cen[d].seen \cup {p[2] : p \in registry[d]}
            older == IF Has("current_filter") THEN seen ELSE seen \ ViewVers(view[d])
@@ -777,7 +795,8 @@ Next ==
         \/ \E n \in NodeIds : StartAs(d, n)
         \/ \E rot \in BOOLEAN : Restore(d, rot)
         \/ TakeDiskBackup(d)
-        \/ CenStart(d) \/ CenReread(d) \/ CenGiveUp(d) \/ CenCheck(d) \/ CenFinal(d)
+        \/ CenStart(d) \/ CenReread(d) \/ CenGiveUp(d) \/ CenWaitOut(d)
+        \/ CenCheck(d) \/ CenFinal(d)
         \/ \E l \in Locs : CenVisit(d, l)
         \/ FlushPend(d)
         \/ \E s \in Shards :
