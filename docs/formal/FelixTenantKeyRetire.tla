@@ -29,11 +29,14 @@
 \* the change log, then under the exclusive creation lock read the counter
 \* and the handle registry. It reports the census, and drops a retired
 \* version after a complete census of its own, started after it saw the
-\* retire, finds nothing under it (the salvage rule).
+\* retire, finds nothing under it (the salvage rule). It makes or rewraps a
+\* tenant's keyrings only once an answer of this process applied for the
+\* tenant, never from the key copy alone.
 \*
 \* Invariants, over every disk whose broker runs registered:
 \*
-\*   KeysKept    -- every keyring on it is wrapped to a version its broker
+\*   KeysKept    -- every keyring on it, any it is making, and every
+\*                  offloaded entry of it is wrapped to a version its broker
 \*                  holds or the control plane still has.
 \*   RetireSafe  -- no keyring on it, none it is making, and no offloaded
 \*                  entry of it is wrapped to a retired version, unless the
@@ -82,13 +85,14 @@ FenceNames == {
     "behind",                   \* a tenant whose answer did not apply reports its own sequence
     "merge_copy",               \* the key copy keeps a version an answer leaves out
     "clear_on_register",        \* a registration clears the node's census
-    "delete_refusal",           \* a record whose census would block a retire is not deleted
+    "delete_refusal",           \* a record is not deleted while it could hold a retire back
     "clear_on_import",          \* an import clears every census
     "import_floor",             \* a report taken against keys from before an import is refused
     "keep_records",             \* an import keeps node records the backup lacks
     "dead_any_node_id",         \* a dead storage id is refused under any node id
     "dead_union",               \* an import keeps the union of both dead sets
     "live_key",                 \* open_new reads the live current key, not a pinned one
+    "key_from_answer",          \* a keyring is made or rewrapped under a tenant's key only after an answer of this process applied for it
     "current_filter",           \* the report does not leave out the broker's current version
     "salvage_after_retire",     \* a retired version is dropped only after a census started after the retire was seen
     "change_counter",           \* keyring writes and renames go in a change log the census re-reads
@@ -102,7 +106,8 @@ FenceNames == {
 FixNames == {
     "record_with_op",           \* a rename or keyring write and its change-log record are one step to the census
     "in_flight_wait",           \* a change is named in flight before it starts; the census's last look waits for it
-    "delete_counts_current"     \* a record is not deleted while its census names any version
+    "delete_counts_current",    \* a record is not deleted while its census names any version
+    "delete_needs_dead"         \* a record is deleted only after its node is declared dead
 }
 
 ASSUME Removed \subseteq FenceNames
@@ -151,16 +156,16 @@ VARIABLES
     \* each disk
     dir, kept, build, keys, view, sid, rotFrom, nid, off, dbak,
     \* each broker process
-    run, token, lastSeq, tseq, retSeen, cen, mk, registry, clog, pend,
+    run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, clog, pend,
     copying, msg, lastClean,
     \* ghosts and bounds
-    fresh, excused, spent, regs
+    fresh, excused, spent, regs, after
 
 cpv == << cpVers, cpCur, retired, sup, seq, floor, rec, deadSet, cpBak, level, nextIdx >>
 diskv == << dir, kept, build, keys, view, sid, rotFrom, nid, off, dbak >>
-procv == << run, token, lastSeq, tseq, retSeen, cen, mk, registry, clog, pend,
+procv == << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, clog, pend,
             copying, msg, lastClean >>
-ghostv == << fresh, excused, spent, regs >>
+ghostv == << fresh, excused, spent, regs, after >>
 vars == << cpv, diskv, procv, ghostv >>
 
 Can(k) == spent[k] < Limit[k]
@@ -174,8 +179,7 @@ Stored(d) == UNION {dir[d][s] \cup kept[d][s] \cup build[d][s] : s \in Shards}
 Making(d) == UNION {IF mk[d][s].ph \in {"pinned", "keyed"} THEN mk[d][s].v ELSE {} : s \in Shards}
 OffVers(d) == UNION {{e.v : e \in off[d][s]} : s \in Shards}
 ViewVers(vw) == {<<t, vw[t]>> : t \in {u \in Tenants : vw[u] > 0}}
-\* What a broker started on this disk could make keyrings under or needs.
-OnDisk(d) == Stored(d) \cup ViewVers(view[d])
+OnDisk(d) == Stored(d)
 \* The control plane cannot tell this disk apart from a dead one.
 Tracked(d) == ~DeadSid(sid[d]) /\ ~DeadSid(rotFrom[d])
 
@@ -245,6 +249,7 @@ Init ==
     /\ token = [d \in Disks |-> 0]
     /\ lastSeq = [d \in Disks |-> 0]
     /\ tseq = [d \in Disks |-> [t \in Tenants |-> 0]]
+    /\ ans = [d \in Disks |-> {}]
     /\ retSeen = [d \in Disks |-> {}]
     /\ cen = [d \in Disks |-> CenIdle]
     /\ mk = [d \in Disks |-> [s \in Shards |-> MkIdle]]
@@ -261,6 +266,7 @@ Init ==
     /\ excused = [d \in Disks |-> {}]
     /\ spent = [k \in Budgets |-> 0]
     /\ regs = 0
+    /\ after = {}
 
 \* Adding a version makes it current; the first one creates the tenant. Below
 \* level 66 nothing records a sequence.
@@ -311,6 +317,7 @@ Retire(t, i) ==
                     IF fresh[d] /\ Tracked(d) /\ v \in OnDisk(d)
                     THEN excused[d] \cup {v} ELSE excused[d]]
     /\ UNCHANGED << cpCur, sup, floor, rec, deadSet, cpBak, level, nextIdx >>
+    /\ after' = after \cup {k \in {"import", "delete", "declare"} : spent[k] > 0}
     /\ UNCHANGED << diskv, procv, fresh, spent, regs >>
 
 StoppedNode(n) == \A d \in Disks : nid[d] = n => ~run[d]
@@ -323,10 +330,10 @@ DeclareDead(n) ==
     /\ deadSet' = deadSet \cup {<<n, rec[n].sid>>}
     /\ Use("declare")
     /\ UNCHANGED << cpVers, cpCur, retired, sup, seq, floor, cpBak, level, nextIdx >>
-    /\ UNCHANGED << diskv, procv, fresh, excused, regs >>
+    /\ UNCHANGED << diskv, procv, fresh, excused, regs, after >>
 
-\* The census would block retiring a version: as designed, a version that is
-\* not current; with the fix, any version.
+\* The census would block retiring a version: as first designed, a version
+\* that is not current; with `delete_counts_current`, any version.
 Blocks(n) ==
     \E t \in Tenants :
         \E i \in (IF Fixed("delete_counts_current") THEN cpVers[t] ELSE cpVers[t] \ {cpCur[t]}) :
@@ -336,11 +343,14 @@ DeleteRecord(n) ==
     /\ Can("delete")
     /\ rec[n].on
     /\ StoppedNode(n)
-    /\ Has("delete_refusal") => (rec[n].dead \/ ~Blocks(n))
+    \* A census is a snapshot: the node can make a keyring after it, so only
+    \* a declare-dead, which refuses the disk for good, makes a delete safe.
+    /\ Has("delete_refusal") =>
+        IF Fixed("delete_needs_dead") THEN rec[n].dead ELSE rec[n].dead \/ ~Blocks(n)
     /\ rec' = [rec EXCEPT ![n] = NoRec]
     /\ Use("delete")
     /\ UNCHANGED << cpVers, cpCur, retired, sup, seq, floor, deadSet, cpBak, level, nextIdx >>
-    /\ UNCHANGED << diskv, procv, fresh, excused, regs >>
+    /\ UNCHANGED << diskv, procv, fresh, excused, regs, after >>
 
 TakeCPBackup ==
     /\ Can("cpbak")
@@ -348,7 +358,7 @@ TakeCPBackup ==
                   seq |-> seq, rec |-> rec, dead |-> deadSet]}
     /\ Use("cpbak")
     /\ UNCHANGED << cpVers, cpCur, retired, sup, seq, floor, rec, deadSet, level, nextIdx >>
-    /\ UNCHANGED << diskv, procv, fresh, excused, regs >>
+    /\ UNCHANGED << diskv, procv, fresh, excused, regs, after >>
 
 Import ==
     /\ Can("import")
@@ -368,9 +378,12 @@ Import ==
                       ELSE IF Has("keep_records") /\ rec[n].on THEN Clr(rec[n])
                       ELSE NoRec]
           /\ deadSet' = IF Has("dead_union") THEN deadSet \cup b.dead ELSE b.dead
+          \* A version the backup does not retire is no longer excused, so a
+          \* later retire of it is checked again.
+          /\ excused' = [d \in Disks |-> excused[d] \cap b.retired]
     /\ Use("import")
     /\ UNCHANGED << cpBak, level, nextIdx >>
-    /\ UNCHANGED << diskv, procv, fresh, excused, regs >>
+    /\ UNCHANGED << diskv, procv, fresh, regs, after >>
 
 -----------------------------------------------------------------------------
 \* A broker and its disk.
@@ -379,7 +392,7 @@ Start(d) ==
     /\ ~run[d]
     /\ run' = [run EXCEPT ![d] = TRUE]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << token, lastSeq, tseq, retSeen, cen, mk, registry, clog, pend,
+    /\ UNCHANGED << token, lastSeq, tseq, ans, retSeen, cen, mk, registry, clog, pend,
                     copying, msg, lastClean >>
 
 \* The same disk started under another FELIX_NODE_ID.
@@ -391,9 +404,9 @@ StartAs(d, n) ==
     /\ nid' = [nid EXCEPT ![d] = n]
     /\ Use("rename")
     /\ UNCHANGED << cpv, dir, kept, build, keys, view, sid, rotFrom, off, dbak >>
-    /\ UNCHANGED << token, lastSeq, tseq, retSeen, cen, mk, registry, clog, pend,
+    /\ UNCHANGED << token, lastSeq, tseq, ans, retSeen, cen, mk, registry, clog, pend,
                     copying, msg, lastClean >>
-    /\ UNCHANGED << fresh, excused, regs >>
+    /\ UNCHANGED << fresh, excused, regs, after >>
 
 \* A report already sent may still arrive.
 Stop(d) ==
@@ -403,6 +416,7 @@ Stop(d) ==
     /\ token' = [token EXCEPT ![d] = 0]
     /\ lastSeq' = [lastSeq EXCEPT ![d] = 0]
     /\ tseq' = [tseq EXCEPT ![d] = [t \in Tenants |-> 0]]
+    /\ ans' = [ans EXCEPT ![d] = {}]
     /\ retSeen' = [retSeen EXCEPT ![d] = {}]
     /\ cen' = [cen EXCEPT ![d] = CenIdle]
     /\ mk' = [mk EXCEPT ![d] = [s \in Shards |-> MkIdle]]
@@ -411,7 +425,7 @@ Stop(d) ==
     /\ pend' = [pend EXCEPT ![d] = {}]
     /\ copying' = [copying EXCEPT ![d] = {}]
     /\ Use("restart")
-    /\ UNCHANGED << cpv, diskv, msg, lastClean, fresh, excused, regs >>
+    /\ UNCHANGED << cpv, diskv, msg, lastClean, fresh, excused, regs, after >>
 
 UsedSids == {sid[e] : e \in Disks} \cup {rotFrom[e] : e \in Disks}
             \cup {p[2] : p \in deadSet} \cup {rec[n].sid : n \in NodeIds}
@@ -422,7 +436,7 @@ TakeDiskBackup(d) ==
                                      keys |-> keys[d], view |-> view[d]]}]
     /\ Use("dbak")
     /\ UNCHANGED << cpv, dir, kept, build, keys, view, sid, rotFrom, nid, off >>
-    /\ UNCHANGED << procv, fresh, excused, regs >>
+    /\ UNCHANGED << procv, fresh, excused, regs, after >>
 
 \* A whole-directory backup put back while the broker is stopped, with or
 \* without the storage id rotation a start does when it finds an older copy.
@@ -431,7 +445,7 @@ Restore(d, rot) ==
     /\ Can("restore")
     /\ dbak[d] /= {}
     /\ LET b == CHOOSE x \in dbak[d] : TRUE
-           back == UNION {b.dir[s] \cup b.kept[s] \cup b.build[s] : s \in Shards} \cup ViewVers(b.view)
+           back == UNION {b.dir[s] \cup b.kept[s] \cup b.build[s] : s \in Shards}
        IN /\ dir' = [dir EXCEPT ![d] = b.dir]
           /\ kept' = [kept EXCEPT ![d] = b.kept]
           /\ build' = [build EXCEPT ![d] = b.build]
@@ -446,7 +460,7 @@ Restore(d, rot) ==
        ELSE UNCHANGED << sid, rotFrom >>
     /\ fresh' = [fresh EXCEPT ![d] = TRUE]
     /\ Use("restore")
-    /\ UNCHANGED << cpv, nid, off, dbak, procv, regs >>
+    /\ UNCHANGED << cpv, nid, off, dbak, procv, regs, after >>
 
 Refused(d) ==
     \/ IF Has("dead_any_node_id") THEN DeadSid(sid[d]) ELSE <<nid[d], sid[d]>> \in deadSet
@@ -469,8 +483,8 @@ Register(d) ==
     /\ regs' = regs + 1
     /\ fresh' = [fresh EXCEPT ![d] = FALSE]
     /\ UNCHANGED << cpVers, cpCur, retired, sup, seq, floor, deadSet, cpBak, level, nextIdx >>
-    /\ UNCHANGED << diskv, excused, spent >>
-    /\ UNCHANGED << run, lastSeq, tseq, retSeen, cen, mk, registry, clog, pend,
+    /\ UNCHANGED << diskv, excused, spent, after >>
+    /\ UNCHANGED << run, lastSeq, tseq, ans, retSeen, cen, mk, registry, clog, pend,
                     copying, msg, lastClean >>
 
 \* One answer from GET /v1/encryption-keys. Each tenant is applied whole or
@@ -490,6 +504,7 @@ Refresh(d) ==
         IN /\ view' = [view EXCEPT ![d] = [t \in Tenants |-> IF t \in ok THEN cpCur[t] ELSE view[d][t]]]
            /\ keys' = [keys EXCEPT ![d] = merged \ early]
            /\ retSeen' = [retSeen EXCEPT ![d] = @ \cup ret]
+           /\ ans' = [ans EXCEPT ![d] = @ \cup ok]
            /\ IF level >= 66
               THEN /\ lastSeq' = [lastSeq EXCEPT ![d] = seq]
                    /\ tseq' = [tseq EXCEPT ![d] = [t \in Tenants |-> IF t \in ok THEN seq ELSE tseq[d][t]]]
@@ -515,7 +530,7 @@ Send(d) ==
     /\ msg' = [msg EXCEPT ![d] = {}]
     /\ UNCHANGED << cpVers, cpCur, retired, sup, seq, floor, deadSet, cpBak, level, nextIdx >>
     /\ UNCHANGED << diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, registry, clog, pend,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, clog, pend,
                     copying, lastClean >>
 
 -----------------------------------------------------------------------------
@@ -528,10 +543,11 @@ MkPin(d, s) ==
     /\ Up(d) /\ Can("create")
     /\ mk[d][s].ph = "idle" /\ dir[d][s] = {} /\ s \notin copying[d]
     /\ view[d][t] > 0
+    /\ Has("key_from_answer") => t \in ans[d]
     /\ mk' = [mk EXCEPT ![d][s] = [ph |-> "pinned", v |-> {<<t, view[d][t]>>}]]
     /\ Use("create")
-    /\ UNCHANGED << cpv, diskv, fresh, excused, regs >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, registry, clog, pend,
+    /\ UNCHANGED << cpv, diskv, fresh, excused, regs, after >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, registry, clog, pend,
                     copying, msg, lastClean >>
 
 \* Takes the creation lock shared and reads the key. The census's last step
@@ -542,13 +558,14 @@ MkKey(d, s) ==
     /\ dir[d][s] = {} /\ s \notin copying[d]
     /\ IF Has("live_key")
        THEN /\ mk[d][s].ph = "idle" /\ Can("create") /\ view[d][t] > 0
+            /\ Has("key_from_answer") => t \in ans[d]
             /\ mk' = [mk EXCEPT ![d][s] = [ph |-> "keyed", v |-> {<<t, view[d][t]>>}]]
             /\ Use("create")
        ELSE /\ mk[d][s].ph = "pinned"
             /\ mk' = [mk EXCEPT ![d][s].ph = "keyed"]
             /\ UNCHANGED spent
-    /\ UNCHANGED << cpv, diskv, fresh, excused, regs >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, registry, clog, pend,
+    /\ UNCHANGED << cpv, diskv, fresh, excused, regs, after >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, registry, clog, pend,
                     copying, msg, lastClean >>
 
 \* Stores the keyring and publishes the handle under the lock. The change is
@@ -566,7 +583,7 @@ MkStore(d, s) ==
        ELSE /\ mk' = [mk EXCEPT ![d][s].ph = "stored"]
             /\ UNCHANGED clog
     /\ UNCHANGED << cpv, kept, build, keys, view, sid, rotFrom, nid, off, dbak, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, pend, copying, msg, lastClean >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, pend, copying, msg, lastClean >>
 
 \* open_new records the change before it returns the handle.
 MkRecord(d, s) ==
@@ -575,7 +592,7 @@ MkRecord(d, s) ==
     /\ clog' = IF Has("change_counter")
                THEN [clog EXCEPT ![d] = Logged(d, {<<"dir", s>>})] ELSE clog
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, registry, pend, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, registry, pend, copying,
                     msg, lastClean >>
 
 MkDrop(d, s) ==
@@ -583,7 +600,7 @@ MkDrop(d, s) ==
     /\ mk' = [mk EXCEPT ![d][s] = MkIdle]
     /\ registry' = [registry EXCEPT ![d] = {p \in @ : p[1] /= s}]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, clog, pend, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, clog, pend, copying,
                     msg, lastClean >>
 
 -----------------------------------------------------------------------------
@@ -595,7 +612,7 @@ FlushPend(d) ==
     /\ clog' = [clog EXCEPT ![d] = Logged(d, pend[d])]
     /\ pend' = [pend EXCEPT ![d] = {}]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, registry, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, copying,
                     msg, lastClean >>
 
 Cur(d, s) == <<ShardTenant(s), view[d][ShardTenant(s)]>>
@@ -603,22 +620,24 @@ Cur(d, s) == <<ShardTenant(s), view[d][ShardTenant(s)]>>
 RewrapDir(d, s) ==
     /\ Up(d) /\ SlotFree(d, s)
     /\ view[d][ShardTenant(s)] > 0
+    /\ Has("key_from_answer") => ShardTenant(s) \in ans[d]
     /\ \E v \in dir[d][s] : v /= Cur(d, s) /\ v \in keys[d]
     /\ dir' = [dir EXCEPT ![d][s] = {Cur(d, s)}]
     \* An open shard's handle is rewrapped in place.
     /\ registry' = [registry EXCEPT ![d] = {IF p[1] = s THEN <<s, Cur(d, s)>> ELSE p : p \in @}]
     /\ Note(d, {<<"dir", s>>})
     /\ UNCHANGED << cpv, kept, build, keys, view, sid, rotFrom, nid, off, dbak, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, copying, msg, lastClean >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, copying, msg, lastClean >>
 
 RewrapKept(d, s, v) ==
     /\ Up(d) /\ SlotFree(d, s)
     /\ view[d][ShardTenant(s)] > 0
+    /\ Has("key_from_answer") => ShardTenant(s) \in ans[d]
     /\ v \in kept[d][s] /\ v /= Cur(d, s) /\ v \in keys[d]
     /\ kept' = [kept EXCEPT ![d][s] = (@ \ {v}) \cup {Cur(d, s)}]
     /\ Note(d, {<<"kept", s>>})
     /\ UNCHANGED << cpv, dir, build, keys, view, sid, rotFrom, nid, off, dbak, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, registry, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, copying,
                     msg, lastClean >>
 
 \* A Raft copy rotation renames the shard directory into `.kept/`.
@@ -631,8 +650,8 @@ MoveToKept(d, s) ==
     /\ Note(d, {<<"dir", s>>, <<"kept", s>>})
     /\ Use("kept")
     /\ UNCHANGED << cpv, build, keys, view, sid, rotFrom, nid, off, dbak >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, registry, copying,
-                    msg, lastClean, fresh, excused, regs >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, copying,
+                    msg, lastClean, fresh, excused, regs, after >>
 
 \* A start copies a kept copy back (`carry_keyring`); the kept copy stays.
 CopyBack(d, s, v) ==
@@ -642,7 +661,7 @@ CopyBack(d, s, v) ==
     /\ dir' = [dir EXCEPT ![d][s] = {v}]
     /\ Note(d, {<<"dir", s>>})
     /\ UNCHANGED << cpv, kept, build, keys, view, sid, rotFrom, nid, off, dbak, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, registry, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, copying,
                     msg, lastClean >>
 
 \* A same-node frame copy writes the keyring last, then renames the building
@@ -656,8 +675,8 @@ CopyWrite(d, s) ==
     /\ Note(d, {<<"build", s>>})
     /\ Use("copy")
     /\ UNCHANGED << cpv, dir, kept, keys, view, sid, rotFrom, nid, off, dbak >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, registry, msg,
-                    lastClean, fresh, excused, regs >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, msg,
+                    lastClean, fresh, excused, regs, after >>
 
 CopyRename(d, s) ==
     /\ s \in copying[d]
@@ -666,7 +685,7 @@ CopyRename(d, s) ==
     /\ copying' = [copying EXCEPT ![d] = @ \ {s}]
     /\ Note(d, {<<"dir", s>>, <<"build", s>>})
     /\ UNCHANGED << cpv, kept, keys, view, sid, rotFrom, nid, off, dbak, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, cen, mk, registry, msg, lastClean >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, cen, mk, registry, msg, lastClean >>
 
 \* An upload names the version the shard's keyring is wrapped to now.
 Offload(d, s) ==
@@ -675,7 +694,7 @@ Offload(d, s) ==
     /\ off' = [off EXCEPT ![d][s] = @ \cup {[v |-> x, known |-> TRUE] : x \in dir[d][s]}]
     /\ Use("offload")
     /\ UNCHANGED << cpv, dir, kept, build, keys, view, sid, rotFrom, nid, dbak >>
-    /\ UNCHANGED << procv, fresh, excused, regs >>
+    /\ UNCHANGED << procv, fresh, excused, regs, after >>
 
 Retention(d, s) ==
     /\ Up(d)
@@ -697,7 +716,7 @@ CenStart(d) ==
                  ks |-> lastSeq[d], retAt |-> retSeen[d], rr |-> 0]]
     /\ clog' = [clog EXCEPT ![d] = {}]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, pend, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, mk, registry, pend, copying,
                     msg, lastClean >>
 
 CenVisit(d, l) ==
@@ -707,7 +726,7 @@ CenVisit(d, l) ==
                           ![d].seen = @ \cup VisitVers(d, l),
                           ![d].unsure = @ \cup VisitUnsure(d, l)]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, clog, pend,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, mk, registry, clog, pend,
                     copying, msg, lastClean >>
 
 CenReread(d) ==
@@ -720,7 +739,7 @@ CenReread(d) ==
                           ![d].rr = @ + 1]
     /\ clog' = [clog EXCEPT ![d] = {}]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, pend, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, mk, registry, pend, copying,
                     msg, lastClean >>
 
 \* Changes keep coming: the census is incomplete and is not sent.
@@ -732,7 +751,7 @@ CenGiveUp(d) ==
     /\ cen' = [cen EXCEPT ![d] = CenIdle]
     /\ clog' = [clog EXCEPT ![d] = {}]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, pend, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, mk, registry, pend, copying,
                     msg, lastClean >>
 
 \* A change still in flight after the wait: incomplete, not sent.
@@ -744,7 +763,7 @@ CenWaitOut(d) ==
     /\ cen' = [cen EXCEPT ![d] = CenIdle]
     /\ clog' = [clog EXCEPT ![d] = {}]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, pend, copying,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, mk, registry, pend, copying,
                     msg, lastClean >>
 
 \* Only without the fence: the counter is read before the exclusive lock.
@@ -755,7 +774,7 @@ CenCheck(d) ==
     /\ clog[d] = {}
     /\ cen' = [cen EXCEPT ![d].ph = "checked"]
     /\ UNCHANGED << cpv, diskv, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, clog, pend,
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, mk, registry, clog, pend,
                     copying, msg, lastClean >>
 
 \* Takes the creation lock exclusively, reads the counter and the registry,
@@ -768,8 +787,9 @@ CenFinal(d) ==
     /\ Has("creation_lock") => Holders(d) = {}
     /\ LET seen == cen[d].seen \cup {p[2] : p \in registry[d]}
            older == IF Has("current_filter") THEN seen ELSE seen \ ViewVers(view[d])
-           drop == IF Has("salvage_after_retire") THEN cen[d].retAt \ seen
-                   ELSE retSeen[d] \ seen
+           \* An entry naming no version may need any version of its tenant.
+           base == IF Has("salvage_after_retire") THEN cen[d].retAt ELSE retSeen[d]
+           drop == {v \in base \ seen : v[1] \notin cen[d].unsure}
        IN /\ msg' = [msg EXCEPT ![d] = {[n |-> nid[d], tok |-> token[d], sid |-> sid[d],
                                          ks |-> cen[d].ks, seqT |-> cen[d].seqT,
                                          older |-> older, unsure |-> cen[d].unsure]}]
@@ -779,7 +799,7 @@ CenFinal(d) ==
     /\ cen' = [cen EXCEPT ![d] = CenIdle]
     /\ clog' = [clog EXCEPT ![d] = {}]
     /\ UNCHANGED << cpv, dir, kept, build, view, sid, rotFrom, nid, off, dbak, ghostv >>
-    /\ UNCHANGED << run, token, lastSeq, tseq, retSeen, mk, registry, pend, copying >>
+    /\ UNCHANGED << run, token, lastSeq, tseq, ans, retSeen, mk, registry, pend, copying >>
 
 -----------------------------------------------------------------------------
 
@@ -809,9 +829,11 @@ Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 
-Reg(d) == run[d] /\ token[d] > 0
+Reg(d) == Up(d)
 
-KeysKept == \A d \in Disks : Reg(d) => Stored(d) \subseteq keys[d] \cup Sealed
+KeysKept ==
+    \A d \in Disks : Reg(d) =>
+        Stored(d) \cup Making(d) \cup OffVers(d) \subseteq keys[d] \cup Sealed
 
 RetireSafe ==
     \A d \in Disks : Reg(d) =>
@@ -820,5 +842,8 @@ RetireSafe ==
 \* Witnesses: each is violated in a run that does what it names.
 NeverRetires == retired = {}
 NeverSalvages == \A d \in Disks : Reg(d) => Stored(d) \cap retired = {}
+NeverRetiresAfterImport == "import" \notin after
+NeverRetiresAfterDelete == "delete" \notin after
+NeverRetiresAfterDeclare == "declare" \notin after
 
 =============================================================================

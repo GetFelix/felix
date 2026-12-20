@@ -999,6 +999,16 @@ expectations=(
   "FelixTenantKeyRetireReachRetire violates NeverRetires"
   "FelixTenantKeyRetireReachSalvage violates NeverSalvages"
   "FelixTenantKeyRetireInFlight pass"
+  "FelixTenantKeyRetireFleetCreate pass"
+  "FelixTenantKeyRetireFleetKept pass"
+  "FelixTenantKeyRetireFleetCopy pass"
+  "FelixTenantKeyRetireFleetOffload pass"
+  "FelixTenantKeyRetireFleetImportCreate pass"
+  "FelixTenantKeyRetireFleetRestoreCreate pass"
+  "FelixTenantKeyRetireReachAfterImport violates NeverRetiresAfterImport"
+  "FelixTenantKeyRetireReachAfterDelete violates NeverRetiresAfterDelete"
+  "FelixTenantKeyRetireReachAfterDeclare violates NeverRetiresAfterDeclare"
+  "FelixTenantKeyRetireDeleteCensus violates RetireSafe"
   "FelixTenantKeyRetireRecordAfter violates RetireSafe"
   "FelixTenantKeyRetireDeleteCurrent violates RetireSafe"
   "FelixTenantKeyRetireCreationLock violates RetireSafe"
@@ -1023,6 +1033,9 @@ expectations=(
   "FelixTenantKeyRetireRotatedFrom violates RetireSafe"
   "FelixTenantKeyRetireCountUnsure violates RetireSafe"
   "FelixTenantKeyRetireCountOffloaded violates RetireSafe"
+  "FelixTenantKeyRetireCurrentFilterFleet pass"
+  "FelixTenantKeyRetireImportFloorFleet pass"
+  "FelixTenantKeyRetireKeyFromAnswer violates RetireSafe"
 )
 
 # The long random walks, for `--simulate`: configurations too big to check
