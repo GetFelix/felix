@@ -2129,6 +2129,47 @@ async fn a_version_listed_again_during_a_census_is_not_dropped() {
     assert_eq!(copy_kids(dir.path(), "t1").len(), 2);
 }
 
+/// A census that drops a version while an answer listing it again is on
+/// its way does not lose it: the answer applies even though the copy it
+/// was last written as still names the version.
+#[tokio::test]
+async fn a_dropped_version_listed_again_is_held_again() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    let both = snapshot(vec![("t1", tenant(&[&first, &second], &second))]);
+    let body = Arc::new(RwLock::new(answer_retiring(
+        &snapshot(vec![("t1", tenant(&[&second], &second))]),
+        3,
+        "t1",
+        &[&first],
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    write(dir.path(), &both).unwrap();
+    load(&store, &source).await.unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    let mut last = read(dir.path()).unwrap();
+    assert_eq!(copy_kids(dir.path(), "t1").len(), 2);
+
+    // The census drops it; the answer that lists it again lands after.
+    let seen = store.retired_seen();
+    let census = Census::take(&[dir.path().to_path_buf()], &shards);
+    assert_eq!(store.salvage(&seen, &census).len(), 1);
+    assert!(store.by_id("t1", first_id).is_none());
+    // Listed as the copy has it, so only the drop makes them differ.
+    *body.write() = answer_at(last.as_ref().unwrap(), 3);
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(store.by_id("t1", first_id).is_some());
+    assert!(store.retired_seen().is_empty());
+}
+
 /// A retired version named for a tenant whose newest key does not open
 /// here is not noted: that tenant is behind, so its answer did not apply.
 #[tokio::test]

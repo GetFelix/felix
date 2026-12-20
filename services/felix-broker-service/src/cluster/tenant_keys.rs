@@ -898,17 +898,30 @@ impl TenantKeyStore {
         (applied.seq, behind)
     }
 
-    /// An answer that applied named `retired`, and listed `live` as keys.
-    /// Kept only for tenants it applied for: one left behind still holds
-    /// what it had. A version the answer lists as a key again, after a
-    /// control plane was restored from an older export, is no longer
-    /// retired here.
-    fn saw_retired(&self, retired: Retired, live: &Snapshot) {
+    /// A version `live` lists as a key again, after a control plane was
+    /// restored from an older export, is no longer retired here. Run as an
+    /// answer arrives, before it applies, so a census finishing meanwhile
+    /// cannot drop the version once the answer has put it back. Returns
+    /// whether a dropped version came back, which the caller must apply
+    /// even when its copy is unchanged.
+    fn unretire(&self, live: &Snapshot) -> bool {
         let listed = |tenant: &str, kid: &str| {
             live.tenants
                 .get(tenant)
                 .is_some_and(|entry| entry.keys.iter().any(|key| key.kid == kid))
         };
+        self.retired_seen
+            .lock()
+            .retain(|(tenant, kid)| !listed(tenant, kid));
+        let mut dropped = self.dropped.write();
+        let before = dropped.len();
+        dropped.retain(|(tenant, kid)| !listed(tenant, kid));
+        dropped.len() != before
+    }
+
+    /// An answer that applied named `retired`. Kept only for tenants it
+    /// applied for: one left behind still holds what it had.
+    fn saw_retired(&self, retired: Retired) {
         let behind = self.applied.lock().behind.clone();
         let retired: Vec<(String, String)> = {
             let answered = self.answered.read();
@@ -917,13 +930,7 @@ impl TenantKeyStore {
                 .filter(|(tenant, _)| !behind.contains(tenant) && answered.contains(tenant))
                 .collect()
         };
-        let mut seen = self.retired_seen.lock();
-        seen.retain(|(tenant, kid)| !listed(tenant, kid));
-        seen.extend(retired);
-        drop(seen);
-        self.dropped
-            .write()
-            .retain(|(tenant, kid)| !listed(tenant, kid));
+        self.retired_seen.lock().extend(retired);
     }
 
     /// The versions a census started now may drop.
@@ -1418,6 +1425,7 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
                     snapshot: fresh,
                     seq,
                 } = answer;
+                store.unretire(&fresh);
                 store.status.reached(true);
                 let (snapshot, kept) = match &copy {
                     Some(copy) => {
@@ -1425,13 +1433,12 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
                         warn_dropped(&kept.tenants);
                         (merged, kept)
                     }
-                    None => (fresh.clone(), Kept::default()),
+                    None => (fresh, Kept::default()),
                 };
                 if copy.as_ref() != Some(&snapshot) {
                     write(&source.root, &snapshot)?;
                 }
-                let retired = Some((retired, fresh));
-                break (snapshot, kept, true, seq, retired);
+                break (snapshot, kept, true, seq, Some(retired));
             }
             Err(err) => match &copy {
                 Some(copy) => {
@@ -1471,8 +1478,8 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
             lines.join("; ")
         )
     })?;
-    if let Some((retired, fresh)) = retired {
-        store.saw_retired(retired, &fresh);
+    if let Some(retired) = retired {
+        store.saw_retired(retired);
     }
     // What was applied is on disk: written above, or read from the copy.
     store.written(&snapshot);
@@ -1889,6 +1896,7 @@ async fn refresh(
         snapshot: fresh,
         seq,
     } = answer;
+    let unretired = store.unretire(&fresh);
     let (snapshot, kept) = match last.as_ref() {
         Some(before) => {
             let (merged, kept) = keep_dropped(before, &fresh, &store.dropped.read().clone());
@@ -1899,12 +1907,12 @@ async fn refresh(
             // Before the comparison: a kept key is held from an earlier
             // apply, and moving it changes the copy.
             let (merged, _) = rewrap_dropped(store, merged, kept.clone()).await?;
-            if merged == *before {
+            if merged == *before && !unretired {
                 store.answered_same(&fresh);
                 if let Some(seq) = seq {
                     store.answered_unchanged(seq, fresh.tenants.keys());
                 }
-                store.saw_retired(retired, &fresh);
+                store.saw_retired(retired);
                 return Ok(());
             }
             (merged, kept)
@@ -1915,7 +1923,7 @@ async fn refresh(
     // Kept even when a tenant's key did not open: the next start checks
     // every key again and refuses rather than use one that does not.
     write(&source.root, &snapshot)?;
-    store.saw_retired(retired, &fresh);
+    store.saw_retired(retired);
     store.written(&snapshot);
     *last = Some(snapshot);
     applied.map_err(|errors| {
