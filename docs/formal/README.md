@@ -839,6 +839,38 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftReplaceAnswerNoLease.cfg` | the answer check reads the close but not the lease, as #3526's `fence::answer` does | violate `AtMostOneAdmitting`: a write admitted under the lease is answered after the silent owner was declared down and the shard placed again |
 | `FelixRaftReplaceClockStops.cfg` | the lease clock stops while the broker is suspended | violate `AtMostOneAdmitting` |
 | `FelixRaftReplaceReachMove.cfg` | witness: the first owner answers a write, the successor is placed on its report and answers one | violate `NeverMoves` |
+| `FelixTenantKeyRetire.cfg` | `FelixTenantKeyRetire.tla`: one broker, two versions of one tenant and one of another, a key that may fail to open, a keyring made, moved into `.kept/` and copied back, a frame copy, an upload and an offloaded entry naming no version, with both fixes | pass `KeysKept` and `RetireSafe` (10.9M distinct states, about 5 minutes) |
+| `FelixTenantKeyRetireRestore.cfg` | one broker, three versions, a restart and a restore with or without a storage id rotation, before or after a retire | pass the same |
+| `FelixTenantKeyRetireFleetDead.cfg` | two brokers, a restore with or without a rotation, a disk started under a third node id, a declare-dead | pass the same |
+| `FelixTenantKeyRetireFleetImport.cfg` | two brokers, a record delete and an import of a control-plane backup | pass the same |
+| `FelixTenantKeyRetireFleetImportOneDisk.cfg` | one disk under two node ids in turn, a record delete and an import | pass the same |
+| `FelixTenantKeyRetireLevels.cfg` | one broker from metadata level 65, a key that may fail to open | pass the same |
+| `FelixTenantKeyRetireReachRetire.cfg` | witness: a version is retired | violate `NeverRetires` |
+| `FelixTenantKeyRetireReachSalvage.cfg` | witness: a broker runs registered on a disk restored with a keyring under a retired version | violate `NeverSalvages` |
+| `FelixTenantKeyRetireRecordAfter.cfg` | the design as written: a rename records itself in the change log after it completes | violate `RetireSafe` |
+| `FelixTenantKeyRetireDeleteCurrent.cfg` | the design as written: a delete is refused only for a census that blocks a version not current | violate `RetireSafe` |
+| `FelixTenantKeyRetireCreationLock.cfg` | no creation lock | violate `RetireSafe` |
+| `FelixTenantKeyRetireRegistry.cfg` | no handle registry | pass: the change log recorded under the lock covers it |
+| `FelixTenantKeyRetireRegistryCounterAfterLock.cfg` | no handle registry, and the change recorded after the creation lock is let go | violate `RetireSafe` |
+| `FelixTenantKeyRetireSeqCheck.cfg` | no `keys_seq` check | violate `RetireSafe` |
+| `FelixTenantKeyRetireBehind.cfg` | one `keys_seq` and no `behind` | violate `RetireSafe` |
+| `FelixTenantKeyRetireMergeCopy.cfg` | the key copy drops a version an answer leaves out | violate `KeysKept` |
+| `FelixTenantKeyRetireClearOnRegister.cfg` | no census clear on registration | violate `RetireSafe` |
+| `FelixTenantKeyRetireDeleteRefusal.cfg` | no delete refusal | violate `RetireSafe` |
+| `FelixTenantKeyRetireClearOnImport.cfg` | no census clear on import | violate `RetireSafe` |
+| `FelixTenantKeyRetireImportFloor.cfg` | no import report floor | pass: the counter set above both covers it |
+| `FelixTenantKeyRetireKeepRecords.cfg` | an import replaces the node records | violate `RetireSafe` |
+| `FelixTenantKeyRetireDeadAnyNodeId.cfg` | a dead storage id refused only under its own node id | violate `RetireSafe` |
+| `FelixTenantKeyRetireDeadUnion.cfg` | an import replaces the dead set | violate `RetireSafe` |
+| `FelixTenantKeyRetireLiveKey.cfg` | a current key pinned before the creation lock | violate `RetireSafe` |
+| `FelixTenantKeyRetireCurrentFilter.cfg` | the report leaves out the broker's current version | pass: the `keys_seq` check covers it |
+| `FelixTenantKeyRetireSalvageAfterRetire.cfg` | a retired version dropped on a census of an earlier process | violate `KeysKept` |
+| `FelixTenantKeyRetireChangeCounter.cfg` | no change log | violate `RetireSafe` |
+| `FelixTenantKeyRetireCounterUnderLock.cfg` | the change recorded after the creation lock is let go | pass: the registry covers it |
+| `FelixTenantKeyRetireCounterUnderExclusive.cfg` | the counter read before the exclusive lock | violate `RetireSafe` |
+| `FelixTenantKeyRetireRotatedFrom.cfg` | a registration that does not send the id it rotated from | violate `RetireSafe` |
+| `FelixTenantKeyRetireCountUnsure.cfg` | an offloaded entry naming no version is not counted | violate `RetireSafe` |
+| `FelixTenantKeyRetireCountOffloaded.cfg` | offloaded entries are not counted | violate `RetireSafe` |
 | `FelixRaftCacheTrimReachForgotten.cfg` | witness: a late copy below the floor answers "forgotten" | violate `NeverForgotten` |
 | `FelixRaftCacheTrimReachRetryAboveFloor.cfg` | witness: a retry commits after the floor passed the other request and keeps its answer | violate `NeverRetryAboveFloor` |
 | `FelixRaftCacheTrimReachRetryAfterRetire.cfg` | witness: a late copy commits after the retire entry | violate `NeverRetryAfterRetire` |
@@ -3726,8 +3758,8 @@ placement chooses.
 control plane retires a tenant key version only once every registered node
 not declared dead has a census report that clears it. A wrong retire leaves a
 shard copy unreadable for good, and every way the check can go wrong is an
-interleaving between processes, so the model has the brokers, their disks and
-the control plane, each step on its own.
+interleaving between processes, so the model takes each step of a broker, its
+disk and the control plane separately.
 
 The control plane keeps each tenant's versions and current one, the key
 counter, the sequence at which each version stopped being current, one record
@@ -3770,7 +3802,7 @@ each (`Fixes`):
   names any version.
 
 Each other configuration takes out one fence (`Removed`) and finds its
-counterexample, except four whose fence is covered by another:
+counterexample, except four whose fence another one covers:
 
 - `Registry` and `CounterUnderLock`: the registry and the change recorded
   under the creation lock each catch a keyring made with the old key on their

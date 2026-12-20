@@ -634,11 +634,11 @@ above, and its passing configurations include a fix for each:
   retired without it, and the node comes back. The delete has to be refused
   while the census is missing or names any version.
 
-Four fences are each covered by another on their own: the handle registry
-and recording the change under the creation lock cover each other, the
-import's report floor is covered by the counter going above both the
-store's and the backup's, and leaving the broker's current version out of
-the report is covered by the `keys_seq` check.
+Taking out one of four fences alone loses nothing, because another one
+covers it. The handle registry and recording the change under the creation
+lock cover each other. The counter going above both the store's and the
+backup's makes the import's report floor redundant. The `keys_seq` check
+makes a report that leaves out the broker's current version harmless.
 
 ## Plan
 
