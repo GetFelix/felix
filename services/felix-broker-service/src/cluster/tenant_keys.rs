@@ -116,6 +116,10 @@ const CENSUS_AGE_SECONDS: &str = "felix_tenant_keys_census_age_seconds";
 /// Closed or kept keyrings a rewrap pass at rest could not rewrap.
 const REWRAP_AT_REST_FAILED_TOTAL: &str = "felix_tenant_keys_rewrap_at_rest_failed_total";
 
+/// Keyrings on an older version the last pass at rest left alone because
+/// no pass can rewrap them (see `RewrappedAtRest::skipped`).
+const REWRAP_AT_REST_SKIPPED: &str = "felix_tenant_keys_rewrap_at_rest_skipped";
+
 /// The gap between two rewraps at rest: each syncs a file, so a pass over
 /// thousands of closed shards runs at 64 a second.
 const REWRAP_AT_REST_PACE: Duration = Duration::from_micros(1_000_000 / 64);
@@ -406,8 +410,16 @@ pub(crate) struct TenantKeyStore {
     rewrap_wanted: Notify,
     /// Which answers applied, for a census's `keys_seq` and `behind`.
     applied: Mutex<Applied>,
-    /// A tenant's current key changed since the last rewrap pass.
+    /// A tenant's current key changed since the last rewrap pass, and the
+    /// copy in the data directory holds the new one.
     current_changed: AtomicBool,
+    /// A tenant's current key changed and the copy holding it is not yet
+    /// written. No rewrap runs meanwhile: a keyring moved to a key the copy
+    /// lacks would not open after a restart with the control plane down.
+    unwritten: AtomicBool,
+    /// Keyrings on a rewrappable version that the last pass at rest could
+    /// not reach. A census counting no more than these asks for no walk.
+    unreachable_at_rest: std::sync::atomic::AtomicUsize,
     /// The last census counted keyrings on an older version, so the next
     /// rewrap pass also walks the data directory.
     at_rest_wanted: AtomicBool,
@@ -445,6 +457,8 @@ impl TenantKeyStore {
             rewrap_wanted: Notify::new(),
             applied: Mutex::new(Applied::default()),
             current_changed: AtomicBool::new(false),
+            unwritten: AtomicBool::new(false),
+            unreachable_at_rest: std::sync::atomic::AtomicUsize::new(0),
             at_rest_wanted: AtomicBool::new(false),
             census_wanted: Notify::new(),
         }
@@ -495,6 +509,26 @@ impl TenantKeyStore {
         if done.failed > 0 {
             metrics::counter!(REWRAP_AT_REST_FAILED_TOTAL).increment(done.failed as u64);
         }
+        metrics::gauge!(REWRAP_AT_REST_SKIPPED).set(done.skipped as f64);
+        self.unreachable_at_rest
+            .store(done.unreachable, Ordering::Release);
+    }
+
+    /// `copy` was written to the data directory. Once it names every
+    /// tenant's current key as held here, a current key change may be
+    /// rewrapped to; a copy written from an older merge does not count.
+    pub(crate) fn written(&self, copy: &Snapshot) {
+        let holds_current = self.held.read().iter().all(|(tenant, held)| {
+            held.current.is_none_or(|current| {
+                copy.tenants
+                    .get(tenant)
+                    .is_some_and(|entry| entry.current == current.to_string())
+            })
+        });
+        if holds_current && self.unwritten.swap(false, Ordering::AcqRel) {
+            self.current_changed.store(true, Ordering::Release);
+        }
+        self.rewrap_wanted.notify_one();
     }
 
     /// Make new keyrings only while `may` answers true. Set once; a later
@@ -651,7 +685,7 @@ impl TenantKeyStore {
                 .get(&tenant)
                 .is_none_or(|before| before.current != next.current)
             {
-                self.current_changed.store(true, Ordering::Release);
+                self.unwritten.store(true, Ordering::Release);
             }
             held.insert(tenant, next);
         }
@@ -667,7 +701,6 @@ impl TenantKeyStore {
                 .filter(|tenant| !kept.tenants.contains(*tenant));
             self.answered(seq, listed, &failed);
         }
-        self.rewrap_wanted.notify_one();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1161,6 +1194,8 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
             lines.join("; ")
         )
     })?;
+    // What was applied is on disk: written above, or read from the copy.
+    store.written(&snapshot);
     let (rewrapped, moved) = rewrap_dropped(store, snapshot, kept).await?;
     if moved > 0 {
         write(&source.root, &rewrapped)?;
@@ -1290,6 +1325,10 @@ async fn rewraps(store: Arc<TenantKeyStore>, roots: Vec<PathBuf>, shutdown: Canc
             () = shutdown.cancelled() => return,
             () = store.rewrap_wanted.notified() => {}
         }
+        // Asked again once the copy is written.
+        if store.unwritten.load(Ordering::Acquire) {
+            continue;
+        }
         let changed = store.current_changed.swap(false, Ordering::AcqRel);
         let at_rest = store.at_rest_wanted.swap(false, Ordering::AcqRel) || changed;
         let pass = Arc::clone(&store);
@@ -1375,8 +1414,18 @@ pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) 
         .map(|(_, keyrings)| keyrings)
         .sum();
     // Closed or kept keyrings a rewrap has not moved yet, or one that
-    // failed: the next pass walks the disk for them.
-    if on_older > 0 {
+    // failed: the next pass walks the disk for them. Only versions a pass
+    // can rewrap count, less those the last pass could not reach, so a
+    // keyring no walk can move does not cost one every census.
+    let rewrappable: usize = store.shards.get().map_or(0, |shards| {
+        census
+            .keyrings
+            .iter()
+            .filter(|(version, _)| shards.rewrappable(**version))
+            .map(|(_, keyrings)| keyrings)
+            .sum()
+    });
+    if rewrappable > store.unreachable_at_rest.load(Ordering::Acquire) {
         store.at_rest_wanted.store(true, Ordering::Release);
         store.rewrap_wanted.notify_one();
     }
@@ -1458,6 +1507,7 @@ async fn resolve_unresolved(
                     failed.push(err);
                     continue;
                 }
+                store.written(kept);
                 *last = Some(kept.clone());
             }
             Ok(None) => store.mark_plaintext(&tenant, asked_at),
@@ -1535,6 +1585,7 @@ async fn refresh(
     // Kept even when a tenant's key did not open: the next start checks
     // every key again and refuses rather than use one that does not.
     write(&source.root, &snapshot)?;
+    store.written(&snapshot);
     *last = Some(snapshot);
     applied.map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();

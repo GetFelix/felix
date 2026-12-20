@@ -275,15 +275,25 @@ Retiring needs every keyring moved off the version, so the rewrap task
 grows to cover everything the census counts. After a pass over the open
 shards (`KeyringSource::rewrap_open_shards`) that follows a change in a
 tenant's current key, or after a census counted keyrings on an older
-version, the broker walks the data roots as the census does
-(`KeyringSource::rewrap_at_rest`) and rewraps every keyring still wrapped
-to an older version of its tenant. Not every pass walks, since a pass
-follows every refresh and the walk reads every keyring; the census every
-10 minutes brings back anything a walk missed or failed on.
+version that a walk can rewrap, the broker walks the data roots as the
+census does (`KeyringSource::rewrap_at_rest`) and rewraps every keyring
+still wrapped to an older version of its tenant. Not every pass walks,
+since a pass follows every refresh and the walk reads every keyring; the
+census every 10 minutes brings back anything a walk failed on. A census
+asks for a walk only when it counts more keyrings on rewrappable versions
+than the last walk found it could not reach, so a keyring no walk can
+move costs no walk every 10 minutes; `felix_tenant_keys_rewrap_at_rest_skipped`
+shows those.
+
+No pass, over open shards or at rest, runs between taking a new current
+key and writing the broker's `tenant_keys` copy that holds it. A crash in
+that gap followed by a start with the control plane down would otherwise
+find keyrings wrapped to a key the copy lacks.
 
 - **A shard directory** is rewrapped under the directory's slot lock in
   `KeyringSource`, the lock every open of that directory takes. If the shard
-  is open, its handle's `rewrap` runs as today. If not, the keyring is
+  is open, it is left to the pass over open shards, whose handle `rewrap`
+  runs as today. If not, the keyring is
   loaded, opened with the older version, rewrapped with `Keyring::rewrap`
   and stored through `state_file::store`, while no open can start.
 - **A copy under `.kept/`** is rewrapped the same way, under the slot lock

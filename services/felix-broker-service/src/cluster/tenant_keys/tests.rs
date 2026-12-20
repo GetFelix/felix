@@ -176,6 +176,100 @@ async fn a_closed_shard_on_an_older_key_is_rewrapped_at_rest() {
     assert_eq!(keys.wrapped_to(), Some(second_id));
 }
 
+/// No keyring is rewrapped to a new current key until the copy in the data
+/// directory holds it: after a crash in between, a start with the control
+/// plane down could not open a keyring wrapped to a key the copy lacks.
+#[tokio::test]
+async fn no_keyring_moves_to_a_new_key_before_the_copy_holds_it() {
+    use felix_storage::encryption::{Keyring, KeyringSource};
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    store.written(&snapshot(vec![("t1", tenant(&[&first], &first))]));
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    let open = source
+        .open(&dir.path().join("open"), "t1")
+        .unwrap()
+        .unwrap();
+    let closed = dir.path().join("closed");
+    drop(source.open(&closed, "t1").unwrap().unwrap());
+    store.rewrap(Arc::clone(&source));
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(rewraps(
+        Arc::clone(&store),
+        vec![dir.path().to_path_buf()],
+        shutdown.clone(),
+    ));
+    let closed_on = || Keyring::load(&closed).unwrap().unwrap().tenant_key();
+
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    // A wake from elsewhere, such as an open that could not rewrap.
+    store.rewrap_wanted.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(open.wrapped_to(), Some(first_id));
+    assert_eq!(closed_on(), first_id);
+
+    // A copy written from an older merge, without the new key, is not it.
+    store.written(&snapshot(vec![("t1", tenant(&[&first], &first))]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(open.wrapped_to(), Some(first_id));
+    store.written(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (open.wrapped_to(), closed_on()) != (Some(second_id), second_id) {
+        assert!(Instant::now() < deadline, "not rewrapped once written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+/// A census that counts only keyrings no pass can rewrap asks for no walk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_census_asks_for_no_walk_it_cannot_help() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (first, _) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    drop(
+        source
+            .open(&dir.path().join("orders"), "t1")
+            .unwrap()
+            .unwrap(),
+    );
+    store.rewrap(Arc::clone(&source));
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    // A link the pass does not follow: the keyring behind it stays.
+    std::fs::rename(dir.path().join("orders"), dir.path().join("elsewhere")).unwrap();
+    let roots = vec![dir.path().join("root")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("elsewhere"), roots[0].join("orders")).unwrap();
+
+    take_census(&store, &roots).await;
+    assert!(store.at_rest_wanted.swap(false, Ordering::AcqRel));
+    store.rewrap_at_rest(&roots, &|| false);
+    take_census(&store, &roots).await;
+    assert!(
+        !store.at_rest_wanted.load(Ordering::Acquire),
+        "a walk was asked for a keyring no walk reaches"
+    );
+}
+
 #[test]
 fn a_tenant_no_longer_listed_keeps_encrypting() {
     let root = LocalCustody::generate().unwrap();

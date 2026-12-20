@@ -533,5 +533,6 @@ fn unix_ms() -> u64 {
 }
 
 mod at_rest;
+pub use at_rest::RewrappedAtRest;
 #[cfg(test)]
 mod tests;

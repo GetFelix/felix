@@ -408,15 +408,23 @@ impl SegmentKeys {
             return Err(KeyringError::NotRotating);
         };
         let _one = rotator.lock.lock();
-        self.update_locked(rotator, |rotator, stored, open, _| {
+        let rewrapped = self.update_locked(rotator, |rotator, stored, open, _| {
             if stored.tenant_key() == tenant.public_key().id() {
                 return Ok((false, None));
             }
             *stored = stored.rewrap(open, &rotator.scope, tenant.public_key())?;
+            // Held to open the file with, should the store land and then
+            // report a failure.
+            *rotator.previous.lock() = Some(Arc::clone(&tenant));
+            Ok((true, None))
+        })?;
+        // Only once the file holds it: until then `wrapped_to` names the key
+        // the file is wrapped to, even while a rewrap that will fail runs.
+        if rewrapped {
             let old = std::mem::replace(&mut *rotator.tenant.write(), tenant);
             *rotator.previous.lock() = Some(old);
-            Ok((true, None))
-        })
+        }
+        Ok(rewrapped)
     }
 
     /// Drop the keys older than the newest that no segment or sealed file

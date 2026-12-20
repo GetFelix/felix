@@ -88,12 +88,13 @@ fn kept(shard: &Path) -> PathBuf {
         .join(format!("{name}.{:016x}", 7))
 }
 
-fn pass(source: &KeyringSource, root: &Path) -> Rewrapped {
+fn pass(source: &KeyringSource, root: &Path) -> RewrappedAtRest {
     source.rewrap_at_rest(&[root.to_path_buf()], Duration::ZERO, &|| false)
 }
 
 /// After a rotation and one pass, a closed shard and a kept copy open under
 /// the new version alone. What the pass leaves alone keeps its wrap.
+#[cfg(unix)]
 #[test]
 fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
     let held = Arc::new(Held::default());
@@ -116,6 +117,13 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
     for dir in &left {
         copy_keyring(&shard, dir);
     }
+    // Left alone but counted: a link's path is not the one its log locks,
+    // and a kept copy whose shard cannot be named has no slot to take.
+    let outside = tempdir().unwrap();
+    copy_keyring(&shard, &outside.path().join("linked"));
+    std::os::unix::fs::symlink(outside.path().join("linked"), root.join("t/ns/linked")).unwrap();
+    let unnamed = shard.parent().unwrap().join(KEPT_DIR).join("0.not-a-copy");
+    copy_keyring(&shard, &unnamed);
     let other = root.join("u/ns/orders/0");
     closed_shard(&source, &other, "u");
     let other_was = wrapped_to(&other);
@@ -125,7 +133,21 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
     // Unknown now: never rewritten.
     held.stop_encrypting("u");
     let done = pass(&source, root);
-    assert_eq!((done.rewrapped, done.failed), (3, 0));
+    // The open shard is left to the pass over open shards.
+    assert_eq!(open.wrapped_to(), Some(old));
+    assert_eq!(source.rewrap_open_shards().rewrapped, 1);
+    // Skipped: the copy being built, the link and the unnamed kept copy,
+    // which a later pass could rewrap if it reached them, and `u`'s shard,
+    // which it could not.
+    assert_eq!(
+        done,
+        RewrappedAtRest {
+            rewrapped: 2,
+            failed: 0,
+            skipped: 4,
+            unreachable: 3,
+        }
+    );
     held.forget(old);
 
     assert_eq!(open.wrapped_to(), Some(new));
@@ -144,7 +166,14 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
         assert_eq!(wrapped_to(dir), old, "{}", dir.display());
     }
     assert_eq!(wrapped_to(&other), other_was);
-    assert_eq!(pass(&fresh, root), Rewrapped::default());
+    // With the old version gone, nothing left on it can be rewrapped here.
+    assert_eq!(
+        pass(&fresh, root),
+        RewrappedAtRest {
+            skipped: 4,
+            ..RewrappedAtRest::default()
+        }
+    );
 }
 
 /// An open of the shard while its keyring is being rewrapped waits for the
@@ -260,7 +289,7 @@ fn a_pass_stops_when_asked() {
     closed_shard(&source, &root.join("orders"), "t");
     held.rotate("t");
     let done = source.rewrap_at_rest(&[root.to_path_buf()], Duration::ZERO, &|| true);
-    assert_eq!(done, Rewrapped::default());
+    assert_eq!(done, RewrappedAtRest::default());
     assert_eq!(wrapped_to(&root.join("orders")), old);
 }
 
