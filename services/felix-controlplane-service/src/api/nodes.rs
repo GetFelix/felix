@@ -16,6 +16,7 @@
 //! layout.
 pub(crate) mod dead;
 pub(crate) mod fleet;
+pub(crate) mod key_census;
 pub(crate) mod listing;
 pub(crate) mod reports;
 pub(crate) mod seals;
@@ -58,8 +59,10 @@ use crate::store::StoreError;
 /// incarnation. That is what lets a restart be told apart from a new node.
 ///
 /// # Errors
-/// - 400 when `storage_id` is not 32 lowercase hex digits.
-/// - 409 when the identity or advertised address is invalid, the address
+/// - 400 when `storage_id` or `replaced_storage_id` is not 32 lowercase hex
+///   digits.
+/// - 409 when the identity or advertised address is invalid, the storage id
+///   or the one it rotated from was declared dead, the address
 ///   already belongs to another node, the broker lacks a 0.8 baseline fleet
 ///   feature (`below_baseline`), or it lacks a fleet feature the fleet has
 ///   enabled.
@@ -72,7 +75,10 @@ pub(crate) async fn register_node(
     // token has to be authorised for. A broker cannot register as someone else
     // by asking to.
     require_node_manage(&state, &headers, &request.node_id).await?;
-    if let Some(storage_id) = &request.storage_id {
+    for storage_id in [&request.storage_id, &request.replaced_storage_id]
+        .into_iter()
+        .flatten()
+    {
         crate::model::validate_storage_id(storage_id)
             .map_err(|err| api_validation_error(&err.to_string()))?;
     }
@@ -120,7 +126,7 @@ pub(crate) async fn register_node(
     let never_placed = crate::cluster::fleet::never_placed(store.as_ref()).await;
     let (node, fleet_features) = state
         .store
-        .register_node_in_fleet(node)
+        .register_node_replacing(node, request.replaced_storage_id)
         .await
         .map_err(|err| match err {
             StoreError::Conflict(ref message) => api_conflict("conflict", message),

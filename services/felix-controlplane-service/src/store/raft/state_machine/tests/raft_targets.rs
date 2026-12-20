@@ -100,6 +100,7 @@ async fn a_restore_keeps_the_backups_counter_and_raises_the_incarnation() {
 
         machine
             .dispatch(MetaCommand::ImportState {
+                fence_keys: false,
                 state: Box::new(backup),
                 overwrite: true,
                 mark_unplaced: true,

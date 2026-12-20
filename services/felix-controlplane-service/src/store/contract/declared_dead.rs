@@ -36,6 +36,8 @@ fn names(nodes: &[&str]) -> BTreeSet<String> {
 /// It registers again only under another storage id, then leaves the dead
 /// set; a node delete keeps the record, and a registration without a
 /// storage id is refused once any of the node's directories was declared.
+/// A node with no storage id is declared by its node id: see the key census
+/// contract.
 pub(crate) async fn run_declared_dead_contract(store: Arc<MetadataStore>) {
     assert!(matches!(
         store.declare_node_dead("dead-a").await,
@@ -45,18 +47,9 @@ pub(crate) async fn run_declared_dead_contract(store: Arc<MetadataStore>) {
         .register_node(on_disk("dead-a", 7101, 'a'))
         .await
         .expect("register a");
-    store
-        .register_node(node("dead-b", 7102))
-        .await
-        .expect("register b");
-    // Serving, or no storage id to name the directory by.
+    // Serving.
     assert!(matches!(
         store.declare_node_dead("dead-a").await,
-        Err(StoreError::Conflict(_))
-    ));
-    down(&store, "dead-b").await;
-    assert!(matches!(
-        store.declare_node_dead("dead-b").await,
         Err(StoreError::Conflict(_))
     ));
 

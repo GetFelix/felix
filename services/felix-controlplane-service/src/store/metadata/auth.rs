@@ -142,6 +142,47 @@ impl MetadataStore {
         writes::add_tenant_encryption_key(self.port(), tenant_id, key).await
     }
 
+    /// The tenant key counter, 0 until it starts at metadata level 66.
+    pub async fn tenant_keys_seq(&self) -> StoreResult<u64> {
+        Ok(self.applied()?.tenant_keys_seq().await)
+    }
+
+    /// Start the tenant key counter at 1 if it has not started. `Conflict`
+    /// below metadata level 66.
+    pub async fn start_tenant_key_counter(&self) -> StoreResult<u64> {
+        writes::start_tenant_key_counter(self.port()).await
+    }
+
+    /// Keep `census` as `node_id`'s tenant key census. Nothing is written
+    /// when it equals the one held, so a steady fleet writes nothing.
+    /// `NotFound` for an unknown node; `Conflict` for a census from another
+    /// registration or storage id, one whose `seq` is above the counter or
+    /// below the last import's, and below metadata level 66.
+    pub async fn record_tenant_key_census(
+        &self,
+        node_id: &str,
+        census: crate::model::TenantKeyCensus,
+    ) -> StoreResult<()> {
+        if self.applied()?.tenant_key_census(node_id).await.as_ref() == Some(&census) {
+            return Ok(());
+        }
+        writes::record_tenant_key_census(self.port(), node_id, census).await
+    }
+
+    /// Whether `tenant_id`'s key version `kid` could be retired now, and
+    /// every reason it cannot, read from this member's applied state.
+    /// `NotFound` for an unknown tenant or version.
+    pub async fn tenant_key_retirement(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+    ) -> StoreResult<crate::model::KeyRetirement> {
+        let level = self.port().cluster_version_if_known().await;
+        self.applied()?
+            .tenant_key_retirement(tenant_id, kid, level)
+            .await
+    }
+
     /// Replace the sealed form of the tenant's key version `kid`: the same
     /// key pair sealed under another root key, in a root rotation. The
     /// caller checks that `sealed` is that pair. `NotFound` when the tenant

@@ -430,6 +430,6 @@ async fn cleanup(store: &MetadataStore) {
     // Takes its namespaces, streams, caches and RBAC rules with it.
     store.delete_tenant(TENANT).await.expect("delete tenant");
     for id in NODES {
-        store.delete_node(id).await.expect("delete node");
+        super::nodes::forget(store, id).await;
     }
 }

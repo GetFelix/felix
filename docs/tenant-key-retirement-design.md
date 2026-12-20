@@ -236,6 +236,9 @@ A tenant whose answer has never applied in this process is listed with
 `seq` 0. For a tenant in `behind` the control plane takes that `seq` instead of
 `keys_seq`, so the broker's reports cannot clear a rotation of that tenant,
 and one tenant whose key never opens holds back only its own retires.
+After an import that is no longer so: such a tenant's `seq` stays below
+the import's floor, so the control plane refuses the broker's whole
+census and the node blocks every retire until that tenant's key opens.
 
 `keys_seq` always comes from answers this process got from the control
 plane. A broker that starts from its `tenant_keys` copy, with the control
@@ -420,11 +423,15 @@ names no data directory, and a registration under that node id with no
 storage id is already refused once the node is declared dead. It can then
 be deleted.
 
-A node record can also be deleted once it serves nothing. At level 66 a
-delete is refused (409) while the node's census would block retiring any
-non-current version, unless the node was declared dead. Otherwise deleting
-a down node's record would take its keyrings out of the check while its
-disk could still come back.
+A node record can be deleted only once the node is declared dead. At
+level 66 any other delete is refused (409). Deleting a down node's record
+takes its keyrings out of the check while its disk could still come back,
+and no census makes that safe: a census is a snapshot, and a node that
+reported none can make a keyring under the current version before it
+stops. With its record gone, that version can be rotated and retired, and
+the disk registers again holding it. A declare-dead refuses the disk under
+any node id and as the id a registration rotated from, so a delete after it
+takes nothing out of the check that can come back.
 
 `keys_seq` closes the gap between a rotation and a broker hearing of it.
 The add that makes version Y current records, on the version it replaces,

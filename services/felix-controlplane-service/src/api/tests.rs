@@ -105,8 +105,9 @@ async fn declaring_a_node_dead_maps_each_refusal_to_its_status() {
         .set_node_lifecycle("broker-z", NodeLifecycle::Down)
         .await
         .expect("down");
-    let (status, _) = send(store.clone(), "POST", &declare("broker-z"), &manage).await;
-    assert_eq!(status, StatusCode::CONFLICT, "no storage id to name");
+    let (status, body) = send(store.clone(), "POST", &declare("broker-z"), &manage).await;
+    assert_eq!(status, StatusCode::OK, "declared by its node id alone");
+    assert_eq!(body["storage_id"], "");
 
     let mut on_disk = node("broker-w", 7701);
     on_disk.status.storage_id = Some("a".repeat(32));
@@ -126,7 +127,10 @@ async fn declaring_a_node_dead_maps_each_refusal_to_its_status() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        serde_json::json!([{ "node_id": "broker-w", "storage_id": "a".repeat(32) }])
+        serde_json::json!([
+            { "node_id": "broker-w", "storage_id": "a".repeat(32) },
+            { "node_id": "broker-z", "storage_id": "" },
+        ])
     );
 }
 

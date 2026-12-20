@@ -66,6 +66,7 @@ async fn an_export_and_import_carry_the_floor() {
         let restored = super::machine();
         restored
             .dispatch(MetaCommand::ImportState {
+                fence_keys: false,
                 state: Box::new(backup),
                 overwrite: true,
                 mark_unplaced: true,

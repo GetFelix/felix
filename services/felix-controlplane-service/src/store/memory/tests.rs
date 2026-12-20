@@ -10,11 +10,11 @@ use crate::store::StoreError;
 /// The same suite Raft runs, so parity is enforced rather than assumed.
 #[tokio::test]
 async fn satisfies_the_node_store_contract() {
-    let store = std::sync::Arc::new(store_with_limits(100, 1000));
-    crate::store::contract::nodes::run_node_contract(store.clone()).await;
-    crate::store::contract::nodes::run_node_concurrency_contract(store.clone()).await;
-    crate::store::contract::nodes::run_fleet_contract(store.clone()).await;
-    crate::store::contract::root_sequences::run_root_sequence_contract(store).await;
+    let fresh = || async { std::sync::Arc::new(store_with_limits(100, 1000)) };
+    crate::store::contract::nodes::run_node_contract(fresh).await;
+    crate::store::contract::nodes::run_node_concurrency_contract(fresh).await;
+    crate::store::contract::nodes::run_fleet_contract(fresh).await;
+    crate::store::contract::root_sequences::run_root_sequence_contract(fresh().await).await;
 }
 
 /// On a store of its own: the fleet contract leaves a feature enabled that
@@ -103,6 +103,15 @@ async fn satisfies_the_signing_key_contract() {
 async fn satisfies_the_encryption_key_contract() {
     let store = store_with_limits(100, 1000);
     crate::store::contract::encryption_keys::run_encryption_key_contract(&store).await;
+}
+
+/// The same suite Raft runs.
+#[tokio::test]
+async fn satisfies_the_key_census_contract() {
+    use crate::store::contract::key_census;
+    key_census::run_key_census_contract(&store_with_limits(100, 1000)).await;
+    key_census::run_key_retirement_contract(&store_with_limits(100, 1000)).await;
+    key_census::run_key_import_contract(&store_with_limits(100, 1000)).await;
 }
 
 /// The same suite Raft runs.
@@ -1279,4 +1288,32 @@ async fn a_request_after_the_batch_finalize_blocks_an_index_plan() {
     };
     let shard = &plan.shards[0];
     assert_eq!(shard.state, "blocked", "{shard:?}");
+}
+
+/// An import raises the key counter only once the keys it brings are in
+/// place: a key answer reads the counter, then the keys, so a counter raised
+/// first would date old keys at the new seq, and a broker's census taken
+/// from them would pass the census fences.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_raises_the_key_counter_after_its_keys() {
+    let store = Arc::new(InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    }));
+    let mut state = store.export_state().await;
+    state.tenant_keys_seq = 9;
+    let held = store.tenant_encryption_keys.read().await;
+    let import = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.import_state(state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        store.tenant_key_counter.read().await.seq,
+        0,
+        "the counter moved while the keys were not yet imported"
+    );
+    drop(held);
+    import.await.expect("join").expect("import");
+    assert_eq!(store.tenant_key_counter.read().await.seq, 9);
 }

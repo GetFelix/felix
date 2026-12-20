@@ -2,7 +2,7 @@
 use crate::store::MetadataStore;
 use std::sync::Arc;
 
-use super::nodes::node;
+use crate::model::Node;
 use crate::model::{
     Cache, CacheKey, ConsistencyLevel, DeliveryGuarantee, MoveReason, Namespace, RetentionPolicy,
     ShardAssignment, ShardKey, ShardKind, ShardState, Stream, StreamKey, StreamKind,
@@ -150,6 +150,12 @@ pub(crate) async fn seed_with_replicas(store: &MetadataStore, replication_factor
     for (i, id) in ["broker-x", "broker-y"].iter().enumerate() {
         let _ = store.register_node(node(id, 7500 + i as u16)).await;
     }
+}
+
+/// A node on a new data directory, so a case may register a node id an
+/// earlier case declared dead and deleted.
+fn node(node_id: &str, port: u16) -> Node {
+    super::nodes::on_new_disk(super::nodes::node(node_id, port))
 }
 
 /// The placement token now, for a write whose fencing is not what the case is
@@ -440,6 +446,7 @@ pub(crate) async fn run_node_delete_race_contract(store: Arc<MetadataStore>, rou
             .register_node(node(&node_id, 9000 + round))
             .await
             .expect("register");
+        super::nodes::declare_dead(store.as_ref(), &node_id).await;
 
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let deleter = {
@@ -917,7 +924,7 @@ async fn every_broker_placed_in_the_epoch_stays_on_the_record(store: &MetadataSt
 
     clear(store).await;
     for id in ["broker-z", "broker-w"] {
-        store.delete_node(id).await.expect("delete");
+        super::nodes::forget(store, id).await;
     }
 }
 
@@ -1028,6 +1035,7 @@ async fn a_pending_set_is_persisted_until_the_next_write(store: &MetadataStore) 
         matches!(skipped, Err(StoreError::Conflict(_))),
         "a pending set for another generation was stored: {skipped:?}"
     );
+    super::nodes::declare_dead(store, "broker-y").await;
     let held = store.delete_node("broker-y").await;
     assert!(
         matches!(held, Err(StoreError::Conflict(_))),
@@ -1520,6 +1528,7 @@ async fn a_node_replicating_a_shard_cannot_be_deleted(store: &MetadataStore) {
         })
         .await
         .expect("put");
+    super::nodes::declare_dead(store, "broker-y").await;
     let err = store
         .delete_node("broker-y")
         .await
@@ -1535,6 +1544,7 @@ async fn a_node_leading_a_shard_cannot_be_deleted(store: &MetadataStore) {
         .put_shard_assignment(assignment(0, "broker-x"))
         .await
         .expect("put");
+    super::nodes::declare_dead(store, "broker-x").await;
 
     let err = store
         .delete_node("broker-x")

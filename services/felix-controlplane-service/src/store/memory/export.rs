@@ -53,15 +53,21 @@ impl InMemoryStore {
             ))
         });
 
-        let (nodes, node_changes, fleet_enabled, declared_dead) = {
+        let (nodes, node_changes, fleet_enabled, declared_dead, tenant_key_censuses) = {
             let state = self.nodes.read().await;
             (
                 sorted_by_string_key(&state.records),
                 ExportedLog::from_log(&state.changes),
                 state.fleet_enabled.clone(),
                 state.dead.iter().cloned().collect(),
+                state
+                    .censuses
+                    .iter()
+                    .map(|(node, census)| (node.clone(), census.clone()))
+                    .collect(),
             )
         };
+        let counter = *self.tenant_key_counter.read().await;
 
         let (shards, shard_changes, placement_token, placement_holder, unplaced) = {
             let state = self.shards.read().await;
@@ -175,6 +181,9 @@ impl InMemoryStore {
                 .iter()
                 .map(|(node, ack)| (node.clone(), *ack))
                 .collect(),
+            tenant_keys_seq: counter.seq,
+            tenant_keys_floor: counter.floor,
+            tenant_key_censuses,
         }
     }
 
@@ -239,6 +248,7 @@ impl InMemoryStore {
             changes: state.node_changes.into_log(capacity),
             fleet_enabled: state.fleet_enabled,
             dead: state.declared_dead.into_iter().collect(),
+            censuses: state.tenant_key_censuses.into_iter().collect(),
         };
         let mut shards = self.shards.write().await;
         *shards = ShardState {
@@ -289,8 +299,15 @@ impl InMemoryStore {
         *self.revocations.write().await =
             super::revocations::Revocations::from_rows(state.principal_revocations);
         *self.used_jtis.write().await = crate::auth::jti::UsedJtis::import(state.used_jtis);
-        *self.tenant_encryption_keys.write().await =
-            state.tenant_encryption_keys.into_iter().collect();
+        // Keys, then the counter, under the keys' lock: a key answer reads
+        // the counter first, so the keys it reads are at least that new.
+        let mut keys = self.tenant_encryption_keys.write().await;
+        *keys = state.tenant_encryption_keys.into_iter().collect();
+        *self.tenant_key_counter.write().await = super::KeyCounter {
+            seq: state.tenant_keys_seq,
+            floor: state.tenant_keys_floor,
+        };
+        drop(keys);
         // The derived-key cache may hold keys the imported state replaced —
         // an --overwrite restore in a live process would otherwise keep
         // verifying tokens against a world that no longer exists.
@@ -298,6 +315,22 @@ impl InMemoryStore {
             crate::auth::felix_token::invalidate_tenant_cache(tenant_id);
         }
         Ok(())
+    }
+
+    /// What an import fenced for tenant keys keeps of this store: its node
+    /// records, its dead declarations and its key counter.
+    pub(crate) async fn tenant_key_fence(
+        &self,
+    ) -> (
+        Vec<(String, crate::model::Node)>,
+        Vec<crate::model::DeclaredDead>,
+        u64,
+    ) {
+        let state = self.nodes.read().await;
+        let nodes = sorted_by_string_key(&state.records);
+        let dead = state.dead.iter().cloned().collect();
+        drop(state);
+        (nodes, dead, self.tenant_key_counter.read().await.seq)
     }
 
     /// Whether this store has never held anything — no records and no

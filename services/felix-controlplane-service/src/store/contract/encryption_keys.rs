@@ -18,6 +18,7 @@ pub(crate) async fn run_encryption_key_contract(store: &MetadataStore) {
 
 fn key(kid: &str, at: i64) -> TenantEncryptionKey {
     TenantEncryptionKey {
+        superseded_seq: 0,
         kid: kid.to_string(),
         sealed: format!("sealed-{kid}"),
         created_at_secs: at,
@@ -58,7 +59,14 @@ async fn each_added_key_becomes_current_and_the_old_ones_stay(store: &MetadataSt
         .await
         .expect("second key");
     assert_eq!(second.current, "k2");
-    assert_eq!(second.keys, vec![key("k1", 1), key("k2", 2)]);
+    // The replaced version records when it stopped being current; the
+    // key census contract checks the value.
+    let replaced = TenantEncryptionKey {
+        superseded_seq: second.keys[0].superseded_seq,
+        ..key("k1", 1)
+    };
+    assert!(replaced.superseded_seq > 0);
+    assert_eq!(second.keys, vec![replaced, key("k2", 2)]);
     assert_eq!(
         store
             .get_tenant_encryption_keys(&tenant_id)
@@ -162,6 +170,7 @@ async fn a_reseal_replaces_only_the_sealed_form(store: &MetadataStore) {
         vec![
             TenantEncryptionKey {
                 sealed: "under-new-root".to_string(),
+                superseded_seq: keys.keys[0].superseded_seq,
                 ..key("k1", 1)
             },
             key("k2", 2),

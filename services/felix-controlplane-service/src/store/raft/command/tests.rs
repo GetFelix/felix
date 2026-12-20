@@ -76,6 +76,7 @@ fn commands_without_a_clock_are_left_alone() {
     // `None` rather than a re-encoded copy: the proposer's exact bytes go to
     // the log, so a command from a newer build cannot be reshaped in passing.
     let encoded = encode_command(&MetaCommand::DeleteNode {
+        needs_dead: false,
         node_id: "broker-1".to_string(),
         forget_reports: false,
     });
@@ -337,12 +338,15 @@ async fn an_import_raises_the_incarnation_from_level_35() {
     .export_state()
     .await;
     state.placement_incarnation = 3;
+    // A store with no group starts its key counter, a level-66 field.
+    state.tenant_keys_seq = 0;
     let carrying = encode_command(&MetaCommand::ImportState {
         state: Box::new(state),
         overwrite: true,
         mark_unplaced: false,
         raise_incarnation: false,
         lose_ordered: false,
+        fence_keys: false,
     });
     assert!(settle_for_level(&carrying, level - 1).is_err());
     assert!(settle_for_level(&carrying, level).is_ok());
@@ -370,6 +374,7 @@ fn an_escaped_import_op_is_still_settled() {
 #[test]
 fn a_delete_forgets_report_stamps_from_level_37() {
     let delete = encode_command(&MetaCommand::DeleteNode {
+        needs_dead: false,
         node_id: "broker-b".to_string(),
         forget_reports: false,
     });

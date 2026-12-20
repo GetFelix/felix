@@ -148,6 +148,18 @@ pub struct ExportedState {
     /// (`MetadataStore::placement_acks`). Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) placement_acks: Vec<(String, crate::model::PlacementAck)>,
+    /// The tenant key counter (level 66), 0 until it starts. Left out while
+    /// 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) tenant_keys_seq: u64,
+    /// The lowest `keys_seq` a census may carry: the counter's value at the
+    /// last import (level 66). Left out while 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) tenant_keys_floor: u64,
+    /// Each node's last accepted tenant key census, by node id (level 66).
+    /// Left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) tenant_key_censuses: Vec<(String, crate::model::TenantKeyCensus)>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -211,6 +223,40 @@ impl ExportedState {
                 assignment.lose_raft_ordered();
             }
         }
+    }
+
+    /// Fence a restore for tenant key retirement, given the store it lands
+    /// in: keep every node record and dead declaration the store holds that
+    /// the backup lacks, clear every census, and set the key counter above
+    /// both the store's and the backup's, refusing any census taken against
+    /// keys from before. A node registered after the backup was taken would
+    /// otherwise drop out of the retire check with its disk still around,
+    /// and a declared-dead disk could register again.
+    pub(crate) fn fence_tenant_keys(
+        &mut self,
+        store_nodes: Vec<(String, Node)>,
+        store_dead: Vec<crate::model::DeclaredDead>,
+        store_seq: u64,
+    ) {
+        for (node_id, node) in store_nodes {
+            if !self.nodes.iter().any(|(held, _)| *held == node_id) {
+                self.nodes.push((node_id, node));
+            }
+        }
+        self.nodes.sort_by(|a, b| a.0.cmp(&b.0));
+        let dead: std::collections::BTreeSet<_> =
+            self.declared_dead.drain(..).chain(store_dead).collect();
+        self.declared_dead = dead.into_iter().collect();
+        self.tenant_key_censuses.clear();
+        let seq = store_seq.max(self.tenant_keys_seq) + 1;
+        self.tenant_keys_seq = seq;
+        self.tenant_keys_floor = seq;
+    }
+
+    /// Add `census` as `node_id`'s, as a backup could carry one.
+    #[cfg(test)]
+    pub(crate) fn carry_census(&mut self, node_id: &str, census: crate::model::TenantKeyCensus) {
+        self.tenant_key_censuses.push((node_id.to_string(), census));
     }
 
     /// What the operator is about to move, for the tool's own output —
@@ -446,6 +492,10 @@ pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedSta
         root_sequences: store.root_sequences().await?,
         placement_incarnation: store.placement_incarnation().await?,
         placement_acks: store.placement_acks().await?,
+        tenant_keys_seq: store.tenant_keys_seq().await?,
+        // An import sets its own floor and clears every census.
+        tenant_keys_floor: 0,
+        tenant_key_censuses: Vec::new(),
     })
 }
 

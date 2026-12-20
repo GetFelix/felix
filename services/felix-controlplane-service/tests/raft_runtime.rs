@@ -269,6 +269,7 @@ fn seed_operator(addr: SocketAddr, peer: SocketAddr, bootstrap: SocketAddr) -> S
         serde_json::to_vec(&serde_json::json!({ "state": &exported, "overwrite": false }))
             .expect("encode import");
     let import = encode_command(&MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(exported),
         overwrite: false,
         mark_unplaced: false,
