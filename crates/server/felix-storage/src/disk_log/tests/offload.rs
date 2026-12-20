@@ -446,7 +446,11 @@ async fn truncation_forgets_the_copies_it_cuts_into() {
     assert!(in_memory.entries().iter().all(|e| e.last_offset < cut));
     assert_eq!(in_memory.entries().len(), 2);
     assert_eq!(
-        manifest::load(&dir.path().join("log")).expect("load"),
+        manifest::load_as(
+            &dir.path().join("log"),
+            manifest::UploadedUnder::NoTenantKey
+        )
+        .expect("load"),
         in_memory
     );
     log.shutdown().await.expect("shutdown");
@@ -689,4 +693,221 @@ async fn a_failed_removal_sync_is_not_retried() {
     assert!(first.expect_err("removal").is_sync_failure());
     let again = crate::disk_log::offload::remove_copies(&target, &shard_dir);
     assert!(again.expect_err("retry").is_sync_failure());
+}
+
+mod key_versions {
+    use std::sync::Arc;
+
+    use felix_keys::HybridPrivateKey;
+
+    use super::*;
+    use crate::disk_log::offload::manifest::UploadedUnder;
+    use crate::encryption::{KeyringSource, TenantKeys};
+
+    struct OneKey(Arc<HybridPrivateKey>);
+
+    impl TenantKeys for OneKey {
+        fn current(&self, _tenant: &str) -> Option<Arc<HybridPrivateKey>> {
+            Some(Arc::clone(&self.0))
+        }
+
+        fn by_id(&self, _tenant: &str, id: felix_keys::KeyId) -> Option<Arc<HybridPrivateKey>> {
+            (self.0.public_key().id() == id).then(|| Arc::clone(&self.0))
+        }
+    }
+
+    /// An encrypting log with offload on, and the key its keyring starts under.
+    async fn sealed_log(root: &Path) -> (DiskLog, Arc<HybridPrivateKey>, LogConfig) {
+        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+        let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&key))) as _);
+        std::fs::create_dir_all(root.join("log")).expect("dir");
+        let keys = source
+            .open(&root.join("log"), "acme")
+            .expect("open keyring")
+            .expect("sealed");
+        let config = LogConfig {
+            keys: Some(keys),
+            ..offload_config(root, None)
+        };
+        let log = filled_log(root, &config).await;
+        (log, key, config)
+    }
+
+    #[tokio::test]
+    async fn an_upload_records_the_tenant_key_the_keyring_is_wrapped_to() {
+        let dir = tempdir().expect("dir");
+        let (log, key, _config) = sealed_log(dir.path()).await;
+        log.enforce_retention_now().await.expect("pass");
+
+        let recorded = log.inner.manifest.lock().clone();
+        assert!(!recorded.entries().is_empty());
+        let id = key.public_key().id();
+        assert!(
+            recorded
+                .entries()
+                .iter()
+                .all(|e| e.uploaded_under == UploadedUnder::Tenant(id))
+        );
+        let keys = log.offloaded_tenant_keys();
+        assert_eq!(keys.versions.into_iter().collect::<Vec<_>>(), vec![id]);
+        assert!(!keys.unsure);
+        log.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_rewrap_leaves_recorded_entries_and_later_uploads_name_the_new_key() {
+        let dir = tempdir().expect("dir");
+        let (log, key, _config) = sealed_log(dir.path()).await;
+        log.enforce_retention_now().await.expect("pass");
+        let before = log.inner.manifest.lock().clone();
+
+        let next = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+        let keys = log.config().keys.as_ref().expect("keys");
+        assert!(keys.rewrap(Arc::clone(&next)).expect("rewrap"));
+        assert_eq!(
+            *log.inner.manifest.lock(),
+            before,
+            "a rewrap rewrites nothing"
+        );
+
+        for payload in payloads() {
+            log.append(&records(&[&payload])).await.expect("append");
+        }
+        log.sync().await.expect("sync");
+        log.enforce_retention_now().await.expect("pass");
+
+        let after = log.inner.manifest.lock().clone();
+        assert!(after.entries().len() > before.entries().len());
+        assert_eq!(
+            &after.entries()[..before.entries().len()],
+            before.entries(),
+            "the old entries keep the key they were uploaded under"
+        );
+        let named = log.offloaded_tenant_keys();
+        let expected: std::collections::HashSet<_> =
+            [key.public_key().id(), next.public_key().id()].into();
+        assert_eq!(named.versions, expected);
+        log.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_entry_clears_the_version() {
+        let dir = tempdir().expect("dir");
+        let (log, _key, _config) = sealed_log(dir.path()).await;
+        log.enforce_retention_now().await.expect("pass");
+        assert!(!log.offloaded_tenant_keys().versions.is_empty());
+
+        log.reset_to(100).await.expect("reset");
+
+        assert_eq!(log.offloaded_tenant_keys(), Default::default());
+        log.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_version_1_manifest_opens_and_reads_as_unsure() {
+        let dir = tempdir().expect("dir");
+        let (log, _key, config) = sealed_log(dir.path()).await;
+        log.enforce_retention_now().await.expect("pass");
+        log.shutdown().await.expect("shutdown");
+        drop(log);
+        // Rewrite the file as an older broker would have: no key per entry.
+        let path = dir.path().join("log").join(manifest::FILE_NAME);
+        let current = manifest::load(&dir.path().join("log")).expect("load");
+        std::fs::write(&path, current.encode_v1()).expect("write v1");
+        assert_eq!(
+            u16::from_be_bytes(std::fs::read(&path).unwrap()[4..6].try_into().unwrap()),
+            1
+        );
+
+        let log = DiskLog::open(dir.path().join("log"), LABEL, config).expect("open");
+        let keys = log.offloaded_tenant_keys();
+        assert!(keys.unsure);
+        assert!(keys.versions.is_empty());
+        log.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_version_1_manifest_of_a_shard_with_no_keyring_is_not_unsure() {
+        let dir = tempdir().expect("dir");
+        let config = offload_config(dir.path(), None);
+        let log = filled_log(dir.path(), &config).await;
+        log.enforce_retention_now().await.expect("pass");
+        log.shutdown().await.expect("shutdown");
+        drop(log);
+        let path = dir.path().join("log").join(manifest::FILE_NAME);
+        let bytes = std::fs::read(&path).expect("read");
+        assert_eq!(
+            u16::from_be_bytes(bytes[4..6].try_into().unwrap()),
+            1,
+            "a shard that never met a tenant key keeps the 0.8 format"
+        );
+
+        let log = DiskLog::open(dir.path().join("log"), LABEL, config).expect("open");
+        assert_eq!(log.offloaded_tenant_keys(), Default::default());
+        log.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn keys_with_no_tenant_key_to_name_record_the_upload_as_unknown() {
+        let dir = tempdir().expect("dir");
+        let (log, _key, config) = sealed_log(dir.path()).await;
+        log.shutdown().await.expect("shutdown");
+        drop(log);
+        // The same keyring through a handle that does not rotate.
+        let current = config.keys.as_ref().expect("keys").current();
+        let config = LogConfig {
+            keys: Some(crate::encryption::SegmentKeys::new((*current).clone())),
+            ..config
+        };
+        let log = DiskLog::open(dir.path().join("log"), LABEL, config).expect("open");
+        log.enforce_retention_now().await.expect("pass");
+
+        let keys = log.offloaded_tenant_keys();
+        assert!(
+            keys.unsure,
+            "an encrypting shard that names no key is unsure"
+        );
+        assert!(keys.versions.is_empty());
+        log.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_shard_that_offloaded_is_not_unsure_once_it_gets_a_keyring() {
+        let dir = tempdir().expect("dir");
+        let plain = offload_config(dir.path(), None);
+        let log = filled_log(dir.path(), &plain).await;
+        log.enforce_retention_now().await.expect("pass");
+        log.shutdown().await.expect("shutdown");
+        drop(log);
+        let file = dir.path().join("log").join(manifest::FILE_NAME);
+        let version =
+            || u16::from_be_bytes(std::fs::read(&file).unwrap()[4..6].try_into().unwrap());
+        assert_eq!(version(), 1);
+
+        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+        let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&key))) as _);
+        // A keyring made and then no open before a crash.
+        source
+            .open(&dir.path().join("log"), "acme")
+            .expect("keyring")
+            .expect("sealed");
+        assert_eq!(version(), 2, "tagged before the keyring was stored");
+        for round in 0..2 {
+            let keys = source
+                .open(&dir.path().join("log"), "acme")
+                .expect("keyring")
+                .expect("sealed");
+            let config = LogConfig {
+                keys: Some(keys),
+                ..plain.clone()
+            };
+            let log = DiskLog::open(dir.path().join("log"), LABEL, config).expect("open");
+            let named = log.offloaded_tenant_keys();
+            assert!(!named.unsure, "round {round}");
+            assert!(named.versions.is_empty());
+            log.shutdown().await.expect("shutdown");
+            drop(log);
+            assert_eq!(version(), 2, "explicit tags, so no later open guesses");
+        }
+    }
 }

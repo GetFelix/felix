@@ -365,6 +365,9 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   lock the census waits on. See "The census: what a broker counts" in
   [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md),
   which designs retiring an old version (#3953); that is not built yet.
+  Each offload manifest entry records the tenant key its keyring was
+  wrapped to at upload (`docs/storage-format.md`), so the versions
+  offloaded segments name can be counted.
 - **The root key** rotates by rewrapping each tenant key's private half, one
   metadata command per tenant key version. With a root key file:
   1. `felix-broker encryption-root generate --out new.key` writes the new

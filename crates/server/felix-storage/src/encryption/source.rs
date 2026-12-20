@@ -426,6 +426,10 @@ impl KeyringSource {
         // Durable: the directory's own entry must survive a crash with the
         // keyring in it.
         crate::io::create_dir_all_durable(dir)?;
+        // Before the keyring exists, so a crash between the two leaves either
+        // a plaintext shard with explicit entries or a keyring over them.
+        crate::disk_log::offload::manifest::tag_plaintext_entries(dir)
+            .map_err(|err| KeyringError::Io(std::io::Error::other(err.to_string())))?;
         // Records the change before the creation lock is let go.
         keyring.store(dir)?;
         let keys = self.rotating(open, &keyring, dir, scope, tenant, key);
