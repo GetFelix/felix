@@ -463,3 +463,28 @@ fn a_census_waits_for_a_change_under_way() {
     assert!(census.complete(), "{:?}", census.incomplete);
     assert_eq!(count(&census, old), 1);
 }
+
+/// A re-read of a directory holding a symbolic link to another directory
+/// follows the link again, so what was read through it stays counted.
+#[cfg(unix)]
+#[test]
+fn a_reread_follows_a_link_below_the_changed_directory_again() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    keyring_in(&elsewhere.path().join("orders"), &held, old);
+    std::os::unix::fs::symlink(elsewhere.path().join("orders"), root.join("a/linked")).unwrap();
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m") {
+            keyring_in(&root.join("a"), &held, old);
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(census.rounds, 1);
+    assert_eq!(count(&census, old), 2);
+}

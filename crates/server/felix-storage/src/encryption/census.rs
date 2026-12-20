@@ -19,7 +19,7 @@
 //!   handle registered. The census reads the registry and the change log
 //!   under that lock taken exclusively.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -171,8 +171,9 @@ impl Census {
 struct Walk {
     files: BTreeMap<PathBuf, KeyId>,
     incomplete: Option<Incomplete>,
-    /// Directories reached through a symbolic link, so a loop ends.
-    followed: HashSet<PathBuf>,
+    /// Directories reached through a symbolic link, by their real path, with
+    /// the link they were reached through, so a loop ends.
+    followed: HashMap<PathBuf, PathBuf>,
 }
 
 impl Walk {
@@ -232,7 +233,10 @@ impl Walk {
             }
             match std::fs::canonicalize(path) {
                 Ok(real) => {
-                    if self.followed.insert(real) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.followed.entry(real)
+                    {
+                        entry.insert(path.to_path_buf());
                         self.dir(path, entering);
                     }
                 }
@@ -260,6 +264,9 @@ impl Walk {
     /// the change log names.
     fn reread(&mut self, dir: &Path, roots: &[PathBuf], entering: &mut dyn FnMut(&Path)) {
         self.files.retain(|file, _| !file.starts_with(dir));
+        // A link under `dir` is followed again: what was read through it was
+        // just forgotten.
+        self.followed.retain(|_, link| !link.starts_with(dir));
         let Some(root) = roots.iter().find(|root| dir.starts_with(root)) else {
             return;
         };

@@ -295,6 +295,15 @@ impl Status {
         metrics::gauge!(CENSUS_KEYRINGS_ON_OLDER_KEYS).set(older as f64);
     }
 
+    /// A census that did not finish: the last one shown is no longer
+    /// current, so it is marked incomplete rather than served as it was.
+    fn census_failed(&self, why: &str) {
+        if let Some(report) = self.census.lock().as_mut() {
+            report.complete = false;
+            report.incomplete = Some(format!("the last census failed: {why}"));
+        }
+    }
+
     /// Bring the census age gauge up to date. Before any complete census it
     /// counts from `since`, when censuses began, so one that never completes
     /// still shows.
@@ -644,9 +653,20 @@ impl TenantKeyStore {
         listed: impl IntoIterator<Item = &'a String>,
         failed: &HashSet<String>,
     ) {
+        let listed: Vec<&String> = listed.into_iter().collect();
+        // A tenant behind that this answer no longer lists keeps the keys it
+        // had, and may still make keyrings under an older version with them.
+        let held = self.held.read();
         let mut applied = self.applied.lock();
+        let still_behind: std::collections::BTreeSet<String> = applied
+            .behind
+            .iter()
+            .filter(|tenant| !listed.contains(tenant) && held.contains_key(*tenant))
+            .cloned()
+            .collect();
+        drop(held);
         applied.seq = Some(seq);
-        applied.behind.clear();
+        applied.behind = still_behind;
         for tenant in listed {
             if failed.contains(tenant) {
                 applied.behind.insert(tenant.clone());
@@ -1274,6 +1294,7 @@ pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) 
         Ok(census) => census,
         Err(err) => {
             tracing::warn!(error = %err, "keyring census failed");
+            store.status.census_failed(&err.to_string());
             return;
         }
     };

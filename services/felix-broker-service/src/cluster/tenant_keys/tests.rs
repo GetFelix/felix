@@ -1402,3 +1402,68 @@ async fn a_census_is_shown_with_every_version_it_found() {
     assert_eq!(json["census"]["keys_seq"], 5);
     assert_eq!(json["census"]["older"].as_array().unwrap().len(), 2);
 }
+
+/// A tenant that is behind and that the control plane then stops listing
+/// keeps its older keys, so it stays behind.
+#[tokio::test]
+async fn a_tenant_behind_that_the_control_plane_drops_stays_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (t1, _) = sealed(&root, CLUSTER, "t1");
+    let (t2_first, _) = sealed(&root, CLUSTER, "t2");
+    let (t2_bad, _) = sealed(&other_root, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer_at(
+        &snapshot(vec![
+            ("t1", tenant(&[&t1], &t1)),
+            ("t2", tenant(&[&t2_first], &t2_first)),
+        ]),
+        1,
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    *body.write() = answer_at(
+        &snapshot(vec![
+            ("t1", tenant(&[&t1], &t1)),
+            ("t2", tenant(&[&t2_first, &t2_bad], &t2_bad)),
+        ]),
+        2,
+    );
+    let mut last = read(dir.path()).unwrap();
+    let mut last_dropped = Vec::new();
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .unwrap_err();
+    let behind = vec![Behind {
+        tenant: "t2".to_owned(),
+        seq: 1,
+    }];
+    assert_eq!(store.applied_view(), (Some(2), behind.clone()));
+
+    *body.write() = answer_at(&snapshot(vec![("t1", tenant(&[&t1], &t1))]), 3);
+    let _ = refresh(&store, &source, &mut last, &mut last_dropped).await;
+    assert_eq!(store.applied_view(), (Some(3), behind));
+}
+
+/// A census that fails does not leave the last one served as complete.
+#[test]
+fn a_failed_census_marks_the_last_one_incomplete() {
+    let status = Status::default();
+    status.census_taken(
+        CensusReport {
+            started_at_millis: 1,
+            complete: true,
+            incomplete: None,
+            keys_seq: Some(1),
+            behind: Vec::new(),
+            older: Vec::new(),
+        },
+        0,
+    );
+    status.census_failed("panicked");
+    let census = status.report().census.expect("a census");
+    assert!(!census.complete);
+    assert!(census.incomplete.unwrap().contains("panicked"));
+}
