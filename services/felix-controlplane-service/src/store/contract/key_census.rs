@@ -604,7 +604,7 @@ async fn clean_node(store: &MetadataStore, node_id: &str, port: u16, disk: char,
 fn retired(outcome: &RetireOutcome) -> &crate::model::TenantEncryptionKeys {
     match outcome {
         RetireOutcome::Retired { keys } => keys,
-        RetireOutcome::Refused { check } => panic!("refused: {check:?}"),
+        other => panic!("not retired by this call: {other:?}"),
     }
 }
 
@@ -615,7 +615,7 @@ fn refused_for(outcome: &RetireOutcome) -> Vec<(Option<String>, RetireBlockReaso
             .iter()
             .map(|block| (block.node_id.clone(), block.reason))
             .collect(),
-        RetireOutcome::Retired { .. } => panic!("retired"),
+        other => panic!("not refused: {other:?}"),
     }
 }
 
@@ -727,7 +727,7 @@ async fn a_retire_is_decided_by_the_state_it_applies_to(store: &MetadataStore) {
         .retire_tenant_encryption_key("rt", "rt-old", 99)
         .await
         .expect("retire again");
-    assert_eq!(retired(&again), &keys);
+    assert_eq!(again, RetireOutcome::AlreadyRetired { keys: keys.clone() });
     assert_eq!(store.tenant_keys_seq().await.expect("seq"), seq + 1);
     let check = store
         .tenant_key_retirement("rt", "rt-old")
