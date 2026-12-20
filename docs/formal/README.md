@@ -856,6 +856,12 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireReachAfterImport.cfg` | witness: a version is retired after an import | violate `NeverRetiresAfterImport` |
 | `FelixTenantKeyRetireReachAfterDelete.cfg` | witness: a version is retired after a record delete | violate `NeverRetiresAfterDelete` |
 | `FelixTenantKeyRetireReachAfterDeclare.cfg` | witness: a version is retired after a declare-dead | violate `NeverRetiresAfterDeclare` |
+| `FelixTenantKeyRetireRestoreImport.cfg` | one broker, a disk restore possibly after a retire, and an import of a backup that may predate it | pass the same |
+| `FelixTenantKeyRetireUnsureFleet.cfg` | two brokers, the second with an offloaded entry naming no version, registering after a retire | pass the same |
+| `FelixTenantKeyRetireUnsureFleetRestore.cfg` | `UnsureFleet` with a restart and a disk restore | pass the same (13.9M distinct states, 12 minutes) |
+| `FelixTenantKeyRetireImportReturnKeyed.cfg` | two brokers with keyrings: the second rewraps and stops, an import of a backup from before it registered runs, and it comes back | pass the same (58.8M distinct states, 29 minutes) |
+| `FelixTenantKeyRetireImportReturnCreate.cfg` | the same with a keyring made, and a census that gives up instead of re-reading | no violation in 108M distinct states (55 minutes, unfinished); left to main's longer limit |
+| `FelixTenantKeyRetireReach*.cfg` (ten, one per fleet configuration above) | witnesses at each configuration's bounds: a version retired after its writes, restore or import, or an offloaded entry under a retired version | violate the named witness |
 | `FelixTenantKeyRetireInFlight.cfg` | one broker with a keyring made, moved into `.kept/` and copied back and a frame copy, under the census code's in-flight changes (`census::Change`) | pass the same |
 | `FelixTenantKeyRetireRecordAfter.cfg` | as first designed: a rename records itself in the change log after it completes | violate `RetireSafe` |
 | `FelixTenantKeyRetireDeleteCurrent.cfg` | as first designed: a delete is refused only for a census that blocks a version not current | violate `RetireSafe` |
@@ -882,6 +888,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireRotatedFrom.cfg` | a registration that does not send the id it rotated from | violate `RetireSafe` |
 | `FelixTenantKeyRetireCountUnsure.cfg` | an offloaded entry naming no version is not counted | violate `RetireSafe` |
 | `FelixTenantKeyRetireCountOffloaded.cfg` | offloaded entries are not counted | violate `RetireSafe` |
+| `FelixTenantKeyRetireSalvageKeepsUnsure.cfg` | the salvage rule drops a version of a tenant with an entry naming no version | violate `KeysKept` |
 | `FelixTenantKeyRetireKeyFromAnswer.cfg` | a keyring made from the key copy before any answer of this process | violate `RetireSafe` |
 | `FelixTenantKeyRetireCurrentFilterFleet.cfg` | `CurrentFilter` across two brokers with a keyring made, a restart, a declare-dead and a delete | pass |
 | `FelixTenantKeyRetireImportFloorFleet.cfg` | `ImportFloor` across two brokers | pass |
