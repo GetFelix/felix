@@ -17,8 +17,7 @@ trials and whiskers span min to max where there are two or more.
                campaign's names (m-mem-p4096-b64-ff-spread, m-mem-p4096-b64-ack-spread,
                defaults-mem-p4096-b64-ff) on the release build.
 --rf3-release  the RF=3 campaign on the release build: the owner-direct matrix
-               (rf3-q-*), one-in-flight latency (rf3-lat-*), forwarding
-               (rf3-fwdq-*), the Quorum cache (rf3-qcache-*), and the pass after
+               (rf3-q-*), one-in-flight latency (rf3-lat-*), the Quorum cache (rf3-qcache-*), and the pass after
                finalizing the fleet features (rf3-lf-*), which fills the
                "after" bars once it has run.
 --site         write latency in milliseconds only, for getfelix.dev. The default
@@ -559,42 +558,6 @@ def chart_rf3_throughput(g, rf3, out, done):
     save(fig, out, "rf3-throughput", done)
 
 
-def chart_rf3_forwarding(rf3, out, done):
-    shapes = [("mem", 256, "In-memory\n256 B"), ("mem", 4096, "In-memory\n4 KiB"),
-              ("dur", 256, "Durable\n256 B"), ("dur", 4096, "Durable\n4 KiB")]
-    rows = []
-    for m, p, label in shapes:
-        own = stat(vals(rf3, f"rf3-q-{m}-p{p}-b64-ack", "payload"))
-        fwd = stat(vals(rf3, f"rf3-fwdq-{m}-p{p}-b64-ack", "payload"))
-        if own and fwd:
-            rows.append((label, own, fwd))
-    if not rows:
-        return skip("rf3-forwarding", "no rf3-fwdq cells")
-    fig, ax = plt.subplots(figsize=(9, 4))
-    w = 0.38
-    x = list(range(len(rows)))
-    for i, (label, idx, color) in enumerate((("Straight to the owner (cluster client)", 1, FELIX),
-                                             ("Through any broker, 2 of 3 forwarded", 2, NEUTRAL))):
-        ss = [r[idx] for r in rows]
-        xs = [xi + (i - 0.5) * w for xi in x]
-        ax.bar(xs, [s[0] for s in ss], w, color=color, label=label, yerr=err(ss),
-               error_kw={"ecolor": TEXT, "capsize": 2, "lw": 1})
-        for xx, s in zip(xs, ss):
-            ax.text(xx, s[2] + 40, rate(s[0]), ha="center", fontsize=8)
-    for xi, r in zip(x, rows):
-        top = max(r[1][2], r[2][2])
-        ax.text(xi, top + 520, f"{r[1][0] / r[2][0]:.1f}x slower\nforwarded", ha="center",
-                fontsize=8.5, fontweight="bold")
-    ax.set_xticks(x, [r[0] for r in rows])
-    ax.set_ylim(0, max(max(r[1][2], r[2][2]) for r in rows) * 1.35)
-    ax.yaxis.set_major_formatter(FuncFormatter(mbs))
-    ax.set_ylabel("Payload, batch 64, 64 in flight\nper publisher, acked")
-    ax.grid(axis="x", visible=False)
-    ax.legend(fontsize=8.5, loc="upper right")
-    ax.set_title("Publishing straight to each shard's owner is 1.3 to 4.4x faster than forwarding")
-    save(fig, out, "rf3-forwarding", done)
-
-
 def chart_rf3_latency(g, rf3, out, done):
     """p50 of the replicated commit path with one operation in flight, before and after finalizing."""
     groups = [("Durable publish\n256 B", "rf3-lat-dur-p256", "rf3-lf-lat-dur-p256", "ack"),
@@ -672,7 +635,6 @@ def main():
     # pass after finalizing.
     cluster = rf3_rel or rf3
     chart_rf3_throughput(g, cluster, out, done)
-    chart_rf3_forwarding(cluster, out, done)
     chart_rf3_latency(g, cluster, out, done)
     for p in done:
         print(p)

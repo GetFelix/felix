@@ -430,8 +430,11 @@ release write-up needs (all default to `0`/empty, which is the full plan):
 | `SKIP_DF=1` | Drop the shipped-defaults stage (`df`) and its paired `rab` arm. |
 | `SKIP_SW=1` | Drop the listener and receive-window sweeps. |
 | `SKIP_NATS_LAT=1` | Drop the NATS latency block. |
-| `BASELINE_REF=v0.6.2` | A paired baseline arm (the `rab` step): that release's broker and loadgen run interleaved with `BUILD_SHA` on the same VMs, so the delta is valid. The ref is resolved with local `git rev-parse`; a 40-char sha also works. `RELEASE_SHA` sets the same thing directly. The 0.6 loadgen is used for the baseline arm. |
+| `BASELINE_REF=v0.6.2` | A paired baseline arm (the `rab` step): that release's broker and loadgen run interleaved with `BUILD_SHA` on the same VMs, so the delta is valid. The ref is resolved with local `git rev-parse`; a 40-char sha also works. `RELEASE_SHA` sets the same thing directly. Both arms run on the baseline release's loadgen, so only the broker differs. The baseline sha is recorded in `final/baseline-sha`; a resume with another `BASELINE_REF` into the same results dir is refused. |
 | `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
+
+The slimmed plan below is about 17 h of the default `MAX_HOURS=18`; retries
+would force a trim, so set `MAX_HOURS=22` for it.
 
 A refresh with no gate, defaults stage, sweeps or NATS latency:
 

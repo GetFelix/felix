@@ -244,7 +244,7 @@ build_plan() {
         add "${pre}-q-${m}-p$1-b$2-ack-t${t}" lf ingest "$(stream_of "${m}")" "$1" "$2" "${INFLIGHT}" "${BASE_B}" owner
       done
     done
-    for c in 1 8; do add "${pre}-qcache-c${c}-t${t}" lf cache perf-quorum 256 1 0 "${BASE_B}" "${c}"; done
+    [ "${SKIP_CACHE:-0}" = 1 ] || for c in 1 8; do add "${pre}-qcache-c${c}-t${t}" lf cache perf-quorum 256 1 0 "${BASE_B}" "${c}"; done
     trim_has 5 && continue
     for p in 256 4096; do for m in mem dur; do
       add "${pre}-lat-${m}-p${p}-t${t}" lf lat "$(stream_of "${m}")" "${p}" 1 1 "${BASE_B}" -
@@ -774,7 +774,7 @@ collect_facts() {
     echo "  FELIX_IO_RUNTIME_THREADS=0, FELIX_UDP_RECV/SEND_BUFFER=25165824, FELIX_MTU_UPPER_BOUND=3872 (harness)"
     echo "  latp cells also: ${LATP_B}"
     echo "  Quorum streams and cache are RF=3 over three brokers in zones 1/2/3; generators and control plane in zone 1"
-    echo "  ingest publishers dial brokers round-robin through a plain client: a publish entering a non-leader broker is forwarded to the shard owner"
+    echo "  ingest publishers use the cluster client (--cluster): each publish goes straight to the shard owner"
   } > "${OUT}/rf3/config.txt"
   az vm list -g "${GROUP}" -d --query "[].{name:name,size:hardwareProfile.vmSize,location:location,zones:zones,power:powerState,ip:privateIps}" -o table > "${OUT}/rf3/vm-sizes.txt" 2>&1 || true
   cmds='echo "== kernel"; uname -a; cat /proc/cmdline; head -3 /etc/os-release

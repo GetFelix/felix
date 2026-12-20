@@ -294,8 +294,8 @@ build_plan() {
     done
   done
   fi
-  # rab: the release build against BUILD_SHA, both on the release loadgen so
-  # only the broker differs; arms alternate by shape and trial.
+  # rab: the release build against BUILD_SHA, both arms on the release loadgen
+  # (lg "rel") so only the broker differs; arms alternate by shape and trial.
   [ -n "${RELEASE_SHA}" ] || return 0
   local lref lst lfs
   for t in 1 2; do
@@ -535,6 +535,13 @@ set -a; source session.env; SESSION="${session}"; source "sessions/${SESSION}.en
 SESSION="${session}"
 export SESSION OUT BUILD_SHA
 mkdir -p "${OUT}/system" "${OUT}/final" "${here}/sessions/${SESSION}-results/system"
+# rab cells are keyed by name, so a different baseline would silently reuse the old cells.
+if [ -n "${RELEASE_SHA}" ]; then
+  if [ -s "${OUT}/final/baseline-sha" ] && [ "$(cat "${OUT}/final/baseline-sha")" != "${RELEASE_SHA}" ]; then
+    echo "!! baseline ${RELEASE_SHA} differs from the recorded $(cat "${OUT}/final/baseline-sha") in ${OUT}; use a new OUT or delete the rab-* cells" >&2; exit 2
+  fi
+  echo "${RELEASE_SHA}" > "${OUT}/final/baseline-sha"
+fi
 
 eta() {   # eta <tenths of minutes from now> -> HH:MM UTC
   local at=$(( $(date +%s) + $1 * 6 ))
@@ -864,12 +871,12 @@ ensure_nats() {
   for vm in "${GENS[@]}"; do
     agent_on "${vm}" "test -x /usr/local/bin/nats; test -s /etc/nats/tls/ca.pem" >/dev/null 2>&1 || need=1
   done
-  agent_on "${GENS[0]}" "test -x /usr/local/bin/nats-latency; grep -q ${BUILD_SHA} /etc/nats/latency.ref" >/dev/null 2>&1 || needlat=1
+  [ "${SKIP_NATS_LAT}" = 1 ] || agent_on "${GENS[0]}" "test -x /usr/local/bin/nats-latency; grep -q ${BUILD_SHA} /etc/nats/latency.ref" >/dev/null 2>&1 || needlat=1
   if [ "${need}" = 1 ]; then
     plog "NATS not fully installed; nats/install.sh"
     SESSION="${SESSION}" "${here}/nats/install.sh" || return 1
   fi
-  if [ "${need}" = 1 ] || [ "${needlat}" = 1 ]; then
+  if [ "${SKIP_NATS_LAT}" != 1 ] && { [ "${need}" = 1 ] || [ "${needlat}" = 1 ]; }; then
     plog "building nats-latency; nats/install-latency.sh ${BUILD_SHA:0:8}"
     SESSION="${SESSION}" "${here}/nats/install-latency.sh" "${BUILD_SHA}" || return 1
   fi
