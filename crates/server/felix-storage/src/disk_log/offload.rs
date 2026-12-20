@@ -34,13 +34,13 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStoreExt, WriteMultipart};
 use parking_lot::Mutex;
 
-use self::manifest::ManifestEntry;
-use super::LogInner;
+use self::manifest::{ManifestEntry, UploadedUnder};
 use super::segments::SealedLocator;
+use super::{DiskLog, LogInner};
 use crate::log::{OffloadTarget, SegmentDescriptor};
 use crate::{Result, StorageError, metrics_names};
 
-pub(crate) use self::manifest::Manifest;
+pub(crate) use self::manifest::{Manifest, OffloadedKeys};
 
 /// Bytes read from the segment, and from the copy, per step. Bounds a pass's
 /// memory to a few of these whatever the segment size.
@@ -249,6 +249,7 @@ impl Offloader {
         store: &LocalFileSystem,
         locator: &SealedLocator,
         label: &str,
+        uploaded_under: UploadedUnder,
     ) -> Result<ManifestEntry> {
         let descriptor = locator.descriptor().clone();
         let key = self.key_for(&descriptor);
@@ -334,6 +335,7 @@ impl Offloader {
             oldest_timestamp_micros: oldest.unwrap_or(0),
             newest_timestamp_micros: newest.unwrap_or(0),
             key,
+            uploaded_under,
         })
     }
 
@@ -430,6 +432,15 @@ impl Drop for Offloader {
     }
 }
 
+impl DiskLog {
+    /// The tenant key versions this shard's offloaded segments name, for the
+    /// key census. Empty when nothing is offloaded.
+    #[allow(dead_code)] // the census calls it
+    pub(crate) fn offloaded_tenant_keys(&self) -> OffloadedKeys {
+        self.inner.manifest.lock().tenant_keys()
+    }
+}
+
 impl LogInner {
     /// Copy every sealed segment without a recorded copy, oldest first.
     ///
@@ -484,7 +495,19 @@ impl LogInner {
             if offloader.halted.load(Ordering::Acquire) {
                 break;
             }
-            let entry = offloader.copy(&store, &locator, &self.label).await?;
+            // Read before the upload: a rewrap racing it can only make this
+            // name an older key, which blocks a retire longer, never shorter.
+            let uploaded_under = match self.config.keys.as_ref() {
+                // Keys that do not rotate have no tenant key to name, but the
+                // shard does encrypt, so say it is not known.
+                Some(keys) => keys
+                    .wrapped_to()
+                    .map_or(UploadedUnder::Unknown, UploadedUnder::Tenant),
+                None => UploadedUnder::NoTenantKey,
+            };
+            let entry = offloader
+                .copy(&store, &locator, &self.label, uploaded_under)
+                .await?;
             #[cfg(test)]
             offloader.faults.stop(test_hooks::Stop::Uploaded)?;
             let recorded = {
