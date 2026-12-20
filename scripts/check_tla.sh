@@ -1412,11 +1412,17 @@ weights=(
   "FelixRaftPledgeReachFree 2"
   "FelixRaftPledgeJournalWinsTie 2"
   # Measured in dispatch runs 50578625553 and 50580130850.
-  "FelixTenantKeyRetire 5"
-  "FelixTenantKeyRetireFleetDead 5"
-  "FelixTenantKeyRetireFleetImport 15"
+  "FelixTenantKeyRetire 7"
+  "FelixTenantKeyRetireFleetDead 8"
+  "FelixTenantKeyRetireFleetImport 18"
+  "FelixTenantKeyRetireFleetRestoreCreate 15"
+  "FelixTenantKeyRetireFleetKept 12"
+  "FelixTenantKeyRetireCurrentFilterFleet 12"
+  "FelixTenantKeyRetireFleetCopy 9"
+  "FelixTenantKeyRetireFleetCreate 3"
+  "FelixTenantKeyRetireFleetOffload 2"
   "FelixTenantKeyRetireRestore 2"
-  "FelixTenantKeyRetireCurrentFilter 2"
+  "FelixTenantKeyRetireCurrentFilter 1"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
