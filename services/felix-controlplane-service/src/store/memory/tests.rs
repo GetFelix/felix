@@ -112,6 +112,8 @@ async fn satisfies_the_key_census_contract() {
     key_census::run_key_census_contract(&store_with_limits(100, 1000)).await;
     key_census::run_key_retirement_contract(&store_with_limits(100, 1000)).await;
     key_census::run_key_import_contract(&store_with_limits(100, 1000)).await;
+    key_census::run_key_retire_contract(&store_with_limits(100, 1000)).await;
+    key_census::run_key_retire_cap_contract(&store_with_limits(100, 1000)).await;
 }
 
 /// The same suite Raft runs.

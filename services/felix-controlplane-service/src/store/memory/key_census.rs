@@ -1,17 +1,17 @@
 //! Tenant key censuses: the key counter, each node's last census, and the
 //! read-only check of whether a tenant key version could be retired. See
 //! `docs/tenant-key-retirement-design.md`.
-use super::InMemoryStore;
-use crate::model::{KeyRetirement, RetireBlock, RetireBlockReason, TenantKeyCensus};
+use super::{InMemoryStore, NodeState};
+use crate::model::{
+    KeyRetirement, RetireBlock, RetireBlockReason, RetireOutcome, RetiredEncryptionKey,
+    TenantEncryptionKeys, TenantKeyCensus,
+};
+use crate::store::raft::TENANT_KEY_RETIRE_LEVEL;
 use crate::store::{StoreError, StoreResult};
 
-/// The fleet feature a broker reports once it handles retired versions.
-/// No build reports it yet, so every counted node is named `old_build`.
-const RETIRE_FEATURE: &str = "tenant_key_retire";
-
-/// The metadata level whose members can retire a tenant key version.
-/// Nothing in this build retires, so the check always names it.
-const RETIRE_NEEDS: u16 = 67;
+/// What a broker reports once it keeps a retired version it still needs
+/// (the salvage rule). A node without it blocks every retire.
+const RETIRE_FEATURE: &str = felix_common::fleet::TENANT_KEY_RETIRE.name();
 
 /// Start the key counter at 1 if it has not started. Returns its value.
 pub(super) async fn start_counter(store: &InMemoryStore) -> u64 {
@@ -89,6 +89,66 @@ pub(super) async fn retirement(
     let keys = all
         .get(tenant_id)
         .ok_or_else(|| StoreError::NotFound("encryption keys".into()))?;
+    check(&nodes, keys, tenant_id, kid, level)
+}
+
+/// Retire `tenant_id`'s version `kid` if [`check`] passes against the state
+/// as it is now, at apply, so every member decides alike whatever the
+/// proposer saw. The sealed form goes and a tombstone stays, and the key
+/// counter goes up. A version already retired answers as retired again.
+pub(super) async fn retire(
+    store: &InMemoryStore,
+    tenant_id: &str,
+    kid: &str,
+    at_secs: i64,
+    level: u16,
+) -> StoreResult<RetireOutcome> {
+    let nodes = store.nodes.read().await;
+    let mut all = store.tenant_encryption_keys.write().await;
+    let keys = all
+        .get_mut(tenant_id)
+        .ok_or_else(|| StoreError::NotFound("encryption keys".into()))?;
+    if keys.retired.iter().any(|gone| gone.kid == kid) {
+        return Ok(RetireOutcome::Retired { keys: keys.clone() });
+    }
+    let check = check(&nodes, keys, tenant_id, kid, Some(level))?;
+    if !check.retirable {
+        return Ok(RetireOutcome::Refused { check });
+    }
+    let at = keys
+        .keys
+        .iter()
+        .position(|version| version.kid == kid)
+        .ok_or_else(|| StoreError::NotFound("encryption key".into()))?;
+    let version = keys.keys.remove(at);
+    keys.retired.push(RetiredEncryptionKey {
+        kid: version.kid,
+        created_at_secs: version.created_at_secs,
+        retired_at_secs: at_secs,
+    });
+    // A broker's census taken against keys from before this still counts:
+    // the retire only takes a version away, it never makes one current.
+    let mut counter = store.tenant_key_counter.write().await;
+    counter.seq = counter.seq.max(1) + 1;
+    Ok(RetireOutcome::Retired { keys: keys.clone() })
+}
+
+/// The retirement rules for version `kid` of `keys`, against `nodes`.
+fn check(
+    nodes: &NodeState,
+    keys: &TenantEncryptionKeys,
+    tenant_id: &str,
+    kid: &str,
+    level: Option<u16>,
+) -> StoreResult<KeyRetirement> {
+    if keys.retired.iter().any(|gone| gone.kid == kid) {
+        return Ok(KeyRetirement {
+            kid: kid.to_string(),
+            retirable: false,
+            blocking: Vec::new(),
+            retired: true,
+        });
+    }
     let version = keys
         .keys
         .iter()
@@ -102,7 +162,7 @@ pub(super) async fn retirement(
         offloaded: None,
     };
     let build = crate::store::raft::command::METADATA_VERSION;
-    if level.is_none_or(|level| level.min(build) < RETIRE_NEEDS) {
+    if level.is_none_or(|level| level.min(build) < TENANT_KEY_RETIRE_LEVEL) {
         blocking.push(block(None, RetireBlockReason::MetadataLevel));
     }
     if keys.current == kid {
@@ -163,5 +223,6 @@ pub(super) async fn retirement(
         kid: kid.to_string(),
         retirable: blocking.is_empty(),
         blocking,
+        retired: false,
     })
 }

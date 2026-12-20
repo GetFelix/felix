@@ -1257,6 +1257,27 @@ pub(crate) async fn record_tenant_key_census(
     .map(|_| ())
 }
 
+/// Retire a tenant key version, checked again at apply. Refused below
+/// level 67.
+pub(crate) async fn retire_tenant_encryption_key(
+    port: &dyn Propose,
+    tenant_id: &str,
+    kid: &str,
+    at_secs: i64,
+) -> StoreResult<crate::model::RetireOutcome> {
+    match port
+        .propose(MetaCommand::RetireTenantEncryptionKey {
+            tenant_id: tenant_id.to_string(),
+            kid: kid.to_string(),
+            at_secs,
+        })
+        .await?
+    {
+        MetaResponse::KeyRetire { outcome } => Ok(outcome),
+        _ => Err(unexpected_shape("key retire")),
+    }
+}
+
 pub(crate) async fn reseal_tenant_encryption_key(
     port: &dyn Propose,
     tenant_id: &str,

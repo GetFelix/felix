@@ -606,8 +606,15 @@ a fleet without it. A shard that already has a keyring keeps opening under it.
 
 A broker with an encryption root key and `FELIX_DURABLE_STORAGE_DIR` refuses to
 start without `FELIX_NODE_ID`, `FELIX_NODE_ADVERTISE_ADDR` and a node credential,
-so that it registers with the control plane, which a later release needs to
-retire old tenant keys safely. Set them before adding a root key.
+so that it registers with the control plane, which needs every broker's report
+before it retires an old tenant key. Set them before adding a root key.
+
+Retiring a tenant key version (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`)
+needs every control-plane member at metadata level 67 and every broker on a
+0.9 build, which reports `tenant_key_retire`: until then each retire is
+refused with `409` and nothing changes. A broker before 0.9 would drop a
+retired version it still needs. See
+[A tenant key version will not retire](/deployment/diagnosing/#a-tenant-key-version-will-not-retire).
 
 - A new cluster starts with it finalized.
 - A cluster upgraded from 0.8 waits for you. Finalize it once you no longer

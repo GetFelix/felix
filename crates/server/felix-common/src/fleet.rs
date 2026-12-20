@@ -433,6 +433,14 @@ pub const RAFT_CACHE_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_cache
 /// seals from the start. See `docs/encryption-at-rest-design.md`.
 pub const ENCRYPTED_STORAGE: FleetFeature = FleetFeature::new("encrypted_storage");
 
+/// Not a feature: how a broker reports that it keeps a tenant key version
+/// the control plane retired until a census of its own, started after it
+/// saw the retire, finds nothing under it. The control plane retires a
+/// version only while every node not declared dead reports this. Kept out
+/// of [`IMPLEMENTED`], like [`PEER_ELECTION`]
+/// (`docs/tenant-key-retirement-design.md`).
+pub const TENANT_KEY_RETIRE: FleetFeature = FleetFeature::new("tenant_key_retire");
+
 /// The most features one gate tracks. A report longer than this is cut, which
 /// only ever leaves features off.
 pub const MAX_FEATURES: usize = 64;

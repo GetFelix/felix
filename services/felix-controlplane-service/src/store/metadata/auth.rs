@@ -183,6 +183,20 @@ impl MetadataStore {
             .await
     }
 
+    /// Retire the tenant's key version `kid` if the retirement check passes
+    /// when the command applies. `Refused` names what blocked it then, and
+    /// nothing changed. A version already retired answers `Retired`.
+    /// `NotFound` for an unknown tenant or version; `Conflict` below
+    /// metadata level 67.
+    pub async fn retire_tenant_encryption_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+        at_secs: i64,
+    ) -> StoreResult<crate::model::RetireOutcome> {
+        writes::retire_tenant_encryption_key(self.port(), tenant_id, kid, at_secs).await
+    }
+
     /// Replace the sealed form of the tenant's key version `kid`: the same
     /// key pair sealed under another root key, in a root rotation. The
     /// caller checks that `sealed` is that pair. `NotFound` when the tenant

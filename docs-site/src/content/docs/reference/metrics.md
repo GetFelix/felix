@@ -372,6 +372,7 @@ Token issue, refresh and revocation on the control plane.
 | Metric | Type | Labels | Measures |
 | --- | --- | --- | --- |
 | `felix_controlplane_auth_rejected_total` | counter | `reason` | Credential refusals, by `reason` from a closed set. |
+| `felix_tenant_key_retires_total` | counter | `outcome` | Tenant key version retires (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`), by `outcome`: `retired`, `already_retired` for a retried call, or `refused` when the retirement check blocked it, at the request or as the command applied. |
 | `felix_audit_records_dropped_total` | counter | `reason` | [Audit records](/security/audit-log/) not committed: `rate_limited`, `busy`, `store`, `level_pending`, `closed`. |
 | `felix_bootstrap_attempts_total` | counter | `outcome`, `reason` | Tenant bootstrap attempts. Bootstrap is presented once per tenant by an operator, so anything but the normal outcomes is a misconfigured deploy or someone probing. |
 | `felix_delegated_tokens_issued_total` | counter | - | Delegated tokens minted. |

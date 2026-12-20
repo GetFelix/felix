@@ -34,8 +34,8 @@ use crate::api::error::{
 use crate::auth::bearer::{require_cluster_action, require_tenant_action};
 use crate::auth::rbac::authorize::{ACTION_NODE_VIEW, ACTION_TENANT_MANAGE, ParsedObject};
 use crate::model::{
-    EncryptionKeysSnapshot, KeyRetirement, ResealEncryptionKeyRequest, TenantEncryptionKey,
-    TenantEncryptionKeys,
+    EncryptionKeysSnapshot, KeyRetirement, ResealEncryptionKeyRequest, RetireOutcome,
+    TenantEncryptionKey, TenantEncryptionKeys,
 };
 use crate::store::identity::{GroupIdentity, IdentityPending};
 use crate::store::{StoreError, StoreResult};
@@ -245,6 +245,85 @@ pub async fn key_retirement(
         Err(StoreError::NotFound(what)) => Err(api_not_found(&format!("{what} not found"))),
         Err(err) => Err(api_internal("failed to check a key retirement", &err)),
     }
+}
+
+/// Retires, by outcome: `retired`, `already_retired` or `refused`.
+const RETIRES_TOTAL: &str = "felix_tenant_key_retires_total";
+
+/// Retire version `kid`: remove its sealed private half from the store and
+/// keep only a tombstone, so data wrapped only to it can no longer be opened
+/// by anyone who later gets the root key. This cannot be undone. It is
+/// refused with 409 and what blocks it unless every rule of the retirement
+/// check passes, checked again as the command applies. A version already
+/// retired answers 200 again.
+///
+/// Needs `tenant.manage` on the cluster: the check depends on every node,
+/// which a tenant's own manager cannot see.
+#[utoipa::path(
+    delete,
+    path = "/v1/tenants/{tenant_id}/encryption-keys/{kid}",
+    tag = "auth",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant identifier"),
+        ("kid" = String, Path, description = "The key version to retire")
+    ),
+    responses(
+        (status = 200, body = TenantEncryptionKeys),
+        (status = 403),
+        (status = 404, description = "No such tenant or version"),
+        (status = 409, body = KeyRetirement, description = "Something blocks the retire; nothing changed")
+    )
+)]
+pub async fn retire_encryption_key(
+    Path((tenant_id, kid)): Path<(String, String)>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    require_cluster_action(&state, &headers, ACTION_TENANT_MANAGE).await?;
+    // Checked here first to answer early, and with the group's level, which
+    // the apply cannot see; the apply checks the rest again.
+    let early = match state.store.tenant_key_retirement(&tenant_id, &kid).await {
+        Ok(check) => check,
+        Err(StoreError::NotFound(what)) => {
+            return Err(api_not_found(&format!("{what} not found")));
+        }
+        Err(err) => return Err(api_internal("failed to check a key retirement", &err)),
+    };
+    if !early.retirable && !early.retired {
+        return Ok(refused(&tenant_id, early));
+    }
+    let at_secs = chrono::Utc::now().timestamp();
+    let outcome = state
+        .store
+        .retire_tenant_encryption_key(&tenant_id, &kid, at_secs)
+        .await;
+    match outcome {
+        Ok(RetireOutcome::Retired { keys }) => {
+            let outcome = if early.retired {
+                "already_retired"
+            } else {
+                "retired"
+            };
+            metrics::counter!(RETIRES_TOTAL, "outcome" => outcome).increment(1);
+            tracing::warn!(tenant = %tenant_id, %kid, outcome, "tenant key version retired");
+            Ok(Json(keys).into_response())
+        }
+        Ok(RetireOutcome::Refused { check }) => Ok(refused(&tenant_id, check)),
+        Err(StoreError::NotFound(what)) => Err(api_not_found(&format!("{what} not found"))),
+        Err(StoreError::Conflict(what)) => Err(api_conflict("conflict", &what)),
+        Err(err) => Err(api_internal("failed to retire an encryption key", &err)),
+    }
+}
+
+/// 409 with what blocks the retire, counted and logged with the blocking
+/// list; the audit log has the request and its caller.
+fn refused(tenant_id: &str, check: KeyRetirement) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    metrics::counter!(RETIRES_TOTAL, "outcome" => "refused").increment(1);
+    let blocking = serde_json::to_string(&check.blocking).unwrap_or_default();
+    tracing::info!(tenant = %tenant_id, kid = %check.kid, %blocking, "tenant key retire refused");
+    (StatusCode::CONFLICT, Json(check)).into_response()
 }
 
 /// `sealed` is version `kid`'s key pair under the root `root`, with the same
