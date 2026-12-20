@@ -445,6 +445,7 @@ async fn a_census_is_reported_and_the_retirement_check_reads_it() {
                 "retirable": false,
                 "blocking": [
                     { "reason": "metadata_level" },
+                    { "node_id": "broker-k", "reason": "old_build" },
                     { "node_id": "broker-k", "reason": "holds_keyrings", "keyrings": 2 },
                 ],
             })

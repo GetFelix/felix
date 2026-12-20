@@ -5,6 +5,10 @@ use super::InMemoryStore;
 use crate::model::{KeyRetirement, RetireBlock, RetireBlockReason, TenantKeyCensus};
 use crate::store::{StoreError, StoreResult};
 
+/// The fleet feature a broker reports once it handles retired versions.
+/// No build reports it yet, so every counted node is named `old_build`.
+const RETIRE_FEATURE: &str = "tenant_key_retire";
+
 /// The metadata level whose members can retire a tenant key version.
 /// Nothing in this build retires, so the check always names it.
 const RETIRE_NEEDS: u16 = 67;
@@ -118,6 +122,9 @@ pub(super) async fn retirement(
     }
     for node in counted {
         let id = Some(node.node_id.as_str());
+        if !node.status.features.contains(RETIRE_FEATURE) {
+            blocking.push(block(id, RetireBlockReason::OldBuild));
+        }
         let Some(census) = nodes.censuses.get(&node.node_id) else {
             blocking.push(block(id, RetireBlockReason::NeverReported));
             continue;

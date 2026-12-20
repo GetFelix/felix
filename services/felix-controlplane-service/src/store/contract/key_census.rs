@@ -449,12 +449,14 @@ async fn the_retirement_check_names_each_reason(store: &MetadataStore) {
         ("ret-unsure", 'f'),
         ("ret-clean", '0'),
         ("ret-dead", '1'),
+        ("ret-old", '8'),
     ];
     for (port, (node_id, disk)) in (7401..).zip(fleet) {
-        let registered = store
-            .register_node(on_disk(node_id, port, disk))
-            .await
-            .expect("register");
+        let mut node = on_disk(node_id, port, disk);
+        if node_id != "ret-old" {
+            node.status.features.insert("tenant_key_retire".to_string());
+        }
+        let registered = store.register_node(node).await.expect("register");
         let mut report = census(&registered);
         match node_id {
             "ret-never" => continue,
@@ -480,7 +482,11 @@ async fn the_retirement_check_names_each_reason(store: &MetadataStore) {
     }
     // A census behind for this tenant counts at that tenant's own seq.
     let behind = store
-        .register_node(on_disk("ret-behind", 7420, '2'))
+        .register_node({
+            let mut node = on_disk("ret-behind", 7420, '2');
+            node.status.features.insert("tenant_key_retire".to_string());
+            node
+        })
         .await
         .expect("register");
     store
@@ -522,6 +528,7 @@ async fn the_retirement_check_names_each_reason(store: &MetadataStore) {
         ("ret-unsure", vec![RetireBlockReason::Unsure]),
         ("ret-clean", vec![]),
         ("ret-dead", vec![]),
+        ("ret-old", vec![RetireBlockReason::OldBuild]),
     ] {
         assert_eq!(reasons(&check, Some(node_id)), expected, "{node_id}");
     }
