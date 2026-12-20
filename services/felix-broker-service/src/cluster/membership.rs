@@ -90,6 +90,11 @@ struct RegistrationRequest<'a> {
     /// when unset, so the body is the one a broker sent before storage ids.
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_id: Option<String>,
+    /// The id the directory ran under before its last rotation, so a
+    /// control plane at metadata level 66 refuses a disk declared dead under
+    /// it. Omitted when the directory has not rotated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_storage_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,6 +493,18 @@ pub async fn register(
     credential: &crate::cluster::credential::NodeCredential,
     storage_id: Option<StorageId>,
 ) -> std::result::Result<Registration, MembershipError> {
+    register_replacing(link, config, credential, storage_id, None).await
+}
+
+/// [`register`], naming `replaced`, the storage id the directory rotated
+/// from.
+pub(crate) async fn register_replacing(
+    link: &impl ControlPlaneLink,
+    config: &MembershipConfig,
+    credential: &crate::cluster::credential::NodeCredential,
+    storage_id: Option<StorageId>,
+    replaced: Option<StorageId>,
+) -> std::result::Result<Registration, MembershipError> {
     let response = link
         .register(
             &credential.bearer(),
@@ -509,6 +526,7 @@ pub async fn register(
                     .collect(),
                 features: &config.features,
                 storage_id: storage_id.map(|id| id.to_hex()),
+                replaced_storage_id: replaced.map(|id| id.to_hex()),
             },
         )
         .await
@@ -1105,7 +1123,10 @@ pub(crate) fn spawn_with(
             loop {
                 let mut attempt = 0u64;
                 let mut registration = loop {
-                    match register(&link, &config, &credential, storage_id).await {
+                    let replaced = rotated_from(record_in.as_deref(), storage_id);
+                    match register_replacing(&link, &config, &credential, storage_id, replaced)
+                        .await
+                    {
                         Ok(registration) => break registration,
                         Err(MembershipError::Rejected(message)) => {
                             mm::record_registration(mm::KIND_REJECTED);
@@ -1227,6 +1248,24 @@ pub(crate) fn spawn_with(
         consecutive_failures,
         lease,
         fleet,
+    }
+}
+
+/// The id the directory under `root` ran under before the rotation that gave
+/// it `storage_id`, from the rotation record. `None` when it has none or the
+/// record names another rotation; a record that cannot be read is logged and
+/// skipped, since the registration only loses a check it would add.
+fn rotated_from(
+    root: Option<&std::path::Path>,
+    storage_id: Option<StorageId>,
+) -> Option<StorageId> {
+    let (root, id) = (root?, storage_id?);
+    match felix_storage::run_state::last_rotation(root) {
+        Ok(rotation) => rotation.filter(|r| r.to == id).map(|r| r.from),
+        Err(err) => {
+            tracing::warn!(error = %err, "read the rotation record for registration");
+            None
+        }
     }
 }
 

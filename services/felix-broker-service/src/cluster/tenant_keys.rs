@@ -68,6 +68,10 @@
 //! cluster member waits for its fleet to finalize `encrypted_storage`, since
 //! a build that predates it takes a sealed segment for damage. A keyring
 //! already on disk opens either way.
+//!
+//! The last census goes to the control plane ([`census_report`]).
+pub(crate) mod census_report;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

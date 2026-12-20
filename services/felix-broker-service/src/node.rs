@@ -243,6 +243,9 @@ where
     // be the cluster's.
     let cluster_engine = config.membership.is_some().then_some(shard_engine);
     let durable_root = durable_config.as_ref().map(|durable| durable.root.clone());
+    let offloads = durable_config
+        .as_ref()
+        .is_some_and(|durable| durable.offload_dir.is_some());
     let durable_storage_configured = durable_root.is_some();
     let gate_readiness_on_sync = durable_storage_configured && config.controlplane_url.is_some();
     let readiness = if gate_readiness_on_sync {
@@ -839,6 +842,15 @@ where
     let view_file = durable_storage.as_ref().map(|storage| {
         crate::cluster::controlplane_view::ViewFile::new(storage.root().to_path_buf())
     });
+    report_tenant_key_censuses(
+        &config,
+        tenant_keys.as_ref(),
+        &credential,
+        &root_sequence,
+        storage_id,
+        offloads,
+        &sync_shutdown,
+    )?;
     let membership = membership::spawn(
         &config,
         heartbeat_link,
@@ -990,6 +1002,42 @@ fn offer_client_certs(config: &mut crate::config::BrokerConfig) {
     if let Some(peer) = config.peer_transport.as_mut() {
         peer.client_certs = config.client_tls.bind_subject;
     }
+}
+
+/// Send each tenant key census to the control plane, for a cluster member
+/// that encrypts. Its registration comes from `registration`, filled by
+/// membership.
+fn report_tenant_key_censuses(
+    config: &crate::config::BrokerConfig,
+    keys: Option<&Arc<crate::cluster::tenant_keys::TenantKeyStore>>,
+    credential: &Option<crate::cluster::credential::NodeCredential>,
+    registration: &crate::cluster::membership::RootSequenceSlot,
+    storage_id: felix_storage::StorageId,
+    offloads: bool,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    use crate::cluster::tenant_keys::census_report;
+    let (Some(keys), Some(membership), Some(base_url)) =
+        (keys, &config.membership, &config.controlplane_url)
+    else {
+        return Ok(());
+    };
+    let registration = registration.clone();
+    let reporter = census_report::Reporter {
+        client: crate::cluster::controlplane_client::build()?,
+        base_url: base_url.clone(),
+        credential: credential.clone(),
+        node_id: membership.node_id.clone(),
+        registration: Box::new(move || registration.registration()),
+        storage_id: Some(storage_id.to_hex()),
+        offloads,
+    };
+    tokio::spawn(census_report::report_censuses(
+        Arc::clone(keys),
+        reporter,
+        shutdown.clone(),
+    ));
+    Ok(())
 }
 
 /// Use only hybrid post-quantum key exchange on peer links when this broker
