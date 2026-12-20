@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797775776632,
+  "lastUpdate": 1797781086210,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112200,6 +112200,72 @@ window.BENCHMARK_DATA = {
             "range": "609.81",
             "unit": "us",
             "extra": "trials: 5\nmedian: 486.00\nmean: 722.60\nstdev: 609.81\ncv: 84.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1b446db6a43eac4f43fa5a57e50c964b5cb11f38",
+          "message": "storage, broker: keyrings only under answered keys; census counts offloaded segments (#3953) (#3989)\n\n* storage, broker: keyrings only under keys from an answer; census counts offloaded segments (#3953)\n\nA broker makes or rewraps a tenant's keyring only once a control-plane\nanswer has applied for that tenant in this process. The tenant_keys copy\nread at start may come from a restored backup and name a retired version\nas current, so open_new refuses with KeyringError::Unanswered (retried as\nunavailable) and the rewrap paths leave the tenant alone. Existing\nkeyrings still open.\n\nThe census reads each shard's offload manifest from disk and reports,\nper version, the shards with offloaded segments, plus the tenants whose\nentries name no version. An upload names itself to the census from before\nit reads the keyring's version until its entry lands, so an entry recorded\nafter the walk passed its shard is counted.\n\n* keys: offline reencrypt takes the copy as no answer; unlisted tenants asked at a pace; review fixes (#3953)\n\noffline_keys applies the copy without marking its tenants answered, so the\nreencrypt tool rotates data keys but never moves a keyring to the copy's\ncurrent version. A tenant the control plane no longer lists stays\nunanswered and gets no new keyring; its per-tenant 404 now backs off so\nrefused opens do not each cost a fetch. An upload is moved into the\nblocking record so a cancelled pass cannot end it early, and only a landed\nentry of a keyed shard is recorded as a change. Answered tenants are marked\nafter their keys are held.\n\n* keys: the reencrypt test checks the copy is no answer",
+          "timestamp": "2026-12-20T07:32:43-08:00",
+          "tree_id": "02de9b5c9e939144d59926cdba3903c523d41b81",
+          "url": "https://github.com/GetFelix/felix/commit/1b446db6a43eac4f43fa5a57e50c964b5cb11f38"
+        },
+        "date": 1797781058504,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 59,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 59.00\nmean: 59.40\nstdev: 0.89\ncv: 1.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 84,
+            "range": "3.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 84.00\nmean: 85.00\nstdev: 3.32\ncv: 3.90%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 109,
+            "range": "63.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 109.00\nmean: 136.20\nstdev: 63.64\ncv: 46.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 75,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 75.00\nmean: 75.80\nstdev: 1.30\ncv: 1.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 156,
+            "range": "9.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 156.00\nmean: 158.80\nstdev: 9.34\ncv: 5.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 231,
+            "range": "124.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 231.00\nmean: 273.40\nstdev: 124.45\ncv: 45.52%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
