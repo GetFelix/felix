@@ -19,6 +19,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::encryption::census::Change;
 use crate::raft_log::FrameStore;
 use crate::segment::frame::parse_frame_segment_file_name;
 
@@ -75,6 +76,10 @@ pub(crate) fn copy_frame_log(
     let names = log_files(source)?;
     crate::fs::create_dir_all(&building)?;
     for name in &names {
+        // A keyring copied here may be wrapped to a version its source has
+        // since been rewrapped off, after a census walk passed this
+        // directory: recorded so the census reads it again.
+        let _change = (name == crate::encryption::KEYRING_FILE).then(|| Change::begin([&building]));
         let bytes = crate::fs::read(source.join(name))?;
         let mut file = crate::fs::File::create(building.join(name))?;
         io::Write::write_all(&mut file, &bytes)?;
@@ -85,7 +90,7 @@ pub(crate) fn copy_frame_log(
     // The files' entries, or the rename could publish an empty directory.
     crate::io::sync_dir(&building)?;
     step()?;
-    crate::fs::rename(&building, dest)?;
+    crate::encryption::census::rename_dir(&building, dest)?;
     step()?;
     crate::io::sync_dir(parent)
 }

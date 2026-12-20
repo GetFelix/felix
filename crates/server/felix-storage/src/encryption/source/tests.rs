@@ -349,3 +349,51 @@ fn a_shard_that_opens_but_cannot_be_rewrapped_is_reported() {
     assert_eq!(keys.wrapped_to(), Some(old.public_key().id()));
     assert_eq!(*held.rewraps_failed.lock(), ["t1"]);
 }
+
+/// A source pinned while its tenant encrypted keeps only that: a keyring it
+/// makes after a rotation is wrapped to the key current at its store.
+#[test]
+fn a_pinned_source_wraps_a_new_keyring_to_the_live_current_key() {
+    let held = Arc::new(Held::default());
+    held.rotate("t1");
+    let root = tempdir().unwrap();
+    let source = source(&held);
+    let pinned = source.pinned("t1");
+    let current = held.rotate("t1");
+
+    let made = pinned.open(&root.path().join("a"), "t1").unwrap().unwrap();
+    assert_eq!(made.wrapped_to(), Some(current.public_key().id()));
+    let stored = Keyring::load(&root.path().join("a")).unwrap().unwrap();
+    assert_eq!(stored.tenant_key(), current.public_key().id());
+}
+
+/// A pin that says the tenant encrypts, while the live status gives no key,
+/// refuses the open and writes nothing: never a keyring under a stale key,
+/// never plaintext.
+#[test]
+fn a_pinned_source_whose_tenant_no_longer_gives_a_key_is_refused() {
+    let held = Arc::new(Held::default());
+    held.rotate("t1");
+    let root = tempdir().unwrap();
+    let source = source(&held);
+    let pinned = source.pinned("t1");
+    assert!(pinned.encrypts("t1"));
+    let dir = root.path().join("a");
+
+    held.unknown.lock().insert("t1".into());
+    let refused = pinned.open(&dir, "t1").unwrap_err();
+    assert!(
+        matches!(refused, KeyringError::UnknownTenantKey(_)),
+        "{refused}"
+    );
+    held.unknown.lock().clear();
+    held.stop_encrypting("t1");
+    let refused = pinned.open(&dir, "t1").unwrap_err();
+    assert!(
+        matches!(refused, KeyringError::UnknownTenantKey(_)),
+        "{refused}"
+    );
+    assert!(Keyring::load(&dir).unwrap().is_none());
+    // The pin still decides the marker: the tenant encrypts.
+    assert!(pinned.encrypts("t1"));
+}

@@ -491,7 +491,18 @@ impl Keyring {
     }
 
     /// Replace the keyring in `dir`. A crash leaves the old one or this one.
+    /// Recorded as a keyring change for the census, since the file may now
+    /// be wrapped to another tenant key.
     pub fn store(&self, dir: &Path) -> Result<(), KeyringError> {
+        let _change = super::census::Change::begin([dir]);
+        crate::state_file::store(dir, KEYRING_FILE, &[&self.encode()])?;
+        Ok(())
+    }
+
+    /// [`Self::store`] over a keyring wrapped to the same tenant key, as a
+    /// data key rotation or prune leaves it: not a change a census needs to
+    /// see.
+    pub(crate) fn store_same_wrap(&self, dir: &Path) -> Result<(), KeyringError> {
         crate::state_file::store(dir, KEYRING_FILE, &[&self.encode()])?;
         Ok(())
     }
