@@ -69,12 +69,21 @@ async fn unrecorded_store(dir: &std::path::Path) -> Arc<MetadataStore> {
 /// of the same contract, not a new contract.
 #[tokio::test]
 async fn satisfies_the_node_store_contract() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = single_node_store(dir.path()).await;
-    crate::store::contract::nodes::run_node_contract(store.clone()).await;
-    crate::store::contract::nodes::run_node_concurrency_contract(store.clone()).await;
-    crate::store::contract::nodes::run_fleet_contract(store.clone()).await;
-    crate::store::contract::root_sequences::run_root_sequence_contract(store).await;
+    // A store per case: see `run_node_contract`. The directories live as
+    // long as the test.
+    let dirs = std::sync::Mutex::new(Vec::new());
+    let fresh = || async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = single_node_store(dir.path()).await;
+        // Begin judging heartbeats, as a leader that has run a while has.
+        store.expire_stale_nodes(0).await.expect("judge");
+        dirs.lock().expect("dirs").push(dir);
+        store
+    };
+    crate::store::contract::nodes::run_node_contract(fresh).await;
+    crate::store::contract::nodes::run_node_concurrency_contract(fresh).await;
+    crate::store::contract::nodes::run_fleet_contract(fresh).await;
+    crate::store::contract::root_sequences::run_root_sequence_contract(fresh().await).await;
 }
 
 /// On a store of its own: the fleet contract leaves a feature enabled that
@@ -165,6 +174,20 @@ async fn satisfies_the_encryption_key_contract() {
     crate::store::contract::encryption_keys::run_encryption_key_contract(&store).await;
 }
 
+#[tokio::test]
+async fn satisfies_the_key_census_contract() {
+    use crate::store::contract::key_census;
+    for run in 0..3 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = single_node_store(dir.path()).await;
+        match run {
+            0 => key_census::run_key_census_contract(&store).await,
+            1 => key_census::run_key_retirement_contract(&store).await,
+            _ => key_census::run_key_import_contract(&store).await,
+        }
+    }
+}
+
 /// A member below level 64 would drop the command, and its copy of the
 /// store would have no keys for a tenant every other member encrypts.
 #[tokio::test]
@@ -184,6 +207,7 @@ async fn an_encryption_key_waits_for_every_member() {
         .add_tenant_encryption_key(
             "enc",
             crate::model::TenantEncryptionKey {
+                superseded_seq: 0,
                 kid: "k".to_string(),
                 sealed: "s".to_string(),
                 created_at_secs: 1,
@@ -214,6 +238,7 @@ async fn a_reseal_waits_for_every_member() {
         .add_tenant_encryption_key(
             "enc",
             crate::model::TenantEncryptionKey {
+                superseded_seq: 0,
                 kid: "k".to_string(),
                 sealed: "s".to_string(),
                 created_at_secs: 1,
@@ -231,6 +256,100 @@ async fn a_reseal_waits_for_every_member() {
         "{refused:?}"
     );
     assert_eq!(applied(), before, "the refused reseal reached the log");
+}
+
+/// Below level 66 a group keeps the older rules for every write the key
+/// census changes, since a member at 65 would apply them the old way: no
+/// counter, no census, a node with no storage id is not declared, a delete
+/// needs no declaration, and only the registering node id is checked.
+#[tokio::test]
+async fn the_key_census_waits_for_every_member() {
+    use crate::store::contract::nodes::node;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _version) = store_with_member_at(dir.path(), 65).await;
+    let applied = || store.member().handle.status().last_applied_index;
+    let before = applied();
+    let refused = store.start_tenant_key_counter().await;
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 66")),
+        "{refused:?}"
+    );
+    assert_eq!(applied(), before, "the refused start reached the log");
+
+    store
+        .create_tenant(crate::model::Tenant {
+            tenant_id: "enc".to_string(),
+            display_name: "Enc".to_string(),
+        })
+        .await
+        .expect("tenant");
+    for kid in ["k1", "k2"] {
+        store
+            .add_tenant_encryption_key(
+                "enc",
+                crate::model::TenantEncryptionKey {
+                    superseded_seq: 0,
+                    kid: kid.to_string(),
+                    sealed: "s".to_string(),
+                    created_at_secs: 1,
+                },
+            )
+            .await
+            .expect("add");
+    }
+    let keys = store.get_tenant_encryption_keys("enc").await.expect("keys");
+    assert!(keys.keys.iter().all(|key| key.superseded_seq == 0));
+    assert_eq!(store.tenant_keys_seq().await.expect("seq"), 0);
+
+    let mut on_disk = node("old-a", 7801);
+    on_disk.status.storage_id = Some("a".repeat(32));
+    let registered = store.register_node(on_disk).await.expect("register");
+    let census = crate::model::TenantKeyCensus {
+        incarnation: registered.status.incarnation,
+        registered_at_millis: registered.status.registered_at_millis,
+        storage_id: registered.status.storage_id.clone(),
+        keys_seq: 0,
+        complete: true,
+        older: Vec::new(),
+        unsure_tenants: Vec::new(),
+        behind: Vec::new(),
+    };
+    let before = applied();
+    let refused = store.record_tenant_key_census("old-a", census).await;
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 66")),
+        "{refused:?}"
+    );
+    assert_eq!(applied(), before, "the refused census reached the log");
+
+    store
+        .set_node_lifecycle("old-a", crate::model::NodeLifecycle::Down)
+        .await
+        .expect("down");
+    store.declare_node_dead("old-a").await.expect("declare");
+    let mut moved = node("old-b", 7802);
+    moved.status.storage_id = Some("a".repeat(32));
+    store
+        .register_node(moved)
+        .await
+        .expect("a dead disk under another node id, as level 65 allows");
+
+    store
+        .register_node(node("old-c", 7803))
+        .await
+        .expect("register");
+    store
+        .set_node_lifecycle("old-c", crate::model::NodeLifecycle::Down)
+        .await
+        .expect("down");
+    assert!(matches!(
+        store.declare_node_dead("old-c").await,
+        Err(StoreError::Conflict(_))
+    ));
+    store
+        .delete_node("old-c")
+        .await
+        .expect("a delete with no declaration, as level 65 allows");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1471,6 +1590,7 @@ async fn an_import_is_refused_below_the_placed_level_and_marked_at_it() {
         .await
         .expect("stream after the export");
     let import = |mark_unplaced| MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(exported.clone()),
         overwrite: true,
         mark_unplaced,
@@ -1567,6 +1687,7 @@ async fn an_import_carrying_an_identity_waits_for_the_identity_level() {
     let mut state = exported.clone();
     state.cluster_identity = Some(other.clone());
     let import = MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(state),
         overwrite: true,
         mark_unplaced: true,
@@ -2557,9 +2678,9 @@ async fn an_older_member_joins_a_group_with_nothing_finalized() {
 /// Once `stream_incarnations` is finalized, a member below level 10 would
 /// refuse the incarnated entries the others apply, so it is refused before
 /// the membership changes: at a lower level, without a reported level, and
-/// without an answer. One at the group's level joins. The finalize, proposed
-/// in a group at this build, also carries the level 50 counter flag, so the
-/// group is at 50.
+/// without an answer. One at the group's level joins. The registration that
+/// reports the feature carries the level 66 dead-disk flag, so the group is
+/// at 66.
 #[tokio::test]
 async fn a_member_below_a_finalized_level_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2580,11 +2701,11 @@ async fn a_member_below_a_finalized_level_is_refused() {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(8));
     let addr = stub_member(Arc::clone(&version)).await;
     for (level, expected) in [
-        (8, "supports metadata version 8, but the group is at 50"),
-        (0, "supports metadata version 0, but the group is at 50"),
+        (8, "supports metadata version 8, but the group is at 66"),
+        (0, "supports metadata version 0, but the group is at 66"),
         (
             SILENT,
-            "did not report its metadata version, and the group is at 50",
+            "did not report its metadata version, and the group is at 66",
         ),
     ] {
         version.store(level, std::sync::atomic::Ordering::SeqCst);
@@ -3547,6 +3668,7 @@ async fn an_internal_registration_waits_for_level_44() {
     let mut state = store.member().machine.store().export_state().await;
     state.nodes.push(("core-a".to_string(), internal.clone()));
     let import = MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(state),
         overwrite: true,
         mark_unplaced: true,
@@ -3607,6 +3729,7 @@ async fn a_diskless_registration_waits_for_level_54() {
     let mut state = store.member().machine.store().export_state().await;
     state.nodes.push(("bare-a".to_string(), diskless.clone()));
     let import = MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(state),
         overwrite: true,
         mark_unplaced: true,
@@ -4167,6 +4290,7 @@ async fn a_dead_declaration_waits_for_level_42_and_travels_in_snapshots() {
         "proposed below level 42: {refused:?}"
     );
     let raw = crate::store::raft::command::encode_command(&MetaCommand::DeclareNodeDead {
+        unstored: false,
         node_id: "gone".to_string(),
     });
     let answer = store.member().handle.write(raw).await.expect("answered");
@@ -4642,6 +4766,9 @@ async fn a_group_and_a_standalone_store_apply_the_same_writes_alike() {
         changes_limit: 100,
         change_retention_max_rows: Some(1_000),
     });
+    // What the leader's start loop does; a standalone store starts its
+    // counter when made.
+    group.start_tenant_key_counter().await.expect("start");
     let from_group = run_write_sequence(group.as_ref()).await;
     let from_alone = run_write_sequence(&alone).await;
     assert_eq!(from_group, from_alone);

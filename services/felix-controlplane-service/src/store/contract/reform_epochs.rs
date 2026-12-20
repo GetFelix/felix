@@ -62,7 +62,7 @@ pub(crate) fn start(
 /// third epoch from the same base.
 async fn a_reform_starts_the_next_epoch_once(store: &MetadataStore) {
     let shard = held_set(store).await;
-    store.delete_node("broker-z").await.expect("deregister");
+    super::nodes::forget(store, "broker-z").await;
     let before = store
         .shard_assignment_changes(0)
         .await

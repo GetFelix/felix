@@ -326,8 +326,10 @@ fn script() -> Vec<MetaCommand> {
     });
     for (tenant_id, kid) in [("t-b", "ek-1"), ("t-c", "ek-1"), ("t-b", "ek-2")] {
         commands.push(MetaCommand::AddTenantEncryptionKey {
+            count: false,
             tenant_id: tenant_id.to_string(),
             key: crate::model::TenantEncryptionKey {
+                superseded_seq: 0,
                 kid: kid.to_string(),
                 sealed: format!("sealed-{tenant_id}-{kid}"),
                 created_at_secs: 1_700_000_000,

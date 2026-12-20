@@ -13,10 +13,22 @@ pub(crate) enum FleetRule {
     Ignore,
 }
 
+/// How a registration is held to the declared-dead data directories.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DeadRule<'a> {
+    /// Refuse a storage id declared dead under any node id, and
+    /// `replaced` if it was (level 66). Unset, only the node's own
+    /// declarations count, as before.
+    pub(crate) by_storage: bool,
+    /// The storage id the broker rotated from before registering.
+    pub(crate) replaced: Option<&'a str>,
+}
+
 pub(super) async fn register_node(
     store: &InMemoryStore,
     mut node: Node,
     rule: FleetRule,
+    dead: DeadRule<'_>,
 ) -> StoreResult<Node> {
     node.validate().map_err(invalid_node)?;
     let mut state = store.nodes.write().await;
@@ -28,7 +40,7 @@ pub(super) async fn register_node(
         FleetRule::Ignore => node.status.features.clear(),
     }
 
-    if let Some(refused) = dead_registration(&state.dead, &node) {
+    if let Some(refused) = dead_registration(&state.dead, &node, dead) {
         return Err(refused);
     }
 
@@ -81,6 +93,9 @@ pub(super) async fn register_node(
     };
 
     state.records.insert(stored.node_id.clone(), stored.clone());
+    // A new process may run on a data directory restored from a backup, so
+    // what the last one counted says nothing about it.
+    state.censuses.remove(&stored.node_id);
     state.record(
         NodeChangeOp::Registered,
         &stored.node_id,
@@ -149,10 +164,37 @@ pub(super) async fn patch_node(
 /// Refuses a registration under a storage id declared dead, or under no
 /// storage id once any of the node's directories was: the second cannot be
 /// told apart from the dead copy coming back.
+///
+/// With `rule.by_storage` a storage id declared dead is refused under any
+/// node id, and so is a registration that rotated from one, so a dead disk
+/// cannot come back under another `FELIX_NODE_ID` or a fresh storage id. A
+/// declaration of a node with no storage id names none, and matches only
+/// its own node id.
 fn dead_registration(
     dead: &std::collections::BTreeSet<DeclaredDead>,
     node: &Node,
+    rule: DeadRule<'_>,
 ) -> Option<StoreError> {
+    if rule.by_storage {
+        let dead_storage = |storage_id: &str| {
+            dead.iter()
+                .find(|dead| !dead.storage_id.is_empty() && dead.storage_id == storage_id)
+        };
+        if let Some(declared) = node.status.storage_id.as_deref().and_then(dead_storage) {
+            return Some(StoreError::Conflict(format!(
+                "storage id {} was declared dead as node {}; it registers again only with a \
+                 new data directory",
+                declared.storage_id, declared.node_id
+            )));
+        }
+        if let Some(declared) = rule.replaced.and_then(dead_storage) {
+            return Some(StoreError::Conflict(format!(
+                "node {} rotated its storage id from {}, which was declared dead as node {}; \
+                 it registers again only with a new data directory",
+                node.node_id, declared.storage_id, declared.node_id
+            )));
+        }
+    }
     let mut declared = dead.iter().filter(|dead| dead.node_id == node.node_id);
     let refused = match &node.status.storage_id {
         Some(storage_id) => declared.any(|dead| &dead.storage_id == storage_id),
@@ -176,10 +218,13 @@ fn dead_registration(
 ///
 /// Only a node that is not serving (down or left) can be declared dead:
 /// a live one could still vote and commit beside a group the re-form
-/// starts without it.
+/// starts without it. A node that reported no storage id is refused, or
+/// with `unstored` (level 66) declared by its node id alone, so it stops
+/// holding a tenant key retire back and can be deleted.
 pub(super) async fn declare_node_dead(
     store: &InMemoryStore,
     node_id: &str,
+    unstored: bool,
 ) -> StoreResult<DeclaredDead> {
     let mut state = store.nodes.write().await;
     let node = state
@@ -195,10 +240,16 @@ pub(super) async fn declare_node_dead(
             node.status.lifecycle
         )));
     }
-    let Some(storage_id) = node.status.storage_id.clone() else {
-        return Err(StoreError::Conflict(format!(
-            "node {node_id} reported no storage id, so its data directory cannot be named"
-        )));
+    let storage_id = match node.status.storage_id.clone() {
+        Some(storage_id) => storage_id,
+        // A registration under this node id with no storage id is refused
+        // once any declaration names it, so none is needed.
+        None if unstored => String::new(),
+        None => {
+            return Err(StoreError::Conflict(format!(
+                "node {node_id} reported no storage id, so its data directory cannot be named"
+            )));
+        }
     };
     let declared = DeclaredDead {
         node_id: node_id.to_owned(),
@@ -211,13 +262,27 @@ pub(super) async fn declare_node_dead(
     Ok(declared)
 }
 
-pub(super) async fn delete_node(store: &InMemoryStore, node_id: &str) -> StoreResult<()> {
+pub(super) async fn delete_node(
+    store: &InMemoryStore,
+    node_id: &str,
+    needs_dead: bool,
+) -> StoreResult<()> {
     // Nodes before shards, the order an assignment write takes them in, and
     // held across the check: released in between, a write could validate
     // this node and land an assignment to it after the count.
     let mut state = store.nodes.write().await;
-    if !state.records.contains_key(node_id) {
+    let Some(node) = state.records.get(node_id) else {
         return Err(StoreError::NotFound("node".into()));
+    };
+    // The record is what holds a tenant key retire back for its disk, and
+    // a census only says what was there when it was taken. A declaration
+    // refuses the disk for good, so only then may the record go.
+    if needs_dead && !state.is_declared_dead(node) {
+        return Err(StoreError::Conflict(format!(
+            "node {node_id} is not declared dead; its disk could come back holding keyrings \
+             a tenant key retire would need. Declare it dead first \
+             (POST /v1/nodes/{node_id}/declare-dead)"
+        )));
     }
 
     // Refused rather than cascaded: deleting the assignment would erase the
@@ -253,6 +318,7 @@ pub(super) async fn delete_node(store: &InMemoryStore, node_id: &str) -> StoreRe
     if state.records.remove(node_id).is_none() {
         return Err(StoreError::NotFound("node".into()));
     }
+    state.censuses.remove(node_id);
     // A re-registration starts at incarnation 0 again, so a kept
     // acknowledgement would match the new process and count a wiped broker
     // at its predecessor's value. Under the node lock, as a record is.

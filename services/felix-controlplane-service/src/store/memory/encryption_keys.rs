@@ -37,10 +37,16 @@ pub(crate) const MAX_KEYS_PER_TENANT: usize = 16;
 /// Add `key` and make it current. The tenant must exist, so a key added
 /// as the tenant is deleted cannot outlive it; the tenants lock is taken
 /// first, as a delete takes it.
+///
+/// With `count` (level 66) the key counter goes up, starting from 1 if it
+/// had not started, and the version `key` replaces records the new value as
+/// its `superseded_seq`: a census taken against keys at or above it was
+/// taken by a broker that no longer makes keyrings wrapped to that version.
 pub(super) async fn add(
     store: &InMemoryStore,
     tenant_id: &str,
-    key: TenantEncryptionKey,
+    mut key: TenantEncryptionKey,
+    count: bool,
 ) -> StoreResult<TenantEncryptionKeys> {
     let tenants = store.tenants.read().await;
     if !tenants.contains_key(tenant_id) {
@@ -55,6 +61,15 @@ pub(super) async fn add(
         return Err(StoreError::Conflict(format!(
             "tenant already holds the maximum of {MAX_KEYS_PER_TENANT} encryption keys"
         )));
+    }
+    key.superseded_seq = 0;
+    if count {
+        let mut counter = store.tenant_key_counter.write().await;
+        counter.seq = counter.seq.max(1) + 1;
+        let replaced = keys.current.clone();
+        if let Some(version) = keys.keys.iter_mut().find(|held| held.kid == replaced) {
+            version.superseded_seq = counter.seq;
+        }
     }
     keys.current = key.kid.clone();
     keys.keys.push(key);

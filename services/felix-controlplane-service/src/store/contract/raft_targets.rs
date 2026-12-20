@@ -76,7 +76,9 @@ pub(crate) async fn held_set(store: &MetadataStore) -> ShardAssignment {
     let shard = active(store, 0).await;
     let at = Some(shard.incarnation);
     store
-        .register_node(super::nodes::node("broker-z", 7598))
+        .register_node(super::nodes::on_new_disk(super::nodes::node(
+            "broker-z", 7598,
+        )))
         .await
         .expect("register");
     let current = store.placement_incarnation().await.expect("incarnation");
@@ -120,7 +122,7 @@ async fn a_shard_started_on_raft_keeps_its_floor(store: &MetadataStore) {
         .expect("kept");
     assert_eq!((floor.index, floor.next_offset), (10, Some(12)));
     clear(store).await;
-    store.delete_node("broker-z").await.expect("deregister");
+    super::nodes::forget(store, "broker-z").await;
 }
 
 /// A broker cut off from the control plane keeps forming the first target
@@ -282,7 +284,7 @@ async fn a_set_holds_until_its_group_forms(store: &MetadataStore) {
         .await
         .expect("the group reported broker-z, so the step goes ahead");
     clear(store).await;
-    store.delete_node("broker-z").await.expect("deregister");
+    super::nodes::forget(store, "broker-z").await;
 }
 
 async fn a_shard_started_on_raft_gets_its_target(store: &MetadataStore) {
@@ -355,7 +357,7 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &Metada
     // set now, so it reports nothing, and the new members settle a target.
     for (node, port) in [("broker-z", 7598), ("broker-w", 7599)] {
         store
-            .register_node(super::nodes::node(node, port))
+            .register_node(super::nodes::on_new_disk(super::nodes::node(node, port)))
             .await
             .expect("register");
     }
@@ -395,7 +397,7 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &Metada
     );
     clear(store).await;
     for node in ["broker-z", "broker-w"] {
-        store.delete_node(node).await.expect("deregister");
+        super::nodes::forget(store, node).await;
     }
     next_stream();
     seed(store).await;
@@ -587,7 +589,9 @@ async fn a_report_from_an_earlier_process_is_refused(store: &MetadataStore) {
     let shard = switched(store).await;
     let before = store.get_node("broker-y").await.expect("node").status;
     store
-        .register_node(super::nodes::node("broker-y", 7501))
+        .register_node(super::nodes::on_new_disk(super::nodes::node(
+            "broker-y", 7501,
+        )))
         .await
         .expect("register again");
     let after = store.get_node("broker-y").await.expect("node").status;
@@ -628,8 +632,8 @@ async fn a_report_from_an_earlier_process_is_refused(store: &MetadataStore) {
 async fn a_report_from_before_a_delete_is_refused(store: &MetadataStore) {
     let register_fresh = |at: u64| async move {
         clear(store).await;
-        store.delete_node("broker-y").await.expect("delete");
-        let mut node = super::nodes::node("broker-y", 7501);
+        super::nodes::forget(store, "broker-y").await;
+        let mut node = super::nodes::on_new_disk(super::nodes::node("broker-y", 7501));
         node.status.registered_at_millis = at;
         store.register_node(node).await.expect("register");
         store.get_node("broker-y").await.expect("node").status
@@ -711,7 +715,9 @@ async fn the_target_waits_for_every_registered_broker(store: &MetadataStore) {
 
     // A registered broker that is not serving, and never acknowledges.
     store
-        .register_node(super::nodes::node("broker-z", 7599))
+        .register_node(super::nodes::on_new_disk(super::nodes::node(
+            "broker-z", 7599,
+        )))
         .await
         .expect("register");
     store
@@ -726,7 +732,7 @@ async fn the_target_waits_for_every_registered_broker(store: &MetadataStore) {
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
     assert!(!store.placement_acked_by_all().await.expect("gate"));
 
-    store.delete_node("broker-z").await.expect("deregister");
+    super::nodes::forget(store, "broker-z").await;
     assert!(store.placement_acked_by_all().await.expect("gate"));
     assert!(report(store, &shard, "broker-y", 32).await);
     assert_eq!(counter(&read(store, &shard.key).await), Some(1));

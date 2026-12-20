@@ -296,6 +296,8 @@ async fn the_join_floor_follows_apply_and_restore() {
     broker.status.features.insert(jump_hash.clone());
     original
         .apply(&encode_command(&MetaCommand::RegisterNodeInFleet {
+            dead_by_storage: false,
+            replaced_storage_id: None,
             node: broker,
         }))
         .await;
@@ -346,7 +348,11 @@ async fn storage_identities_apply_identically() {
         MetaCommand::RegisterNode {
             node: node("broker-0", 7_000),
         },
-        MetaCommand::RegisterNodeInFleet { node: registered },
+        MetaCommand::RegisterNodeInFleet {
+            dead_by_storage: false,
+            replaced_storage_id: None,
+            node: registered,
+        },
         MetaCommand::PutShardAssignmentIf {
             seq_generation: false,
             assignment: shard_assignment("t-a", "ns-1", "orders", "broker-0"),
@@ -413,7 +419,12 @@ async fn cache_entries_from_level_13_store_what_level_13_stores() {
         felix_common::fleet::CACHE_INCARNATIONS.name().to_string(),
     ]
     .into();
-    apply(MetaCommand::RegisterNodeInFleet { node: broker }).await;
+    apply(MetaCommand::RegisterNodeInFleet {
+        dead_by_storage: false,
+        replaced_storage_id: None,
+        node: broker,
+    })
+    .await;
     for feature in [
         felix_common::fleet::STREAM_INCARNATIONS,
         felix_common::fleet::CACHE_INCARNATIONS,
@@ -584,7 +595,12 @@ async fn a_flagged_stream_create_decides_from_its_proposal() {
     let feature = felix_common::fleet::STREAM_INCARNATIONS.name().to_string();
     let mut broker = node("broker-a", 7001);
     broker.status.features.insert(feature.clone());
-    apply(MetaCommand::RegisterNodeInFleet { node: broker }).await;
+    apply(MetaCommand::RegisterNodeInFleet {
+        dead_by_storage: false,
+        replaced_storage_id: None,
+        node: broker,
+    })
+    .await;
     apply(MetaCommand::FinalizeFleetFeature {
         feature,
         hold_unformed: false,
@@ -652,7 +668,12 @@ async fn stream_entries_from_a_level_8_proposer_store_what_level_8_stores() {
     }
     let mut broker = node("broker-a", 7001);
     broker.status.features = [felix_common::fleet::STREAM_INCARNATIONS.name().to_string()].into();
-    apply(MetaCommand::RegisterNodeInFleet { node: broker }).await;
+    apply(MetaCommand::RegisterNodeInFleet {
+        dead_by_storage: false,
+        replaced_storage_id: None,
+        node: broker,
+    })
+    .await;
 
     // As a level-8 proposer writes them.
     let level_8 = [
@@ -824,7 +845,11 @@ async fn floor_of_is_the_floor_apply_raises() {
     let jump_hash = felix_common::fleet::JUMP_HASH_ROUTING.name().to_string();
     let mut broker = node("broker-a", 7001);
     broker.status.features.insert(jump_hash.clone());
-    let register = MetaCommand::RegisterNodeInFleet { node: broker };
+    let register = MetaCommand::RegisterNodeInFleet {
+        dead_by_storage: false,
+        replaced_storage_id: None,
+        node: broker,
+    };
     let finalize = MetaCommand::FinalizeFleetFeature {
         feature: jump_hash,
         hold_unformed: false,
@@ -835,6 +860,7 @@ async fn floor_of_is_the_floor_apply_raises() {
     source.apply(&encode_command(&register)).await;
     source.apply(&encode_command(&finalize)).await;
     let import = MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(source.store().export_state().await),
         overwrite: true,
         mark_unplaced: false,

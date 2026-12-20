@@ -39,6 +39,7 @@ mod encryption_keys;
 #[cfg(test)]
 pub(crate) use encryption_keys::MAX_KEYS_PER_TENANT;
 mod export;
+mod key_census;
 mod namespaces;
 mod nodes;
 mod pages;
@@ -53,7 +54,7 @@ mod switch;
 pub(crate) use switch::FloorRules;
 mod tenants;
 
-pub(crate) use nodes::FleetRule;
+pub(crate) use nodes::{DeadRule, FleetRule};
 
 use felix_common::random::HashMap;
 use std::sync::Arc;
@@ -152,6 +153,9 @@ pub struct InMemoryStore {
     tenant_signing_keys: Arc<RwLock<HashMap<String, TenantSigningKeys>>>,
     /// Per-tenant encryption keys for storage at rest, sealed.
     tenant_encryption_keys: Arc<RwLock<HashMap<String, crate::model::TenantEncryptionKeys>>>,
+    /// The tenant key counter and the report floor (level 66). Taken after
+    /// the tenant keys and after the nodes, never before either.
+    tenant_key_counter: Arc<RwLock<KeyCounter>>,
     /// Per-tenant RBAC policy rules.
     rbac_policies: Arc<RwLock<HashMap<String, Vec<PolicyRule>>>>,
     /// Per-tenant RBAC group bindings.
@@ -462,8 +466,9 @@ impl InMemoryStore {
         &self,
         node: Node,
         rule: FleetRule,
+        dead: DeadRule<'_>,
     ) -> StoreResult<Node> {
-        nodes::register_node(self, node, rule).await
+        nodes::register_node(self, node, rule, dead).await
     }
 
     /// `RecordAudit`: append, on every member alike.
@@ -499,8 +504,9 @@ impl InMemoryStore {
     pub(crate) async fn apply_declare_node_dead(
         &self,
         node_id: &str,
+        unstored: bool,
     ) -> StoreResult<crate::model::DeclaredDead> {
-        nodes::declare_node_dead(self, node_id).await
+        nodes::declare_node_dead(self, node_id, unstored).await
     }
 
     /// `RecordClusterIdentity`: the first identity recorded stays, and every
@@ -566,6 +572,7 @@ impl InMemoryStore {
                 changes: ChangeLog::new(capacity),
                 fleet_enabled: Default::default(),
                 dead: Default::default(),
+                censuses: Default::default(),
             })),
             shards: Arc::new(RwLock::new(ShardState {
                 records: HashMap::default(),
@@ -583,6 +590,7 @@ impl InMemoryStore {
             idp_issuers: Arc::new(RwLock::new(HashMap::default())),
             tenant_signing_keys: Arc::new(RwLock::new(HashMap::default())),
             tenant_encryption_keys: Arc::new(RwLock::new(HashMap::default())),
+            tenant_key_counter: Default::default(),
             rbac_policies: Arc::new(RwLock::new(HashMap::default())),
             rbac_groupings: Arc::new(RwLock::new(HashMap::default())),
             auth_bootstrapped: Arc::new(RwLock::new(HashMap::default())),
@@ -661,8 +669,12 @@ impl InMemoryStore {
         nodes::patch_node(self, node_id, patch).await
     }
 
-    pub(crate) async fn apply_delete_node(&self, node_id: &str) -> StoreResult<()> {
-        nodes::delete_node(self, node_id).await
+    pub(crate) async fn apply_delete_node(
+        &self,
+        node_id: &str,
+        needs_dead: bool,
+    ) -> StoreResult<()> {
+        nodes::delete_node(self, node_id, needs_dead).await
     }
 
     pub(crate) async fn apply_expire_stale_nodes(
@@ -1034,21 +1046,7 @@ impl InMemoryStore {
     /// ([`ShardAssignment::reform_record`]). A node that registered again
     /// under a new storage id is not in it.
     pub(crate) async fn dead_nodes(&self) -> StoreResult<std::collections::BTreeSet<String>> {
-        let declared = self.declared_dead().await?;
-        let registered: std::collections::HashMap<String, Option<String>> = self
-            .list_nodes()
-            .await?
-            .into_iter()
-            .map(|node| (node.node_id, node.status.storage_id))
-            .collect();
-        Ok(declared
-            .into_iter()
-            .filter(|dead| match registered.get(&dead.node_id) {
-                None => true,
-                Some(storage_id) => storage_id.as_ref() == Some(&dead.storage_id),
-            })
-            .map(|dead| dead.node_id)
-            .collect())
+        Ok(self.nodes.read().await.dead_node_ids())
     }
 
     /// From one view of the nodes and acknowledgements, so a registration
@@ -1354,8 +1352,56 @@ impl InMemoryStore {
         &self,
         tenant_id: &str,
         key: crate::model::TenantEncryptionKey,
+        count: bool,
     ) -> StoreResult<crate::model::TenantEncryptionKeys> {
-        encryption_keys::add(self, tenant_id, key).await
+        encryption_keys::add(self, tenant_id, key, count).await
+    }
+
+    /// `StartTenantKeyCounter`: 1 if it has not started.
+    pub(crate) async fn apply_start_tenant_key_counter(&self) -> u64 {
+        key_census::start_counter(self).await
+    }
+
+    /// `RecordTenantKeyCensus`.
+    pub(crate) async fn apply_record_tenant_key_census(
+        &self,
+        node_id: &str,
+        census: crate::model::TenantKeyCensus,
+    ) -> StoreResult<()> {
+        key_census::record(self, node_id, census).await
+    }
+
+    /// The tenant key counter, 0 until it starts.
+    pub(crate) async fn tenant_keys_seq(&self) -> u64 {
+        self.tenant_key_counter.read().await.seq
+    }
+
+    /// The census held for `node_id`'s current registration, if any.
+    pub(crate) async fn tenant_key_census(
+        &self,
+        node_id: &str,
+    ) -> Option<crate::model::TenantKeyCensus> {
+        self.nodes.read().await.censuses.get(node_id).cloned()
+    }
+
+    /// Whether tenant key version `kid` could be retired now, and what
+    /// blocks it, for a group at `level`.
+    pub(crate) async fn tenant_key_retirement(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+        level: Option<u16>,
+    ) -> StoreResult<crate::model::KeyRetirement> {
+        key_census::retirement(self, tenant_id, kid, level).await
+    }
+
+    /// Start the key counter in a store with no group, which is always at
+    /// the newest level. Only at construction, before anything else holds
+    /// the lock.
+    pub(crate) fn start_key_counter_standalone(&self) {
+        if let Ok(mut counter) = self.tenant_key_counter.try_write() {
+            counter.seq = counter.seq.max(1);
+        }
     }
 
     pub(crate) async fn apply_reseal_tenant_encryption_key(
@@ -1488,6 +1534,17 @@ struct NodeState {
     /// Data directories declared dead. Never shrinks: a node delete keeps
     /// them, so the node cannot come back under the same storage id.
     dead: std::collections::BTreeSet<crate::model::DeclaredDead>,
+    /// Each node record's last accepted tenant key census. Under the node
+    /// lock, so a registration or a delete clears it in the same step.
+    censuses: std::collections::BTreeMap<String, crate::model::TenantKeyCensus>,
+}
+
+/// The tenant key counter, which every key add raises from level 66, and the
+/// lowest `seq` a census may carry, set by an import.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct KeyCounter {
+    pub(crate) seq: u64,
+    pub(crate) floor: u64,
 }
 
 impl NodeState {
@@ -1499,10 +1556,19 @@ impl NodeState {
             .filter(|dead| {
                 self.records
                     .get(&dead.node_id)
-                    .is_none_or(|node| node.status.storage_id.as_ref() == Some(&dead.storage_id))
+                    .is_none_or(|node| self.is_declared_dead(node))
             })
             .map(|dead| dead.node_id.clone())
             .collect()
+    }
+
+    /// Whether `node`'s current registration is declared dead: its node id
+    /// with its storage id, or with none for a node that reported none.
+    fn is_declared_dead(&self, node: &Node) -> bool {
+        let storage_id = node.status.storage_id.as_deref().unwrap_or_default();
+        self.dead
+            .iter()
+            .any(|dead| dead.node_id == node.node_id && dead.storage_id == storage_id)
     }
 
     fn record(&mut self, op: NodeChangeOp, node_id: &str, node: Option<Node>) {

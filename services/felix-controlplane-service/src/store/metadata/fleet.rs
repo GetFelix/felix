@@ -53,7 +53,19 @@ impl MetadataStore {
         &self,
         node: Node,
     ) -> StoreResult<(Node, std::collections::BTreeSet<String>)> {
-        writes::register_node_in_fleet(self.port(), node).await
+        writes::register_node_in_fleet(self.port(), node, None).await
+    }
+
+    /// [`Self::register_node_in_fleet`] for a broker that rotated its
+    /// storage id from `replaced` before registering. From metadata level 66
+    /// the registration is refused if `replaced` was declared dead, so a
+    /// dead disk does not come back under a fresh storage id.
+    pub async fn register_node_replacing(
+        &self,
+        node: Node,
+        replaced: Option<String>,
+    ) -> StoreResult<(Node, std::collections::BTreeSet<String>)> {
+        writes::register_node_in_fleet(self.port(), node, replaced).await
     }
 
     /// The features every live or draining node reported
@@ -90,8 +102,9 @@ impl MetadataStore {
     /// registers again only under another storage id, and no registration
     /// without one is taken from it. Conflicts while the node is live or
     /// draining, when it reported no storage id, and on a Raft store below
-    /// metadata level 42. See `docs/per-shard-raft.md`, "Declaring a broker
-    /// dead".
+    /// metadata level 42. From level 66 a node that reported no storage id
+    /// is declared by its node id alone. See `docs/per-shard-raft.md`,
+    /// "Declaring a broker dead".
     pub async fn declare_node_dead(
         &self,
         node_id: &str,
@@ -168,6 +181,9 @@ impl MetadataStore {
     /// operator's tidy-up into silent data orphaning; refusing forces the shard
     /// to be reassigned first. There is deliberately no foreign key doing this,
     /// because a database-level cascade is exactly the behaviour being avoided.
+    ///
+    /// From metadata level 66 a node not declared dead is refused too: its
+    /// record is what holds a tenant key retire back for its disk.
     pub async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
         writes::delete_node(self.port(), node_id).await
     }

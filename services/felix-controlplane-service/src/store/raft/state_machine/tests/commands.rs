@@ -181,6 +181,7 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
     let fresh = machine();
     fresh
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(exported.clone()),
             overwrite: false,
             mark_unplaced: false,
@@ -249,6 +250,7 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
     .expect("create");
     let refused = used
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(exported.clone()),
             overwrite: false,
             mark_unplaced: false,
@@ -261,6 +263,7 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
     // ...and replaces everything when the operator says so — the restore
     // ceremony.
     used.dispatch(MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(exported),
         overwrite: true,
         mark_unplaced: false,
@@ -292,6 +295,7 @@ async fn an_import_raises_the_placement_incarnation_past_both_sides() {
     .expect("export");
     assert_eq!(backup.placement_incarnation, 0);
     let import = |state: &crate::store::export::ExportedState| MetaCommand::ImportState {
+        fence_keys: false,
         state: Box::new(state.clone()),
         overwrite: true,
         mark_unplaced: true,
@@ -324,6 +328,7 @@ async fn an_import_raises_the_placement_incarnation_past_both_sides() {
     // Unraised, below level 35, the backup's value is kept as it is.
     machine
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(newer),
             overwrite: true,
             mark_unplaced: true,
@@ -374,6 +379,7 @@ async fn after_a_restore_the_gate_waits_for_every_broker() {
 
     machine
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(backup),
             overwrite: true,
             mark_unplaced: true,
@@ -419,6 +425,7 @@ async fn an_import_at_the_incarnation_limit_is_refused() {
     backup.placement_incarnation = u64::MAX;
     let result = machine
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(backup),
             overwrite: true,
             mark_unplaced: true,
@@ -551,6 +558,7 @@ async fn an_import_forgets_the_brokers_placed_in_each_epoch() {
     let restored = machine();
     restored
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(exported),
             overwrite: false,
             mark_unplaced: false,
@@ -607,6 +615,7 @@ async fn a_shard_first_assigned_after_an_import_starts_no_record() {
     let restored = machine();
     restored
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(exported),
             overwrite: false,
             mark_unplaced: true,
@@ -914,6 +923,7 @@ async fn an_import_keeps_the_audit_records() {
     .expect("export");
     machine
         .dispatch(MetaCommand::ImportState {
+            fence_keys: false,
             state: Box::new(exported),
             overwrite: true,
             mark_unplaced: false,

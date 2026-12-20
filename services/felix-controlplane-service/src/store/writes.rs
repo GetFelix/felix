@@ -293,14 +293,25 @@ pub(crate) async fn create_resources(
 pub(crate) async fn register_node_in_fleet(
     port: &dyn Propose,
     mut node: Node,
+    mut replaced: Option<String>,
 ) -> StoreResult<(Node, std::collections::BTreeSet<String>)> {
     // Stored without it, the node reads as one that sent none, which
     // placement cannot check a report against. Dropped first: the level
     // below is measured with it gone.
-    if node.status.storage_id.is_some() && port.group_level().await? < STORAGE_IDENTITY_LEVEL {
+    let level = port.group_level().await?;
+    if node.status.storage_id.is_some() && level < STORAGE_IDENTITY_LEVEL {
         node.status.storage_id = None;
     }
-    let command = MetaCommand::RegisterNodeInFleet { node: node.clone() };
+    // Below level 66 nothing refuses a dead id by storage alone; the leader
+    // drops it too (`settle_for_level`).
+    if level < crate::store::raft::TENANT_KEY_REPORTS_LEVEL {
+        replaced = None;
+    }
+    let command = MetaCommand::RegisterNodeInFleet {
+        node: node.clone(),
+        replaced_storage_id: replaced,
+        dead_by_storage: false,
+    };
     if port.cluster_version().await >= command.version() {
         return match port.propose(command).await? {
             MetaResponse::RegisteredNode { node, fleet } => Ok((node, fleet)),
@@ -343,6 +354,8 @@ pub(crate) async fn declare_node_dead(
     match port
         .propose(MetaCommand::DeclareNodeDead {
             node_id: node_id.to_string(),
+            // Set by `settle_for_level` from level 66.
+            unstored: false,
         })
         .await?
     {
@@ -498,10 +511,12 @@ pub(crate) async fn patch_node(
 }
 
 pub(crate) async fn delete_node(port: &dyn Propose, node_id: &str) -> StoreResult<()> {
-    // `settle_for_level` adds `forget_reports` once the group can apply it.
+    // `settle_for_level` adds `forget_reports` and `needs_dead` once the
+    // group can apply them.
     port.propose(MetaCommand::DeleteNode {
         node_id: node_id.to_string(),
         forget_reports: false,
+        needs_dead: false,
     })
     .await
     .map(|_| ())
@@ -1205,17 +1220,41 @@ pub(crate) async fn add_tenant_encryption_key(
     tenant_id: &str,
     key: crate::model::TenantEncryptionKey,
 ) -> StoreResult<crate::model::TenantEncryptionKeys> {
-    // Below level 64 the proposal is refused with the upgrade hint.
+    // Below level 64 the proposal is refused with the upgrade hint. From 66
+    // `settle_for_level` sets `count`.
     match port
         .propose(MetaCommand::AddTenantEncryptionKey {
             tenant_id: tenant_id.to_string(),
             key,
+            count: false,
         })
         .await?
     {
         MetaResponse::EncryptionKeys { keys } => Ok(keys),
         _ => Err(unexpected_shape("encryption keys")),
     }
+}
+
+/// Start the tenant key counter. Refused below level 66.
+pub(crate) async fn start_tenant_key_counter(port: &dyn Propose) -> StoreResult<u64> {
+    match port.propose(MetaCommand::StartTenantKeyCounter {}).await? {
+        MetaResponse::Count { count } => Ok(count),
+        _ => Err(unexpected_shape("count")),
+    }
+}
+
+/// Keep a broker's tenant key census. Refused below level 66.
+pub(crate) async fn record_tenant_key_census(
+    port: &dyn Propose,
+    node_id: &str,
+    census: crate::model::TenantKeyCensus,
+) -> StoreResult<()> {
+    port.propose(MetaCommand::RecordTenantKeyCensus {
+        node_id: node_id.to_string(),
+        census,
+    })
+    .await
+    .map(|_| ())
 }
 
 pub(crate) async fn reseal_tenant_encryption_key(

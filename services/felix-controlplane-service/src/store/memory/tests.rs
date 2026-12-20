@@ -10,11 +10,11 @@ use crate::store::StoreError;
 /// The same suite Raft runs, so parity is enforced rather than assumed.
 #[tokio::test]
 async fn satisfies_the_node_store_contract() {
-    let store = std::sync::Arc::new(store_with_limits(100, 1000));
-    crate::store::contract::nodes::run_node_contract(store.clone()).await;
-    crate::store::contract::nodes::run_node_concurrency_contract(store.clone()).await;
-    crate::store::contract::nodes::run_fleet_contract(store.clone()).await;
-    crate::store::contract::root_sequences::run_root_sequence_contract(store).await;
+    let fresh = || async { std::sync::Arc::new(store_with_limits(100, 1000)) };
+    crate::store::contract::nodes::run_node_contract(fresh).await;
+    crate::store::contract::nodes::run_node_concurrency_contract(fresh).await;
+    crate::store::contract::nodes::run_fleet_contract(fresh).await;
+    crate::store::contract::root_sequences::run_root_sequence_contract(fresh().await).await;
 }
 
 /// On a store of its own: the fleet contract leaves a feature enabled that
@@ -103,6 +103,15 @@ async fn satisfies_the_signing_key_contract() {
 async fn satisfies_the_encryption_key_contract() {
     let store = store_with_limits(100, 1000);
     crate::store::contract::encryption_keys::run_encryption_key_contract(&store).await;
+}
+
+/// The same suite Raft runs.
+#[tokio::test]
+async fn satisfies_the_key_census_contract() {
+    use crate::store::contract::key_census;
+    key_census::run_key_census_contract(&store_with_limits(100, 1000)).await;
+    key_census::run_key_retirement_contract(&store_with_limits(100, 1000)).await;
+    key_census::run_key_import_contract(&store_with_limits(100, 1000)).await;
 }
 
 /// The same suite Raft runs.

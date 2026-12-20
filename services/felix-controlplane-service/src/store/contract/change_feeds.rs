@@ -149,7 +149,7 @@ async fn every_feed_is_followed_past_a_full_page(store: &MetadataStore, limit: u
         store.delete_tenant(tenant_id).await.expect("delete tenant");
     }
     for node_id in &nodes {
-        store.delete_node(node_id).await.expect("delete node");
+        super::nodes::forget(store, node_id).await;
     }
 }
 

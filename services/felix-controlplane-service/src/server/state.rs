@@ -157,6 +157,7 @@ async fn open_store(
                 group.spawn_identity_recorder(RAFT_ENGINE.to_string(), api_shutdown.child_token()),
             );
             drop(group.spawn_target_history_start(api_shutdown.child_token()));
+            drop(group.spawn_key_counter_start(api_shutdown.child_token()));
             let store = Arc::new(MetadataStore::over_group(group));
             let parts = RaftParts {
                 handle,

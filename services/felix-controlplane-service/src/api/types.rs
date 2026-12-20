@@ -478,6 +478,12 @@ pub struct NodeRegistrationRequest {
     /// predates it, and a registration without one clears the stored one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_id: Option<String>,
+    /// The storage id this broker rotated from before registering, when its
+    /// data directory turned out to be an older copy of itself (its
+    /// `replaced-storage` marker). From metadata level 66 a registration
+    /// whose rotated-from id was declared dead is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_storage_id: Option<String>,
 }
 
 /// What a broker learns from registering.

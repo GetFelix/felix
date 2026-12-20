@@ -164,9 +164,11 @@ async fn a_recreated_node_does_not_inherit_old_heartbeats() {
         .record_node_heartbeat("broker-a", 0, 0)
         .await
         .expect("heartbeat");
-    store.delete_node("broker-a").await.expect("delete");
+    crate::store::contract::nodes::forget(&store, "broker-a").await;
     let again = store
-        .register_node(registered("broker-a", 7001))
+        .register_node(crate::store::contract::nodes::on_new_disk(registered(
+            "broker-a", 7001,
+        )))
         .await
         .expect("register again");
 

@@ -200,6 +200,7 @@ async fn a_root_rotation_reseals_a_key_under_the_current_root() {
         .add_tenant_encryption_key(
             "t1",
             felix_controlplane_service::model::TenantEncryptionKey {
+                superseded_seq: 0,
                 kid: kid.clone(),
                 sealed: encode(&under_old),
                 created_at_secs: 7,
@@ -280,4 +281,184 @@ async fn a_root_rotation_reseals_a_key_under_the_current_root() {
         sealed.open(&new, &context).unwrap().public_key().id(),
         private.public_key().id()
     );
+}
+
+fn census_request(
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> Request<Body> {
+    add_auth(
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .unwrap(),
+        token,
+    )
+}
+
+/// A broker reports its census against the key seq the snapshot answered;
+/// the retirement check reads the census back and names what holds a
+/// version. Nothing is retirable at this build: the retire command needs
+/// metadata version 67.
+#[tokio::test]
+async fn a_census_is_reported_and_the_retirement_check_reads_it() {
+    let root = LocalCustody::generate().unwrap();
+    let public: Arc<dyn KeyCustody> =
+        Arc::new(LocalCustody::from_public_file_bytes(&root.public_file_bytes()).unwrap());
+    let (app, store, keys) = setup_with_root(Some(public)).await;
+    let manager = token(&keys, vec!["tenant.manage:tenant:t1"]);
+    let viewer = token(&keys, vec!["node.view:cluster:*"]);
+    let broker = token(&keys, vec!["node.manage:node:broker-k"]);
+
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(request("POST", &manager))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let response = app
+        .clone()
+        .oneshot(census_request("GET", "/v1/encryption-keys", &viewer, None))
+        .await
+        .unwrap();
+    let snapshot: serde_json::Value = read_json(response).await;
+    let seq = snapshot["seq"]
+        .as_u64()
+        .expect("a seq once the counter started");
+    let listed = snapshot["tenants"]["t1"]["keys"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let old = listed[0]["kid"].as_str().unwrap().to_string();
+    assert_eq!(listed[0]["superseded_seq"], seq, "replaced by the last add");
+    assert!(listed[1].get("superseded_seq").is_none(), "current");
+
+    use felix_controlplane_service::model::{Node, NodeLifecycle, NodeSpec, NodeStatus};
+    let registered = store
+        .register_node(Node {
+            node_id: "broker-k".to_string(),
+            spec: NodeSpec {
+                advertise_addr: "10.0.0.4:7901".to_string(),
+                client_addr: None,
+                kafka_addr: None,
+                region: "us-west-2".to_string(),
+                zone: None,
+                labels: Default::default(),
+                capacity: Default::default(),
+            },
+            status: NodeStatus {
+                lifecycle: NodeLifecycle::Live,
+                last_heartbeat_at_millis: 1,
+                registered_at_millis: 1,
+                incarnation: 0,
+                features: Default::default(),
+                storage_id: Some("c".repeat(32)),
+            },
+        })
+        .await
+        .unwrap();
+    let census = serde_json::json!({
+        "incarnation": registered.status.incarnation,
+        "registered_at_millis": registered.status.registered_at_millis,
+        "storage_id": "c".repeat(32),
+        "keys_seq": seq,
+        "complete": true,
+        "older": [{ "kid": old, "keyrings": 2, "offloaded": 0 }],
+    });
+    let census_uri = "/v1/nodes/broker-k/tenant-key-census";
+    let response = app
+        .clone()
+        .oneshot(census_request(
+            "PUT",
+            census_uri,
+            &viewer,
+            Some(census.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "viewing is not managing"
+    );
+    let mut ahead = census.clone();
+    ahead["keys_seq"] = serde_json::json!(seq + 1);
+    let response = app
+        .clone()
+        .oneshot(census_request("PUT", census_uri, &broker, Some(ahead)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let refused: serde_json::Value = read_json(response).await;
+    assert_eq!(refused["code"], "census_refused", "{refused}");
+    let mut bad_disk = census.clone();
+    bad_disk["storage_id"] = serde_json::json!("not-hex");
+    let response = app
+        .clone()
+        .oneshot(census_request("PUT", census_uri, &broker, Some(bad_disk)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+        .clone()
+        .oneshot(census_request(
+            "PUT",
+            "/v1/nodes/nobody/tenant-key-census",
+            &token(&keys, vec!["node.manage:cluster:*"]),
+            Some(census.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app
+        .clone()
+        .oneshot(census_request("PUT", census_uri, &broker, Some(census)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let check_uri = format!("/v1/tenants/t1/encryption-keys/{old}/retirement");
+    let response = app
+        .clone()
+        .oneshot(census_request("GET", &check_uri, &broker, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for reader in [&viewer, &token(&keys, vec!["tenant.manage:cluster:*"])] {
+        let response = app
+            .clone()
+            .oneshot(census_request("GET", &check_uri, reader, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let check: serde_json::Value = read_json(response).await;
+        assert_eq!(
+            check,
+            serde_json::json!({
+                "kid": old,
+                "retirable": false,
+                "blocking": [
+                    { "reason": "metadata_level" },
+                    { "node_id": "broker-k", "reason": "holds_keyrings", "keyrings": 2 },
+                ],
+            })
+        );
+    }
+    let response = app
+        .clone()
+        .oneshot(census_request(
+            "GET",
+            "/v1/tenants/t1/encryption-keys/nope/retirement",
+            &viewer,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
