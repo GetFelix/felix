@@ -2088,6 +2088,101 @@ async fn a_census_from_before_the_retire_drops_nothing() {
     assert!(store.by_id("t1", first_id).is_none());
 }
 
+/// A version an answer lists again while a census runs is not dropped by
+/// that census, though the census started while it was retired.
+#[tokio::test]
+async fn a_version_listed_again_during_a_census_is_not_dropped() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer_retiring(
+        &snapshot(vec![("t1", tenant(&[&second], &second))]),
+        3,
+        "t1",
+        &[&first],
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    let mut last = Some(snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    write(dir.path(), last.as_ref().unwrap()).unwrap();
+    load(&store, &source).await.unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    assert!(store.by_id("t1", first_id).is_some());
+
+    let seen = store.retired_seen();
+    assert!(seen.contains(&("t1".to_string(), first.kid.clone())));
+    let census = Census::take(&[dir.path().to_path_buf()], &shards);
+    // Mid-census, the control plane lists the version again.
+    *body.write() = answer_at(
+        &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
+        3,
+    );
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(store.salvage(&seen, &census).is_empty());
+    assert!(store.by_id("t1", first_id).is_some());
+    assert_eq!(copy_kids(dir.path(), "t1").len(), 2);
+}
+
+/// A retired version named for a tenant whose newest key does not open
+/// here is not noted: that tenant is behind, so its answer did not apply.
+#[tokio::test]
+async fn a_retire_named_for_a_tenant_behind_is_not_noted() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (t1_old, _) = sealed(&root, CLUSTER, "t1");
+    let (t1_new, _) = sealed(&root, CLUSTER, "t1");
+    let (t2_old, t2_old_id) = sealed(&root, CLUSTER, "t2");
+    let (t2_mid, _) = sealed(&root, CLUSTER, "t2");
+    let (t2_bad, _) = sealed(&other_root, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer_at(
+        &snapshot(vec![
+            ("t1", tenant(&[&t1_old, &t1_new], &t1_new)),
+            ("t2", tenant(&[&t2_old, &t2_mid], &t2_mid)),
+        ]),
+        2,
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+
+    let mut answer = answer_retiring(
+        &snapshot(vec![
+            ("t1", tenant(&[&t1_new], &t1_new)),
+            ("t2", tenant(&[&t2_mid, &t2_bad], &t2_bad)),
+        ]),
+        4,
+        "t1",
+        &[&t1_old],
+    );
+    answer["tenants"]["t2"]["retired"] =
+        serde_json::json!([{ "kid": t2_old.kid, "created_at_secs": 1, "retired_at_secs": 2 }]);
+    *body.write() = answer;
+    let mut last = read(dir.path()).unwrap();
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap_err();
+    let seen = store.retired_seen();
+    assert!(seen.contains(&("t1".to_string(), t1_old.kid.clone())));
+    assert!(!seen.contains(&("t2".to_string(), t2_old.kid.clone())));
+    let census = Census::take(&[dir.path().to_path_buf()], &shards);
+    assert_eq!(
+        store.salvage(&seen, &census),
+        vec![("t1".to_string(), t1_old.kid.clone())]
+    );
+    assert!(store.by_id("t2", t2_old_id).is_some());
+}
+
 /// A restart before the first census keeps a retired version: the new
 /// process has seen no retire before any census of its own, and the copy
 /// still holds it for a restart with the control plane down.
@@ -2144,6 +2239,7 @@ fn salvage_keeps_a_version_it_cannot_prove_unneeded() {
         ("t1".to_string(), second.kid.clone()),
     ]
     .into();
+    store.retired_seen.lock().clone_from(&seen);
 
     let incomplete = Census {
         incomplete: Some(felix_storage::encryption::Incomplete::KeptChanging),

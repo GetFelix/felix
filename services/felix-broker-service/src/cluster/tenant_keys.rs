@@ -970,8 +970,15 @@ impl TenantKeyStore {
         metrics::gauge!(RETIRED_STILL_HELD).set(f64::from(still_held));
         let mut dropped = Vec::new();
         let mut held = self.held.write();
+        // An answer during the census may have listed the version again (a
+        // control plane restored from an older backup): it is no longer
+        // retired, and dropping it now would never be undone.
+        let still = self.retired_seen.lock().clone();
         let mut gone = self.dropped.write();
         for (tenant, kid) in drop {
+            if !still.contains(&(tenant.clone(), kid.clone())) {
+                continue;
+            }
             let Some(keys) = held.get_mut(&tenant) else {
                 continue;
             };
