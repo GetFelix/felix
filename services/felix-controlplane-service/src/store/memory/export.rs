@@ -250,10 +250,6 @@ impl InMemoryStore {
             dead: state.declared_dead.into_iter().collect(),
             censuses: state.tenant_key_censuses.into_iter().collect(),
         };
-        *self.tenant_key_counter.write().await = super::KeyCounter {
-            seq: state.tenant_keys_seq,
-            floor: state.tenant_keys_floor,
-        };
         let mut shards = self.shards.write().await;
         *shards = ShardState {
             records: state.shards.into_iter().collect(),
@@ -303,8 +299,15 @@ impl InMemoryStore {
         *self.revocations.write().await =
             super::revocations::Revocations::from_rows(state.principal_revocations);
         *self.used_jtis.write().await = crate::auth::jti::UsedJtis::import(state.used_jtis);
-        *self.tenant_encryption_keys.write().await =
-            state.tenant_encryption_keys.into_iter().collect();
+        // Keys, then the counter, under the keys' lock: a key answer reads
+        // the counter first, so the keys it reads are at least that new.
+        let mut keys = self.tenant_encryption_keys.write().await;
+        *keys = state.tenant_encryption_keys.into_iter().collect();
+        *self.tenant_key_counter.write().await = super::KeyCounter {
+            seq: state.tenant_keys_seq,
+            floor: state.tenant_keys_floor,
+        };
+        drop(keys);
         // The derived-key cache may hold keys the imported state replaced —
         // an --overwrite restore in a live process would otherwise keep
         // verifying tokens against a world that no longer exists.

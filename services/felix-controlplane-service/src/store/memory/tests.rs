@@ -1289,3 +1289,31 @@ async fn a_request_after_the_batch_finalize_blocks_an_index_plan() {
     let shard = &plan.shards[0];
     assert_eq!(shard.state, "blocked", "{shard:?}");
 }
+
+/// An import raises the key counter only once the keys it brings are in
+/// place: a key answer reads the counter, then the keys, so a counter raised
+/// first would date old keys at the new seq, and a broker's census taken
+/// from them would pass the census fences.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_raises_the_key_counter_after_its_keys() {
+    let store = Arc::new(InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    }));
+    let mut state = store.export_state().await;
+    state.tenant_keys_seq = 9;
+    let held = store.tenant_encryption_keys.read().await;
+    let import = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.import_state(state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        store.tenant_key_counter.read().await.seq,
+        0,
+        "the counter moved while the keys were not yet imported"
+    );
+    drop(held);
+    import.await.expect("join").expect("import");
+    assert_eq!(store.tenant_key_counter.read().await.seq, 9);
+}

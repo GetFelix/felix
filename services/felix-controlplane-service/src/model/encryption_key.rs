@@ -132,6 +132,9 @@ pub enum RetireBlockReason {
     Current,
     /// No node is registered, so nothing has been proven.
     NoNodes,
+    /// The node does not report the `tenant_key_retire` fleet feature, so
+    /// it would not keep a retired version it still needs.
+    OldBuild,
     /// The node has no census from its current registration.
     NeverReported,
     /// The node's census was taken against keys from before the version

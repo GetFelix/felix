@@ -2678,13 +2678,15 @@ async fn an_older_member_joins_a_group_with_nothing_finalized() {
 /// Once `stream_incarnations` is finalized, a member below level 10 would
 /// refuse the incarnated entries the others apply, so it is refused before
 /// the membership changes: at a lower level, without a reported level, and
-/// without an answer. One at the group's level joins. The registration that
-/// reports the feature carries the level 66 dead-disk flag, so the group is
-/// at 66.
+/// without an answer. One at the group's level joins. The finalize, proposed
+/// in a group at 65, also carries the level 50 counter flag, so the group is
+/// at 50.
 #[tokio::test]
 async fn a_member_below_a_finalized_level_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = single_node_store(dir.path()).await;
+    // A member at 65 keeps the registration below level 66, so the floor
+    // below is the finalize's.
+    let (store, _held) = store_with_member_at(dir.path(), 65).await;
     let feature = felix_common::fleet::STREAM_INCARNATIONS.name();
     store
         .register_node(crate::store::contract::nodes::with_features(
@@ -2701,11 +2703,11 @@ async fn a_member_below_a_finalized_level_is_refused() {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(8));
     let addr = stub_member(Arc::clone(&version)).await;
     for (level, expected) in [
-        (8, "supports metadata version 8, but the group is at 66"),
-        (0, "supports metadata version 0, but the group is at 66"),
+        (8, "supports metadata version 8, but the group is at 50"),
+        (0, "supports metadata version 0, but the group is at 50"),
         (
             SILENT,
-            "did not report its metadata version, and the group is at 66",
+            "did not report its metadata version, and the group is at 50",
         ),
     ] {
         version.store(level, std::sync::atomic::Ordering::SeqCst);
@@ -2713,7 +2715,7 @@ async fn a_member_below_a_finalized_level_is_refused() {
         let refused = store
             .member()
             .handle
-            .add_learner_without_waiting(2, addr.clone())
+            .add_learner_without_waiting(3, addr.clone())
             .await;
         assert!(
             matches!(&refused, Err(err) if err.to_string().contains(expected)),
@@ -2733,7 +2735,7 @@ async fn a_member_below_a_finalized_level_is_refused() {
     store
         .member()
         .handle
-        .add_learner_without_waiting(2, addr)
+        .add_learner_without_waiting(3, addr)
         .await
         .expect("a member at the group's level joins");
 }
