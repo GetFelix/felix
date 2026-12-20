@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797722900419,
+  "lastUpdate": 1797733289991,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111672,6 +111672,72 @@ window.BENCHMARK_DATA = {
             "range": "1051.46",
             "unit": "us",
             "extra": "trials: 5\nmedian: 267.00\nmean: 904.60\nstdev: 1051.46\ncv: 116.23%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "33f561a7dad05eb128b3a9b97b886ca69b8a5130",
+          "message": "broker: tenant key copy keeps versions a restored control plane lacks (#3979)\n\n* broker: keep key versions the control plane's answer lacks in the tenant key copy (#3978)\n\n* broker: move and bound kept key versions across a root rotation; merge the single-tenant answer per version\n\n* broker: open a kept key version once; tidy log text and module doc",
+          "timestamp": "2026-12-20T02:14:42Z",
+          "tree_id": "eaf3ca1e401c534cf0fa71751e32b042885dd655",
+          "url": "https://github.com/GetFelix/felix/commit/33f561a7dad05eb128b3a9b97b886ca69b8a5130"
+        },
+        "date": 1797733275894,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 60.40\nstdev: 0.55\ncv: 0.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 85,
+            "range": "2.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 85.00\nmean: 86.20\nstdev: 2.77\ncv: 3.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 116,
+            "range": "320.42",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 116.00\nmean: 282.60\nstdev: 320.42\ncv: 113.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "9.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 80.20\nstdev: 9.96\ncv: 12.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 163,
+            "range": "135.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 163.00\nmean: 225.00\nstdev: 135.38\ncv: 60.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 364,
+            "range": "557.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 364.00\nmean: 574.20\nstdev: 557.09\ncv: 97.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
