@@ -288,13 +288,15 @@ and starts from that copy when the control plane does not answer; with
 neither it stops after 30 seconds, and keys that do not open stop it at
 once. It reads them again at the control-plane sync interval: a new
 version becomes current for new keyrings, a tenant no longer listed keeps
-its keys and keeps encrypting (the copy keeps it too, and the broker warns),
-and a tenant whose keys do not open keeps what it had and is logged. A
-shard opens only when its tenant's status is known: a tenant with a held key
-is sealed, one the control plane says has no key is plaintext, and one the
-broker has not heard of is refused as unavailable until the control plane
-answers for it. A
-shard is sealed from the first segment it creates after its tenant has a
+its keys and keeps encrypting (the copy keeps it too, and the broker warns).
+A key version the copy holds but the answer lacks stays in the copy, sealed as
+stored: a control plane restored from an older export lists fewer versions,
+and shards may still be wrapped to the missing one. The answer wins for
+versions both have and for which is current. A tenant whose keys do not open
+keeps what it had and is logged. A shard opens only when its tenant's status is
+known: a tenant with a held key is sealed, one the control plane says has no key
+is plaintext, and one the broker has not heard of is refused as unavailable
+until the control plane answers for it. A shard is sealed from the first segment it creates after its tenant has a
 key, so one opened before that stays in the clear until it opens again.
 A cluster member makes no new keyring before its fleet has finalized
 `encrypted_storage` (`TenantKeyStore::seal_when`).
@@ -369,8 +371,9 @@ keyring in the directory it settles on (`docs/storage-format.md`,
      open is reported and skipped, and the run exits non-zero. `--dry-run`
      lists what is left, and a second run moves nothing once all are done.
      Each broker also moves its own copy of a tenant the control plane no
-     longer lists (a deleted tenant, whose keys it keeps) to the new root,
-     at its next refresh while it holds both roots.
+     longer lists (a deleted tenant, whose keys it keeps), and of a key
+     version the control plane lacks (after a restore), to the new root, at
+     its next refresh while it holds both roots.
   5. `rotate --check --from old.key --to new.key` must exit 0: it moves nothing
      and fails while any version is under the old root or a root that is
      neither, or the control plane does not say it seals under the new one.
@@ -381,9 +384,9 @@ keyring in the directory it settles on (`docs/storage-format.md`,
      and the old file is destroyed. A broker that was down through step 4
      needs the control plane reachable when it starts: its copy still names
      the old root, and it refuses to start on a key it cannot open, except
-     for a tenant the control plane no longer lists, which it logs
-     (`felix_tenant_keys_dropped_unopened_total`) and leaves out, with that
-     tenant's shards refused. Copies of the old sealed forms remain in
+     for a tenant the control plane no longer lists, or a key version it
+     lacks, which it logs (`felix_tenant_keys_dropped_unopened_total`) and
+     leaves out, with the shards wrapped to it refused. Copies of the old sealed forms remain in
      metadata snapshots and backups taken before step 4, wrapped to the old
      root, so they are unreadable once it is gone.
 
