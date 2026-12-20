@@ -13,16 +13,20 @@
 //! - [`SegmentKeys`] is an open keyring shared by the logs of one shard.
 //! - [`KeyringSource`] opens or makes each shard's keyring as a provider
 //!   opens it, under the tenant keys a [`TenantKeys`] holds.
+//! - [`Census`] counts every keyring under a broker's data roots by the
+//!   tenant key version it is wrapped to.
 
 mod body_key;
+pub(crate) mod census;
 mod keyring;
 mod named;
 pub(crate) mod plaintext;
 mod reencrypt;
 mod segment_keys;
-mod source;
+pub(crate) mod source;
 
 pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, SnapshotKey, TAG_LEN};
+pub use census::{Census, Incomplete};
 pub use keyring::{
     DataKeyId, KEYRING_FILE, Keyring, KeyringError, KeyringId, MAX_DATA_KEYS, OpenKeyring,
 };

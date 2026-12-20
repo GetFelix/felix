@@ -474,9 +474,16 @@ impl SegmentKeys {
         let in_use = self.in_use(open.newest().0);
         let before = stored.clone();
         let (out, added_at) = change(rotator, &mut stored, &mut open, &in_use)?;
-        if stored != before
-            && let Err(err) = stored.store(&rotator.dir)
-        {
+        // Only a rewrap changes which tenant key the file is wrapped to, so
+        // only a rewrap is recorded for the census.
+        let landed = if stored == before {
+            Ok(())
+        } else if stored.tenant_key() == before.tenant_key() {
+            stored.store_same_wrap(&rotator.dir)
+        } else {
+            stored.store(&rotator.dir)
+        };
+        if let Err(err) = landed {
             // Taken as not landed until the file says otherwise, so a rewrap
             // is tried again; both tenant keys stay to open the file with.
             let attempted = std::mem::replace(&mut *rotator.tenant.write(), Arc::clone(&tenant));

@@ -26,6 +26,10 @@
 //! is rewrapped as it opens. [`Status`] counts the open keyrings still on an
 //! older key. Closed shards and kept, staged or offloaded copies are not
 //! counted, so the count is not a signal that an older key can be dropped.
+//! A census ([`censuses`]) counts every keyring under the data directory by
+//! the version it is wrapped to, with the `seq` of the last answer applied
+//! and the tenants whose last answer did not apply (see "The census" in
+//! `docs/tenant-key-retirement-design.md`).
 //! (The broker is not told when a tenant is deleted, so nothing drops a
 //! tenant's keys.)
 //!
@@ -71,7 +75,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
-use felix_storage::encryption::{KeyringSource, TenantKeys, TenantStatus};
+use felix_storage::encryption::{Census, KeyringSource, TenantKeys, TenantStatus};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -100,6 +104,20 @@ const UNRESOLVED_TENANTS: &str = "felix_tenant_keys_unresolved_tenants";
 /// tenant's current one.
 const KEYRINGS_ON_OLDER_KEYS: &str = "felix_tenant_keys_keyrings_on_older_keys";
 
+/// Keyrings the last census counted on a version that is not its tenant's
+/// current one.
+const CENSUS_KEYRINGS_ON_OLDER_KEYS: &str = "felix_tenant_keys_census_keyrings_on_older_keys";
+
+/// Seconds since the last complete census.
+const CENSUS_AGE_SECONDS: &str = "felix_tenant_keys_census_age_seconds";
+
+/// How often a census runs when nothing asks for one sooner, so a keyring a
+/// rewrap could not move is still seen.
+const CENSUS_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// How often the census age gauge is brought up to date.
+const CENSUS_AGE_EVERY: Duration = Duration::from_secs(30);
+
 /// When each tenant that failed to resolve may be asked about again.
 #[derive(Default)]
 struct Backoff {
@@ -123,6 +141,18 @@ pub(crate) struct Snapshot {
     pub(crate) tenants: BTreeMap<String, Tenant>,
 }
 
+/// `GET /v1/encryption-keys` as answered: the keys, and the control plane's
+/// key counter when it has one. The counter is never kept in the copy: it
+/// says how fresh this process's view is, and a copy may come from a
+/// restored backup.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct Answer {
+    #[serde(flatten)]
+    pub(crate) snapshot: Snapshot,
+    #[serde(default)]
+    pub(crate) seq: Option<u64>,
+}
+
 /// One tenant's sealed keys, oldest first, and which is current.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Tenant {
@@ -135,6 +165,50 @@ pub(crate) struct Tenant {
 pub(crate) struct Sealed {
     pub(crate) kid: String,
     pub(crate) sealed: String,
+}
+
+/// Which answers this process applied, by the control plane's key counter.
+#[derive(Default)]
+struct Applied {
+    /// The `seq` of the last answer applied, when the control plane sent one.
+    seq: Option<u64>,
+    /// The `seq` of the last answer that applied each tenant.
+    tenants: HashMap<String, u64>,
+    /// Tenants the last answer listed whose keys did not open: they keep
+    /// what they had, so may still make keyrings under an older version.
+    behind: std::collections::BTreeSet<String>,
+}
+
+/// A tenant whose last answer did not apply, with the `seq` of the last one
+/// that did (0 for none in this process).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Behind {
+    pub(crate) tenant: String,
+    pub(crate) seq: u64,
+}
+
+/// A tenant key version the last census found keyrings wrapped to. The
+/// broker's current versions are listed too: its view can be behind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Older {
+    pub(crate) kid: String,
+    pub(crate) keyrings: usize,
+}
+
+/// The last census, as the status listener answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CensusReport {
+    /// When it started, in milliseconds since the epoch.
+    pub(crate) started_at_millis: u64,
+    pub(crate) complete: bool,
+    /// Why it is not complete, when it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) incomplete: Option<String>,
+    /// The `seq` of the last answer applied before it started; `None`
+    /// before this process has applied one that carried a `seq`.
+    pub(crate) keys_seq: Option<u64>,
+    pub(crate) behind: Vec<Behind>,
+    pub(crate) older: Vec<Older>,
 }
 
 /// A tenant's opened keys.
@@ -159,10 +233,13 @@ pub(crate) struct Status {
     /// Open keyrings wrapped to an older tenant key, after the last rewrap
     /// pass.
     on_older_keys: std::sync::atomic::AtomicUsize,
+    /// The last census taken, and when the last complete one finished.
+    census: Mutex<Option<CensusReport>>,
+    last_complete: Mutex<Option<Instant>>,
 }
 
 /// [`Status`] as the status listener answers it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct StatusReport {
     pub(crate) unresolved_tenants: usize,
     pub(crate) control_plane_reachable: bool,
@@ -171,6 +248,10 @@ pub(crate) struct StatusReport {
     /// reached every open shard here; closed shards and copies are not
     /// counted.
     pub(crate) keyrings_on_older_keys: usize,
+    /// The last census of every keyring in the data directory, once one
+    /// has been taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) census: Option<CensusReport>,
 }
 
 impl Status {
@@ -200,7 +281,26 @@ impl Status {
             unresolved_tenants: self.pending.lock().len(),
             control_plane_reachable: !self.unreachable.load(Ordering::Relaxed),
             keyrings_on_older_keys: self.on_older_keys.load(Ordering::Relaxed),
+            census: self.census.lock().clone(),
         }
+    }
+
+    /// Keep `report` as the last census, with `older` keyrings on a version
+    /// that is not their tenant's current one.
+    fn census_taken(&self, report: CensusReport, older: usize) {
+        if report.complete {
+            *self.last_complete.lock() = Some(Instant::now());
+        }
+        *self.census.lock() = Some(report);
+        metrics::gauge!(CENSUS_KEYRINGS_ON_OLDER_KEYS).set(older as f64);
+    }
+
+    /// Bring the census age gauge up to date. Before any complete census it
+    /// counts from `since`, when censuses began, so one that never completes
+    /// still shows.
+    fn census_age(&self, since: Instant) {
+        let at = self.last_complete.lock().unwrap_or(since);
+        metrics::gauge!(CENSUS_AGE_SECONDS).set(at.elapsed().as_secs_f64());
     }
 
     /// `count` open keyrings are wrapped to an older tenant key after a
@@ -286,6 +386,12 @@ pub(crate) struct TenantKeyStore {
     shards: OnceLock<Arc<KeyringSource>>,
     /// Wakes [`rewraps`]: a refresh pass ran or an open could not rewrap.
     rewrap_wanted: Notify,
+    /// Which answers applied, for a census's `keys_seq` and `behind`.
+    applied: Mutex<Applied>,
+    /// A tenant's current key changed since the last rewrap pass.
+    current_changed: AtomicBool,
+    /// Wakes [`censuses`]: a rewrap pass followed a change in a current key.
+    census_wanted: Notify,
 }
 
 impl TenantKeyStore {
@@ -316,6 +422,9 @@ impl TenantKeyStore {
             wake: Notify::new(),
             shards: OnceLock::new(),
             rewrap_wanted: Notify::new(),
+            applied: Mutex::new(Applied::default()),
+            current_changed: AtomicBool::new(false),
+            census_wanted: Notify::new(),
         }
     }
 
@@ -433,7 +542,20 @@ impl TenantKeyStore {
     /// listed tenant that does not open is logged and left out, and the
     /// tenant opens without it.
     fn apply_dropped(&self, snapshot: &Snapshot, kept: &Kept) -> Result<(), Vec<anyhow::Error>> {
+        self.apply_answer(snapshot, kept, None)
+    }
+
+    /// [`Self::apply_dropped`] for an answer of `GET /v1/encryption-keys`
+    /// that carried `seq`: each tenant it lists that opened is recorded as
+    /// applied at `seq`, and each that did not as behind.
+    fn apply_answer(
+        &self,
+        snapshot: &Snapshot,
+        kept: &Kept,
+        seq: Option<u64>,
+    ) -> Result<(), Vec<anyhow::Error>> {
         let mut errors = Vec::new();
+        let mut failed = HashSet::new();
         let mut opened = HashMap::new();
         {
             let held = self.held.read();
@@ -458,7 +580,10 @@ impl TenantKeyStore {
                             tracing::debug!(tenant, error = format!("{err:#}"), "still left out");
                         }
                     }
-                    Err(err) => errors.push(err),
+                    Err(err) => {
+                        failed.insert(tenant.clone());
+                        errors.push(err);
+                    }
                 }
             }
         }
@@ -482,17 +607,82 @@ impl TenantKeyStore {
                 .filter(|tenant| snapshot.tenants.contains_key(*tenant)),
         );
         for (tenant, next) in opened {
+            if held
+                .get(&tenant)
+                .is_none_or(|before| before.current != next.current)
+            {
+                self.current_changed.store(true, Ordering::Release);
+            }
             held.insert(tenant, next);
         }
         drop(held);
         drop(plaintext);
         drop(unresolved);
+        // After the keys are held: a census that reads this `seq` makes no
+        // keyring under a version the answer superseded.
+        if let Some(seq) = seq {
+            let listed = snapshot
+                .tenants
+                .keys()
+                .filter(|tenant| !kept.tenants.contains(*tenant));
+            self.answered(seq, listed, &failed);
+        }
         self.rewrap_wanted.notify_one();
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+
+    /// Record an answer at `seq` that listed `listed`, of which `failed` did
+    /// not apply. Only tenants that applied move to `seq`, so one whose key
+    /// never opens holds back only its own retires.
+    fn answered<'a>(
+        &self,
+        seq: u64,
+        listed: impl IntoIterator<Item = &'a String>,
+        failed: &HashSet<String>,
+    ) {
+        let mut applied = self.applied.lock();
+        applied.seq = Some(seq);
+        applied.behind.clear();
+        for tenant in listed {
+            if failed.contains(tenant) {
+                applied.behind.insert(tenant.clone());
+            } else {
+                applied.tenants.insert(tenant.clone(), seq);
+            }
+        }
+    }
+
+    /// An answer at `seq` that changed nothing: every tenant it lists stands
+    /// as the last apply left it.
+    fn answered_unchanged<'a>(&self, seq: u64, listed: impl IntoIterator<Item = &'a String>) {
+        let failed = self.applied.lock().behind.iter().cloned().collect();
+        self.answered(seq, listed, &failed);
+    }
+
+    /// `keys_seq` and `behind` as a census started now reports them.
+    fn applied_view(&self) -> (Option<u64>, Vec<Behind>) {
+        let applied = self.applied.lock();
+        let behind = applied
+            .behind
+            .iter()
+            .map(|tenant| Behind {
+                tenant: tenant.clone(),
+                seq: applied.tenants.get(tenant).copied().unwrap_or(0),
+            })
+            .collect();
+        (applied.seq, behind)
+    }
+
+    /// Whether `version` is some tenant's current key here.
+    fn is_current(&self, version: KeyId) -> bool {
+        self.held
+            .read()
+            .values()
+            .any(|held| held.current == Some(version))
     }
 
     /// `sealed` without the kept versions of a listed `tenant` that are not
@@ -812,7 +1002,7 @@ pub(crate) async fn fetch(
     client: &reqwest::Client,
     base_url: &str,
     credential: Option<&NodeCredential>,
-) -> Result<Snapshot> {
+) -> Result<Answer> {
     let url = format!("{}/v1/encryption-keys", base_url.trim_end_matches('/'));
     let request = match credential {
         Some(credential) => client.get(url).bearer_auth(credential.bearer()),
@@ -855,9 +1045,12 @@ const FIRST_FETCH_RETRY: Duration = Duration::from_secs(1);
 pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result<()> {
     let copy = read(&source.root)?;
     let deadline = Instant::now() + FIRST_FETCH_BUDGET;
-    let (snapshot, kept, reached) = loop {
+    let (snapshot, kept, reached, seq) = loop {
         match fetch(&source.client, &source.base_url, source.credential.as_ref()).await {
-            Ok(fresh) => {
+            Ok(Answer {
+                snapshot: fresh,
+                seq,
+            }) => {
                 store.status.reached(true);
                 let (snapshot, kept) = match &copy {
                     Some(copy) => {
@@ -870,7 +1063,7 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
                 if copy.as_ref() != Some(&snapshot) {
                     write(&source.root, &snapshot)?;
                 }
-                break (snapshot, kept, true);
+                break (snapshot, kept, true, seq);
             }
             Err(err) => match &copy {
                 Some(copy) => {
@@ -881,8 +1074,9 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
                          using the copy in the data directory"
                     );
                     // Which tenants it still lists is unknown, so every key
-                    // must open.
-                    break (copy.clone(), Kept::default(), false);
+                    // must open. No `seq`: the copy says nothing about how
+                    // fresh this process's keys are.
+                    break (copy.clone(), Kept::default(), false, None);
                 }
                 None if Instant::now() >= deadline => {
                     return Err(err).context(
@@ -894,7 +1088,7 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
             },
         }
     };
-    let applied = apply(store, snapshot.clone(), kept.clone()).await?;
+    let applied = apply(store, snapshot.clone(), kept.clone(), seq).await?;
     applied.map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
         let hint = if reached {
@@ -915,15 +1109,16 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
     Ok(())
 }
 
-/// [`TenantKeyStore::apply`] on a blocking thread: opening a key may ask a
-/// KMS, and its custody blocks on its own client.
+/// [`TenantKeyStore::apply_answer`] on a blocking thread: opening a key may
+/// ask a KMS, and its custody blocks on its own client.
 async fn apply(
     store: &Arc<TenantKeyStore>,
     snapshot: Snapshot,
     kept: Kept,
+    seq: Option<u64>,
 ) -> Result<Result<(), Vec<anyhow::Error>>> {
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.apply_dropped(&snapshot, &kept))
+    tokio::task::spawn_blocking(move || store.apply_answer(&snapshot, &kept, seq))
         .await
         .context("open tenant encryption keys")
 }
@@ -962,6 +1157,11 @@ pub(crate) async fn follow(
     let mut retry_at = Backoff::default();
     let mut last_refresh: Option<Instant> = None;
     tokio::spawn(rewraps(Arc::clone(&store), shutdown.clone()));
+    tokio::spawn(censuses(
+        Arc::clone(&store),
+        vec![source.root.clone()],
+        shutdown.clone(),
+    ));
     loop {
         let woken = tokio::select! {
             () = shutdown.cancelled() => return,
@@ -1022,11 +1222,90 @@ async fn rewraps(store: Arc<TenantKeyStore>, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             () = store.rewrap_wanted.notified() => {}
         }
-        let store = Arc::clone(&store);
-        if let Err(err) = tokio::task::spawn_blocking(move || store.rewrap_open_shards()).await {
+        let changed = store.current_changed.swap(false, Ordering::AcqRel);
+        let pass = Arc::clone(&store);
+        if let Err(err) = tokio::task::spawn_blocking(move || pass.rewrap_open_shards()).await {
             tracing::warn!(error = %err, "keyring rewrap pass failed");
         }
+        if changed {
+            store.census_wanted.notify_one();
+        }
     }
+}
+
+/// Take a census of every keyring under `roots` at start, after each rewrap
+/// pass that follows a change in a tenant's current key, and every
+/// [`CENSUS_EVERY`] otherwise, until `shutdown`.
+pub(crate) async fn censuses(
+    store: Arc<TenantKeyStore>,
+    roots: Vec<PathBuf>,
+    shutdown: CancellationToken,
+) {
+    let since = Instant::now();
+    let mut due = since;
+    loop {
+        if Instant::now() >= due {
+            take_census(&store, &roots).await;
+            due = Instant::now() + CENSUS_EVERY;
+        }
+        store.status.census_age(since);
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(CENSUS_AGE_EVERY) => {}
+            () = store.census_wanted.notified() => due = Instant::now(),
+        }
+    }
+}
+
+/// One census, on a blocking thread: it reads every keyring on disk.
+pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) {
+    let Some(shards) = store.shards.get().cloned() else {
+        return;
+    };
+    // Read before the walk: a census reports the keys it was taken against.
+    let (keys_seq, behind) = store.applied_view();
+    let started_at_millis = felix_common::clock::system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let roots = roots.to_vec();
+    let census = match tokio::task::spawn_blocking(move || Census::take(&roots, &shards)).await {
+        Ok(census) => census,
+        Err(err) => {
+            tracing::warn!(error = %err, "keyring census failed");
+            return;
+        }
+    };
+    if let Some(why) = &census.incomplete {
+        tracing::warn!(reason = %why, "keyring census incomplete; it is taken again later");
+    }
+    let mut older: Vec<Older> = census
+        .keyrings
+        .iter()
+        .map(|(version, keyrings)| Older {
+            kid: version.to_string(),
+            keyrings: *keyrings,
+        })
+        .collect();
+    older.sort_by(|a, b| a.kid.cmp(&b.kid));
+    let on_older: usize = census
+        .keyrings
+        .iter()
+        .filter(|(version, _)| !store.is_current(**version))
+        .map(|(_, keyrings)| keyrings)
+        .sum();
+    store.status.census_taken(
+        CensusReport {
+            started_at_millis,
+            complete: census.complete(),
+            incomplete: census.incomplete.as_ref().map(ToString::to_string),
+            keys_seq,
+            behind,
+            older,
+        },
+        on_older,
+    );
 }
 
 /// Ask about each tenant that opened a shard while unknown: its keys when it
@@ -1064,7 +1343,7 @@ async fn resolve_unresolved(
                 let fresh = Snapshot {
                     tenants: BTreeMap::from([(tenant.clone(), keys)]),
                 };
-                match apply(store, fresh.clone(), Kept::default()).await {
+                match apply(store, fresh.clone(), Kept::default(), None).await {
                     Ok(Ok(())) => {}
                     Ok(Err(errors)) => {
                         failed.extend(errors);
@@ -1143,7 +1422,10 @@ async fn refresh(
     last: &mut Option<Snapshot>,
     last_dropped: &mut Vec<String>,
 ) -> Result<()> {
-    let fresh = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
+    let Answer {
+        snapshot: fresh,
+        seq,
+    } = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
     let (snapshot, kept) = match last.as_ref() {
         Some(before) => {
             let (merged, kept) = keep_dropped(before, &fresh);
@@ -1155,13 +1437,16 @@ async fn refresh(
             // apply, and moving it changes the copy.
             let (merged, _) = rewrap_dropped(store, merged, kept.clone()).await?;
             if merged == *before {
+                if let Some(seq) = seq {
+                    store.answered_unchanged(seq, fresh.tenants.keys());
+                }
                 return Ok(());
             }
             (merged, kept)
         }
         None => (fresh, Kept::default()),
     };
-    let applied = apply(store, snapshot.clone(), kept).await?;
+    let applied = apply(store, snapshot.clone(), kept, seq).await?;
     // Kept even when a tenant's key did not open: the next start checks
     // every key again and refuses rather than use one that does not.
     write(&source.root, &snapshot)?;

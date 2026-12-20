@@ -82,16 +82,17 @@ pub(super) async fn keyrings(
         root_key = %custody.describe,
         "tenant encryption keys loaded; shards of a tenant with a key open encrypted"
     );
+    let keyrings = Keyrings::new(KeyringSource::new(cluster, Arc::clone(&store) as _));
+    // A tenant key rotation reaches every open shard after the next refresh,
+    // on a blocking thread; a failure is tried again after every later one.
+    // Set before the follower starts: its first census counts through it.
+    store.rewrap(Arc::clone(&keyrings.0));
     tokio::spawn(tenant_keys::follow(
         Arc::clone(&store),
         source()?,
         Duration::from_millis(config.controlplane_sync_interval_ms),
         shutdown.clone(),
     ));
-    let keyrings = Keyrings::new(KeyringSource::new(cluster, Arc::clone(&store) as _));
-    // A tenant key rotation reaches every open shard after the next refresh,
-    // on a blocking thread; a failure is tried again after every later one.
-    store.rewrap(Arc::clone(&keyrings.0));
     Ok(Some(Encryption {
         keyrings,
         keys: store,

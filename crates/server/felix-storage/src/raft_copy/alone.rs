@@ -495,7 +495,7 @@ fn discard(dir: &Path, parent: &Path) -> io::Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::other("a shard directory needs a name"))?;
-    let aside = parent.join(".discarded");
+    let aside = parent.join(crate::encryption::census::DISCARDED_DIR);
     crate::io::create_dir_all_durable(&aside)?;
     let mut n = 0u32;
     let target = loop {
@@ -505,7 +505,7 @@ fn discard(dir: &Path, parent: &Path) -> io::Result<()> {
         }
         n += 1;
     };
-    crate::fs::rename(dir, &target)?;
+    crate::encryption::census::rename_dir(dir, &target)?;
     crate::io::sync_dir(&aside)?;
     crate::io::sync_dir(parent)
 }

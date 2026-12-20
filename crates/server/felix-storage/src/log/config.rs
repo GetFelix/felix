@@ -435,7 +435,7 @@ impl LogConfig {
         mut self,
         dir: &std::path::Path,
         tenant: &str,
-        status: Option<crate::encryption::TenantStatus>,
+        status: Option<crate::encryption::source::Encrypting>,
     ) -> Result<Self> {
         if let Some(keyrings) = &self.keyrings {
             let opened = match status {
@@ -491,9 +491,9 @@ impl LogConfig {
     /// The tenant's status in [`Self::keyrings`], read once, for
     /// [`Self::keyed_in_as`] and [`Self::may_seal_as`].
     #[cfg(feature = "raft")]
-    pub(crate) fn tenant_status(&self) -> Option<crate::encryption::TenantStatus> {
+    pub(crate) fn tenant_status(&self) -> Option<crate::encryption::source::Encrypting> {
         match (&self.tenant, &self.keyrings) {
-            (Some(tenant), Some(keyrings)) => Some(keyrings.0.status(tenant)),
+            (Some(tenant), Some(keyrings)) => Some(keyrings.0.encrypting(tenant)),
             _ => None,
         }
     }
@@ -503,7 +503,7 @@ impl LogConfig {
     pub(crate) fn keyed_in_as(
         &self,
         dir: &std::path::Path,
-        status: Option<crate::encryption::TenantStatus>,
+        status: Option<crate::encryption::source::Encrypting>,
     ) -> std::io::Result<Self> {
         match &self.tenant {
             Some(tenant) => self
@@ -523,8 +523,8 @@ impl LogConfig {
 
     /// Whether `status` is a tenant with a key.
     #[cfg(feature = "raft")]
-    pub(crate) fn may_seal_as(status: Option<&crate::encryption::TenantStatus>) -> bool {
-        matches!(status, Some(crate::encryption::TenantStatus::Encrypts(_)))
+    pub(crate) fn may_seal_as(status: Option<&crate::encryption::source::Encrypting>) -> bool {
+        status == Some(&crate::encryption::source::Encrypting::Yes)
     }
 }
 

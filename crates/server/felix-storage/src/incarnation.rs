@@ -312,7 +312,7 @@ pub(crate) fn retire_dir(root: &Path, dir: &Path) -> Result<bool> {
             name.to_string_lossy(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        crate::fs::rename(dir, &target).map_err(StorageError::Io)?;
+        crate::encryption::census::rename_dir(dir, &target).map_err(StorageError::Io)?;
         sync_dir(root).map_err(StorageError::Io)?;
         sync_dir(&deleted).map_err(StorageError::Io)?;
         Ok(true)
