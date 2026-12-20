@@ -823,3 +823,28 @@ fn an_abandon_with_offsets_needs_level_61() {
     };
     assert_eq!(finalize.version(), 61);
 }
+
+/// A retire is refused below level 67 when the leader appends it, as well
+/// as by the proposer: a member at 66 would fail to decode it and keep the
+/// version every other member removed.
+#[test]
+fn a_tenant_key_retire_is_refused_below_its_level() {
+    let retire = encode_command(&MetaCommand::RetireTenantEncryptionKey {
+        tenant_id: "t".to_string(),
+        kid: "k".to_string(),
+        at_secs: 1,
+    });
+    let level = super::super::TENANT_KEY_RETIRE_LEVEL;
+    assert!(METADATA_VERSION >= level);
+    assert_eq!(op_of(&retire).as_deref(), Some(RETIRE_KEY_OP));
+    assert!(depends_on_level(&retire));
+    let refused = settle_for_level(&retire, level - 1).expect_err("below the level");
+    assert!(
+        matches!(
+            decode_result(&refused),
+            Ok(Err(MetaError::Conflict(message))) if message.contains("retiring a tenant key")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(settle_for_level(&retire, level), Ok(None));
+}

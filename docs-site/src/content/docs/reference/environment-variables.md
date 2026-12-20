@@ -2310,8 +2310,8 @@ Tenants without a key stay in the clear.
 With `FELIX_DURABLE_STORAGE_DIR` set, the broker refuses to start unless
 `FELIX_NODE_ID` is set too, with `FELIX_NODE_ADVERTISE_ADDR` and a node
 credential, so the broker registers as a node. The control plane can then know
-which brokers hold keyrings, which retiring an old tenant key needs; retirement
-is not built yet. Without durable storage a root key encrypts nothing and needs
+which brokers hold keyrings, which retiring an old tenant key needs
+(`DELETE /v1/tenants/{t}/encryption-keys/{kid}`). Without durable storage a root key encrypts nothing and needs
 no node id. The offline `felix-broker reencrypt` and `felix-broker
 encryption-root` subcommands need no node id either: they register nothing, and
 `reencrypt` runs with the broker stopped.

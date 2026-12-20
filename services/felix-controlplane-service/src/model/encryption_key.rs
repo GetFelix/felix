@@ -52,6 +52,21 @@ pub struct TenantEncryptionKeys {
     pub current: String,
     /// Every version a keyring may still name, the current one included.
     pub keys: Vec<TenantEncryptionKey>,
+    /// Versions retired, oldest first. Their sealed forms are gone; only
+    /// the ids stay, so a broker can drop its own copy and no new version
+    /// reuses an id. They do not count toward the 16-version cap. Level 67.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<RetiredEncryptionKey>,
+}
+
+/// What is left of a retired tenant key version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RetiredEncryptionKey {
+    pub kid: String,
+    /// When the version was made, in seconds since the epoch.
+    pub created_at_secs: i64,
+    /// When it was retired, by the proposer's clock.
+    pub retired_at_secs: i64,
 }
 
 /// A tenant key version rewrapped under another root key, for
@@ -164,10 +179,27 @@ pub struct RetireBlock {
 }
 
 /// `GET /v1/tenants/{t}/encryption-keys/{kid}/retirement`: whether the
-/// version could be retired now, and what blocks it.
+/// version could be retired now, and what blocks it. Also the body of a
+/// retire refused with 409.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct KeyRetirement {
     pub kid: String,
     pub retirable: bool,
     pub blocking: Vec<RetireBlock>,
+    /// The version is retired already. `retirable` is then false with
+    /// nothing blocking, and a retire answers 200.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
+}
+
+/// What applying a retire did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetireOutcome {
+    /// This retire retired the version. The tenant's keys as they stand.
+    Retired { keys: TenantEncryptionKeys },
+    /// An earlier retire did; nothing changed. The tenant's keys.
+    AlreadyRetired { keys: TenantEncryptionKeys },
+    /// The check refused it at apply; nothing changed.
+    Refused { check: KeyRetirement },
 }

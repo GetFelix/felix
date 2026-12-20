@@ -672,6 +672,18 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         MetaCommand::StartTenantKeyCounter {} => Ok(MetaResponse::Count {
             count: store.apply_start_tenant_key_counter().await,
         }),
+        // Checked here, not only by the proposer: a census or registration
+        // committed between the two decides it, and every member sees the
+        // same state at this entry.
+        MetaCommand::RetireTenantEncryptionKey {
+            tenant_id,
+            kid,
+            at_secs,
+        } => store
+            .apply_retire_tenant_encryption_key(&tenant_id, &kid, at_secs, hooks.join_floor())
+            .await
+            .map(|outcome| MetaResponse::KeyRetire { outcome })
+            .map_err(Into::into),
         MetaCommand::RecordTenantKeyCensus { node_id, census } => store
             .apply_record_tenant_key_census(&node_id, census)
             .await

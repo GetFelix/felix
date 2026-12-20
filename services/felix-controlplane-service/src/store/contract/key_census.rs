@@ -4,7 +4,7 @@ use crate::store::MetadataStore;
 
 use super::nodes::node;
 use crate::model::{
-    BehindTenant, CensusVersion, Node, NodeLifecycle, RetireBlockReason, Tenant,
+    BehindTenant, CensusVersion, Node, NodeLifecycle, RetireBlockReason, RetireOutcome, Tenant,
     TenantEncryptionKey, TenantKeyCensus,
 };
 use crate::store::StoreError;
@@ -24,6 +24,16 @@ pub(crate) async fn run_key_census_contract(store: &MetadataStore) {
 /// The read-only retirement check, on a store with no nodes yet.
 pub(crate) async fn run_key_retirement_contract(store: &MetadataStore) {
     the_retirement_check_names_each_reason(store).await;
+}
+
+/// Retires, on a store with no nodes yet.
+pub(crate) async fn run_key_retire_contract(store: &MetadataStore) {
+    a_retire_is_decided_by_the_state_it_applies_to(store).await;
+}
+
+/// The key cap after a retire, on a store with no nodes yet.
+pub(crate) async fn run_key_retire_cap_contract(store: &MetadataStore) {
+    a_retire_frees_a_slot_and_its_id_is_never_reused(store).await;
 }
 
 /// An import, on a store it may replace.
@@ -422,11 +432,17 @@ async fn the_retirement_check_names_each_reason(store: &MetadataStore) {
     assert!(!check.retirable);
     assert_eq!(
         reasons(&check, None),
-        vec![
-            RetireBlockReason::MetadataLevel,
-            RetireBlockReason::Current,
-            RetireBlockReason::NoNodes
-        ]
+        vec![RetireBlockReason::Current, RetireBlockReason::NoNodes]
+    );
+    // The apply refuses for the same reasons and changes nothing.
+    assert_eq!(
+        store
+            .retire_tenant_encryption_key("retire-t", "old", 5)
+            .await
+            .expect("retire"),
+        RetireOutcome::Refused {
+            check: check.clone()
+        }
     );
     let before_rotation = store.tenant_keys_seq().await.expect("seq");
     store
@@ -512,9 +528,28 @@ async fn the_retirement_check_names_each_reason(store: &MetadataStore) {
     assert!(!check.retirable);
     assert_eq!(
         reasons(&check, None),
-        vec![RetireBlockReason::MetadataLevel],
+        Vec::<RetireBlockReason>::new(),
         "a version no longer current, with nodes registered"
     );
+    // Every node's reason refuses the retire at apply too, as the read
+    // check names it, and nothing is retired.
+    let seq_before = store.tenant_keys_seq().await.expect("seq");
+    assert_eq!(
+        store
+            .retire_tenant_encryption_key("retire-t", "old", 5)
+            .await
+            .expect("retire"),
+        RetireOutcome::Refused {
+            check: check.clone()
+        }
+    );
+    let keys = store
+        .get_tenant_encryption_keys("retire-t")
+        .await
+        .expect("keys");
+    assert!(keys.keys.iter().any(|version| version.kid == "old"));
+    assert!(keys.retired.is_empty());
+    assert_eq!(store.tenant_keys_seq().await.expect("seq"), seq_before);
     for (node_id, expected) in [
         ("ret-never", vec![RetireBlockReason::NeverReported]),
         ("ret-stale", vec![RetireBlockReason::ReportPredatesRotation]),
@@ -551,4 +586,189 @@ async fn the_retirement_check_names_each_reason(store: &MetadataStore) {
         .await
         .expect("check");
     assert!(reasons(&current, None).contains(&RetireBlockReason::Current));
+}
+
+/// A node record that blocks nothing: a census at `seq` holding nothing,
+/// from a build that keeps a retired version it still needs.
+async fn clean_node(store: &MetadataStore, node_id: &str, port: u16, disk: char, seq: u64) -> Node {
+    let mut node = on_disk(node_id, port, disk);
+    node.status.features.insert("tenant_key_retire".to_string());
+    let registered = store.register_node(node).await.expect("register");
+    store
+        .record_tenant_key_census(node_id, census_of(&registered, seq))
+        .await
+        .expect("census");
+    registered
+}
+
+fn retired(outcome: &RetireOutcome) -> &crate::model::TenantEncryptionKeys {
+    match outcome {
+        RetireOutcome::Retired { keys } => keys,
+        other => panic!("not retired by this call: {other:?}"),
+    }
+}
+
+fn refused_for(outcome: &RetireOutcome) -> Vec<(Option<String>, RetireBlockReason)> {
+    match outcome {
+        RetireOutcome::Refused { check } => check
+            .blocking
+            .iter()
+            .map(|block| (block.node_id.clone(), block.reason))
+            .collect(),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// The proposer's check is advice: a registration or a census committed
+/// after it, and before the retire applies, refuses the retire.
+async fn a_retire_is_decided_by_the_state_it_applies_to(store: &MetadataStore) {
+    store.start_tenant_key_counter().await.expect("start");
+    tenant(store, "rt").await;
+    for kid in ["rt-old", "rt-new"] {
+        store
+            .add_tenant_encryption_key("rt", key(kid))
+            .await
+            .expect("add");
+    }
+    assert!(matches!(
+        store.retire_tenant_encryption_key("rt", "rt-gone", 1).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store
+            .retire_tenant_encryption_key("nobody", "rt-old", 1)
+            .await,
+        Err(StoreError::NotFound(_))
+    ));
+    let seq = store.tenant_keys_seq().await.expect("seq");
+    clean_node(store, "rt-a", 7501, 'a', seq).await;
+    let check = store
+        .tenant_key_retirement("rt", "rt-old")
+        .await
+        .expect("check");
+    assert!(check.retirable, "{check:?}");
+
+    // A node registered after the check, with no census yet.
+    let mut late = on_disk("rt-b", 7502, 'b');
+    late.status.features.insert("tenant_key_retire".to_string());
+    let late = store.register_node(late).await.expect("register");
+    let outcome = store
+        .retire_tenant_encryption_key("rt", "rt-old", 1)
+        .await
+        .expect("retire");
+    assert_eq!(
+        refused_for(&outcome),
+        vec![(Some("rt-b".to_string()), RetireBlockReason::NeverReported)]
+    );
+    // Its census lands and names keyrings under the version.
+    let mut holding = census_of(&late, seq);
+    holding.older.push(CensusVersion {
+        kid: "rt-old".to_string(),
+        keyrings: 1,
+        offloaded: 0,
+    });
+    store
+        .record_tenant_key_census("rt-b", holding)
+        .await
+        .expect("census");
+    let outcome = store
+        .retire_tenant_encryption_key("rt", "rt-old", 1)
+        .await
+        .expect("retire");
+    assert_eq!(
+        refused_for(&outcome),
+        vec![(Some("rt-b".to_string()), RetireBlockReason::HoldsKeyrings)]
+    );
+    // The current version is never retired, whatever the fleet says.
+    let outcome = store
+        .retire_tenant_encryption_key("rt", "rt-new", 1)
+        .await
+        .expect("retire");
+    assert!(refused_for(&outcome).contains(&(None, RetireBlockReason::Current)));
+
+    store
+        .record_tenant_key_census("rt-b", census_of(&late, seq))
+        .await
+        .expect("census");
+    let outcome = store
+        .retire_tenant_encryption_key("rt", "rt-old", 42)
+        .await
+        .expect("retire");
+    let keys = retired(&outcome).clone();
+    assert_eq!(keys.current, "rt-new");
+    assert_eq!(
+        keys.keys
+            .iter()
+            .map(|version| version.kid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rt-new"]
+    );
+    assert_eq!(
+        keys.retired,
+        vec![crate::model::RetiredEncryptionKey {
+            kid: "rt-old".to_string(),
+            created_at_secs: 1,
+            retired_at_secs: 42,
+        }]
+    );
+    assert_eq!(
+        store.tenant_keys_seq().await.expect("seq"),
+        seq + 1,
+        "a retire raises the counter"
+    );
+    assert_eq!(
+        store.all_tenant_encryption_keys().await.expect("all")["rt"],
+        keys,
+        "the snapshot brokers read names the tombstone"
+    );
+
+    // Retried: the same answer, nothing changes.
+    let again = store
+        .retire_tenant_encryption_key("rt", "rt-old", 99)
+        .await
+        .expect("retire again");
+    assert_eq!(again, RetireOutcome::AlreadyRetired { keys: keys.clone() });
+    assert_eq!(store.tenant_keys_seq().await.expect("seq"), seq + 1);
+    let check = store
+        .tenant_key_retirement("rt", "rt-old")
+        .await
+        .expect("check");
+    assert!(check.retired && !check.retirable && check.blocking.is_empty());
+}
+
+/// The 16-version cap counts versions that are not retired, and a retired
+/// id is never taken again.
+async fn a_retire_frees_a_slot_and_its_id_is_never_reused(store: &MetadataStore) {
+    store.start_tenant_key_counter().await.expect("start");
+    let max = crate::store::memory::MAX_KEYS_PER_TENANT;
+    tenant(store, "rt-cap").await;
+    for n in 0..max {
+        store
+            .add_tenant_encryption_key("rt-cap", key(&format!("cap-{n}")))
+            .await
+            .expect("add");
+    }
+    assert!(refused(
+        &store
+            .add_tenant_encryption_key("rt-cap", key("cap-over"))
+            .await
+    ));
+    let seq = store.tenant_keys_seq().await.expect("seq");
+    clean_node(store, "rt-cap-node", 7510, 'c', seq).await;
+    let outcome = store
+        .retire_tenant_encryption_key("rt-cap", "cap-0", 1)
+        .await
+        .expect("retire");
+    assert_eq!(retired(&outcome).keys.len(), max - 1);
+    assert!(refused(
+        &store
+            .add_tenant_encryption_key("rt-cap", key("cap-0"))
+            .await
+    ));
+    let keys = store
+        .add_tenant_encryption_key("rt-cap", key("cap-over"))
+        .await
+        .expect("a retire frees a slot");
+    assert_eq!(keys.keys.len(), max);
+    assert_eq!(keys.retired.len(), 1);
 }

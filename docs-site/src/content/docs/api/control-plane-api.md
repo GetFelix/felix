@@ -318,7 +318,8 @@ sealed form.
   `201 {"current": "<kid>", "keys": [{"kid", "sealed", "created_at_secs"}]}`.
   `404` with code `not_enabled` when no root key is configured; `409` until
   every control-plane member is at metadata level 64, and `409` once the
-  tenant holds 16 key versions. `503` with code `not_ready` while the
+  tenant holds 16 key versions. Retired versions do not count, so a retire
+  frees a slot. `503` with code `not_ready` while the
   metadata group has not recorded its identity.
 - `GET /v1/tenants/{tenant_id}/encryption-keys` -> requires
   `node.view:cluster:*`. The sealed keys, for brokers; `404` when the tenant
@@ -333,20 +334,41 @@ sealed form.
   at least as new as that value. A
   version that is no longer current carries `superseded_seq`, the counter
   value of the add that replaced it; a version replaced before level 66 has
-  none.
+  none. A tenant with retired versions lists them as
+  `"retired": [{"kid", "created_at_secs", "retired_at_secs"}]`, with no
+  sealed form; the field is absent while empty. A retire raises `seq` too.
 - `GET /v1/tenants/{tenant_id}/encryption-keys/{kid}/retirement` -> requires
   `node.view:cluster:*` or `tenant.manage:cluster:*`. Read only: whether
   version `kid` could be retired now, as
   `{"kid", "retirable", "blocking": [{"node_id"?, "reason", "keyrings"?, "offloaded"?}]}`.
-  Each entry names one reason: `metadata_level` (retiring needs metadata
-  level 67, which this release does not have, so it is always listed),
+  Each entry names one reason: `metadata_level` (a member is below metadata
+  level 67),
   `current`, `no_nodes`, and per node `old_build` (the node does not report
-  the `tenant_key_retire` fleet feature, which no release reports yet),
+  `tenant_key_retire`, which brokers from 0.9 report),
   `never_reported`,
   `report_predates_rotation`, `incomplete`, `holds_keyrings`,
-  `holds_offloaded` or `unsure`. A node declared dead is not counted. `404`
-  for a missing tenant or version. See
+  `holds_offloaded` or `unsure`. A node declared dead is not counted. A
+  version already retired answers `"retired": true` with nothing blocking.
+  `404` for a missing tenant or version. What each reason means and how to
+  clear it: [A tenant key version will not
+  retire](/deployment/diagnosing/#a-tenant-key-version-will-not-retire). See
   [the retirement design](https://github.com/GetFelix/felix/blob/main/docs/tenant-key-retirement-design.md).
+- `DELETE /v1/tenants/{tenant_id}/encryption-keys/{kid}` -> requires
+  `tenant.manage:cluster:*`. Retires version `kid`: its sealed private half
+  is removed from the store, so data wrapped only to it can no longer be
+  opened by anyone who later gets the root key, and a tombstone keeps its
+  id. **This cannot be undone.** The retirement check above is run again as
+  the command applies, so a registration or a census that lands after the
+  request still refuses it. `200` with the tenant's keys, the version under
+  `retired`, also for a version already retired, which proposes nothing.
+  `409` with the check's body (`"retirable": false` and the `blocking`
+  list) when anything blocks it, nothing changed; a member below metadata
+  level 67 shows as `metadata_level` there (`409` with code `conflict` if
+  one drops below it after the check); `404` for a missing tenant or version. Each broker then
+  drops its own copy of the version once a census of its own, taken after it
+  saw the retire, finds nothing under it. Take new backups of broker data
+  directories afterwards: a backup from before the retire opens only with
+  the copy of the tenant keys inside it.
 - `PUT /v1/tenants/{tenant_id}/encryption-keys/{kid}` -> requires
   `tenant.manage:cluster:*`. Body `{"sealed": "<base64>"}`: version `kid`'s
   key rewrapped under the root key the control plane now holds, one step of

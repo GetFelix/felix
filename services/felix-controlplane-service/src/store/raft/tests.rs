@@ -177,12 +177,14 @@ async fn satisfies_the_encryption_key_contract() {
 #[tokio::test]
 async fn satisfies_the_key_census_contract() {
     use crate::store::contract::key_census;
-    for run in 0..3 {
+    for run in 0..5 {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = single_node_store(dir.path()).await;
         match run {
             0 => key_census::run_key_census_contract(&store).await,
             1 => key_census::run_key_retirement_contract(&store).await,
+            2 => key_census::run_key_retire_contract(&store).await,
+            3 => key_census::run_key_retire_cap_contract(&store).await,
             _ => key_census::run_key_import_contract(&store).await,
         }
     }
@@ -350,6 +352,59 @@ async fn the_key_census_waits_for_every_member() {
         .delete_node("old-c")
         .await
         .expect("a delete with no declaration, as level 65 allows");
+}
+
+/// A member at level 66 cannot decode a retire and would keep the sealed
+/// version the others removed, so the retire is refused before the log
+/// and the read check names the level.
+#[tokio::test]
+async fn a_key_retire_waits_for_every_member() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _version) = store_with_member_at(dir.path(), 66).await;
+    store.start_tenant_key_counter().await.expect("start");
+    store
+        .create_tenant(crate::model::Tenant {
+            tenant_id: "enc".to_string(),
+            display_name: "Enc".to_string(),
+        })
+        .await
+        .expect("tenant");
+    for kid in ["k1", "k2"] {
+        store
+            .add_tenant_encryption_key(
+                "enc",
+                crate::model::TenantEncryptionKey {
+                    superseded_seq: 0,
+                    kid: kid.to_string(),
+                    sealed: "s".to_string(),
+                    created_at_secs: 1,
+                },
+            )
+            .await
+            .expect("add");
+    }
+    let check = store
+        .tenant_key_retirement("enc", "k1")
+        .await
+        .expect("check");
+    assert!(
+        check
+            .blocking
+            .iter()
+            .any(|block| block.reason == crate::model::RetireBlockReason::MetadataLevel),
+        "{check:?}"
+    );
+    let applied = || store.member().handle.status().last_applied_index;
+    let before = applied();
+    let refused = store.retire_tenant_encryption_key("enc", "k1", 1).await;
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 67")),
+        "{refused:?}"
+    );
+    assert_eq!(applied(), before, "the refused retire reached the log");
+    let keys = store.get_tenant_encryption_keys("enc").await.expect("keys");
+    assert_eq!(keys.keys.len(), 2);
+    assert!(keys.retired.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

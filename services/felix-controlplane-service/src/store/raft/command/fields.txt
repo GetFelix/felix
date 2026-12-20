@@ -2189,3 +2189,15 @@
 66 snapshot.state.tenant_keys_floor
 66 snapshot.state.tenant_keys_seq
 66 start_tenant_key_counter
+67 import_state.state.tenant_encryption_keys[][].retired
+67 import_state.state.tenant_encryption_keys[][].retired[].created_at_secs
+67 import_state.state.tenant_encryption_keys[][].retired[].kid
+67 import_state.state.tenant_encryption_keys[][].retired[].retired_at_secs
+67 retire_tenant_encryption_key
+67 retire_tenant_encryption_key.at_secs
+67 retire_tenant_encryption_key.kid
+67 retire_tenant_encryption_key.tenant_id
+67 snapshot.state.tenant_encryption_keys[][].retired
+67 snapshot.state.tenant_encryption_keys[][].retired[].created_at_secs
+67 snapshot.state.tenant_encryption_keys[][].retired[].kid
+67 snapshot.state.tenant_encryption_keys[][].retired[].retired_at_secs

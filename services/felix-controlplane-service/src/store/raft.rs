@@ -178,6 +178,10 @@ pub(crate) const TENANT_KEY_RESEAL_LEVEL: u16 = 65;
 /// for tenant key retirement (`docs/tenant-key-retirement-design.md`).
 pub(crate) const TENANT_KEY_REPORTS_LEVEL: u16 = 66;
 
+/// The metadata level whose members retire a tenant key version and keep
+/// its tombstone (`MetaCommand::RetireTenantEncryptionKey`).
+pub(crate) const TENANT_KEY_RETIRE_LEVEL: u16 = 67;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;

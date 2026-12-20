@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 66;
+pub const METADATA_VERSION: u16 = 67;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -761,6 +761,15 @@ pub enum MetaCommand {
         node_id: String,
         census: crate::model::TenantKeyCensus,
     },
+    /// Retire version `kid` of the tenant's key, if every rule of the
+    /// retirement check passes against the state at apply; otherwise
+    /// nothing changes and the answer names what blocks it. `at_secs` is
+    /// the proposer's clock, kept on the tombstone. Level 67.
+    RetireTenantEncryptionKey {
+        tenant_id: String,
+        kid: String,
+        at_secs: i64,
+    },
 }
 
 impl MetaCommand {
@@ -939,6 +948,9 @@ impl MetaCommand {
             Self::StartTenantKeyCounter {} | Self::RecordTenantKeyCensus { .. } => {
                 super::TENANT_KEY_REPORTS_LEVEL
             }
+            // A member before level 67 cannot decode it, and would keep a
+            // sealed version the others removed.
+            Self::RetireTenantEncryptionKey { .. } => super::TENANT_KEY_RETIRE_LEVEL,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }
@@ -1088,6 +1100,10 @@ pub enum MetaResponse {
     },
     EncryptionKeys {
         keys: crate::model::TenantEncryptionKeys,
+    },
+    /// What `RetireTenantEncryptionKey` did.
+    KeyRetire {
+        outcome: crate::model::RetireOutcome,
     },
     /// The leader's delete fences, for `LeaderRequest::DeleteFences`. Never
     /// the answer to a command.
@@ -1311,6 +1327,10 @@ const IMPORT_STATE_OP: &str = "import_state";
 /// From level 37 a node delete also forgets the node's report stamps, and
 /// below it never does.
 ///
+/// A tenant key retire (`retire_tenant_encryption_key`, level 67) is refused
+/// below its level like a switch command: a member that could not decode it
+/// would keep the sealed version the others removed.
+///
 /// From level 66 a node delete carries `needs_dead`, a dead declaration
 /// `unstored`, a registration `dead_by_storage`, a tenant key add `count`
 /// and an import `fence_keys`; below it none does, and a registration loses
@@ -1341,6 +1361,8 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
             "a tenant key census"
         } else if gated == START_KEY_COUNTER_OP {
             "the tenant key counter"
+        } else if gated == RETIRE_KEY_OP {
+            "retiring a tenant key version"
         } else {
             "a shard's switch to Raft"
         };
@@ -1581,6 +1603,9 @@ const START_KEY_COUNTER_OP: &str = "start_tenant_key_counter";
 /// A broker's tenant key census, by op.
 const KEY_CENSUS_OP: &str = "record_tenant_key_census";
 
+/// A tenant key version's retire, by op.
+const RETIRE_KEY_OP: &str = "retire_tenant_encryption_key";
+
 /// Ops of commands retired with the hybrid. A new command never takes one: an
 /// older build's log may hold it, and members built from different commits
 /// would apply that entry differently.
@@ -1598,6 +1623,7 @@ fn is_gated(op: &str) -> bool {
         || op == ABANDON_EPOCH_OP
         || op == START_KEY_COUNTER_OP
         || op == KEY_CENSUS_OP
+        || op == RETIRE_KEY_OP
 }
 
 /// A command's op. Decoded owned, so an escaped spelling still counts.

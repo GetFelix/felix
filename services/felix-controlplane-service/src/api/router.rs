@@ -336,7 +336,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/tenants/{tenant_id}/encryption-keys/{kid}",
-            axum::routing::put(auth::encryption_keys::reseal_encryption_key),
+            axum::routing::put(auth::encryption_keys::reseal_encryption_key)
+                .delete(auth::encryption_keys::retire_encryption_key),
         )
         .route(
             "/v1/tenants/{tenant_id}/encryption-keys/{kid}/retirement",

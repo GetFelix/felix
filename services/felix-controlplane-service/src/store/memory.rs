@@ -1357,6 +1357,17 @@ impl InMemoryStore {
         encryption_keys::add(self, tenant_id, key, count).await
     }
 
+    /// `RetireTenantEncryptionKey`, checked against the state as it is now.
+    pub(crate) async fn apply_retire_tenant_encryption_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+        at_secs: i64,
+        level: u16,
+    ) -> StoreResult<crate::model::RetireOutcome> {
+        key_census::retire(self, tenant_id, kid, at_secs, level).await
+    }
+
     /// `StartTenantKeyCounter`: 1 if it has not started.
     pub(crate) async fn apply_start_tenant_key_counter(&self) -> u64 {
         key_census::start_counter(self).await

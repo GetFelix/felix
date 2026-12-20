@@ -302,8 +302,7 @@ fn census_request(
 
 /// A broker reports its census against the key seq the snapshot answered;
 /// the retirement check reads the census back and names what holds a
-/// version. Nothing is retirable at this build: the retire command needs
-/// metadata version 67.
+/// version.
 #[tokio::test]
 async fn a_census_is_reported_and_the_retirement_check_reads_it() {
     let root = LocalCustody::generate().unwrap();
@@ -444,7 +443,6 @@ async fn a_census_is_reported_and_the_retirement_check_reads_it() {
                 "kid": old,
                 "retirable": false,
                 "blocking": [
-                    { "reason": "metadata_level" },
                     { "node_id": "broker-k", "reason": "old_build" },
                     { "node_id": "broker-k", "reason": "holds_keyrings", "keyrings": 2 },
                 ],
@@ -462,4 +460,166 @@ async fn a_census_is_reported_and_the_retirement_check_reads_it() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// A retire needs `tenant.manage` on the cluster, answers 409 with what
+/// blocks it, and once nothing does, removes the sealed form and leaves a
+/// tombstone the key answer names. A retried retire answers 200 again.
+#[tokio::test]
+async fn a_retire_needs_the_cluster_and_a_clear_census() {
+    let root = LocalCustody::generate().unwrap();
+    let public: Arc<dyn KeyCustody> =
+        Arc::new(LocalCustody::from_public_file_bytes(&root.public_file_bytes()).unwrap());
+    let (app, store, keys) = setup_with_root(Some(public)).await;
+    let manager = token(&keys, vec!["tenant.manage:tenant:t1"]);
+    let operator = token(&keys, vec!["tenant.manage:cluster:*"]);
+    let broker = token(&keys, vec!["node.manage:node:broker-r"]);
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(request("POST", &manager))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let held = store.get_tenant_encryption_keys("t1").await.unwrap();
+    let (old, current) = (held.keys[0].kid.clone(), held.current.clone());
+    let retire_uri = format!("/v1/tenants/t1/encryption-keys/{old}");
+
+    for (who, status) in [
+        (&manager, StatusCode::FORBIDDEN),
+        (&broker, StatusCode::FORBIDDEN),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(census_request("DELETE", &retire_uri, who, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    let response = app
+        .clone()
+        .oneshot(census_request(
+            "DELETE",
+            "/v1/tenants/t1/encryption-keys/nope",
+            &operator,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app
+        .clone()
+        .oneshot(census_request("DELETE", &retire_uri, &operator, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let blocked: serde_json::Value = read_json(response).await;
+    assert_eq!(
+        blocked,
+        serde_json::json!({
+            "kid": old,
+            "retirable": false,
+            "blocking": [{ "reason": "no_nodes" }],
+        })
+    );
+    let response = app
+        .clone()
+        .oneshot(census_request(
+            "DELETE",
+            &format!("/v1/tenants/t1/encryption-keys/{current}"),
+            &operator,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let blocked: serde_json::Value = read_json(response).await;
+    assert_eq!(blocked["blocking"][0]["reason"], "current", "{blocked}");
+
+    use felix_controlplane_service::model::{Node, NodeLifecycle, NodeSpec, NodeStatus};
+    let registered = store
+        .register_node(Node {
+            node_id: "broker-r".to_string(),
+            spec: NodeSpec {
+                advertise_addr: "10.0.0.5:7901".to_string(),
+                client_addr: None,
+                kafka_addr: None,
+                region: "us-west-2".to_string(),
+                zone: None,
+                labels: Default::default(),
+                capacity: Default::default(),
+            },
+            status: NodeStatus {
+                lifecycle: NodeLifecycle::Live,
+                last_heartbeat_at_millis: 1,
+                registered_at_millis: 1,
+                incarnation: 0,
+                features: ["tenant_key_retire".to_string()].into(),
+                storage_id: Some("d".repeat(32)),
+            },
+        })
+        .await
+        .unwrap();
+    let seq = store.tenant_keys_seq().await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(census_request(
+            "PUT",
+            "/v1/nodes/broker-r/tenant-key-census",
+            &broker,
+            Some(serde_json::json!({
+                "incarnation": registered.status.incarnation,
+                "registered_at_millis": registered.status.registered_at_millis,
+                "storage_id": "d".repeat(32),
+                "keys_seq": seq,
+                "complete": true,
+                "older": [{ "kid": current, "keyrings": 4, "offloaded": 0 }],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(census_request("DELETE", &retire_uri, &operator, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let after: serde_json::Value = read_json(response).await;
+        assert_eq!(after["current"], current.as_str());
+        assert_eq!(after["keys"].as_array().unwrap().len(), 1);
+        assert_eq!(after["retired"][0]["kid"], old.as_str(), "{after}");
+        assert!(after["retired"][0].get("sealed").is_none());
+    }
+    let viewer = token(&keys, vec!["node.view:cluster:*"]);
+    let response = app
+        .clone()
+        .oneshot(census_request("GET", "/v1/encryption-keys", &viewer, None))
+        .await
+        .unwrap();
+    let snapshot: serde_json::Value = read_json(response).await;
+    assert_eq!(snapshot["seq"], seq + 1, "a retire raises the counter");
+    assert_eq!(snapshot["tenants"]["t1"]["retired"][0]["kid"], old.as_str());
+    assert!(
+        !snapshot.to_string().contains(&held.keys[0].sealed),
+        "the sealed form is gone"
+    );
+    let response = app
+        .clone()
+        .oneshot(census_request(
+            "GET",
+            &format!("{retire_uri}/retirement"),
+            &viewer,
+            None,
+        ))
+        .await
+        .unwrap();
+    let check: serde_json::Value = read_json(response).await;
+    assert_eq!(
+        check,
+        serde_json::json!({ "kid": old, "retirable": false, "blocking": [], "retired": true })
+    );
 }

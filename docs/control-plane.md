@@ -830,7 +830,7 @@ and a request against it answers `401` whatever the token says.
 
 | Endpoint | Requires | Minted from |
 | --- | --- | --- |
-| `GET/POST /v1/tenants`, `DELETE /v1/tenants/{id}`, `PUT /v1/tenants/{t}/encryption-keys/{kid}` | `tenant.manage:cluster:*` | any tenant; the `tid` only picks the keys |
+| `GET/POST /v1/tenants`, `DELETE /v1/tenants/{id}`, `PUT` and `DELETE /v1/tenants/{t}/encryption-keys/{kid}` | `tenant.manage:cluster:*` | any tenant; the `tid` only picks the keys |
 | `/v1/tenants/{t}/namespaces[/{ns}]` | `ns.manage` over `namespace:{t}/{ns}` | tenant `t` |
 | `/v1/tenants/{t}/namespaces/{ns}/streams[/{s}]` | `stream.manage` over `stream:{t}/{ns}/{s}`; a create also takes `stream.create` when it sets no `mount` | tenant `t` |
 | `/v1/tenants/{t}/namespaces/{ns}/caches[/{c}]` | `cache.manage` over `cache:{t}/{ns}/{c}` | tenant `t` |

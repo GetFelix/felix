@@ -367,6 +367,47 @@ count, and no tenant admin can grant it.
 **What to do.** Mint a token with the grant, or fix the tenant the client
 authenticates under. See [Authentication and RBAC](/security/authentication/).
 
+## A tenant key version will not retire
+
+**What you see.** `DELETE /v1/tenants/{tenant}/encryption-keys/{kid}` answers
+`409` with `"retirable": false` and a `blocking` list. Nothing was retired.
+
+**How to read it.** A retire removes the version's sealed private half for
+good, so the control plane refuses it until every node not declared dead has
+reported, since the version stopped being current, that nothing on its disk
+needs it. Read the same list without retiring:
+
+```bash
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" \
+  http://controlplane:8443/v1/tenants/acme/encryption-keys/$KID/retirement
+```
+
+Each entry names a reason, and per node the node id:
+
+| Reason | What it means | What clears it |
+| --- | --- | --- |
+| `metadata_level` | a control-plane member runs a build before metadata level 67 | upgrade every member |
+| `current` | the version is the tenant's current one | rotate first: `POST /v1/tenants/{tenant}/encryption-keys` |
+| `no_nodes` | no node is registered, so nothing has been proven | start the brokers |
+| `old_build` | the node runs a build that would not keep a retired version it still needs | upgrade the broker |
+| `never_reported` | no census from the node's current registration: it has not sent one yet, or it is down | wait for the broker to report (it counts at start and every 10 minutes), bring it back, or declare it dead if its disk is gone for good |
+| `report_predates_rotation` | the node's census was counted against keys from before the rotation, or the tenant's new key does not open there | wait for its next census; if it stays, see `behind` in the broker's `GET /encryption/tenant-keys` |
+| `incomplete` | the node's census could not read every keyring | read `census.incomplete` on the broker's `GET /encryption/tenant-keys` |
+| `holds_keyrings` | keyrings on the node are still wrapped to the version | wait for the rewrap pass, which runs after each rotation at 64 keyrings a second; `felix_tenant_keys_rewrap_at_rest_failed_total` and `felix_tenant_keys_rewrap_at_rest_skipped` show what it cannot move |
+| `holds_offloaded` | offloaded segments were uploaded under the version | they keep it pinned until their manifest entries go; retention does not remove them yet ([#3983](https://github.com/GetFelix/felix/issues/3983)) |
+| `unsure` | offloaded segments of the tenant from before manifests named a version | as for `holds_offloaded` |
+
+A `down` or `left` node blocks like a live one: its disk can come back with
+what it held. Declare it dead only once that disk is gone or wiped
+(`felixctl node declare-dead`); see [Scaling](/deployment/scaling/).
+
+**What to do.** Clear each reason, check again, then retire. After a retire,
+take new backups of broker data directories: a backup from before it holds
+keyrings only its own copy of the tenant keys can open. On each broker,
+`felix_tenant_keys_retired_still_held` above 0 means a keyring there still
+needed the version when it was retired; the broker keeps the version, rewraps
+those keyrings and logs each directory, then drops it.
+
 ## Local disk is filling while offload is on
 
 **What you see.** With `FELIX_DURABLE_OFFLOAD_DIR` set, a broker's data disk

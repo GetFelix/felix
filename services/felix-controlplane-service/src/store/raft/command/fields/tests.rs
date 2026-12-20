@@ -361,6 +361,11 @@ fn encryption_keys() -> crate::model::TenantEncryptionKeys {
     crate::model::TenantEncryptionKeys {
         current: s("k"),
         keys: vec![encryption_key()],
+        retired: vec![crate::model::RetiredEncryptionKey {
+            kid: s("r"),
+            created_at_secs: 1,
+            retired_at_secs: 2,
+        }],
     }
 }
 
@@ -1017,6 +1022,11 @@ fn commands() -> Vec<MetaCommand> {
             node_id: s("b"),
             census: key_census(),
         },
+        MetaCommand::RetireTenantEncryptionKey {
+            tenant_id: s("t"),
+            kid: s("k"),
+            at_secs: 1,
+        },
     ]
 }
 
@@ -1093,6 +1103,7 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::ResealTenantEncryptionKey { .. } => "reseal_tenant_encryption_key",
         MetaCommand::StartTenantKeyCounter { .. } => "start_tenant_key_counter",
         MetaCommand::RecordTenantKeyCensus { .. } => "record_tenant_key_census",
+        MetaCommand::RetireTenantEncryptionKey { .. } => "retire_tenant_encryption_key",
     }
 }
 
