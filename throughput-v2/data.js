@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797792641248,
+  "lastUpdate": 1797800601770,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88504,6 +88504,58 @@ window.BENCHMARK_DATA = {
             "range": "12257.03",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1034021.34\nmean: 1034332.25\nstdev: 12257.03\ncv: 1.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fca30e3334d0a63f28fe637a85363024bb2da83c",
+          "message": "broker: drop a retired tenant key version only after a clear census (#3953 step 7) (#3991)\n\n* controlplane: retire a tenant key version at metadata level 67 (#3953 step 7)\n\nDELETE /v1/tenants/{t}/encryption-keys/{kid} retires a version. It needs\ntenant.manage:cluster:*. The proposer runs the retirement check to answer\nearly, and the RetireTenantEncryptionKey command runs it again as it\napplies, against every node record, so a registration or census committed\nin between refuses it. A refusal answers 409 with the blocking list and\nchanges nothing. A retire removes the sealed form, keeps a tombstone\n(listed as `retired` in the key answers), raises the key counter, and frees\na slot under the 16-version cap; a retired id is never added again, and a\nretried retire answers 200. The command and the tombstone are level 67,\nrefused below it by the proposer and by the leader. No broker reports\ntenant_key_retire yet, so nothing is retirable until the broker side lands.\n\nSpec-Unaffected: implements the retire action of docs/formal/FelixTenantKeyRetire.tla (checked at apply against every record, counter raised); no spec change.\n\n* broker: drop a retired tenant key version only after a clear census (#3953 step 7)\n\nBrokers now report tenant_key_retire. A retired version an answer names\nis noted per tenant, only for tenants that answer applied for and are not\nbehind. A census takes the noted set before it walks, and after a\ncomplete walk drops from memory and from the tenant_keys copy each noted\nversion it found nothing under, unless the tenant has unsure offloaded\nsegments or the version is current here. A version the census still finds\nis kept so its keyrings can be rewrapped, its directories are logged, and\nfelix_tenant_keys_retired_still_held counts it. A restart forgets the\nnoted set, so a broker never drops on a census from before it saw the\nretire. Census now names the directories behind each version's count.\n\nSpec-Unaffected: implements the broker salvage rule of docs/formal/FelixTenantKeyRetire.tla (KeysKept); no spec change.\n\n* controlplane: answer a repeated retire without proposing; label the metric from the apply\n\nA retire of a version already retired answers 200 from the check and\nproposes nothing. The apply now says whether it retired the version or\nfound it retired, so a retire that loses a race counts as already_retired.\nThe API page's 409 wording matches what a member below level 67 gets.\n\nSpec-Unaffected: answer and metric only; the apply's decision is unchanged.\n\n* controlplane: answer a repeated retire without proposing; label the metric from the apply\n\nA retire of a version already retired answers 200 from the check and\nproposes nothing. The apply now says whether it retired the version or\nfound it retired, so a retire that loses a race counts as already_retired.\nThe API page's 409 wording matches what a member below level 67 gets.\n\nSpec-Unaffected: answer and metric only; the apply's decision is unchanged.\n\n* broker: salvage drops only versions still retired after the census\n\nA census reads the retired set before it walks. An answer during the walk\ncan list a version again, after a control plane restored from an older\nbackup; salvage now checks the current set under the held lock, so that\nversion stays. Tests for that case and for a retire named for a tenant\nthat is behind.\n\nSpec-Unaffected: narrows when a broker drops a key; KeysKept unchanged.\n\n* broker: un-retire a re-listed version before its answer applies\n\nA census could drop a version between an answer that lists it again\nbeing applied and that answer clearing it from the retired set, and the\nnext refresh, finding the copy unchanged, would not put it back. The\nretired set and the dropped set now lose re-listed versions as the answer\narrives, before it applies, and a refresh that brings a dropped version\nback applies even when the copy is unchanged.\n\nSpec-Unaffected: a broker keeps a key in more cases; KeysKept unchanged.\n\n* broker: salvage reads the retired set under dropped; re-hold any listed version\n\nSalvage read the retired set before taking the dropped lock, so an\nun-retire could fall in between and miss the version it was about to\ndrop. It now reads it under that lock. A refresh applies whenever the\nanswer lists a version a held tenant that is not behind lacks, instead of\nonly when an un-retire just cleared one, so a failed apply cannot lose it.\n\nSpec-Unaffected: a broker keeps a key in more cases; KeysKept unchanged.",
+          "timestamp": "2026-12-20T20:54:43Z",
+          "tree_id": "03c424b3d2df4593eb8cdb4d5fcf913e1a54a411",
+          "url": "https://github.com/GetFelix/felix/commit/fca30e3334d0a63f28fe637a85363024bb2da83c"
+        },
+        "date": 1797800601190,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 552482.2,
+            "range": "28601.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 552482.20\nmean: 544684.50\nstdev: 28601.37\ncv: 5.25%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 552482.2,
+            "range": "28601.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 552482.20\nmean: 544684.50\nstdev: 28601.37\ncv: 5.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 123709.02,
+            "range": "657.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 123709.02\nmean: 123768.18\nstdev: 657.69\ncv: 0.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1237090.22,
+            "range": "6576.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1237090.22\nmean: 1237681.83\nstdev: 6576.91\ncv: 0.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
