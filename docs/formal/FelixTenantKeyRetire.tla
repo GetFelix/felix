@@ -117,7 +117,11 @@ ShardTenant(s) == T1
 MaxIdx(t) == IF t = T1 THEN MaxIdx1 ELSE MaxIdx2
 TenantVers(t) == {<<t, i>> : i \in 1..MaxIdx(t)}
 V == TenantVers(T1) \cup TenantVers(T2)
-Locs == {<<k, s>> : k \in {"dir", "kept", "build"}, s \in Shards}
+\* `.kept/` and building directories stay empty when nothing moves or copies a
+\* keyring there, so the walk skips them then.
+LocKinds == {"dir"} \cup (IF MaxKept > 0 THEN {"kept"} ELSE {})
+                    \cup (IF MaxCopies > 0 THEN {"build"} ELSE {})
+Locs == {<<k, s>> : k \in LocKinds, s \in Shards}
 Max(x, y) == IF x > y THEN x ELSE y
 
 InitNid == CHOOSE f \in [Disks -> NodeIds] : \A d, e \in Disks : d /= e => f[d] /= f[e]
