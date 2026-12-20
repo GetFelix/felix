@@ -107,6 +107,36 @@ fn closed_shards_kept_copies_and_building_copies_are_counted() {
     assert_eq!(count(&census, old), 4);
 }
 
+/// A census names where each version is needed, so a broker told to drop
+/// one can say which directories still hold it.
+#[test]
+fn a_census_names_the_directories_behind_each_count() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let new = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join("t/ns/orders/0"), &held, old);
+    keyring_in(&root.join(".kept/orders-1.7"), &held, old);
+    keyring_in(&root.join("t/ns/orders/2"), &held, new);
+
+    let census = Census::take(&[root.to_path_buf()], &source(&held));
+    let names = |version| -> Vec<std::path::PathBuf> {
+        census.dirs[&version]
+            .iter()
+            .map(|dir| dir.strip_prefix(root).unwrap().to_path_buf())
+            .collect()
+    };
+    assert_eq!(
+        names(old),
+        vec![
+            std::path::PathBuf::from(".kept/orders-1.7"),
+            std::path::PathBuf::from("t/ns/orders/0"),
+        ]
+    );
+    assert_eq!(names(new), vec![std::path::PathBuf::from("t/ns/orders/2")]);
+}
+
 #[test]
 fn deleted_and_discarded_directories_are_not_counted() {
     let held = Arc::new(Held::default());

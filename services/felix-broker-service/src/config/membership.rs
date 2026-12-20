@@ -216,10 +216,12 @@ fn features_for(fences: bool) -> std::collections::BTreeSet<String> {
         // (`begin_open` in shards/lifecycle.rs).
         .chain(fences.then(|| felix_common::fleet::FENCES_EVERY_CHANGE.name().to_string()))
         // This build's leaders name the followers holding the start record,
-        // and it keeps a wiped copy from voting or counting.
+        // and it keeps a wiped copy from voting or counting. It also keeps a
+        // retired tenant key version it still needs.
         .chain([
             felix_common::fleet::START_HOLDERS.name().to_string(),
             felix_common::fleet::NON_VOTING.name().to_string(),
+            felix_common::fleet::TENANT_KEY_RETIRE.name().to_string(),
         ])
         .collect()
 }
