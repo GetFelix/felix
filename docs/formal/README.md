@@ -851,7 +851,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireFleetKept.cfg` | two brokers, a keyring moved into `.kept/` and copied back, a restart, a declare-dead and a record delete | pass the same |
 | `FelixTenantKeyRetireFleetCopy.cfg` | two brokers, a frame copy, a restart, a declare-dead and a record delete | pass the same |
 | `FelixTenantKeyRetireFleetOffload.cfg` | two brokers, an upload, a restart, a declare-dead and a record delete | pass the same |
-| `FelixTenantKeyRetireFleetImportCreate.cfg` | two brokers, a keyring made and an import | pass the same |
+| `FelixTenantKeyRetireFleetImportCreate.cfg` | two brokers, a keyring made and an import | pass the same (41.7M distinct states, 27 minutes) |
 | `FelixTenantKeyRetireFleetRestoreCreate.cfg` | two brokers, a keyring made, a restart, a restore with or without a rotation and a declare-dead | pass the same (31.5M distinct states, 14 minutes) |
 | `FelixTenantKeyRetireReachAfterImport.cfg` | witness: a version is retired after an import | violate `NeverRetiresAfterImport` |
 | `FelixTenantKeyRetireReachAfterDelete.cfg` | witness: a version is retired after a record delete | violate `NeverRetiresAfterDelete` |
@@ -884,7 +884,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireCountOffloaded.cfg` | offloaded entries are not counted | violate `RetireSafe` |
 | `FelixTenantKeyRetireKeyFromAnswer.cfg` | a keyring made from the key copy before any answer of this process | violate `RetireSafe` |
 | `FelixTenantKeyRetireCurrentFilterFleet.cfg` | `CurrentFilter` across two brokers with a keyring made, a restart, a declare-dead and a delete | pass |
-| `FelixTenantKeyRetireImportFloorFleet.cfg` | `ImportFloor` across two brokers with a restart | PENDING |
+| `FelixTenantKeyRetireImportFloorFleet.cfg` | `ImportFloor` across two brokers | pass |
 | `FelixRaftCacheTrimReachForgotten.cfg` | witness: a late copy below the floor answers "forgotten" | violate `NeverForgotten` |
 | `FelixRaftCacheTrimReachRetryAboveFloor.cfg` | witness: a retry commits after the floor passed the other request and keeps its answer | violate `NeverRetryAboveFloor` |
 | `FelixRaftCacheTrimReachRetryAfterRetire.cfg` | witness: a late copy commits after the retire entry | violate `NeverRetryAfterRetire` |
