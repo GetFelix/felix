@@ -1386,7 +1386,7 @@ impl DiskLog {
         }
         // Before recovery, which needs it to tell a segment that was
         // offloaded from one that was lost.
-        let manifest = offload::manifest::load_for(&dir, config.keys.as_ref())?;
+        let manifest = offload::manifest::load_for(&dir, config.keys.is_some())?;
         // Before the segments are looked at, so recovery sees the cut log.
         if let Some(marker) = durable_mark::load_poison(&dir) {
             recovery::after_poison(&dir, &label, marker)?;

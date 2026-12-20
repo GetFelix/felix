@@ -66,9 +66,6 @@ struct Shared {
     /// so a key still held here is not dropped.
     handed_out: Mutex<Vec<std::sync::Weak<OpenKeyring>>>,
     rotator: Option<Rotator>,
-    /// Set when this handle made its keyring, until a log's open that was
-    /// the first to see the shard sealed claims it.
-    created_unclaimed: AtomicBool,
 }
 
 impl Drop for Shared {
@@ -191,23 +188,7 @@ impl SegmentKeys {
             sealed_bytes,
             handed_out: Mutex::new(Vec::new()),
             rotator,
-            created_unclaimed: AtomicBool::new(false),
         }))
-    }
-
-    /// Note that this handle made its keyring, so the shard was plaintext
-    /// until now.
-    pub(crate) fn mark_created(&self) {
-        self.0.created_unclaimed.store(true, Ordering::Release);
-    }
-
-    /// Whether the keyring was made since a log last claimed it.
-    pub(crate) fn created_unclaimed(&self) -> bool {
-        self.0.created_unclaimed.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn claim_created(&self) {
-        self.0.created_unclaimed.store(false, Ordering::Release);
     }
 
     /// A handle that does not keep these keys open, for a registry.

@@ -375,29 +375,33 @@ pub(crate) fn load(dir: &Path) -> Result<Manifest> {
     load_as(dir, UploadedUnder::Unknown)
 }
 
-/// [`load`] for a shard opened with `keys`.
-///
-/// Version 1 entries were uploaded with no keyring, unless the shard already
-/// had one before this open. When this open made the keyring, they are
-/// rewritten now as version 2 with explicit tags, so a later open never has
-/// to guess. Finalizing encrypted storage already rules out a rollback.
-pub(crate) fn load_for(
-    dir: &Path,
-    keys: Option<&crate::encryption::SegmentKeys>,
-) -> Result<Manifest> {
-    let Some(keys) = keys else {
-        return load_as(dir, UploadedUnder::NoTenantKey);
-    };
-    if !keys.created_unclaimed() {
-        return load_as(dir, UploadedUnder::Unknown);
-    }
+/// [`load`] for a shard that does or does not have a keyring. A version 1
+/// entry of a shard that has one reads as unknown, unless
+/// [`tag_plaintext_entries`] rewrote it when the keyring was made.
+pub(crate) fn load_for(dir: &Path, has_keyring: bool) -> Result<Manifest> {
+    load_as(
+        dir,
+        if has_keyring {
+            UploadedUnder::Unknown
+        } else {
+            UploadedUnder::NoTenantKey
+        },
+    )
+}
+
+/// Rewrite a version 1 manifest as version 2 with every entry tagged "no
+/// tenant key", for a plaintext shard about to get its keyring. Run before
+/// the keyring is stored so no open can see the keyring and still guess.
+/// Only reached once encrypted storage is finalized, which rules out a
+/// rollback to a build that reads only version 1. Does nothing for a
+/// manifest that is absent, empty or already version 2.
+pub(crate) fn tag_plaintext_entries(dir: &Path) -> Result<()> {
     let mut manifest = load_as(dir, UploadedUnder::NoTenantKey)?;
-    if !manifest.entries.is_empty() {
-        manifest.keyed = true;
-        store(dir, &manifest)?;
+    if manifest.entries.is_empty() || manifest.keyed {
+        return Ok(());
     }
-    keys.claim_created();
-    Ok(manifest)
+    manifest.keyed = true;
+    store(dir, &manifest)
 }
 
 /// [`load`], reading version 1 entries as `v1_entries`. A shard with no

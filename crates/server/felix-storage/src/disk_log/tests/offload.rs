@@ -886,8 +886,13 @@ mod key_versions {
 
         let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
         let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&key))) as _);
+        // A keyring made and then no open before a crash.
+        source
+            .open(&dir.path().join("log"), "acme")
+            .expect("keyring")
+            .expect("sealed");
+        assert_eq!(version(), 2, "tagged before the keyring was stored");
         for round in 0..2 {
-            // The first open makes the keyring; the second finds it.
             let keys = source
                 .open(&dir.path().join("log"), "acme")
                 .expect("keyring")
