@@ -842,7 +842,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetire.cfg` | `FelixTenantKeyRetire.tla`: one broker, two versions of one tenant and one of another, a key that may fail to open, a keyring made, moved into `.kept/` and copied back, a frame copy, an upload and an offloaded entry naming no version, with both fixes | pass `KeysKept` and `RetireSafe` (10.9M distinct states, about 5 minutes) |
 | `FelixTenantKeyRetireRestore.cfg` | one broker, three versions, a restart and a restore with or without a storage id rotation, before or after a retire | pass the same |
 | `FelixTenantKeyRetireFleetDead.cfg` | two brokers, a restore with or without a rotation, a disk started under a third node id, a declare-dead | pass the same |
-| `FelixTenantKeyRetireFleetImport.cfg` | two brokers, a record delete and an import of a control-plane backup | pass the same |
+| `FelixTenantKeyRetireFleetImport.cfg` | two brokers, a record delete and an import of a control-plane backup | pass the same (25.9M distinct states, 15 minutes) |
 | `FelixTenantKeyRetireFleetImportOneDisk.cfg` | one disk under two node ids in turn, a record delete and an import | pass the same |
 | `FelixTenantKeyRetireLevels.cfg` | one broker from metadata level 65, a key that may fail to open | pass the same |
 | `FelixTenantKeyRetireReachRetire.cfg` | witness: a version is retired | violate `NeverRetires` |
