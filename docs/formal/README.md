@@ -16,8 +16,9 @@ segment log (its log, elections, membership, leases, sleep, reads, sessions,
 caches, idempotent and conditional publishes, and re-forming a group),
 `FelixPlacementPacing` for the control plane's placement limits,
 `FelixAtomicCommit` and `FelixHeadTrim` for what a Raft log
-carries on top of its records, and `FelixCrossShardCommit` for commits across
-shards. The hybrid engine's models are deleted; the v0.7.0 tag holds them. See
+carries on top of its records, `FelixCrossShardCommit` for commits across
+shards, and `FelixTenantKeyRetire` for retiring a tenant key version. The
+hybrid engine's models are deleted; the v0.7.0 tag holds them. See
 [hybrid-retirement.md](../hybrid-retirement.md).
 
 [invariants.md](../invariants.md) lists each promise Felix makes with the
@@ -3717,6 +3718,74 @@ Not modelled: readers and their handoff, process restarts (two processes
 with one node id is #2911), a reply that passed its answer check before the
 close landed, more than one control-plane instance, and which live broker
 placement chooses.
+
+### Retiring a tenant key version
+
+`FelixTenantKeyRetire.tla` checks the rule in
+[tenant-key-retirement-design.md](../tenant-key-retirement-design.md): the
+control plane retires a tenant key version only once every registered node
+not declared dead has a census report that clears it. A wrong retire leaves a
+shard copy unreadable for good, and every way the check can go wrong is an
+interleaving between processes, so the model has the brokers, their disks and
+the control plane, each step on its own.
+
+The control plane keeps each tenant's versions and current one, the key
+counter, the sequence at which each version stopped being current, one record
+per node id with its last accepted census, the declared-dead storage ids, and
+one backup that an import puts back. A disk has a shard directory, copies
+under `.kept/`, a frame copy's building directory, its copy of the tenant
+keys, its storage id and the one it rotated from, and offloaded entries that
+name a version or, from before the field, none. A broker makes keyrings in the
+steps of `open_new` (pin, read the key under the creation lock, store, record
+the change, drop the handle), rewraps them, moves one into `.kept/` and copies
+it back, runs a frame copy, refreshes its keys (a tenant's new key may fail to
+open), and takes a census: it walks the locations one at a time in any order,
+re-reads those in the change log, and ends under the exclusive creation lock.
+Restarts, restores of an earlier disk backup with or without a storage id
+rotation, a disk started under another node id, declare-dead, record deletes,
+imports and the metadata levels from 65 are actions too.
+
+Two invariants hold over every disk whose broker runs registered.
+`KeysKept`: each keyring on it is wrapped to a version its broker holds or the
+control plane still has. `RetireSafe`: no keyring on it, none it is making,
+and no offloaded entry of it is wrapped to a retired version, unless the disk
+was restored, or never registered, at a time the control plane could not know
+about it. That case is the salvage rule's, and `KeysKept` checks the rule.
+
+The model found two holes, and the passing configurations include a fix for
+each (`Fixes`):
+
+- A rename into `.kept/`, or a carried keyring, records itself in the change
+  log after it completes, as the design says. The census's last read of the
+  counter can land in between: the walk lists `.kept/` before the rename and
+  the shard directory after it, finds nothing in the log, and the version is
+  retired with the kept keyring under it (`RecordAfter`). The fix,
+  `record_with_op`, makes a write and its record one step to the census, for
+  example by holding the creation lock shared across both.
+- A record delete is refused only while its census would block a version that
+  is not current. A stopped node holding keyrings under the current version,
+  or with no census at all, is deleted; the version is rotated and retired
+  without it, and the node comes back (`DeleteCurrent`). The fix,
+  `delete_counts_current`, refuses the delete while the census is missing or
+  names any version.
+
+Each other configuration takes out one fence (`Removed`) and finds its
+counterexample, except four whose fence is covered by another:
+
+- `Registry` and `CounterUnderLock`: the registry and the change recorded
+  under the creation lock each catch a keyring made with the old key on their
+  own. `RegistryCounterAfterLock` removes both and finds the loss.
+- `ImportFloor`: the import sets the counter above both the store's and the
+  backup's, so a report from before the import is already below every later
+  supersession.
+- `CurrentFilter`: a report that clears a version comes from a broker that
+  applied the rotation, so the broker's current version is never the retired
+  one.
+
+Not modelled: metadata replicas (a control-plane step is one atomic read and
+write), the `tenant_key_retire` feature, `.deleted/` and `.discarded/`, a node
+with no storage id, a declare-dead of a running node, a backup restored without
+its key copy or after a root rotation, and keyring copies in the object store.
 
 ## How CI checks the models
 

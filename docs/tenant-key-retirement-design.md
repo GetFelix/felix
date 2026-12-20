@@ -616,6 +616,30 @@ the report, a salvage drop on a census from before the retire, no change
 counter, the counter raised after the creation lock is let go, and a
 registration that does not send the storage id it rotated from. TLC runs on the GCP box or in Actions, not on a laptop.
 
+The model is [`docs/formal/FelixTenantKeyRetire.tla`](formal/FelixTenantKeyRetire.tla),
+and [its section of the formal README](formal/README.md#retiring-a-tenant-key-version)
+lists each configuration and what it found. It found two holes in the rules
+above, and its passing configurations include a fix for each:
+
+- A rename or carried keyring records itself in the change log after it
+  completes, so the census's last read of the counter can fall in between:
+  the walk lists `.kept/` before a copy rotation renames the shard into it
+  and the shard directory after, finds nothing in the log, and the version
+  is retired with the kept keyring under it. The write and its record have
+  to be one step to the census, for example by holding the creation lock
+  shared across both.
+- A delete is refused only while the census would block a version that is
+  not current. A stopped node with keyrings under the current version, or
+  with no census at all, can be deleted; the version is then rotated and
+  retired without it, and the node comes back. The delete has to be refused
+  while the census is missing or names any version.
+
+Four fences are each covered by another on their own: the handle registry
+and recording the change under the creation lock cover each other, the
+import's report floor is covered by the counter going above both the
+store's and the backup's, and leaving the broker's current version out of
+the report is covered by the `keys_seq` check.
+
 ## Plan
 
 Each step is one pull request with its tests. Steps 1 to 4 are safe to
