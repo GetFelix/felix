@@ -105,6 +105,11 @@ pub(crate) async fn report_censuses(
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(CHECK_EVERY) => {}
         }
+        // Stamped at send time, not when the census finished. Within one
+        // process that is the same: a registration after the census is
+        // this process again on the same disk, since a start on a replaced
+        // or restored directory is a new process. A census from before it
+        // still counts that disk.
         let Some(registration) = (reporter.registration)() else {
             continue;
         };
