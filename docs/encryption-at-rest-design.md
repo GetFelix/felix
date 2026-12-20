@@ -310,7 +310,13 @@ has applied for it in this process (`TenantKeys::answered`): the copy may come
 from a restored backup and name as current a version retired since. So with the
 control plane unreachable at start, shards that already have a keyring open
 and serve, but no new encrypted shard can be made; such an open is refused as
-unavailable (`KeyringError::Unanswered`) and retried once an answer applies. The broker warns once per tenant
+unavailable (`KeyringError::Unanswered`) and retried once an answer applies.
+The same holds for a tenant the broker has keys for that the control plane no
+longer lists: it keeps its keys and its existing shards, but gets no new
+encrypted shard until it is listed again. The broker asks about such a tenant
+at most every 30 seconds while its opens are refused. The offline
+`felix-broker reencrypt` takes the copy the same way, so it rotates data keys
+but never moves a keyring to another tenant key version. The broker warns once per tenant
 per outage (reason `control plane unreachable` or `tenant not yet resolved`),
 and the metrics listener's `GET /encryption/tenant-keys` reports
 `unresolved_tenants`, `control_plane_reachable`, `keyrings_on_older_keys`

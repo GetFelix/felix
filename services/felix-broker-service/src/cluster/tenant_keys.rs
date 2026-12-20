@@ -20,7 +20,8 @@
 //! lost state than a tenant that stopped encrypting, and a shard opened then
 //! would write in the clear. Such a tenant keeps its keys and stays
 //! encrypting, the copy in the data directory keeps its entry, and the
-//! broker warns. Older keys stay held too, because a shard's keyring names
+//! broker warns. Since no answer names its keys, it gets no new keyring
+//! until it is listed again. Older keys stay held too, because a shard's keyring names
 //! the key it was wrapped to. After each refresh pass the broker rewraps
 //! every open shard's keyring still on an older key, and a shard opened later
 //! is rewrapped as it opens. A pass after a current key changes, or after a
@@ -578,17 +579,19 @@ impl TenantKeyStore {
     /// is not plaintext. Refused too when a tenant was deleted since
     /// `asked_at` (a [`Self::generation`] read before the ask): the tenant
     /// may have been made again with a key, and the answer is about the old one.
-    fn mark_plaintext(&self, tenant: &str, asked_at: u64) {
+    /// Answers whether it was taken.
+    fn mark_plaintext(&self, tenant: &str, asked_at: u64) -> bool {
         // The plaintext lock first, as `apply` takes it: the check and the
         // insert see one snapshot.
         let mut plaintext = self.plaintext.write();
         if self.listed.read().contains(tenant) || self.generation() != asked_at {
-            return;
+            return false;
         }
         plaintext.insert(tenant.to_owned());
         drop(plaintext);
         self.unresolved.lock().remove(tenant);
         self.status.resolved([&tenant.to_owned()]);
+        true
     }
 
     /// How many tenant deletions the store has seen.
@@ -629,10 +632,17 @@ impl TenantKeyStore {
     }
 
     /// [`Self::apply_dropped`] with no tenant dropped, so every key that
-    /// does not open is an error. An offline tool takes its copy this way,
-    /// as an answer: it has no control plane to ask.
+    /// does not open is an error, taken as an answer.
+    #[cfg(test)]
     pub(crate) fn apply(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
         self.apply_dropped(snapshot, &Kept::default())
+    }
+
+    /// [`Self::apply`] for the copy in a data directory, which is not an
+    /// answer: its tenants open their keyrings but get no new or rewrapped
+    /// one. An offline tool takes its copy this way.
+    pub(crate) fn apply_copy(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
+        self.apply_answer(snapshot, &Kept::default(), None, false)
     }
 
     /// Take `snapshot` as what the control plane says now.
@@ -648,6 +658,7 @@ impl TenantKeyStore {
     /// tenant stays unknown, so its shards are refused. A kept version of a
     /// listed tenant that does not open is logged and left out, and the
     /// tenant opens without it.
+    #[cfg(test)]
     fn apply_dropped(&self, snapshot: &Snapshot, kept: &Kept) -> Result<(), Vec<anyhow::Error>> {
         self.apply_answer(snapshot, kept, None, true)
     }
@@ -716,14 +727,15 @@ impl TenantKeyStore {
                 .keys()
                 .filter(|tenant| snapshot.tenants.contains_key(*tenant)),
         );
-        if answered {
-            self.answered.write().extend(
-                opened
-                    .keys()
-                    .filter(|tenant| !kept.tenants.contains(*tenant))
-                    .cloned(),
-            );
-        }
+        let newly_answered: Vec<String> = if answered {
+            opened
+                .keys()
+                .filter(|tenant| !kept.tenants.contains(*tenant))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (tenant, next) in opened {
             if held
                 .get(&tenant)
@@ -733,6 +745,9 @@ impl TenantKeyStore {
             }
             held.insert(tenant, next);
         }
+        // After the keys it names are held: a tenant read as answered reads
+        // the answer's current key.
+        self.answered.write().extend(newly_answered);
         drop(held);
         drop(plaintext);
         drop(unresolved);
@@ -1626,7 +1641,16 @@ async fn resolve_unresolved(
                 store.written(kept);
                 *last = Some(kept.clone());
             }
-            Ok(None) => store.mark_plaintext(&tenant, asked_at),
+            Ok(None) => {
+                // A tenant a snapshot listed that the control plane no longer
+                // lists: it keeps its keys but gets no new keyring until it is
+                // listed again. Asked again only after a pause, so its shard
+                // opens retrying do not each cost a fetch.
+                if !store.mark_plaintext(&tenant, asked_at) && store.listed.read().contains(&tenant)
+                {
+                    retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
+                }
+            }
             Err(err) => {
                 failed.push(err.context(format!("tenant {tenant}")));
                 retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);

@@ -1737,24 +1737,39 @@ fn a_failed_census_marks_the_last_one_incomplete() {
     assert!(census.incomplete.unwrap().contains("panicked"));
 }
 
+/// Requests a test control plane served: full answers, then per-tenant ones.
+type Hits = Arc<[std::sync::atomic::AtomicUsize; 2]>;
+
 /// A control plane that answers 503 until `up` is set, then `body`.
 async fn serve_once_up(
     up: Arc<AtomicBool>,
     body: Arc<RwLock<serde_json::Value>>,
 ) -> (String, tokio::sync::oneshot::Sender<()>) {
-    type Shared = (Arc<AtomicBool>, Arc<RwLock<serde_json::Value>>);
+    let (url, stop, _) = serve_counted(up, body).await;
+    (url, stop)
+}
+
+/// [`serve_once_up`], counting the requests it served.
+async fn serve_counted(
+    up: Arc<AtomicBool>,
+    body: Arc<RwLock<serde_json::Value>>,
+) -> (String, tokio::sync::oneshot::Sender<()>, Hits) {
+    type Shared = (Arc<AtomicBool>, Arc<RwLock<serde_json::Value>>, Hits);
+    let hits: Hits = Arc::default();
     async fn keys(
-        State((up, body)): State<Shared>,
+        State((up, body, hits)): State<Shared>,
     ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+        hits[0].fetch_add(1, Ordering::SeqCst);
         if !up.load(Ordering::SeqCst) {
             return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
         }
         Ok(Json(body.read().clone()))
     }
     async fn one(
-        State((up, body)): State<Shared>,
+        State((up, body, hits)): State<Shared>,
         axum::extract::Path(tenant): axum::extract::Path<String>,
     ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+        hits[1].fetch_add(1, Ordering::SeqCst);
         if !up.load(Ordering::SeqCst) {
             return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -1772,10 +1787,10 @@ async fn serve_once_up(
         Router::new()
             .route("/v1/encryption-keys", get(keys))
             .route("/v1/tenants/{tenant}/encryption-keys", get(one))
-            .with_state((up, body)),
+            .with_state((up, body, Arc::clone(&hits))),
     );
     wait_for_listen(addr).await.unwrap();
-    (format!("http://{addr}"), stop)
+    (format!("http://{addr}"), stop, hits)
 }
 
 /// Start from a copy naming K1 current, the control plane down; once it is
@@ -1861,4 +1876,54 @@ async fn a_start_from_the_copy_makes_no_keyring_until_an_answer_names_a_new_curr
 #[tokio::test]
 async fn a_start_from_the_copy_makes_no_keyring_until_an_unchanged_answer_applies() {
     start_from_the_copy_then_answer(false).await;
+}
+
+/// A tenant in the copy that the control plane no longer lists is never
+/// answered, so it gets no new keyring; its refused opens are not each a
+/// fetch.
+#[tokio::test]
+async fn a_tenant_the_control_plane_does_not_list_gets_no_keyring_and_is_asked_at_a_pace() {
+    use felix_storage::encryption::{KeyringError, KeyringSource};
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (k1, _) = sealed(&root, CLUSTER, "t1");
+    let (other, _) = sealed(&root, CLUSTER, "t2");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&k1], &k1))])).unwrap();
+    let up = Arc::new(AtomicBool::new(false));
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t2",
+        tenant(&[&other], &other),
+    )]))));
+    let (base_url, _stop, hits) = serve_counted(Arc::clone(&up), body).await;
+    let store = store(root);
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    up.store(true, Ordering::SeqCst);
+    let shutdown = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_secs(60),
+        shutdown.clone(),
+    ));
+    let shards = KeyringSource::new(CLUSTER, Arc::clone(&store) as _);
+    let shard = dir.path().join("shard");
+    for _ in 0..50 {
+        assert!(matches!(
+            shards.open(&shard, "t1"),
+            Err(KeyringError::Unanswered(_))
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!shard.exists());
+    let (full, one) = (
+        hits[0].load(Ordering::SeqCst),
+        hits[1].load(Ordering::SeqCst),
+    );
+    assert!(one <= 1, "{one} per-tenant asks");
+    assert!(full <= 2, "{full} full asks");
+    assert_eq!(store.status_handle().report().unresolved_tenants, 1);
+    shutdown.cancel();
+    follower.await.unwrap();
 }

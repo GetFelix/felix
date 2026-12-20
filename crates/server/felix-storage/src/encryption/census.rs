@@ -543,12 +543,14 @@ impl Changes {
 /// An upload of one of a shard's segments, from before it reads the version
 /// its manifest entry will name until the entry is recorded or the upload
 /// ends without one. A census counts that version for the shard meanwhile,
-/// without waiting: an upload can take minutes. Dropping it records the
+/// without waiting: an upload can take minutes. Dropping one whose entry
+/// [landed](Self::landed) under a version, known or not, records the
 /// shard's directory as a change, so a walk that read the manifest before
 /// the entry landed reads it again.
 #[must_use = "an upload is recorded when it is dropped, after its manifest entry"]
 pub(crate) struct Upload {
     token: u64,
+    landed: bool,
 }
 
 impl Upload {
@@ -559,7 +561,16 @@ impl Upload {
         changes.next_token += 1;
         let token = changes.next_token;
         changes.uploads.insert(token, (absolute(dir), None));
-        Upload { token }
+        Upload {
+            token,
+            landed: false,
+        }
+    }
+
+    /// The manifest may have changed: its entry was stored, or a store was
+    /// tried and failed.
+    pub(crate) fn landed(&mut self) {
+        self.landed = true;
     }
 
     /// The version the upload's entry will name.
@@ -573,7 +584,12 @@ impl Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         let mut changes = CHANGES.lock();
-        if let Some((dir, _)) = changes.uploads.remove(&self.token) {
+        let Some((dir, under)) = changes.uploads.remove(&self.token) else {
+            return;
+        };
+        // A plaintext shard's entry names no version, so no census reads it.
+        let keyed = !matches!(under, None | Some(UploadedUnder::NoTenantKey));
+        if self.landed && keyed {
             changes.record(vec![dir]);
         }
     }

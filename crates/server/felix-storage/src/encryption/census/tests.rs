@@ -644,10 +644,42 @@ fn an_entry_recorded_after_the_walk_passed_its_shard_is_read_again() {
             && let Some(upload) = upload.take()
         {
             manifest_in(&root.join("a"), UploadedUnder::Tenant(old));
+            let mut upload = upload;
+            upload.landed();
             drop(upload);
         }
     });
     assert!(census.complete(), "{:?}", census.incomplete);
     assert_eq!(offloaded(&census, old), 1);
     assert_eq!(census.rounds, 1);
+}
+
+/// An upload that recorded nothing, or one of a plaintext shard, sends the
+/// walk back nowhere.
+#[test]
+fn an_upload_that_changed_no_keyed_manifest_is_not_read_again() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join("a"), &held, old);
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    std::fs::create_dir_all(root.join("plain")).unwrap();
+    let refused = Upload::begin(&root.join("a"));
+    refused.under(UploadedUnder::Tenant(old));
+    let plain = Upload::begin(&root.join("plain"));
+    plain.under(UploadedUnder::NoTenantKey);
+    let mut ends = Some((refused, plain));
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m")
+            && let Some((refused, mut plain)) = ends.take()
+        {
+            drop(refused);
+            plain.landed();
+            drop(plain);
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(census.rounds, 0);
 }

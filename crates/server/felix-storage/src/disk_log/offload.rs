@@ -521,9 +521,19 @@ impl LogInner {
                 let inner = Arc::clone(self);
                 let entry = entry.clone();
                 let descriptor = locator.descriptor().clone();
-                blocking(move || inner.record_offload(generation, &descriptor, entry)).await?
+                // Moved in, so a pass cancelled meanwhile cannot end the
+                // upload before its entry lands.
+                let mut upload = upload;
+                blocking(move || {
+                    let recorded = inner.record_offload(generation, &descriptor, entry);
+                    // Anything but a clean refusal may have changed the file.
+                    if !matches!(recorded, Ok(false)) {
+                        upload.landed();
+                    }
+                    recorded
+                })
+                .await?
             };
-            drop(upload);
             if !recorded {
                 // The log changed under the copy. The next pass looks again.
                 break;
