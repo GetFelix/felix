@@ -191,6 +191,24 @@ impl BrokerConfig {
         Ok(())
     }
 
+    /// A broker that encrypts durable data must register as a node, so the
+    /// control plane can ask what keys its keyrings are wrapped to before a
+    /// tenant key is retired. Takes `durable_storage` because that comes from
+    /// `FELIX_DURABLE_STORAGE_DIR`, not from this config; without it a root
+    /// key encrypts nothing and needs no node id.
+    pub(crate) fn validate_encryption_has_a_node_id(&self, durable_storage: bool) -> Result<()> {
+        if durable_storage && self.encrypts() && self.membership.is_none() {
+            anyhow::bail!(
+                "an encryption root key is set but FELIX_NODE_ID is not: a tenant key can be \
+                 retired only once every node reports which keys its keyrings are wrapped to, \
+                 and a broker reports as a registered node. Set FELIX_NODE_ID, with \
+                 FELIX_NODE_ADVERTISE_ADDR and a node credential (FELIX_NODE_TOKEN or \
+                 FELIX_NODE_TOKEN_FILE)"
+            );
+        }
+        Ok(())
+    }
+
     /// Refuse a credential that will expire with nothing able to renew it.
     ///
     /// The broker's control-plane calls all read one token, and the heartbeat is

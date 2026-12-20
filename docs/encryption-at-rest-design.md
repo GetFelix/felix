@@ -547,6 +547,10 @@ storage budgets. Its JSON line says `"encrypted": true`.
 
 ## Decisions
 
+- **Encrypting brokers need a node id.** A broker with a root key and
+  durable storage refuses to start without `FELIX_NODE_ID`, so it registers
+  as a node and the control plane can know what keys it holds. A root key
+  without durable storage encrypts nothing and needs none.
 - **AES-256-GCM for data, hybrid ML-KEM-1024 and P-384 for every wrap.**
   The data cipher is already quantum-safe. Hybrid wrapping means neither a
   lattice break nor a classical break alone opens a key, which is the right
