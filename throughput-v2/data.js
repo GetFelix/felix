@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797744757379,
+  "lastUpdate": 1797752558411,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88088,6 +88088,58 @@ window.BENCHMARK_DATA = {
             "range": "22243.38",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1738134.40\nmean: 1739484.39\nstdev: 22243.38\ncv: 1.28%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2be91447e41ca7af7a78cb6afdd39049f78d5cdc",
+          "message": "storage: offload manifest records the tenant key per entry (#3981)\n\n* storage: offload manifest v2 records the tenant key each entry was uploaded under (#3953 step 4)\n\n* storage: write offload manifest v1 until an entry names a tenant key; v1 reads by keyring presence; docs cite #3983\n\n* storage: a shard that gets its keyring has its v1 offload entries rewritten as v2 no-tenant-key\n\n* storage: tag plaintext offload entries before the keyring is stored",
+          "timestamp": "2026-12-20T07:34:21Z",
+          "tree_id": "354b363df90fdbdbc78453434284cef481b1a4f3",
+          "url": "https://github.com/GetFelix/felix/commit/2be91447e41ca7af7a78cb6afdd39049f78d5cdc"
+        },
+        "date": 1797752557905,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 526483.83,
+            "range": "21571.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526483.83\nmean: 531565.35\nstdev: 21571.69\ncv: 4.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 526483.83,
+            "range": "21571.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526483.83\nmean: 531565.35\nstdev: 21571.69\ncv: 4.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129788.42,
+            "range": "583.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129788.42\nmean: 129658.50\nstdev: 583.52\ncv: 0.45%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1297884.23,
+            "range": "5835.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1297884.23\nmean: 1296585.02\nstdev: 5835.24\ncv: 0.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
