@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797762507486,
+  "lastUpdate": 1797774407697,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88192,6 +88192,58 @@ window.BENCHMARK_DATA = {
             "range": "37550.59",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1607386.45\nmean: 1596982.79\nstdev: 37550.59\ncv: 2.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b196baca3503a6f7704cae4e4be8bb7fd2b066b5",
+          "message": "controlplane: tenant key census and retirement check at metadata level 66 (#3953 step 6) (#3986)\n\n* controlplane: tenant key census and retirement check at metadata level 66 (#3953 step 6)\n\nThe key counter and superseded_seq, PUT /v1/nodes/{id}/tenant-key-census\nwith its registration, storage id and seq fences, the census cleared by a\nregistration and an import, the import's report floor with node records\nand dead declarations the backup lacks kept, a dead storage id refused\nunder any node id and as a rotated-from id, declare-dead by node id for a\nnode with no storage id, a node delete only once declared dead, and the\nread-only GET .../encryption-keys/{kid}/retirement. Below level 66 every\nwrite keeps the old rules.\n\nSpec-Unaffected: implements the fences docs/tenant-key-retirement-design.md and its TLA+ model (#3984) already specify; no spec change.\n\n* controlplane: review fixes for the tenant key census (#3953 step 6)\n\nAn import writes the key counter after the keys, under their lock, so a\nkey answer never pairs a new seq with older keys. The retirement check\nnames old_build for a node without the tenant_key_retire feature. The\nfinalized-level test keeps its registration below 66 so the floor it\nchecks is the finalize's. Docs: a census lists every version, a behind\ntenant after an import blocks the whole census, and a delete needs a\ndead declaration.\n\nSpec-Unaffected: matches the model's ordering and refusal rules; no spec change.",
+          "timestamp": "2026-12-20T13:39:36Z",
+          "tree_id": "8cd41767696b808f70d3ffc1863c9f0683aa5ca4",
+          "url": "https://github.com/GetFelix/felix/commit/b196baca3503a6f7704cae4e4be8bb7fd2b066b5"
+        },
+        "date": 1797774406879,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 757719.78,
+            "range": "76512.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 757719.78\nmean: 715963.82\nstdev: 76512.66\ncv: 10.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 757719.78,
+            "range": "76512.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 757719.78\nmean: 715963.82\nstdev: 76512.66\ncv: 10.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 166497.64,
+            "range": "2485.95",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 166497.64\nmean: 166096.36\nstdev: 2485.95\ncv: 1.50%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1664976.43,
+            "range": "24859.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1664976.43\nmean: 1660963.57\nstdev: 24859.48\ncv: 1.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
