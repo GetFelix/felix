@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797744754001,
+  "lastUpdate": 1797752554866,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111870,6 +111870,72 @@ window.BENCHMARK_DATA = {
             "range": "190.65",
             "unit": "us",
             "extra": "trials: 5\nmedian: 294.00\nmean: 390.20\nstdev: 190.65\ncv: 48.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2be91447e41ca7af7a78cb6afdd39049f78d5cdc",
+          "message": "storage: offload manifest records the tenant key per entry (#3981)\n\n* storage: offload manifest v2 records the tenant key each entry was uploaded under (#3953 step 4)\n\n* storage: write offload manifest v1 until an entry names a tenant key; v1 reads by keyring presence; docs cite #3983\n\n* storage: a shard that gets its keyring has its v1 offload entries rewritten as v2 no-tenant-key\n\n* storage: tag plaintext offload entries before the keyring is stored",
+          "timestamp": "2026-12-20T07:34:21Z",
+          "tree_id": "354b363df90fdbdbc78453434284cef481b1a4f3",
+          "url": "https://github.com/GetFelix/felix/commit/2be91447e41ca7af7a78cb6afdd39049f78d5cdc"
+        },
+        "date": 1797752521391,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 64.80\nstdev: 1.30\ncv: 2.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 114,
+            "range": "1.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 114.00\nmean: 115.00\nstdev: 1.87\ncv: 1.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 140,
+            "range": "6.50",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 140.00\nmean: 143.80\nstdev: 6.50\ncv: 4.52%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.00\nstdev: 1.00\ncv: 1.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 170,
+            "range": "7.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 170.00\nmean: 172.80\nstdev: 7.66\ncv: 4.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 265,
+            "range": "377.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 265.00\nmean: 431.80\nstdev: 377.24\ncv: 87.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
