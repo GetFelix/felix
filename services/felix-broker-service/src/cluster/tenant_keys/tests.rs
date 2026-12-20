@@ -1100,3 +1100,63 @@ fn a_dropped_tenant_left_out_is_reported_once() {
     assert!(!store.first_unopened("t2"), "already counted");
     assert!(store.first_unopened("t3"));
 }
+
+/// A control plane restored from an export taken before a rotation lists the
+/// tenant with fewer versions. The copy must keep the newer one, at the start
+/// and at a refresh, or shards wrapped to it refuse to open after a restart.
+#[tokio::test]
+async fn a_restore_that_lacks_a_newer_version_does_not_drop_it_from_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, y_id) = sealed(&root, CLUSTER, "t1");
+    let rotated = snapshot(vec![("t1", tenant(&[&x, &y], &y))]);
+    write(dir.path(), &rotated).unwrap();
+    let restored = snapshot(vec![("t1", tenant(&[&x], &x))]);
+    let body = Arc::new(RwLock::new(answer(&restored)));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let kids = |dir: &Path| {
+        let mut kids: Vec<String> = read(dir).unwrap().unwrap().tenants["t1"]
+            .keys
+            .iter()
+            .map(|key| key.kid.clone())
+            .collect();
+        kids.sort();
+        kids
+    };
+    let mut both = vec![x.kid.clone(), y.kid.clone()];
+    both.sort();
+
+    // Restart before any refresh: the copy still holds Y, so a second
+    // restart with the control plane down opens it.
+    let root: Arc<dyn KeyCustody> = Arc::new(root);
+    let first = store_under(Arc::clone(&root));
+    load(&first, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(kids(dir.path()), both);
+    assert!(first.by_id("t1", y_id).is_some());
+    let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", down.local_addr().unwrap());
+    drop(down);
+    let second = store_under(root);
+    load(&second, &source(dead, dir.path())).await.unwrap();
+    assert!(second.by_id("t1", y_id).is_some(), "Y opens after restart");
+
+    // A refresh keeps it too, and the answer's current key wins.
+    let mut last = read(dir.path()).unwrap();
+    let mut last_dropped = Vec::new();
+    refresh(
+        &first,
+        &source(base_url, dir.path()),
+        &mut last,
+        &mut last_dropped,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kids(dir.path()), both);
+    assert_eq!(
+        read(dir.path()).unwrap().unwrap().tenants["t1"].current,
+        x.kid
+    );
+}

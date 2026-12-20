@@ -289,7 +289,10 @@ neither it stops after 30 seconds, and keys that do not open stop it at
 once. It reads them again at the control-plane sync interval: a new
 version becomes current for new keyrings, a tenant no longer listed keeps
 its keys and keeps encrypting (the copy keeps it too, and the broker warns),
-and a tenant whose keys do not open keeps what it had and is logged. A
+a key version the copy holds but the answer lacks stays in the copy, sealed as
+stored (a control plane restored from an older export lists fewer versions, and
+shards may still be wrapped to the missing one; the answer wins for versions
+both have and for which is current), and a tenant whose keys do not open keeps what it had and is logged. A
 shard opens only when its tenant's status is known: a tenant with a held key
 is sealed, one the control plane says has no key is plaintext, and one the
 broker has not heard of is refused as unavailable until the control plane

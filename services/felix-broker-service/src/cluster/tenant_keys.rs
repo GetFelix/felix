@@ -636,14 +636,27 @@ impl TenantKeys for TenantKeyStore {
 ///
 /// What is kept on disk and held in memory: an answer that lists fewer
 /// tenants than the broker knows is never taken as those tenants having
-/// stopped encrypting.
+/// stopped encrypting. The same goes for a key version: a listed tenant keeps
+/// every version `before` has that the answer lacks, sealed as stored, since
+/// a control plane restored from an older export lacks versions that shards
+/// are still wrapped to. The answer wins for versions both have and for which
+/// one is current.
 fn keep_dropped(before: &Snapshot, fresh: &Snapshot) -> (Snapshot, Vec<String>) {
     let mut merged = fresh.clone();
     let mut dropped = Vec::new();
     for (tenant, entry) in &before.tenants {
-        if !merged.tenants.contains_key(tenant) {
-            merged.tenants.insert(tenant.clone(), entry.clone());
-            dropped.push(tenant.clone());
+        match merged.tenants.get_mut(tenant) {
+            None => {
+                merged.tenants.insert(tenant.clone(), entry.clone());
+                dropped.push(tenant.clone());
+            }
+            Some(listed) => {
+                for key in &entry.keys {
+                    if !listed.keys.iter().any(|have| have.kid == key.kid) {
+                        listed.keys.push(key.clone());
+                    }
+                }
+            }
         }
     }
     (merged, dropped)
