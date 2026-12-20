@@ -839,10 +839,10 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftReplaceAnswerNoLease.cfg` | the answer check reads the close but not the lease, as #3526's `fence::answer` does | violate `AtMostOneAdmitting`: a write admitted under the lease is answered after the silent owner was declared down and the shard placed again |
 | `FelixRaftReplaceClockStops.cfg` | the lease clock stops while the broker is suspended | violate `AtMostOneAdmitting` |
 | `FelixRaftReplaceReachMove.cfg` | witness: the first owner answers a write, the successor is placed on its report and answers one | violate `NeverMoves` |
-| `FelixTenantKeyRetire.cfg` | `FelixTenantKeyRetire.tla`: one broker, two versions of one tenant and one of another, a key that may fail to open, a keyring made, moved into `.kept/` and copied back, a frame copy, an upload and an offloaded entry naming no version, with the model's fixes | pass `KeysKept` and `RetireSafe` (10.9M distinct states, about 5 minutes) |
+| `FelixTenantKeyRetire.cfg` | `FelixTenantKeyRetire.tla`: one broker, two versions of one tenant and one of another, a key that may fail to open, a keyring made, moved into `.kept/` and copied back, a frame copy, an upload and an offloaded entry naming no version, with the model's fixes | pass `KeysKept` and `RetireSafe` (10.4M distinct states, about 6 minutes) |
 | `FelixTenantKeyRetireRestore.cfg` | one broker, three versions, a restart and a restore with or without a storage id rotation, before or after a retire | pass the same |
 | `FelixTenantKeyRetireFleetDead.cfg` | two brokers, a restore with or without a rotation, a disk started under a third node id, a declare-dead | pass the same |
-| `FelixTenantKeyRetireFleetImport.cfg` | two brokers, a declare-dead, a record delete and an import of a control-plane backup | pass the same (25.9M distinct states, 15 minutes) |
+| `FelixTenantKeyRetireFleetImport.cfg` | two brokers, a declare-dead, a record delete and an import of a control-plane backup | pass the same (21.7M distinct states, 17 minutes) |
 | `FelixTenantKeyRetireFleetImportOneDisk.cfg` | one disk under two node ids in turn, a declare-dead, a record delete and an import | pass the same |
 | `FelixTenantKeyRetireLevels.cfg` | one broker from metadata level 65, a key that may fail to open | pass the same |
 | `FelixTenantKeyRetireReachRetire.cfg` | witness: a version is retired | violate `NeverRetires` |
@@ -851,8 +851,8 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireFleetKept.cfg` | two brokers, a keyring moved into `.kept/` and copied back, a restart, a declare-dead and a record delete | pass the same |
 | `FelixTenantKeyRetireFleetCopy.cfg` | two brokers, a frame copy, a restart, a declare-dead and a record delete | pass the same |
 | `FelixTenantKeyRetireFleetOffload.cfg` | two brokers, an upload, a restart, a declare-dead and a record delete | pass the same |
-| `FelixTenantKeyRetireFleetImportCreate.cfg` | two brokers, a keyring made, a restart and an import | pass the same |
-| `FelixTenantKeyRetireFleetRestoreCreate.cfg` | two brokers, a keyring made, a restart, a restore with or without a rotation and a declare-dead | pass the same |
+| `FelixTenantKeyRetireFleetImportCreate.cfg` | two brokers, a keyring made and an import | pass the same |
+| `FelixTenantKeyRetireFleetRestoreCreate.cfg` | two brokers, a keyring made, a restart, a restore with or without a rotation and a declare-dead | pass the same (31.5M distinct states, 14 minutes) |
 | `FelixTenantKeyRetireReachAfterImport.cfg` | witness: a version is retired after an import | violate `NeverRetiresAfterImport` |
 | `FelixTenantKeyRetireReachAfterDelete.cfg` | witness: a version is retired after a record delete | violate `NeverRetiresAfterDelete` |
 | `FelixTenantKeyRetireReachAfterDeclare.cfg` | witness: a version is retired after a declare-dead | violate `NeverRetiresAfterDeclare` |
@@ -883,7 +883,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireCountUnsure.cfg` | an offloaded entry naming no version is not counted | violate `RetireSafe` |
 | `FelixTenantKeyRetireCountOffloaded.cfg` | offloaded entries are not counted | violate `RetireSafe` |
 | `FelixTenantKeyRetireKeyFromAnswer.cfg` | a keyring made from the key copy before any answer of this process | violate `RetireSafe` |
-| `FelixTenantKeyRetireCurrentFilterFleet.cfg` | `CurrentFilter` across two brokers with a keyring made, a restart, a declare-dead and a delete | PENDING |
+| `FelixTenantKeyRetireCurrentFilterFleet.cfg` | `CurrentFilter` across two brokers with a keyring made, a restart, a declare-dead and a delete | pass |
 | `FelixTenantKeyRetireImportFloorFleet.cfg` | `ImportFloor` across two brokers with a restart | PENDING |
 | `FelixRaftCacheTrimReachForgotten.cfg` | witness: a late copy below the floor answers "forgotten" | violate `NeverForgotten` |
 | `FelixRaftCacheTrimReachRetryAboveFloor.cfg` | witness: a retry commits after the floor passed the other request and keeps its answer | violate `NeverRetryAboveFloor` |
@@ -3840,9 +3840,10 @@ counterexample, except four whose fence another one covers:
 - `ImportFloor`: the import sets the counter above both the store's and the
   backup's, so a report from before the import is already below every later
   supersession.
-- `CurrentFilter`: a report that clears a version comes from a broker that
-  applied the rotation, so the broker's current version is never the retired
-  one.
+- `CurrentFilter` and `CurrentFilterFleet`: a report that clears a version
+  comes from a broker that applied the rotation, so the broker's current
+  version is never the retired one. This holds for retires; the delete
+  rule does not read the census.
 
 Not modelled: metadata replicas (a control-plane step is one atomic read and
 write), the `tenant_key_retire` feature, `.deleted/` and `.discarded/`, a node
