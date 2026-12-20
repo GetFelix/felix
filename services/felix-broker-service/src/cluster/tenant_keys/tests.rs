@@ -1094,7 +1094,10 @@ fn a_dropped_tenant_left_out_is_reported_once() {
     let store = store(LocalCustody::generate().unwrap());
     let (key, _) = sealed(&LocalCustody::generate().unwrap(), CLUSTER, "t2");
     let gone = snapshot(vec![("t2", tenant(&[&key], &key))]);
-    let dropped = vec!["t2".to_string()];
+    let dropped = Kept {
+        tenants: vec!["t2".to_string()],
+        ..Kept::default()
+    };
     store.apply_dropped(&gone, &dropped).unwrap();
     store.apply_dropped(&gone, &dropped).unwrap();
     assert!(!store.first_unopened("t2"), "already counted");
@@ -1158,5 +1161,99 @@ async fn a_restore_that_lacks_a_newer_version_does_not_drop_it_from_the_copy() {
     assert_eq!(
         read(dir.path()).unwrap().unwrap().tenants["t1"].current,
         x.kid
+    );
+}
+
+/// A kept version under the earlier root is moved to the new root while both
+/// are held, so the broker still opens it once the earlier root is removed.
+#[tokio::test]
+async fn a_kept_version_moves_to_the_new_root_and_opens_after_the_old_one_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (x, _) = sealed(&old, CLUSTER, "t1");
+    let (y, y_id) = sealed(&old, CLUSTER, "t1");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&x, &y], &y))])).unwrap();
+    // The restored control plane lists X only, already under the new root.
+    let x_new = rewrapped(&x, &old, &new, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&x_new], &x_new),
+    )]))));
+    let (base_url, _stop) = serve(body).await;
+    let both: Arc<dyn KeyCustody> = Arc::new(felix_keys::RootSet::new(
+        new.clone(),
+        vec![old.clone() as Arc<dyn KeyCustody>],
+    ));
+    load(&store_under(both), &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+
+    let after = store_under(new.clone());
+    load(&after, &source(base_url, dir.path())).await.unwrap();
+    assert!(
+        after.by_id("t1", y_id).is_some(),
+        "Y opens under the new root"
+    );
+}
+
+/// With the earlier root gone before a kept version was moved, the version is
+/// left out and the tenant still starts on the versions that open.
+#[tokio::test]
+async fn a_kept_version_under_a_removed_root_is_left_out_and_the_start_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (x, _) = sealed(&old, CLUSTER, "t1");
+    let (y, y_id) = sealed(&old, CLUSTER, "t1");
+    let before = snapshot(vec![("t1", tenant(&[&x, &y], &y))]);
+    write(dir.path(), &before).unwrap();
+    let x_new = rewrapped(&x, &old, &new, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&x_new], &x_new),
+    )]))));
+    let (base_url, _stop) = serve(body).await;
+    let store = store_under(new.clone());
+    load(&store, &source(base_url, dir.path())).await.unwrap();
+    assert!(store.current("t1").is_some());
+    assert!(store.by_id("t1", y_id).is_none(), "Y is left out");
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert!(
+        copy.tenants["t1"].keys.iter().any(|key| key.kid == y.kid),
+        "the copy still lists Y"
+    );
+    assert!(
+        !store.first_unopened(&format!("t1/{}", y.kid)),
+        "counted once"
+    );
+}
+
+/// The answer for one tenant, fetched because a shard opened while it was
+/// unknown, does not drop a version the copy holds.
+#[tokio::test]
+async fn a_single_tenant_answer_keeps_the_copys_other_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&x], &x),
+    )]))));
+    let (base_url, _stop) = serve(body).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    let mut last = Some(snapshot(vec![("t1", tenant(&[&x, &y], &y))]));
+    let _ = store.status("t1");
+    let (asked, result) =
+        resolve_unresolved(&store, &source, &mut last, &mut Backoff::default()).await;
+    result.unwrap();
+    assert_eq!(asked, 1);
+    let kept = read(dir.path()).unwrap().unwrap();
+    assert_eq!(kept.tenants["t1"].keys.len(), 2);
+    assert_eq!(
+        kept.tenants["t1"].current, x.kid,
+        "the answer's current wins"
     );
 }
