@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797733800014,
+  "lastUpdate": 1797744757379,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88036,6 +88036,58 @@ window.BENCHMARK_DATA = {
             "range": "12215.41",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1007074.71\nmean: 1005721.73\nstdev: 12215.41\ncv: 1.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "524ece9d3e4cd34bd4ec9f03c3df37b85eb1d71c",
+          "message": "storage: census of every keyring by tenant key version (#3953 step 2) (#3982)\n\n* storage: census of every keyring by tenant key version (#3953 step 2)\n\nA broker counts every keyring file under its data directory by the tenant\nkey version it is wrapped to: open and closed shards, .kept/ copies and\ncopies being built, skipping .deleted/ and .discarded/. A keyring that does\nnot decode makes the census incomplete.\n\nTwo fences keep a census from undercounting while the disk changes under\nit. Every keyring write that can change its wrap, and every rename of a\ndirectory holding one, is a recorded change; a walk re-reads only the\ndirectories changed since it started, waits for a change under way, and\ngives up as incomplete after three rounds or a log overflow. A new keyring\nreads its tenant's current key live, under a shared creation lock held\nuntil it is stored, recorded and its handle registered; the census reads\nthe registry and the change log under that lock taken exclusively. Pinned\nsources keep only whether the tenant encrypts, and refuse an open when the\nlive status no longer gives a key.\n\nThe broker tracks the control plane's key counter per tenant for keys_seq\nand behind, takes a census at start, after a rewrap pass that follows a\nkey change and every 10 minutes, and shows it on GET\n/encryption/tenant-keys with two gauges.\n\n* storage: census review fixes (#3953 step 2)\n\nA re-read follows symbolic links below the changed directory again, so\nkeyrings read through one are not dropped. A census task that fails marks\nthe last report incomplete instead of leaving it served as complete. A\ntenant that is behind stays behind when the control plane stops listing\nit, while its older keys are still held.",
+          "timestamp": "2026-12-20T05:24:27Z",
+          "tree_id": "321e02ac7121a2a9639e1598e44668a5930af5ae",
+          "url": "https://github.com/GetFelix/felix/commit/524ece9d3e4cd34bd4ec9f03c3df37b85eb1d71c"
+        },
+        "date": 1797744756685,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 780345.02,
+            "range": "77277.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 780345.02\nmean: 787259.04\nstdev: 77277.55\ncv: 9.82%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 780345.02,
+            "range": "77277.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 780345.02\nmean: 787259.04\nstdev: 77277.55\ncv: 9.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 173813.44,
+            "range": "2224.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 173813.44\nmean: 173948.44\nstdev: 2224.34\ncv: 1.28%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1738134.4,
+            "range": "22243.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1738134.40\nmean: 1739484.39\nstdev: 22243.38\ncv: 1.28%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
