@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797733795777,
+  "lastUpdate": 1797744754001,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111804,6 +111804,72 @@ window.BENCHMARK_DATA = {
             "range": "251.25",
             "unit": "us",
             "extra": "trials: 5\nmedian: 473.00\nmean: 571.60\nstdev: 251.25\ncv: 43.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "524ece9d3e4cd34bd4ec9f03c3df37b85eb1d71c",
+          "message": "storage: census of every keyring by tenant key version (#3953 step 2) (#3982)\n\n* storage: census of every keyring by tenant key version (#3953 step 2)\n\nA broker counts every keyring file under its data directory by the tenant\nkey version it is wrapped to: open and closed shards, .kept/ copies and\ncopies being built, skipping .deleted/ and .discarded/. A keyring that does\nnot decode makes the census incomplete.\n\nTwo fences keep a census from undercounting while the disk changes under\nit. Every keyring write that can change its wrap, and every rename of a\ndirectory holding one, is a recorded change; a walk re-reads only the\ndirectories changed since it started, waits for a change under way, and\ngives up as incomplete after three rounds or a log overflow. A new keyring\nreads its tenant's current key live, under a shared creation lock held\nuntil it is stored, recorded and its handle registered; the census reads\nthe registry and the change log under that lock taken exclusively. Pinned\nsources keep only whether the tenant encrypts, and refuse an open when the\nlive status no longer gives a key.\n\nThe broker tracks the control plane's key counter per tenant for keys_seq\nand behind, takes a census at start, after a rewrap pass that follows a\nkey change and every 10 minutes, and shows it on GET\n/encryption/tenant-keys with two gauges.\n\n* storage: census review fixes (#3953 step 2)\n\nA re-read follows symbolic links below the changed directory again, so\nkeyrings read through one are not dropped. A census task that fails marks\nthe last report incomplete instead of leaving it served as complete. A\ntenant that is behind stays behind when the control plane stops listing\nit, while its older keys are still held.",
+          "timestamp": "2026-12-20T05:24:27Z",
+          "tree_id": "321e02ac7121a2a9639e1598e44668a5930af5ae",
+          "url": "https://github.com/GetFelix/felix/commit/524ece9d3e4cd34bd4ec9f03c3df37b85eb1d71c"
+        },
+        "date": 1797744739740,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 59.80\nstdev: 0.45\ncv: 0.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 85,
+            "range": "7.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 85.00\nmean: 88.80\nstdev: 7.95\ncv: 8.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 104,
+            "range": "302.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 104.00\nmean: 239.60\nstdev: 302.65\ncv: 126.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 76.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 163,
+            "range": "7.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 163.00\nmean: 166.20\nstdev: 7.79\ncv: 4.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 294,
+            "range": "190.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 294.00\nmean: 390.20\nstdev: 190.65\ncv: 48.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
