@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797752554866,
+  "lastUpdate": 1797762502961,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -111936,6 +111936,72 @@ window.BENCHMARK_DATA = {
             "range": "377.24",
             "unit": "us",
             "extra": "trials: 5\nmedian: 265.00\nmean: 431.80\nstdev: 377.24\ncv: 87.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "960c6d0d67ec22b97c262b31469196d95afd0a70",
+          "message": "storage: rewrap closed shards and kept copies at rest (#3953 step 3) (#3985)\n\n* storage: rewrap closed shards and kept copies at rest (#3953 step 3)\n\nAfter a tenant's current key changes, or a census counts keyrings on an\nolder version, the broker's rewrap task walks the data directory and\nrewraps closed shards' and .kept/ copies' keyrings to the current key,\neach under the slot lock of the shard it belongs to, at 64 a second.\nStores go through Keyring::store, so the census sees each change.\n.deleted/, .discarded/, copies being built, symlinked paths and tenants\nwhose current key is unknown are left alone.\n\nA same-node frame copy holds its source's slot lock throughout, and a\nRaft start holds the shard's slot lock around carry_keyring only.\nSlots are keyed by absolute path so a walk from a data root locks the\nsame slot a log does.\n\n* keys: rewrap only once the copy holds the new key; walk only for what a walk can move\n\nNo pass rewraps to a new current key until the tenant_keys copy written\nto the data directory names it, so a crash in between and a start with\nthe control plane down cannot leave keyrings on a key the copy lacks.\n\nA census asks for a walk at rest only when it counts more keyrings on\nrewrappable versions than the last walk could not reach. Keyrings no\nwalk can move are counted in felix_tenant_keys_rewrap_at_rest_skipped.\nThe walk leaves open shards to the pass over open shards, and a\nhandle's wrapped_to names the new key only once the store lands.\n\n* keys: release rewraps on any held version; ask for a walk by version\n\nwritten() now releases rewraps once the saved copy holds each tenant's\ncurrent key as any version, so one tenant whose newest key did not open\nno longer holds back every rewrap. felix_tenant_keys_rewraps_held shows\na hold, and the broker warns after a minute.\n\nA census asks for a walk unless, for every rewrappable version, it\ncounts what the last whole pass could not reach; a pass that stopped\nearly forgets that. A shard opening while rewraps are held keeps its\nkeyring as it is.",
+          "timestamp": "2026-12-20T10:22:13Z",
+          "tree_id": "7b230704aa9c395a3c3f97d54ea8b99e0de0234c",
+          "url": "https://github.com/GetFelix/felix/commit/960c6d0d67ec22b97c262b31469196d95afd0a70"
+        },
+        "date": 1797762472408,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.20\nstdev: 1.10\ncv: 1.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 93,
+            "range": "33.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 93.00\nmean: 107.80\nstdev: 33.07\ncv: 30.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 159,
+            "range": "331.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 159.00\nmean: 292.20\nstdev: 331.60\ncv: 113.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "1.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 81.80\nstdev: 1.48\ncv: 1.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 181,
+            "range": "7.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 181.00\nmean: 183.40\nstdev: 7.67\ncv: 4.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 311,
+            "range": "159.44",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 311.00\nmean: 361.80\nstdev: 159.44\ncv: 44.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
