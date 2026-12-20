@@ -95,6 +95,12 @@ fi
 : "${P9_SHA:=71960125bd9a9dee61115a7553f21342a1d136d1}"      # v0.6.0-preview.9
 : "${OLD_LOADGEN:=13b6003e548cf5fd7f9c62813549e36577b5a261}" # the original loadgen (#900)
 : "${RELEASE_SHA:=}"     # set to run the rab step: this release against BUILD_SHA
+: "${BASELINE_REF:=}"    # a tag or ref (say v0.6.2) resolved to RELEASE_SHA: a paired baseline arm on the same VMs
+: "${SKIP_GATE:=0}"      # 1 drops stage 0 (s0, s0b, profile) and the preview.9 and old-loadgen builds
+: "${SKIP_DF:=0}"        # 1 drops the shipped-defaults stage
+: "${SKIP_SW:=0}"        # 1 drops the listener and receive-window sweeps
+: "${RAB_ONLY_HEADLINE:=0}" # 1 keeps only the three headline shapes and the latency cells in the paired arm
+: "${SKIP_NATS_LAT:=0}"  # 1 drops the NATS latency block
 : "${PER:=16}"            # publishers per generator
 : "${KEYS:=48}"
 : "${NGEN:=4}"
@@ -125,6 +131,7 @@ fi
 : "${RESTART_X10:=20}"      # a broker restart for a ref or env change (stop, activate, start, ready, settle)
 : "${LGSWAP_X10:=10}"       # swapping the old/new loadgen on the generators
 : "${GATE_RETRY_ALLOW:=2}"  # gate cells allowed one rerun
+[ "${SKIP_GATE}" != 1 ] || GATE_RETRY_ALLOW=0
 : "${MAX_HOURS:=18}"
 : "${TRIM_FORCE:=}"
 : "${PRICE_PER_HOUR:=1.55}"
@@ -171,6 +178,15 @@ is_headline() {   # m p b fl k
 GATE_SHAPES=("mem 256 1 ack spread" "mem 256 64 ack spread" "mem 256 1 ack plain" "mem 256 64 ack plain"
              "mem 4096 64 ff spread" "dur 4096 64 ack spread")
 
+# BASELINE_REF becomes the rab step's RELEASE_SHA. The ref must be a 40-char sha or resolvable in
+# this checkout (git only; nothing touches a VM).
+if [ -n "${BASELINE_REF}" ] && [ -z "${RELEASE_SHA}" ]; then
+  if [[ "${BASELINE_REF}" =~ ^[0-9a-f]{40}$ ]]; then RELEASE_SHA="${BASELINE_REF}"
+  elif RELEASE_SHA="$(git -C "${here}" rev-parse --verify -q "${BASELINE_REF}^{commit}")"; then :
+  elif [ "${dry}" = 1 ]; then RELEASE_SHA="$(printf '%040d' 0)"; echo "note: BASELINE_REF ${BASELINE_REF} not resolvable here; dry run uses a placeholder sha" >&2
+  else echo "!! BASELINE_REF ${BASELINE_REF} does not resolve in this checkout" >&2; exit 2; fi
+fi
+
 TRIM=0
 OVER=0
 trim_has() { [ "${TRIM}" -ge "$1" ]; }
@@ -182,6 +198,8 @@ build_plan() {
   AB_PAIRS="${AB_PAIRS_FULL}"
   trim_has 9 && AB_PAIRS="$(printf '%s' "${AB_PAIRS_FULL}" | sed 's/per-b64//; s/  */ /g; s/^ //; s/ $//')"
   # s0: BUILD_SHA broker vs preview.9 broker, same client; arms alternate by shape and trial.
+  # seq 1 0 prints "1 0" on macOS, so skipping goes through a guard and not a zero trial count.
+  if [ "${SKIP_GATE}" != 1 ]; then
   for t in $(seq 1 "${GATE_TRIALS}"); do
     for s in "${GATE_SHAPES[@]}"; do
       set -- ${s}
@@ -203,7 +221,9 @@ build_plan() {
     done
   done
   ing "s0-profile-mem-p4096-b64-ff-spread" s0b "${BUILD_SHA}-fp" "${BASE_B}" "" new mem 4096 64 ff spread
+  fi
   # df: shipped defaults (ack-on-commit off, ingress wait unset, io_uring off), 2 trials.
+  if [ "${SKIP_DF}" != 1 ]; then
   for t in $(seq 1 2); do
     ing "defaults-dur-p4096-b64-ack-t${t}" df "${BUILD_SHA}" "${DEFAULTS_B}" "" new dur 4096 64 "${INFLIGHT}" spread
     ing "defaults-dur-p256-b1-ack-t${t}" df "${BUILD_SHA}" "${DEFAULTS_B}" "" new dur 256 1 "${INFLIGHT}" spread
@@ -211,6 +231,7 @@ build_plan() {
     add "defaults-lat-dur-p256-t${t}" df lat "${BUILD_SHA}" "${DEFAULTS_B}" "" new perf-durable 256 1 ff none 1 0
     ing "defaults-mem-p4096-b64-ff-t${t}" df "${BUILD_SHA}" "${DEFAULTS_B}" "" new mem 4096 64 ff spread
   done
+  fi
   # m1: headline cells to HEAD_TRIALS.
   for t in $(seq 1 "${HEAD_TRIALS}"); do
     for s in "mem 4096 64 ff spread" "mem 256 1 ack spread" "dur 4096 64 ack spread"; do
@@ -239,7 +260,7 @@ build_plan() {
   add nats-install net block "" "" "" "" "" "" "" "" "" "" 0
   add nats-tune net block "" "" "" "" "" "" "" "" "" "" 0
   add nats-ab net block "" "" "" "" "" "" "" "" "" "" 0
-  add nats-lat net block "" "" "" "" "" "" "" "" "" "" 0
+  [ "${SKIP_NATS_LAT}" = 1 ] || add nats-lat net block "" "" "" "" "" "" "" "" "" "" 0
   # m2: everything but the headline cells.
   for t in $(seq 1 "${MAIN_TRIALS}"); do
     for m in mem dur; do for p in 256 4096 65536; do for b in 1 64; do for f in ff "${INFLIGHT}"; do
@@ -254,6 +275,7 @@ build_plan() {
     done
   done
   # sw: listeners, then receive windows (mem 4 KiB b64 fire-and-forget).
+  if [ "${SKIP_SW}" != 1 ]; then
   for t in $(seq 1 "${SW_TRIALS}"); do
     trim_has 6 && [ "${t}" -gt 1 ] && continue
     order="1 2 4 8"; [ $((t % 2)) = 0 ] && order="8 4 2 1"
@@ -271,14 +293,16 @@ build_plan() {
       ing "sw-w${w}-mem-p4096-b64-ff-t${t}" sw "${BUILD_SHA}" "${benv}" "" new mem 4096 64 ff spread
     done
   done
-  # rab: the release build against BUILD_SHA, both on the release loadgen so
-  # only the broker differs; arms alternate by shape and trial.
+  fi
+  # rab: the release build against BUILD_SHA, both arms on the release loadgen
+  # (lg "rel") so only the broker differs; arms alternate by shape and trial.
   [ -n "${RELEASE_SHA}" ] || return 0
   local lref lst lfs
   for t in 1 2; do
     order="rel base"; [ $((t % 2)) = 0 ] && order="base rel"
     for s in "mem 4096 64 ff spread" "mem 65536 64 ff spread" "mem 256 64 ff spread" \
-             "mem 4096 64 ack spread" "dur 4096 64 ack spread"; do
+             "mem 4096 64 ack spread" "dur 4096 64 ack spread" "mem 256 1 ack spread"; do
+      [ "${RAB_ONLY_HEADLINE}" = 1 ] && ! is_headline ${s} && continue
       set -- ${s}
       for arm in ${order}; do
         lref="${BUILD_SHA}"; [ "${arm}" = rel ] && lref="${RELEASE_SHA}"
@@ -294,6 +318,7 @@ build_plan() {
         add "rab-${arm}-l1-$1-p$2-t${t}" rab lat "${lref}" "FELIX_QUIC_LISTENERS=4 FELIX_DURABLE_FSYNC_MODE=${lfs} ${DUR_PROFILE}" "" rel "${lst}" "$2" 1 ff none 1 0
       done
     done
+    [ "${SKIP_DF}" = 1 ] && continue
     for arm in ${order}; do
       lref="${BUILD_SHA}"; [ "${arm}" = rel ] && lref="${RELEASE_SHA}"
       ing "rab-${arm}-defaults-dur-p256-b1-ack-t${t}" rab "${lref}" "${DEFAULTS_B}" "" rel dur 256 1 "${INFLIGHT}" spread
@@ -432,8 +457,9 @@ if [ "${dry}" = 1 ]; then
   choose_trim
   echo "session ${SESSION}  results ${OUT}"
   echo "BUILD_SHA ${BUILD_SHA}"
-  echo "P9_SHA    ${P9_SHA}"
-  echo "OLD_LOADGEN ${OLD_LOADGEN}"
+  if [ "${SKIP_GATE}" = 1 ]; then echo "stage 0 skipped (SKIP_GATE=1)"
+  else echo "P9_SHA    ${P9_SHA}"; echo "OLD_LOADGEN ${OLD_LOADGEN}"; fi
+  [ -z "${RELEASE_SHA}" ] || echo "baseline arm: ${BASELINE_REF:-release} ${RELEASE_SHA:0:12} (rab step, paired with BUILD_SHA on the same VMs)"
   echo "broker env: ${BASE_B} (+ lib.sh base: ACK_ON_COMMIT=1 STORAGE_IO_URING=1 IO_RUNTIME_THREADS=0 UDP buffers 24 MiB, MTU_UPPER_BOUND=3872)"
   echo "client env: ${CLIENT_B}"
   echo "cell run: ${CELL_SECS} s, ${PER} publishers/generator x ${NGEN} generators, ${KEYS} keys, shared --start-at, in flight ${INFLIGHT} when acked"
@@ -452,7 +478,7 @@ if [ "${dry}" = 1 ]; then
   echo "NATS block detail (run by nats/*.sh, resumable):"
   echo "  nats-tune: STREAM_TUNE='${STREAM_TUNE}' x default,memory modes (nats/stream-tune.sh); best stream count becomes AB_STREAMS"
   echo "  nats-ab: AB_PAIRS='${AB_PAIRS}' AB_PAYLOADS='${AB_PAYLOADS}' AB_TRIALS=${AB_TRIALS} (interleave.sh), Felix side at ${BUILD_SHA:0:8}, ${BASE_B}"
-  echo "  nats-lat: LAT_PAIRS='${LAT_PAIRS}' LAT_PAYLOADS='${LAT_PAYLOADS}' TRIALS=${NATS_LAT_TRIALS} (nats-latency.sh)"
+  [ "${SKIP_NATS_LAT}" = 1 ] || echo "  nats-lat: LAT_PAIRS='${LAT_PAIRS}' LAT_PAYLOADS='${LAT_PAYLOADS}' TRIALS=${NATS_LAT_TRIALS} (nats-latency.sh)"
   echo "  curve: in flight 64 reuses the matrix cells m-{mem,dur}-p{256,4096}-b1-ack-spread"
   echo
   for s in s0 s0b df m1 lat net m2 sw rab; do
@@ -509,6 +535,13 @@ set -a; source session.env; SESSION="${session}"; source "sessions/${SESSION}.en
 SESSION="${session}"
 export SESSION OUT BUILD_SHA
 mkdir -p "${OUT}/system" "${OUT}/final" "${here}/sessions/${SESSION}-results/system"
+# rab cells are keyed by name, so a different baseline would silently reuse the old cells.
+if [ -n "${RELEASE_SHA}" ]; then
+  if [ -s "${OUT}/final/baseline-sha" ] && [ "$(cat "${OUT}/final/baseline-sha")" != "${RELEASE_SHA}" ]; then
+    echo "!! baseline ${RELEASE_SHA} differs from the recorded $(cat "${OUT}/final/baseline-sha") in ${OUT}; use a new OUT or delete the rab-* cells" >&2; exit 2
+  fi
+  echo "${RELEASE_SHA}" > "${OUT}/final/baseline-sha"
+fi
 
 eta() {   # eta <tenths of minutes from now> -> HH:MM UTC
   local at=$(( $(date +%s) + $1 * 6 ))
@@ -527,7 +560,7 @@ if [ "${OVER}" = 1 ] && [ "${FORCE}" != 1 ]; then
   echo "!! the deepest trim still exceeds ${MAX_HOURS} h ($(hours_of "$(total_x10)") h); refusing without --force" >&2
   plog "FAIL plan exceeds ${MAX_HOURS} h ($(hours_of "$(total_x10)") h); not started"; rm -f "${LOCK}"; exit 3
 fi
-plog "[0/${M}]  START final campaign on ${BUILD_SHA:0:8} vs ${P9_SHA:0:8} (${SESSION}), trim ${TRIM} ($(trim_text "${TRIM}"))  ETA $(eta "$(total_x10)")"
+plog "[0/${M}]  START final campaign on ${BUILD_SHA:0:8}$([ "${SKIP_GATE}" = 1 ] || echo " vs ${P9_SHA:0:8}") (${SESSION}), trim ${TRIM} ($(trim_text "${TRIM}"))  ETA $(eta "$(total_x10)")"
 
 # ------------------------------------------------------------------- setup
 do_mtu() {
@@ -593,14 +626,17 @@ have_label() {   # installed on the broker, not just listed in the inventory
 }
 ensure_builds() {
   local lbl tag sha got
-  for lbl in "${BUILD_SHA}" "${P9_SHA}" "${BUILD_SHA}-fp" ${RELEASE_SHA:+"${RELEASE_SHA}"}; do
+  local lbls=("${BUILD_SHA}") tags=(new)
+  if [ "${SKIP_GATE}" != 1 ]; then lbls+=("${P9_SHA}" "${BUILD_SHA}-fp"); tags=(old new); fi
+  [ -z "${RELEASE_SHA}" ] || { lbls+=("${RELEASE_SHA}"); tags+=(rel); }
+  for lbl in "${lbls[@]}"; do
     have_label "${lbl}" && continue
     plog "build: ${lbl:0:8}$([ "${lbl}" != "${lbl%-fp}" ] && echo -fp) not installed; deploy-ref.sh (15-25 min)"
     SESSION="${SESSION}" "${here}/deploy-ref.sh" "${lbl%-fp}" $([ "${lbl}" != "${lbl%-fp}" ] && echo --fp) > "${OUT}/final/build-${lbl:0:12}.txt" 2>&1 \
       || die "build ${lbl} (see ${OUT}/final/build-${lbl:0:12}.txt)"
   done
   # Side-by-side loadgens: old and new stay on every generator, a cell swaps one in with cp.
-  for tag in old new ${RELEASE_SHA:+rel}; do
+  for tag in "${tags[@]}"; do
     sha="${OLD_LOADGEN}"; [ "${tag}" = new ] && sha="${BUILD_SHA}"; [ "${tag}" = rel ] && sha="${RELEASE_SHA}"
     got="$(agent_on "${GENS[$((${#GENS[@]} - 1))]}" "cat /etc/felix/loadgen.${tag}.ref 2>/dev/null || true" 2>/dev/null | grep -E '^[0-9a-f]{40}$' | head -1)"
     [ "${got}" = "${sha}" ] && continue
@@ -835,12 +871,12 @@ ensure_nats() {
   for vm in "${GENS[@]}"; do
     agent_on "${vm}" "test -x /usr/local/bin/nats; test -s /etc/nats/tls/ca.pem" >/dev/null 2>&1 || need=1
   done
-  agent_on "${GENS[0]}" "test -x /usr/local/bin/nats-latency; grep -q ${BUILD_SHA} /etc/nats/latency.ref" >/dev/null 2>&1 || needlat=1
+  [ "${SKIP_NATS_LAT}" = 1 ] || agent_on "${GENS[0]}" "test -x /usr/local/bin/nats-latency; grep -q ${BUILD_SHA} /etc/nats/latency.ref" >/dev/null 2>&1 || needlat=1
   if [ "${need}" = 1 ]; then
     plog "NATS not fully installed; nats/install.sh"
     SESSION="${SESSION}" "${here}/nats/install.sh" || return 1
   fi
-  if [ "${need}" = 1 ] || [ "${needlat}" = 1 ]; then
+  if [ "${SKIP_NATS_LAT}" != 1 ] && { [ "${need}" = 1 ] || [ "${needlat}" = 1 ]; }; then
     plog "building nats-latency; nats/install-latency.sh ${BUILD_SHA:0:8}"
     SESSION="${SESSION}" "${here}/nats/install-latency.sh" "${BUILD_SHA}" || return 1
   fi
