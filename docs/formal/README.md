@@ -860,7 +860,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireUnsureFleet.cfg` | two brokers, the second with an offloaded entry naming no version, registering after a retire | pass the same |
 | `FelixTenantKeyRetireUnsureFleetRestore.cfg` | `UnsureFleet` with a restart and a disk restore | pass the same (13.9M distinct states, 12 minutes) |
 | `FelixTenantKeyRetireImportReturnKeyed.cfg` | two brokers with keyrings: the second rewraps and stops, an import of a backup from before it registered runs, and it comes back | pass the same (58.8M distinct states, 29 minutes) |
-| `FelixTenantKeyRetireImportReturnCreate.cfg` | the same with a keyring made, and a census that gives up instead of re-reading | no violation in 108M distinct states (55 minutes, unfinished); left to main's longer limit |
+| `FelixTenantKeyRetireImportReturnCreate.cfg` | the same with a keyring made, and a census that gives up instead of re-reading | no violation in 108M distinct states (55 minutes, unfinished); not registered, runs nightly (`tla-walk.yml`) |
 | `FelixTenantKeyRetireReach*.cfg` (ten, one per fleet configuration above) | witnesses at each configuration's bounds: a version retired after its writes, restore or import, or an offloaded entry under a retired version | violate the named witness |
 | `FelixTenantKeyRetireInFlight.cfg` | one broker with a keyring made, moved into `.kept/` and copied back and a frame copy, under the census code's in-flight changes (`census::Change`) | pass the same |
 | `FelixTenantKeyRetireRecordAfter.cfg` | as first designed: a rename records itself in the change log after it completes | violate `RetireSafe` |

@@ -1011,7 +1011,6 @@ expectations=(
   "FelixTenantKeyRetireRestoreImport pass"
   "FelixTenantKeyRetireUnsureFleet pass"
   "FelixTenantKeyRetireUnsureFleetRestore pass"
-  "FelixTenantKeyRetireImportReturnCreate pass"
   "FelixTenantKeyRetireImportReturnKeyed pass"
   "FelixTenantKeyRetireReachFleetImportCreate violates NeverRetiresAfterImport"
   "FelixTenantKeyRetireReachFleetRestoreCreate violates NeverRetiresAfterRestore"
@@ -1124,6 +1123,9 @@ fi
 # (tla-walk.yml). FelixRaftWrittenCommitsReformTerms did not finish in a
 # runner's six hours and is not registered. It passed on a 32-core build box
 # (1,752,892,374 distinct states, depth 45, 6 h 53 min).
+# FelixTenantKeyRetireImportReturnCreate is not registered: it found no
+# violation in 108M distinct states in 55 minutes on a CI runner, unfinished,
+# past a pull request's hour. It runs nightly (tla-walk.yml).
 # FelixRaftLeaseRestoreTransferThreeTermsWrite is not registered: it passes
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
@@ -1434,7 +1436,6 @@ weights=(
   "FelixTenantKeyRetireFleetImportCreate 30"
   "FelixTenantKeyRetireImportFloorFleet 7"
   "FelixTenantKeyRetireImportReturnKeyed 30"
-  "FelixTenantKeyRetireImportReturnCreate 75"
   "FelixTenantKeyRetireUnsureFleetRestore 12"
   "FelixTenantKeyRetireFleetRestoreCreate 15"
   "FelixTenantKeyRetireFleetKept 12"
