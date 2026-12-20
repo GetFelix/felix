@@ -42,10 +42,12 @@
 //! tenant or a version of a listed tenant: once such a key is open, its
 //! entry is rewrapped under the current root, which it can be while the
 //! earlier root is still held. One that is under a root this broker no
-//! longer holds is logged and left out at start, and its shards stay
-//! refused, rather than refusing the start: the control plane no longer
-//! vouches for it. A key the control plane does list still refuses the
-//! start when it does not open.
+//! longer holds is logged and left out at start when the control plane
+//! answers, and its shards stay refused, rather than refusing the start: the
+//! control plane no longer vouches for it. With the control plane down at
+//! start nothing is known to be dropped, so every key in the copy must open.
+//! A key the control plane does list still refuses the start when it does not
+//! open.
 //!
 //! A tenant is plaintext only when the control plane has said it has no key.
 //! One the broker has not heard of answers [`TenantStatus::Unknown`], so the
@@ -436,8 +438,9 @@ impl TenantKeyStore {
         {
             let held = self.held.read();
             for (tenant, sealed) in &snapshot.tenants {
-                let sealed = self.without_unopened_versions(tenant, sealed, kept, held.get(tenant));
-                match self.open_tenant(tenant, &sealed, held.get(tenant)) {
+                let (sealed, preopened) =
+                    self.without_unopened_versions(tenant, sealed, kept, held.get(tenant));
+                match self.open_tenant(tenant, &sealed, held.get(tenant), preopened) {
                     Ok(next) => {
                         opened.insert(tenant.clone(), next);
                     }
@@ -500,14 +503,22 @@ impl TenantKeyStore {
         sealed: &Tenant,
         kept: &Kept,
         before: Option<&Held>,
-    ) -> Tenant {
+    ) -> (Tenant, HashMap<KeyId, Arc<HybridPrivateKey>>) {
         let mut out = sealed.clone();
+        let mut opened = HashMap::new();
         out.keys.retain(|entry| {
-            if !kept.versions.iter().any(|(t, k)| t == tenant && *k == entry.kid) {
+            if !kept
+                .versions
+                .iter()
+                .any(|(t, k)| t == tenant && *k == entry.kid)
+            {
                 return true;
             }
-            let err = match self.opens(tenant, entry, before) {
-                Ok(()) => return true,
+            let err = match self.open_version(tenant, entry, before) {
+                Ok(key) => {
+                    opened.extend(key);
+                    return true;
+                }
                 Err(err) => err,
             };
             if self.first_unopened(&format!("{tenant}/{}", entry.kid)) {
@@ -516,27 +527,33 @@ impl TenantKeyStore {
                     tenant,
                     kid = entry.kid,
                     error = format!("{err:#}"),
-                    "a key version the control plane no longer lists does not open under the                      root keys held; leaving it out, and shards wrapped to it will not open"
+                    "a key version the control plane no longer lists does not open under the \
+                     root keys held; leaving it out, and shards wrapped to it will not open"
                 );
             }
             false
         });
-        out
+        (out, opened)
     }
 
-    /// Whether `entry` is held in `before` or opens under the root keys held.
-    fn opens(&self, tenant: &str, entry: &Sealed, before: Option<&Held>) -> Result<()> {
+    /// `entry` opened under the root keys held, or `None` when `before`
+    /// holds it already. The key is handed on so it is opened once.
+    fn open_version(
+        &self,
+        tenant: &str,
+        entry: &Sealed,
+        before: Option<&Held>,
+    ) -> Result<Option<(KeyId, Arc<HybridPrivateKey>)>> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&entry.sealed)
             .context("not base64")?;
         let key = SealedTenantKey::decode(&bytes).context("does not decode")?;
         if before.is_some_and(|held| held.keys.contains_key(&key.id())) {
-            return Ok(());
+            return Ok(None);
         }
         let context = SealedTenantKey::context(&self.cluster, tenant);
-        key.open(self.root.as_ref(), &context)
-            .map(|_| ())
-            .map_err(Into::into)
+        let private = key.open(self.root.as_ref(), &context)?;
+        Ok(Some((key.id(), Arc::new(private))))
     }
 
     /// Whether `tenant` is reported as a dropped tenant left out for the
@@ -600,10 +617,17 @@ impl TenantKeyStore {
     }
 
     /// `tenant`'s keys after `sealed`: what `before` held, plus every key not
-    /// held yet, opened.
-    fn open_tenant(&self, tenant: &str, sealed: &Tenant, before: Option<&Held>) -> Result<Held> {
+    /// held yet, opened. `preopened` are keys of `sealed` already opened.
+    fn open_tenant(
+        &self,
+        tenant: &str,
+        sealed: &Tenant,
+        before: Option<&Held>,
+        preopened: HashMap<KeyId, Arc<HybridPrivateKey>>,
+    ) -> Result<Held> {
         let context = SealedTenantKey::context(&self.cluster, tenant);
         let mut keys = before.map(|held| held.keys.clone()).unwrap_or_default();
+        keys.extend(preopened);
         let mut current = None;
         for entry in &sealed.keys {
             let bytes = base64::engine::general_purpose::STANDARD
