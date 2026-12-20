@@ -386,7 +386,14 @@ pub(super) async fn start_with(
     // A kept copy's sealed records and snapshot open only under its
     // keyring, so a copy with none takes it before its own is opened or
     // made below.
+    // Under the slot lock, so a rewrap at rest of the kept keyring does not
+    // land mid-carry. Let go before `keyed_in`, which takes it again.
     if let Some(kept) = &start.kept {
+        let slot = config
+            .keyrings
+            .as_ref()
+            .map(|keyrings| keyrings.0.slot(dir));
+        let _held = slot.as_ref().map(|slot| slot.lock());
         carry_keyring(kept, dir)?;
     }
     let keyed = config.keyed_in(dir)?;

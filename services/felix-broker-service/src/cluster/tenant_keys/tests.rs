@@ -121,6 +121,7 @@ fn a_rewrap_pass_after_a_rotation_rewraps_open_keyrings_and_reports_none_left_be
         store
             .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
             .unwrap();
+        store.written(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
         store.rewrap_open_shards();
     });
     assert_eq!(
@@ -140,6 +141,268 @@ fn a_rewrap_pass_after_a_rotation_rewraps_open_keyrings_and_reports_none_left_be
             .contains("felix_tenant_keys_keyrings_on_older_keys 0"),
         "{}",
         handle.render()
+    );
+}
+
+/// A census that counts a closed shard on an older key asks for a pass at
+/// rest, and that pass rewraps it to the current key.
+#[tokio::test]
+async fn a_closed_shard_on_an_older_key_is_rewrapped_at_rest() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let shard = dir.path().join("shard");
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    drop(source.open(&shard, "t1").unwrap().unwrap());
+    store.rewrap(Arc::clone(&source));
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    store.written(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    assert_eq!(store.tenant_of(first_id).as_deref(), Some("t1"));
+
+    // Nothing open: the pass over open shards has nothing to do.
+    store.rewrap_open_shards();
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    assert!(store.at_rest_wanted.load(Ordering::Acquire));
+    store.rewrap_at_rest(&[dir.path().to_path_buf()], &|| false);
+
+    let fresh = KeyringSource::new(CLUSTER, Arc::clone(&store) as _);
+    let keys = fresh.open(&shard, "t1").unwrap().unwrap();
+    assert_eq!(keys.wrapped_to(), Some(second_id));
+}
+
+/// No keyring is rewrapped to a new current key until the copy in the data
+/// directory holds it: after a crash in between, a start with the control
+/// plane down could not open a keyring wrapped to a key the copy lacks.
+#[tokio::test]
+async fn no_keyring_moves_to_a_new_key_before_the_copy_holds_it() {
+    use felix_storage::encryption::{Keyring, KeyringSource};
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    store.written(&snapshot(vec![("t1", tenant(&[&first], &first))]));
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    let open = source
+        .open(&dir.path().join("open"), "t1")
+        .unwrap()
+        .unwrap();
+    let closed = dir.path().join("closed");
+    drop(source.open(&closed, "t1").unwrap().unwrap());
+    store.rewrap(Arc::clone(&source));
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(rewraps(
+        Arc::clone(&store),
+        vec![dir.path().to_path_buf()],
+        shutdown.clone(),
+    ));
+    let closed_on = || Keyring::load(&closed).unwrap().unwrap().tenant_key();
+
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    // A wake from elsewhere, such as an open that could not rewrap.
+    store.rewrap_wanted.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(open.wrapped_to(), Some(first_id));
+    assert_eq!(closed_on(), first_id);
+
+    // A copy written from an older merge, without the new key, is not it.
+    store.written(&snapshot(vec![("t1", tenant(&[&first], &first))]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(open.wrapped_to(), Some(first_id));
+    store.written(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (open.wrapped_to(), closed_on()) != (Some(second_id), second_id) {
+        assert!(Instant::now() < deadline, "not rewrapped once written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+/// A census that counts only keyrings no pass can rewrap asks for no walk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_census_asks_for_no_walk_it_cannot_help() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (first, _) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    drop(
+        source
+            .open(&dir.path().join("orders"), "t1")
+            .unwrap()
+            .unwrap(),
+    );
+    store.rewrap(Arc::clone(&source));
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    store.written(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    // A link the pass does not follow: the keyring behind it stays.
+    std::fs::rename(dir.path().join("orders"), dir.path().join("elsewhere")).unwrap();
+    let roots = vec![dir.path().join("root")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("elsewhere"), roots[0].join("orders")).unwrap();
+
+    take_census(&store, &roots).await;
+    assert!(store.at_rest_wanted.swap(false, Ordering::AcqRel));
+    store.rewrap_at_rest(&roots, &|| false);
+    take_census(&store, &roots).await;
+    assert!(
+        !store.at_rest_wanted.load(Ordering::Acquire),
+        "a walk was asked for a keyring no walk reaches"
+    );
+}
+
+/// A copy that holds every current key as some version releases rewraps,
+/// even when another tenant's newest version did not open here and the copy
+/// names that one current.
+#[test]
+fn a_tenant_whose_newest_key_did_not_open_holds_back_no_rewraps() {
+    let root = LocalCustody::generate().unwrap();
+    let (k1, _) = sealed(&root, CLUSTER, "t1");
+    let (k2, _) = sealed(&root, CLUSTER, "t1");
+    let (j1, _) = sealed(&root, CLUSTER, "t2");
+    let (j2, _) = sealed(&root, CLUSTER, "t2");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![
+            ("t1", tenant(&[&k1], &k1)),
+            ("t2", tenant(&[&j1], &j1)),
+        ]))
+        .unwrap();
+    store.written(&snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&j1], &j1)),
+    ]));
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&k1, &k2], &k2))]))
+        .unwrap();
+    assert!(!store.may_rewrap());
+    // t2's newest key is named current but is not held here: t2 keeps j1.
+    store.written(&snapshot(vec![
+        ("t1", tenant(&[&k1, &k2], &k2)),
+        ("t2", tenant(&[&j1, &j2], &j2)),
+    ]));
+    assert!(
+        store.may_rewrap(),
+        "one tenant's unopened key held back every rewrap"
+    );
+}
+
+/// A shard that opens while a new current key is not yet in the copy opens
+/// on its keyring as it is, and is rewrapped once the copy holds the key.
+#[test]
+fn an_open_does_not_rewrap_before_the_copy_holds_the_key() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    store.written(&snapshot(vec![("t1", tenant(&[&first], &first))]));
+    let dir = tempfile::tempdir().unwrap();
+    let shard = dir.path().join("shard");
+    drop(
+        KeyringSource::new(CLUSTER, Arc::clone(&store) as _)
+            .open(&shard, "t1")
+            .unwrap()
+            .unwrap(),
+    );
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    let keys = KeyringSource::new(CLUSTER, Arc::clone(&store) as _)
+        .open(&shard, "t1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(keys.wrapped_to(), Some(first_id));
+    drop(keys);
+
+    store.written(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
+    let keys = KeyringSource::new(CLUSTER, Arc::clone(&store) as _)
+        .open(&shard, "t1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(keys.wrapped_to(), Some(second_id));
+}
+
+/// The walk is asked for by version: a keyring that newly needs a walk is
+/// not hidden by one on another version that no longer does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_census_compares_what_a_walk_left_by_version() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (k1, _) = sealed(&root, CLUSTER, "t1");
+    let (k2, _) = sealed(&root, CLUSTER, "t1");
+    let (j1, _) = sealed(&root, CLUSTER, "t2");
+    let (j2, _) = sealed(&root, CLUSTER, "t2");
+    let store = store(root);
+    let before = snapshot(vec![
+        ("t1", tenant(&[&k1], &k1)),
+        ("t2", tenant(&[&j1], &j1)),
+    ]);
+    store.apply(&before).unwrap();
+    store.written(&before);
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    drop(
+        source
+            .open(&dir.path().join("t1-orders"), "t1")
+            .unwrap()
+            .unwrap(),
+    );
+    drop(
+        source
+            .open(&dir.path().join("t2-orders"), "t2")
+            .unwrap()
+            .unwrap(),
+    );
+    store.rewrap(Arc::clone(&source));
+    let after = snapshot(vec![
+        ("t1", tenant(&[&k1, &k2], &k2)),
+        ("t2", tenant(&[&j1, &j2], &j2)),
+    ]);
+    store.apply(&after).unwrap();
+    store.written(&after);
+    let roots = vec![dir.path().join("root")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    // t1's shard is reached only through a link, which no walk follows.
+    std::os::unix::fs::symlink(dir.path().join("t1-orders"), roots[0].join("t1-orders")).unwrap();
+    take_census(&store, &roots).await;
+    assert!(store.at_rest_wanted.swap(false, Ordering::AcqRel));
+    store.rewrap_at_rest(&roots, &|| false);
+
+    // The link goes, and a closed t2 shard on its older key arrives: as
+    // many keyrings as the walk left, on another version.
+    std::fs::remove_file(roots[0].join("t1-orders")).unwrap();
+    std::fs::rename(dir.path().join("t2-orders"), roots[0].join("t2-orders")).unwrap();
+    take_census(&store, &roots).await;
+    assert!(
+        store.at_rest_wanted.load(Ordering::Acquire),
+        "a closed shard on an older key waits for the next key change"
     );
 }
 

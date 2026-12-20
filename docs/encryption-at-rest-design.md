@@ -343,11 +343,15 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   shard's keyring still on an older key
   (`KeyringSource::rewrap_open_shards`), so a rewrap that failed is tried
   again at the next pass, and a shard opened later is rewrapped as it opens;
-  the data keys inside are unchanged. `keyrings_on_older_keys` counts only
-  the open shards' keyrings still on an older key. Closed shards, `.kept/`
-  copies, staged Raft snapshots and offloaded copies are neither rewrapped
-  nor counted, so a 0 there does not mean an older tenant key can be
-  destroyed. A census counts what that gauge leaves out: every `keyring`
+  the data keys inside are unchanged. A pass after a tenant's current key
+  changes, or after a census counted keyrings on an older key, also walks
+  the data directory and rewraps the keyrings of closed shards and `.kept/`
+  copies (`KeyringSource::rewrap_at_rest`), each under the slot lock of the
+  shard it belongs to, at 64 a second. Staged Raft data sits under its
+  shard's own keyring, so it moves with it; offloaded copies are not
+  rewritten. `keyrings_on_older_keys` counts only the open shards' keyrings
+  still on an older key, so a 0 there does not mean an older tenant key can
+  be destroyed. A census counts what that gauge leaves out: every `keyring`
   file under the data directory, open or closed, in `.kept/` or in a copy
   being built, by the version it is wrapped to (`encryption::Census`,
   skipping `.deleted/` and `.discarded/`). The broker takes one at start,

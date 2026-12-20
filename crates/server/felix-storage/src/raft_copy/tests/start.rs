@@ -196,6 +196,71 @@ async fn a_voter_starts_from_a_kept_copy() {
     }));
 }
 
+/// A start that carries a kept copy's keyring holds the shard's slot lock
+/// only around the carry, so its own open of the keyring after it does not
+/// wait on itself.
+#[test]
+fn a_start_that_carries_a_kept_keyring_does_not_deadlock() {
+    use crate::encryption::{Keyring, KeyringSource, Keyrings, TenantKeys};
+    use felix_keys::{HybridPrivateKey, KeyId};
+    use std::sync::Arc;
+
+    struct OneKey(Arc<HybridPrivateKey>);
+    impl TenantKeys for OneKey {
+        fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+            (id == self.0.public_key().id()).then(|| Arc::clone(&self.0))
+        }
+    }
+
+    let key = Arc::new(HybridPrivateKey::generate().expect("key"));
+    let keyed = LogConfig {
+        keyrings: Some(Keyrings::new(KeyringSource::new(
+            "cluster",
+            Arc::new(OneKey(key)),
+        ))),
+        tenant: Some(Arc::from("t")),
+        ..config()
+    };
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path().join("orders");
+    let kept = root.path().join(".kept/orders.0000000000000001");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let started = runtime.block_on(async {
+            log_of(&kept, 7).await;
+            drop(keyed.keyed_in(&kept).expect("the kept copy's keyring"));
+            log_in_terms(&dir, &[3, 3]).await;
+            let mut from_kept = start(Role::Voter);
+            from_kept.kept = Some(kept.clone());
+            start_copy(&dir, &from_kept, &keyed).await
+        });
+        let ids = (
+            Keyring::load(&kept)
+                .ok()
+                .flatten()
+                .map(|keyring| keyring.id()),
+            Keyring::load(&dir)
+                .ok()
+                .flatten()
+                .map(|keyring| keyring.id()),
+        );
+        let _ = tx.send((started.map_err(|err| err.to_string()), ids));
+    });
+    let (started, (theirs, ours)) = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the start finished");
+    started.expect("start");
+    assert!(theirs.is_some());
+    assert_eq!(ours, theirs);
+}
+
 /// A kept learner that adopted a base and never installed over it is no
 /// source of records: the start is refused and the voter's own log stays.
 /// One whose install landed holds a purged id and is copied as any other.

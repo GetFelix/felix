@@ -2887,7 +2887,10 @@ wrapped again under the new key, the data keys inside unchanged, and the
 file is stored and synced; a rewrap that fails is logged and the shard opens
 on the older key. A tenant key rotation reaches shards already open the same
 way, when the provider is asked to rewrap them
-(`KeyringSource::rewrap_open_shards`). A shard without one
+(`KeyringSource::rewrap_open_shards`), and keyrings no shard has open,
+closed shards and `.kept/` copies, when it is asked to walk the data roots
+(`KeyringSource::rewrap_at_rest`); each of those is rewrapped under its
+shard's slot lock, so an open waits for it. A shard without one
 gets a new keyring, stored and synced before the shard writes anything,
 when its tenant has a key, and stays plaintext otherwise. The code is in
 [`encryption/source.rs`](../crates/server/felix-storage/src/encryption/source.rs).
