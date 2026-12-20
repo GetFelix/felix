@@ -421,6 +421,25 @@ SESSION=<name> BUILD_SHA=<40-char main sha> ./campaign-final.sh --dry-run   # ce
 SESSION=<name> BUILD_SHA=<sha> nohup ./campaign-final.sh &                  # re-run to resume
 ```
 
+`--dry-run` makes no `az` or `gcloud` call. These knobs trim a run to what a
+release write-up needs (all default to `0`/empty, which is the full plan):
+
+| Knob | Effect |
+|---|---|
+| `SKIP_GATE=1` | Drop stage 0 (gate against preview.9, old-loadgen cell, profile cell) and skip building preview.9, the frame-pointer build and the old loadgen. A zero trial count does not work: BSD `seq 1 0` prints `1 0`. |
+| `SKIP_DF=1` | Drop the shipped-defaults stage (`df`) and its paired `rab` arm. |
+| `SKIP_SW=1` | Drop the listener and receive-window sweeps. |
+| `SKIP_NATS_LAT=1` | Drop the NATS latency block. |
+| `BASELINE_REF=v0.6.2` | A paired baseline arm (the `rab` step): that release's broker and loadgen run interleaved with `BUILD_SHA` on the same VMs, so the delta is valid. The ref is resolved with local `git rev-parse`; a 40-char sha also works. `RELEASE_SHA` sets the same thing directly. The 0.6 loadgen is used for the baseline arm. |
+| `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
+
+A refresh with no gate, defaults stage, sweeps or NATS latency:
+
+```bash
+SESSION=<name> BUILD_SHA=<sha> SKIP_GATE=1 SKIP_DF=1 SKIP_SW=1 SKIP_NATS_LAT=1 \
+  BASELINE_REF=v0.6.2 RAB_ONLY_HEADLINE=1 ./campaign-final.sh --dry-run
+```
+
 It starts and repairs the deallocated session, runs the preflight, records
 the system facts, then runs a gate (the pinned build against preview.9 on the
 headline cells, fail below -3%), the matrix, latency, the NATS pairings and
@@ -505,14 +524,17 @@ stops the campaign. The measured values are in `system/*.fio.txt`.
 durable and in-memory replicated streams at 256 B and 4 KiB, batch 1 and 64,
 acked with 64 in flight, keys spread over every shard (`m`); one-in-flight Quorum
 ack and delivery latency, at the product's delivery batching and with it off
-(`lat`, `latp`); owner-direct publish against publish through one entry broker, and the 256 B / 4 KiB
-batch-64 ingest through the old round-robin entry, labelled `rf3-fwdq-*`, where a publish
-entering a non-leader is forwarded (`fwd`); Quorum cache put and get at 1, 8 and 32 workers (`cache`); the headline
+(`lat`, `latp`); Quorum cache put and get at 1, 8 and 32 workers (`cache`); the headline
 cells again after finalizing `generation_start`, `majority_ack` and
 `lease_free_reads`, named `rf3-lf-*` (`lf`, skipped with a log line if the build
 lists fewer than the three features); and a failover cell (`fail`). Every cell
 records per-broker process cores, append rate and forwarded share in
 `balance.txt` and on its progress line.
+
+The forwarding comparison (publish through an entry broker against owner-direct) is
+removed: the cluster client is the default, so only owner-direct is measured.
+`SKIP_LATP=1`, `SKIP_CACHE=1`, `SKIP_LF=1` and `SKIP_FAIL=1` drop the matching step.
+`--dry-run` prints the plan and cost estimate without any `az` call.
 
 **Failover cell.** Acked 4 KiB batch-64 durable load on a fresh `perf-failover`
 stream from all four generators (`--cluster`, which reconnects on broker loss) for

@@ -22,9 +22,6 @@
 #         batching.
 #   latp  the same with delivery batching off (FELIX_EVENT_BATCH_MAX_DELAY_US=0,
 #         FELIX_EVENT_BATCH_MAX_EVENTS=1), the latency profile.
-#   fwd   forwarding cost, 256 B one in flight: publish straight to the shard's
-#         owner (cluster client) against publish through one entry broker that
-#         relays to the owner (--via-entry).
 #   cache Quorum cache put and get latency and throughput at 1, 8 and 32 workers.
 #   lf    finalize generation_start, majority_ack and lease_free_reads (one way),
 #         then the headline Quorum, cache and latency cells again, named rf3-lf-*.
@@ -33,6 +30,10 @@
 #         restart it. Time to recovery, throughput dip and acked-record loss.
 #         Last, because it leaves the shard leaders unbalanced and runs on the
 #         finalized (lease-free) fleet when lf ran.
+#
+# Forwarding (publish through an entry broker) is not measured: the cluster client is
+# the default, so the matrix runs owner-direct only. SKIP_LATP, SKIP_CACHE, SKIP_LF and
+# SKIP_FAIL=1 drop the matching step; --dry-run prints the plan and cost without az calls.
 #
 # Conditions on every cell (broker): FELIX_ACK_ON_COMMIT=1,
 # FELIX_PUB_INGRESS_WAIT=1, FELIX_DURABLE_FSYNC_MODE=on_commit, FELIX_QUIC_LISTENERS=2
@@ -46,7 +47,7 @@
 # reports no under-replicated shard, and the stream's leaders are spread evenly.
 #
 # The plan is trimmed to fit MAX_HOURS (8): latency-profile cells, second lease-free
-# trial, second forwarding trial, second trial of the non-headline matrix shapes,
+# trial, second trial of the non-headline matrix shapes,
 # lease-free latency cells, in that order. The level is saved and reused on resume.
 set -uo pipefail
 [ "${CLOUD:-azure}" = azure ] || { echo "!! this campaign driver is Azure-only (CLOUD=${CLOUD})" >&2; exit 1; }
@@ -102,7 +103,6 @@ export MAP_FORWARDED_SENDS="forwarded_sends"    # null for fire-and-forget
 : "${INFLIGHT:=64}"
 : "${MAT_TRIALS:=2}"
 : "${LAT_TRIALS:=2}"
-: "${FWD_TRIALS:=2}"
 : "${CACHE_TRIALS:=2}"
 : "${LF_TRIALS:=2}"
 : "${FAIL_TRIALS:=2}"
@@ -185,7 +185,7 @@ fi
 
 # ------------------------------------------------------------------ the plan
 # Entry: name|step|kind|stream|payload|batch|inflight|benv|extra
-#   kind ingest|lat|fwd|cache|fin|fail   extra: ingest/lat -, fwd owner|entry, cache workers
+#   kind ingest|lat|cache|fin|fail   extra: ingest owner, lat -, cache workers
 PSTEP=(); PSPEC=()
 add() {
   PSTEP+=("$2")
@@ -215,30 +215,14 @@ build_plan() {
   for t in $(seq 1 "${LAT_TRIALS}"); do for p in 256 4096; do for m in mem dur; do
     add "rf3-lat-${m}-p${p}-t${t}" lat lat "$(stream_of "${m}")" "${p}" 1 1 "${BASE_B}" -
   done; done; done
-  if ! trim_has 1; then
+  if ! trim_has 1 && [ "${SKIP_LATP:-0}" != 1 ]; then
     for t in $(seq 1 "${LAT_TRIALS}"); do for p in 256 4096; do for m in mem dur; do
       add "rf3-latp-${m}-p${p}-t${t}" latp lat "$(stream_of "${m}")" "${p}" 1 1 "${BASE_B} ${LATP_B}" -
     done; done; done
   fi
-  # fwd: owner-direct against through one entry broker.
-  for t in $(seq 1 "${FWD_TRIALS}"); do
-    trim_has 3 && [ "${t}" -gt 1 ] && continue
-    order="owner entry"; [ $((t % 2)) = 0 ] && order="entry owner"
-    for m in mem dur; do for w in ${order}; do
-      add "rf3-fwd-${w}-${m}-p256-t${t}" fwd fwd "$(stream_of "${m}")" 256 1 1 "${BASE_B}" "${w}"
-    done; done
-  done
-  # fwd ingest: the old round-robin publishers, a publish entering a non-leader is forwarded.
-  for t in $(seq 1 "${FWD_TRIALS}"); do
-    trim_has 3 && [ "${t}" -gt 1 ] && continue
-    order="mem dur"; [ $((t % 2)) = 0 ] && order="dur mem"
-    for p in 256 4096; do for m in ${order}; do
-      trim_has 6 && [ "${m}" = dur ] && continue
-      add "rf3-fwdq-${m}-p${p}-b64-ack-t${t}" fwd ingest "$(stream_of "${m}")" "${p}" 64 "${INFLIGHT}" "${BASE_B}" fwd
-    done; done
-  done
   # cache: Quorum put and get.
-  for t in $(seq 1 "${CACHE_TRIALS}"); do for c in 1 8 32; do
+  # Guarded like lf: BSD seq counts down.
+  [ "${SKIP_CACHE:-0}" = 1 ] || for t in $(seq 1 "${CACHE_TRIALS}"); do for c in 1 8 32; do
     trim_has 7 && [ "${t}" -gt 1 ] && continue
     add "rf3-qcache-c${c}-t${t}" cache cache perf-quorum 256 1 0 "${BASE_B}" "${c}"
   done; done
@@ -267,7 +251,7 @@ build_plan() {
     done; done
   done
   # fail: last.
-  for t in $(seq 1 "${FAIL_TRIALS}"); do
+  [ "${SKIP_FAIL:-0}" = 1 ] || for t in $(seq 1 "${FAIL_TRIALS}"); do
     add "rf3-fail-t${t}" fail fail perf-failover 4096 64 "${INFLIGHT}" "${BASE_B}" owner
   done
 }
@@ -282,7 +266,7 @@ spec_x10() {
   IFS='|' read -r name _ kind _ <<<"$1"
   if is_done "${name}" && [ "${IGNORE_DONE:-0}" != 1 ]; then echo 0; return; fi
   case "${kind}" in
-    lat|fwd) echo "${MIN_LAT_X10}" ;;
+    lat) echo "${MIN_LAT_X10}" ;;
     cache) echo "${MIN_CACHE_X10}" ;;
     fail) echo "${MIN_FAIL_X10}" ;;
     fin) echo "${MIN_FIN_X10}" ;;
@@ -335,10 +319,10 @@ trim_text() {
     0) echo "nothing" ;;
     1) echo "latency-profile cells" ;;
     2) echo "$(trim_text 1), second lease-free trial" ;;
-    3) echo "$(trim_text 2), second forwarding trial" ;;
+    3) echo "$(trim_text 2)" ;;
     4) echo "$(trim_text 3), second trial of the non-headline matrix shapes" ;;
     5) echo "$(trim_text 4), lease-free latency cells" ;;
-    6) echo "$(trim_text 5), the durable forwarding-ingest arm" ;;
+    6) echo "$(trim_text 5)" ;;
     7) echo "$(trim_text 6), second cache trial" ;;
   esac
 }
@@ -375,7 +359,7 @@ if [ "${dry}" = 1 ]; then
     printf '[%3d/%d] %-34s %-4s %-6s %-22s p=%-5s b=%-2s f=%-3s est=%sm%s\n' "$((i + 1))" "${M}" "${name}" "${step}" "${kind}" "${stream}" "${p}" "${b}" "${f}" "$(awk -v x="${COST[i]}" 'BEGIN { printf "%.1f", x / 10 }')" "${st}"
   done
   echo
-  for s in m lat latp fwd cache lf fail; do
+  for s in m lat latp cache lf fail; do
     n=0; x=0
     for ((i = 0; i < M; i++)); do
       [ "${PSTEP[i]}" = "${s}" ] || continue
@@ -900,7 +884,6 @@ print("%.2f" % (100.0 * f / a) if seen and a else "")')"
 # warn_forwarded <name> <dir>: an owner-direct cell should forward almost nothing.
 warn_forwarded() {
   local share
-  case "$1" in *fwdq*) return 0 ;; esac
   share="$(cat "$2/forwarded_share.txt" 2>/dev/null)"
   [ -n "${share}" ] && awk -v s="${share}" 'BEGIN { exit !(s > 5) }' && plog "WARN $1: forwarded_share ${share}% on an owner-direct cell"
   return 0
@@ -914,7 +897,7 @@ headline() {
   case "${base}" in
     *-fail-*) cat "${dir}/failover.txt" 2>/dev/null | tr '\n' ' '; return ;;
     *qcache*) echo "$(cachenums "${dir}"); $(balance "${dir}")"; return ;;
-    *-lat-*|*-latp-*|*-fwd-*) echo "$(ackpcts "${dir}"); $(balance "${dir}")"; return ;;
+    *-lat-*|*-latp-*) echo "$(ackpcts "${dir}"); $(balance "${dir}")"; return ;;
   esac
   read -r a i d c <<<"$(cell_nums "${dir}")"
   if [ -z "${a}" ]; then echo "no steady window; $(ackpcts "${dir}")"; return; fi
@@ -948,8 +931,8 @@ prep_cell() {
   fi
 }
 
-# ingest_mode_flags <owner|fwd> <batch>: owner-direct publishes go to the shard's
-# leader through the cluster client (--cluster, any batch size); fwd leaves the old round-robin entry, which forwards to the owner.
+# ingest_mode_flags <owner> <batch>: owner-direct publishes go to the shard's
+# leader through the cluster client (--cluster, any batch size).
 ingest_mode_flags() {
   [ "$1" = owner ] || return 0
   echo "--cluster"
@@ -975,12 +958,6 @@ run_entry() {   # 0 ran, 2 already done, 1 could not start
       cell "${name}" "${NGEN}" "${flags[@]}" ;;
     lat)
       cell "${name}" 1 --scenario pubsub --stream "${stream}" --payload-bytes "${p}" --fanout 1 --batch 1 --warmup "${LAT_WARMUP}" --total "${LAT_TOTAL}" ;;
-    fwd)
-      if [ "${extra}" = entry ]; then
-        cell "${name}" 1 --scenario pubsub --stream "${stream}" --payload-bytes "${p}" --fanout 1 --batch 1 --via-entry --warmup "${LAT_WARMUP}" --total "${LAT_TOTAL}"
-      else
-        cell "${name}" 1 --scenario pubsub --stream "${stream}" --payload-bytes "${p}" --fanout 1 --batch 1 --warmup "${LAT_WARMUP}" --total "${LAT_TOTAL}"
-      fi ;;
     cache)
       case "${extra}" in
         1) f=20000 ;;
