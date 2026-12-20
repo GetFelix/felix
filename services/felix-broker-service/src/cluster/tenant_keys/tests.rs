@@ -143,6 +143,39 @@ fn a_rewrap_pass_after_a_rotation_rewraps_open_keyrings_and_reports_none_left_be
     );
 }
 
+/// A census that counts a closed shard on an older key asks for a pass at
+/// rest, and that pass rewraps it to the current key.
+#[tokio::test]
+async fn a_closed_shard_on_an_older_key_is_rewrapped_at_rest() {
+    use felix_storage::encryption::KeyringSource;
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first], &first))]))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let shard = dir.path().join("shard");
+    let source = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    drop(source.open(&shard, "t1").unwrap().unwrap());
+    store.rewrap(Arc::clone(&source));
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    assert_eq!(store.tenant_of(first_id).as_deref(), Some("t1"));
+
+    // Nothing open: the pass over open shards has nothing to do.
+    store.rewrap_open_shards();
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    assert!(store.at_rest_wanted.load(Ordering::Acquire));
+    store.rewrap_at_rest(&[dir.path().to_path_buf()], &|| false);
+
+    let fresh = KeyringSource::new(CLUSTER, Arc::clone(&store) as _);
+    let keys = fresh.open(&shard, "t1").unwrap().unwrap();
+    assert_eq!(keys.wrapped_to(), Some(second_id));
+}
+
 #[test]
 fn a_tenant_no_longer_listed_keeps_encrypting() {
     let root = LocalCustody::generate().unwrap();

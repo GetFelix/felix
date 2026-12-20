@@ -157,7 +157,7 @@ fn no_crash() -> io::Result<()> {
 
 /// Copy `source` under its lock.
 fn copy(source: &Path, dest: &Path, step: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    copy_frame_log(&ClosedFrameLog::closed_in(source), dest, step)
+    copy_frame_log(&ClosedFrameLog::closed_in(source), dest, None, step)
 }
 
 /// The copy opens where the source does: the same first index past the
@@ -202,7 +202,7 @@ async fn a_copy_refuses_an_existing_destination_and_clears_a_stale_build() {
     assert!(crate::raft_log::RaftStore::is_closed(raft.frame_store()));
     drop(raft);
     std::fs::create_dir(&dest).expect("dest");
-    let refused = copy_frame_log(&closed, &dest, &no_crash).expect_err("dest exists");
+    let refused = copy_frame_log(&closed, &dest, None, &no_crash).expect_err("dest exists");
     assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
     std::fs::remove_dir(&dest).expect("remove");
 

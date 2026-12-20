@@ -84,6 +84,14 @@ pub trait TenantKeys: Send + Sync {
     /// could not be rewrapped to the current one. The default does nothing;
     /// an implementation that counts such keyrings recounts them.
     fn rewrap_failed(&self, _tenant: &str) {}
+
+    /// The tenant whose key has id `id`, current or older. A keyring on disk
+    /// names only its version, and its wrapping scope needs the tenant: a
+    /// keyring of a version this answers `None` for is not rewrapped at
+    /// rest. Version ids are unique across tenants.
+    fn tenant_of(&self, _id: KeyId) -> Option<String> {
+        None
+    }
 }
 
 /// A shard's keyring open that was refused, with the shard's directory. It
@@ -231,8 +239,11 @@ impl KeyringSource {
         registry.push((dir, keys.downgrade()));
     }
 
-    /// The slot for `dir`, made if there is none.
+    /// The slot for `dir`, made if there is none. Keyed by the absolute
+    /// path, so a rewrap at rest that reached `dir` from a data root locks
+    /// the same slot as a log that opens it.
     pub(crate) fn slot(&self, dir: &Path) -> Slot {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         let mut open = self.open.lock();
         // Closed shards leave entries behind; clearing them at each doubling
         // keeps the map near the number open at a constant cost per open.
@@ -240,7 +251,7 @@ impl KeyringSource {
             Self::clear_closed(&mut open);
         }
         Arc::clone(
-            open.entry(dir.to_path_buf())
+            open.entry(dir)
                 .or_insert_with(|| Arc::new(Mutex::new(WeakSegmentKeys::none()))),
         )
     }
@@ -521,5 +532,6 @@ fn unix_ms() -> u64 {
         })
 }
 
+mod at_rest;
 #[cfg(test)]
 mod tests;

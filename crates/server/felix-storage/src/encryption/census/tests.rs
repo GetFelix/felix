@@ -383,6 +383,7 @@ fn a_frame_copy_whose_source_is_rewrapped_mid_copy_is_counted() {
         copy_frame_log(
             &ClosedFrameLog::closed_in(&src),
             &root.join("a-orders"),
+            Some(&source),
             &step,
         )
         .expect("copy");

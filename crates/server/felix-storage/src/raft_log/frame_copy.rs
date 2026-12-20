@@ -19,12 +19,13 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::encryption::KeyringSource;
 use crate::encryption::census::Change;
 use crate::raft_log::FrameStore;
 use crate::segment::frame::parse_frame_segment_file_name;
 
 /// The suffix of the directory a copy is built in.
-const BUILDING: &str = ".frame-copy";
+const BUILDING: &str = crate::encryption::census::FRAME_COPY_SUFFIX;
 
 /// A frame log whose store was closed, synced, so nothing writes it while
 /// a copy reads it.
@@ -54,11 +55,17 @@ impl ClosedFrameLog {
 /// A directory an earlier, interrupted copy to `dest` left is removed first.
 /// `step` runs after each write that a power cut could split from the next,
 /// for the crash tests.
+///
+/// With `keyrings`, the source's slot lock is held for the whole copy, so a
+/// rewrap at rest never lands between the segments and the keyring.
 pub(crate) fn copy_frame_log(
     source: &ClosedFrameLog,
     dest: &Path,
+    keyrings: Option<&KeyringSource>,
     step: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    let slot = keyrings.map(|keyrings| keyrings.slot(&source.dir));
+    let _held = slot.as_ref().map(|slot| slot.lock());
     if crate::fs::try_exists(dest)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,

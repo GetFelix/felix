@@ -296,7 +296,13 @@ async fn a_frame_log_copy_carries_the_keyring() {
         .await
         .expect("close");
     let dest = root.path().join("copied");
-    crate::raft_log::frame_copy::copy_frame_log(&closed, &dest, &|| Ok(())).expect("copy");
+    crate::raft_log::frame_copy::copy_frame_log(
+        &closed,
+        &dest,
+        config.keyrings.as_ref().map(|keyrings| &*keyrings.0),
+        &|| Ok(()),
+    )
+    .expect("copy");
     assert_eq!(keyring_id(&dest), keyring_id(&root.shard_dir()));
     let store = crate::raft_log::FrameStore::open(
         &dest,

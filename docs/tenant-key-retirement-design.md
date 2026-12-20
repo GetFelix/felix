@@ -48,8 +48,8 @@ A broker's data root can hold keyrings in these places:
 | Place | Opened by | Rewrapped today |
 | --- | --- | --- |
 | A shard directory open now | the log that serves it | yes, after each refresh pass and as it opens |
-| A shard directory not open now | nothing until the shard opens again | no |
-| `.kept/<shard>.<copy id>/`, a Raft copy rotation moved aside | a later start that copies it back (`raft_copy/start.rs`, `carry_keyring`) | no |
+| A shard directory not open now | nothing until the shard opens again | yes, by the pass at rest below |
+| `.kept/<shard>.<copy id>/`, a Raft copy rotation moved aside | a later start that copies it back (`raft_copy/start.rs`, `carry_keyring`) | yes, by the pass at rest below |
 | A same-node copy being built (`raft_log/frame_copy.rs`, no production caller today) | the copy, which renames it into place | no |
 | `.deleted/<dir>`, a deleted stream waiting for removal | nothing | no |
 | `.discarded/<shard>.<n>/`, a half-built standalone re-form directory moved aside (`raft_copy/alone.rs`) | nothing; it is never purged | no |
@@ -272,10 +272,14 @@ says nothing about it.
 ## Getting keyrings off an older version
 
 Retiring needs every keyring moved off the version, so the rewrap task
-grows to cover everything the census counts. After each pass over the open
-shards (`KeyringSource::rewrap_open_shards`), the broker walks the data
-roots as the census does and rewraps every keyring still wrapped to an
-older version of its tenant:
+grows to cover everything the census counts. After a pass over the open
+shards (`KeyringSource::rewrap_open_shards`) that follows a change in a
+tenant's current key, or after a census counted keyrings on an older
+version, the broker walks the data roots as the census does
+(`KeyringSource::rewrap_at_rest`) and rewraps every keyring still wrapped
+to an older version of its tenant. Not every pass walks, since a pass
+follows every refresh and the walk reads every keyring; the census every
+10 minutes brings back anything a walk missed or failed on.
 
 - **A shard directory** is rewrapped under the directory's slot lock in
   `KeyringSource`, the lock every open of that directory takes. If the shard
@@ -292,6 +296,11 @@ older version of its tenant:
 - **A copy being built** is skipped. It is renamed into place by the copy
   that is running, and the next pass rewraps it there. The census still
   counts it.
+- **A keyring reached through a symbolic link** is skipped too: its path
+  is not the one its log locks. It is rewrapped when its shard opens, and
+  the census counts it.
+- **A keyring of a tenant whose current key the broker does not hold** is
+  skipped, never rewritten. The census counts it.
 
 The tenant a keyring belongs to, which its wrapping context needs, comes
 from the version it is wrapped to: the broker holds every version by

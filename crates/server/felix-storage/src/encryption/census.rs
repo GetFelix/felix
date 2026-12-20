@@ -37,7 +37,11 @@ pub(crate) const DISCARDED_DIR: &str = ".discarded";
 /// Directories nothing ever opens a keyring from: `.deleted/` waits for
 /// removal and `.discarded/` is kept only for inspection. The rewrap pass
 /// skips them too, so counting them would block every retire for good.
-const SKIPPED_DIRS: [&str; 2] = [crate::incarnation::DELETED_DIR, DISCARDED_DIR];
+pub(crate) const SKIPPED_DIRS: [&str; 2] = [crate::incarnation::DELETED_DIR, DISCARDED_DIR];
+
+/// The suffix of a directory a same-node copy is built in
+/// (`raft_log/frame_copy.rs`).
+pub(crate) const FRAME_COPY_SUFFIX: &str = ".frame-copy";
 
 /// The names a keyring is read from. `keyring.tmp` is not one: a temporary
 /// a crash left is never loaded, and one being written is renamed by a store
