@@ -95,6 +95,7 @@ FenceNames == {
     "key_from_answer",          \* a keyring is made or rewrapped under a tenant's key only after an answer of this process applied for it
     "current_filter",           \* the report does not leave out the broker's current version
     "salvage_after_retire",     \* a retired version is dropped only after a census started after the retire was seen
+    "salvage_keeps_unsure",     \* the salvage rule keeps every version of a tenant with an entry naming no version
     "change_counter",           \* keyring writes and renames go in a change log the census re-reads
     "counter_under_lock",       \* open_new records its change before it lets the creation lock go
     "counter_under_exclusive",  \* the census reads the counter under the exclusive lock
@@ -169,6 +170,8 @@ ghostv == << fresh, excused, spent, regs, after >>
 vars == << cpv, diskv, procv, ghostv >>
 
 Can(k) == spent[k] < Limit[k]
+\* Actions a retire is recorded as coming after, for the witnesses.
+Witnessed == {"import", "delete", "declare", "create", "kept", "copy", "offload", "restore"}
 Use(k) == spent' = [spent EXCEPT ![k] = @ + 1]
 
 Sealed == UNION {{<<t, i>> : i \in cpVers[t]} : t \in Tenants}
@@ -317,7 +320,7 @@ Retire(t, i) ==
                     IF fresh[d] /\ Tracked(d) /\ v \in OnDisk(d)
                     THEN excused[d] \cup {v} ELSE excused[d]]
     /\ UNCHANGED << cpCur, sup, floor, rec, deadSet, cpBak, level, nextIdx >>
-    /\ after' = after \cup {k \in {"import", "delete", "declare"} : spent[k] > 0}
+    /\ after' = after \cup {k \in Witnessed : spent[k] > 0}
     /\ UNCHANGED << diskv, procv, fresh, spent, regs >>
 
 StoppedNode(n) == \A d \in Disks : nid[d] = n => ~run[d]
@@ -789,7 +792,8 @@ CenFinal(d) ==
            older == IF Has("current_filter") THEN seen ELSE seen \ ViewVers(view[d])
            \* An entry naming no version may need any version of its tenant.
            base == IF Has("salvage_after_retire") THEN cen[d].retAt ELSE retSeen[d]
-           drop == {v \in base \ seen : v[1] \notin cen[d].unsure}
+           drop == {v \in base \ seen :
+                       Has("salvage_keeps_unsure") => v[1] \notin cen[d].unsure}
        IN /\ msg' = [msg EXCEPT ![d] = {[n |-> nid[d], tok |-> token[d], sid |-> sid[d],
                                          ks |-> cen[d].ks, seqT |-> cen[d].seqT,
                                          older |-> older, unsure |-> cen[d].unsure]}]
@@ -845,5 +849,15 @@ NeverSalvages == \A d \in Disks : Reg(d) => Stored(d) \cap retired = {}
 NeverRetiresAfterImport == "import" \notin after
 NeverRetiresAfterDelete == "delete" \notin after
 NeverRetiresAfterDeclare == "declare" \notin after
+NeverRetiresAfterCreate == "create" \notin after
+NeverRetiresAfterKept == "kept" \notin after
+NeverRetiresAfterCopy == "copy" \notin after
+NeverRetiresAfterOffload == "offload" \notin after
+NeverRetiresAfterRestore == "restore" \notin after
+NeverRetiresAfterRestoreImport == ~({"restore", "import"} \subseteq after)
+NeverRetiresAfterCreateImport == ~({"create", "import"} \subseteq after)
+NeverRetiresAfterOffloadImport == ~({"offload", "import"} \subseteq after)
+\* A registered broker holds an offloaded entry under a retired version.
+NeverOffRetired == \A d \in Disks : Reg(d) => OffVers(d) \cap retired = {}
 
 =============================================================================
