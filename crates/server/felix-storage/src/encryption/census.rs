@@ -88,6 +88,10 @@ pub struct Census {
     pub incomplete: Option<Incomplete>,
     /// Rounds of re-reads the walk needed for changes made while it ran.
     pub rounds: usize,
+    /// The shard directories behind each count, keyrings and offloaded
+    /// segments together, so a broker can name where a version it was told
+    /// to drop is still needed.
+    pub dirs: HashMap<KeyId, BTreeSet<PathBuf>>,
 }
 
 /// Why a census is incomplete.
@@ -423,17 +427,23 @@ impl Walk {
                 None => self.incomplete(Incomplete::UnsureOwner(dir)),
             }
         }
-        let counts = |by: HashMap<KeyId, BTreeSet<PathBuf>>| {
-            by.into_iter()
-                .map(|(version, dirs)| (version, dirs.len()))
+        let counts = |by: &HashMap<KeyId, BTreeSet<PathBuf>>| {
+            by.iter()
+                .map(|(version, dirs)| (*version, dirs.len()))
                 .collect()
         };
+        let (keyrings, offloaded_counts) = (counts(&by_version), counts(&offloaded));
+        let mut dirs = by_version;
+        for (version, found) in offloaded {
+            dirs.entry(version).or_default().extend(found);
+        }
         Census {
-            keyrings: counts(by_version),
-            offloaded: counts(offloaded),
+            keyrings,
+            offloaded: offloaded_counts,
             unsure_tenants,
             incomplete: self.incomplete,
             rounds,
+            dirs,
         }
     }
 }

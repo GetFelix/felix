@@ -40,9 +40,15 @@
 //! copy holds that the answer lacks, sealed as stored, because a control
 //! plane restored from an older export lists fewer versions while shards
 //! may still be wrapped to the missing one. The answer wins for versions
-//! both have and for which is current. A version leaves the copy only when
-//! the control plane names it retired, which tenant key retirement (#3953)
-//! adds.
+//! both have and for which is current.
+//!
+//! A version leaves memory and the copy only once the control plane names
+//! it retired and a complete census of this process, started after that
+//! answer applied, finds nothing under it and no offloaded segment of its
+//! tenant that names no version (the salvage rule in "What a broker does
+//! with a retired version", `docs/tenant-key-retirement-design.md`). A
+//! census that does find keyrings under it keeps the version, so they can
+//! be rewrapped, and logs each directory.
 //!
 //! A root rotation reseals only what the control plane lists, so this
 //! broker moves its own copy of what the control plane no longer lists, a
@@ -129,6 +135,14 @@ const REWRAP_AT_REST_FAILED_TOTAL: &str = "felix_tenant_keys_rewrap_at_rest_fail
 /// no pass can rewrap them (see `RewrappedAtRest::skipped`).
 const REWRAP_AT_REST_SKIPPED: &str = "felix_tenant_keys_rewrap_at_rest_skipped";
 
+/// Retired versions the last complete census still found keyrings or
+/// offloaded segments under. Nonzero means a retire went through while
+/// something here still needed the version.
+const RETIRED_STILL_HELD: &str = "felix_tenant_keys_retired_still_held";
+
+/// Retired versions dropped from memory and from the copy.
+const RETIRED_DROPPED_TOTAL: &str = "felix_tenant_keys_retired_dropped_total";
+
 /// 1 while rewraps wait for the copy in the data directory to hold a new
 /// current key.
 const REWRAPS_HELD: &str = "felix_tenant_keys_rewraps_held";
@@ -182,11 +196,40 @@ pub(crate) struct Answer {
     pub(crate) seq: Option<u64>,
 }
 
+impl Answer {
+    /// Take each tenant's `retired` out of the snapshot, so the copy never
+    /// holds them: a tombstone is news for this process only.
+    fn take_retired(&mut self) -> Retired {
+        self.snapshot
+            .tenants
+            .iter_mut()
+            .flat_map(|(tenant, entry)| {
+                std::mem::take(&mut entry.retired)
+                    .into_iter()
+                    .map(|gone| (tenant.clone(), gone.kid))
+            })
+            .collect()
+    }
+}
+
+/// `(tenant, kid)` of versions the control plane names retired.
+type Retired = HashSet<(String, String)>;
+
 /// One tenant's sealed keys, oldest first, and which is current.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Tenant {
     pub(crate) current: String,
     pub(crate) keys: Vec<Sealed>,
+    /// Versions the control plane retired, as an answer names them. Taken
+    /// out before anything is kept ([`Answer::take_retired`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) retired: Vec<RetiredKid>,
+}
+
+/// A retired version's id, as the control plane's tombstone names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RetiredKid {
+    pub(crate) kid: String,
 }
 
 /// One sealed key: its id and the base64 of [`SealedTenantKey::encode`].
@@ -454,6 +497,12 @@ pub(crate) struct TenantKeyStore {
     /// these get new or rewrapped keyrings: the copy read at start may come
     /// from a restored backup and name as current a version retired since.
     answered: RwLock<HashSet<String>>,
+    /// Versions an answer applied in this process named retired. Only a
+    /// census started after one is here may drop it.
+    retired_seen: Mutex<Retired>,
+    /// Retired versions dropped from memory, which the copy leaves out from
+    /// its next write.
+    dropped: RwLock<Retired>,
 }
 
 impl TenantKeyStore {
@@ -491,6 +540,8 @@ impl TenantKeyStore {
             at_rest_wanted: AtomicBool::new(false),
             census_wanted: Notify::new(),
             answered: RwLock::new(HashSet::new()),
+            retired_seen: Mutex::new(HashSet::new()),
+            dropped: RwLock::new(HashSet::new()),
         }
     }
 
@@ -847,6 +898,103 @@ impl TenantKeyStore {
         (applied.seq, behind)
     }
 
+    /// An answer that applied named `retired`, and listed `live` as keys.
+    /// Kept only for tenants it applied for: one left behind still holds
+    /// what it had. A version the answer lists as a key again, after a
+    /// control plane was restored from an older export, is no longer
+    /// retired here.
+    fn saw_retired(&self, retired: Retired, live: &Snapshot) {
+        let listed = |tenant: &str, kid: &str| {
+            live.tenants
+                .get(tenant)
+                .is_some_and(|entry| entry.keys.iter().any(|key| key.kid == kid))
+        };
+        let behind = self.applied.lock().behind.clone();
+        let retired: Vec<(String, String)> = {
+            let answered = self.answered.read();
+            retired
+                .into_iter()
+                .filter(|(tenant, _)| !behind.contains(tenant) && answered.contains(tenant))
+                .collect()
+        };
+        let mut seen = self.retired_seen.lock();
+        seen.retain(|(tenant, kid)| !listed(tenant, kid));
+        seen.extend(retired);
+        drop(seen);
+        self.dropped
+            .write()
+            .retain(|(tenant, kid)| !listed(tenant, kid));
+    }
+
+    /// The versions a census started now may drop.
+    fn retired_seen(&self) -> Retired {
+        self.retired_seen.lock().clone()
+    }
+
+    /// The salvage rule, after `census`, which started once `seen` were
+    /// known retired: drop each of `seen` that the census found nothing
+    /// under, unless its tenant has offloaded segments naming no version or
+    /// it is the tenant's current key here. One the census found is kept,
+    /// and its keyrings are rewrapped off it by the next pass at rest.
+    /// Nothing is dropped after an incomplete census. Returns what was
+    /// dropped.
+    fn salvage(&self, seen: &Retired, census: &Census) -> Vec<(String, String)> {
+        if !census.complete() {
+            return Vec::new();
+        }
+        let mut still_held = 0;
+        let mut drop = Vec::new();
+        let found: HashMap<String, _> = census
+            .dirs
+            .iter()
+            .map(|(version, dirs)| (version.to_string(), dirs))
+            .collect();
+        for (tenant, kid) in seen {
+            if let Some(dirs) = found.get(kid) {
+                still_held += 1;
+                let dirs: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
+                tracing::error!(
+                    tenant,
+                    kid,
+                    ?dirs,
+                    "the control plane retired a tenant key version that keyrings or offloaded \
+                     segments here still need; keeping it so they can be rewrapped"
+                );
+                continue;
+            }
+            if census.unsure_tenants.contains(tenant) {
+                continue;
+            }
+            drop.push((tenant.clone(), kid.clone()));
+        }
+        metrics::gauge!(RETIRED_STILL_HELD).set(f64::from(still_held));
+        let mut dropped = Vec::new();
+        let mut held = self.held.write();
+        let mut gone = self.dropped.write();
+        for (tenant, kid) in drop {
+            let Some(keys) = held.get_mut(&tenant) else {
+                continue;
+            };
+            // Never this broker's current key, whatever an answer said.
+            if keys
+                .current
+                .is_some_and(|current| current.to_string() == kid)
+            {
+                continue;
+            }
+            let before = keys.keys.len();
+            keys.keys.retain(|version, _| version.to_string() != kid);
+            if gone.insert((tenant.clone(), kid.clone())) | (keys.keys.len() != before) {
+                tracing::info!(tenant, kid, "dropped a retired tenant key version");
+                dropped.push((tenant, kid));
+            }
+        }
+        if !dropped.is_empty() {
+            metrics::counter!(RETIRED_DROPPED_TOTAL).increment(dropped.len() as u64);
+        }
+        dropped
+    }
+
     /// Whether `version` is some tenant's current key here.
     fn is_current(&self, version: KeyId) -> bool {
         self.held
@@ -1107,18 +1255,24 @@ impl TenantKeys for TenantKeyStore {
 /// every version `before` has that the answer lacks, sealed as stored, since
 /// a control plane restored from an older export lacks versions that shards
 /// are still wrapped to. The answer wins for versions both have and for which
-/// one is current.
-fn keep_dropped(before: &Snapshot, fresh: &Snapshot) -> (Snapshot, Kept) {
+/// one is current. A version in `dropped`, retired and dropped by the salvage
+/// rule, is not carried over from `before`.
+fn keep_dropped(before: &Snapshot, fresh: &Snapshot, dropped: &Retired) -> (Snapshot, Kept) {
     let mut merged = fresh.clone();
     let mut kept = Kept::default();
     for (tenant, entry) in &before.tenants {
         match merged.tenants.get_mut(tenant) {
             None => {
-                merged.tenants.insert(tenant.clone(), entry.clone());
+                let mut entry = entry.clone();
+                entry.keys.retain(|key| {
+                    key.kid == entry.current
+                        || !dropped.contains(&(tenant.clone(), key.kid.clone()))
+                });
+                merged.tenants.insert(tenant.clone(), entry);
                 kept.tenants.push(tenant.clone());
             }
             Some(listed) => {
-                for kid in merge_versions(listed, entry) {
+                for kid in merge_versions(listed, entry, tenant, dropped) {
                     kept.versions.push((tenant.clone(), kid));
                 }
             }
@@ -1127,16 +1281,25 @@ fn keep_dropped(before: &Snapshot, fresh: &Snapshot) -> (Snapshot, Kept) {
     (merged, kept)
 }
 
-/// Add to `listed` each key of `before` it lacks, as stored. Returns their
-/// ids. A version leaves the copy only when the control plane names it
-/// retired, which tenant key retirement (#3953) adds.
-fn merge_versions(listed: &mut Tenant, before: &Tenant) -> Vec<String> {
+/// Add to `listed` each key of `before` it lacks, as stored, except one of
+/// `tenant` in `dropped`. Returns their ids. A version leaves the copy only
+/// that way: when the control plane named it retired and the salvage rule
+/// dropped it.
+fn merge_versions(
+    listed: &mut Tenant,
+    before: &Tenant,
+    tenant: &str,
+    dropped: &Retired,
+) -> Vec<String> {
     let mut added = Vec::new();
     for key in &before.keys {
-        if !listed.keys.iter().any(|have| have.kid == key.kid) {
-            listed.keys.push(key.clone());
-            added.push(key.kid.clone());
+        if listed.keys.iter().any(|have| have.kid == key.kid)
+            || dropped.contains(&(tenant.to_string(), key.kid.clone()))
+        {
+            continue;
         }
+        listed.keys.push(key.clone());
+        added.push(key.kid.clone());
     }
     added
 }
@@ -1240,25 +1403,28 @@ const FIRST_FETCH_RETRY: Duration = Duration::from_secs(1);
 pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result<()> {
     let copy = read(&source.root)?;
     let deadline = Instant::now() + FIRST_FETCH_BUDGET;
-    let (snapshot, kept, reached, seq) = loop {
+    let (snapshot, kept, reached, seq, retired) = loop {
         match fetch(&source.client, &source.base_url, source.credential.as_ref()).await {
-            Ok(Answer {
-                snapshot: fresh,
-                seq,
-            }) => {
+            Ok(mut answer) => {
+                let retired = answer.take_retired();
+                let Answer {
+                    snapshot: fresh,
+                    seq,
+                } = answer;
                 store.status.reached(true);
                 let (snapshot, kept) = match &copy {
                     Some(copy) => {
-                        let (merged, kept) = keep_dropped(copy, &fresh);
+                        let (merged, kept) = keep_dropped(copy, &fresh, &store.dropped.read());
                         warn_dropped(&kept.tenants);
                         (merged, kept)
                     }
-                    None => (fresh, Kept::default()),
+                    None => (fresh.clone(), Kept::default()),
                 };
                 if copy.as_ref() != Some(&snapshot) {
                     write(&source.root, &snapshot)?;
                 }
-                break (snapshot, kept, true, seq);
+                let retired = Some((retired, fresh));
+                break (snapshot, kept, true, seq, retired);
             }
             Err(err) => match &copy {
                 Some(copy) => {
@@ -1271,7 +1437,7 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
                     // Which tenants it still lists is unknown, so every key
                     // must open. No `seq`: the copy says nothing about how
                     // fresh this process's keys are.
-                    break (copy.clone(), Kept::default(), false, None);
+                    break (copy.clone(), Kept::default(), false, None, None);
                 }
                 None if Instant::now() >= deadline => {
                     return Err(err).context(
@@ -1298,6 +1464,9 @@ pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result
             lines.join("; ")
         )
     })?;
+    if let Some((retired, fresh)) = retired {
+        store.saw_retired(retired, &fresh);
+    }
     // What was applied is on disk: written above, or read from the copy.
     store.written(&snapshot);
     let (rewrapped, moved) = rewrap_dropped(store, snapshot, kept).await?;
@@ -1498,8 +1667,10 @@ pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) 
     let Some(shards) = store.shards.get().cloned() else {
         return;
     };
-    // Read before the walk: a census reports the keys it was taken against.
+    // Read before the walk: a census reports the keys it was taken against,
+    // and may drop only versions known retired before it started.
     let (keys_seq, behind) = store.applied_view();
+    let retired = store.retired_seen();
     let started_at_millis = felix_common::clock::system_time()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -1562,6 +1733,8 @@ pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) 
         store.at_rest_wanted.store(true, Ordering::Release);
         store.rewrap_wanted.notify_one();
     }
+    // The copy leaves a dropped version out from the next refresh's write.
+    store.salvage(&retired, &census);
     store.status.census_taken(
         CensusReport {
             started_at_millis,
@@ -1630,7 +1803,7 @@ async fn resolve_unresolved(
                     match kept.tenants.get_mut(&id) {
                         Some(have) => {
                             let mut merged = entry;
-                            merge_versions(&mut merged, have);
+                            merge_versions(&mut merged, have, &id, &store.dropped.read().clone());
                             *have = merged;
                         }
                         None => {
@@ -1686,13 +1859,15 @@ async fn fetch_tenant(source: &Source, tenant: &str) -> Result<Option<Tenant>> {
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    response
+    let mut keys: Tenant = response
         .error_for_status()
         .context("encryption keys status")?
         .json()
         .await
-        .map(Some)
-        .context("encryption keys body")
+        .context("encryption keys body")?;
+    // Only a whole answer's tombstones count (`TenantKeyStore::saw_retired`).
+    keys.retired.clear();
+    Ok(Some(keys))
 }
 
 async fn refresh(
@@ -1701,13 +1876,15 @@ async fn refresh(
     last: &mut Option<Snapshot>,
     last_dropped: &mut Vec<String>,
 ) -> Result<()> {
+    let mut answer = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
+    let retired = answer.take_retired();
     let Answer {
         snapshot: fresh,
         seq,
-    } = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
+    } = answer;
     let (snapshot, kept) = match last.as_ref() {
         Some(before) => {
-            let (merged, kept) = keep_dropped(before, &fresh);
+            let (merged, kept) = keep_dropped(before, &fresh, &store.dropped.read().clone());
             if *last_dropped != kept.tenants {
                 warn_dropped(&kept.tenants);
                 last_dropped.clone_from(&kept.tenants);
@@ -1720,16 +1897,18 @@ async fn refresh(
                 if let Some(seq) = seq {
                     store.answered_unchanged(seq, fresh.tenants.keys());
                 }
+                store.saw_retired(retired, &fresh);
                 return Ok(());
             }
             (merged, kept)
         }
-        None => (fresh, Kept::default()),
+        None => (fresh.clone(), Kept::default()),
     };
     let applied = apply(store, snapshot.clone(), kept, seq, true).await?;
     // Kept even when a tenant's key did not open: the next start checks
     // every key again and refuses rather than use one that does not.
     write(&source.root, &snapshot)?;
+    store.saw_retired(retired, &fresh);
     store.written(&snapshot);
     *last = Some(snapshot);
     applied.map_err(|errors| {

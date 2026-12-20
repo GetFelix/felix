@@ -6,6 +6,8 @@ use tokio::net::TcpListener;
 use super::*;
 use crate::test_support::{spawn_axum_with_shutdown, wait_for_listen};
 
+mod retire;
+
 const CLUSTER: &str = "group-a";
 
 /// A key for `tenant`, sealed as the control plane seals it.
@@ -27,6 +29,7 @@ fn tenant(keys: &[&Sealed], current: &Sealed) -> Tenant {
     Tenant {
         current: current.kid.clone(),
         keys: keys.iter().map(|key| (*key).clone()).collect(),
+        retired: Vec::new(),
     }
 }
 
@@ -1926,4 +1929,239 @@ async fn a_tenant_the_control_plane_does_not_list_gets_no_keyring_and_is_asked_a
     assert_eq!(store.status_handle().report().unresolved_tenants, 1);
     shutdown.cancel();
     follower.await.unwrap();
+}
+
+/// `snapshot` as the control plane answers it at `seq`, naming `retired`
+/// versions of `tenant` retired.
+fn answer_retiring(
+    snapshot: &Snapshot,
+    seq: u64,
+    tenant: &str,
+    retired: &[&Sealed],
+) -> serde_json::Value {
+    let mut value = answer_at(snapshot, seq);
+    value["tenants"][tenant]["retired"] = retired
+        .iter()
+        .map(
+            |key| serde_json::json!({ "kid": key.kid, "created_at_secs": 1, "retired_at_secs": 2 }),
+        )
+        .collect();
+    value
+}
+
+fn copy_kids(dir: &Path, tenant: &str) -> Vec<String> {
+    let mut kids: Vec<String> = read(dir).unwrap().unwrap().tenants[tenant]
+        .keys
+        .iter()
+        .map(|key| key.kid.clone())
+        .collect();
+    kids.sort();
+    kids
+}
+
+/// A retired version stays held, in memory and in the copy, until a
+/// complete census started after the retire was seen finds nothing under
+/// it. One that still finds a keyring under it keeps the version, the pass
+/// at rest rewraps the keyring off it, and the next census drops it. The
+/// copy leaves it out from the next refresh, and a restart from that copy
+/// with the control plane down still opens every shard.
+#[tokio::test]
+async fn a_retired_version_is_dropped_only_once_a_census_after_the_retire_finds_none() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let root_bytes = root.file_bytes().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer_at(
+        &snapshot(vec![("t1", tenant(&[&first], &first))]),
+        1,
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    drop(
+        shards
+            .open(&dir.path().join("closed"), "t1")
+            .unwrap()
+            .unwrap(),
+    );
+    let mut last = read(dir.path()).unwrap();
+    *body.write() = answer_at(
+        &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
+        2,
+    );
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+
+    // Retired while the closed shard is still wrapped to it.
+    let retired = snapshot(vec![("t1", tenant(&[&second], &second))]);
+    *body.write() = answer_retiring(&retired, 3, "t1", &[&first]);
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(store.by_id("t1", first_id).is_some(), "no census yet");
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    assert!(
+        store.by_id("t1", first_id).is_some(),
+        "a keyring still needs it"
+    );
+    let mut both = vec![first.kid.clone(), second.kid.clone()];
+    both.sort();
+    assert_eq!(copy_kids(dir.path(), "t1"), both);
+
+    store.rewrap_at_rest(&[dir.path().to_path_buf()], &|| false);
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    assert!(store.by_id("t1", first_id).is_none(), "dropped");
+    assert!(store.by_id("t1", second_id).is_some());
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(copy_kids(dir.path(), "t1"), vec![second.kid.clone()]);
+    // Another answer naming it retired does not bring it back.
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(copy_kids(dir.path(), "t1"), vec![second.kid.clone()]);
+
+    // A restart with the control plane down opens the shard from the copy.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let restarted = store_under(Arc::new(
+        LocalCustody::from_file_bytes(&root_bytes).unwrap(),
+    ));
+    load(&restarted, &super::tests::source(down, dir.path()))
+        .await
+        .unwrap();
+    let shards = KeyringSource::new(CLUSTER, Arc::clone(&restarted) as _);
+    let reopened = shards
+        .open(&dir.path().join("closed"), "t1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.wrapped_to(), Some(second_id));
+}
+
+/// Only a census started after the retire was seen may drop the version:
+/// one taken before it found nothing because nothing was looked for.
+#[tokio::test]
+async fn a_census_from_before_the_retire_drops_nothing() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer_at(
+        &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
+        2,
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+
+    let before = store.retired_seen();
+    let census = Census::take(&[dir.path().to_path_buf()], &shards);
+    let mut last = read(dir.path()).unwrap();
+    *body.write() = answer_retiring(
+        &snapshot(vec![("t1", tenant(&[&second], &second))]),
+        3,
+        "t1",
+        &[&first],
+    );
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(store.salvage(&before, &census).is_empty());
+    assert!(store.by_id("t1", first_id).is_some());
+    let after = store.retired_seen();
+    assert_eq!(
+        store.salvage(&after, &census),
+        vec![("t1".to_string(), first.kid.clone())]
+    );
+    assert!(store.by_id("t1", first_id).is_none());
+}
+
+/// A restart before the first census keeps a retired version: the new
+/// process has seen no retire before any census of its own, and the copy
+/// still holds it for a restart with the control plane down.
+#[tokio::test]
+async fn a_restart_before_the_first_census_keeps_a_retired_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let root_bytes = root.file_bytes().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, _) = sealed(&root, CLUSTER, "t1");
+    write(
+        dir.path(),
+        &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
+    )
+    .unwrap();
+    let body = Arc::new(RwLock::new(answer_retiring(
+        &snapshot(vec![("t1", tenant(&[&second], &second))]),
+        3,
+        "t1",
+        &[&first],
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let custody =
+        || -> Arc<dyn KeyCustody> { Arc::new(LocalCustody::from_file_bytes(&root_bytes).unwrap()) };
+    let started = store_under(custody());
+    load(&started, &source(base_url, dir.path())).await.unwrap();
+    assert!(started.by_id("t1", first_id).is_some());
+    let mut both = vec![first.kid.clone(), second.kid.clone()];
+    both.sort();
+    assert_eq!(copy_kids(dir.path(), "t1"), both);
+
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let again = store_under(custody());
+    load(&again, &source(down, dir.path())).await.unwrap();
+    assert!(again.by_id("t1", first_id).is_some());
+}
+
+/// The salvage rule keeps a retired version after a census that is not
+/// complete, while its tenant has offloaded segments that name no version,
+/// and while it is the broker's current key.
+#[test]
+fn salvage_keeps_a_version_it_cannot_prove_unneeded() {
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&first, &second], &second))]))
+        .unwrap();
+    let seen: Retired = [
+        ("t1".to_string(), first.kid.clone()),
+        ("t1".to_string(), second.kid.clone()),
+    ]
+    .into();
+
+    let incomplete = Census {
+        incomplete: Some(felix_storage::encryption::Incomplete::KeptChanging),
+        ..Census::default()
+    };
+    assert!(store.salvage(&seen, &incomplete).is_empty());
+    let unsure = Census {
+        unsure_tenants: ["t1".to_string()].into(),
+        ..Census::default()
+    };
+    assert!(store.salvage(&seen, &unsure).is_empty());
+    assert!(store.by_id("t1", first_id).is_some());
+
+    // Nothing found: the older one goes, the current one stays.
+    assert_eq!(
+        store.salvage(&seen, &Census::default()),
+        vec![("t1".to_string(), first.kid.clone())]
+    );
+    assert!(store.by_id("t1", first_id).is_none());
+    assert!(store.by_id("t1", second_id).is_some());
 }

@@ -275,7 +275,9 @@ call is what turns encryption on. The control plane generates the pair,
 seals it under the root's public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`)
 and stores the sealed form; each later call adds a version and makes it
 current, up to 16 versions per tenant (a 17th answers `409`; the check is in
-apply, so every replica refuses together). The cluster in the context is the
+apply, so every replica refuses together). A retired version
+(`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 67) no longer
+counts, so a retire frees a slot. The cluster in the context is the
 metadata group's id, empty for the in-memory store: the id brokers already check at start
 (`controlplane_group`). Brokers read every tenant's sealed keys at once
 with `GET /v1/encryption-keys` (one tenant's with
@@ -292,7 +294,10 @@ its keys and keeps encrypting (the copy keeps it too, and the broker warns).
 A key version the copy holds but the answer lacks stays in the copy, sealed as
 stored: a control plane restored from an older export lists fewer versions,
 and shards may still be wrapped to the missing one. The answer wins for
-versions both have and for which is current. A tenant whose keys do not open
+versions both have and for which is current. A version leaves memory and the
+copy only once an answer names it retired and a census of this process,
+started after that, finds nothing under it (the salvage rule in
+[`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). A tenant whose keys do not open
 keeps what it had and is logged. A shard opens only when its tenant's status is
 known: a tenant with a held key is sealed, one the control plane says has no key
 is plaintext, and one the broker has not heard of is refused as unavailable
@@ -375,8 +380,11 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   recorded so a census running meanwhile reads that directory again, and
   a new keyring takes its tenant's current key as it is stored, under a
   lock the census waits on. See "The census: what a broker counts" in
-  [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md),
-  which designs retiring an old version (#3953); that is not built yet.
+  [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md).
+  Once every node's census clears a version, an operator can retire it
+  (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 67): the
+  control plane removes its sealed form and keeps a tombstone, and each
+  broker drops its copy after a census of its own finds nothing under it.
   Each offload manifest entry records the tenant key its keyring was
   wrapped to at upload (`docs/storage-format.md`), so the versions
   offloaded segments name can be counted.

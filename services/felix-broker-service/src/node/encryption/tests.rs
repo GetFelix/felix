@@ -102,6 +102,7 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
                         kid,
                         sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
                     }],
+                    retired: Vec::new(),
                 },
             )]
             .into(),
@@ -265,6 +266,7 @@ fn copy_with_two_roots(
                     kid,
                     sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
                 }],
+                retired: Vec::new(),
             },
         );
     }

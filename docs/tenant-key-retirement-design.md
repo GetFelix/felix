@@ -1,10 +1,10 @@
 # Retiring old tenant encryption keys: design
 
-Status: in progress for 0.9.0 (#3953). Steps 1 to 4 and the reports of
-step 6 are implemented: the census counts keyrings and offloaded segments by
-version, keyrings are made and rewrapped only under keys from a
-control-plane answer of the running process, and brokers send their census.
-Nothing is retired yet (step 7). It extends "Rotation and re-encryption"
+Status: implemented in 0.9.0 (#3953), all seven steps of the plan below:
+the census counts keyrings and offloaded segments by version, keyrings are
+made and rewrapped only under keys from a control-plane answer of the
+running process, brokers send their census, and an operator retires a
+version at metadata level 67 once every node's census clears it. It extends "Rotation and re-encryption"
 in [`encryption-at-rest-design.md`](encryption-at-rest-design.md), which
 explains the keys involved.
 
@@ -488,7 +488,9 @@ is deleted.
 
 `GET /v1/encryption-keys` lists the tombstones per tenant as `retired`,
 left out while empty, with `seq` at the top level. A broker that predates
-this ignores both fields.
+this ignores both fields. `GET /v1/tenants/{t}/encryption-keys` lists the
+tombstones too, and the retirement check of a retired version answers
+`retired: true` with nothing blocking.
 
 ### What a broker does with a retired version
 
@@ -635,11 +637,15 @@ The broker exports:
 | `felix_tenant_keys_census_refused_total` | census reports the control plane refused |
 | `felix_tenant_keys_rewrap_at_rest_failed_total` | closed or kept keyrings a pass could not rewrap |
 | `felix_tenant_keys_retired_still_held` | retired versions this broker still needs |
+| `felix_tenant_keys_retired_dropped_total` | retired versions this broker dropped |
 
 `felix_tenant_keys_retired_still_held` is worth an alert: a nonzero value
-means a retire went through while a keyring still needed the version. The
-control plane writes every retire, and every refusal, to its audit log with
-the caller and the blocking list.
+means a retire went through while a keyring still needed the version.
+`felix_tenant_keys_retired_dropped_total` counts the retired versions a
+broker dropped. On the control plane, `felix_tenant_key_retires_total`
+counts retires by `outcome` (`retired`, `already_retired`, `refused`). Its
+audit log records every retire request and refusal with the caller and the
+status, and its log names the blocking list of each refusal.
 
 ## A TLA+ model
 

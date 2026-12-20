@@ -36,6 +36,7 @@ async fn data_dir(dir: &Path) -> (BrokerConfig, PathBuf, Vec<String>) {
                         kid,
                         sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
                     }],
+                    retired: Vec::new(),
                 },
             )]
             .into(),
@@ -331,6 +332,7 @@ fn tenant_under_another_root(dir: &Path) {
                 kid,
                 sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
             }],
+            retired: Vec::new(),
         },
     );
     tenant_keys::write(dir, &copy).unwrap();

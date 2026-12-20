@@ -52,6 +52,16 @@ fn a_broker_reports_what_joint_fences_need() {
     }
 }
 
+/// Every broker of this build keeps a retired tenant key version it still
+/// needs, so the control plane may retire one only once each reports it.
+#[test]
+fn a_broker_reports_that_it_keeps_a_retired_version_it_needs() {
+    let retire = felix_common::fleet::TENANT_KEY_RETIRE.name();
+    for fences in [true, false] {
+        assert!(features_for(fences).contains(retire));
+    }
+}
+
 /// A broker offering `ELECTION` says so, that it fences jointly, and that it
 /// stands for election; one that does not reports none of them.
 #[test]

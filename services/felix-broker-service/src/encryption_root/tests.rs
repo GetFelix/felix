@@ -109,6 +109,7 @@ async fn a_rotation_reseals_only_the_versions_under_the_old_root() {
                 Tenant {
                     current: t1_new.kid.clone(),
                     keys: vec![t1_old.clone(), t1_new],
+                    retired: Vec::new(),
                 },
             ),
             (
@@ -116,6 +117,7 @@ async fn a_rotation_reseals_only_the_versions_under_the_old_root() {
                 Tenant {
                     current: t2_other.kid.clone(),
                     keys: vec![t2_other],
+                    retired: Vec::new(),
                 },
             ),
         ]
@@ -191,6 +193,7 @@ fn listing(root: &LocalCustody, tenants: Vec<(&str, Vec<Sealed>)>) -> Listing {
                     Tenant {
                         current: keys[0].kid.clone(),
                         keys,
+                        retired: Vec::new(),
                     },
                 )
             })
