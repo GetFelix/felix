@@ -98,6 +98,7 @@ module_of() {
     FelixAtomicCommit*) echo FelixAtomicCommit ;;
     FelixCrossShardCommit*) echo FelixCrossShardCommit ;;
     FelixHeadTrim*) echo FelixHeadTrim ;;
+    FelixTenantKeyRetire*) echo FelixTenantKeyRetire ;;
     FelixRaftMembership*) echo FelixRaftMembership ;;
     FelixRaftIdentity*) echo FelixRaftIdentity ;;
     FelixRaftFirstForm*) echo FelixRaftFirstForm ;;
@@ -989,6 +990,35 @@ expectations=(
   "FelixRaftReplaceAnswerNoLease violates AtMostOneAdmitting"
   "FelixRaftReplaceClockStops violates AtMostOneAdmitting"
   "FelixRaftReplaceReachMove violates NeverMoves"
+  "FelixTenantKeyRetire pass"
+  "FelixTenantKeyRetireFleet pass"
+  "FelixTenantKeyRetireLevels pass"
+  "FelixTenantKeyRetireReachRetire violates NeverRetires"
+  "FelixTenantKeyRetireReachSalvage violates NeverSalvages"
+  "FelixTenantKeyRetireRecordAfter violates RetireSafe"
+  "FelixTenantKeyRetireDeleteCurrent violates RetireSafe"
+  "FelixTenantKeyRetireCreationLock violates RetireSafe"
+  "FelixTenantKeyRetireRegistry pass"
+  "FelixTenantKeyRetireRegistryCounterAfterLock violates RetireSafe"
+  "FelixTenantKeyRetireSeqCheck violates RetireSafe"
+  "FelixTenantKeyRetireBehind violates RetireSafe"
+  "FelixTenantKeyRetireMergeCopy violates KeysKept"
+  "FelixTenantKeyRetireClearOnRegister violates RetireSafe"
+  "FelixTenantKeyRetireDeleteRefusal violates RetireSafe"
+  "FelixTenantKeyRetireClearOnImport violates RetireSafe"
+  "FelixTenantKeyRetireImportFloor pass"
+  "FelixTenantKeyRetireKeepRecords violates RetireSafe"
+  "FelixTenantKeyRetireDeadAnyNodeId violates RetireSafe"
+  "FelixTenantKeyRetireDeadUnion violates RetireSafe"
+  "FelixTenantKeyRetireLiveKey violates RetireSafe"
+  "FelixTenantKeyRetireCurrentFilter pass"
+  "FelixTenantKeyRetireSalvageAfterRetire violates KeysKept"
+  "FelixTenantKeyRetireChangeCounter violates RetireSafe"
+  "FelixTenantKeyRetireCounterUnderLock pass"
+  "FelixTenantKeyRetireCounterUnderExclusive violates RetireSafe"
+  "FelixTenantKeyRetireRotatedFrom violates RetireSafe"
+  "FelixTenantKeyRetireCountUnsure violates RetireSafe"
+  "FelixTenantKeyRetireCountOffloaded violates RetireSafe"
 )
 
 # The long random walks, for `--simulate`: configurations too big to check
