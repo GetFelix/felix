@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797733293782,
+  "lastUpdate": 1797733800014,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87984,6 +87984,58 @@ window.BENCHMARK_DATA = {
             "range": "29818.70",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1722721.87\nmean: 1735684.52\nstdev: 29818.70\ncv: 1.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8304572e288ed528b54648bce487003685c32fc0",
+          "message": "broker: encrypting brokers with durable storage need a node id (#3980)\n\n* broker: encrypting brokers with durable storage need a node id (#3953)\n\n* docs: offline subcommands need no node id; blank id test; retirement wording (#3953)",
+          "timestamp": "2026-12-20T02:15:26Z",
+          "tree_id": "ea7346921a92e4dbc892f71e79a796d86caa5d2c",
+          "url": "https://github.com/GetFelix/felix/commit/8304572e288ed528b54648bce487003685c32fc0"
+        },
+        "date": 1797733799334,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 419051.37,
+            "range": "23660.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419051.37\nmean: 411880.21\nstdev: 23660.06\ncv: 5.74%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 419051.37,
+            "range": "23660.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419051.37\nmean: 411880.21\nstdev: 23660.06\ncv: 5.74%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 100707.47,
+            "range": "1221.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 100707.47\nmean: 100572.17\nstdev: 1221.54\ncv: 1.21%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1007074.71,
+            "range": "12215.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1007074.71\nmean: 1005721.73\nstdev: 12215.41\ncv: 1.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
