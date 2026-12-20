@@ -205,3 +205,21 @@ fn the_kafka_address_is_registered_only_with_the_listener_on() {
         Some("host.docker.internal:9092")
     );
 }
+
+/// A blank `FELIX_NODE_ID` is no identity, so an encrypting broker with
+/// durable storage is still refused.
+#[serial]
+#[test]
+fn a_blank_node_id_does_not_satisfy_an_encrypting_broker() {
+    clear_felix_env();
+    unsafe {
+        env::set_var("FELIX_NODE_ID", "  ");
+        env::set_var("FELIX_CONTROLPLANE_URL", "http://localhost:8443");
+        env::set_var("FELIX_ENCRYPTION_ROOT_KEY_FILE", "root.key");
+    }
+    let config = BrokerConfig::from_env().expect("config");
+    assert!(config.membership.is_none());
+    config
+        .validate_encryption_has_a_node_id(true)
+        .expect_err("a blank node id");
+}

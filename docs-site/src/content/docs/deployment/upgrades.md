@@ -606,7 +606,8 @@ a fleet without it. A shard that already has a keyring keeps opening under it.
 
 A broker with an encryption root key and `FELIX_DURABLE_STORAGE_DIR` refuses to
 start without `FELIX_NODE_ID`, `FELIX_NODE_ADVERTISE_ADDR` and a node credential,
-so that it registers with the control plane. Set them before adding a root key.
+so that it registers with the control plane, which a later release needs to
+retire old tenant keys safely. Set them before adding a root key.
 
 - A new cluster starts with it finalized.
 - A cluster upgraded from 0.8 waits for you. Finalize it once you no longer
