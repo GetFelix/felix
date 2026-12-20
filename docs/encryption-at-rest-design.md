@@ -307,7 +307,8 @@ its shards are refused until the control plane has answered once: the broker
 fails closed and never opens one in the clear. The broker warns once per tenant
 per outage (reason `control plane unreachable` or `tenant not yet resolved`),
 and the metrics listener's `GET /encryption/tenant-keys` reports
-`unresolved_tenants`, `control_plane_reachable` and `keyrings_on_older_keys`,
+`unresolved_tenants`, `control_plane_reachable`, `keyrings_on_older_keys`
+and, once one has been taken, the last keyring `census`,
 with the gauges `felix_tenant_keys_unresolved_tenants` and
 `felix_tenant_keys_keyrings_on_older_keys`. A stream whose tenant is unresolved is
 skipped by the catalog sync and applied once the tenant resolves, so it does
@@ -346,12 +347,23 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   the open shards' keyrings still on an older key. Closed shards, `.kept/`
   copies, staged Raft snapshots and offloaded copies are neither rewrapped
   nor counted, so a 0 there does not mean an older tenant key can be
-  destroyed. Each offload manifest entry records the tenant key its
-  keyring was wrapped to at upload (`docs/storage-format.md`), so the
-  versions offloaded segments name can be counted. Retiring an old version
-  safely is designed in
-  [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)
-  (#3953).
+  destroyed. A census counts what that gauge leaves out: every `keyring`
+  file under the data directory, open or closed, in `.kept/` or in a copy
+  being built, by the version it is wrapped to (`encryption::Census`,
+  skipping `.deleted/` and `.discarded/`). The broker takes one at start,
+  after each rewrap pass that follows a key change and every 10 minutes,
+  and `GET /encryption/tenant-keys` shows the last one as `census`, with
+  the control plane's key counter it was taken against (`keys_seq`) and
+  the tenants whose newest keys did not open (`behind`). A keyring write
+  that can change its wrap, and a rename of a directory holding one, is
+  recorded so a census running meanwhile reads that directory again, and
+  a new keyring takes its tenant's current key as it is stored, under a
+  lock the census waits on. See "The census: what a broker counts" in
+  [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md),
+  which designs retiring an old version (#3953); that is not built yet.
+  Each offload manifest entry records the tenant key its keyring was
+  wrapped to at upload (`docs/storage-format.md`), so the versions
+  offloaded segments name can be counted.
 - **The root key** rotates by rewrapping each tenant key's private half, one
   metadata command per tenant key version. With a root key file:
   1. `felix-broker encryption-root generate --out new.key` writes the new

@@ -1257,3 +1257,213 @@ async fn a_single_tenant_answer_keeps_the_copys_other_versions() {
         "the answer's current wins"
     );
 }
+
+/// `answer` with the control plane's key counter at `seq`.
+fn answer_at(snapshot: &Snapshot, seq: u64) -> serde_json::Value {
+    let mut value = answer(snapshot);
+    value["seq"] = serde_json::json!(seq);
+    value
+}
+
+/// A tenant whose new key does not open keeps what it had and is listed in
+/// `behind` with the `seq` of its last answer that applied, while every
+/// other tenant moves on to the latest `seq`.
+#[tokio::test]
+async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (t1_first, _) = sealed(&root, CLUSTER, "t1");
+    let (t1_second, _) = sealed(&root, CLUSTER, "t1");
+    let (t2_first, _) = sealed(&root, CLUSTER, "t2");
+    let (t2_bad, _) = sealed(&other_root, CLUSTER, "t2");
+    let (t3_bad, _) = sealed(&other_root, CLUSTER, "t3");
+    let body = Arc::new(RwLock::new(answer_at(
+        &snapshot(vec![
+            ("t1", tenant(&[&t1_first], &t1_first)),
+            ("t2", tenant(&[&t2_first], &t2_first)),
+        ]),
+        1,
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    assert_eq!(store.applied_view(), (Some(1), Vec::new()));
+
+    // t1 rotates; t2's new key and the new tenant t3's do not open here.
+    let rotated = snapshot(vec![
+        ("t1", tenant(&[&t1_first, &t1_second], &t1_second)),
+        ("t2", tenant(&[&t2_first, &t2_bad], &t2_bad)),
+        ("t3", tenant(&[&t3_bad], &t3_bad)),
+    ]);
+    *body.write() = answer_at(&rotated, 2);
+    let mut last = read(dir.path()).unwrap();
+    let mut last_dropped = Vec::new();
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .unwrap_err();
+    let behind = |tenant: &str, seq| Behind {
+        tenant: tenant.to_owned(),
+        seq,
+    };
+    assert_eq!(
+        store.applied_view(),
+        (Some(2), vec![behind("t2", 1), behind("t3", 0)])
+    );
+
+    // The same keys again: nothing applies anew, and the rest moves on.
+    *body.write() = answer_at(&rotated, 3);
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.applied_view(),
+        (Some(3), vec![behind("t2", 1), behind("t3", 0)])
+    );
+}
+
+/// A start from the copy, with the control plane down, has no `keys_seq`:
+/// the copy says nothing about how fresh this process's keys are.
+#[tokio::test]
+async fn a_start_from_the_copy_has_no_keys_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&key], &key))])).unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let store = store(root);
+    load(&store, &source(base_url, dir.path())).await.unwrap();
+    assert_eq!(store.applied_view(), (None, Vec::new()));
+}
+
+/// A census counts every keyring in the data directory by version, the
+/// current one included, and the status listener shows it.
+#[tokio::test]
+async fn a_census_is_shown_with_every_version_it_found() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (first, first_id) = sealed(&root, CLUSTER, "t1");
+    let (second, second_id) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer_at(
+        &snapshot(vec![("t1", tenant(&[&first], &first))]),
+        4,
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let status = store.status_handle();
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    // A closed shard on the first key, and an open one made after the
+    // rotation on the second.
+    drop(
+        shards
+            .open(&dir.path().join("closed"), "t1")
+            .unwrap()
+            .unwrap(),
+    );
+    *body.write() = answer_at(
+        &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
+        5,
+    );
+    let mut last = read(dir.path()).unwrap();
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    let open = shards
+        .open(&dir.path().join("open"), "t1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(open.wrapped_to(), Some(second_id));
+
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    let census = status.report().census.expect("a census");
+    assert!(census.complete, "{census:?}");
+    assert_eq!(census.keys_seq, Some(5));
+    assert!(census.behind.is_empty());
+    let mut expected = vec![
+        Older {
+            kid: first_id.to_string(),
+            keyrings: 1,
+        },
+        Older {
+            kid: second_id.to_string(),
+            keyrings: 1,
+        },
+    ];
+    expected.sort_by(|a, b| a.kid.cmp(&b.kid));
+    assert_eq!(census.older, expected);
+    let json = serde_json::to_value(status.report()).unwrap();
+    assert_eq!(json["census"]["keys_seq"], 5);
+    assert_eq!(json["census"]["older"].as_array().unwrap().len(), 2);
+}
+
+/// A tenant that is behind and that the control plane then stops listing
+/// keeps its older keys, so it stays behind.
+#[tokio::test]
+async fn a_tenant_behind_that_the_control_plane_drops_stays_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (t1, _) = sealed(&root, CLUSTER, "t1");
+    let (t2_first, _) = sealed(&root, CLUSTER, "t2");
+    let (t2_bad, _) = sealed(&other_root, CLUSTER, "t2");
+    let body = Arc::new(RwLock::new(answer_at(
+        &snapshot(vec![
+            ("t1", tenant(&[&t1], &t1)),
+            ("t2", tenant(&[&t2_first], &t2_first)),
+        ]),
+        1,
+    )));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+    *body.write() = answer_at(
+        &snapshot(vec![
+            ("t1", tenant(&[&t1], &t1)),
+            ("t2", tenant(&[&t2_first, &t2_bad], &t2_bad)),
+        ]),
+        2,
+    );
+    let mut last = read(dir.path()).unwrap();
+    let mut last_dropped = Vec::new();
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .unwrap_err();
+    let behind = vec![Behind {
+        tenant: "t2".to_owned(),
+        seq: 1,
+    }];
+    assert_eq!(store.applied_view(), (Some(2), behind.clone()));
+
+    *body.write() = answer_at(&snapshot(vec![("t1", tenant(&[&t1], &t1))]), 3);
+    let _ = refresh(&store, &source, &mut last, &mut last_dropped).await;
+    assert_eq!(store.applied_view(), (Some(3), behind));
+}
+
+/// A census that fails does not leave the last one served as complete.
+#[test]
+fn a_failed_census_marks_the_last_one_incomplete() {
+    let status = Status::default();
+    status.census_taken(
+        CensusReport {
+            started_at_millis: 1,
+            complete: true,
+            incomplete: None,
+            keys_seq: Some(1),
+            behind: Vec::new(),
+            older: Vec::new(),
+        },
+        0,
+    );
+    status.census_failed("panicked");
+    let census = status.report().census.expect("a census");
+    assert!(!census.complete);
+    assert!(census.incomplete.unwrap().contains("panicked"));
+}

@@ -1,0 +1,490 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use felix_keys::{HybridPrivateKey, KeyId};
+use parking_lot::Mutex;
+use tempfile::tempdir;
+
+use super::*;
+use crate::encryption::{TenantKeys, TenantStatus};
+
+/// Tenant keys held in memory: one tenant, `t`, whose current key can
+/// change, with every key it ever had.
+#[derive(Default)]
+struct Held {
+    current: Mutex<Option<Arc<HybridPrivateKey>>>,
+    all: Mutex<HashMap<KeyId, Arc<HybridPrivateKey>>>,
+    /// Calls to `status` that wait on the paired channels: the first sends,
+    /// the second waits for a go.
+    pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    statuses: std::sync::atomic::AtomicUsize,
+    pause_at: std::sync::atomic::AtomicUsize,
+}
+
+impl Held {
+    fn rotate(&self) -> KeyId {
+        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
+        let id = key.public_key().id();
+        self.all.lock().insert(id, Arc::clone(&key));
+        *self.current.lock() = Some(key);
+        id
+    }
+
+    fn key(&self, id: KeyId) -> Arc<HybridPrivateKey> {
+        Arc::clone(&self.all.lock()[&id])
+    }
+}
+
+impl TenantKeys for Held {
+    fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
+        self.current.lock().clone()
+    }
+
+    fn status(&self, tenant: &str) -> TenantStatus {
+        let call = 1 + self
+            .statuses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == self.pause_at.load(std::sync::atomic::Ordering::SeqCst) {
+            let status = match self.current(tenant) {
+                Some(key) => TenantStatus::Encrypts(key),
+                None => TenantStatus::Plaintext,
+            };
+            let pause = self.pause.lock().take();
+            if let Some((read, go)) = pause {
+                read.send(()).expect("read");
+                go.recv().expect("go");
+            }
+            return status;
+        }
+        match self.current(tenant) {
+            Some(key) => TenantStatus::Encrypts(key),
+            None => TenantStatus::Plaintext,
+        }
+    }
+
+    fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
+        self.all.lock().get(&id).cloned()
+    }
+}
+
+fn source(held: &Arc<Held>) -> KeyringSource {
+    KeyringSource::new("cluster", Arc::clone(held) as Arc<dyn TenantKeys>)
+}
+
+/// A keyring wrapped to `version`, stored in `dir`, as a closed shard or a
+/// copy leaves it.
+fn keyring_in(dir: &Path, held: &Held, version: KeyId) {
+    let scope = crate::encryption::scope("cluster", "t");
+    let (keyring, _) = Keyring::create(&scope, held.key(version).public_key(), 1).expect("keyring");
+    std::fs::create_dir_all(dir).expect("dir");
+    keyring.store(dir).expect("store");
+}
+
+fn count(census: &Census, version: KeyId) -> usize {
+    census.keyrings.get(&version).copied().unwrap_or(0)
+}
+
+#[test]
+fn closed_shards_kept_copies_and_building_copies_are_counted() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join("t/ns/orders/0"), &held, old);
+    keyring_in(&root.join(".kept/orders-1.7"), &held, old);
+    keyring_in(&root.join(".orders-2.frame-copy"), &held, old);
+    keyring_in(&root.join("caches/orders-3"), &held, old);
+
+    let census = Census::take(&[root.to_path_buf()], &source(&held));
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 4);
+}
+
+#[test]
+fn deleted_and_discarded_directories_are_not_counted() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join(".deleted/orders-0-1-0"), &held, old);
+    keyring_in(&root.join("raft/.discarded/orders.0"), &held, old);
+
+    let census = Census::take(&[root.to_path_buf()], &source(&held));
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 0);
+}
+
+/// A leftover temporary is never loaded, so it is not a keyring.
+#[test]
+fn a_keyring_temporary_is_not_counted() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let shard = root.path().join("orders");
+    keyring_in(&shard, &held, old);
+    std::fs::rename(shard.join(KEYRING_FILE), shard.join("keyring.tmp")).unwrap();
+
+    let census = Census::take(&[root.path().to_path_buf()], &source(&held));
+    assert_eq!(count(&census, old), 0);
+}
+
+#[test]
+fn a_keyring_that_does_not_decode_makes_the_census_incomplete() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    keyring_in(&root.path().join("a"), &held, old);
+    std::fs::create_dir_all(root.path().join("b")).unwrap();
+    std::fs::write(root.path().join("b").join(KEYRING_FILE), b"FLKR damaged").unwrap();
+
+    let census = Census::take(&[root.path().to_path_buf()], &source(&held));
+    assert!(
+        matches!(&census.incomplete, Some(Incomplete::Undecodable(path)) if path.ends_with("b/keyring")),
+        "{:?}",
+        census.incomplete
+    );
+}
+
+/// Every version is counted, the tenant's current one too: the broker's
+/// view of which is current can be behind the control plane's.
+#[test]
+fn every_version_is_counted_current_included() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let current = held.rotate();
+    let root = tempdir().unwrap();
+    keyring_in(&root.path().join("a"), &held, old);
+    keyring_in(&root.path().join("b"), &held, current);
+    keyring_in(&root.path().join("c"), &held, current);
+
+    let census = Census::take(&[root.path().to_path_buf()], &source(&held));
+    assert_eq!(count(&census, old), 1);
+    assert_eq!(count(&census, current), 2);
+}
+
+/// A rotation moves a shard into `.kept/` after the walk listed `.kept/`
+/// and before it reached the shard: the rename's record sends the walk back
+/// to the new place.
+#[test]
+fn a_rename_during_the_walk_is_read_again() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join(".kept")).unwrap();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    keyring_in(&root.join("z-orders"), &held, old);
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m") {
+            rename_dir(&root.join("z-orders"), &root.join(".kept/z-orders.1")).unwrap();
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 1);
+    assert_eq!(census.rounds, 1);
+}
+
+/// A keyring stored in a directory the walk already passed is read again.
+#[test]
+fn a_keyring_stored_during_the_walk_is_read_again() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m") {
+            keyring_in(&root.join("a"), &held, old);
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 1);
+    assert_eq!(census.rounds, 1);
+}
+
+/// A data key rotation keeps the wrap, so it sends the walk back nowhere.
+#[test]
+fn a_data_key_rotation_during_the_walk_is_not_read_again() {
+    let held = Arc::new(Held::default());
+    let current = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    let source = source(&held);
+    let keys = source.open(&root.join("a"), "t").unwrap().expect("keys");
+
+    let census = Census::take_with(&[root.to_path_buf()], &source, &mut |dir| {
+        if dir.ends_with("m") {
+            keys.rotate().expect("rotate");
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, current), 1);
+    assert_eq!(census.rounds, 0);
+}
+
+/// A source pinned while the tenant encrypted under the older key makes its
+/// keyring after a rotation and after the walk passed its directory: it is
+/// wrapped to the key current at its store, and counted.
+#[test]
+fn a_keyring_made_by_a_source_pinned_before_a_rotation_is_counted() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    let source = source(&held);
+    let pinned = source.pinned("t");
+    let new = held.rotate();
+    assert_ne!(old, new);
+
+    let mut made = None;
+    let census = Census::take_with(&[root.to_path_buf()], &source, &mut |dir| {
+        if dir.ends_with("m") {
+            made = pinned.open(&root.join("a"), "t").unwrap();
+        }
+    });
+    let made = made.expect("keys");
+    assert_eq!(made.wrapped_to(), Some(new));
+    let stored = Keyring::load(&root.join("a")).unwrap().expect("stored");
+    assert_eq!(stored.tenant_key(), new);
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, new), 1);
+    assert_eq!(count(&census, old), 0);
+}
+
+/// A keyring made from a key read before a rotation, stored after the walk
+/// passed it, its handle dropped before the census locks: the change log
+/// still names it.
+#[test]
+fn a_keyring_made_with_a_stale_key_and_dropped_is_counted() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    let source = source(&held);
+
+    let census = Census::take_with(&[root.to_path_buf()], &source, &mut |dir| {
+        if dir.ends_with("m") {
+            drop(source.open(&root.join("a"), "t").unwrap().expect("keys"));
+            held.rotate();
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 1);
+}
+
+/// An open that read the current key before a rotation and stores its
+/// keyring only after the census walked: the census waits for it on the
+/// creation lock, and counts it.
+#[test]
+fn a_census_waits_for_a_keyring_being_made() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path().to_path_buf();
+    let source = Arc::new(source(&held));
+    let (read_tx, read_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    *held.pause.lock() = Some((read_tx, go_rx));
+    // The open's second status read is the live read of the current key.
+    held.statuses.store(0, std::sync::atomic::Ordering::SeqCst);
+    held.pause_at.store(2, std::sync::atomic::Ordering::SeqCst);
+
+    let opening = {
+        let (source, dir) = (Arc::clone(&source), root.join("a"));
+        std::thread::spawn(move || source.open(&dir, "t").unwrap().expect("keys"))
+    };
+    read_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("key read");
+    held.rotate();
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let (source, root) = (Arc::clone(&source), root.clone());
+        std::thread::spawn(move || done_tx.send(Census::take(&[root], &source)));
+    }
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the census finished while a keyring was being made"
+    );
+    go_tx.send(()).unwrap();
+    let keys = opening.join().unwrap();
+    let census = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("census");
+    assert_eq!(keys.wrapped_to(), Some(old));
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 1);
+}
+
+/// The census takes no slot lock, so an open holding one cannot stall it.
+#[test]
+fn a_census_does_not_wait_on_a_held_slot() {
+    let held = Arc::new(Held::default());
+    let current = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path().to_path_buf();
+    let source = Arc::new(source(&held));
+    let open = source.open(&root.join("a"), "t").unwrap().expect("keys");
+    let slot = source.slot(&root.join("a"));
+    let _held_slot = slot.lock();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let (source, root) = (Arc::clone(&source), root.clone());
+        std::thread::spawn(move || done_tx.send(Census::take(&[root], &source)));
+    }
+    let census = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the census finished while a slot was held");
+    assert_eq!(count(&census, current), 1);
+    drop(open);
+}
+
+/// A same-node copy takes the source's keyring, then the source is
+/// rewrapped before the walk reaches it: the copy's records send the walk
+/// back to the copy, which still holds the older version.
+#[cfg(feature = "raft")]
+#[test]
+fn a_frame_copy_whose_source_is_rewrapped_mid_copy_is_counted() {
+    use crate::raft_log::frame_copy::{ClosedFrameLog, copy_frame_log};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    let source = source(&held);
+    let src = root.join("z-orders");
+    let keys = source.open(&src, "t").unwrap().expect("keys");
+    let new = held.rotate();
+
+    let census = Census::take_with(&[root.to_path_buf()], &source, &mut |dir| {
+        if !dir.ends_with("m") {
+            return;
+        }
+        let rewrapped = AtomicBool::new(false);
+        let building = root.join(".a-orders.frame-copy");
+        let step = || {
+            if building.join(KEYRING_FILE).exists() && !rewrapped.swap(true, Ordering::SeqCst) {
+                keys.rewrap(held.key(new)).map_err(io::Error::other)?;
+            }
+            Ok(())
+        };
+        copy_frame_log(
+            &ClosedFrameLog::closed_in(&src),
+            &root.join("a-orders"),
+            &step,
+        )
+        .expect("copy");
+        assert!(rewrapped.load(Ordering::SeqCst));
+    });
+    let copied = Keyring::load(&root.join("a-orders"))
+        .unwrap()
+        .expect("copied");
+    assert_eq!(copied.tenant_key(), old);
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 1);
+    assert_eq!(count(&census, new), 1);
+}
+
+/// Changes outside the census's roots do not send it back.
+#[test]
+fn changes_under_other_roots_are_ignored() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("m")).unwrap();
+
+    let census = Census::take_with(&[root.path().to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m") {
+            keyring_in(&other.path().join("a"), &held, old);
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(census.rounds, 0);
+    assert_eq!(count(&census, old), 0);
+}
+
+/// A census that keeps seeing changes gives up as incomplete rather than
+/// walking for ever.
+#[test]
+fn a_census_that_keeps_seeing_changes_is_incomplete() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    keyring_in(&root.join("a"), &held, old);
+
+    // Each re-read of `a` stores it again.
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("a") || dir.ends_with("m") {
+            keyring_in(&root.join("a"), &held, old);
+        }
+    });
+    assert_eq!(census.incomplete, Some(Incomplete::KeptChanging));
+}
+
+/// A rename that lands during the walk and is recorded only after the walk
+/// ends: the census sees it under way and waits for its record.
+#[test]
+fn a_census_waits_for_a_change_under_way() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join(".kept")).unwrap();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    keyring_in(&root.join("z-orders"), &held, old);
+    let (from, to) = (root.join("z-orders"), root.join(".kept/z-orders.1"));
+    let mut change = Some(Change::begin([&from, &to]));
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m") {
+            crate::fs::rename(&from, &to).unwrap();
+            let change = change.take().expect("once");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(change);
+            });
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 1);
+}
+
+/// A re-read of a directory holding a symbolic link to another directory
+/// follows the link again, so what was read through it stays counted.
+#[cfg(unix)]
+#[test]
+fn a_reread_follows_a_link_below_the_changed_directory_again() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    keyring_in(&elsewhere.path().join("orders"), &held, old);
+    std::os::unix::fs::symlink(elsewhere.path().join("orders"), root.join("a/linked")).unwrap();
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m") {
+            keyring_in(&root.join("a"), &held, old);
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(census.rounds, 1);
+    assert_eq!(count(&census, old), 2);
+}

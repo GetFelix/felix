@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use felix_keys::{HybridPrivateKey, KeyId};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::keyring::{Keyring, KeyringError};
 use super::segment_keys::WeakSegmentKeys;
@@ -32,6 +32,26 @@ pub enum TenantStatus {
     /// without a keyring must not open, because writing now could put
     /// plaintext in a tenant that encrypts.
     Unknown,
+}
+
+/// Whether a tenant encrypts, without its key: what a decision made once
+/// and kept (a marker, then the keyring made after it) holds on to. The key
+/// a new keyring is wrapped to is always read live, as it is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Encrypting {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl From<&TenantStatus> for Encrypting {
+    fn from(status: &TenantStatus) -> Self {
+        match status {
+            TenantStatus::Encrypts(_) => Encrypting::Yes,
+            TenantStatus::Plaintext => Encrypting::No,
+            TenantStatus::Unknown => Encrypting::Unknown,
+        }
+    }
 }
 
 /// The tenant keys a node holds.
@@ -103,12 +123,27 @@ pub fn refused_keyring(err: &io::Error) -> Option<&KeyringError> {
 /// the shard. Opens of one directory take its slot's lock for the whole
 /// look-up, open and insert, so two at once cannot make two handles whose
 /// rotations would overwrite each other's file.
+///
+/// Lock order: a directory's `DirLock`, then its slot lock, then the
+/// creation lock, then a handle's own locks. The census takes only the
+/// creation lock, so it never waits on an open that holds a slot.
 pub struct KeyringSource {
     cluster: String,
     tenants: Arc<dyn TenantKeys>,
     now_ms: fn() -> u64,
     rotation: RotationPolicy,
     open: Arc<Mutex<HashMap<PathBuf, Slot>>>,
+    /// A tenant whose [`Encrypting`] was read once and is kept, for
+    /// [`Self::pinned`].
+    pin: Option<(String, Encrypting)>,
+    /// Held shared from a new keyring's read of its tenant's current key
+    /// until it is stored, recorded and registered; taken exclusively by a
+    /// census to read the registry and the change log.
+    creation: Arc<RwLock<()>>,
+    /// Each new keyring's directory and its handle, while open. A census
+    /// counts their versions, so a keyring made from a key read before a
+    /// rotation is counted even if it was made after the walk passed it.
+    registry: Arc<Mutex<Vec<(PathBuf, WeakSegmentKeys)>>>,
 }
 
 /// The open handle of one shard directory, locked across each open of it.
@@ -124,6 +159,9 @@ impl KeyringSource {
             now_ms: unix_ms,
             rotation: RotationPolicy::default(),
             open: Arc::default(),
+            pin: None,
+            creation: Arc::default(),
+            registry: Arc::default(),
         }
     }
 
@@ -157,8 +195,44 @@ impl KeyringSource {
             .collect()
     }
 
+    /// The lock a census takes exclusively to read [`Self::registered`] and
+    /// the change log while no keyring is being made.
+    pub(crate) fn creation_lock(&self) -> &RwLock<()> {
+        &self.creation
+    }
+
+    /// The directory of each new keyring still open, with the tenant key its
+    /// handle is wrapped to. Entries of closed handles are dropped. Takes no
+    /// slot lock.
+    pub(crate) fn registered(&self) -> Vec<(PathBuf, KeyId)> {
+        let mut registry = self.registry.lock();
+        let mut out = Vec::with_capacity(registry.len());
+        registry.retain(|(dir, keys)| {
+            let Some(keys) = keys.upgrade() else {
+                return false;
+            };
+            if let Some(version) = keys.wrapped_to() {
+                out.push((dir.clone(), version));
+            }
+            true
+        });
+        out
+    }
+
+    /// Note a new keyring's open handle, under the creation lock.
+    fn register(&self, dir: &Path, keys: &SegmentKeys) {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut registry = self.registry.lock();
+        // Closed handles leave entries behind until a census; clearing them
+        // at each doubling keeps the list near the number open.
+        if registry.len() >= 64 && registry.len().is_power_of_two() {
+            registry.retain(|(_, keys)| keys.upgrade().is_some());
+        }
+        registry.push((dir, keys.downgrade()));
+    }
+
     /// The slot for `dir`, made if there is none.
-    fn slot(&self, dir: &Path) -> Slot {
+    pub(crate) fn slot(&self, dir: &Path) -> Slot {
         let mut open = self.open.lock();
         // Closed shards leave entries behind; clearing them at each doubling
         // keeps the map near the number open at a constant cost per open.
@@ -269,16 +343,17 @@ impl KeyringSource {
     ///   refused with [`KeyringError::UnknownTenantKey`] and nothing is
     ///   written.
     pub fn open(&self, dir: &Path, tenant: &str) -> Result<Option<SegmentKeys>, KeyringError> {
-        self.open_with(dir, tenant, || self.tenants.status(tenant))
+        self.open_with(dir, tenant, || self.encrypting(tenant))
     }
 
-    /// [`Self::open`] with the tenant's status read by the caller, so one
-    /// read can decide both a marker and the keyring made after it.
+    /// [`Self::open`] with whether the tenant encrypts read by the caller,
+    /// so one read can decide both a marker and the keyring made after it.
+    /// The key a new keyring is wrapped to is read again as it is made.
     pub(crate) fn open_with(
         &self,
         dir: &Path,
         tenant: &str,
-        status: impl FnOnce() -> TenantStatus,
+        status: impl FnOnce() -> Encrypting,
     ) -> Result<Option<SegmentKeys>, KeyringError> {
         let slot = self.slot(dir);
         let mut held = slot.lock();
@@ -299,7 +374,7 @@ impl KeyringSource {
         &self,
         dir: &Path,
         tenant: &str,
-        status: impl FnOnce() -> TenantStatus,
+        status: impl FnOnce() -> Encrypting,
     ) -> Result<Option<SegmentKeys>, KeyringError> {
         let scope = scope(&self.cluster, tenant);
         if let Some(keyring) = Keyring::load(dir)? {
@@ -318,12 +393,23 @@ impl KeyringSource {
             }
             return Ok(Some(keys));
         }
-        let key = match status() {
-            TenantStatus::Encrypts(key) => key,
-            TenantStatus::Plaintext => return Ok(None),
-            TenantStatus::Unknown => {
+        match status() {
+            Encrypting::Yes => {}
+            Encrypting::No => return Ok(None),
+            Encrypting::Unknown => {
                 return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
             }
+        }
+        // From the read of the current key until the handle is registered:
+        // a census then finds the keyring on disk, in the change log or in
+        // the registry, whatever key it was made with.
+        let creating = self.creation.read();
+        // Live, never the pin's: a key read before a rotation and held while
+        // an operation awaits would make a keyring under the older version.
+        // A pin that says the tenant encrypts while the live status gives no
+        // key refuses the open; it never writes in the clear.
+        let TenantStatus::Encrypts(key) = self.tenants.status(tenant) else {
+            return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
         };
         let (keyring, open) = Keyring::create(&scope, key.public_key(), (self.now_ms)())?;
         // Durable: the directory's own entry must survive a crash with the
@@ -333,36 +419,45 @@ impl KeyringSource {
         // a plaintext shard with explicit entries or a keyring over them.
         crate::disk_log::offload::manifest::tag_plaintext_entries(dir)
             .map_err(|err| KeyringError::Io(std::io::Error::other(err.to_string())))?;
+        // Records the change before the creation lock is let go.
         keyring.store(dir)?;
-        Ok(Some(self.rotating(open, &keyring, dir, scope, tenant, key)))
+        let keys = self.rotating(open, &keyring, dir, scope, tenant, key);
+        self.register(dir, &keys);
+        drop(creating);
+        Ok(Some(keys))
     }
 
-    /// A source that answers `tenant`'s status as it is now for as long as it
-    /// lives, so one decision (a marker, then the keyring) is made on one
-    /// read.
+    /// A source that answers whether `tenant` encrypts as it does now for as
+    /// long as it lives, so one decision (a marker, then the keyring) is made
+    /// on one read. Only that is kept: a keyring it makes is wrapped to the
+    /// tenant's current key as it is made.
+    #[cfg(feature = "raft")]
     pub(crate) fn pinned(&self, tenant: &str) -> Self {
         Self {
             cluster: self.cluster.clone(),
-            tenants: Arc::new(PinnedTenant {
-                inner: Arc::clone(&self.tenants),
-                tenant: tenant.to_owned(),
-                status: self.tenants.status(tenant),
-            }),
+            tenants: Arc::clone(&self.tenants),
             now_ms: self.now_ms,
             rotation: self.rotation,
             open: Arc::clone(&self.open),
+            pin: Some((tenant.to_owned(), self.encrypting(tenant))),
+            creation: Arc::clone(&self.creation),
+            registry: Arc::clone(&self.registry),
         }
     }
 
-    /// What the node knows about `tenant` now.
-    pub(crate) fn status(&self, tenant: &str) -> TenantStatus {
-        self.tenants.status(tenant)
+    /// Whether `tenant` encrypts: as pinned, if this source pins it, and as
+    /// the node knows now otherwise.
+    pub(crate) fn encrypting(&self, tenant: &str) -> Encrypting {
+        match &self.pin {
+            Some((pinned, encrypting)) if pinned == tenant => *encrypting,
+            _ => Encrypting::from(&self.tenants.status(tenant)),
+        }
     }
 
     /// Whether `tenant` has a current key, so a shard it opens now is
     /// sealed. `false` for an unknown tenant: [`Self::open`] refuses those.
     pub fn encrypts(&self, tenant: &str) -> bool {
-        matches!(self.tenants.status(tenant), TenantStatus::Encrypts(_))
+        self.encrypting(tenant) == Encrypting::Yes
     }
 }
 
@@ -373,35 +468,6 @@ pub struct Rewrapped {
     pub rewrapped: usize,
     /// Keyrings that could not be; they keep their wrap and are tried again.
     pub failed: usize,
-}
-
-/// [`KeyringSource::pinned`]'s tenant keys.
-struct PinnedTenant {
-    inner: Arc<dyn TenantKeys>,
-    tenant: String,
-    status: TenantStatus,
-}
-
-impl TenantKeys for PinnedTenant {
-    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
-        self.inner.current(tenant)
-    }
-
-    fn status(&self, tenant: &str) -> TenantStatus {
-        if tenant == self.tenant {
-            self.status.clone()
-        } else {
-            self.inner.status(tenant)
-        }
-    }
-
-    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-        self.inner.by_id(tenant, id)
-    }
-
-    fn rewrap_failed(&self, tenant: &str) {
-        self.inner.rewrap_failed(tenant);
-    }
 }
 
 impl fmt::Debug for KeyringSource {

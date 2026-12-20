@@ -40,7 +40,7 @@ pub(crate) fn recover_legacy_swap(dir: &Path) -> Result<DirLock> {
                 dir = %dir.display(),
                 "an older build was interrupted mid-compaction; restoring the shard from its retired copy",
             );
-            crate::fs::rename(&retired, dir).map_err(StorageError::Io)?;
+            crate::encryption::census::rename_dir(&retired, dir).map_err(StorageError::Io)?;
             changed = true;
         }
     }

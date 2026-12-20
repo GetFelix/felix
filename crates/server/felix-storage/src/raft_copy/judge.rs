@@ -649,7 +649,7 @@ fn rotate(
         None
     } else {
         let kept = kept_path(dir, &parent, replaced)?;
-        crate::fs::rename(dir, &kept)?;
+        crate::encryption::census::rename_dir(dir, &kept)?;
         step()?;
         // Locked at once, and the old one held until it is finished
         // with. Another open that takes the new, empty directory first
