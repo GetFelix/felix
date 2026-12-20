@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797790997643,
+  "lastUpdate": 1797792636939,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112332,6 +112332,72 @@ window.BENCHMARK_DATA = {
             "range": "1190.96",
             "unit": "us",
             "extra": "trials: 5\nmedian: 329.00\nmean: 860.60\nstdev: 1190.96\ncv: 138.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "501aadde7c1e75fe6bccb2108dbe54f48f60eb3c",
+          "message": "controlplane: retire a tenant key version at metadata level 67 (#3953 step 7) (#3990)\n\n* controlplane: retire a tenant key version at metadata level 67 (#3953 step 7)\n\nDELETE /v1/tenants/{t}/encryption-keys/{kid} retires a version. It needs\ntenant.manage:cluster:*. The proposer runs the retirement check to answer\nearly, and the RetireTenantEncryptionKey command runs it again as it\napplies, against every node record, so a registration or census committed\nin between refuses it. A refusal answers 409 with the blocking list and\nchanges nothing. A retire removes the sealed form, keeps a tombstone\n(listed as `retired` in the key answers), raises the key counter, and frees\na slot under the 16-version cap; a retired id is never added again, and a\nretried retire answers 200. The command and the tombstone are level 67,\nrefused below it by the proposer and by the leader. No broker reports\ntenant_key_retire yet, so nothing is retirable until the broker side lands.\n\nSpec-Unaffected: implements the retire action of docs/formal/FelixTenantKeyRetire.tla (checked at apply against every record, counter raised); no spec change.\n\n* controlplane: answer a repeated retire without proposing; label the metric from the apply\n\nA retire of a version already retired answers 200 from the check and\nproposes nothing. The apply now says whether it retired the version or\nfound it retired, so a retire that loses a race counts as already_retired.\nThe API page's 409 wording matches what a member below level 67 gets.\n\nSpec-Unaffected: answer and metric only; the apply's decision is unchanged.",
+          "timestamp": "2026-12-20T18:42:58Z",
+          "tree_id": "af8a7a00faf96adf720c86c56340d4fcb435d342",
+          "url": "https://github.com/GetFelix/felix/commit/501aadde7c1e75fe6bccb2108dbe54f48f60eb3c"
+        },
+        "date": 1797792613006,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 97,
+            "range": "7.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 97.00\nmean: 99.40\nstdev: 7.73\ncv: 7.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 156,
+            "range": "14.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 156.00\nmean: 159.20\nstdev: 14.25\ncv: 8.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 186,
+            "range": "43.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 186.00\nmean: 215.80\nstdev: 43.73\ncv: 20.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 115,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 114.80\nstdev: 0.84\ncv: 0.73%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 260,
+            "range": "31.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 260.00\nmean: 273.00\nstdev: 31.51\ncv: 11.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 468,
+            "range": "632.31",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 468.00\nmean: 809.00\nstdev: 632.31\ncv: 78.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
