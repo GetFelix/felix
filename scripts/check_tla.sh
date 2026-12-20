@@ -1416,6 +1416,7 @@ weights=(
   "FelixTenantKeyRetireFleetDead 8"
   "FelixTenantKeyRetireFleetImport 18"
   "FelixTenantKeyRetireFleetImportCreate 30"
+  "FelixTenantKeyRetireImportFloorFleet 7"
   "FelixTenantKeyRetireFleetRestoreCreate 15"
   "FelixTenantKeyRetireFleetKept 12"
   "FelixTenantKeyRetireCurrentFilterFleet 12"

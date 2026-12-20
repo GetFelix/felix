@@ -3837,7 +3837,7 @@ counterexample, except four whose fence another one covers:
 - `Registry` and `CounterUnderLock`: the registry and the change recorded
   under the creation lock each catch a keyring made with the old key on their
   own. `RegistryCounterAfterLock` removes both and finds the loss.
-- `ImportFloor`: the import sets the counter above both the store's and the
+- `ImportFloor` and `ImportFloorFleet`: the import sets the counter above both the store's and the
   backup's, so a report from before the import is already below every later
   supersession.
 - `CurrentFilter` and `CurrentFilterFleet`: a report that clears a version
