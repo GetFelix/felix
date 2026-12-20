@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797774970309,
+  "lastUpdate": 1797775776632,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112134,6 +112134,72 @@ window.BENCHMARK_DATA = {
             "range": "118.15",
             "unit": "us",
             "extra": "trials: 5\nmedian: 439.00\nmean: 494.20\nstdev: 118.15\ncv: 23.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dabded6c09853d4b578195925c69804d775f7f11",
+          "message": "formal: model tenant key retirement (#3953 step 5) (#3984)\n\n* formal: model tenant key retirement (#3953 step 5)\n\n* formal: tenant key retirement model, smaller scopes; trace copies for review\n\n* formal: split the two-broker configuration of the retirement model\n\n* formal: walk only the locations a configuration can fill\n\n* formal: retirement model README section and design pointer; one-disk import configuration\n\n* docs: retirement model prose\n\n* formal: weights for the retirement model's longer configurations\n\n* formal, docs: model the census code's in-flight changes; rewrite the change-log and delete rules\n\n* formal: delete a node record only after a declare-dead; keyrings only from this process's answers\n\nThe census-based delete exemption was unsafe: a census is a snapshot and the\nnode can make a keyring after it. Also narrows the excused set on import,\nextends KeysKept to keyrings being made and offloaded entries, keeps an\nunsure tenant's versions in the salvage drop, and adds fleet configs that\nmix writes with restarts, declares and deletes, plus witnesses.\n\n* formal: shrink the two configs that ran past 30 minutes; weights\n\n* docs: delete a node record only after a declare-dead; keyrings only from this process's answers\n\nThe model showed a census-based delete exemption unsafe (a census is a\nsnapshot), and a broker making a keyring from its key copy before any\nanswer under a version retired while it was down.\n\n* formal: ImportFloorFleet without the restart; weights\n\n* formal: ImportFloorFleet passes; weight\n\n* formal: restore plus import, unsure entries on a second broker, a write caught by an import while down; more witnesses\n\n* formal: unsure configs register twice; import-return configs CI-sized\n\n* formal: weights and README rows for the new configs\n\n* formal: ImportReturnCreate runs nightly, not on pull requests",
+          "timestamp": "2026-12-20T14:03:30Z",
+          "tree_id": "38266e736e7739ed9a57ecc10e999572fbeffd03",
+          "url": "https://github.com/GetFelix/felix/commit/dabded6c09853d4b578195925c69804d775f7f11"
+        },
+        "date": 1797775744802,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 75.60\nstdev: 0.55\ncv: 0.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 109,
+            "range": "3.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 109.00\nmean: 106.20\nstdev: 3.90\ncv: 3.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 135,
+            "range": "190.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 135.00\nmean: 216.60\nstdev: 190.92\ncv: 88.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 99,
+            "range": "4.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 99.00\nmean: 97.20\nstdev: 4.87\ncv: 5.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 223,
+            "range": "11.56",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 223.00\nmean: 222.20\nstdev: 11.56\ncv: 5.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 486,
+            "range": "609.81",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 486.00\nmean: 722.60\nstdev: 609.81\ncv: 84.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
