@@ -283,13 +283,16 @@ census does (`KeyringSource::rewrap_at_rest`) and rewraps every keyring
 still wrapped to an older version of its tenant. Not every pass walks,
 since a pass follows every refresh and the walk reads every keyring; the
 census every 10 minutes brings back anything a walk failed on. A census
-asks for a walk only when it counts more keyrings on rewrappable versions
-than the last walk found it could not reach, so a keyring no walk can
-move costs no walk every 10 minutes; `felix_tenant_keys_rewrap_at_rest_skipped`
+asks for a walk unless, for every rewrappable version, it counts exactly
+the keyrings the last whole walk found it could not reach, so a keyring no
+walk can move costs no walk every 10 minutes; `felix_tenant_keys_rewrap_at_rest_skipped`
 shows those.
 
-No pass, over open shards or at rest, runs between taking a new current
-key and writing the broker's `tenant_keys` copy that holds it. A crash in
+No rewrap, by a pass over open shards, at rest or as a shard opens, runs
+between taking a new current key and writing the broker's `tenant_keys`
+copy that holds it among its versions. While rewraps wait,
+`felix_tenant_keys_rewraps_held` is 1, and the broker warns after a
+minute. A crash in
 that gap followed by a start with the control plane down would otherwise
 find keyrings wrapped to a key the copy lacks.
 

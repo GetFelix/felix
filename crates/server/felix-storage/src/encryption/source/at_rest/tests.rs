@@ -145,7 +145,8 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
             rewrapped: 2,
             failed: 0,
             skipped: 4,
-            unreachable: 3,
+            unreachable: HashMap::from([(old, 3)]),
+            whole: true,
         }
     );
     held.forget(old);
@@ -171,6 +172,7 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
         pass(&fresh, root),
         RewrappedAtRest {
             skipped: 4,
+            whole: true,
             ..RewrappedAtRest::default()
         }
     );

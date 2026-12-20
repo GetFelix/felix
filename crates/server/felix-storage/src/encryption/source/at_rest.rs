@@ -21,6 +21,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use std::collections::HashMap;
+
 use felix_keys::KeyId;
 
 use super::super::census::{FRAME_COPY_SUFFIX, SKIPPED_DIRS};
@@ -29,7 +31,7 @@ use super::{KeyringSource, scope};
 use crate::disk_log::layout::{KEPT_DIR, kept_of};
 
 /// What [`KeyringSource::rewrap_at_rest`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RewrappedAtRest {
     /// Keyrings wrapped to their tenant's current key.
     pub rewrapped: usize,
@@ -42,16 +44,22 @@ pub struct RewrappedAtRest {
     /// through a symbolic link, a kept copy whose shard cannot be named.
     pub skipped: usize,
     /// Those of [`Self::skipped`] on a version [`KeyringSource::rewrappable`]
-    /// answers true for: the ones a census counts as rewrappable that no
-    /// pass reaches.
-    pub unreachable: usize,
+    /// answers true for, by version: the ones a census counts as
+    /// rewrappable that no pass reaches.
+    pub unreachable: HashMap<KeyId, usize>,
+    /// Whether the pass went over every keyring it found, rather than
+    /// stopping early. The counts of a pass that stopped cover only part of
+    /// the disk.
+    pub whole: bool,
 }
 
 impl RewrappedAtRest {
-    fn skip(&mut self, rewrappable: bool) {
+    /// A keyring left alone; `unreachable` names its version when a pass
+    /// could rewrap it if it reached it.
+    fn skip(&mut self, unreachable: Option<KeyId>) {
         self.skipped += 1;
-        if rewrappable {
-            self.unreachable += 1;
+        if let Some(version) = unreachable {
+            *self.unreachable.entry(version).or_default() += 1;
         }
     }
 }
@@ -118,22 +126,29 @@ impl KeyringSource {
         stop: &dyn Fn() -> bool,
         storing: &mut dyn FnMut(&Path),
     ) -> RewrappedAtRest {
+        if !self.tenants.may_rewrap() {
+            return RewrappedAtRest::default();
+        }
         let mut found = Found::default();
         for root in roots {
             keyring_dirs(root, &mut found);
         }
-        let mut done = RewrappedAtRest::default();
+        let mut done = RewrappedAtRest {
+            whole: true,
+            ..RewrappedAtRest::default()
+        };
         for dir in found.aside {
             if let Some(version) = version_in(&dir) {
                 match self.standing(version) {
                     Standing::Current => {}
-                    Standing::Older(_) => done.skip(true),
-                    Standing::Stuck => done.skip(false),
+                    Standing::Older(_) => done.skip(Some(version)),
+                    Standing::Stuck => done.skip(None),
                 }
             }
         }
         for dir in found.dirs {
             if stop() {
+                done.whole = false;
                 break;
             }
             match self.rewrap_dir(&dir, storing) {
@@ -142,7 +157,7 @@ impl KeyringSource {
                     std::thread::sleep(pace);
                 }
                 Ok(Rewrap::Current | Rewrap::Open) => {}
-                Ok(Rewrap::Skipped { rewrappable }) => done.skip(rewrappable),
+                Ok(Rewrap::Skipped { unreachable }) => done.skip(unreachable),
                 Err(err) => {
                     tracing::warn!(dir = %dir.display(), error = %err, "could not rewrap a keyring at rest to its tenant's current key");
                     done.failed += 1;
@@ -164,20 +179,23 @@ impl KeyringSource {
         let Some(keyring) = Keyring::load(dir)? else {
             return Ok(Rewrap::Current);
         };
-        let tenant = match self.standing(keyring.tenant_key()) {
+        let version = keyring.tenant_key();
+        let tenant = match self.standing(version) {
             Standing::Current => return Ok(Rewrap::Current),
-            Standing::Stuck => return Ok(Rewrap::Skipped { rewrappable: false }),
+            Standing::Stuck => return Ok(Rewrap::Skipped { unreachable: None }),
             Standing::Older(tenant) => tenant,
         };
         let Some(owner) = owner(dir) else {
             tracing::debug!(dir = %dir.display(), "a kept copy whose shard cannot be named is not rewrapped");
-            return Ok(Rewrap::Skipped { rewrappable: true });
+            return Ok(Rewrap::Skipped {
+                unreachable: Some(version),
+            });
         };
         let slot = self.slot(&owner);
         let held = slot.lock();
         // Read again under the lock: an open or a rotation may have moved it.
         let Some(current) = self.tenants.current(&tenant) else {
-            return Ok(Rewrap::Skipped { rewrappable: false });
+            return Ok(Rewrap::Skipped { unreachable: None });
         };
         // Open: its handle owns the file, and the pass over open shards
         // rewraps it, so it is left to that.
@@ -211,7 +229,7 @@ enum Rewrap {
     Done,
     Current,
     Open,
-    Skipped { rewrappable: bool },
+    Skipped { unreachable: Option<KeyId> },
 }
 
 /// The version the keyring in `dir` is wrapped to, if it reads.

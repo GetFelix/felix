@@ -92,6 +92,14 @@ pub trait TenantKeys: Send + Sync {
     fn tenant_of(&self, _id: KeyId) -> Option<String> {
         None
     }
+
+    /// Whether a keyring may be rewrapped to its tenant's current key now.
+    /// An implementation that keeps a copy of the keys answers false while
+    /// a new current key is not yet in it: a keyring moved to that key
+    /// would not open after a restart that reads only the copy.
+    fn may_rewrap(&self) -> bool {
+        true
+    }
 }
 
 /// A shard's keyring open that was refused, with the shard's directory. It
@@ -293,6 +301,9 @@ impl KeyringSource {
         let Some(tenant) = keys.tenant() else {
             return Ok(false);
         };
+        if !self.tenants.may_rewrap() {
+            return Ok(false);
+        }
         let Some(current) = self.tenants.current(tenant) else {
             return Ok(false);
         };
