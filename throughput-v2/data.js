@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797752558411,
+  "lastUpdate": 1797762507486,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88140,6 +88140,58 @@ window.BENCHMARK_DATA = {
             "range": "5835.24",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1297884.23\nmean: 1296585.02\nstdev: 5835.24\ncv: 0.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "960c6d0d67ec22b97c262b31469196d95afd0a70",
+          "message": "storage: rewrap closed shards and kept copies at rest (#3953 step 3) (#3985)\n\n* storage: rewrap closed shards and kept copies at rest (#3953 step 3)\n\nAfter a tenant's current key changes, or a census counts keyrings on an\nolder version, the broker's rewrap task walks the data directory and\nrewraps closed shards' and .kept/ copies' keyrings to the current key,\neach under the slot lock of the shard it belongs to, at 64 a second.\nStores go through Keyring::store, so the census sees each change.\n.deleted/, .discarded/, copies being built, symlinked paths and tenants\nwhose current key is unknown are left alone.\n\nA same-node frame copy holds its source's slot lock throughout, and a\nRaft start holds the shard's slot lock around carry_keyring only.\nSlots are keyed by absolute path so a walk from a data root locks the\nsame slot a log does.\n\n* keys: rewrap only once the copy holds the new key; walk only for what a walk can move\n\nNo pass rewraps to a new current key until the tenant_keys copy written\nto the data directory names it, so a crash in between and a start with\nthe control plane down cannot leave keyrings on a key the copy lacks.\n\nA census asks for a walk at rest only when it counts more keyrings on\nrewrappable versions than the last walk could not reach. Keyrings no\nwalk can move are counted in felix_tenant_keys_rewrap_at_rest_skipped.\nThe walk leaves open shards to the pass over open shards, and a\nhandle's wrapped_to names the new key only once the store lands.\n\n* keys: release rewraps on any held version; ask for a walk by version\n\nwritten() now releases rewraps once the saved copy holds each tenant's\ncurrent key as any version, so one tenant whose newest key did not open\nno longer holds back every rewrap. felix_tenant_keys_rewraps_held shows\na hold, and the broker warns after a minute.\n\nA census asks for a walk unless, for every rewrappable version, it\ncounts what the last whole pass could not reach; a pass that stopped\nearly forgets that. A shard opening while rewraps are held keeps its\nkeyring as it is.",
+          "timestamp": "2026-12-20T10:22:13Z",
+          "tree_id": "7b230704aa9c395a3c3f97d54ea8b99e0de0234c",
+          "url": "https://github.com/GetFelix/felix/commit/960c6d0d67ec22b97c262b31469196d95afd0a70"
+        },
+        "date": 1797762506659,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 555837.32,
+            "range": "74195.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 555837.32\nmean: 582623.87\nstdev: 74195.26\ncv: 12.73%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 555837.32,
+            "range": "74195.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 555837.32\nmean: 582623.87\nstdev: 74195.26\ncv: 12.73%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 160738.64,
+            "range": "3755.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 160738.64\nmean: 159698.28\nstdev: 3755.06\ncv: 2.35%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1607386.45,
+            "range": "37550.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1607386.45\nmean: 1596982.79\nstdev: 37550.59\ncv: 2.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
