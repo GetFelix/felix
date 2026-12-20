@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797722903536,
+  "lastUpdate": 1797733293782,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -87932,6 +87932,58 @@ window.BENCHMARK_DATA = {
             "range": "11199.33",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1312133.80\nmean: 1311079.41\nstdev: 11199.33\ncv: 0.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "33f561a7dad05eb128b3a9b97b886ca69b8a5130",
+          "message": "broker: tenant key copy keeps versions a restored control plane lacks (#3979)\n\n* broker: keep key versions the control plane's answer lacks in the tenant key copy (#3978)\n\n* broker: move and bound kept key versions across a root rotation; merge the single-tenant answer per version\n\n* broker: open a kept key version once; tidy log text and module doc",
+          "timestamp": "2026-12-20T02:14:42Z",
+          "tree_id": "eaf3ca1e401c534cf0fa71751e32b042885dd655",
+          "url": "https://github.com/GetFelix/felix/commit/33f561a7dad05eb128b3a9b97b886ca69b8a5130"
+        },
+        "date": 1797733293195,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 700958.28,
+            "range": "71249.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 700958.28\nmean: 730095.16\nstdev: 71249.22\ncv: 9.76%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 700958.28,
+            "range": "71249.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 700958.28\nmean: 730095.16\nstdev: 71249.22\ncv: 9.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 172272.19,
+            "range": "2981.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 172272.19\nmean: 173568.45\nstdev: 2981.87\ncv: 1.72%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1722721.87,
+            "range": "29818.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1722721.87\nmean: 1735684.52\nstdev: 29818.70\ncv: 1.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
