@@ -40,7 +40,7 @@ use super::{DiskLog, LogInner};
 use crate::log::{OffloadTarget, SegmentDescriptor};
 use crate::{Result, StorageError, metrics_names};
 
-pub(crate) use self::manifest::{Manifest, OffloadedKeys};
+pub(crate) use self::manifest::Manifest;
 
 /// Bytes read from the segment, and from the copy, per step. Bounds a pass's
 /// memory to a few of these whatever the segment size.
@@ -433,10 +433,11 @@ impl Drop for Offloader {
 }
 
 impl DiskLog {
-    /// The tenant key versions this shard's offloaded segments name, for the
-    /// key census. Empty when nothing is offloaded.
-    #[allow(dead_code)] // the census calls it
-    pub(crate) fn offloaded_tenant_keys(&self) -> OffloadedKeys {
+    /// The tenant key versions this shard's offloaded segments name. Empty
+    /// when nothing is offloaded. The census reads the same from the manifest
+    /// on disk, open shard or not.
+    #[cfg(test)]
+    pub(crate) fn offloaded_tenant_keys(&self) -> manifest::OffloadedKeys {
         self.inner.manifest.lock().tenant_keys()
     }
 }
@@ -495,6 +496,9 @@ impl LogInner {
             if offloader.halted.load(Ordering::Acquire) {
                 break;
             }
+            // Named to the census before the version is read and until the
+            // entry lands, so a census never misses it.
+            let upload = crate::encryption::census::Upload::begin(&self.dir);
             // Read before the upload: a rewrap racing it can only make this
             // name an older key, which blocks a retire longer, never shorter.
             let uploaded_under = match self.config.keys.as_ref() {
@@ -505,9 +509,12 @@ impl LogInner {
                     .map_or(UploadedUnder::Unknown, UploadedUnder::Tenant),
                 None => UploadedUnder::NoTenantKey,
             };
+            upload.under(uploaded_under);
             let entry = offloader
                 .copy(&store, &locator, &self.label, uploaded_under)
                 .await?;
+            #[cfg(test)]
+            offloader.faults.uploaded(&self.dir);
             #[cfg(test)]
             offloader.faults.stop(test_hooks::Stop::Uploaded)?;
             let recorded = {
@@ -516,6 +523,7 @@ impl LogInner {
                 let descriptor = locator.descriptor().clone();
                 blocking(move || inner.record_offload(generation, &descriptor, entry)).await?
             };
+            drop(upload);
             if !recorded {
                 // The log changed under the copy. The next pass looks again.
                 break;
@@ -756,6 +764,7 @@ pub(super) mod test_hooks {
         corrupt_next: Mutex<bool>,
         fail_sync: Mutex<bool>,
         fail_store_sync: Mutex<bool>,
+        on_uploaded: Mutex<Option<fn(&Path)>>,
     }
 
     thread_local! {
@@ -802,6 +811,19 @@ pub(super) mod test_hooks {
 
         pub(super) fn take_store_sync_failure(&self) -> bool {
             std::mem::take(&mut *self.fail_store_sync.lock())
+        }
+
+        /// Call `hook` with the shard's directory after each upload, before
+        /// its entry is recorded.
+        pub(crate) fn on_uploaded(&self, hook: fn(&Path)) {
+            *self.on_uploaded.lock() = Some(hook);
+        }
+
+        pub(super) fn uploaded(&self, dir: &Path) {
+            let hook = *self.on_uploaded.lock();
+            if let Some(hook) = hook {
+                hook(dir);
+            }
         }
 
         /// Fails, ending the sweep, when the armed stop is `at`.

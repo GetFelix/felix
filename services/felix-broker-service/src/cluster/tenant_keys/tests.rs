@@ -1653,10 +1653,12 @@ async fn a_census_is_shown_with_every_version_it_found() {
         Older {
             kid: first_id.to_string(),
             keyrings: 1,
+            offloaded: 0,
         },
         Older {
             kid: second_id.to_string(),
             keyrings: 1,
+            offloaded: 0,
         },
     ];
     expected.sort_by(|a, b| a.kid.cmp(&b.kid));
@@ -1664,6 +1666,8 @@ async fn a_census_is_shown_with_every_version_it_found() {
     let json = serde_json::to_value(status.report()).unwrap();
     assert_eq!(json["census"]["keys_seq"], 5);
     assert_eq!(json["census"]["older"].as_array().unwrap().len(), 2);
+    assert_eq!(json["census"]["older"][0]["offloaded"], 0);
+    assert_eq!(json["census"]["unsure_tenants"], serde_json::json!([]));
 }
 
 /// A tenant that is behind and that the control plane then stops listing
@@ -1722,11 +1726,139 @@ fn a_failed_census_marks_the_last_one_incomplete() {
             keys_seq: Some(1),
             behind: Vec::new(),
             older: Vec::new(),
+            unsure_tenants: Vec::new(),
         },
+        0,
         0,
     );
     status.census_failed("panicked");
     let census = status.report().census.expect("a census");
     assert!(!census.complete);
     assert!(census.incomplete.unwrap().contains("panicked"));
+}
+
+/// A control plane that answers 503 until `up` is set, then `body`.
+async fn serve_once_up(
+    up: Arc<AtomicBool>,
+    body: Arc<RwLock<serde_json::Value>>,
+) -> (String, tokio::sync::oneshot::Sender<()>) {
+    type Shared = (Arc<AtomicBool>, Arc<RwLock<serde_json::Value>>);
+    async fn keys(
+        State((up, body)): State<Shared>,
+    ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+        if !up.load(Ordering::SeqCst) {
+            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(Json(body.read().clone()))
+    }
+    async fn one(
+        State((up, body)): State<Shared>,
+        axum::extract::Path(tenant): axum::extract::Path<String>,
+    ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+        if !up.load(Ordering::SeqCst) {
+            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let body = body.read();
+        body["tenants"]
+            .get(&tenant)
+            .cloned()
+            .map(Json)
+            .ok_or(axum::http::StatusCode::NOT_FOUND)
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, _server) = spawn_axum_with_shutdown(
+        listener,
+        Router::new()
+            .route("/v1/encryption-keys", get(keys))
+            .route("/v1/tenants/{tenant}/encryption-keys", get(one))
+            .with_state((up, body)),
+    );
+    wait_for_listen(addr).await.unwrap();
+    (format!("http://{addr}"), stop)
+}
+
+/// Start from a copy naming K1 current, the control plane down; once it is
+/// up it says K2. No new keyring is made under K1 meanwhile, and the first
+/// made after the answer is under K2. `rotate` picks whether the control
+/// plane's current key differs from the copy's, so both a changed and an
+/// unchanged first answer are covered.
+async fn start_from_the_copy_then_answer(rotate: bool) {
+    use felix_storage::encryption::{KeyringError, KeyringSource};
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (k1, k1_id) = sealed(&root, CLUSTER, "t1");
+    let (k2, k2_id) = sealed(&root, CLUSTER, "t1");
+    let (copy, now, now_id) = if rotate {
+        (tenant(&[&k1], &k1), tenant(&[&k2], &k2), k2_id)
+    } else {
+        (tenant(&[&k1], &k1), tenant(&[&k1], &k1), k1_id)
+    };
+    write(dir.path(), &snapshot(vec![("t1", copy)])).unwrap();
+    let up = Arc::new(AtomicBool::new(false));
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![("t1", now)]))));
+    let (base_url, _stop) = serve_once_up(Arc::clone(&up), body).await;
+    let store = store(root);
+    load(&store, &source(base_url.clone(), dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(store.current("t1").unwrap().public_key().id(), k1_id);
+
+    let shards = KeyringSource::new(CLUSTER, Arc::clone(&store) as _);
+    let shard = dir.path().join("shard");
+    let err = shards.open(&shard, "t1").unwrap_err();
+    assert!(
+        matches!(&err, KeyringError::Unanswered(t) if t == "t1"),
+        "{err}"
+    );
+    assert!(!shard.exists(), "no keyring under the copy's key");
+
+    let shutdown = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        Arc::clone(&store),
+        source(base_url, dir.path()),
+        Duration::from_millis(10),
+        shutdown.clone(),
+    ));
+    // Still down: every open is refused.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(
+        shards.open(&shard, "t1"),
+        Err(KeyringError::Unanswered(_))
+    ));
+    assert!(!shard.exists());
+
+    up.store(true, Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let made = loop {
+        match shards.open(&shard, "t1") {
+            Ok(made) => break made.unwrap(),
+            Err(KeyringError::Unanswered(_)) => {
+                assert!(!shard.exists(), "no keyring before the answer");
+                assert!(tokio::time::Instant::now() < deadline, "no answer taken");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("{err}"),
+        }
+    };
+    assert_eq!(made.wrapped_to(), Some(now_id));
+    assert_eq!(
+        felix_storage::encryption::Keyring::load(&shard)
+            .unwrap()
+            .unwrap()
+            .tenant_key(),
+        now_id
+    );
+    shutdown.cancel();
+    follower.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_start_from_the_copy_makes_no_keyring_until_an_answer_names_a_new_current_key() {
+    start_from_the_copy_then_answer(true).await;
+}
+
+#[tokio::test]
+async fn a_start_from_the_copy_makes_no_keyring_until_an_unchanged_answer_applies() {
+    start_from_the_copy_then_answer(false).await;
 }

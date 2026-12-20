@@ -223,7 +223,11 @@ pub(crate) fn key_unavailable(err: &anyhow::Error) -> bool {
         matches!(
             err.downcast_ref::<std::io::Error>()
                 .and_then(refused_keyring),
-            Some(KeyringError::UnknownTenantKey(_) | KeyringError::MissingTenantKey(_))
+            Some(
+                KeyringError::UnknownTenantKey(_)
+                    | KeyringError::Unanswered(_)
+                    | KeyringError::MissingTenantKey(_)
+            )
         ) || err
             .downcast_ref::<felix_storage::StorageError>()
             .is_some_and(felix_storage::StorageError::key_unavailable)

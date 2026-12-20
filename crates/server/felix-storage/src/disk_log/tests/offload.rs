@@ -754,6 +754,33 @@ mod key_versions {
         log.shutdown().await.expect("shutdown");
     }
 
+    /// A census taken between an upload and its manifest entry counts the
+    /// version the entry will name.
+    #[tokio::test]
+    async fn a_census_during_an_upload_counts_its_version() {
+        fn census_counts_the_upload(dir: &Path) {
+            let version = crate::encryption::Keyring::load(dir)
+                .expect("keyring")
+                .expect("keyed")
+                .tenant_key();
+            let source = KeyringSource::new(
+                "cluster-a",
+                Arc::new(OneKey(Arc::new(
+                    HybridPrivateKey::generate().expect("tenant key"),
+                ))) as _,
+            );
+            let census = crate::encryption::Census::take(&[dir.to_path_buf()], &source);
+            assert!(census.complete(), "{:?}", census.incomplete);
+            assert_eq!(census.offloaded.get(&version), Some(&1));
+        }
+        let dir = tempdir().expect("dir");
+        let (log, _key, _config) = sealed_log(dir.path()).await;
+        offloader(&log).faults.on_uploaded(census_counts_the_upload);
+        log.enforce_retention_now().await.expect("pass");
+        assert!(!log.inner.manifest.lock().entries().is_empty());
+        log.shutdown().await.expect("shutdown");
+    }
+
     #[tokio::test]
     async fn a_rewrap_leaves_recorded_entries_and_later_uploads_name_the_new_key() {
         let dir = tempdir().expect("dir");

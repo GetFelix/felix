@@ -159,6 +159,19 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
     encryption.keys.seal_when(|| true);
     assert!(source.encrypts("t1"));
     assert!(!source.encrypts("t2"));
+    // Still no keyring: the copy may name a retired key as current, so one
+    // is made only once the control plane has answered for the tenant.
+    let Err(err) = storage.open_stream("t1", "ns", "s", 0) else {
+        panic!("a keyring made from the copy alone");
+    };
+    assert!(
+        matches!(err, felix_broker::BrokerError::TenantKeyUnavailable(_)),
+        "{err}"
+    );
+    assert_eq!(files_under(storage_dir.path()), 0);
+
+    let copy = tenant_keys::read(dir.path()).unwrap().unwrap();
+    encryption.keys.apply(&copy).unwrap();
     storage.open_stream("t1", "ns", "s", 0).unwrap();
     assert!(
         has_file(storage_dir.path(), felix_storage::encryption::KEYRING_FILE),

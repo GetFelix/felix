@@ -18,6 +18,13 @@
 //!   read of the current key until its keyring is stored, recorded and its
 //!   handle registered. The census reads the registry and the change log
 //!   under that lock taken exclusively.
+//!
+//! It also reads each shard's offload manifest, which names the version the
+//! shard's keyring was wrapped to when each segment was uploaded. An upload
+//! names its version through an [`Upload`] from before it reads the
+//! keyring's version until its entry is recorded, and the census counts the
+//! version of every upload under way, so an entry recorded after the walk
+//! passed its directory is not missed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -30,6 +37,7 @@ use parking_lot::Mutex;
 
 use super::keyring::{KEYRING_FILE, Keyring};
 use super::source::KeyringSource;
+use crate::disk_log::offload::manifest::{self, UploadedUnder};
 
 /// The directory a standalone re-form moves a half-built directory into.
 pub(crate) const DISCARDED_DIR: &str = ".discarded";
@@ -68,6 +76,13 @@ pub struct Census {
     /// Shard directories holding a keyring wrapped to each tenant key
     /// version, current ones included.
     pub keyrings: HashMap<KeyId, usize>,
+    /// Shard directories with offloaded segments uploaded under each tenant
+    /// key version.
+    pub offloaded: HashMap<KeyId, usize>,
+    /// Tenants with a shard whose offloaded segments include one recorded
+    /// before manifests named a version. No version of theirs can be
+    /// cleared until those entries are gone.
+    pub unsure_tenants: BTreeSet<String>,
     /// Why the count cannot be trusted, when it cannot. An incomplete census
     /// must block every retire, since the versions it missed are unknown.
     pub incomplete: Option<Incomplete>,
@@ -86,6 +101,12 @@ pub enum Incomplete {
     Overflowed,
     /// Changes kept coming for every re-read round.
     KeptChanging,
+    /// An offload manifest that does not decode, so the versions it names
+    /// are unknown.
+    UndecodableManifest(PathBuf),
+    /// Offloaded segments name no version and the shard's tenant cannot be
+    /// told from its keyring.
+    UnsureOwner(PathBuf),
 }
 
 impl std::fmt::Display for Incomplete {
@@ -99,6 +120,18 @@ impl std::fmt::Display for Incomplete {
             }
             Incomplete::Overflowed => write!(f, "more keyring changes than the change log keeps"),
             Incomplete::KeptChanging => write!(f, "keyrings kept changing during the walk"),
+            Incomplete::UndecodableManifest(path) => {
+                write!(
+                    f,
+                    "{}: an offload manifest that does not decode",
+                    path.display()
+                )
+            }
+            Incomplete::UnsureOwner(dir) => write!(
+                f,
+                "{}: offloaded segments name no tenant key and the shard's tenant is not known",
+                dir.display()
+            ),
         }
     }
 }
@@ -139,10 +172,10 @@ impl Census {
             let since = CHANGES.lock().since(seen, &roots);
             if since.overflowed {
                 walk.incomplete(Incomplete::Overflowed);
-                break Vec::new();
+                break Default::default();
             }
             if since.dirs.is_empty() && !since.in_flight {
-                break keyrings.registered();
+                break (keyrings.registered(), since.uploading);
             }
             drop(creating);
             if since.dirs.is_empty() {
@@ -150,7 +183,7 @@ impl Census {
                 // is recorded.
                 if waits == IN_FLIGHT_WAITS {
                     walk.incomplete(Incomplete::KeptChanging);
-                    break Vec::new();
+                    break Default::default();
                 }
                 waits += 1;
                 std::thread::sleep(IN_FLIGHT_WAIT);
@@ -158,7 +191,7 @@ impl Census {
             }
             if rounds == MAX_ROUNDS {
                 walk.incomplete(Incomplete::KeptChanging);
-                break Vec::new();
+                break Default::default();
             }
             rounds += 1;
             seen = since.seq;
@@ -166,14 +199,17 @@ impl Census {
                 walk.reread(dir, &roots, entering);
             }
         };
-        walk.census(held, rounds)
+        let (held, uploading) = held;
+        walk.census(held, uploading, rounds, keyrings)
     }
 }
 
-/// What a walk found: each keyring's version, by file.
+/// What a walk found: each keyring's version, by file, and what each offload
+/// manifest names, by file.
 #[derive(Default)]
 struct Walk {
     files: BTreeMap<PathBuf, KeyId>,
+    manifests: BTreeMap<PathBuf, Offloaded>,
     incomplete: Option<Incomplete>,
     /// Directories reached through a symbolic link, by their real path, with
     /// the link they were reached through, so a loop ends.
@@ -200,6 +236,8 @@ impl Walk {
         }
         // Sorted, so a test can place a change between two directories.
         found.sort_by_key(|entry| entry.file_name());
+        let has = |name: &str| found.iter().any(|entry| entry.file_name() == name);
+        let (has_keyring, has_manifest) = (has(KEYRING_FILE), has(manifest::FILE_NAME));
         for entry in found {
             let name = entry.file_name();
             let path = entry.path();
@@ -220,6 +258,36 @@ impl Walk {
             } else {
                 self.link(&path, &name, entering);
             }
+        }
+        if has_manifest {
+            self.manifest(dir, has_keyring);
+        }
+    }
+
+    /// The versions `dir`'s offload manifest names. A version 1 entry of a
+    /// shard with a keyring names none, which makes the shard unsure.
+    fn manifest(&mut self, dir: &Path, has_keyring: bool) {
+        let path = manifest::path_in(dir);
+        match manifest::load_for(dir, has_keyring) {
+            Ok(read) => {
+                let keys = read.tenant_keys();
+                if !keys.versions.is_empty() || keys.unsure {
+                    self.manifests.insert(
+                        path,
+                        Offloaded {
+                            versions: keys.versions,
+                            unsure: keys.unsure,
+                        },
+                    );
+                }
+            }
+            Err(crate::StorageError::Io(err)) if err.kind() == io::ErrorKind::InvalidData => {
+                self.incomplete(Incomplete::UndecodableManifest(path));
+            }
+            Err(err) => self.incomplete(Incomplete::Unreadable {
+                path,
+                error: err.to_string(),
+            }),
         }
     }
 
@@ -268,6 +336,7 @@ impl Walk {
     /// the change log names.
     fn reread(&mut self, dir: &Path, roots: &[PathBuf], entering: &mut dyn FnMut(&Path)) {
         self.files.retain(|file, _| !file.starts_with(dir));
+        self.manifests.retain(|file, _| !file.starts_with(dir));
         // A link under `dir` is followed again: what was read through it was
         // just forgotten.
         self.followed.retain(|_, link| !link.starts_with(dir));
@@ -297,26 +366,82 @@ impl Walk {
     }
 
     /// The counts, with `held` (a new keyring's directory and the version
-    /// its open handle is wrapped to) added. A directory is counted once per
-    /// version.
-    fn census(self, held: Vec<(PathBuf, KeyId)>, rounds: usize) -> Census {
+    /// its open handle is wrapped to) and `uploading` (uploads under way)
+    /// added. A directory is counted once per version. An unsure shard's
+    /// tenant is the one its keyring's version belongs to.
+    fn census(
+        mut self,
+        held: Vec<(PathBuf, KeyId)>,
+        uploading: Vec<(PathBuf, UploadedUnder)>,
+        rounds: usize,
+        keyrings: &KeyringSource,
+    ) -> Census {
         let mut by_version: HashMap<KeyId, BTreeSet<PathBuf>> = HashMap::new();
-        for (file, version) in self.files {
+        let mut keyring_of: HashMap<PathBuf, KeyId> = HashMap::new();
+        for (file, version) in std::mem::take(&mut self.files) {
             let dir = file.parent().map(Path::to_path_buf).unwrap_or(file);
+            // `keyring` and `keyring.reencrypting` name versions of one
+            // tenant, so either names the shard's tenant.
+            keyring_of.entry(dir.clone()).or_insert(version);
             by_version.entry(version).or_default().insert(dir);
         }
         for (dir, version) in held {
+            keyring_of.entry(dir.clone()).or_insert(version);
             by_version.entry(version).or_default().insert(dir);
         }
-        Census {
-            keyrings: by_version
-                .into_iter()
+        let mut offloaded: HashMap<KeyId, BTreeSet<PathBuf>> = HashMap::new();
+        let mut unsure_dirs = BTreeSet::new();
+        for (file, found) in std::mem::take(&mut self.manifests) {
+            let dir = file.parent().map(Path::to_path_buf).unwrap_or(file);
+            for version in found.versions {
+                offloaded.entry(version).or_default().insert(dir.clone());
+            }
+            if found.unsure {
+                unsure_dirs.insert(dir);
+            }
+        }
+        for (dir, under) in uploading {
+            match under {
+                UploadedUnder::Tenant(version) => {
+                    offloaded.entry(version).or_default().insert(dir);
+                }
+                UploadedUnder::Unknown => {
+                    unsure_dirs.insert(dir);
+                }
+                UploadedUnder::NoTenantKey => {}
+            }
+        }
+        let mut unsure_tenants = BTreeSet::new();
+        for dir in unsure_dirs {
+            match keyring_of
+                .get(&dir)
+                .and_then(|version| keyrings.tenant_of(*version))
+            {
+                Some(tenant) => {
+                    unsure_tenants.insert(tenant);
+                }
+                None => self.incomplete(Incomplete::UnsureOwner(dir)),
+            }
+        }
+        let counts = |by: HashMap<KeyId, BTreeSet<PathBuf>>| {
+            by.into_iter()
                 .map(|(version, dirs)| (version, dirs.len()))
-                .collect(),
+                .collect()
+        };
+        Census {
+            keyrings: counts(by_version),
+            offloaded: counts(offloaded),
+            unsure_tenants,
             incomplete: self.incomplete,
             rounds,
         }
     }
+}
+
+/// What one offload manifest names.
+struct Offloaded {
+    versions: std::collections::HashSet<KeyId>,
+    unsure: bool,
 }
 
 /// Every keyring change in this process. Only the broker writes its data
@@ -332,6 +457,9 @@ struct Changes {
     log: VecDeque<(u64, Vec<PathBuf>)>,
     /// Changes started and not yet recorded, by token.
     in_flight: HashMap<u64, Vec<PathBuf>>,
+    /// Uploads under way, by token: the shard directory, and the version
+    /// its entry will name once the upload has read it.
+    uploads: HashMap<u64, (PathBuf, Option<UploadedUnder>)>,
     next_token: u64,
 }
 
@@ -341,6 +469,8 @@ struct Since {
     dirs: BTreeSet<PathBuf>,
     in_flight: bool,
     overflowed: bool,
+    /// Uploads under way whose entry's version is known.
+    uploading: Vec<(PathBuf, UploadedUnder)>,
 }
 
 impl Changes {
@@ -355,8 +485,18 @@ impl Changes {
                 .filter(|(seq, _)| *seq > seen)
                 .flat_map(|(_, dirs)| dirs.iter().filter(|dir| under(dir)).cloned())
                 .collect(),
-            in_flight: self.in_flight.values().flatten().any(under),
+            in_flight: self.in_flight.values().flatten().any(under)
+                || self
+                    .uploads
+                    .values()
+                    .any(|(dir, version)| version.is_none() && under(dir)),
             overflowed: self.seq > seen && seen + 1 < oldest,
+            uploading: self
+                .uploads
+                .values()
+                .filter(|(dir, _)| under(dir))
+                .filter_map(|(dir, version)| Some((dir.clone(), (*version)?)))
+                .collect(),
         }
     }
 }
@@ -385,11 +525,56 @@ impl Drop for Change {
     fn drop(&mut self) {
         let mut changes = CHANGES.lock();
         let dirs = changes.in_flight.remove(&self.token).unwrap_or_default();
-        changes.seq += 1;
-        let seq = changes.seq;
-        changes.log.push_back((seq, dirs));
-        if changes.log.len() > LOG_CAPACITY {
-            changes.log.pop_front();
+        changes.record(dirs);
+    }
+}
+
+impl Changes {
+    fn record(&mut self, dirs: Vec<PathBuf>) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.log.push_back((seq, dirs));
+        if self.log.len() > LOG_CAPACITY {
+            self.log.pop_front();
+        }
+    }
+}
+
+/// An upload of one of a shard's segments, from before it reads the version
+/// its manifest entry will name until the entry is recorded or the upload
+/// ends without one. A census counts that version for the shard meanwhile,
+/// without waiting: an upload can take minutes. Dropping it records the
+/// shard's directory as a change, so a walk that read the manifest before
+/// the entry landed reads it again.
+#[must_use = "an upload is recorded when it is dropped, after its manifest entry"]
+pub(crate) struct Upload {
+    token: u64,
+}
+
+impl Upload {
+    /// An upload for the shard in `dir`, its version not yet read. A census
+    /// waits for [`Self::under`], which follows at once.
+    pub(crate) fn begin(dir: &Path) -> Upload {
+        let mut changes = CHANGES.lock();
+        changes.next_token += 1;
+        let token = changes.next_token;
+        changes.uploads.insert(token, (absolute(dir), None));
+        Upload { token }
+    }
+
+    /// The version the upload's entry will name.
+    pub(crate) fn under(&self, version: UploadedUnder) {
+        if let Some((_, named)) = CHANGES.lock().uploads.get_mut(&self.token) {
+            *named = Some(version);
+        }
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let mut changes = CHANGES.lock();
+        if let Some((dir, _)) = changes.uploads.remove(&self.token) {
+            changes.record(vec![dir]);
         }
     }
 }
