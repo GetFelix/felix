@@ -187,6 +187,9 @@ jobs:
           # Leader-held group claims: past three hours on a runner (at least
           # 186M distinct states, run 47207121536).
           - FelixRaftGroupsLeaderClaims
+          # A broker writes, stops, misses an import and comes back: no
+          # violation in 108M distinct states in 55 minutes, unfinished.
+          - FelixTenantKeyRetireImportReturnCreate
     steps:
       - name: Checkout
         uses: actions/checkout@v7

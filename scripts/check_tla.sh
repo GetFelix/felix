@@ -98,6 +98,7 @@ module_of() {
     FelixAtomicCommit*) echo FelixAtomicCommit ;;
     FelixCrossShardCommit*) echo FelixCrossShardCommit ;;
     FelixHeadTrim*) echo FelixHeadTrim ;;
+    FelixTenantKeyRetire*) echo FelixTenantKeyRetire ;;
     FelixRaftMembership*) echo FelixRaftMembership ;;
     FelixRaftIdentity*) echo FelixRaftIdentity ;;
     FelixRaftFirstForm*) echo FelixRaftFirstForm ;;
@@ -989,6 +990,67 @@ expectations=(
   "FelixRaftReplaceAnswerNoLease violates AtMostOneAdmitting"
   "FelixRaftReplaceClockStops violates AtMostOneAdmitting"
   "FelixRaftReplaceReachMove violates NeverMoves"
+  "FelixTenantKeyRetire pass"
+  "FelixTenantKeyRetireRestore pass"
+  "FelixTenantKeyRetireFleetDead pass"
+  "FelixTenantKeyRetireFleetImport pass"
+  "FelixTenantKeyRetireFleetImportOneDisk pass"
+  "FelixTenantKeyRetireLevels pass"
+  "FelixTenantKeyRetireReachRetire violates NeverRetires"
+  "FelixTenantKeyRetireReachSalvage violates NeverSalvages"
+  "FelixTenantKeyRetireInFlight pass"
+  "FelixTenantKeyRetireFleetCreate pass"
+  "FelixTenantKeyRetireFleetKept pass"
+  "FelixTenantKeyRetireFleetCopy pass"
+  "FelixTenantKeyRetireFleetOffload pass"
+  "FelixTenantKeyRetireFleetImportCreate pass"
+  "FelixTenantKeyRetireFleetRestoreCreate pass"
+  "FelixTenantKeyRetireReachAfterImport violates NeverRetiresAfterImport"
+  "FelixTenantKeyRetireReachAfterDelete violates NeverRetiresAfterDelete"
+  "FelixTenantKeyRetireReachAfterDeclare violates NeverRetiresAfterDeclare"
+  "FelixTenantKeyRetireRestoreImport pass"
+  "FelixTenantKeyRetireUnsureFleet pass"
+  "FelixTenantKeyRetireUnsureFleetRestore pass"
+  "FelixTenantKeyRetireImportReturnKeyed pass"
+  "FelixTenantKeyRetireReachFleetImportCreate violates NeverRetiresAfterImport"
+  "FelixTenantKeyRetireReachFleetRestoreCreate violates NeverRetiresAfterRestore"
+  "FelixTenantKeyRetireReachFleetKept violates NeverRetiresAfterKept"
+  "FelixTenantKeyRetireReachFleetCopy violates NeverRetiresAfterCopy"
+  "FelixTenantKeyRetireReachFleetOffload violates NeverRetiresAfterOffload"
+  "FelixTenantKeyRetireReachRestoreImport violates NeverRetiresAfterRestoreImport"
+  "FelixTenantKeyRetireReachUnsureFleet violates NeverOffRetired"
+  "FelixTenantKeyRetireReachUnsureFleetRestore violates NeverRetiresAfterRestore"
+  "FelixTenantKeyRetireReachImportReturnCreate violates NeverRetiresAfterCreateImport"
+  "FelixTenantKeyRetireReachImportReturnKeyed violates NeverRetiresAfterImport"
+  "FelixTenantKeyRetireDeleteCensus violates RetireSafe"
+  "FelixTenantKeyRetireRecordAfter violates RetireSafe"
+  "FelixTenantKeyRetireDeleteCurrent violates RetireSafe"
+  "FelixTenantKeyRetireCreationLock violates RetireSafe"
+  "FelixTenantKeyRetireRegistry pass"
+  "FelixTenantKeyRetireRegistryCounterAfterLock violates RetireSafe"
+  "FelixTenantKeyRetireSeqCheck violates RetireSafe"
+  "FelixTenantKeyRetireBehind violates RetireSafe"
+  "FelixTenantKeyRetireMergeCopy violates KeysKept"
+  "FelixTenantKeyRetireClearOnRegister violates RetireSafe"
+  "FelixTenantKeyRetireDeleteRefusal violates RetireSafe"
+  "FelixTenantKeyRetireClearOnImport violates RetireSafe"
+  "FelixTenantKeyRetireImportFloor pass"
+  "FelixTenantKeyRetireKeepRecords violates RetireSafe"
+  "FelixTenantKeyRetireDeadAnyNodeId violates RetireSafe"
+  "FelixTenantKeyRetireDeadUnion violates RetireSafe"
+  "FelixTenantKeyRetireLiveKey violates RetireSafe"
+  "FelixTenantKeyRetireCurrentFilter pass"
+  "FelixTenantKeyRetireSalvageAfterRetire violates KeysKept"
+  "FelixTenantKeyRetireChangeCounter violates RetireSafe"
+  "FelixTenantKeyRetireCounterUnderLock pass"
+  "FelixTenantKeyRetireCounterUnderExclusive violates RetireSafe"
+  "FelixTenantKeyRetireRotatedFrom violates RetireSafe"
+  "FelixTenantKeyRetireCountUnsure violates RetireSafe"
+  "FelixTenantKeyRetireCountOffloaded violates RetireSafe"
+  "FelixTenantKeyRetireCurrentFilterFleet pass"
+  "FelixTenantKeyRetireImportFloorFleet pass"
+  "FelixTenantKeyRetireKeyFromAnswer violates RetireSafe"
+  "FelixTenantKeyRetireSalvageKeepsUnsure violates KeysKept"
 )
 
 # The long random walks, for `--simulate`: configurations too big to check
@@ -1061,6 +1123,9 @@ fi
 # (tla-walk.yml). FelixRaftWrittenCommitsReformTerms did not finish in a
 # runner's six hours and is not registered. It passed on a 32-core build box
 # (1,752,892,374 distinct states, depth 45, 6 h 53 min).
+# FelixTenantKeyRetireImportReturnCreate is not registered: it found no
+# violation in 108M distinct states in 55 minutes on a CI runner, unfinished,
+# past a pull request's hour. It runs nightly (tla-walk.yml).
 # FelixRaftLeaseRestoreTransferThreeTermsWrite is not registered: it passes
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
@@ -1364,6 +1429,22 @@ weights=(
   "FelixRaftHorizonIndexOnly 3"
   "FelixRaftPledgeReachFree 2"
   "FelixRaftPledgeJournalWinsTie 2"
+  # Measured in dispatch runs 50578625553 and 50580130850.
+  "FelixTenantKeyRetire 7"
+  "FelixTenantKeyRetireFleetDead 8"
+  "FelixTenantKeyRetireFleetImport 18"
+  "FelixTenantKeyRetireFleetImportCreate 30"
+  "FelixTenantKeyRetireImportFloorFleet 7"
+  "FelixTenantKeyRetireImportReturnKeyed 30"
+  "FelixTenantKeyRetireUnsureFleetRestore 12"
+  "FelixTenantKeyRetireFleetRestoreCreate 15"
+  "FelixTenantKeyRetireFleetKept 12"
+  "FelixTenantKeyRetireCurrentFilterFleet 12"
+  "FelixTenantKeyRetireFleetCopy 9"
+  "FelixTenantKeyRetireFleetCreate 3"
+  "FelixTenantKeyRetireFleetOffload 2"
+  "FelixTenantKeyRetireRestore 2"
+  "FelixTenantKeyRetireCurrentFilter 1"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished

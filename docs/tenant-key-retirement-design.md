@@ -129,11 +129,17 @@ fenced:
   the older version after the walk passed it. So every keyring write in
   `felix-storage` that can change which version a file is wrapped to (a
   new keyring, a rewrap, a copy of a keyring file, a carried keyring) and
-  every rename of a directory that holds one records the directory in a
-  small change log and raises a counter, after the operation completes. A
-  data key rotation keeps the wrap and records nothing. A walk that saw the
+  every rename of a directory that holds one names its directories as a
+  change in flight before the operation starts, and records them in a
+  small change log, raising a counter, once it ends, landed or not. A
+  data key rotation keeps the wrap and records nothing. The census's last
+  look, under the exclusive creation lock, finds the log quiet and nothing
+  in flight under its roots before it counts. A change in flight makes it
+  wait (up to 2 s, then the census is incomplete); a walk that saw the
   counter move re-reads only the directories in the log since it started,
-  so a busy node does not make it start over. Re-reads are bounded: if the
+  so a busy node does not make it start over. Recording only after the
+  operation is not enough: the walk can list `.kept/` before a rename into
+  it and the shard directory after, and finish before the record lands. Re-reads are bounded: if the
   log overflowed, or the walk has re-read three rounds and changes keep
   coming, the census is reported incomplete and tried again at the next
   interval. Only the broker writes
@@ -152,7 +158,12 @@ fenced:
   which is what the marker decision needs, and `open_new` reads the live
   current key itself, under a shared creation lock. If the pin says the
   tenant encrypts and the live status no longer gives a key (unknown, or
-  plaintext), the open is refused; it never writes in the clear. While it
+  plaintext), the open is refused; it never writes in the clear. The live
+  key has to come from an answer this process applied. The `tenant_keys`
+  copy a start loads may come from a restored backup and still name as
+  current a version retired since, so until an answer for the tenant
+  applies, `open_new` refuses to make its keyrings and the rewrap pass
+  leaves them alone. Existing keyrings still open from the copy. While it
   still holds the creation lock, `open_new` records the new handle in a
   registry: the directory and a weak reference to the handle, whose
   `wrapped_to` can be read without the directory's slot lock. The census
@@ -519,8 +530,9 @@ operator page says to take new broker backups after a retire.
 
 **A new node registers during a retire.** The check runs in apply against
 one state. A registration applied before the retire has no census and
-blocks it. One applied after it comes from a broker that read the keys
-after the retire, so it never makes a keyring under the retired version.
+blocks it. One applied after it comes from a broker that makes keyrings only
+with keys from answers it got after the retire, so it never makes one
+under the retired version.
 If that broker's disk came from somewhere else and holds one anyway, the
 rule for a broker that still holds a retired version applies.
 
@@ -542,8 +554,7 @@ taken has no record afterwards. If it is down at the import, nothing would
 make it report, and its disk would drop out of the check. So at level 66 an
 import keeps every node record the store holds that the backup lacks, with
 its census cleared, and such a node blocks as `never_reported` until it
-registers and reports, is declared dead, or is deleted (which the delete
-rule above refuses while it would block). An import also replaces the
+registers and reports, or is declared dead (a delete needs that first). An import also replaces the
 set of declared-dead directories with the backup's today
 (`store/memory/export.rs`); at level 66 it keeps the union of both, and the
 refusal matches on storage id alone, so declarations made before level 66
@@ -639,7 +650,8 @@ it); refresh a node's view; rewrap one keyring; move a keyring into
 `.kept/` and copy one back; a same-node frame copy, file by file; a census
 as separate steps (read the sequence, walk, take the exclusive lock, read
 the registry and the counter);
-report; a key that fails to open on one node; restart, optionally
+report; a key that fails to open on one node, and a start before any
+answer; restart, optionally
 restoring the disk and its key copy from an earlier state, with or
 without rotating its storage id; delete a node
 record; declare a node dead; import an older control-plane state; retire.
@@ -652,8 +664,33 @@ registration, no delete refusal, no census clear on import, no import
 report floor, node records dropped by an import, a dead storage id allowed
 under another node id, the dead set replaced by an import, a pinned current key, a current-version filter in
 the report, a salvage drop on a census from before the retire, no change
-counter, the counter raised after the creation lock is let go, and a
-registration that does not send the storage id it rotated from. TLC runs on the GCP box or in Actions, not on a laptop.
+counter, the counter raised after the creation lock is let go, a
+registration that does not send the storage id it rotated from, an
+offloaded entry naming no version or any version left uncounted, and a
+keyring made from the key copy before any answer. TLC runs on the GCP box or in Actions, not on a laptop.
+
+The model is [`docs/formal/FelixTenantKeyRetire.tla`](formal/FelixTenantKeyRetire.tla),
+and [its section of the formal README](formal/README.md#retiring-a-tenant-key-version)
+lists each configuration and what it found. It found four holes in
+earlier versions of these rules, all fixed above: a change recorded only
+after it ended (`FelixTenantKeyRetireRecordAfter`), now named in flight
+before it starts; a delete refusal that looked only at versions that are
+not current (`FelixTenantKeyRetireDeleteCurrent`); one that looked at every
+version (`FelixTenantKeyRetireDeleteCensus`), unsafe because a census is a
+snapshot, so a delete now needs a declare-dead; and a broker making a
+keyring from its key copy before any answer, under a version retired while
+it was down (`FelixTenantKeyRetireKeyFromAnswer`).
+
+Taking out one of four fences alone loses nothing in the model, because
+another one covers it. The handle registry and recording the change under
+the creation lock cover each other. The counter going above both the
+store's and the backup's makes the import's report floor redundant. For a
+retire, the `keys_seq` check makes a report that leaves out the broker's
+current version harmless: a report that clears a version comes from a
+broker that applied the rotation away from it, so its current version is
+never the one retired. The census counts the current version anyway, so
+the count operators see is whole and nothing else that reads the report
+has to know about a filter.
 
 ## Plan
 
@@ -668,7 +705,8 @@ metadata level. Step 7 is the only one that can lose data.
    refused; with no durable storage it is not. This one must ship in 0.9.
 2. **The census in storage.** `felix_storage::encryption::census`: the
    walk, the change log and counter on keyring writes that can change a
-   wrap and on renames, the partial re-read and its bound, pinned sources
+   wrap and on renames, each change named in flight before it starts and
+   waited for by the census's last look, the partial re-read and its bound, pinned sources
    that keep only whether a tenant encrypts, the creation lock and handle
    registry in `KeyringSource` with the lock order above, a live read of
    the current key in `open_new` that refuses when the pin and the live
@@ -678,14 +716,16 @@ metadata level. Step 7 is the only one that can lose data.
    gauges. Tests: a closed shard, a kept copy and a building copy are
    counted; `.deleted/` is not; a keyring that does not decode makes the
    census incomplete; a rename or a keyring store during the walk makes it
-   re-read that directory; a data key rotation during the walk does not; a
+   re-read that directory; a census whose last look finds a rename in flight
+   waits for it; a data key rotation during the walk does not; a
    keyring made during the walk by a source pinned before a rotation is
    counted and is wrapped to the version current at its store; a census
    running while opens run does not deadlock (a test that holds a slot
    lock through a census); a keyring made with a stale key whose handle is
    dropped before the census locks is counted; a frame copy whose source
    is rewrapped mid-copy is counted; `.discarded/` is not walked; a tenant whose new key does not open is listed in `behind`
-   and leaves the others' `keys_seq` moving.
+   and leaves the others' `keys_seq` moving; a broker started from its key
+   copy makes no keyring for a tenant until an answer for it applies.
 3. **Rewrap at rest.** Closed shards and kept copies, under the slot lock,
    paced, with a same-node copy holding its source's slot lock throughout
    and the start path taking it around `carry_keyring` only. Tests: after a
@@ -708,11 +748,13 @@ metadata level. Step 7 is the only one that can lose data.
    of node records the backup lacks and the union of declared-dead
    directories, a dead storage id refused under any node id and as the
    id a registration rotated from,
-   declare-dead for a node with no storage id, the node delete refusal,
+   declare-dead for a node with no storage id, the node delete refused
+   unless the node is declared dead,
    the read-only retirement check, and the broker sending its census.
    Tests: a report from an earlier incarnation, another storage id or a
    future `keys_seq` is refused; a registration clears the census; a
-   registration that rotated from a dead storage id is refused; an
+   registration that rotated from a dead storage id is refused; a delete
+   of a node not declared dead is refused, even with an empty census; an
    import keeps a node record and a dead declaration the backup lacks; the
    retirement check names each reason.
 7. **Retire at level 67.** It depends on #3978, the broker's per-version
