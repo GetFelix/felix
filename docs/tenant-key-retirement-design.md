@@ -180,9 +180,12 @@ segments under it. Each offload manifest entry
 (`disk_log/offload/manifest.rs`) records the tenant key version the shard's
 keyring was wrapped to when that segment was uploaded, which needs a new
 manifest version. A shard counts toward every version its entries name. An
-entry written before the field existed names no version; such a shard makes
-the census report its tenant as unsure, which blocks every retire for that
-tenant until retention removes those entries. Until keyring copies are
+entry written before the field existed names no version when the shard has
+a keyring; such a shard makes the census report its tenant as unsure, which
+blocks every retire for that tenant until those entries are removed. Today
+only a truncation or a reset removes an entry; retention does not
+([#3983](https://github.com/GetFelix/felix/issues/3983)), so a version stays
+pinned until one of those runs. Blocking is the safe failure here. Until keyring copies are
 uploaded, this is stronger than strictly needed: the objects only open
 through the local keyring, which is rewrapped. It is kept so that the rule
 does not change on the day the copies ship.
@@ -302,8 +305,10 @@ default) and skips a keyring whose rewrap failed until the next pass. A
 failure is counted in `felix_tenant_keys_rewrap_at_rest_failed_total` and
 logged with the directory.
 
-Offloaded segments are not rewritten by any of this. Retention removing
-them clears the way. `felix-broker reencrypt` refuses a shard with
+Offloaded segments are not rewritten by any of this. Today only a
+truncation or a reset removes their manifest entries; retention does not
+([#3983](https://github.com/GetFelix/felix/issues/3983)), so a version they
+name stays pinned, which blocks a retire and loses nothing. `felix-broker reencrypt` refuses a shard with
 offloaded segments today, and teaching it to rewrite the objects is a later
 change.
 
@@ -557,7 +562,9 @@ those brokers reconfigured first.
    last census and whether the control plane took it.
 3. Check: `GET /v1/tenants/{t}/encryption-keys/{kid}/retirement`. Each
    blocking node has a reason. A down node comes back or is declared dead.
-   Offloaded segments wait for retention.
+   Offloaded segments keep a version pinned until their manifest entries
+   are removed, which retention does not do yet
+   ([#3983](https://github.com/GetFelix/felix/issues/3983)).
 4. Retire: `DELETE /v1/tenants/{t}/encryption-keys/{kid}`.
 5. Take new backups of broker data directories. A backup from before the
    retire can only be read with the copy of the tenant keys inside it.
@@ -657,8 +664,10 @@ metadata level. Step 7 is the only one that can lose data.
 4. **Offloaded segments by version.** The manifest version with the tenant
    key per entry, and the census's `offloaded` count and unsure tenants.
    Tests: an upload records the keyring's version, a rewrap does not
-   change it, retention removing the last entry clears it, and an old
-   manifest reads as unsure.
+   change it, removing the last entry (a truncation or a reset, since retention does
+   not remove entries yet, #3983) clears it, and an old manifest reads as
+   unsure for a shard with a keyring. A manifest that names no tenant key
+   is still written as version 1, so a 0.8 broker can open it.
 5. **The TLA+ model** and its configurations, with a pointer from this
    page. Its findings change steps 6 and 7 before either is written.
 6. **Reports at level 66.** The key counter and `superseded_seq`, the

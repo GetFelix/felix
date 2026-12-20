@@ -94,7 +94,7 @@ fn an_absent_manifest_loads_empty_and_a_damaged_one_fails() {
 }
 
 #[test]
-fn a_version_1_manifest_loads_and_names_no_key() {
+fn a_version_1_manifest_loads_and_reads_as_unsure() {
     let entries = [entry(0, 0, 4), entry(1, 5, 9)];
     let decoded = Manifest::decode(&manifest(&entries).encode_v1()).expect("v1 decodes");
     assert_eq!(decoded.entries().len(), 2);
@@ -108,8 +108,41 @@ fn a_version_1_manifest_loads_and_names_no_key() {
     assert!(keys.unsure, "an entry with no recorded key makes it unsure");
     assert!(keys.versions.is_empty());
     // Written back, the entries stay unknown instead of turning into "no key".
-    let again = Manifest::decode(&decoded.encode()).expect("v2 decodes");
+    let again = Manifest::decode(&decoded.encode()).expect("decodes");
     assert_eq!(again, decoded);
+}
+
+#[test]
+fn a_version_1_entry_of_a_shard_without_a_keyring_names_no_tenant_key() {
+    let bytes = manifest(&[entry(0, 0, 4)]).encode_v1();
+    let decoded = Manifest::decode_as(&bytes, UploadedUnder::NoTenantKey).expect("decodes");
+    assert!(!decoded.tenant_keys().unsure);
+    assert!(decoded.tenant_keys().versions.is_empty());
+}
+
+fn version_of(bytes: &[u8]) -> u16 {
+    u16::from_be_bytes(bytes[4..6].try_into().unwrap())
+}
+
+#[test]
+fn a_manifest_with_no_tenant_key_is_written_as_version_1() {
+    let mut a = entry(0, 0, 4);
+    let mut b = entry(1, 5, 9);
+    a.uploaded_under = UploadedUnder::NoTenantKey;
+    b.uploaded_under = UploadedUnder::Unknown;
+    let plain = manifest(&[a, b]);
+    let bytes = plain.encode();
+    assert_eq!(version_of(&bytes), 1);
+    assert_eq!(bytes, plain.encode_v1(), "byte for byte what 0.8 writes");
+    assert!(Manifest::decode(&bytes).is_some());
+}
+
+#[test]
+fn a_manifest_naming_a_tenant_key_is_written_as_version_2() {
+    let keyed = manifest(&[entry(0, 0, 4)]);
+    let bytes = keyed.encode();
+    assert_eq!(version_of(&bytes), 2);
+    assert_eq!(Manifest::decode(&bytes).expect("decodes"), keyed);
 }
 
 #[test]

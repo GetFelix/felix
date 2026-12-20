@@ -2475,18 +2475,26 @@ segment with a verified copy in the object store, ordered by base offset.
         48   4  checksum        u32  crc32 over the object's bytes
         52   2  key length      u16
         54   n  key             UTF-8 object key
+      54+n   1  tenant key tag  u8   version 2 only: 0 no tenant key, 1 a tenant key, 2 not known
+      55+n  16  tenant key id   bytes, present only when the tag is 1
  end-4   4  crc          u32  crc32 over every byte before it
 ```
 
-The current version is 2. The tenant key tag and id record which tenant key
-the shard's keyring was wrapped to when the segment was uploaded. A rewrap
-later does not change them. They are what the tenant key census counts for
-offloaded segments, so a version is not retired while an entry names it.
-Version 1, which has no tag, still loads, and each of its entries reads as
-"not known": the census then reports the shard's tenant as unsure until
-retention or a truncation removes those entries. The next write of the file
-produces version 2 and keeps those entries at tag 2. A broker that predates
-version 2 refuses the file at open, since an unknown version does not decode.
+The version is 1 or 2. A file is written as version 2 only while some entry
+names a tenant key, which needs encrypted storage; otherwise it is written
+as version 1 byte for byte, so a broker that predates version 2 still opens
+it. A broker that predates version 2 refuses a version 2 file at open.
+
+In version 2 the tag and key id record which tenant key the shard's keyring
+was wrapped to when the segment was uploaded. A rewrap later does not change
+them. They are what the tenant key census counts for offloaded segments, so
+a version is not retired while an entry names it. A version 1 entry has no
+tag. It reads as "no tenant key" when the shard has no keyring and as "not
+known" when it has one, and a shard with a not-known entry makes the census
+report its tenant as unsure. Today only a truncation or a reset removes an
+entry. Retention does not
+([#3983](https://github.com/GetFelix/felix/issues/3983)), so the version
+stays pinned, which blocks a retire and loses nothing.
 
 A key is `<node id>/<shard directory name>/<base offset>-<segment id>.segment`,
 with both numbers zero-padded to 20 digits. The node id keeps replicas of one

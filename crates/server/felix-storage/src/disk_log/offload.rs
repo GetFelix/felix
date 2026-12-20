@@ -498,9 +498,11 @@ impl LogInner {
             // Read before the upload: a rewrap racing it can only make this
             // name an older key, which blocks a retire longer, never shorter.
             let uploaded_under = match self.config.keys.as_ref() {
+                // Keys that do not rotate have no tenant key to name, but the
+                // shard does encrypt, so say it is not known.
                 Some(keys) => keys
                     .wrapped_to()
-                    .map_or(UploadedUnder::NoTenantKey, UploadedUnder::Tenant),
+                    .map_or(UploadedUnder::Unknown, UploadedUnder::Tenant),
                 None => UploadedUnder::NoTenantKey,
             };
             let entry = offloader

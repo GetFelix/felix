@@ -33,6 +33,8 @@ const HEADER_LEN: usize = 12;
 /// and, for tag 1, the key id(16).
 const ENTRY_FIXED_LEN: usize = 6 * 8 + 4 + 2;
 const CRC_LEN: usize = 4;
+/// The tag(1) and key id(16) closing a version 2 entry, at most.
+const TENANT_KEY_FIELD_LEN: usize = 17;
 const TAG_UNKNOWN: u8 = 2;
 const TAG_NO_TENANT_KEY: u8 = 0;
 const TAG_TENANT_KEY: u8 = 1;
@@ -177,13 +179,23 @@ impl Manifest {
         had
     }
 
+    /// Version 2 only once an entry names a tenant key, which needs encrypted
+    /// storage. Until then the bytes are version 1, so a broker that predates
+    /// version 2 can still open a shard whose offload never met a key.
     pub(crate) fn encode(&self) -> Vec<u8> {
+        let keyed = self
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.uploaded_under, UploadedUnder::Tenant(_)));
+        if !keyed {
+            return self.encode_v1();
+        }
         let mut out = Vec::with_capacity(
             HEADER_LEN
                 + self
                     .entries
                     .iter()
-                    .map(|entry| ENTRY_FIXED_LEN + entry.key.len() + 17)
+                    .map(|entry| ENTRY_FIXED_LEN + entry.key.len() + TENANT_KEY_FIELD_LEN)
                     .sum::<usize>()
                 + CRC_LEN,
         );
@@ -222,8 +234,7 @@ impl Manifest {
         out
     }
 
-    /// The bytes an older broker wrote: version 1, no tenant key per entry.
-    #[cfg(test)]
+    /// Version 1, which has no tenant key per entry.
     pub(crate) fn encode_v1(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC.to_be_bytes());
@@ -250,7 +261,13 @@ impl Manifest {
         out
     }
 
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_as(bytes, UploadedUnder::Unknown)
+    }
+
+    /// Decode, reading a version 1 entry's tenant key as `v1_entries`.
+    pub(crate) fn decode_as(bytes: &[u8], v1_entries: UploadedUnder) -> Option<Self> {
         if bytes.len() < HEADER_LEN + CRC_LEN {
             return None;
         }
@@ -280,7 +297,7 @@ impl Manifest {
             let key_len = reader.u16()? as usize;
             let key = String::from_utf8(reader.take(key_len)?.to_vec()).ok()?;
             let uploaded_under = if version == VERSION_WITHOUT_KEYS {
-                UploadedUnder::Unknown
+                v1_entries
             } else {
                 match reader.take(1)?[0] {
                     TAG_UNKNOWN => UploadedUnder::Unknown,
@@ -341,9 +358,27 @@ impl<'a> Reader<'a> {
 
 /// Read a shard's manifest. Absent reads as empty: nothing was offloaded.
 pub(crate) fn load(dir: &Path) -> Result<Manifest> {
+    load_as(dir, UploadedUnder::Unknown)
+}
+
+/// [`load`] for a shard that does or does not have a keyring.
+pub(crate) fn load_for(dir: &Path, has_keyring: bool) -> Result<Manifest> {
+    load_as(
+        dir,
+        if has_keyring {
+            UploadedUnder::Unknown
+        } else {
+            UploadedUnder::NoTenantKey
+        },
+    )
+}
+
+/// [`load`], reading version 1 entries as `v1_entries`. A shard with no
+/// keyring never sealed under a tenant key, so its old entries name none.
+pub(crate) fn load_as(dir: &Path, v1_entries: UploadedUnder) -> Result<Manifest> {
     let path = path_in(dir);
     match crate::fs::read(&path) {
-        Ok(bytes) => Manifest::decode(&bytes).ok_or_else(|| {
+        Ok(bytes) => Manifest::decode_as(&bytes, v1_entries).ok_or_else(|| {
             StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
