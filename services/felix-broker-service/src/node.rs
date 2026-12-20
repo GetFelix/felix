@@ -243,9 +243,6 @@ where
     // be the cluster's.
     let cluster_engine = config.membership.is_some().then_some(shard_engine);
     let durable_root = durable_config.as_ref().map(|durable| durable.root.clone());
-    let offloads = durable_config
-        .as_ref()
-        .is_some_and(|durable| durable.offload_dir.is_some());
     let durable_storage_configured = durable_root.is_some();
     let gate_readiness_on_sync = durable_storage_configured && config.controlplane_url.is_some();
     let readiness = if gate_readiness_on_sync {
@@ -848,7 +845,6 @@ where
         &credential,
         &root_sequence,
         storage_id,
-        offloads,
         &sync_shutdown,
     )?;
     let membership = membership::spawn(
@@ -1013,7 +1009,6 @@ fn report_tenant_key_censuses(
     credential: &Option<crate::cluster::credential::NodeCredential>,
     registration: &crate::cluster::membership::RootSequenceSlot,
     storage_id: felix_storage::StorageId,
-    offloads: bool,
     shutdown: &CancellationToken,
 ) -> Result<()> {
     use crate::cluster::tenant_keys::census_report;
@@ -1030,7 +1025,6 @@ fn report_tenant_key_censuses(
         node_id: membership.node_id.clone(),
         registration: Box::new(move || registration.registration()),
         storage_id: Some(storage_id.to_hex()),
-        offloads,
     };
     tokio::spawn(census_report::report_censuses(
         Arc::clone(keys),

@@ -33,10 +33,6 @@ pub(crate) struct Reporter {
     pub(crate) registration: Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
     /// The storage id this process registered under.
     pub(crate) storage_id: Option<String>,
-    /// Whether this broker offloads segments. The census does not count
-    /// offloaded segments by version yet, so such a census is sent as
-    /// incomplete: what it cannot see must block a retire.
-    pub(crate) offloads: bool,
 }
 
 /// The body of a census report.
@@ -75,17 +71,17 @@ pub(crate) fn body(
         registered_at_millis,
         storage_id: reporter.storage_id.clone(),
         keys_seq: report.keys_seq?,
-        complete: report.complete && !reporter.offloads,
+        complete: report.complete,
         older: report
             .older
             .iter()
             .map(|older| Version {
                 kid: older.kid.clone(),
                 keyrings: older.keyrings,
-                offloaded: 0,
+                offloaded: older.offloaded,
             })
             .collect(),
-        unsure_tenants: Vec::new(),
+        unsure_tenants: report.unsure_tenants.clone(),
         behind: report.behind.clone(),
     })
 }

@@ -126,7 +126,9 @@ pub(crate) fn offline_keys(config: &BrokerConfig, root: &Path) -> Result<Option<
         let one = tenant_keys::Snapshot {
             tenants: [(tenant.clone(), keys)].into(),
         };
-        match store.apply(&one) {
+        // The copy may come from a restored backup and name a retired
+        // version as current, so nothing is moved to it.
+        match store.apply_copy(&one) {
             Ok(()) => opened.push(tenant),
             Err(errors) => {
                 for err in &errors {

@@ -87,6 +87,11 @@ impl KeyringSource {
         let Some(tenant) = self.tenants.tenant_of(version) else {
             return Standing::Stuck;
         };
+        // No answer yet in this process: the current key may come from a
+        // restored copy and be retired since.
+        if !self.tenants.answered(&tenant) {
+            return Standing::Stuck;
+        }
         // Unknown or plaintext now: never rewritten, least of all in the
         // clear.
         let Some(current) = self.tenants.current(&tenant) else {

@@ -100,6 +100,20 @@ pub trait TenantKeys: Send + Sync {
     fn may_rewrap(&self) -> bool {
         true
     }
+
+    /// Whether this process has applied an answer of the control plane for
+    /// `tenant`. No keyring of the tenant is made or rewrapped until then:
+    /// keys loaded from a copy at start may come from a restored backup and
+    /// name as current a version retired since. Keyrings already on disk
+    /// open either way. The default is true, for keys that have no copy.
+    fn answered(&self, _tenant: &str) -> bool {
+        true
+    }
+
+    /// A new keyring of `tenant` was refused because [`Self::answered`] is
+    /// false, so the implementation can ask for an answer. The default does
+    /// nothing.
+    fn unanswered(&self, _tenant: &str) {}
 }
 
 /// A shard's keyring open that was refused, with the shard's directory. It
@@ -235,6 +249,11 @@ impl KeyringSource {
         out
     }
 
+    /// The tenant whose key has id `version`, when this node holds it.
+    pub(crate) fn tenant_of(&self, version: KeyId) -> Option<String> {
+        self.tenants.tenant_of(version)
+    }
+
     /// Note a new keyring's open handle, under the creation lock.
     fn register(&self, dir: &Path, keys: &SegmentKeys) {
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -301,7 +320,7 @@ impl KeyringSource {
         let Some(tenant) = keys.tenant() else {
             return Ok(false);
         };
-        if !self.tenants.may_rewrap() {
+        if !self.tenants.may_rewrap() || !self.tenants.answered(tenant) {
             return Ok(false);
         }
         let Some(current) = self.tenants.current(tenant) else {
@@ -364,6 +383,9 @@ impl KeyringSource {
     /// - Without one, and a tenant whose status is unknown, the open is
     ///   refused with [`KeyringError::UnknownTenantKey`] and nothing is
     ///   written.
+    /// - Without one, for a tenant [`TenantKeys::answered`] is false for, the
+    ///   open is refused with [`KeyringError::Unanswered`] and nothing is
+    ///   written.
     pub fn open(&self, dir: &Path, tenant: &str) -> Result<Option<SegmentKeys>, KeyringError> {
         self.open_with(dir, tenant, || self.encrypting(tenant))
     }
@@ -421,6 +443,12 @@ impl KeyringSource {
             Encrypting::Unknown => {
                 return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
             }
+        }
+        // Answers only ever arrive, so a check before the lock holds at the
+        // key read under it.
+        if !self.tenants.answered(tenant) {
+            self.tenants.unanswered(tenant);
+            return Err(KeyringError::Unanswered(tenant.to_string()));
         }
         // From the read of the current key until the handle is registered:
         // a census then finds the keyring on disk, in the change log or in

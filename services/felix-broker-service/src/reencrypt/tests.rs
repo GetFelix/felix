@@ -50,6 +50,10 @@ async fn data_dir(dir: &Path) -> (BrokerConfig, PathBuf, Vec<String>) {
         .unwrap()
         .unwrap()
         .store;
+    // As a running broker would, with the control plane's answer.
+    store
+        .apply(&tenant_keys::read(dir).unwrap().unwrap())
+        .unwrap();
     let source = KeyringSource::new("group-a", store as _).with_rotation(
         felix_storage::encryption::RotationPolicy {
             max_age: std::time::Duration::from_secs(1 << 40),
@@ -367,4 +371,52 @@ async fn a_key_that_no_longer_opens_does_not_stop_the_other_tenants() {
     // Asked for by name, it cannot be done.
     let err = reencrypt(&config, dir.path(), &["gone".to_string()]).unwrap_err();
     assert!(format!("{err:#}").contains("does not open"), "{err:#}");
+}
+
+/// A copy restored from a backup names V2 current while the shard's keyring
+/// is on V1. The copy is no answer, so the tool moves the data key only and
+/// leaves the keyring on V1, where it still opens.
+#[tokio::test]
+async fn a_restored_copy_does_not_move_a_keyring_to_its_current_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, shard_dir, _) = data_dir(dir.path()).await;
+    let v1 = Keyring::load(&shard_dir).unwrap().unwrap().tenant_key();
+    let root = LocalCustody::load(&dir.path().join("root.key")).unwrap();
+    let private = felix_keys::HybridPrivateKey::generate().unwrap();
+    let v2 = felix_keys::SealedTenantKey::seal(
+        &private,
+        &root,
+        &felix_keys::SealedTenantKey::context("group-a", "t1"),
+    )
+    .unwrap();
+    let mut copy = tenant_keys::read(dir.path()).unwrap().unwrap();
+    let t1 = copy.tenants.get_mut("t1").unwrap();
+    t1.current = v2.id().to_string();
+    t1.keys.push(tenant_keys::Sealed {
+        kid: v2.id().to_string(),
+        sealed: base64::engine::general_purpose::STANDARD.encode(v2.encode()),
+    });
+    tenant_keys::write(dir.path(), &copy).unwrap();
+
+    // The copy is no answer. The hold on rewraps until a copy is written
+    // also keeps V1 today, so check the fence itself.
+    let offline = crate::node::encryption::offline_keys(&config, dir.path())
+        .unwrap()
+        .unwrap()
+        .store;
+    assert!(!offline.answered("t1"));
+
+    let ran = reencrypt(&config, dir.path(), &[]).unwrap();
+    assert_eq!(ran.done, 1, "{ran:?}");
+    let keyring = Keyring::load(&shard_dir).unwrap().unwrap();
+    assert_eq!(keyring.tenant_key(), v1, "the keyring stays on V1");
+    assert_eq!(keyring.key_ids().count(), 1);
+    let store = crate::node::encryption::offline_keys(&config, dir.path())
+        .unwrap()
+        .unwrap()
+        .store;
+    KeyringSource::new("group-a", store as _)
+        .open(&shard_dir, "t1")
+        .unwrap()
+        .expect("opens under V1");
 }

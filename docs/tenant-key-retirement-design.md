@@ -1,9 +1,10 @@
 # Retiring old tenant encryption keys: design
 
-Status: proposed for 0.9.0 (#3953). The reports of step 6 are
-implemented; nothing is retired yet (step 7). The census does not count
-offloaded segments by version yet, so a broker that offloads reports its
-census incomplete. It extends "Rotation and re-encryption"
+Status: in progress for 0.9.0 (#3953). Steps 1 to 4 and the reports of
+step 6 are implemented: the census counts keyrings and offloaded segments by
+version, keyrings are made and rewrapped only under keys from a
+control-plane answer of the running process, and brokers send their census.
+Nothing is retired yet (step 7). It extends "Rotation and re-encryption"
 in [`encryption-at-rest-design.md`](encryption-at-rest-design.md), which
 explains the keys involved.
 
@@ -203,6 +204,17 @@ pinned until one of those runs. Blocking is the safe failure here. Until keyring
 uploaded, this is stronger than strictly needed: the objects only open
 through the local keyring, which is rewrapped. It is kept so that the rule
 does not change on the day the copies ship.
+
+The census reads each manifest from disk, so open and closed shards and
+kept copies count alike. An entry is recorded long after its upload read
+the keyring's version, so a census could pass the directory between a
+rewrap and the record and miss the older version. An upload therefore names
+itself to the census (`census::Upload`) before it reads the version and
+until its entry lands; the census counts the version of every upload under
+way without waiting for it, and the upload's end is recorded in the change
+log so a walk that read the manifest early reads it again. An unsure shard's
+tenant is the one its keyring's version belongs to; a shard whose tenant
+cannot be told that way makes the census incomplete.
 
 ### What a broker reports
 

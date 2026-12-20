@@ -68,6 +68,10 @@ impl TenantKeys for Held {
     fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
         self.all.lock().get(&id).cloned()
     }
+
+    fn tenant_of(&self, id: KeyId) -> Option<String> {
+        self.all.lock().contains_key(&id).then(|| "t".to_owned())
+    }
 }
 
 fn source(held: &Arc<Held>) -> KeyringSource {
@@ -309,7 +313,7 @@ fn a_census_waits_for_a_keyring_being_made() {
     let (done_tx, done_rx) = mpsc::channel();
     {
         let (source, root) = (Arc::clone(&source), root.clone());
-        std::thread::spawn(move || done_tx.send(Census::take(&[root], &source)));
+        std::thread::spawn(move || done_tx.send(Box::new(Census::take(&[root], &source))));
     }
     assert!(
         done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -340,7 +344,7 @@ fn a_census_does_not_wait_on_a_held_slot() {
     let (done_tx, done_rx) = mpsc::channel();
     {
         let (source, root) = (Arc::clone(&source), root.clone());
-        std::thread::spawn(move || done_tx.send(Census::take(&[root], &source)));
+        std::thread::spawn(move || done_tx.send(Box::new(Census::take(&[root], &source))));
     }
     let census = done_rx
         .recv_timeout(Duration::from_secs(10))
@@ -488,4 +492,194 @@ fn a_reread_follows_a_link_below_the_changed_directory_again() {
     assert!(census.complete(), "{:?}", census.incomplete);
     assert_eq!(census.rounds, 1);
     assert_eq!(count(&census, old), 2);
+}
+
+/// An offload manifest in `dir` with one entry uploaded under `under`. With
+/// no entry naming a version it is written as version 1, as an older broker
+/// wrote it.
+fn manifest_in(dir: &Path, under: UploadedUnder) {
+    use crate::disk_log::offload::manifest::{Manifest, ManifestEntry};
+    std::fs::create_dir_all(dir).expect("dir");
+    let mut manifest = Manifest::default();
+    manifest
+        .insert(ManifestEntry {
+            segment_id: 0,
+            base_offset: 0,
+            last_offset: 9,
+            size_bytes: 100,
+            checksum: 0,
+            oldest_timestamp_micros: 0,
+            newest_timestamp_micros: 0,
+            key: "node/orders/0".into(),
+            uploaded_under: under,
+        })
+        .expect("entry");
+    manifest::store(dir, &manifest).expect("manifest");
+}
+
+fn offloaded(census: &Census, version: KeyId) -> usize {
+    census.offloaded.get(&version).copied().unwrap_or(0)
+}
+
+/// A shard rewrapped since its upload counts its keyring under the new
+/// version and its offloaded segments under the old one, open or closed:
+/// the manifest is read from disk either way.
+#[test]
+fn offloaded_segments_are_counted_by_the_version_they_were_uploaded_under() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let new = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join("orders-0"), &held, new);
+    manifest_in(&root.join("orders-0"), UploadedUnder::Tenant(old));
+    keyring_in(&root.join(".kept/orders-1.3"), &held, new);
+    manifest_in(&root.join(".kept/orders-1.3"), UploadedUnder::Tenant(old));
+    manifest_in(&root.join("plain"), UploadedUnder::NoTenantKey);
+    manifest_in(&root.join(".deleted/orders-2"), UploadedUnder::Tenant(old));
+
+    let census = Census::take(&[root.to_path_buf()], &source(&held));
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, new), 2);
+    assert_eq!(count(&census, old), 0);
+    assert_eq!(offloaded(&census, old), 2);
+    assert_eq!(offloaded(&census, new), 0);
+    assert!(census.unsure_tenants.is_empty());
+}
+
+/// An entry from before manifests named a version, in a shard with a
+/// keyring, makes its tenant unsure. Without a keyring it names no key.
+#[test]
+fn an_old_manifest_makes_a_keyed_shards_tenant_unsure() {
+    let held = Arc::new(Held::default());
+    let current = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join("orders-0"), &held, current);
+    manifest_in(&root.join("orders-0"), UploadedUnder::Unknown);
+    manifest_in(&root.join("plain"), UploadedUnder::Unknown);
+
+    let census = Census::take(&[root.to_path_buf()], &source(&held));
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(
+        census.unsure_tenants.iter().collect::<Vec<_>>(),
+        ["t"],
+        "only the keyed shard is unsure"
+    );
+    assert!(census.offloaded.is_empty());
+}
+
+/// An unsure shard whose tenant cannot be named blocks everything.
+#[test]
+fn an_unsure_shard_of_an_unknown_tenant_makes_the_census_incomplete() {
+    let held = Arc::new(Held::default());
+    held.rotate();
+    let stranger = Arc::new(Held::default());
+    let theirs = stranger.rotate();
+    let root = tempdir().unwrap();
+    let shard = root.path().join("orders-0");
+    keyring_in(&shard, &stranger, theirs);
+    manifest_in(&shard, UploadedUnder::Unknown);
+
+    let census = Census::take(&[root.path().to_path_buf()], &source(&held));
+    assert!(
+        matches!(&census.incomplete, Some(Incomplete::UnsureOwner(dir)) if dir.ends_with("orders-0")),
+        "{:?}",
+        census.incomplete
+    );
+}
+
+#[test]
+fn a_manifest_that_does_not_decode_makes_the_census_incomplete() {
+    let held = Arc::new(Held::default());
+    let root = tempdir().unwrap();
+    let shard = root.path().join("orders-0");
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(manifest::path_in(&shard), b"not a manifest").unwrap();
+
+    let census = Census::take(&[root.path().to_path_buf()], &source(&held));
+    assert!(
+        matches!(&census.incomplete, Some(Incomplete::UndecodableManifest(_))),
+        "{:?}",
+        census.incomplete
+    );
+}
+
+/// An upload read its version before a rewrap and records its entry long
+/// after: the census counts it while it runs, without waiting for it.
+#[test]
+fn an_upload_under_way_is_counted_by_the_version_it_read() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let shard = root.path().join("orders-0");
+    keyring_in(&shard, &held, old);
+    let upload = Upload::begin(&shard);
+    upload.under(UploadedUnder::Tenant(old));
+    let new = held.rotate();
+    keyring_in(&shard, &held, new);
+
+    let census = Census::take(&[root.path().to_path_buf()], &source(&held));
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(count(&census, old), 0);
+    assert_eq!(offloaded(&census, old), 1);
+    drop(upload);
+}
+
+/// The entry lands in a directory the walk already passed: the upload's
+/// record sends the walk back to read the manifest.
+#[test]
+fn an_entry_recorded_after_the_walk_passed_its_shard_is_read_again() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join("a"), &held, old);
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    let mut upload = Some(Upload::begin(&root.join("a")));
+    upload.as_ref().unwrap().under(UploadedUnder::Tenant(old));
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m")
+            && let Some(upload) = upload.take()
+        {
+            manifest_in(&root.join("a"), UploadedUnder::Tenant(old));
+            let mut upload = upload;
+            upload.landed();
+            drop(upload);
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(offloaded(&census, old), 1);
+    assert_eq!(census.rounds, 1);
+}
+
+/// An upload that recorded nothing, or one of a plaintext shard, sends the
+/// walk back nowhere.
+#[test]
+fn an_upload_that_changed_no_keyed_manifest_is_not_read_again() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    keyring_in(&root.join("a"), &held, old);
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    std::fs::create_dir_all(root.join("plain")).unwrap();
+    let refused = Upload::begin(&root.join("a"));
+    refused.under(UploadedUnder::Tenant(old));
+    let plain = Upload::begin(&root.join("plain"));
+    plain.under(UploadedUnder::NoTenantKey);
+    let mut ends = Some((refused, plain));
+
+    let census = Census::take_with(&[root.to_path_buf()], &source(&held), &mut |dir| {
+        if dir.ends_with("m")
+            && let Some((refused, mut plain)) = ends.take()
+        {
+            drop(refused);
+            plain.landed();
+            drop(plain);
+        }
+    });
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert_eq!(census.rounds, 0);
 }

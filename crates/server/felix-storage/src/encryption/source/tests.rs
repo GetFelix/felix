@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use felix_keys::{HybridPrivateKey, KeyId};
 use parking_lot::Mutex;
@@ -16,6 +17,10 @@ struct Held {
     all: Mutex<HashMap<(String, KeyId), Arc<HybridPrivateKey>>>,
     unknown: Mutex<std::collections::HashSet<String>>,
     rewraps_failed: Mutex<Vec<String>>,
+    /// Tenants no control-plane answer has applied for, as after a start
+    /// from the key copy.
+    unanswered: Mutex<std::collections::HashSet<String>>,
+    asked: Mutex<Vec<String>>,
 }
 
 impl Held {
@@ -58,6 +63,22 @@ impl TenantKeys for Held {
 
     fn rewrap_failed(&self, tenant: &str) {
         self.rewraps_failed.lock().push(tenant.to_owned());
+    }
+
+    fn tenant_of(&self, id: KeyId) -> Option<String> {
+        self.all
+            .lock()
+            .keys()
+            .find(|(_, kid)| *kid == id)
+            .map(|(tenant, _)| tenant.clone())
+    }
+
+    fn answered(&self, tenant: &str) -> bool {
+        !self.unanswered.lock().contains(tenant)
+    }
+
+    fn unanswered(&self, tenant: &str) {
+        self.asked.lock().push(tenant.to_owned());
     }
 }
 
@@ -206,6 +227,47 @@ fn an_unknown_tenant_without_a_keyring_is_refused_and_writes_nothing() {
     );
     assert!(!dir.exists(), "nothing is created for a refused open");
     assert!(!source(&held).encrypts("t1"));
+}
+
+/// A start from the key copy holds K1 as current; the control plane, once
+/// it answers, says K2. Until then no keyring is made or rewrapped, and
+/// one already on disk still opens.
+#[test]
+fn no_keyring_is_made_or_rewrapped_before_an_answer_applies() {
+    let held = Arc::new(Held::default());
+    let k1 = held.rotate("t1").public_key().id();
+    let root = tempdir().unwrap();
+    let existing = root.path().join("existing");
+    let source = source(&held);
+    drop(source.open(&existing, "t1").unwrap().unwrap());
+
+    held.unanswered.lock().insert("t1".into());
+    let k2 = held.rotate("t1").public_key().id();
+    let fresh = root.path().join("fresh");
+    let err = source.open(&fresh, "t1").unwrap_err();
+    assert!(
+        matches!(&err, KeyringError::Unanswered(t) if t == "t1"),
+        "{err}"
+    );
+    assert!(!fresh.exists(), "nothing is written for a refused open");
+    assert_eq!(*held.asked.lock(), ["t1"]);
+
+    // The existing keyring opens, and nothing moves it yet.
+    let open = source.open(&existing, "t1").unwrap().unwrap();
+    assert_eq!(source.rewrap_open_shards(), Rewrapped::default());
+    drop(open);
+    let done = source.rewrap_at_rest(&[root.path().to_path_buf()], Duration::ZERO, &|| false);
+    assert_eq!(done.rewrapped, 0);
+    assert_eq!(Keyring::load(&existing).unwrap().unwrap().tenant_key(), k1);
+
+    // The answer applies: a new keyring is made under K2, and the old one
+    // moves to it.
+    held.unanswered.lock().clear();
+    drop(source.open(&fresh, "t1").unwrap().unwrap());
+    assert_eq!(Keyring::load(&fresh).unwrap().unwrap().tenant_key(), k2);
+    let done = source.rewrap_at_rest(&[root.path().to_path_buf()], Duration::ZERO, &|| false);
+    assert_eq!(done.rewrapped, 1);
+    assert_eq!(Keyring::load(&existing).unwrap().unwrap().tenant_key(), k2);
 }
 
 #[test]

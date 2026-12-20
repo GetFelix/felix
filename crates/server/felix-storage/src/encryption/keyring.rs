@@ -112,6 +112,10 @@ pub enum KeyringError {
     /// The shard has no keyring and the node cannot tell whether the tenant
     /// encrypts, so opening would risk writing plaintext.
     UnknownTenantKey(String),
+    /// The shard has no keyring and the control plane has not answered for
+    /// its tenant since this process started, so the current key may be one
+    /// a copy from a restored backup names, retired since.
+    Unanswered(String),
     /// A rotation was asked of keys that do not rotate: a copy's, or a
     /// test's.
     NotRotating,
@@ -144,6 +148,12 @@ impl fmt::Display for KeyringError {
             KeyringError::UnknownTenantKey(tenant) => write!(
                 f,
                 "tenant {tenant} has no keyring here and the node does not know whether it encrypts"
+            ),
+            KeyringError::Unanswered(tenant) => write!(
+                f,
+                "tenant {tenant} has no keyring here and the control plane has not answered for \
+                 it since this broker started; a new keyring is made only under a key the \
+                 control plane named"
             ),
             KeyringError::NotRotating => write!(f, "these keys do not rotate"),
             KeyringError::Replaced => write!(
