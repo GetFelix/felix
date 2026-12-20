@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797774404173,
+  "lastUpdate": 1797774970309,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112068,6 +112068,72 @@ window.BENCHMARK_DATA = {
             "range": "184.36",
             "unit": "us",
             "extra": "trials: 5\nmedian: 307.00\nmean: 389.80\nstdev: 184.36\ncv: 47.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b2d804bb584f88e33232846613b23b8a48a07326",
+          "message": "broker: send the tenant key census and the rotated-from storage id (#3953 step 6) (#3987)\n\n* controlplane: tenant key census and retirement check at metadata level 66 (#3953 step 6)\n\nThe key counter and superseded_seq, PUT /v1/nodes/{id}/tenant-key-census\nwith its registration, storage id and seq fences, the census cleared by a\nregistration and an import, the import's report floor with node records\nand dead declarations the backup lacks kept, a dead storage id refused\nunder any node id and as a rotated-from id, declare-dead by node id for a\nnode with no storage id, a node delete only once declared dead, and the\nread-only GET .../encryption-keys/{kid}/retirement. Below level 66 every\nwrite keeps the old rules.\n\nSpec-Unaffected: implements the fences docs/tenant-key-retirement-design.md and its TLA+ model (#3984) already specify; no spec change.\n\n* broker: send the tenant key census and the rotated-from storage id (#3953 step 6)\n\nA cluster member that encrypts sends its last census to\nPUT /v1/nodes/{id}/tenant-key-census once it carries a keys_seq, when it\nchanges, after each registration, and again a minute after a refusal. A\nbroker that offloads reports it incomplete until the census counts\noffloaded segments. A registration names the storage id the directory\nrotated from, from the rotation record.\n\nSpec-Unaffected: implements the broker side of reports the TLA+ model (#3984) already specifies; no spec change.\n\n* docs: follow the node.rs line a citation names\n\nSpec-Unaffected: docs citation only.\n\n* controlplane: review fixes for the tenant key census (#3953 step 6)\n\nAn import writes the key counter after the keys, under their lock, so a\nkey answer never pairs a new seq with older keys. The retirement check\nnames old_build for a node without the tenant_key_retire feature. The\nfinalized-level test keeps its registration below 66 so the floor it\nchecks is the finalize's. Docs: a census lists every version, a behind\ntenant after an import blocks the whole census, and a delete needs a\ndead declaration.\n\nSpec-Unaffected: matches the model's ordering and refusal rules; no spec change.\n\n* broker: say why the census report is stamped at send time\n\nSpec-Unaffected: comment only.",
+          "timestamp": "2026-12-20T13:48:15Z",
+          "tree_id": "63ddf373d0b1364ae406f4303dbd0aa4e179caa6",
+          "url": "https://github.com/GetFelix/felix/commit/b2d804bb584f88e33232846613b23b8a48a07326"
+        },
+        "date": 1797774916969,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 104,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 104.00\nmean: 104.40\nstdev: 0.55\ncv: 0.52%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 148,
+            "range": "4.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 148.00\nmean: 150.20\nstdev: 4.60\ncv: 3.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 211,
+            "range": "14.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 211.00\nmean: 210.20\nstdev: 14.65\ncv: 6.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 136,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 136.00\nmean: 135.60\nstdev: 1.14\ncv: 0.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 294,
+            "range": "6.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 294.00\nmean: 290.60\nstdev: 6.77\ncv: 2.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 439,
+            "range": "118.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 439.00\nmean: 494.20\nstdev: 118.15\ncv: 23.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
