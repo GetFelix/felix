@@ -430,3 +430,45 @@ fn a_root_key_is_held_in_one_place_and_needs_a_control_plane() {
         .expect("a KMS root with a control plane");
     assert!(transit_only.encrypts());
 }
+
+/// A tenant key is retired only once every node reports its keyrings, and a
+/// broker reports only as a registered node.
+#[test]
+fn an_encrypting_broker_with_durable_storage_needs_a_node_id() {
+    let encrypting = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        encryption_root_key_file: Some("root.key".into()),
+        ..BrokerConfig::default()
+    };
+    let message = format!(
+        "{:#}",
+        encrypting
+            .validate_encryption_has_a_node_id(true)
+            .expect_err("encrypting, durable, no node id")
+    );
+    assert!(message.contains("FELIX_NODE_ID"), "{message}");
+    assert!(message.contains("FELIX_NODE_ADVERTISE_ADDR"), "{message}");
+
+    let kms = BrokerConfig {
+        encryption_root_key_file: None,
+        encryption_transit: Some(transit()),
+        ..encrypting.clone()
+    };
+    kms.validate_encryption_has_a_node_id(true)
+        .expect_err("a KMS root needs a node id too");
+
+    encrypting
+        .validate_encryption_has_a_node_id(false)
+        .expect("a root key without durable storage encrypts nothing");
+    BrokerConfig::default()
+        .validate_encryption_has_a_node_id(true)
+        .expect("durable storage without encryption");
+
+    let registered = BrokerConfig {
+        membership: joining_with("", false, false).membership,
+        ..encrypting
+    };
+    registered
+        .validate_encryption_has_a_node_id(true)
+        .expect("a registered node");
+}

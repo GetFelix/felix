@@ -100,6 +100,7 @@ where
     // An in-memory broker has nothing to recover and keeps the old behaviour.
     // Parsed once: what readiness gates on is what storage opens.
     let durable_config = DurableStorageConfig::from_env()?;
+    config.validate_encryption_has_a_node_id(durable_config.is_some())?;
     // First, before anything reads or writes the data directory. Let go only
     // once everything that writes there has stopped and storage has closed,
     // however the run ends; see `run_guard`.
