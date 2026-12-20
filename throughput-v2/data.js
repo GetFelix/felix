@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797775779775,
+  "lastUpdate": 1797781089533,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88348,6 +88348,58 @@ window.BENCHMARK_DATA = {
             "range": "30587.34",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1274144.52\nmean: 1261493.03\nstdev: 30587.34\ncv: 2.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1b446db6a43eac4f43fa5a57e50c964b5cb11f38",
+          "message": "storage, broker: keyrings only under answered keys; census counts offloaded segments (#3953) (#3989)\n\n* storage, broker: keyrings only under keys from an answer; census counts offloaded segments (#3953)\n\nA broker makes or rewraps a tenant's keyring only once a control-plane\nanswer has applied for that tenant in this process. The tenant_keys copy\nread at start may come from a restored backup and name a retired version\nas current, so open_new refuses with KeyringError::Unanswered (retried as\nunavailable) and the rewrap paths leave the tenant alone. Existing\nkeyrings still open.\n\nThe census reads each shard's offload manifest from disk and reports,\nper version, the shards with offloaded segments, plus the tenants whose\nentries name no version. An upload names itself to the census from before\nit reads the keyring's version until its entry lands, so an entry recorded\nafter the walk passed its shard is counted.\n\n* keys: offline reencrypt takes the copy as no answer; unlisted tenants asked at a pace; review fixes (#3953)\n\noffline_keys applies the copy without marking its tenants answered, so the\nreencrypt tool rotates data keys but never moves a keyring to the copy's\ncurrent version. A tenant the control plane no longer lists stays\nunanswered and gets no new keyring; its per-tenant 404 now backs off so\nrefused opens do not each cost a fetch. An upload is moved into the\nblocking record so a cancelled pass cannot end it early, and only a landed\nentry of a keyed shard is recorded as a change. Answered tenants are marked\nafter their keys are held.\n\n* keys: the reencrypt test checks the copy is no answer",
+          "timestamp": "2026-12-20T07:32:43-08:00",
+          "tree_id": "02de9b5c9e939144d59926cdba3903c523d41b81",
+          "url": "https://github.com/GetFelix/felix/commit/1b446db6a43eac4f43fa5a57e50c964b5cb11f38"
+        },
+        "date": 1797781088950,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 762834.28,
+            "range": "54835.43",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 762834.28\nmean: 745866.75\nstdev: 54835.43\ncv: 7.35%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 762834.28,
+            "range": "54835.43",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 762834.28\nmean: 745866.75\nstdev: 54835.43\ncv: 7.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 180145.41,
+            "range": "7664.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 180145.41\nmean: 176805.62\nstdev: 7664.48\ncv: 4.33%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1801454.09,
+            "range": "76644.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1801454.09\nmean: 1768056.18\nstdev: 76644.76\ncv: 4.33%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
