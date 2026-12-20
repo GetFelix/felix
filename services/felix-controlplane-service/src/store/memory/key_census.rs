@@ -109,7 +109,7 @@ pub(super) async fn retire(
         .get_mut(tenant_id)
         .ok_or_else(|| StoreError::NotFound("encryption keys".into()))?;
     if keys.retired.iter().any(|gone| gone.kid == kid) {
-        return Ok(RetireOutcome::Retired { keys: keys.clone() });
+        return Ok(RetireOutcome::AlreadyRetired { keys: keys.clone() });
     }
     let check = check(&nodes, keys, tenant_id, kid, Some(level))?;
     if !check.retirable {
@@ -162,6 +162,8 @@ fn check(
         offloaded: None,
     };
     let build = crate::store::raft::command::METADATA_VERSION;
+    // Advisory at apply under Raft: the floor is already raised there, and
+    // the proposer and leader refuse the command below 67.
     if level.is_none_or(|level| level.min(build) < TENANT_KEY_RETIRE_LEVEL) {
         blocking.push(block(None, RetireBlockReason::MetadataLevel));
     }

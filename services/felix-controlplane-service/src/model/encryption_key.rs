@@ -196,9 +196,10 @@ pub struct KeyRetirement {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetireOutcome {
-    /// The version is retired, now or by an earlier retire. The tenant's
-    /// keys as they stand.
+    /// This retire retired the version. The tenant's keys as they stand.
     Retired { keys: TenantEncryptionKeys },
+    /// An earlier retire did; nothing changed. The tenant's keys.
+    AlreadyRetired { keys: TenantEncryptionKeys },
     /// The check refused it at apply; nothing changed.
     Refused { check: KeyRetirement },
 }

@@ -360,10 +360,11 @@ sealed form.
   id. **This cannot be undone.** The retirement check above is run again as
   the command applies, so a registration or a census that lands after the
   request still refuses it. `200` with the tenant's keys, the version under
-  `retired`, also for a version already retired. `409` with the check's
-  body (`"retirable": false` and the `blocking` list) when anything blocks
-  it, nothing changed; `409` with code `conflict` while a member is below
-  metadata level 67; `404` for a missing tenant or version. Each broker then
+  `retired`, also for a version already retired, which proposes nothing.
+  `409` with the check's body (`"retirable": false` and the `blocking`
+  list) when anything blocks it, nothing changed; a member below metadata
+  level 67 shows as `metadata_level` there (`409` with code `conflict` if
+  one drops below it after the check); `404` for a missing tenant or version. Each broker then
   drops its own copy of the version once a census of its own, taken after it
   saw the retire, finds nothing under it. Take new backups of broker data
   directories afterwards: a backup from before the retire opens only with

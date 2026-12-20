@@ -290,7 +290,13 @@ pub async fn retire_encryption_key(
         }
         Err(err) => return Err(api_internal("failed to check a key retirement", &err)),
     };
-    if !early.retirable && !early.retired {
+    if early.retired {
+        // Nothing to propose: a retire is never undone.
+        let keys = answer(state.store.get_tenant_encryption_keys(&tenant_id).await)?;
+        metrics::counter!(RETIRES_TOTAL, "outcome" => "already_retired").increment(1);
+        return Ok(keys.into_response());
+    }
+    if !early.retirable {
         return Ok(refused(&tenant_id, early));
     }
     let at_secs = chrono::Utc::now().timestamp();
@@ -298,22 +304,21 @@ pub async fn retire_encryption_key(
         .store
         .retire_tenant_encryption_key(&tenant_id, &kid, at_secs)
         .await;
-    match outcome {
-        Ok(RetireOutcome::Retired { keys }) => {
-            let outcome = if early.retired {
-                "already_retired"
-            } else {
-                "retired"
-            };
-            metrics::counter!(RETIRES_TOTAL, "outcome" => outcome).increment(1);
-            tracing::warn!(tenant = %tenant_id, %kid, outcome, "tenant key version retired");
-            Ok(Json(keys).into_response())
+    // Labelled from the apply, so a retire that lost a race to another
+    // counts as already retired.
+    let (keys, outcome) = match outcome {
+        Ok(RetireOutcome::Retired { keys }) => (keys, "retired"),
+        Ok(RetireOutcome::AlreadyRetired { keys }) => (keys, "already_retired"),
+        Ok(RetireOutcome::Refused { check }) => return Ok(refused(&tenant_id, check)),
+        Err(StoreError::NotFound(what)) => {
+            return Err(api_not_found(&format!("{what} not found")));
         }
-        Ok(RetireOutcome::Refused { check }) => Ok(refused(&tenant_id, check)),
-        Err(StoreError::NotFound(what)) => Err(api_not_found(&format!("{what} not found"))),
-        Err(StoreError::Conflict(what)) => Err(api_conflict("conflict", &what)),
-        Err(err) => Err(api_internal("failed to retire an encryption key", &err)),
-    }
+        Err(StoreError::Conflict(what)) => return Err(api_conflict("conflict", &what)),
+        Err(err) => return Err(api_internal("failed to retire an encryption key", &err)),
+    };
+    metrics::counter!(RETIRES_TOTAL, "outcome" => outcome).increment(1);
+    tracing::warn!(tenant = %tenant_id, %kid, outcome, "tenant key version retired");
+    Ok(Json(keys).into_response())
 }
 
 /// 409 with what blocks the retire, counted and logged with the blocking
