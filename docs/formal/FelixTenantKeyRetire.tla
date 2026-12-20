@@ -856,7 +856,6 @@ NeverRetiresAfterOffload == "offload" \notin after
 NeverRetiresAfterRestore == "restore" \notin after
 NeverRetiresAfterRestoreImport == ~({"restore", "import"} \subseteq after)
 NeverRetiresAfterCreateImport == ~({"create", "import"} \subseteq after)
-NeverRetiresAfterOffloadImport == ~({"offload", "import"} \subseteq after)
 \* A registered broker holds an offloaded entry under a retired version.
 NeverOffRetired == \A d \in Disks : Reg(d) => OffVers(d) \cap retired = {}
 
