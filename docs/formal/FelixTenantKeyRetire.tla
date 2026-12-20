@@ -245,7 +245,10 @@ Init ==
     /\ copying = [d \in Disks |-> {}]
     /\ msg = [d \in Disks |-> {}]
     /\ lastClean = [d \in Disks |-> {}]
-    /\ fresh = [d \in Disks |-> FALSE]
+    \* No disk has registered yet, so the control plane has never heard of
+    \* the keyrings it starts with: like a disk from somewhere else, only the
+    \* salvage rule covers it until it registers.
+    /\ fresh = [d \in Disks |-> TRUE]
     /\ excused = [d \in Disks |-> {}]
     /\ spent = [k \in Budgets |-> 0]
     /\ regs = 0

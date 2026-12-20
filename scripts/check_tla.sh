@@ -991,6 +991,7 @@ expectations=(
   "FelixRaftReplaceClockStops violates AtMostOneAdmitting"
   "FelixRaftReplaceReachMove violates NeverMoves"
   "FelixTenantKeyRetire pass"
+  "FelixTenantKeyRetireRestore pass"
   "FelixTenantKeyRetireFleet pass"
   "FelixTenantKeyRetireLevels pass"
   "FelixTenantKeyRetireReachRetire violates NeverRetires"
