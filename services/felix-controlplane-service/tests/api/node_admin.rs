@@ -763,6 +763,13 @@ async fn a_node_is_removed_only_once_stopped_and_unnamed() {
         .oneshot(delete(&operator))
         .await
         .expect("request");
+    assert_eq!(response.status(), StatusCode::CONFLICT, "not declared dead");
+    store.declare_node_dead("broker-b").await.expect("declare");
+    let response = app
+        .clone()
+        .oneshot(delete(&operator))
+        .await
+        .expect("request");
     assert_eq!(response.status(), StatusCode::CONFLICT);
 
     // Leadership moved, but it is still a follower there. A follower slot

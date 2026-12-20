@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 65;
+pub const METADATA_VERSION: u16 = 66;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -227,6 +227,11 @@ pub enum MetaCommand {
         /// `settle_for_level`, as `raise_incarnation` is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         forget_reports: bool,
+        /// Level 66: refuse unless the node's registration is declared dead,
+        /// since a record's census is all that holds a tenant key retire
+        /// back for its disk. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_dead: bool,
     },
     /// `at_millis` is the leader's clock, whichever instance the broker's
     /// heartbeat happened to land on: the proposer fills in its own reading
@@ -426,6 +431,12 @@ pub enum MetaCommand {
         /// is never read as complete. Set by `settle_for_level`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lose_ordered: bool,
+        /// Level 66: keep the node records and dead declarations the backup
+        /// lacks, clear every tenant key census, and raise the key counter
+        /// above the store's and the backup's, refusing reports below it
+        /// (`ExportedState::fence_tenant_keys`). Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence_keys: bool,
     },
     /// Refresh-token writes.
     ///
@@ -476,6 +487,15 @@ pub enum MetaCommand {
     /// accept a node this one refused.
     RegisterNodeInFleet {
         node: Node,
+        /// The storage id the broker rotated from before this registration,
+        /// when its data directory turned out to be an older copy of itself.
+        /// Level 66; the store leaves it out below.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_storage_id: Option<String>,
+        /// Level 66: refuse a storage id declared dead under any node id,
+        /// and `replaced_storage_id` if it was. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dead_by_storage: bool,
     },
     /// Enable a fleet feature, refused unless every serving node reported it
     /// ([`crate::cluster::fleet::check_finalize`]). Level 2.
@@ -620,6 +640,10 @@ pub enum MetaCommand {
     /// ([`crate::store::MetadataStore::declare_node_dead`]). Level 42.
     DeclareNodeDead {
         node_id: String,
+        /// Level 66: declare a node that reported no storage id dead by its
+        /// node id alone, instead of refusing it. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unstored: bool,
     },
     /// Append audit entries to the log every member keeps (`crate::audit`).
     /// Level 49.
@@ -712,6 +736,10 @@ pub enum MetaCommand {
     AddTenantEncryptionKey {
         tenant_id: String,
         key: crate::model::TenantEncryptionKey,
+        /// Level 66: raise the key counter and record it on the version this
+        /// one replaces as current. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        count: bool,
     },
     /// Replace the sealed form of the tenant key version `kid` with `sealed`,
     /// the same key pair sealed under another root key: one step of a root
@@ -721,6 +749,17 @@ pub enum MetaCommand {
         tenant_id: String,
         kid: String,
         sealed: String,
+    },
+    /// Start the tenant key counter at 1 if it has not started. Level 66:
+    /// proposed once every member counts, so no add after it leaves the
+    /// counter where it was.
+    StartTenantKeyCounter {},
+    /// Keep a broker's census of its keyrings by tenant key version, if it
+    /// is from the node's current registration and taken against keys the
+    /// store answered since the last import. Level 66.
+    RecordTenantKeyCensus {
+        node_id: String,
+        census: crate::model::TenantKeyCensus,
     },
 }
 
@@ -757,7 +796,7 @@ impl MetaCommand {
             internal.max(diskless)
         };
         match self {
-            Self::RegisterNode { node } | Self::RegisterNodeInFleet { node } => level(node),
+            Self::RegisterNode { node } | Self::RegisterNodeInFleet { node, .. } => level(node),
             Self::ImportState { state, .. } => state
                 .nodes
                 .iter()
@@ -895,6 +934,11 @@ impl MetaCommand {
             // old sealed form, which a broker holding only the new root
             // cannot open.
             Self::ResealTenantEncryptionKey { .. } => super::TENANT_KEY_RESEAL_LEVEL,
+            // A member before level 66 would refuse these and keep no
+            // census, or no counter, where the others hold one.
+            Self::StartTenantKeyCounter {} | Self::RecordTenantKeyCensus { .. } => {
+                super::TENANT_KEY_REPORTS_LEVEL
+            }
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }
@@ -1267,6 +1311,11 @@ const IMPORT_STATE_OP: &str = "import_state";
 /// From level 37 a node delete also forgets the node's report stamps, and
 /// below it never does.
 ///
+/// From level 66 a node delete carries `needs_dead`, a dead declaration
+/// `unstored`, a registration `dead_by_storage`, a tenant key add `count`
+/// and an import `fence_keys`; below it none does, and a registration loses
+/// its `replaced_storage_id`.
+///
 /// From level 45 a fleet feature finalize carries `hold_unformed`, and from
 /// level 46 `hold_formed` and from level 50 `keep_counter`; below each it
 /// never does. From level 47 a copy id
@@ -1288,6 +1337,10 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
             "a group of one's self re-form"
         } else if gated == ABANDON_EPOCH_OP {
             "a Raft group's abandon"
+        } else if gated == KEY_CENSUS_OP {
+            "a tenant key census"
+        } else if gated == START_KEY_COUNTER_OP {
+            "the tenant key counter"
         } else {
             "a shard's switch to Raft"
         };
@@ -1300,6 +1353,11 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
                     crate::store::UPGRADE_HINT
                 )))))
             }
+            _ if gated == DECLARE_DEAD_OP => Ok(set_flag(
+                command,
+                "unstored",
+                level >= super::TENANT_KEY_REPORTS_LEVEL,
+            )),
             _ if gated == COPY_ID_OP || gated == ACCEPT_SEAL_OP => {
                 let keep = level >= super::RAFT_ORDERED_LEVEL;
                 let hold = gated == COPY_ID_OP && level >= super::FIRST_FORM_LEVEL;
@@ -1347,13 +1405,35 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
     if op.as_deref() == Some(DELETE_NODE_OP) {
         // Settled either way: one sent with the flag below the level would
         // be refused by the members that cannot apply it.
-        let forget = level >= super::FORGET_REPORTS_LEVEL;
+        let flags = [
+            ("forget_reports", level >= super::FORGET_REPORTS_LEVEL),
+            ("needs_dead", level >= super::TENANT_KEY_REPORTS_LEVEL),
+        ];
         return Ok(edit_command_json(command, |object| {
-            if forget {
-                object.insert("forget_reports".to_string(), true.into()) != Some(true.into())
-            } else {
-                object.remove("forget_reports").is_some()
+            let mut edited = false;
+            for (flag, on) in flags {
+                edited |= flag_edit(object, flag, on);
             }
+            edited
+        }));
+    }
+    if op.as_deref() == Some(ADD_KEY_OP) {
+        return Ok(set_flag(
+            command,
+            "count",
+            level >= super::TENANT_KEY_REPORTS_LEVEL,
+        ));
+    }
+    if op.as_deref() == Some(REGISTER_OP) {
+        // Below the level the rotated-from id goes too: a member that does
+        // not know it would refuse the entry.
+        let on = level >= super::TENANT_KEY_REPORTS_LEVEL;
+        return Ok(edit_command_json(command, |object| {
+            let mut edited = flag_edit(object, "dead_by_storage", on);
+            if !on {
+                edited |= object.remove("replaced_storage_id").is_some();
+            }
+            edited
         }));
     }
     if op.as_deref() != Some(IMPORT_STATE_OP) {
@@ -1377,6 +1457,11 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
         if level >= super::RESTORED_ORDERED_LEVEL {
             object.insert("lose_ordered".to_string(), true.into());
         }
+        flag_edit(
+            object,
+            "fence_keys",
+            level >= super::TENANT_KEY_REPORTS_LEVEL,
+        );
         true
     });
     // One this build cannot decode is left for the apply to answer.
@@ -1388,13 +1473,37 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
     Ok(settled)
 }
 
+/// Set boolean `flag` in `command` when `on`, remove it otherwise.
+/// `None` when it already reads that way.
+fn set_flag(command: &[u8], flag: &str, on: bool) -> Option<Vec<u8>> {
+    edit_command_json(command, |object| flag_edit(object, flag, on))
+}
+
+/// [`set_flag`] on a decoded command; whether it changed anything.
+fn flag_edit(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    flag: &str,
+    on: bool,
+) -> bool {
+    if on {
+        object.insert(flag.to_string(), true.into()) != Some(true.into())
+    } else {
+        object.remove(flag).is_some()
+    }
+}
+
 /// Whether `command` is an import, a node delete, a finalize, a switch
-/// command, a copy id report, a floor report or a dead declaration, read
-/// without decoding
-/// what it carries.
+/// command, a copy id report, a floor report, a dead declaration, a
+/// registration, a tenant key add or a tenant key report, read without
+/// decoding what it carries.
 pub fn depends_on_level(command: &[u8]) -> bool {
     op_of(command).is_some_and(|op| {
-        op == IMPORT_STATE_OP || op == DELETE_NODE_OP || op == FINALIZE_OP || is_gated(&op)
+        op == IMPORT_STATE_OP
+            || op == DELETE_NODE_OP
+            || op == FINALIZE_OP
+            || op == REGISTER_OP
+            || op == ADD_KEY_OP
+            || is_gated(&op)
     })
 }
 
@@ -1459,6 +1568,19 @@ const REFORM_ALONE_OP: &str = "start_alone_epoch";
 /// An abandon's epoch compare and swap, by op.
 const ABANDON_EPOCH_OP: &str = "abandon_raft_epoch";
 
+/// A broker's registration, which refuses dead storage ids by storage id
+/// alone from level 66.
+const REGISTER_OP: &str = "register_node_in_fleet";
+
+/// A tenant key add, which raises the key counter from level 66.
+const ADD_KEY_OP: &str = "add_tenant_encryption_key";
+
+/// The tenant key counter's start, by op.
+const START_KEY_COUNTER_OP: &str = "start_tenant_key_counter";
+
+/// A broker's tenant key census, by op.
+const KEY_CENSUS_OP: &str = "record_tenant_key_census";
+
 /// Ops of commands retired with the hybrid. A new command never takes one: an
 /// older build's log may hold it, and members built from different commits
 /// would apply that entry differently.
@@ -1474,6 +1596,8 @@ fn is_gated(op: &str) -> bool {
         || op == REFORM_EPOCH_OP
         || op == REFORM_ALONE_OP
         || op == ABANDON_EPOCH_OP
+        || op == START_KEY_COUNTER_OP
+        || op == KEY_CENSUS_OP
 }
 
 /// A command's op. Decoded owned, so an escaped spelling still counts.

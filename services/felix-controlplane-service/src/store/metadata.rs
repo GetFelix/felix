@@ -85,6 +85,8 @@ impl MetadataStore {
     /// engine it reports ([`InMemoryStore::with_shard_engine`]).
     pub fn standalone(state: impl Into<Arc<InMemoryStore>>) -> Self {
         let state = state.into();
+        // Always at the newest level, so nothing waits on a group to start it.
+        state.start_key_counter_standalone();
         Self {
             applied: Applied::Standalone(Arc::clone(&state)),
             gate: ReadGate::Open,

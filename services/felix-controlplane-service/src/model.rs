@@ -22,7 +22,8 @@ pub(crate) use cache::{
 };
 pub use delete_fence::{FencedShard, IssuedTargets, StreamDeleteFence};
 pub use encryption_key::{
-    EncryptionKeysSnapshot, ResealEncryptionKeyRequest, TenantEncryptionKey, TenantEncryptionKeys,
+    BehindTenant, CensusVersion, EncryptionKeysSnapshot, KeyRetirement, ResealEncryptionKeyRequest,
+    RetireBlock, RetireBlockReason, TenantEncryptionKey, TenantEncryptionKeys, TenantKeyCensus,
 };
 pub(crate) use felix_authz::validate_identifier;
 pub(crate) use incarnation::{next_incarnation, proposed_incarnation};

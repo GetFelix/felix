@@ -34,7 +34,8 @@ use crate::api::error::{
 use crate::auth::bearer::{require_cluster_action, require_tenant_action};
 use crate::auth::rbac::authorize::{ACTION_NODE_VIEW, ACTION_TENANT_MANAGE, ParsedObject};
 use crate::model::{
-    EncryptionKeysSnapshot, ResealEncryptionKeyRequest, TenantEncryptionKey, TenantEncryptionKeys,
+    EncryptionKeysSnapshot, KeyRetirement, ResealEncryptionKeyRequest, TenantEncryptionKey,
+    TenantEncryptionKeys,
 };
 use crate::store::identity::{GroupIdentity, IdentityPending};
 use crate::store::{StoreError, StoreResult};
@@ -74,6 +75,13 @@ pub async fn all_encryption_keys(
     headers: HeaderMap,
 ) -> Result<Json<EncryptionKeysSnapshot>, ApiError> {
     require_cluster_action(&state, &headers, ACTION_NODE_VIEW).await?;
+    // Before the keys: a broker takes the answer as at least this fresh, so
+    // the keys must be no older than the counter it names.
+    let seq = state
+        .store
+        .tenant_keys_seq()
+        .await
+        .map_err(|err| api_internal("failed to read encryption keys", &err))?;
     let tenants = state
         .store
         .all_tenant_encryption_keys()
@@ -83,7 +91,11 @@ pub async fn all_encryption_keys(
         .encryption_root
         .as_ref()
         .map(|root| root.root_id().to_string());
-    Ok(Json(EncryptionKeysSnapshot { tenants, root }))
+    Ok(Json(EncryptionKeysSnapshot {
+        tenants,
+        root,
+        seq: (seq > 0).then_some(seq),
+    }))
 }
 
 /// Generate a new encryption key version for the tenant, sealed under the
@@ -141,6 +153,7 @@ pub async fn add_encryption_key(
         kid: sealed.id().to_string(),
         sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
         created_at_secs: chrono::Utc::now().timestamp(),
+        superseded_seq: 0,
     };
     let Json(keys) = answer(state.store.add_tenant_encryption_key(&tenant_id, key).await)?;
     Ok((StatusCode::CREATED, Json(keys)))
@@ -196,6 +209,42 @@ pub async fn reseal_encryption_key(
             .reseal_tenant_encryption_key(&tenant_id, &kid, request.sealed)
             .await,
     )
+}
+
+/// Whether version `kid` could be retired now, and every node and reason
+/// that blocks it: the rules a retire is checked against, read without
+/// writing. Needs `node.view` or `tenant.manage` on the cluster: the answer
+/// depends on every node, which a tenant's own manager cannot see.
+#[utoipa::path(
+    get,
+    path = "/v1/tenants/{tenant_id}/encryption-keys/{kid}/retirement",
+    tag = "auth",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant identifier"),
+        ("kid" = String, Path, description = "The key version")
+    ),
+    responses(
+        (status = 200, body = KeyRetirement),
+        (status = 403),
+        (status = 404, description = "No such tenant or version")
+    )
+)]
+pub async fn key_retirement(
+    Path((tenant_id, kid)): Path<(String, String)>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<KeyRetirement>, ApiError> {
+    if require_cluster_action(&state, &headers, ACTION_NODE_VIEW)
+        .await
+        .is_err()
+    {
+        require_cluster_action(&state, &headers, ACTION_TENANT_MANAGE).await?;
+    }
+    match state.store.tenant_key_retirement(&tenant_id, &kid).await {
+        Ok(check) => Ok(Json(check)),
+        Err(StoreError::NotFound(what)) => Err(api_not_found(&format!("{what} not found"))),
+        Err(err) => Err(api_internal("failed to check a key retirement", &err)),
+    }
 }
 
 /// `sealed` is version `kid`'s key pair under the root `root`, with the same

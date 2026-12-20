@@ -198,16 +198,23 @@ until its last heartbeat is older than the expiry timeout plus the regrant
 margin (about 19 s by default), and fails its shards over to caught-up
 replicas only then. There is no flag to skip the wait; it is what keeps two
 brokers from leading one shard.
-To remove it for good once the broker has stopped:
+To remove it for good once the broker has stopped, declare its data
+directory dead, then delete the record:
 
 ```bash
+felixctl node declare-dead broker-2 --yes
 curl -X DELETE -H "Authorization: Bearer $OPERATOR_TOKEN" \
   http://controlplane:8443/v1/nodes/broker-2
 ```
 
-The delete is refused while the broker is `live` or `draining`, and while any
-shard names it: the assignment is the only record of where that shard's data
-is. Placement replaces a follower on a stopped broker once the restore delay
+Declaring it dead cannot be undone: that directory never registers again,
+under any node id. Do it only once the disk is gone or wiped. From metadata
+level 66 the delete needs it, because a disk that could come back may still
+hold keyrings under a tenant key version that is being retired.
+
+The delete is refused while the broker is `live` or `draining`, before it is
+declared dead, and while any shard names it: the assignment is the only
+record of where that shard's data is. Placement replaces a follower on a stopped broker once the restore delay
 has passed, and the delete succeeds after that.
 
 ## Watching a move
@@ -306,4 +313,4 @@ up. The voter change follows the leader's report rather than the interval.
 | A removed broker is still listed in a shard's `replicas` | It was stopped before the drain reseated that follower. Placement replaces it once `FELIX_SHARD_RESTORE_AFTER_MS` has passed; to do it sooner, start it again, drain it, and wait for the check above to reach 0. |
 | `felix_shards_under_replicated` stays above 0 | A broker is down but not yet past the restore delay, no live broker outside the set has room (`max_shards`, region), placement is paused, or the restore is waiting for a move slot. `felixctl placement replication` shows each short shard and any copy being added. |
 | `POST /v1/nodes/{id}/drain` returns 409 | The broker is `down` or `left`, so there is nothing to drain. |
-| `DELETE /v1/nodes/{id}` returns 409 | The broker is still running, or a shard still names it. The message says which. |
+| `DELETE /v1/nodes/{id}` returns 409 | The broker is still running, it is not declared dead, or a shard still names it. The message says which. |

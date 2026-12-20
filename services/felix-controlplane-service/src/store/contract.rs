@@ -10,6 +10,7 @@ pub(crate) mod change_feeds;
 pub(crate) mod declared_dead;
 pub(crate) mod encryption_keys;
 pub(crate) mod incarnations;
+pub(crate) mod key_census;
 pub(crate) mod mounts;
 pub(crate) mod nodes;
 pub(crate) mod pagination;

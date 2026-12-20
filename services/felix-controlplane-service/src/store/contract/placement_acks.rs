@@ -20,7 +20,7 @@ async fn record(store: &Arc<MetadataStore>, node: &str, heard: PlacementAck) -> 
 
 async fn register(store: &Arc<MetadataStore>, node: &str, port: u16) -> u64 {
     store
-        .register_node(super::nodes::node(node, port))
+        .register_node(super::nodes::on_new_disk(super::nodes::node(node, port)))
         .await
         .expect("register")
         .status
@@ -84,7 +84,7 @@ pub(crate) async fn run_placement_ack_contract(store: Arc<MetadataStore>) {
     let c0 = register(&store, c, 7803).await;
     assert!(record(&store, c, heard(5, c0)).await);
     assert!(store.placement_acked_by(&only_c).await.expect("gate"));
-    store.delete_node(c).await.expect("delete");
+    super::nodes::forget(&store, c).await;
     assert_eq!(register(&store, c, 7803).await, c0);
     assert!(!store.placement_acked_by(&only_c).await.expect("gate"));
     assert!(record(&store, c, heard(5, c0)).await);

@@ -369,6 +369,27 @@ fn encryption_key() -> crate::model::TenantEncryptionKey {
         kid: s("k"),
         sealed: s("b"),
         created_at_secs: 1,
+        superseded_seq: 1,
+    }
+}
+
+fn key_census() -> crate::model::TenantKeyCensus {
+    crate::model::TenantKeyCensus {
+        incarnation: 1,
+        registered_at_millis: 1,
+        storage_id: Some(s("d")),
+        keys_seq: 1,
+        complete: true,
+        older: vec![crate::model::CensusVersion {
+            kid: s("k"),
+            keyrings: 1,
+            offloaded: 1,
+        }],
+        unsure_tenants: vec![s("t")],
+        behind: vec![crate::model::BehindTenant {
+            tenant: s("t"),
+            seq: 1,
+        }],
     }
 }
 
@@ -475,6 +496,9 @@ fn exported() -> ExportedState {
         root_sequences: vec![(s("b"), root_sequence())],
         placement_incarnation: 1,
         placement_acks: vec![(s("b"), placement_ack())],
+        tenant_keys_seq: 1,
+        tenant_keys_floor: 1,
+        tenant_key_censuses: vec![(s("b"), key_census())],
         v: 1,
         tenants: vec![(s("t"), tenant())],
         namespaces: vec![(namespace_key(), namespace())],
@@ -647,6 +671,7 @@ fn commands() -> Vec<MetaCommand> {
         MetaCommand::DeleteNode {
             node_id: s("b"),
             forget_reports: true,
+            needs_dead: true,
         },
         MetaCommand::RecordNodeHeartbeat {
             node_id: s("b"),
@@ -710,7 +735,10 @@ fn commands() -> Vec<MetaCommand> {
             group_epoch: Some(1),
             keep_seed: true,
         },
-        MetaCommand::DeclareNodeDead { node_id: s("b") },
+        MetaCommand::DeclareNodeDead {
+            node_id: s("b"),
+            unstored: true,
+        },
         MetaCommand::RecordAudit {
             entries: vec![audit_entry()],
         },
@@ -874,6 +902,7 @@ fn commands() -> Vec<MetaCommand> {
             mark_unplaced: true,
             raise_incarnation: true,
             lose_ordered: true,
+            fence_keys: true,
         },
         MetaCommand::InsertRefreshToken {
             token: refresh_token(),
@@ -905,7 +934,11 @@ fn commands() -> Vec<MetaCommand> {
                 at_millis: 1,
             }],
         },
-        MetaCommand::RegisterNodeInFleet { node: node() },
+        MetaCommand::RegisterNodeInFleet {
+            node: node(),
+            replaced_storage_id: Some(s("d")),
+            dead_by_storage: true,
+        },
         MetaCommand::FinalizeFleetFeature {
             feature: s("f"),
             hold_unformed: true,
@@ -972,11 +1005,17 @@ fn commands() -> Vec<MetaCommand> {
         MetaCommand::AddTenantEncryptionKey {
             tenant_id: s("t"),
             key: encryption_key(),
+            count: true,
         },
         MetaCommand::ResealTenantEncryptionKey {
             tenant_id: s("t"),
             kid: s("k"),
             sealed: s("b"),
+        },
+        MetaCommand::StartTenantKeyCounter {},
+        MetaCommand::RecordTenantKeyCensus {
+            node_id: s("b"),
+            census: key_census(),
         },
     ]
 }
@@ -1052,6 +1091,8 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::ClaimJti { .. } => "claim_jti",
         MetaCommand::AddTenantEncryptionKey { .. } => "add_tenant_encryption_key",
         MetaCommand::ResealTenantEncryptionKey { .. } => "reseal_tenant_encryption_key",
+        MetaCommand::StartTenantKeyCounter { .. } => "start_tenant_key_counter",
+        MetaCommand::RecordTenantKeyCensus { .. } => "record_tenant_key_census",
     }
 }
 

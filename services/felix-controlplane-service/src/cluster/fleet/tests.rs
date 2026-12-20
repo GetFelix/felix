@@ -672,6 +672,10 @@ async fn a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new() {
         .set_node_lifecycle("broker-old", NodeLifecycle::Down)
         .await
         .expect("expired");
+    shared
+        .declare_node_dead("broker-old")
+        .await
+        .expect("declared dead");
     shared.delete_node("broker-old").await.expect("forgotten");
     assert!(shared.list_nodes().await.expect("nodes").is_empty());
 

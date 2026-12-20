@@ -2473,3 +2473,21 @@ async fn the_heartbeat_reports_released_in_memory_shards() {
     let _ = stop.send(());
     let _ = handle.await;
 }
+
+/// A directory that rotated its storage id names the old one when it
+/// registers under the new, so a control plane refuses a disk declared dead
+/// under the old id. A record of another rotation names nothing.
+#[test]
+fn a_registration_names_the_storage_id_it_rotated_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let (before, _) =
+        felix_storage::storage_identity::load_or_create(dir.path(), || [7; 16]).unwrap();
+    assert_eq!(super::rotated_from(Some(dir.path()), Some(before)), None);
+    let after = felix_storage::run_state::rotate_storage_id(dir.path(), [9; 16]).unwrap();
+    assert_eq!(
+        super::rotated_from(Some(dir.path()), Some(after)),
+        Some(before)
+    );
+    assert_eq!(super::rotated_from(Some(dir.path()), Some(before)), None);
+    assert_eq!(super::rotated_from(None, Some(after)), None);
+}

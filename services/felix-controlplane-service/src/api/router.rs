@@ -212,6 +212,10 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::post(api::nodes::reports::report_raft_floors),
         )
         .route(
+            "/v1/nodes/{node_id}/tenant-key-census",
+            axum::routing::put(api::nodes::key_census::report_tenant_key_census),
+        )
+        .route(
             "/v1/nodes/{node_id}/seal-report",
             axum::routing::post(api::nodes::seals::report_seal),
         )
@@ -333,6 +337,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/tenants/{tenant_id}/encryption-keys/{kid}",
             axum::routing::put(auth::encryption_keys::reseal_encryption_key),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/encryption-keys/{kid}/retirement",
+            axum::routing::get(auth::encryption_keys::key_retirement),
         )
         .route(
             "/v1/tenants/{tenant_id}/signing-keys/{kid}",

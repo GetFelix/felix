@@ -168,6 +168,9 @@ impl Propose for InMemoryStore {
                     .to_string(),
             )
         })?;
+        // Keeps what a tenant key retire relies on, as the Raft import does.
+        let (nodes, dead, seq) = self.tenant_key_fence().await;
+        state.fence_tenant_keys(nodes, dead, seq);
         InMemoryStore::import_state(self, state).await?;
         Ok(ImportOutcome::Imported)
     }

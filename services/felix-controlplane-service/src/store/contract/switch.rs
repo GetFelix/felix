@@ -404,7 +404,9 @@ async fn a_report_must_name_a_majority_with_the_sealer(store: &MetadataStore) {
     // Three copies and only the sealer's copy id recorded, so each refusal
     // below has one reason.
     let _ = store
-        .register_node(super::nodes::node("broker-z", 7502))
+        .register_node(super::nodes::on_new_disk(super::nodes::node(
+            "broker-z", 7502,
+        )))
         .await;
     clear(store).await;
     let mut wanted = assignment(0, "broker-x");

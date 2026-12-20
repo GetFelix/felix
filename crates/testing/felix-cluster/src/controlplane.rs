@@ -467,6 +467,7 @@ impl ControlPlane {
                     kid: sealed.id().to_string(),
                     sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
                     created_at_secs: 0,
+                    superseded_seq: 0,
                 },
             )
             .await

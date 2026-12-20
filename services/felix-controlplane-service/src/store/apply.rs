@@ -2,7 +2,7 @@
 //! state. The Raft state machine runs it for every committed entry and a
 //! standalone store runs it in place of a proposal, so both answer the same.
 use crate::store::AssignmentWrite;
-use crate::store::memory::{Decide, FleetRule, InMemoryStore, ShardCleanup};
+use crate::store::memory::{DeadRule, Decide, FleetRule, InMemoryStore, ShardCleanup};
 use crate::store::raft::command::{MetaCommand, MetaError, MetaResponse, MetaResult};
 
 /// What applying a command needs from whoever runs it: the join floor that
@@ -242,12 +242,24 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::RegisterNode { node } => {
-            let registered = store.apply_register_node(node, FleetRule::Ignore).await?;
+            let registered = store
+                .apply_register_node(node, FleetRule::Ignore, DeadRule::default())
+                .await?;
             hooks.node_reset(Some(&registered.node_id));
             Ok(MetaResponse::Node { node: registered })
         }
-        MetaCommand::RegisterNodeInFleet { node } => {
-            let registered = store.apply_register_node(node, FleetRule::Enforce).await?;
+        MetaCommand::RegisterNodeInFleet {
+            node,
+            replaced_storage_id,
+            dead_by_storage,
+        } => {
+            let dead = DeadRule {
+                by_storage: dead_by_storage,
+                replaced: replaced_storage_id.as_deref(),
+            };
+            let registered = store
+                .apply_register_node(node, FleetRule::Enforce, dead)
+                .await?;
             hooks.node_reset(Some(&registered.node_id));
             let fleet = store.enabled_fleet_features().await?;
             Ok(MetaResponse::RegisteredNode {
@@ -295,8 +307,9 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         MetaCommand::DeleteNode {
             node_id,
             forget_reports: _,
+            needs_dead,
         } => {
-            store.apply_delete_node(&node_id).await?;
+            store.apply_delete_node(&node_id, needs_dead).await?;
             hooks.node_reset(Some(&node_id));
             Ok(MetaResponse::Unit)
         }
@@ -460,8 +473,8 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .await
             .map(|assignment| MetaResponse::Assignment { assignment })
             .map_err(Into::into),
-        MetaCommand::DeclareNodeDead { node_id } => store
-            .apply_declare_node_dead(&node_id)
+        MetaCommand::DeclareNodeDead { node_id, unstored } => store
+            .apply_declare_node_dead(&node_id, unstored)
             .await
             .map(|declared| MetaResponse::DeclaredDead { declared })
             .map_err(Into::into),
@@ -647,10 +660,22 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
-        MetaCommand::AddTenantEncryptionKey { tenant_id, key } => store
-            .apply_add_tenant_encryption_key(&tenant_id, key)
+        MetaCommand::AddTenantEncryptionKey {
+            tenant_id,
+            key,
+            count,
+        } => store
+            .apply_add_tenant_encryption_key(&tenant_id, key, count)
             .await
             .map(|keys| MetaResponse::EncryptionKeys { keys })
+            .map_err(Into::into),
+        MetaCommand::StartTenantKeyCounter {} => Ok(MetaResponse::Count {
+            count: store.apply_start_tenant_key_counter().await,
+        }),
+        MetaCommand::RecordTenantKeyCensus { node_id, census } => store
+            .apply_record_tenant_key_census(&node_id, census)
+            .await
+            .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::ResealTenantEncryptionKey {
             tenant_id,
@@ -732,6 +757,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             mark_unplaced,
             raise_incarnation,
             lose_ordered,
+            fence_keys,
         } => {
             // A store with any history has consumers whose checkpoints
             // this would silently invalidate; only an operator saying
@@ -751,6 +777,12 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             state.forget_placed(mark_unplaced);
             if lose_ordered {
                 state.lose_ordered();
+            }
+            if fence_keys {
+                // From the store before the import, so every member keeps
+                // the same records and raises to the same counter.
+                let (nodes, dead, seq) = store.tenant_key_fence().await;
+                state.fence_tenant_keys(nodes, dead, seq);
             }
             if raise_incarnation {
                 // From the store before the import, so every member raises

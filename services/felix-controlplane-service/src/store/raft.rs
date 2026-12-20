@@ -19,6 +19,7 @@
 //! versioned command set on the other.
 pub mod command;
 mod identity;
+mod key_counter;
 pub(crate) mod soft_state;
 pub mod state_machine;
 mod target_history;
@@ -172,6 +173,11 @@ pub(crate) const TENANT_ENCRYPTION_KEYS_LEVEL: u16 = 64;
 /// root rotation (`MetaCommand::ResealTenantEncryptionKey`).
 pub(crate) const TENANT_KEY_RESEAL_LEVEL: u16 = 65;
 
+/// The metadata level whose members keep the tenant key counter and each
+/// node's tenant key census, and fence registrations, deletes and imports
+/// for tenant key retirement (`docs/tenant-key-retirement-design.md`).
+pub(crate) const TENANT_KEY_REPORTS_LEVEL: u16 = 66;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;
@@ -302,6 +308,7 @@ impl Propose for RaftGroup {
             mark_unplaced: false,
             raise_incarnation: false,
             lose_ordered: false,
+            fence_keys: false,
         };
         match self
             .handle
