@@ -6,8 +6,16 @@
 //! present but does not decode fails the open instead of reading as empty.
 //! It is rewritten whole (temporary, fsync, rename, directory fsync) so a
 //! crash leaves the old manifest or the new one and never a mix.
+//!
+//! Version 2 adds, per entry, the tenant key the shard's keyring was wrapped
+//! to when the segment was uploaded. Version 1 still loads, its entries
+//! naming no key. A broker that only knows version 1 refuses a version 2
+//! file at open instead of reading it wrongly.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+use felix_keys::KeyId;
 
 use crate::io::sync_dir;
 use crate::log::{Offset, SegmentDescriptor, SegmentId};
@@ -15,14 +23,40 @@ use crate::{Result, StorageError};
 
 /// `"FLOF"`.
 const MAGIC: u32 = 0x464C_4F46;
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
+/// The first version, whose entries carry no tenant key.
+const VERSION_WITHOUT_KEYS: u16 = 1;
 /// magic(4) + version(2) + reserved(2) + count(4)
 const HEADER_LEN: usize = 12;
 /// id, base, last, size, oldest and newest timestamp (8 each), checksum(4),
-/// key length(2), then the key.
+/// key length(2), then the key and, from version 2, the tenant key tag(1)
+/// and, for tag 1, the key id(16).
 const ENTRY_FIXED_LEN: usize = 6 * 8 + 4 + 2;
 const CRC_LEN: usize = 4;
+const TAG_UNKNOWN: u8 = 2;
+const TAG_NO_TENANT_KEY: u8 = 0;
+const TAG_TENANT_KEY: u8 = 1;
 pub(crate) const FILE_NAME: &str = "offload.manifest";
+
+/// The tenant key a keyring was wrapped to when a segment was uploaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadedUnder {
+    /// Recorded before manifests carried the key, so it is not known.
+    Unknown,
+    /// The shard has no tenant key, so no version can retire under it.
+    NoTenantKey,
+    Tenant(KeyId),
+}
+
+/// The tenant key versions a shard's offloaded segments name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct OffloadedKeys {
+    /// Every version some entry names.
+    pub(crate) versions: HashSet<KeyId>,
+    /// Some entry names no version, so the shard's tenant cannot be cleared
+    /// to retire any key.
+    pub(crate) unsure: bool,
+}
 
 /// One segment with a verified copy in the object store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +71,7 @@ pub(crate) struct ManifestEntry {
     pub(crate) oldest_timestamp_micros: u64,
     pub(crate) newest_timestamp_micros: u64,
     pub(crate) key: String,
+    pub(crate) uploaded_under: UploadedUnder,
 }
 
 impl ManifestEntry {
@@ -60,6 +95,21 @@ pub(crate) struct Manifest {
 impl Manifest {
     pub(crate) fn entries(&self) -> &[ManifestEntry] {
         &self.entries
+    }
+
+    /// The tenant key versions the entries name, for the key census.
+    pub(crate) fn tenant_keys(&self) -> OffloadedKeys {
+        let mut keys = OffloadedKeys::default();
+        for entry in &self.entries {
+            match entry.uploaded_under {
+                UploadedUnder::Unknown => keys.unsure = true,
+                UploadedUnder::NoTenantKey => {}
+                UploadedUnder::Tenant(id) => {
+                    keys.versions.insert(id);
+                }
+            }
+        }
+        keys
     }
 
     /// Whether `descriptor` has a recorded copy.
@@ -133,12 +183,51 @@ impl Manifest {
                 + self
                     .entries
                     .iter()
-                    .map(|entry| ENTRY_FIXED_LEN + entry.key.len())
+                    .map(|entry| ENTRY_FIXED_LEN + entry.key.len() + 17)
                     .sum::<usize>()
                 + CRC_LEN,
         );
         out.extend_from_slice(&MAGIC.to_be_bytes());
         out.extend_from_slice(&VERSION.to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
+        for entry in &self.entries {
+            for value in [
+                entry.segment_id,
+                entry.base_offset,
+                entry.last_offset,
+                entry.size_bytes,
+                entry.oldest_timestamp_micros,
+                entry.newest_timestamp_micros,
+            ] {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            out.extend_from_slice(&entry.checksum.to_be_bytes());
+            out.extend_from_slice(&(entry.key.len() as u16).to_be_bytes());
+            out.extend_from_slice(entry.key.as_bytes());
+            match entry.uploaded_under {
+                // A v1 entry carried into a v2 file stays unknown. Writing it
+                // as "no tenant key" would say a retire is safe when nothing
+                // does.
+                UploadedUnder::Unknown => out.push(TAG_UNKNOWN),
+                UploadedUnder::NoTenantKey => out.push(TAG_NO_TENANT_KEY),
+                UploadedUnder::Tenant(id) => {
+                    out.push(TAG_TENANT_KEY);
+                    out.extend_from_slice(id.as_bytes());
+                }
+            }
+        }
+        let crc = crate::segment::format::crc32(&[&out]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    /// The bytes an older broker wrote: version 1, no tenant key per entry.
+    #[cfg(test)]
+    pub(crate) fn encode_v1(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC.to_be_bytes());
+        out.extend_from_slice(&VERSION_WITHOUT_KEYS.to_be_bytes());
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
         for entry in &self.entries {
@@ -170,7 +259,11 @@ impl Manifest {
             return None;
         }
         let mut reader = Reader { bytes: body };
-        if reader.u32()? != MAGIC || reader.u16()? != VERSION {
+        if reader.u32()? != MAGIC {
+            return None;
+        }
+        let version = reader.u16()?;
+        if version != VERSION && version != VERSION_WITHOUT_KEYS {
             return None;
         }
         reader.take(2)?;
@@ -186,6 +279,18 @@ impl Manifest {
             let checksum = reader.u32()?;
             let key_len = reader.u16()? as usize;
             let key = String::from_utf8(reader.take(key_len)?.to_vec()).ok()?;
+            let uploaded_under = if version == VERSION_WITHOUT_KEYS {
+                UploadedUnder::Unknown
+            } else {
+                match reader.take(1)?[0] {
+                    TAG_UNKNOWN => UploadedUnder::Unknown,
+                    TAG_NO_TENANT_KEY => UploadedUnder::NoTenantKey,
+                    TAG_TENANT_KEY => {
+                        UploadedUnder::Tenant(KeyId::from_bytes(reader.take(16)?.try_into().ok()?))
+                    }
+                    _ => return None,
+                }
+            };
             if last_offset < base_offset {
                 return None;
             }
@@ -199,6 +304,7 @@ impl Manifest {
                     oldest_timestamp_micros,
                     newest_timestamp_micros,
                     key,
+                    uploaded_under,
                 })
                 .ok()?;
         }

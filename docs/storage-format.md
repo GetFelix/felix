@@ -2478,6 +2478,16 @@ segment with a verified copy in the object store, ordered by base offset.
  end-4   4  crc          u32  crc32 over every byte before it
 ```
 
+The current version is 2. The tenant key tag and id record which tenant key
+the shard's keyring was wrapped to when the segment was uploaded. A rewrap
+later does not change them. They are what the tenant key census counts for
+offloaded segments, so a version is not retired while an entry names it.
+Version 1, which has no tag, still loads, and each of its entries reads as
+"not known": the census then reports the shard's tenant as unsure until
+retention or a truncation removes those entries. The next write of the file
+produces version 2 and keeps those entries at tag 2. A broker that predates
+version 2 refuses the file at open, since an unknown version does not decode.
+
 A key is `<node id>/<shard directory name>/<base offset>-<segment id>.segment`,
 with both numbers zero-padded to 20 digits. The node id keeps replicas of one
 shard apart when brokers share an offload directory. Entries written by

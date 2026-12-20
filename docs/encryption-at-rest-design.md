@@ -346,7 +346,9 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   the open shards' keyrings still on an older key. Closed shards, `.kept/`
   copies, staged Raft snapshots and offloaded copies are neither rewrapped
   nor counted, so a 0 there does not mean an older tenant key can be
-  destroyed. Retiring an old version safely is not built yet (#3953).
+  destroyed. Each offload manifest entry records the tenant key its
+  keyring was wrapped to at upload (`docs/storage-format.md`), so the
+  versions offloaded segments name can be counted. Retiring an old version safely is not built yet (#3953).
 - **The root key** rotates by rewrapping each tenant key's private half, one
   metadata command per tenant key version. With a root key file:
   1. `felix-broker encryption-root generate --out new.key` writes the new
