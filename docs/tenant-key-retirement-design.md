@@ -1,6 +1,9 @@
 # Retiring old tenant encryption keys: design
 
-Status: proposed for 0.9.0 (#3953). It extends "Rotation and re-encryption"
+Status: proposed for 0.9.0 (#3953). The reports of step 6 are
+implemented; nothing is retired yet (step 7). The census does not count
+offloaded segments by version yet, so a broker that offloads reports its
+census incomplete. It extends "Rotation and re-encryption"
 in [`encryption-at-rest-design.md`](encryption-at-rest-design.md), which
 explains the keys involved.
 
