@@ -157,9 +157,17 @@ const RUNBOOK: &str =
 
 /// Run the runbook's `copy_shard` on a shard directory; whether it succeeded.
 fn documented_copy(from: &Path, to: &Path) -> bool {
+    documented_copy_after("", from, to)
+}
+
+/// [`documented_copy`] with `prelude` run first, to stand in for a broker.
+fn documented_copy_after(prelude: &str, from: &Path, to: &Path) -> bool {
     let start = RUNBOOK.find("copy_shard() (").expect("the copy function");
     let end = start + RUNBOOK[start..].find("\n   )\n").expect("its end") + "\n   )\n".len();
-    let script = format!("{}\ncopy_shard \"$1\" \"$2\"\n", &RUNBOOK[start..end]);
+    let script = format!(
+        "{prelude}\n{}\ncopy_shard \"$1\" \"$2\"\n",
+        &RUNBOOK[start..end]
+    );
     std::process::Command::new("sh")
         .args(["-c", &script, "sh"])
         .args([from, to])
@@ -221,6 +229,31 @@ fn the_documented_copy_takes_a_whole_raft_shard_directory() {
             .collect();
         copied.sort();
         assert_eq!(copied, kept);
+    }
+}
+
+/// **The documented copy fails when the broker drops the log's head under
+/// it.** `raft-purged` was copied first, so it would not match the segments
+/// that followed.
+#[test]
+fn the_documented_copy_fails_when_the_log_changes_under_it() {
+    for changed in ["raft-purged"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (live, copy) = (dir.path().join("live"), dir.path().join("backup"));
+        std::fs::create_dir_all(&live).expect("live dir");
+        for name in ["00000000000000000001.frames", changed] {
+            std::fs::write(live.join(name), name).expect("write");
+        }
+        let broker = format!(
+            "cp() {{ command cp \"$@\"; case $2 in *.frames) echo new > '{}' ;; esac; }}",
+            live.join(changed).display()
+        );
+        assert!(!documented_copy_after(&broker, &live, &copy), "{changed}");
+        assert!(
+            !copy.exists(),
+            "{changed}: a failed copy looks like a backup"
+        );
+        assert!(documented_copy(&live, &copy), "{changed}: the next try");
     }
 }
 
