@@ -67,6 +67,12 @@
 //! shard's open is refused, and the refresher is woken to ask about that
 //! tenant; the open succeeds on retry.
 //!
+//! That "no key" answer stands until a refresh lists the tenant, or until
+//! the stream, cache or assignment feed names it as encrypting beside what
+//! it lists ([`TenantKeyStore::tenant_encrypts`]). So nothing made, or moved
+//! here, after a tenant's first key opens in the clear, however long the
+//! next refresh takes.
+//!
 //! A shard that opened before its tenant had a key stays plaintext until it
 //! next opens: the keyring is made when a shard opens, not when a key
 //! arrives.
@@ -354,6 +360,14 @@ impl Status {
         }
     }
 
+    /// The control plane named `tenant` as encrypting, beside something
+    /// whose shards this broker may be about to open.
+    pub(crate) fn tenant_encrypts(&self, tenant: &str) {
+        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
+            store.tenant_encrypts(tenant);
+        }
+    }
+
     pub(crate) fn report(&self) -> StatusReport {
         StatusReport {
             unresolved_tenants: self.pending.lock().len(),
@@ -460,8 +474,9 @@ pub(crate) struct TenantKeyStore {
     plaintext: RwLock<HashSet<String>>,
     /// Tenants asked about while unknown, for the refresher to resolve.
     unresolved: Mutex<HashSet<String>>,
-    /// Tenants any snapshot listed, whether or not their keys opened. The
-    /// control plane has said these have a key, so a per-tenant answer of
+    /// Tenants any snapshot listed, whether or not their keys opened, or a
+    /// catalog or assignment feed named as encrypting. The control plane has
+    /// said these have a key, so a per-tenant answer of
     /// "none" that was in flight meanwhile is stale.
     listed: RwLock<HashSet<String>>,
     /// Counts tenant deletions. A per-tenant answer is taken only if none
@@ -678,6 +693,25 @@ impl TenantKeyStore {
         self.forgotten
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         plaintext.remove(tenant);
+    }
+
+    /// `tenant` has a key, whether or not it is held here yet: a "no key"
+    /// answer from before its first key no longer stands, and one still in
+    /// flight, or from a control-plane member that lags, is not taken. Until
+    /// the key arrives the tenant is unknown, so its shards are refused.
+    fn tenant_encrypts(&self, tenant: &str) {
+        if self.listed.read().contains(tenant) {
+            return;
+        }
+        let mut plaintext = self.plaintext.write();
+        self.listed.write().insert(tenant.to_owned());
+        if plaintext.remove(tenant) {
+            tracing::info!(
+                tenant,
+                "a tenant without an encryption key now has one; its shards open once the key \
+                 arrives"
+            );
+        }
     }
 
     /// The status the store reports into.

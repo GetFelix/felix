@@ -320,7 +320,11 @@ sealed form.
   every control-plane member is at metadata level 64, and `409` once the
   tenant holds 16 key versions. Retired versions do not count, so a retire
   frees a slot. `503` with code `not_ready` while the
-  metadata group has not recorded its identity.
+  metadata group has not recorded its identity. The first key turns
+  encryption on: a stream or cache created after this answers is encrypted
+  from its first segment, provided every broker and control-plane member is on
+  0.9 and `encrypted_storage` is finalized. A shard that is already open stays
+  in the clear until it next opens.
 - `GET /v1/tenants/{tenant_id}/encryption-keys` -> requires
   `node.view:cluster:*`. The sealed keys, for brokers; `404` when the tenant
   has none.
@@ -951,6 +955,11 @@ Every snapshot and change-feed page (tenants, namespaces, streams, caches)
 also carries the metadata group's `group_id` once it is recorded, so a broker
 can tell it has reached a different group than the one it kept data from. It is left out where there is none, which is
 the in-memory backend and a Raft group that has not recorded it yet.
+
+Snapshot and change-feed pages for streams, caches and shard assignments also
+carry `encrypting_tenants`, the tenants of the page's items that have an
+encryption key, so a broker never opens their shards in the clear while it
+waits for the key. It is left out while empty.
 
 A broker loads each snapshot once, then asks for changes from the snapshot's
 `next_seq`. The snapshot's items and `next_seq` are read at one point, so the

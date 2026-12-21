@@ -2362,3 +2362,62 @@ fn salvage_keeps_a_version_it_cannot_prove_unneeded() {
     assert!(store.by_id("t1", first_id).is_none());
     assert!(store.by_id("t1", second_id).is_some());
 }
+
+/// A tenant found without a key gets its first one. Once a feed names it as
+/// encrypting it is refused, not opened in the clear, though no refresh has
+/// listed the key; a lagging member still answering "none" changes nothing;
+/// and the key resolves it without waiting for the interval.
+#[tokio::test]
+async fn a_tenant_named_as_encrypting_is_no_longer_plaintext_before_any_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let source = source(base_url, dir.path());
+    let store = Arc::new(store(root));
+    let status = store.status_handle();
+    status.attach(&store);
+    let (mut last, mut retry_at) = (None, Backoff::default());
+    store.status("t1");
+    resolve_unresolved(&store, &source, &mut last, &mut retry_at)
+        .await
+        .1
+        .unwrap();
+    assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
+
+    let asked_at = store.generation();
+    status.tenant_encrypts("t1");
+    assert!(
+        matches!(store.status("t1"), TenantStatus::Unknown),
+        "a shard would open in the clear after the first key"
+    );
+    assert!(
+        !store.mark_plaintext("t1", asked_at),
+        "a lagging member's answer was taken"
+    );
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&key], &key))]));
+    resolve_unresolved(&store, &source, &mut last, &mut retry_at)
+        .await
+        .1
+        .unwrap();
+    match store.status("t1") {
+        TenantStatus::Encrypts(held) => assert_eq!(held.public_key().id(), id),
+        _ => panic!("the key was not taken"),
+    }
+}
+
+/// Naming a tenant whose key is held changes nothing.
+#[test]
+fn naming_a_tenant_whose_key_is_held_keeps_it_open() {
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+        .unwrap();
+    store.tenant_encrypts("t1");
+    assert!(matches!(store.status("t1"), TenantStatus::Encrypts(_)));
+}

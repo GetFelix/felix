@@ -179,6 +179,8 @@ pub struct Broker {
     tenant_removed: std::sync::OnceLock<TenantRemoved>,
     /// Told when a tenant is added to the registry.
     tenant_added: std::sync::OnceLock<TenantRemoved>,
+    /// Told which tenants the control plane names as encrypting.
+    tenant_encrypts: std::sync::OnceLock<TenantRemoved>,
     /// Whether a follower of a shard on Raft serves reads that could start
     /// below a floor, once the node says. Unset sends them to the leader.
     raft_follower_reads: std::sync::OnceLock<NodeGate>,
@@ -282,6 +284,7 @@ impl Broker {
             follower_reads: std::sync::OnceLock::new(),
             tenant_removed: std::sync::OnceLock::new(),
             tenant_added: std::sync::OnceLock::new(),
+            tenant_encrypts: std::sync::OnceLock::new(),
             raft_follower_reads: std::sync::OnceLock::new(),
             head_trims: std::sync::OnceLock::new(),
             raft_head_trims: std::sync::OnceLock::new(),
@@ -504,6 +507,21 @@ impl Broker {
     /// like no change, and what was learned about the old tenant is stale.
     pub fn tenant_listed(&self, tenant_id: &str) {
         if let Some(hook) = self.tenant_added.get() {
+            (hook.0)(tenant_id);
+        }
+    }
+
+    /// Call `hook` with the tenant's id whenever the control plane names it
+    /// as encrypting. Set once; a later call is ignored.
+    pub fn on_tenant_encrypts(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.tenant_encrypts.set(TenantRemoved(Arc::new(hook)));
+    }
+
+    /// Tell the [`Self::on_tenant_encrypts`] hook that `tenant` has an
+    /// encryption key. Call it before acting on what the same control-plane
+    /// answer lists, so no shard of it opens in the clear.
+    pub fn tenant_encrypts(&self, tenant_id: &str) {
+        if let Some(hook) = self.tenant_encrypts.get() {
             (hook.0)(tenant_id);
         }
     }

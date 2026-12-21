@@ -333,6 +333,30 @@ not hold up other tenants' streams or readiness. A tenant the control plane
 deletes is forgotten as unknown or listed, so one made again under the same id
 is asked about anew.
 
+A tenant's first key can arrive after the broker was told the tenant has
+none, and that answer stands until the next refresh. So the control plane
+also names encrypting tenants where a broker learns what to open: each
+snapshot and change page of streams, caches and shard assignments lists, in
+`encrypting_tenants`, the tenants of its items that have a key. The broker
+takes the names before the items: the "no key" answer is dropped, a later one
+from a lagging control-plane member is not taken, and the tenant is unknown,
+so its shards are refused until the key arrives. The control plane reads the
+keys after the items, and both come from one log, so an item made after a key
+is never listed without the name. So on a fleet that has finalized
+`encrypted_storage`, once `POST /v1/tenants/{t}/encryption-keys` has answered, any stream or cache
+created afterwards, and any shard placed on a broker afterwards, is sealed
+from its first segment. It holds for a new tenant and for one that was
+plaintext until then. A shard assigned before the key was added can still open
+in the clear for up to one sync interval after it. It then holds what it would
+have held had it opened a moment earlier, and is sealed at its next open.
+
+The names are worked out as the page is answered. Nothing new is replicated,
+so this needs no metadata level. An older broker ignores the field and an
+older control plane leaves it out; in both cases the gap lasts until the
+refresh, as before. Creating a tenant together with its first key was
+considered and left out. It would not help a tenant that exists already, and
+a stream created after the key is covered without it.
+
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,
 "`keyring`: a shard's wrapped data keys"). The code is in

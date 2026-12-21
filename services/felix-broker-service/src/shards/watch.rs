@@ -329,6 +329,10 @@ enum ChangeOp {
 struct SnapshotResponse {
     items: Vec<SnapshotItem>,
     next_seq: u64,
+    /// The tenants `items` name that have an encryption key. Absent from a
+    /// control plane that predates it: no claim.
+    #[serde(default)]
+    encrypting_tenants: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +400,9 @@ impl PreviousSet {
 struct ChangesResponse {
     items: Vec<ShardAssignmentChange>,
     next_seq: u64,
+    /// As in [`SnapshotResponse`].
+    #[serde(default)]
+    encrypting_tenants: Vec<String>,
 }
 
 /// What this broker currently believes about shard ownership.
@@ -862,6 +869,18 @@ pub fn check_continuity(since: u64, first_seq: Option<u64>, next_seq: u64) -> Op
     }
 }
 
+/// Called with each tenant an assignment answer names as encrypting, before
+/// the answer's assignments are taken.
+pub type TenantEncrypts = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn note_encrypting(encrypts: &Option<TenantEncrypts>, tenants: &[String]) {
+    if let Some(encrypts) = encrypts {
+        for tenant in tenants {
+            encrypts(tenant);
+        }
+    }
+}
+
 /// Follow shard ownership until `shutdown` fires.
 ///
 /// Never returns an error: the control plane being unreachable is not a reason
@@ -876,6 +895,9 @@ pub fn check_continuity(since: u64, first_seq: Option<u64>, next_seq: u64) -> Op
 /// withheld the target of a stream shard this broker holds none for is read
 /// again by a snapshot, an `interval` later and then backing off to
 /// [`MAX_REREAD`], until no such shard is withheld. Polls go on between them.
+///
+/// `encrypts` hears of each tenant the feed names as encrypting before a
+/// shard of it can open here.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     link: impl ControlPlaneLink,
@@ -888,6 +910,7 @@ pub async fn run(
     interval: Duration,
     lease: Option<Arc<crate::cluster::lease::LeaseState>>,
     reread_withheld: bool,
+    encrypts: Option<TenantEncrypts>,
     shutdown: CancellationToken,
 ) {
     if let Some(lease) = &lease {
@@ -955,9 +978,9 @@ pub async fn run(
             result = async {
                 match checkpoint {
                     Some(since) if !rereading => {
-                        poll(&link, token, &ownership, since, wait).await
+                        poll(&link, token, &ownership, &encrypts, since, wait).await
                     }
-                    _ => snapshot(&link, token, &ownership, floor).await,
+                    _ => snapshot(&link, token, &ownership, &encrypts, floor).await,
                 }
             } => result,
         };
@@ -1159,6 +1182,7 @@ async fn snapshot(
     link: &impl ControlPlaneLink,
     bearer: Option<&str>,
     ownership: &Arc<RwLock<ShardOwnership>>,
+    encrypts: &Option<TenantEncrypts>,
     floor: u64,
 ) -> Result<Progress> {
     let response: SnapshotResponse = decode(
@@ -1170,6 +1194,7 @@ async fn snapshot(
         return Ok(Progress::Behind);
     }
 
+    note_encrypting(encrypts, &response.encrypting_tenants);
     let count = response.items.len();
     let (items, first, previous) = seed_of(response.items);
     ownership
@@ -1192,6 +1217,7 @@ async fn poll(
     link: &impl ControlPlaneLink,
     bearer: Option<&str>,
     ownership: &Arc<RwLock<ShardOwnership>>,
+    encrypts: &Option<TenantEncrypts>,
     since: u64,
     wait: Duration,
 ) -> Result<Progress> {
@@ -1212,6 +1238,7 @@ async fn poll(
 
     let mut changed = false;
     if !response.items.is_empty() {
+        note_encrypting(encrypts, &response.encrypting_tenants);
         changed = ownership.write().await.apply_changes(&response.items);
         mm::record_applied(response.items.len());
     }

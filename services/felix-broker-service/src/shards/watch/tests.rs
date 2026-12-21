@@ -764,6 +764,7 @@ async fn an_answer_from_behind_the_checkpoint_rolls_nothing_back() {
         Duration::from_millis(10),
         None,
         false,
+        None,
         shutdown.clone(),
     ));
 
@@ -1007,6 +1008,7 @@ async fn a_fake_link_drives_the_watch() {
         Duration::from_millis(10),
         None,
         false,
+        None,
         shutdown.clone(),
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1098,6 +1100,7 @@ async fn a_renewal_after_a_surrender_waits_for_the_feed_head_it_was_accepted_at(
         Duration::from_millis(10),
         Some(Arc::clone(&lease)),
         false,
+        None,
         shutdown.clone(),
     ));
     let seeded = async {
@@ -1245,6 +1248,7 @@ async fn a_withheld_target_is_read_again_until_it_is_not() {
         Duration::from_millis(10),
         None,
         true,
+        None,
         shutdown.clone(),
     ));
     let got = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1355,6 +1359,7 @@ async fn a_target_right_after_a_change_that_moved_nothing_is_not_held_to_the_int
         Duration::from_secs(60),
         None,
         true,
+        None,
         shutdown.clone(),
     ));
     let got = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1493,6 +1498,7 @@ async fn withheld_rereads_back_off_and_stop_once_every_untargeted_shard_has_one(
         Duration::from_millis(100),
         None,
         true,
+        None,
         shutdown.clone(),
     ));
     let targeted = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1537,5 +1543,77 @@ async fn withheld_rereads_back_off_and_stop_once_every_untargeted_shard_has_one(
     assert!(
         held.get(&key(0)).expect("shard 0").target.is_some(),
         "held target kept"
+    );
+}
+
+/// Both assignment answers name encrypting tenants before the assignments
+/// beside them are taken, so no shard opens on them first.
+#[tokio::test]
+async fn an_encrypting_tenant_is_told_before_its_assignment_is_taken() {
+    use axum::{Json, Router, routing::get};
+
+    let assignment = |tenant: &str| {
+        serde_json::json!({
+            "tenant_id": tenant, "namespace": "ns", "stream": "orders",
+            "shard": 0, "leader": "b1", "generation": 1, "state": "active"
+        })
+    };
+    let snapshot = serde_json::json!({
+        "items": [assignment("a")], "next_seq": 1, "encrypting_tenants": ["a"],
+    });
+    let page = serde_json::json!({
+        "items": [{
+            "seq": 1, "op": "assigned",
+            "key": { "tenant_id": "b", "namespace": "ns", "stream": "orders", "shard": 0 },
+            "assignment": assignment("b"),
+        }],
+        "next_seq": 2, "encrypting_tenants": ["b"],
+    });
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get(move || async move { Json(snapshot) }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get(move || async move { Json(page) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let ownership = Arc::new(RwLock::new(ShardOwnership::default()));
+    let told: Arc<std::sync::Mutex<Vec<(String, u64)>>> = Arc::default();
+    let encrypts: Option<TenantEncrypts> = Some(Arc::new({
+        let told = Arc::clone(&told);
+        // The count moves with every assignment taken.
+        let changes = ownership.read().await.changes();
+        move |tenant: &str| {
+            told.lock()
+                .unwrap()
+                .push((tenant.to_owned(), changes.load(Ordering::SeqCst)));
+        }
+    }));
+    let link = felix_replication::controlplane_link::HttpControlPlaneLink::new(
+        reqwest::Client::new(),
+        &format!("http://{addr}"),
+    );
+    let before = ownership.read().await.changes().load(Ordering::SeqCst);
+    super::snapshot(&link, None, &ownership, &encrypts, 0)
+        .await
+        .expect("snapshot");
+    let seeded = ownership.read().await.changes().load(Ordering::SeqCst);
+    assert!(seeded > before);
+    super::poll(&link, None, &ownership, &encrypts, 1, Duration::ZERO)
+        .await
+        .expect("poll");
+    server.abort();
+    assert_eq!(
+        *told.lock().unwrap(),
+        [("a".to_owned(), before), ("b".to_owned(), seeded)]
     );
 }

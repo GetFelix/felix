@@ -29,6 +29,19 @@ pub(super) async fn all(
         .collect()
 }
 
+/// Which of `tenants` have a key, sorted.
+pub(super) async fn encrypting(
+    store: &InMemoryStore,
+    tenants: &std::collections::BTreeSet<&str>,
+) -> Vec<String> {
+    let keys = store.tenant_encryption_keys.read().await;
+    tenants
+        .iter()
+        .filter(|tenant| keys.contains_key(**tenant))
+        .map(|tenant| (*tenant).to_owned())
+        .collect()
+}
+
 /// Most key versions a tenant may hold, retired ones not counted. Each is a
 /// multi-KB sealed blob kept in every replica's state and in every
 /// snapshot; a retire removes one and frees its slot. Checked in apply so

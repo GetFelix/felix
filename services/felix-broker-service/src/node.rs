@@ -796,6 +796,11 @@ where
         let status = Arc::clone(&tenant_key_status);
         move |tenant| status.tenant_added(tenant)
     });
+    // ... as does one a feed names as encrypting.
+    broker.on_tenant_encrypts({
+        let status = Arc::clone(&tenant_key_status);
+        move |tenant| status.tenant_encrypts(tenant)
+    });
     let controlplane_task = sync::spawn_catalog_sync(
         &config,
         &broker,

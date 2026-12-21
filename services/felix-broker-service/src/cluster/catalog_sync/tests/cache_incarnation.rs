@@ -55,6 +55,7 @@ fn delete_then_create(
         },
     ];
     CacheChangesResponse {
+        encrypting_tenants: Vec::new(),
         items: items
             .into_iter()
             .filter(|change| change.seq.is_some_and(|seq| seq >= since))
@@ -105,6 +106,7 @@ fn router_with(
             "/v1/streams/snapshot",
             get(|| async {
                 Json(StreamSnapshotResponse {
+                    encrypting_tenants: Vec::new(),
                     group_id: None,
                     items: vec![],
                     next_seq: 1,
@@ -144,6 +146,7 @@ fn router_with(
             "/v1/streams/changes",
             get(|| async {
                 Json(StreamChangesResponse {
+                    encrypting_tenants: Vec::new(),
                     items: vec![],
                     next_seq: 1,
                     group_id: None,
@@ -244,6 +247,7 @@ async fn a_snapshot_tombstone_deletes_a_cache_missed_while_down() -> Result<()> 
     assert!(old.exists());
 
     let recreated = || CacheSnapshotResponse {
+        encrypting_tenants: Vec::new(),
         group_id: None,
         items: vec![cache(9)],
         next_seq: 12,
@@ -257,6 +261,7 @@ async fn a_snapshot_tombstone_deletes_a_cache_missed_while_down() -> Result<()> 
     sync(
         &broker,
         router_with(recreated, |_| CacheChangesResponse {
+            encrypting_tenants: Vec::new(),
             items: vec![],
             next_seq: 12,
             group_id: None,
@@ -272,6 +277,7 @@ async fn a_snapshot_tombstone_deletes_a_cache_missed_while_down() -> Result<()> 
 
 fn at_five() -> CacheSnapshotResponse {
     CacheSnapshotResponse {
+        encrypting_tenants: Vec::new(),
         group_id: None,
         items: vec![cache(5)],
         next_seq: 1,
@@ -334,6 +340,7 @@ async fn a_delete_naming_no_incarnation_keeps_the_data_for_a_recreate_at_zero() 
         &broker,
         router_with(
             || CacheSnapshotResponse {
+                encrypting_tenants: Vec::new(),
                 group_id: None,
                 items: vec![cache(0)],
                 next_seq: 1,

@@ -156,6 +156,7 @@ pub(super) async fn sync_into(
         match fetch_cache_snapshot(source, bearer).await {
             Ok(snapshot) => {
                 admit_group(state, snapshot.group_id.as_deref(), "cache snapshot")?;
+                note_encrypting(broker, &snapshot.encrypting_tenants);
                 // Deletes first, as for streams.
                 let tombstones: Vec<_> = snapshot
                     .tombstones
@@ -231,6 +232,7 @@ pub(super) async fn sync_into(
         match fetch_snapshot(source, bearer).await {
             Ok(snapshot) => {
                 admit_group(state, snapshot.group_id.as_deref(), "stream snapshot")?;
+                note_encrypting(broker, &snapshot.encrypting_tenants);
                 // Deletes first: the data of every incarnation a tombstone
                 // covers goes, whether or not this broker heard of it.
                 let tombstones: Vec<_> = snapshot
@@ -436,6 +438,7 @@ pub(super) async fn sync_into(
                 }
                 // Follow until a page comes back empty: a full page stops short of the tail.
                 let more = !changes.items.is_empty() && changes.next_seq > state.next_cache_seq;
+                note_encrypting(broker, &changes.encrypting_tenants);
                 for change in changes.items {
                     let applied = change.seq;
                     match change.op {
@@ -516,6 +519,7 @@ pub(super) async fn sync_into(
                 }
                 // Follow until a page comes back empty: a full page stops short of the tail.
                 let more = !changes.items.is_empty() && changes.next_seq > state.next_stream_seq;
+                note_encrypting(broker, &changes.encrypting_tenants);
                 for change in changes.items {
                     let applied = change.seq;
                     match change.op {
@@ -585,6 +589,15 @@ pub(super) async fn sync_into(
         }
     }
     Ok(())
+}
+
+/// Tell the broker which tenants an answer names as encrypting, before any
+/// of what it lists is registered: a shard opened by a "no key" answer from
+/// before the tenant's first key would be written in the clear.
+fn note_encrypting(broker: &Broker, tenants: &[String]) {
+    for tenant in tenants {
+        broker.tenant_encrypts(tenant);
+    }
 }
 
 /// Check an answer's group before any of it is applied. Another group, or

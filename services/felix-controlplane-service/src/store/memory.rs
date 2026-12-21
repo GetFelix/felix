@@ -1348,6 +1348,13 @@ impl InMemoryStore {
         encryption_keys::all(self).await
     }
 
+    pub(crate) async fn encrypting_tenants(
+        &self,
+        tenants: &std::collections::BTreeSet<&str>,
+    ) -> Vec<String> {
+        encryption_keys::encrypting(self, tenants).await
+    }
+
     pub(crate) async fn apply_add_tenant_encryption_key(
         &self,
         tenant_id: &str,

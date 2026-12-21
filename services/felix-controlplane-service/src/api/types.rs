@@ -258,6 +258,11 @@ pub struct StreamSnapshotResponse {
     /// where there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// The tenants `items` name that have an encryption key, read after
+    /// `items`: a broker opens no shard of these in the clear. Left out
+    /// while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypting_tenants: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
@@ -271,6 +276,11 @@ pub struct StreamChangesResponse {
     /// where there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// The tenants `items` name that have an encryption key, read after
+    /// `items`: a broker opens no shard of these in the clear. Left out
+    /// while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypting_tenants: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
@@ -296,6 +306,11 @@ pub struct CacheSnapshotResponse {
     /// where there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// The tenants `items` name that have an encryption key, read after
+    /// `items`: a broker opens no shard of these in the clear. Left out
+    /// while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypting_tenants: Vec<String>,
 }
 
 /// The cluster's identity, recorded once when the metadata group forms.
@@ -324,6 +339,11 @@ pub struct CacheChangesResponse {
     /// where there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// The tenants `items` name that have an encryption key, read after
+    /// `items`: a broker opens no shard of these in the clear. Left out
+    /// while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypting_tenants: Vec<String>,
 }
 
 /// A broker's report that it is alive.
@@ -704,6 +724,11 @@ pub struct ShardAssignmentSnapshotResponse {
     /// Where to start polling changes. A consumer that applies this snapshot and
     /// then polls from here sees every committed change exactly once.
     pub next_seq: u64,
+    /// The tenants `items` name that have an encryption key, read after
+    /// `items`: a broker opens no shard of these in the clear. Left out
+    /// while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypting_tenants: Vec<String>,
 }
 
 /// A seal leader's report of its shard's seal.
@@ -790,6 +815,11 @@ pub struct SealGiveUpResponse {
 pub struct ShardAssignmentChangesResponse {
     pub items: Vec<RoutedShardAssignmentChange>,
     pub next_seq: u64,
+    /// The tenants `items` name that have an encryption key, read after
+    /// `items`: a broker opens no shard of these in the clear. Left out
+    /// while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypting_tenants: Vec<String>,
 }
 
 /// Where a move in progress has got to.
