@@ -71,10 +71,15 @@ TELEMETRY_MACRO = re.compile(r't_(?:counter|gauge|histogram)!\(\s*"(felix_[a-z0-
 CONST = re.compile(r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:\'static\s+)?str\s*=\s*"(felix_[a-z0-9_]+)"')
 COMMENT = re.compile(r"^\s*//.*$", flags=re.M)
 # Functions that take a metric's name and record it.
-RECORDERS = ("QueueBytes::new", "decrement_depth", "reset_local_depth_only")
+RECORDERS = (
+    "QueueBytes::new",
+    "decrement_depth",
+    "enqueue_with_policy",
+    "reset_local_depth_only",
+)
 METRIC = r'(?:"(felix_[a-z0-9_]+)"|(?:\w+::)*([A-Z][A-Z0-9_]*)\b)'
 RECORDED = re.compile(r"\b(?:t_)?(?:counter|gauge|histogram)!\s*[({\[]\s*" + METRIC)
-PASSED = re.compile(r"\b(?:" + "|".join(RECORDERS) + r')\s*\([^;"]*"(felix_[a-z0-9_]+)"')
+PASSED = re.compile(r"\b(?:" + "|".join(RECORDERS) + r")\s*\(")
 SUFFIXES = ("_sum", "_count")
 
 failures: list[str] = []
@@ -130,9 +135,20 @@ def recording_files(files: dict[str, str]) -> dict[str, set[str]]:
             names = [literal] if literal else [own] if own else by_crate.values()
             for name in names:
                 recorded[name].add(path)
-        for name in PASSED.findall(text):
-            recorded[name].add(path)
+        for call in PASSED.finditer(text):
+            for name in LITERAL.findall(arguments(text, call.end())):
+                recorded[name].add(path)
     return recorded
+
+
+def arguments(text: str, start: int) -> str:
+    """The text of a call's arguments, from just after its open parenthesis."""
+    depth = 1
+    for end in range(start, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[end], 0)
+        if depth == 0:
+            return text[start:end]
+    return text[start:]
 
 
 def crate_of(path: str) -> str:
