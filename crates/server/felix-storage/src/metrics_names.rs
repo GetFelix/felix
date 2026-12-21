@@ -94,8 +94,9 @@ pub const RAFT_LOG_ADMIT_WAIT_SECONDS: &str = "felix_storage_raft_log_admit_wait
 /// Raft log segment rolls that found no spare segment ready and created the
 /// file under the log's lock.
 pub const RAFT_LOG_ROLL_FALLBACK_TOTAL: &str = "felix_storage_raft_log_roll_fallback_total";
-/// Sealed segments whose file and index are open, across every log. Bounded
-/// by `LogConfig::max_open_sealed_segments` for each cache, which the broker
+/// Sealed segments whose index is in memory, across every log. A log without
+/// Raft keeps the segment's file open with it. Bounded by
+/// `LogConfig::max_open_sealed_segments` for each cache, which the broker
 /// shares across all its logs.
 pub const OPEN_SEALED_SEGMENTS: &str = "felix_storage_open_sealed_segments";
 

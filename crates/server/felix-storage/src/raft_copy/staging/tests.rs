@@ -57,6 +57,7 @@ impl Store for FrameStore {
                 repair_checksum_tail: false,
             },
             fsync_mode: FsyncMode::OnCommit,
+            sealed_cache: crate::log::SealedFileCache::new(256),
         }
     }
 

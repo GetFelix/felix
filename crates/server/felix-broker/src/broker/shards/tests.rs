@@ -400,6 +400,7 @@ mod engine_log {
                 repair_checksum_tail: false,
             },
             fsync_mode: felix_storage::log::FsyncMode::None,
+            sealed_cache: felix_storage::log::SealedFileCache::new(256),
         };
         let frames = FrameStore::open(dir.path(), "t1/ns/orders/0", config).expect("open");
         let records = (0..2)

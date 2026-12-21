@@ -264,6 +264,13 @@ impl FrameWriter {
         &self.index
     }
 
+    /// The segment is done: give up the writer for its index.
+    #[cfg(feature = "raft")]
+    pub(crate) fn into_index(mut self) -> FrameIndex {
+        self.index.shrink();
+        self.index
+    }
+
     /// The Raft index the next frame must have.
     pub fn next_index(&self) -> Index {
         self.next_index
