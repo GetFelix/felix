@@ -1589,6 +1589,64 @@ async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on()
     );
 }
 
+/// Without the key counter (`seq`) in the answer, too, a tenant whose key
+/// does not open is tried once per change of the answer, not at every
+/// refresh, and a retire named beside that key is not taken as applied.
+#[tokio::test]
+async fn a_tenant_that_failed_is_not_retried_by_an_unchanged_answer_without_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (first, _) = sealed(&root, CLUSTER, "t1");
+    let (bad, _) = sealed(&other_root, CLUSTER, "t1");
+    let (good, good_id) = sealed(&root, CLUSTER, "t1");
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
+        "t1",
+        tenant(&[&first], &first),
+    )]))));
+    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let store = store(root);
+    let source = source(base_url, dir.path());
+    load(&store, &source).await.unwrap();
+
+    let mut rotated = answer(&snapshot(vec![("t1", tenant(&[&bad], &bad))]));
+    rotated["tenants"]["t1"]["retired"] = serde_json::json!([
+        { "kid": first.kid, "created_at_secs": 1, "retired_at_secs": 2 }
+    ]);
+    *body.write() = rotated;
+    let mut last = read(dir.path()).unwrap();
+    let mut last_dropped = Vec::new();
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .unwrap_err();
+    assert!(store.retired_seen().is_empty());
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .expect("an unchanged answer is not applied again");
+    assert!(store.retired_seen().is_empty());
+
+    // A changed answer is, and the tenant catches up.
+    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&first, &good], &good))]));
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .unwrap();
+    assert_eq!(store.held.read()["t1"].current, Some(good_id));
+
+    // Having applied, a version it lacks again is taken from an unchanged
+    // answer.
+    store
+        .held
+        .write()
+        .get_mut("t1")
+        .unwrap()
+        .keys
+        .remove(&good_id);
+    refresh(&store, &source, &mut last, &mut last_dropped)
+        .await
+        .unwrap();
+    assert!(store.held.read()["t1"].keys.contains_key(&good_id));
+}
+
 /// A start from the copy, with the control plane down, has no `keys_seq`:
 /// the copy says nothing about how fresh this process's keys are.
 #[tokio::test]

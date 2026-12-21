@@ -255,6 +255,17 @@ struct Applied {
     /// Tenants the last answer listed whose keys did not open: they keep
     /// what they had, so may still make keyrings under an older version.
     behind: std::collections::BTreeSet<String>,
+    /// Tenants whose last apply failed, whether or not the answer carried a
+    /// `seq`. Like those in `behind`, they wait for their keys to change.
+    failed: HashSet<String>,
+}
+
+impl Applied {
+    /// Whether `tenant` still holds what it had before the last answer that
+    /// listed it.
+    fn left_behind(&self, tenant: &str) -> bool {
+        self.behind.contains(tenant) || self.failed.contains(tenant)
+    }
 }
 
 /// A tenant whose last answer did not apply, with the `seq` of the last one
@@ -797,6 +808,11 @@ impl TenantKeyStore {
                 }
             }
         }
+        {
+            let mut applied = self.applied.lock();
+            applied.failed.retain(|tenant| !opened.contains_key(tenant));
+            applied.failed.extend(failed.iter().cloned());
+        }
         let mut held = self.held.write();
         let mut plaintext = self.plaintext.write();
         let mut unresolved = self.unresolved.lock();
@@ -950,14 +966,14 @@ impl TenantKeyStore {
             .retain(|(tenant, kid)| !listed(tenant, kid));
     }
 
-    /// Whether `live` lists a version that a held tenant, not behind, lacks:
-    /// one a census dropped before the answer listing it again applied. The
-    /// answer must then apply even when the copy is unchanged.
+    /// Whether `live` lists a version that a held tenant, not left behind,
+    /// lacks: one a census dropped before the answer listing it again
+    /// applied. The answer must then apply even when the copy is unchanged.
     fn lacks_listed(&self, live: &Snapshot) -> bool {
-        let behind = self.applied.lock().behind.clone();
         let held = self.held.read();
+        let applied = self.applied.lock();
         live.tenants.iter().any(|(tenant, entry)| {
-            !behind.contains(tenant)
+            !applied.left_behind(tenant)
                 && held.get(tenant).is_some_and(|have| {
                     entry.keys.iter().any(|key| {
                         !have
@@ -972,12 +988,12 @@ impl TenantKeyStore {
     /// An answer that applied named `retired`. Kept only for tenants it
     /// applied for: one left behind still holds what it had.
     fn saw_retired(&self, retired: Retired) {
-        let behind = self.applied.lock().behind.clone();
         let retired: Vec<(String, String)> = {
             let answered = self.answered.read();
+            let applied = self.applied.lock();
             retired
                 .into_iter()
-                .filter(|(tenant, _)| !behind.contains(tenant) && answered.contains(tenant))
+                .filter(|(tenant, _)| !applied.left_behind(tenant) && answered.contains(tenant))
                 .collect()
         };
         self.retired_seen.lock().extend(retired);
