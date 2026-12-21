@@ -400,6 +400,142 @@ fn a_withheld_cache_shard_without_a_target_is_read_again() {
     assert!(owned.withholds_untargeted_groups());
 }
 
+/// Shard 0 placed on `leader`, with the voters its group last reported.
+fn voting(leader: &str, voters: &[&str]) -> ShardAssignment {
+    ShardAssignment {
+        raft_voters: Some(RaftVoters {
+            incarnation: 0,
+            epoch: 0,
+            members: voters.iter().map(|b| (b.to_string(), 7)).collect(),
+            starts: Default::default(),
+        }),
+        ..assignment(0, leader, 3)
+    }
+}
+
+/// A view waits on the voters only while the ones held leave out the placed
+/// leader. A shard with none reported routes to that leader, and voters of
+/// another epoch are not this group's.
+#[test]
+fn a_view_waits_on_voters_that_leave_out_the_placed_leader() {
+    let waits = |held: ShardAssignment| {
+        let mut owned = ShardOwnership::default();
+        assert!(owned.apply(&key(0), Some(held)));
+        owned.awaits_reported_voters()
+    };
+    assert!(waits(voting("broker-a", &["broker-b", "broker-c"])));
+    assert!(!waits(voting("broker-b", &["broker-b", "broker-c"])));
+    assert!(!waits(assignment(0, "broker-a", 3)));
+    let mut reformed = voting("broker-a", &["broker-b"]);
+    reformed.placed = Some(PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    assert!(!waits(reformed));
+}
+
+/// **The voters a move ends on reach a broker outside the group (#3992).**
+/// The control plane stores a leader's report without writing a change, so
+/// the feed stays silent and only a snapshot shows it. A broker that kept the
+/// old set would send clients to one of its members for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_moves_voters_are_read_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Json, Router, routing::get};
+
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get({
+                let snapshots = Arc::clone(&snapshots);
+                move || async move {
+                    // The move to b0 finishes after the first re-read.
+                    let voters = if snapshots.fetch_add(1, Ordering::SeqCst) < 2 {
+                        serde_json::json!({ "b1": 1, "b2": 2, "b3": 3 })
+                    } else {
+                        serde_json::json!({ "b0": 4, "b1": 1, "b3": 3 })
+                    };
+                    Json(serde_json::json!({
+                        "items": [{
+                            "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+                            "leader": "b0", "replicas": ["b1", "b3"], "generation": 1,
+                            "state": "active",
+                            "raft_voters": { "incarnation": 0, "epoch": 0, "members": voters }
+                        }],
+                        "next_seq": 10
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get(
+                |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let wait = query
+                        .get("wait_ms")
+                        .and_then(|ms| ms.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(3_000);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Json(serde_json::json!({ "items": [], "next_seq": 10 }))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let ownership = Arc::new(RwLock::new(ShardOwnership::default()));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::clone(&ownership),
+        Arc::new(Notify::new()),
+        Duration::from_millis(50),
+        None,
+        true,
+        shutdown.clone(),
+    ));
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if ownership
+                .read()
+                .await
+                .get(&key(0))
+                .and_then(ShardAssignment::reported_voters)
+                .is_some_and(|voters| voters.members.contains_key("b0"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // Long enough for more re-reads, had they not stopped.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    shutdown.cancel();
+    watch.await.expect("watch");
+    server.abort();
+    told.expect("the voters the move ended on never reached the broker");
+    assert_eq!(
+        snapshots.load(Ordering::SeqCst),
+        3,
+        "re-read after the placed leader was reported voting"
+    );
+}
+
 /// The property that makes reordering safe: a change that would move ownership
 /// backwards is dropped, not applied.
 #[test]

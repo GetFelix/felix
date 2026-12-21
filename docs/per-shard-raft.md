@@ -4682,12 +4682,27 @@ before the group has added it. Until its learner hears from the leader, the
 destination knows no leader to forward to. So while placement's leader is
 not among the voters the group's leader last reported for the shard, a
 broker with no member, or with a member that knows no leader and is not a
-reported voter, forwards to a reported voter instead (#3011). That voter
-knows the leader. Before any report, placement's leader is used as before.
+reported voter, forwards to a reported voter instead (#3011), one the
+cluster reports live if there is one. That voter knows the leader. Before
+any report, placement's leader is used as before.
+
+The control plane stores the reported voters without writing a change to the
+assignment feed, so the feed never says that the move finished. While the
+voters a broker holds leave out placement's leader, its shard watch takes a
+snapshot again, on the schedule withheld targets use ("Where a target comes
+from"), and requests go to the new leader once a snapshot shows it voting.
+Without that, the brokers outside the new set, the one the move removed among
+them, would send clients to a voter of the old set until the shard's placement
+next changed (#3992).
 
 > `services/felix-broker-service/src/shards/raft/tests/seat_move.rs`,
 > `a_destination_with_no_member_forwards_to_a_reported_voter`,
-> `routes_skip_a_placed_leader_that_is_not_a_voter`.
+> `routes_skip_a_placed_leader_that_is_not_a_voter`,
+> `routes_prefer_a_live_voter_mid_move`.
+> `services/felix-broker-service/src/shards/watch/tests.rs`,
+> `a_finished_moves_voters_are_read_again`.
+> `crates/testing/felix-cluster/tests/raft_shards/moves.rs`,
+> `brokers_outside_the_set_name_the_leader_a_raft_move_brought_in`.
 
 When the broker stops, every member is stopped and its log closed before
 storage is flushed.
@@ -6562,8 +6577,10 @@ once. A shard whose target it already holds keeps that target through a
 withheld view and starts no re-reads. Each re-read reads every assignment
 and runs a routing pass, so a registered broker that stays down after a
 restore costs one such pass per broker every 30 seconds
-(`felix_broker_shard_watch_withheld_rereads_total`). A copy id
-report the control plane refused while the view was withheld goes again on
+(`felix_broker_shard_watch_withheld_rereads_total`). The same re-reads bring
+in the voters a move ended on, and a move that does not finish costs the same.
+
+A copy id report the control plane refused while the view was withheld goes again on
 the first tick after the view stops withholding, instead of waiting out its
 backoff.
 

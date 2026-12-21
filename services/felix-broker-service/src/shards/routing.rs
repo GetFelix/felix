@@ -25,7 +25,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use felix_replication::controlplane_link::ControlPlaneLink;
 use felix_replication::engine::CommitError;
-use felix_router::{Resolution, ShardRouter, Unavailable};
+use felix_router::{NodeAt, Resolution, ShardRouter, Unavailable};
 
 use crate::cluster::lease::LeaseState;
 use crate::cluster::lease::metrics as lease_metrics;
@@ -260,7 +260,7 @@ impl IngressRouter {
     /// the hybrid's routes refuse it: region policy does not depend on which
     /// engine runs the shard.
     pub(crate) fn engine_dispatch(&self, key: &ShardKey) -> Option<Dispatch> {
-        let nodes = |broker: &str| self.router.node_addr(broker);
+        let nodes = |broker: &str| self.router.node_at(broker);
         let dispatch = self.engine_shards.get()?.dispatch(key, &nodes)?;
         if let Dispatch::Forward { node_id, .. } = &dispatch
             && let Some(node) = self.router.node(node_id)
@@ -699,11 +699,7 @@ pub trait EngineShards: Send + Sync {
     /// it follows (addressed through `nodes`) otherwise. With no member
     /// here, to the broker the shard's placement names as leader. `None`
     /// for a shard this engine does not run.
-    fn dispatch(
-        &self,
-        key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
-    ) -> Option<Dispatch> {
+    fn dispatch(&self, key: &ShardKey, nodes: &dyn Fn(&str) -> Option<NodeAt>) -> Option<Dispatch> {
         let _ = (key, nodes);
         None
     }
