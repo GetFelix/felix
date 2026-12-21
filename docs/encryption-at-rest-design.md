@@ -349,13 +349,29 @@ takes the names before the items: the "no key" answer is dropped, a later one
 from a lagging control-plane member is not taken, and the tenant is unknown,
 so its shards are refused until the key arrives. The control plane reads the
 keys after the items, and both come from one log, so an item made after a key
-is never listed without the name. So on a fleet that has finalized
-`encrypted_storage`, once `POST /v1/tenants/{t}/encryption-keys` has answered, any stream or cache
-created afterwards, and any shard placed on a broker afterwards, is sealed
-from its first segment. It holds for a new tenant and for one that was
-plaintext until then. A shard assigned before the key was added can still open
-in the clear for up to one sync interval after it. It then holds what it would
-have held had it opened a moment earlier, and is sealed at its next open.
+is never listed without the name.
+
+On a broker that seals, this means that once
+`POST /v1/tenants/{t}/encryption-keys` has answered, any stream or cache
+created afterwards, and any shard placed on it afterwards, is sealed from its
+first segment. It holds for a new tenant and for one that was plaintext until
+then. Two kinds of broker do not seal, whatever the feeds say:
+
+- A broker without a root key has no tenant key store, so it opens every shard
+  in the clear (`keyrings` in `node/encryption.rs`).
+- A cluster member that has not yet heard from a heartbeat that
+  `encrypted_storage` is finalized opens a shard without a keyring in the
+  clear, even when the rest of the fleet has heard
+  (`TenantKeyStore::seal_when`).
+
+A shard assigned before the key was added is a third case. If no page has
+named its tenant since, it can still open in the clear until the broker's next
+successful refresh. That is one sync interval while refreshes succeed, and as
+long as the outage lasts on a broker cut off from the control plane.
+
+In all three cases the shard stays plaintext until it is opened again by a
+broker that seals and knows the tenant has a key. Only segments written after
+that are sealed.
 
 The names are worked out as the page is answered. Nothing new is replicated,
 so this needs no metadata level. An older broker ignores the field and an

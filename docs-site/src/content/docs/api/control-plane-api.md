@@ -322,9 +322,19 @@ sealed form.
   frees a slot. `503` with code `not_ready` while the
   metadata group has not recorded its identity. The first key turns
   encryption on: a stream or cache created after this answers is encrypted
-  from its first segment, provided every broker and control-plane member is on
-  0.9 and `encrypted_storage` is finalized. A shard that is already open stays
-  in the clear until it next opens.
+  from its first segment, once every broker and control-plane member is on 0.9
+  and `encrypted_storage` is finalized. These shards are still written in the
+  clear:
+  - any shard on a broker that has no root key
+  - a shard that opens on a broker before its heartbeat has told it that
+    `encrypted_storage` is finalized
+  - a shard that was already open, or that was assigned before the key was
+    added and opens before the broker's next successful key refresh. That is
+    normally one `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`, and longer on a broker
+    that cannot reach the control plane.
+
+  Such a shard stays in the clear until it is next opened by a broker that has
+  the root key, has heard the finalize and knows the tenant has a key.
 - `GET /v1/tenants/{tenant_id}/encryption-keys` -> requires
   `node.view:cluster:*`. The sealed keys, for brokers; `404` when the tenant
   has none.
@@ -958,8 +968,8 @@ the in-memory backend and a Raft group that has not recorded it yet.
 
 Snapshot and change-feed pages for streams, caches and shard assignments also
 carry `encrypting_tenants`, the tenants of the page's items that have an
-encryption key, so a broker never opens their shards in the clear while it
-waits for the key. It is left out while empty.
+encryption key, so a broker that encrypts refuses to open their shards until
+it holds the key. It is left out while empty.
 
 A broker loads each snapshot once, then asks for changes from the snapshot's
 `next_seq`. The snapshot's items and `next_seq` are read at one point, so the
