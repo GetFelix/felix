@@ -80,6 +80,9 @@ pub(crate) const LED_OFF_PLACEMENT: &str = "felix_broker_raft_shards_led_off_pla
 pub(crate) const STOPPED_ON_STORAGE_ERROR: &str =
     "felix_broker_raft_shards_stopped_on_storage_error";
 
+/// Raft shards whose copy here could not be opened on the last pass.
+pub(crate) const OPEN_FAILED: &str = "felix_broker_raft_shards_open_failed";
+
 /// This broker's Raft members of stream shards.
 pub(crate) struct RaftShards {
     me: Weak<Self>,
@@ -142,6 +145,9 @@ pub(crate) struct RaftShards {
     /// Why each copy a storage error stopped here stopped, for the gauge and
     /// `shard_inspect`. A client is told only that it stopped.
     stopped_copies: parking_lot::Mutex<HashMap<ShardKey, StoppedCopy>>,
+    /// Why each copy that could not be opened here could not, until it opens
+    /// or its shard leaves this broker, for the gauge and `shard_inspect`.
+    failed_opens: parking_lot::Mutex<HashMap<ShardKey, String>>,
     /// This broker's part of each applied re-form plan, from the latest
     /// `start` survey, keyed by shard with the incarnation and the epoch it
     /// starts. The feed pass starts a stopped copy from it.
@@ -391,6 +397,7 @@ impl RaftShards {
             held_warn: parking_lot::Mutex::default(),
             restarts: parking_lot::Mutex::default(),
             stopped_copies: parking_lot::Mutex::default(),
+            failed_opens: parking_lot::Mutex::default(),
             reform_starts: Arc::default(),
             root: std::sync::OnceLock::new(),
             targets: parking_lot::Mutex::default(),
@@ -625,6 +632,12 @@ impl RaftShards {
         Some(StoppedCopy { term, error })
     }
 
+    /// Why this broker's copy of `shard` could not be opened on the last pass
+    /// that tried.
+    pub(crate) fn open_failure(&self, shard: &ShardKey) -> Option<String> {
+        self.failed_opens.lock().get(shard).cloned()
+    }
+
     /// The term this broker serves `shard` in, or `None` while it may not
     /// take writes. Answered by the member (`raft/lead.rs` in
     /// felix-replication), which serves a term only once `Leading` has
@@ -795,6 +808,23 @@ impl RaftShards {
             tracing::warn!(shard = ?key, first_index, "started an abandoned Raft shard empty at its epoch's first index");
         }
         Ok(started)
+    }
+
+    /// Record how opening `key` went: a failure is counted and kept for the
+    /// gauge and `shard_inspect`. A copy its group left behind on a broker
+    /// that placement no longer names is not a failure, since the shard is
+    /// served without it.
+    fn note_open(&self, key: &ShardKey, brokers: &BTreeSet<&str>, err: Option<&anyhow::Error>) {
+        let failed =
+            err.filter(|err| !err.is::<LeftBehind>() || brokers.contains(self.local.as_str()));
+        let Some(err) = failed else {
+            self.failed_opens.lock().remove(key);
+            return;
+        };
+        super::lifecycle::metrics::record_open_failure();
+        self.failed_opens
+            .lock()
+            .insert(key.clone(), format!("{err:#}"));
     }
 
     async fn open_member(
@@ -2016,12 +2046,17 @@ impl EngineShards for RaftShards {
                         if self.held_warn.lock().due(key) {
                             tracing::warn!(shard = ?key, error = %err, "a Raft member waits for its disk to take writes again before it opens");
                         }
+                        self.failed_opens
+                            .lock()
+                            .insert(key.clone(), format!("the disk takes no writes: {err}"));
                         if keep {
                             short.push(held());
                         }
                         continue;
                     }
-                    match self.open_member(key, assignment, root).await {
+                    let opened = self.open_member(key, assignment, root).await;
+                    self.note_open(key, &brokers, opened.as_ref().err());
+                    match opened {
                         Ok(member) => {
                             self.carried_over.lock().remove(key);
                             self.held_warn.lock().clear(key);
@@ -2057,7 +2092,6 @@ impl EngineShards for RaftShards {
                         // Also tried again on the next pass; counted with
                         // the stream shards that hit the same limit.
                         Err(err) if super::lifecycle::out_of_files(&err) => {
-                            super::lifecycle::metrics::record_open_failure();
                             super::lifecycle::metrics::record_open_file_limit();
                             if self.held_warn.lock().due(key) {
                                 tracing::warn!(shard = ?key, error = %format!("{err:#}"), "could not open a Raft shard: the open-file limit is exhausted; opening on a later pass");
@@ -2133,6 +2167,12 @@ impl EngineShards for RaftShards {
                 stopped.len()
             };
             metrics::gauge!(STOPPED_ON_STORAGE_ERROR).set(stopped as f64);
+            let failed = {
+                let mut failed = self.failed_opens.lock();
+                failed.retain(|key, _| fed.contains_key(key) && !open.contains_key(key));
+                failed.len()
+            };
+            metrics::gauge!(OPEN_FAILED).set(failed as f64);
             // Kept only for the incarnation the member runs: a version counts
             // within one stream incarnation.
             let targets = fed

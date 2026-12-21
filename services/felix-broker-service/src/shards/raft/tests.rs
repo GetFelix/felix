@@ -3714,6 +3714,7 @@ mod seat_move;
 mod short_placement;
 mod stopped_copy;
 mod trim;
+mod failed_open;
 
 /// A blank copy hears from the brokers in the group now: the placement,
 /// target, successor and pending set, and the voters the leader reported

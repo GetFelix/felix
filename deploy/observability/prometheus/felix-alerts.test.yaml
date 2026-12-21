@@ -55,6 +55,31 @@ tests:
         alertname: FelixAckedPublishesDropped
         exp_alerts: []
 
+  # A shard copy that cannot open, then opens once its files are repaired.
+  - interval: 1m
+    input_series:
+      - series: 'felix_broker_raft_shards_open_failed{instance="b1"}'
+        values: '0 1x9 0x5'
+      - series: 'felix_broker_raft_shards_open_failed{instance="b2"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FelixRaftShardOpenFailed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: FelixRaftShardOpenFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: b1
+            exp_annotations:
+              summary: "Broker b1 cannot open 1 of its Raft shard copies"
+              description: "The copy is in no majority, and a shard with one copy is down. felixctl inspect shard shows the error; felixctl data inspect segments checks the files."
+              runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard"
+      - eval_time: 11m
+        alertname: FelixRaftShardOpenFailed
+        exp_alerts: []
+
   # No control-plane instance exports the gauge at all.
   - interval: 1m
     input_series:

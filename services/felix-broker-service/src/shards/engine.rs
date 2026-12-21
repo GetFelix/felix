@@ -123,6 +123,12 @@ impl StreamEngine {
         }
     }
 
+    /// Why this broker's copy of `shard` could not be opened, for
+    /// `shard_inspect`.
+    pub(crate) fn open_failure(&self, shard: &ShardKey) -> Option<String> {
+        self.raft.get()?.open_failure(shard)
+    }
+
     /// The leader's account of each other member of `shard`'s Raft group,
     /// for `shard_inspect`. `None` unless this broker's member leads it.
     pub(crate) fn raft_replicas(
