@@ -112,9 +112,11 @@ fn open(dir: &tempfile::TempDir) -> Log {
             index_spacing_bytes: 64,
             preallocate: false,
             repair_checksum_tail: false,
+            verify_all: false,
             keys: None,
         },
         fsync_mode: FsyncMode::OnCommit,
+        max_records_per_read: 10_000,
     };
     let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
     RaftLog::on_frames(store, Codec, TailBudget::process()).expect("a Raft log")

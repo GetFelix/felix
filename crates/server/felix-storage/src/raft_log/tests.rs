@@ -174,9 +174,11 @@ pub(crate) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
             index_spacing_bytes: 48,
             preallocate: false,
             repair_checksum_tail: false,
+            verify_all: false,
             keys: None,
         },
         fsync_mode,
+        max_records_per_read: 10_000,
     }
 }
 

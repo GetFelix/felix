@@ -59,6 +59,10 @@ pub struct FrameLogConfig {
     /// Mirrors [`crate::log::LogConfig::repair_checksum_tail`], for the
     /// active segment only.
     pub repair_checksum_tail: bool,
+    /// Mirrors [`crate::log::LogConfig::verify_all_on_open`]: an open checks
+    /// every frame of every sealed segment, not only those after its last
+    /// index entry.
+    pub verify_all: bool,
     /// The shard's open keyring. With one, every segment the log creates is
     /// sealed and sealed segments read under it; without one, new segments
     /// are plaintext and a sealed segment is refused. A log may hold both,
@@ -1983,6 +1987,7 @@ pub(crate) fn unfinished(dir: &Path, first: Index) -> Result<bool> {
 /// frames after its last index entry are checked here, and every read checks
 /// the frames it returns. A missing or stale index, or a tail that does not
 /// check out, costs a full scan, which decides whether the segment is sound.
+/// [`FrameLogConfig::verify_all`] always scans.
 fn open_sealed(
     dir: &Path,
     label: &str,
@@ -1993,7 +1998,8 @@ fn open_sealed(
     let end = crate::fs::metadata(&path)?.len();
     let reader = config.reader(&path, first, label)?;
     let header = *reader.header();
-    if header.first_index == first
+    if !config.verify_all
+        && header.first_index == first
         && let Some(index) = FrameIndex::load(&index_path(dir, first), &header, end)
         && let Some(tail) = reader.check_tail(&index, end)?
     {

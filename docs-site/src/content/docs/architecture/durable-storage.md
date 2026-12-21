@@ -445,7 +445,8 @@ Startup cost is bounded: the active segment is always scanned in full, sealed
 segments only past their last index entry. Every read verifies the checksum of
 every record it returns, so bit rot in cold data is still caught, though when it
 is read rather than at boot. Set `FELIX_DURABLE_VERIFY_ALL_ON_OPEN=true` to trade
-startup time for eager detection.
+startup time for eager detection: the broker then checks every record of a
+shard's log before it opens the shard, and does not open one that is damaged.
 
 Recovery plans every repair before it makes any, and
 `felixctl data inspect segments` runs that plan alone: it reports what startup would
