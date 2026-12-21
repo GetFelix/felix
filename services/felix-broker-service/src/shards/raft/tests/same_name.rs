@@ -26,6 +26,28 @@ async fn both_led(root: &Path) -> (Arc<Broker>, Arc<RaftShards>, ShardKey, Shard
     (broker, shards, stream, cache)
 }
 
+/// **Deleting a stream leaves an older cache of the same name serving.**
+/// Closed with it, the cache would end its watches and refuse every call
+/// until a later pass opened the member and the group elected again.
+#[tokio::test]
+async fn deleting_a_stream_leaves_the_cache_of_its_name_open() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (broker, shards, stream, cache) = both_led(root.path()).await;
+    let log = shards.log_of(&cache).await.expect("the cache's member");
+    let term = shards.leading(&cache);
+
+    // Created after the cache, so its incarnation covers the cache's.
+    broker
+        .delete_stream_through("t1", "ns", "orders", INCARNATION + 1)
+        .await
+        .expect("delete");
+
+    assert!(shards.runtime.status(&stream).is_none(), "still open");
+    assert!(!log.is_closed(), "the cache's log was closed");
+    assert_eq!(shards.leading(&cache), term, "the cache lost its leader");
+    EngineShards::shutdown(&*shards).await;
+}
+
 /// **Deleting a cache leaves an older stream of the same name serving**, and
 /// closes the cache's own member before its directory goes.
 #[tokio::test]
