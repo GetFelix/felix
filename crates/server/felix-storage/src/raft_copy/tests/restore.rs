@@ -1,6 +1,6 @@
 //! Cutting a Raft copy back to a backup point.
 
-use crate::log::Index;
+use crate::log::{Index, Offset};
 use openraft::storage::RaftLogStorage;
 use tempfile::TempDir;
 
@@ -22,6 +22,40 @@ fn broker_config() -> LogConfig {
         raft_log: false,
         ..config()
     }
+}
+
+/// The files in `dir` and their bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    entries
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), std::fs::read(path).expect("read")))
+        .collect()
+}
+
+/// [`super::restore_copy`], checking first that [`check_copy`] gives the same
+/// verdict and changes nothing.
+async fn restore_copy(
+    dir: &Path,
+    label: &str,
+    point: Offset,
+    term: Option<u64>,
+    config: LogConfig,
+    ends: Option<crate::raft_log::SnapshotEnd>,
+) -> crate::Result<()> {
+    let before = files(dir);
+    let checked = check_copy(dir, label, point, term, &config, ends);
+    assert_eq!(files(dir), before, "the check changed the copy");
+    let restored = super::restore_copy(dir, label, point, term, config, ends).await;
+    assert_eq!(
+        checked.is_ok(),
+        restored.is_ok(),
+        "checked as {checked:?}, restored as {restored:?}"
+    );
+    restored
 }
 
 /// A copy holding entries 0..=9 of term 1, all committed.

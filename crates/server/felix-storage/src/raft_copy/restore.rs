@@ -14,10 +14,13 @@ use std::path::Path;
 
 use super::{epoch_file, start};
 use crate::disk_log::dir_lock::DirLock;
+use crate::disk_log::inspect::{ShardReport, Startup, inspect_shard};
 use crate::error::{Result, StorageError};
 use crate::log::Index;
 use crate::log::{LogConfig, Offset};
-use crate::raft_log::{FrameStore, FrameStoreConfig, SnapshotEnd, generation_of, snapshot};
+use crate::raft_log::{
+    FrameStore, FrameStoreConfig, SnapshotEnd, frame_log, generation_of, snapshot,
+};
 
 /// Cut the Raft copy in `dir` back to `point`: entries from `point` on go
 /// through the truncation path and the saved commit is set to the entry
@@ -68,6 +71,104 @@ pub async fn restore_copy(
     let cut = cut_to(&log, dir, point, term, refuse).await;
     log.close().await?;
     cut
+}
+
+/// Whether [`restore_copy`] would cut the copy in `dir` back to `point`,
+/// found by reading alone, for a copy just made. A cut refused here is
+/// refused there.
+///
+/// It also reads every segment in full, so it refuses a copy with a damaged
+/// record that a cut would not reach.
+///
+/// # Errors
+/// Why the copy cannot be cut, or cannot be read.
+pub fn check_copy(
+    dir: &Path,
+    label: &str,
+    point: Offset,
+    term: Option<u64>,
+    config: &LogConfig,
+    ends: Option<SnapshotEnd>,
+) -> Result<()> {
+    let refuse = |why: String| {
+        StorageError::Io(io::Error::other(format!(
+            "{label}: the Raft copy in {} cannot be cut back to {point}: {why}",
+            dir.display()
+        )))
+    };
+    if start::building(dir)? {
+        return Err(refuse("a re-form start did not finish here".to_string()));
+    }
+    if let Some(why) = ends_past_the_point(dir, point, ends)? {
+        return Err(refuse(why));
+    }
+    let report = inspect_shard(dir, config)?;
+    if let Startup::Refuse(detail) = report.startup {
+        return Err(StorageError::Corruption(detail));
+    }
+    let damaged = report
+        .segments
+        .iter()
+        .find(|segment| segment.damage.as_ref().is_some_and(|damage| !damage.tail));
+    if let Some(segment) = damaged {
+        return Err(refuse(format!("segment {} is damaged", segment.id)));
+    }
+    let Some((at, generations)) = entries_ending_at(dir, label, point, &report)? else {
+        return Err(refuse(
+            "it ends before the point, or no entry ends there".to_string(),
+        ));
+    };
+    if let Some(why) = past_the_point(dir, at, point)? {
+        return Err(refuse(why));
+    }
+    if let Some(term) = term {
+        let expect = generation_of(term).map_err(StorageError::Io)?;
+        let held = generations.contains(&expect)
+            || (generations.is_empty() && id_below(dir, at)? == Some(expect));
+        if !held {
+            return Err(refuse(format!(
+                "the entry below it is not of the point's term {term}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Where `point` cuts the log `report` describes, and the generations of the
+/// entries that end there: one that holds records, then any blanks above it.
+/// None of them when the log starts at the point. `None` when the point is
+/// outside the log or inside an entry.
+fn entries_ending_at(
+    dir: &Path,
+    label: &str,
+    point: Offset,
+    report: &ShardReport,
+) -> Result<Option<(Index, Vec<u64>)>> {
+    let mut found: Option<(Index, Vec<u64>)> = None;
+    for segment in &report.segments {
+        let (Some(base), Some(next)) = (segment.base_offset, segment.next_offset) else {
+            continue;
+        };
+        if point < base || point > next {
+            continue;
+        }
+        let first = Index::new(segment.id);
+        // An entry of this segment that starts at the point has nothing
+        // below it here, so the log or an epoch starts at the point.
+        let (at, generations) = found.get_or_insert_with(|| (first, Vec::new()));
+        for (index, generation) in frame_log::entries_ending_at(dir, label, first, point)? {
+            *at = index.next();
+            generations.push(generation);
+        }
+    }
+    let Some((at, generations)) = found else {
+        return Ok(None);
+    };
+    let starts = report
+        .segments
+        .iter()
+        .any(|segment| segment.base_offset == Some(point));
+    Ok((starts || !generations.is_empty()).then_some((at, generations)))
 }
 
 /// [`restore_copy`] on the opened log: the point is an offset, and only the

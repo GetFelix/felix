@@ -2344,6 +2344,8 @@ impl EngineShards for RaftShards {
     /// and a leader left out would hide its term from the collector's
     /// newest-term check.
     fn backup_members(&self) -> Vec<super::routing::BackupMember> {
+        // Before any end is read, so no later cache snapshot covers more.
+        self.runtime.hold_for_backup();
         self.runtime
             .held_groups()
             .into_iter()

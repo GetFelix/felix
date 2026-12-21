@@ -1221,6 +1221,47 @@ async fn a_cache_shards_log_is_cut_to_its_snapshot() {
     cluster.stop().await;
 }
 
+/// **A backup holds every member's cache snapshots back**, so the log a copy
+/// is made of still reaches below the point, and lets them go afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_holds_cache_snapshots_and_then_lets_them_go() {
+    let hold = Duration::from_secs(3);
+    let config = RuntimeConfig {
+        cache_snapshot_every: 8,
+        cache_log_keep: 2,
+        backup_hold: hold,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    for broker in BROKERS {
+        cluster.runtime(broker).hold_for_backup();
+    }
+    let held = std::time::Instant::now();
+    cluster.form(N).await;
+    let mut last = 0;
+    for sequence in 1..=40 {
+        last = write(&cluster, 10 * sequence, add("n", 1, sequence)).await;
+    }
+    cluster.committed_everywhere(N, last).await;
+    let purged: Vec<_> = BROKERS.map(|broker| cluster.purged(broker, N)).to_vec();
+    if held.elapsed() < hold {
+        assert_eq!(purged, [None; 3], "a member snapshotted under the hold");
+    }
+    tokio::time::sleep(hold).await;
+    for sequence in 41..=80 {
+        last = write(&cluster, 10 * sequence, add("n", 1, sequence)).await;
+    }
+    for broker in BROKERS {
+        eventually(|| {
+            cluster
+                .purged(broker, N)
+                .filter(|purged| *purged + 12 >= last)
+        })
+        .await;
+    }
+    cluster.stop().await;
+}
+
 /// A member cut off until its leader has purged the entries it lacks gets
 /// the leader's snapshot from the leader, over the transport, and then
 /// holds what the others hold.

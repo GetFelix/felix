@@ -77,6 +77,15 @@ the leader's log. See
   a point of. Stop a single broker and copy its data directory instead, and
   restore it as described under
   [Restoring a standalone broker](#restoring-a-standalone-broker).
+- **Cache snapshots wait ten minutes for the copy.** A snapshot past the
+  point would leave the copy with nothing to cut back to. So a broker that is
+  asked for its offsets stops snapshotting its caches for ten minutes, and
+  their logs grow by everything written in that time: leave disk for it. It
+  still snapshots when a follower needs one to catch up, and a broker that
+  restarts forgets the wait. Asking again starts the ten minutes over, but a
+  cache that has waited twenty minutes snapshots anyway. Copy the caches within
+  ten minutes, and check the copy (step 4 below), which finds one that was
+  spoiled.
 
 ## Taking a backup
 
@@ -129,7 +138,29 @@ the leader's log. See
 3. **Store the manifest with the copies.** A copy without its manifest cannot
    be cut back to a committed point.
 
-4. **Back up the control plane's metadata** from a state taken at or after the
+4. **Check the copy, right after making it.** Put
+   the copied directories under one directory per broker, laid out as in the
+   broker's data directory, and run this for each leader in the manifest:
+
+   ```bash
+   felixctl data restore-point --check /backups/nightly-2026-09-27/broker-1 \
+     --point nightly-2026-09-27.backup-point.json --node broker-1
+   ```
+
+   It reads the copy, changes nothing, and runs the checks the restore runs.
+   It also verifies the checksum of every record, so a damaged copy is found
+   too. When every shard can be restored it says so and exits 0:
+
+   ```text
+   all 3 logs in /backups/nightly-2026-09-27/broker-1 can be restored to point "nightly-2026-09-27"
+   ```
+
+   Otherwise it names each shard that cannot, with the reason, and exits 1. If
+   the reason is that a snapshot covers the point, or that the log was purged,
+   take a new point and copy again. For a copy that is short or damaged,
+   copying that shard again is enough.
+
+5. **Back up the control plane's metadata** from a state taken at or after the
    point, so every stream and assignment the point names exists in it. That is
    a storage-layer snapshot of the members' volumes (see
    [Metadata Raft](/architecture/metadata-raft/) and the Kubernetes
@@ -377,7 +408,7 @@ every copy of a shard is rebuilt this way: for that, restore from a backup point
 
 Keep taking backup points and copying the leaders' shard directories as
 described above, and keep the metadata backups. `felixctl backup-point` and the
-live copies change nothing on the cluster, and the Raft restore above is the
+live copies change no data on the cluster, and the Raft restore above is the
 way back from them.
 
 ## See also

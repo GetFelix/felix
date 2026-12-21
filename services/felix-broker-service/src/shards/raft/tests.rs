@@ -2693,12 +2693,23 @@ impl Member {
         broker: Arc<Broker>,
         fleet: Arc<felix_common::fleet::FleetGate>,
     ) -> Self {
+        Self::assemble_with(net, name, root, broker, fleet, timers())
+    }
+
+    fn assemble_with(
+        net: &Arc<Loopback>,
+        name: &'static str,
+        root: tempfile::TempDir,
+        broker: Arc<Broker>,
+        fleet: Arc<felix_common::fleet::FleetGate>,
+        config: RuntimeConfig,
+    ) -> Self {
         let sender = Arc::new(Sender {
             from: name.to_string(),
             net: Arc::clone(net),
         });
         let runtime =
-            GroupRuntime::start(name, timers(), sender as Arc<dyn RaftTransport>).expect("runtime");
+            GroupRuntime::start(name, config, sender as Arc<dyn RaftTransport>).expect("runtime");
         net.runtimes
             .lock()
             .insert(name.to_string(), runtime.clone());
@@ -3700,8 +3711,10 @@ fn a_member_counts_written_entries_only_on_a_relaxed_run_the_fleet_allows() {
 }
 
 mod alone_in_cluster;
+mod backup_copy;
 mod delete_fence;
 mod diskless;
+mod failed_open;
 mod fleet_wait;
 mod groups;
 mod purge;
@@ -3714,7 +3727,6 @@ mod seat_move;
 mod short_placement;
 mod stopped_copy;
 mod trim;
-mod failed_open;
 
 /// A blank copy hears from the brokers in the group now: the placement,
 /// target, successor and pending set, and the voters the leader reported

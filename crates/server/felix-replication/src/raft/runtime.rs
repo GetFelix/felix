@@ -22,6 +22,7 @@ use openraft::raft::{VoteRequest, VoteResponse};
 use openraft::{Config, SnapshotPolicy, Vote};
 use tokio_util::sync::CancellationToken;
 
+use super::backup_hold::BackupHold;
 use super::executor::GroupThreads;
 use super::group::driver::MembershipProgress;
 use super::group::placed::{self, Placement};
@@ -82,6 +83,9 @@ pub struct RuntimeConfig {
     /// log, so a member a little behind catches up from the log and only
     /// one further behind is sent the snapshot.
     pub cache_log_keep: u64,
+    /// How long after [`GroupRuntime::hold_for_backup`] a cache shard's
+    /// member puts its snapshots off, and so keeps its log.
+    pub backup_hold: Duration,
     /// How long after a majority's last answer a leader still acknowledges
     /// a `Leader` write on its own log. A follower promises its leader
     /// `election_max` on its own clock, so the lease must end before that
@@ -161,6 +165,7 @@ impl Default for RuntimeConfig {
             election_max: Duration::from_secs(2),
             cache_snapshot_every: 16_384,
             cache_log_keep: 1_024,
+            backup_hold: Duration::from_secs(600),
             // A quarter under the follower's promise, which holds for
             // clocks up to 10% off.
             lease: Duration::from_millis(1500),
@@ -714,6 +719,8 @@ struct Inner {
     batch_entries: OnceLock<super::machine::CarryOffsets>,
     /// See [`GroupRuntime::propose_cache_batch_entries_when`].
     cache_batch_entries: OnceLock<super::machine::CarryOffsets>,
+    /// See [`GroupRuntime::hold_for_backup`].
+    backup_hold: Arc<BackupHold>,
     /// See [`RuntimeConfig::group_threads`].
     threads: Option<GroupThreads>,
     /// See [`start_cache_threads`].
@@ -838,6 +845,7 @@ impl GroupRuntime {
                 carry_offsets: OnceLock::new(),
                 batch_entries: OnceLock::new(),
                 cache_batch_entries: OnceLock::new(),
+                backup_hold: Arc::new(BackupHold::new(config.backup_hold)),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
                 cache_threads: start_cache_threads(config.cache_threads),
@@ -877,6 +885,15 @@ impl GroupRuntime {
     /// counts.
     pub fn stand_after(&self, registered: CancellationToken) {
         let _ = self.inner.stands_after.set(registered);
+    }
+
+    /// Put this broker's cache snapshots off for
+    /// [`RuntimeConfig::backup_hold`]. Call it before reading the ends a
+    /// backup point is made of: a snapshot past the point would leave the
+    /// copy with nothing to cut back to. A snapshot a follower needs is
+    /// still taken.
+    pub fn hold_for_backup(&self) {
+        self.inner.backup_hold.extend();
     }
 
     /// Stream snapshots of members opened from here on carry the offset
@@ -1194,6 +1211,7 @@ impl GroupRuntime {
             carry_offsets: inner.carry_offsets.get().cloned(),
             batch_entries: inner.batch_entries.get().cloned(),
             cache_batch_entries: inner.cache_batch_entries.get().cloned(),
+            backup_hold: Arc::clone(&inner.backup_hold),
             thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {

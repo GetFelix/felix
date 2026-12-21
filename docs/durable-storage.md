@@ -2103,6 +2103,10 @@ torn write over them is cut as before (`a_torn_last_write_is_cut`).
 
 ## Restoring to a backup point
 
+This section is about the record log. A Raft shard's copy is cut by
+`raft_copy::restore_copy`, and `raft_copy::check_copy` says, reading only,
+whether it could be: `restore-point --check` runs it on a copy just made.
+
 A backup point (see
 `docs-site/src/content/docs/deployment/backup-and-restore.md`) records one
 committed offset per shard log. The shard's directories are copied while its
