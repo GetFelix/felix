@@ -99,6 +99,16 @@ struct Manifest {
     taken_at_millis: u64,
     metadata_version: u64,
     shards: Vec<PointShard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    in_memory: Vec<InMemoryShard>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InMemoryShard {
+    tenant_id: String,
+    namespace: String,
+    name: String,
+    shard: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

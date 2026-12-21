@@ -46,6 +46,11 @@ brokers keep running, are cut back to the point on restore.
   that only copies the log and does not vote counts for nothing. Short of
   a majority the shard is asked about again a few times, and then the
   command fails naming it. A single-broker shard needs only that broker.
+- **An in-memory stream is left out, by name.** It keeps no log, so there is
+  nothing to copy or restore. The control plane's stream catalog says which
+  streams are in memory. The command never works it out from a broker that did
+  not answer: a durable shard nobody vouches for still fails the point. The
+  shards left out are printed and listed in the manifest under `in_memory`.
 
 "Acknowledged" means what the ack promised. A durable `Leader` publish is acknowledged
 after the leader's write, so a record acknowledged before the barrier is in
@@ -91,10 +96,11 @@ the leader's log. See
 
    ```text
    backup point "nightly-2026-09-27" at 1790467200000 ms, metadata version 4182
-   SHARD                   LEADER    GENERATION  RECORDS  CURSORS  DEAD_LETTERS  COUNTERS
-   t1/ns/orders/0          broker-1  7           918233   12       0             -
-   t1/ns/orders/1          broker-2  5           901112   12       0             -
-   t1/ns/prices/0 (cache)  broker-0  3           44120    -        -             310
+   SHARD                   LEADER    GENERATION  RECORDS  COUNTERS
+   t1/ns/orders/0          broker-1  7           918233   -
+   t1/ns/orders/1          broker-2  5           901112   -
+   t1/ns/prices/0 (cache)  broker-0  3           44120    -
+   left out, in memory only: t1/ns/ticks/0
    wrote nightly-2026-09-27.backup-point.json
    ```
 
