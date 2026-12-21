@@ -56,6 +56,10 @@ pub struct FrameLogConfig {
     /// Mirrors [`crate::log::LogConfig::repair_checksum_tail`], for the
     /// active segment only.
     pub repair_checksum_tail: bool,
+    /// Mirrors [`crate::log::LogConfig::verify_all_on_open`]: an open checks
+    /// every frame of every sealed segment, not only those after its last
+    /// index entry.
+    pub verify_all: bool,
 }
 
 /// Where a log with no entry starts: the index and the base offset of its
@@ -1852,6 +1856,7 @@ pub(crate) fn unfinished(dir: &Path, first: Index) -> Result<bool> {
 /// frames after its last index entry are checked here, and every read checks
 /// the frames it returns. A missing or stale index, or a tail that does not
 /// check out, costs a full scan, which decides whether the segment is sound.
+/// [`FrameLogConfig::verify_all`] always scans.
 fn open_sealed(
     dir: &Path,
     label: &str,
@@ -1862,7 +1867,8 @@ fn open_sealed(
     let end = crate::fs::metadata(&path)?.len();
     let reader = FrameReader::open(&path, first.get(), label)?;
     let header = *reader.header();
-    if header.first_index == first
+    if !config.verify_all
+        && header.first_index == first
         && let Some(index) = FrameIndex::load(&index_path(dir, first), &header, end)
         && let Some(tail) = reader.check_tail(&index, end)?
     {
@@ -2173,12 +2179,6 @@ fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Resul
     Ok(next)
 }
 
-/// The header of the provisional segment at `path`, or `None` when the file
-/// is gone, too short to hold one, or holds one that does not decode. Any
-/// other read error fails the open: removing a file this run could not read
-/// may lose written entries.
-pub(crate) fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
-    // A closed store's spare build may remove its file after the listing.
 /// A provisional file, by the number and kind its name gives.
 struct ProvisionalFile {
     path: PathBuf,
@@ -2224,6 +2224,12 @@ fn adoptable(
     Ok(headed.pop().filter(|_| follows))
 }
 
+/// The header of the provisional segment at `path`, or `None` when the file
+/// is gone, too short to hold one, or holds one that does not decode. Any
+/// other read error fails the open: removing a file this run could not read
+/// may lose written entries.
+pub(crate) fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
+    // A closed store's spare build may remove its file after the listing.
     let file = match OpenOptions::new().read(true).open(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file?,

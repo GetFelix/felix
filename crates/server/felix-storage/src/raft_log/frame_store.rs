@@ -64,9 +64,6 @@ pub(crate) use watermarks::{COMMITTED_FILE, saved_committed, store_committed};
 use watermarks::{CommitMark, DurableMark, load_committed};
 use writer::{Ceiling, Pacing};
 
-/// The most records one client read returns: a record log's default.
-const MAX_RECORDS_PER_READ: usize = 10_000;
-
 /// How many entries a read takes from the log at a time, so a read of a long
 /// log stops near its budget. Sized by the last step's entries: 64 entries of
 /// one small record are a few KiB, but 64 batch entries can be megabytes,
@@ -113,20 +110,49 @@ impl ReadStep {
 pub struct FrameStoreConfig {
     pub frames: FrameLogConfig,
     pub fsync_mode: FsyncMode,
+    /// The most records one client read returns.
+    pub max_records_per_read: usize,
 }
 
 impl From<&LogConfig> for FrameStoreConfig {
     /// The settings a frame log takes from a record log's. The one place a
-    /// group's [`LogConfig`] becomes a frame store's.
+    /// group's [`LogConfig`] becomes a frame store's. Every field is named,
+    /// so a new setting cannot be left off without deciding so here. One a
+    /// broker variable sets and that is unused here must be warned about at
+    /// start (`config/ignored.rs` in the broker service).
     fn from(config: &LogConfig) -> Self {
+        let LogConfig {
+            segment_size_bytes,
+            index_spacing_bytes,
+            fsync_mode,
+            max_records_per_read,
+            preallocate_segments,
+            repair_checksum_tail,
+            verify_all_on_open,
+            // The store prepares the next segment ahead and bounds the
+            // active one's growth itself.
+            rollover_threshold_percent: _,
+            max_overshoot_percent: _,
+            // The group's leader trims.
+            retention_bytes: _,
+            retention_age: _,
+            retention_check_interval: _,
+            retention_hold: _,
+            max_open_sealed_segments: _,
+            sealed_cache: _,
+            offload: _,
+            raft_log: _,
+        } = config;
         Self {
             frames: FrameLogConfig {
-                segment_bytes: config.segment_size_bytes,
-                index_spacing_bytes: config.index_spacing_bytes,
-                preallocate: config.preallocate_segments,
-                repair_checksum_tail: config.repair_checksum_tail,
+                segment_bytes: *segment_size_bytes,
+                index_spacing_bytes: *index_spacing_bytes,
+                preallocate: *preallocate_segments,
+                repair_checksum_tail: *repair_checksum_tail,
+                verify_all: *verify_all_on_open,
             },
-            fsync_mode: config.fsync_mode,
+            fsync_mode: *fsync_mode,
+            max_records_per_read: *max_records_per_read,
         }
     }
 }
@@ -1599,7 +1625,7 @@ impl Inner {
         // A client read is capped as a record log's is; the Raft log reads
         // by its own budget.
         let cap = if skip {
-            MAX_RECORDS_PER_READ
+            self.config.max_records_per_read
         } else {
             usize::MAX
         };

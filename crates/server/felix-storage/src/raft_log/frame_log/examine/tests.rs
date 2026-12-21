@@ -37,13 +37,20 @@ fn both(dir: &Path, config: &FrameLogConfig) -> (Result<ShardReport>, Result<Fra
     (report, open)
 }
 
+fn verify_all() -> FrameLogConfig {
+    FrameLogConfig {
+        verify_all: true,
+        ..config()
+    }
+}
+
 #[test]
 fn a_whole_log_is_clean_and_counted() {
     let dir = tempdir().expect("dir");
     let log = filled(dir.path(), 12);
     let next = log.next_offset();
     drop(log);
-    for config in [config()] {
+    for config in [config(), verify_all()] {
         let (report, open) = both(dir.path(), &config);
         let open = open.expect("open");
         assert_eq!(open.next_offset(), next, "{:?}", tree(dir.path()).keys());
@@ -65,7 +72,8 @@ fn a_whole_log_is_clean_and_counted() {
 }
 
 /// **A flipped byte anywhere in the log gets the verdict an open gives it**,
-/// and is shown as damage whatever the verdict.
+/// with and without `verify_all`, and is shown as damage whatever the
+/// verdict.
 #[test]
 fn a_flipped_byte_gets_the_verdict_an_open_gives_it() {
     let whole = tempdir().expect("dir");
@@ -83,7 +91,7 @@ fn a_flipped_byte_gets_the_verdict_an_open_gives_it() {
             rotten[at] ^= 0xFF;
             std::fs::write(dir.path().join(path.file_name().expect("name")), rotten)
                 .expect("write");
-            for config in [config()] {
+            for config in [config(), verify_all()] {
                 let (report, open) = both(dir.path(), &config);
                 let place = format!("{} byte {at}, {config:?}", path.display());
                 let report = match report {
@@ -108,6 +116,10 @@ fn a_flipped_byte_gets_the_verdict_an_open_gives_it() {
                     "{place} is not shown: {report:?}"
                 );
                 if shown && !refuses && !cut && !provisional {
+                    assert!(
+                        !config.verify_all,
+                        "{place}: verify_all opened a damaged log"
+                    );
                     hidden += 1;
                 }
             }

@@ -27,6 +27,7 @@ pub(super) fn config() -> FrameLogConfig {
         index_spacing_bytes: 48,
         preallocate: false,
         repair_checksum_tail: false,
+        verify_all: false,
     }
 }
 
@@ -585,6 +586,35 @@ fn a_sealed_segment_is_checked_after_its_last_index_entry_and_on_reads() {
     let err = log
         .read_range(Index::new(1), Index::new(2))
         .expect_err("the read checks it");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+}
+
+/// **`verify_all` checks every sealed frame at open** and refuses the rot an
+/// ordinary open leaves for the read that reaches it.
+#[test]
+fn verify_all_refuses_rot_in_a_sealed_segments_first_frame() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    let strict = || {
+        let config = FrameLogConfig {
+            verify_all: true,
+            ..config()
+        };
+        FrameLog::open(dir.path(), LABEL, config, START, None, &[])
+    };
+    let log = strict().expect("a sound log opens");
+    assert_eq!(entries(&log, 1, 21), history(1, 20));
+    drop(log);
+
+    let path = segment_path(dir.path(), Index::new(firsts[1]));
+    let mut bytes = std::fs::read(&path).expect("read");
+    bytes[FRAME_SEGMENT_HEADER_LEN as usize + 46] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+    drop(open(dir.path(), None).expect("opens without reading it"));
+    let err = strict().expect_err("every frame is checked");
     assert!(matches!(err, StorageError::Corruption(_)), "{err}");
 }
 

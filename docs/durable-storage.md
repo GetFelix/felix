@@ -1254,6 +1254,13 @@ stream starts empty; see [Deleting a stream](#deleting-a-stream).
 
 Invalid combinations fail at startup, not at the first publish.
 
+A shard's log is a Raft log of frames, and four settings of the record log do
+nothing for it: `FELIX_STORAGE_IO_URING`,
+`FELIX_STORAGE_COMPACTION_BYTES_PER_SEC`,
+`FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT` and
+`FELIX_DURABLE_MAX_OVERSHOOT_PERCENT`. A broker that sets one logs a warning at
+start that names it.
+
 Sealed segments are opened lazily: an open reads only each sealed segment's
 header and last index entry, and the first read that reaches a segment opens
 its file and loads its sparse index into a cache shared by every log opened

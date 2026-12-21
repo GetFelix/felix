@@ -118,8 +118,8 @@ Leave room for three things the formula leaves out:
   is the space this is costing. See
   [Local disk is filling while offload is on](/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on).
 
-Log-backed caches compact rather than evict, at up to
-`FELIX_STORAGE_COMPACTION_BYTES_PER_SEC`. The other storage knobs are under
+A cache shard snapshots its state and drops the log below the snapshot. The
+storage knobs are under
 [Durable storage](/reference/environment-variables/#durable-storage-configuration).
 
 ### CPU and network

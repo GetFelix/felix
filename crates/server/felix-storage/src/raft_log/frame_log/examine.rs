@@ -185,7 +185,9 @@ fn examine_sealed(
     let first = segment.first;
     let scan = scan_at(&segment.path, label, config, first, TailRepair::default());
     let view = view_of(dir, segment, scan.as_ref().map_err(as_corruption))?;
-    if let Some(found) = tail_only(dir, label, segment)? {
+    if !config.verify_all
+        && let Some(found) = tail_only(dir, label, segment)?
+    {
         return Ok((view, Ok(found)));
     }
     let found = scan.and_then(|scan| {
@@ -205,14 +207,18 @@ fn examine_sealed(
     if found.is_ok() {
         actions.push(Action::RebuildIndex {
             segment: first.get(),
-            reason: "missing, or does not match its segment",
+            reason: if config.verify_all {
+                "verify-all-on-open walks every segment"
+            } else {
+                "missing, or does not match its segment"
+            },
         });
     }
     Ok((view, found))
 }
 
 /// The header and last frame of a sealed segment whose index leads to a
-/// sound tail: all an open checks of it.
+/// sound tail: all an open checks of it unless told to check everything.
 fn tail_only(
     dir: &Path,
     label: &str,
