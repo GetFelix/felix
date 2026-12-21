@@ -581,25 +581,11 @@ printing wrong numbers.
 - **Retention is off by default.** A stream's own `retention` bounds its shard
   logs, and a bound it leaves unset comes from `FELIX_DURABLE_RETENTION_BYTES`
   or `FELIX_DURABLE_RETENTION_SECONDS`. A patch takes effect without a restart.
-- **Offload, but no cold reads.** With `FELIX_DURABLE_OFFLOAD_DIR` set, a
-  stream log's sealed segments are copied to that directory, checked by size
-  and CRC-32, and recorded in a per-shard `offload.manifest` before retention
-  may delete them. Keys start with the broker's node id (`FELIX_NODE_ID`, or an
-  id kept in `node-id` under the data directory), so brokers can share one
-  offload directory. A crash at any step leaves the local segment or a recorded
-  copy. Nothing reads the copies yet, so a read below the local head is still
-  `Trimmed`, and the only backend is a local directory. A missing or
-  read-only offload directory does not stop a log from opening or taking
-  publishes, but retention keeps every segment without a copy until the
-  directory is back, so an outage grows local disk; watch
-  `felix_storage_offload_held_bytes` and see
-  [Diagnosing a cluster](/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on).
-  Deleting a stream deletes its copies before its local directories. A copy
-  that cannot be removed, or a manifest that cannot be read, keeps the local
-  directories and is retried. Two cases leave copies behind: a delete while the
-  offload directory is unmounted (a missing copy counts as removed), and
-  recorded copies outside the broker's own prefix when the manifest does not
-  decode. See [`docs/durable-storage.md`](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md), "Tiered storage: offload".
+- **No tiered storage.** Nothing copies a segment anywhere before retention
+  drops it, so size retention for the history you need. A broker refuses to
+  start with `FELIX_DURABLE_OFFLOAD_DIR` set, because the log its shards keep
+  cannot offload yet
+  ([#2285](https://github.com/GetFelix/felix/issues/2285)).
 - **Single node.** This page describes one broker's storage; replication
   across brokers is layered on top of it, and `seal`'s checksum and
   `read_range`'s bounded paging exist to serve that.
