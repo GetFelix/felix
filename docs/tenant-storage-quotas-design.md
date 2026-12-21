@@ -135,12 +135,16 @@ The table is soft state, as liveness is (`store/raft/soft_state.rs:44`
 majority fsync for a number that is stale seconds later.
 
 **Decided:** the leader does write a checkpoint of the table to the log once a
-minute, holding the rows that moved by 1 MiB or more. A new control-plane
-leader starts from it, so a shard that has not reported yet still counts at its
-last known size. Starting from an empty table was rejected: a shard whose
-brokers are down would count as nothing, and the tenant could write its size
-times the replicas over the limit for as long as they stay down. A backup does
-not carry the checkpoint.
+minute, holding the rows that moved by 1 MiB or more. It goes in entries of at
+most 1024 rows each, proposed one after another. Control-plane peers refuse a
+body over 16 MiB (`felix-controlplane-service/src/raft/http.rs:59`), so one
+entry for the whole table could stop the metadata log on a large cluster. Each
+row stands alone, so a new leader can use a checkpoint that was cut short. A
+new control-plane leader starts from it, so a shard that has not reported yet
+still counts at its last known size. Starting from an empty table was rejected:
+a shard whose brokers are down would count as nothing, and the tenant could
+write its size times the replicas over the limit for as long as they stay down.
+A backup does not carry the checkpoint.
 
 A carried size can be a minute old, plus what is under 1 MiB per shard. For a
 shard that has a leader, the next report corrects it. A shard without one did
@@ -167,6 +171,7 @@ POST /v1/nodes/{node_id}/storage-usage
   "control_plane_term": 41,
   "full": false,
   "disk_low": false,
+  "answer_version": "41:880",
   "answers_after": null,
   "shards": [
     {"tenant_id": "acme", "namespace": "prod", "stream": "orders",
@@ -182,10 +187,15 @@ like the key census (`api/nodes/key_census.rs`). One request carries at most
 
 The answer covers the tenants that have a limit and a shard assigned to this
 broker, with the limit, the total, the same per namespace, and `settled`. It
-holds at most 1024 tenant and namespace rows, and only those that changed since
-the last answer. When there are more it carries a cursor, which the broker
-sends back as `answers_after` at once. A row that is not in an answer has not
-changed.
+holds at most 1024 tenant and namespace rows. When there are more it carries a
+cursor, which the broker sends back as `answers_after` at once.
+
+Every complete answer has a version, and the broker echoes the version of the
+last one it applied as `answer_version`. If that is the last version the leader
+sent this broker, the answer holds only the rows that changed since. Otherwise
+it holds every row: after a lost answer, a broker restart or a control-plane
+leader change. A full answer replaces what the broker had, so a limit that was
+removed goes too.
 
 After a control-plane leader change the broker keeps the higher of the total it
 had and the new one until the total is settled or two intervals have passed. By
@@ -205,11 +215,12 @@ estimate = total in the last answer + (counter now - counter when that report wa
 A write is admitted when `estimate + cost <= limit`. The add comes first and
 the comparison after, so two concurrent writes cannot both take the last bytes.
 `cost` is the encoded size of the entry in the log, times the replicas: 44
-bytes for the frame, 20 for each record, the payloads, keys and headers, and
-for an atomic commit its state updates. The updates are not in the event that
-`propose` receives, so they are added from the `ops` beside it
-(`broker/commit.rs:145`). A write that is charged and then fails is not
-refunded; the next answer corrects it.
+bytes for the frame, 20 for each record, the payloads, keys and headers, the
+publisher id where the stream records it, 16 bytes for an idempotent producer's
+tag, 16 for the seal of an encrypted segment, and for an atomic commit its
+state updates. The updates are not in the event that `propose` receives, so
+they are added from the `ops` beside it (`broker/commit.rs:145`). A write that
+is charged and then fails is not refunded; the next answer corrects it.
 
 A tenant whose shards are all led by one broker therefore has no staleness
 error at all. Staleness is only about what *other* brokers admitted.
@@ -237,14 +248,16 @@ overshoot <= (sum over brokers j other than b of w_j) x F x S  +  I  +  X
 | `w_j` | The tenant's log bytes per second on shards broker `j` leads |
 | `F` | Replication factor |
 | `I` | Bytes charged before a report was taken and not yet in the log it measured, times `F` |
-| `X` | Entries that are never refused: acks, trims, Raft's own |
+| `X` | Entries that are not refused at the limit: consumer-group writes up to their ceiling ("What still works"), trims, Raft's own |
 
 The rate limit does not bound `w_j` today. It charges payload bytes, so a flood
-of one-byte publishes writes 65 bytes for each byte charged. **Decided:** the
-rate limit charges the encoded size instead, as if each publish were its own
-frame, and it covers atomic commits, which also take from the publish byte
-budget. That tightens existing limits a little for small records, which the
-upgrade notes have to say.
+of one-byte publishes writes at least 65 bytes for each byte charged.
+**Decided:** the rate limit charges the encoded size instead, as if each
+publish were its own frame, and it covers atomic commits, which also take from
+the publish byte budget
+([#4000](https://github.com/GetFelix/felix/issues/4000)). That tightens
+existing limits a little for small records, which the upgrade notes have to
+say.
 
 With that, for QUIC the sum of `w_j` is at most `N x P` over `N` brokers with a
 limit of `P` each. It is `N`, not `N - 1`, because the rate is charged where a
@@ -288,9 +301,14 @@ flight. `I` uses the default 64 MiB publish budget of a broker.
 A small limit needs a rate limit beside it. The API page and `felixctl` will
 say so, and `felixctl` prints the estimated overshoot when a limit is set.
 
-**A control-plane leader change** can add up to one checkpoint interval of
-growth on shards that have not reported yet, for the one or two intervals until
-they do.
+**A control-plane leader change.** A broker that was already running keeps its
+own higher total for two intervals, so the change adds nothing by itself for
+shards that still have a leader. The checkpoint's age matters when a broker
+dies together with the control-plane leader. Its shards then count at a size up
+to a minute old until their next leaders report. In the example, a broker that
+led 50 MiB/s of the tenant's writes leaves at most 50 MiB/s x 3 x 60 s = 9,000
+MiB uncounted, plus up to 1 MiB per shard and copy. That ends with each shard's
+first report under its new leader.
 
 **Control plane unreachable.** Brokers keep the last answer and go on adding
 their own growth. Refusing writes because the control plane is down was
@@ -316,11 +334,15 @@ rejected: that works because its bound is a constant and its input is the log
 itself, while usage totals differ between brokers and moments.
 
 The check is one broker function that the paths below call. **Decided:** it
-runs before any other effect of the write, the offset included. An atomic commit marks its stream as holding commits before it is proposed
+runs before any other effect of the write, the offset included. An atomic
+commit marks its stream as holding commits before it is proposed
 (`broker/commit.rs:135`) and before `claim` appends it
 (`broker/publish.rs:264`), and a marked stream refuses trims, retention's
 included, until the broker opens it again (`broker/trim.rs:296`). Checked after
-that, a refused commit would take away the tenant's way to free space.
+that, a refused commit would take away the tenant's way to free space. A commit
+with a wrong `expected_offset` does that today without any quota. That is
+[#3999](https://github.com/GetFelix/felix/issues/3999), planned for 0.8.0, and
+this design needs it fixed first.
 
 | Path | Check | Why it is before any offset |
 | --- | --- | --- |
@@ -389,8 +411,8 @@ which has no limit in it.
 
 ### What still works
 
-Reads, subscriptions, replays, group polls, `describe`, trims, stream and cache
-deletes, cache gets and cache deletes.
+Reads, subscriptions, replays, group polls up to the ceiling below, `describe`,
+trims, stream and cache deletes, cache gets and cache deletes.
 
 Consumer groups write to the stream's own log (`raft/engine.rs:400`
 `propose_groups`), so they add usage. Refusing them would mean a full tenant
@@ -398,28 +420,44 @@ could not finish the work it has. Accepting all of them would leave a way
 around the quota: a seek to the start and a new round of acks writes entries
 without publishing anything.
 
-**Decided:** at the limit a leader refuses only `seek`, `redrive`, `configure`
-and an explicit group create, each before it proposes anything. Everything a
-poll, an ack, a nack, a dead letter, a discard, a group delete or a planned
-transfer writes is accepted. One poll can write a group's first advance, a dead
-letter, attempt counts and a durable claim, and a transfer writes what its
-leader holds in memory (`queue/raft.rs:1258` `flush_shard`). Refusing any of
-those would fail the poll that a full tenant needs, or redeliver records after
-a transfer.
+**Decided:** at the limit a leader refuses `seek`, `redrive`, `configure` and
+an explicit group create. Everything a poll, an ack, a nack, a claim extension,
+a dead letter, a discard, a group delete or a planned transfer writes is
+accepted.
 
-The exempt entries still have no fixed total. A client can poll under new group names, let claims expire, or delete a group
-and poll it again. **Decided:** their *rate* is bounded. While a tenant is at
-its limit, each broker charges the group bytes it writes for the tenant to a
-bucket of 256 KiB/s, and holds the next poll, claim extension or group delete
-until the bucket has recovered. It holds the request before the operation
-starts, so nothing is left half done. Acks are never held: a record has to be polled
-before it is acked, so holding polls slows them too. A hand-over is never held.
+**Decided:** there is a second line, the *group ceiling*: the limit plus 10%,
+and at least 1 GiB above it. Past it a leader also refuses polls, discards and
+group deletes. Acks, nacks, claim extensions, explicit dead letters and planned
+transfers go on.
 
-That bounds growth at 256 KiB/s per broker and copy: about 21 GiB a day, or 63
-GiB at replication factor 3. Retention and trims free those entries with the
-records around them. A tenant that keeps polling and never trims goes on
-growing at that rate until an operator acts, and the metrics show it. A hard
-stop was rejected because it is the broken poll again.
+Every group refusal happens when the request arrives, before the operation
+takes a claim or proposes anything. One poll can write a group's first advance,
+a dead letter, attempt counts and a durable claim, so refusing one of those
+entries would fail the poll halfway. A poll that has started, or is parked
+waiting for records, always finishes. A planned transfer writes what its leader
+holds in memory (`queue/raft.rs:1258` `flush_shard`), and is never refused. A
+refused poll answers the quota error below, the same as a refused publish.
+
+Without the ceiling the accepted entries have no bound. A client can poll under
+new group names, let claims expire, or delete a group and poll it again. With
+it, no new claims are handed out past the line. Each claim already out can be
+settled once. What is left is a consumer that extends a durable claim over and
+over: one small entry a request, for as long as it holds the claim. Refusing
+that would redeliver a healthy consumer's work, so it stays, and the usage
+metric shows it.
+
+A tenant at the ceiling can trim the records its groups have finished and then
+poll again. The group entries themselves sit later in the log, near the tail,
+and go only when a trim passes them. So a queue of very small records, each
+acked on its own, can write about as much as each trim frees. Such a tenant
+needs a higher limit to finish, or has to trim records it has not read.
+
+Slowing polls down was considered instead of the ceiling: a byte rate for group
+writes, with polls held when it is spent. It needs a debt rule, a share per
+group so that one group does not hold up another, and an answer for a poll held
+past its deadline. It also bounds only the rate: 256 KiB/s per broker is still
+about 380 GiB a day over six brokers and three copies. The ceiling is one
+comparison and bounds the total.
 
 ### The error
 
@@ -429,10 +467,10 @@ and `retry_after_ms` = 30000. No new client code is needed: a client follows
 the class, and one that predates the reason still sees `limit_exceeded`.
 
 `retry_after` is right because nothing was applied and the same request can
-succeed later without the client changing it, once retention runs. That is the
-difference from `cache_full`, which is `fatal` (`quic/client_error.rs:97`).
-`overloaded` was rejected because it reads as a passing burst, and dashboards
-already treat it as one.
+succeed later without the client changing it, once retention or a trim frees
+space. That is the difference from `cache_full`, which is `fatal`
+(`quic/client_error.rs:97`). `overloaded` was rejected because it reads as a
+passing burst, and dashboards already treat it as one.
 
 The Rust client returns a hint longer than `max_backoff` (2 s by default,
 `cluster/retry.rs:67`) to the caller at once instead of sleeping on it. So an
@@ -476,36 +514,48 @@ default (`shards/raft/retention.rs:106`). The active segment is never removed
 (`raft_log/frame_log.rs:1619` `purge_through`), and it can hold 256 MiB. A
 64-shard stream at replication factor 3 can keep 48 GiB in active segments that
 no trim reaches. Refused writes also mean the segments never fill and roll. A
-cache's log is cut only every 16,384 entries
-(`raft/runtime.rs:162`), 1,024 entries stay behind the cut whatever their size,
-and the active segment stays too.
+cache's log is cut only every 16,384 entries (`raft/runtime.rs:162`), 1,024
+entries stay behind the cut whatever their size, and the active segment stays
+too.
 
-**Decided:** four changes, all local to a member. Segment boundaries are not
-something members agree on, so none of them can make members diverge.
+**Decided:** two changes, both local to a member. Segment boundaries are not
+something members agree on, so neither can make members diverge.
 
-- *Roll before a trim.* A member that is about to store a trim entry first
-  seals its active segment, if that holds 1 MiB or more. It has to be before,
-  because a segment that contains the trim entry itself lies partly above the
-  floor and cannot go. A trim to the tail then frees everything but the new
-  segment. The 1 MiB threshold keeps a client that trims often from making a
-  file per trim.
-- *Roll for retention.* The leader's retention pass weighs sealed segments only
-  (`raft_log/frame_store.rs:741` `retention_cut`). It will also seal the active
-  one when its newest record is past the age bound, or when it is larger than
-  the size bound, and then trim at the new boundary.
-- *Snapshot caches by reclaimable bytes.* On the retention tick a member takes
-  a cache snapshot when the shard's log is at least 1 MiB and at least twice
-  its live state, and seals the active segment first. A deleted value shrinks
-  the state, so this fires without any new write. The state written is at most
-  half of the log it frees.
-- *Bound the kept tail by bytes.* After a cache snapshot the member keeps the
-  1,024 entries or 64 MiB, whichever is less. On the tick the leader purges
-  what every live member already has, as a stream's purge does
-  (`raft/group.rs:1516` `purge_below_floor`), so an idle shard keeps no tail.
+*Seal before a trim.* A member that is about to store a trim entry first seals
+its active segment if all three hold: the segment has at least 1 MiB, no seal
+is pending, and the trim's floor covers at least half of the segment's offsets.
+The seal has to come before the entry, because the segment holding the trim
+entry has to stay. A trim to the tail then frees everything but the new
+segment. After a trim below the tail, the sealed segment goes with the first
+later trim that passes its end. When a pending seal prevented one, trimming to
+the new tail tries again. Each seal needs a new 1 MiB in the log, and a trim
+far behind the tail makes none. Retention's own trims cut at a sealed boundary,
+so they never cover any of the active segment and never cause one.
+
+*Snapshot a cache when that frees something.* On the retention tick each member
+works out what a new snapshot would free: the log bytes after the last
+snapshot, plus that snapshot's size, less the size of the live state. When that
+is at least 1 MiB and at least the size of the live state, it seals the active
+segment, unless a seal is pending, and takes a snapshot. Deletes and expiries
+raise the number without any new put. Right after a snapshot it is zero, so an
+idle shard is not snapshotted again. The tick then purges the log up to the
+last snapshot without keeping 1,024 entries. A leader stops at what every live
+member has, as a stream's purge does (`raft/group.rs:1516`
+`purge_below_floor`), and a follower purges its own log up to its own snapshot.
 
 What is left per shard is then about the 1 MiB it is charged anyway, plus live
 data. The tenant can write again within a retention tick and a report, about 65
 seconds.
+
+Retention does not get this. It weighs sealed segments only
+(`raft_log/frame_store.rs:741` `retention_cut`), so each shard can keep a
+segment beyond its bound, and `docs/durable-storage.md` says that a small
+`retention_bytes` does not empty the log. A tenant that relies on retention
+needs a limit of at least `(retention_bytes + 256 MiB) x shards x replicas` for
+each stream, which `felixctl` checks when it sets a limit. At the limit such a
+tenant gets back with one trim close to the tail. Sealing an active segment
+that has passed its age bound is a follow-up. Sealing for the size bound was
+rejected: a cut at the new boundary would hide records written a moment ago.
 
 Two cases stay:
 
@@ -593,7 +643,7 @@ works then too, marked incomplete. Client frames do not change.
 | --- | --- |
 | `felix_tenant_storage_used_bytes`, `felix_tenant_storage_limit_bytes` (control plane) | `tenant_id` |
 | `felix_tenant_storage_refused_total` (broker) | `tenant_id`, `scope` = `tenant`, `namespace`, `disk` |
-| `felix_tenant_group_writes_held_total` (broker) | `tenant_id` |
+
 | `felix_storage_usage_answer_age_seconds` (broker) | none |
 | `felix_storage_disk_free_bytes`, `felix_storage_disk_low` (broker) | `root` |
 
@@ -615,7 +665,7 @@ second. By default it only warns: below the smaller of 5% of the volume and 5
 GiB it sets `felix_storage_disk_low` and logs. It refuses only when the
 operator sets `FELIX_DISK_RESERVE_BYTES`. Below that reserve, the shards the
 broker leads there refuse new data, with the same checks, the same exemptions
-and the same rate on group writes as at a quota.
+as at a quota. The group ceiling is reached when half of the reserve is gone.
 
 Refusing by default was rejected for the first release. A 20 GiB volume that
 retention holds at 96% has 0.8 GiB free. It works today, and under any useful
@@ -675,60 +725,65 @@ For each refusal test, the check is removed once to see the test fail.
    QUIC, forwards (codes 16 and 17, the feature `storage_refusals`), Kafka and
    MQTT for all three reasons, so slice 5 adds no mapping. The free-space
    warning, the reserve, the check on every path in the table above, the group
-   refusals and the group write rate. The upgrade note. Tests: a low disk
-   refuses a publish and takes no offset; a refused commit leaves the stream
-   trimmable; an ack, a poll of a new group, a trim on both paths, a delete and
-   a planned transfer pass; a seek is refused; a held poll goes on later; a
-   follower with a low disk appends; a forwarded refusal is not re-sent; MQTT
-   answers a refusal and not an unknown outcome; with no reserve set nothing is
-   refused; every client library reads the error.
-2. **Freeing space.** The four changes under "Getting space back". Tests: a
-   trim to the tail leaves about 1 MiB on every member; retention frees an
-   expired active segment with no new writes; deletes in a small cache free its
-   space within a tick; a member that was down through each of these catches
-   up. This one touches the log, so it gets the crash and history suites and a
-   paired benchmark.
+   refusals and the ceiling. The upgrade note. Tests: a low disk refuses a
+   publish and takes no offset; a refused commit leaves the stream trimmable;
+   an ack, a poll of a new group, a trim on both paths, a delete and a planned
+   transfer pass; a seek is refused; past the ceiling a poll is refused before
+   it claims anything, and an ack and an extension pass; a follower with a low
+   disk appends; a forwarded refusal is not re-sent; MQTT answers a refusal and
+   not an unknown outcome; with no reserve set nothing is refused; every client
+   library reads the error.
+2. **Freeing space.** The two changes under "Getting space back", and the
+   retention and trim sections of `docs/durable-storage.md` with them. Tests: a
+   trim to the tail leaves about 1 MiB on every member; a small
+   `retention_bytes` still does not empty the log; a trim during a pending seal
+   is stored and seals nothing; many small trims make at most one segment per 1
+   MiB written; deletes in a small cache free its space within a tick; an idle
+   cache is snapshotted once; a member that was down through each of these
+   catches up. This one touches the log, so it gets the crash and history
+   suites and a paired benchmark.
 3. **Measuring, reports and totals.** Shard sizes with the 1 MiB minimum, the
    endpoint, the table and its checkpoint at version 68, `settled`, usage
    `GET`, `disk_low` and the majority rule. Tests: the sum matches the files
    after writes, a roll, a purge and a cache snapshot; a leader change does not
    count a shard twice; a late report at an old term, or an old sequence at the
    same term, is ignored; after a control-plane leader change a shard with
-   every broker down still counts; answers past 1024 rows arrive whole; a
-   delete removes the row.
+   every broker down still counts; answers past 1024 rows arrive whole; a lost
+   answer is followed by a full one; a checkpoint of more than 1024 rows takes
+   several entries; a delete removes the row.
 4. **Limits.** Version 69, the API for tenants and the default, `felixctl`, the
    feature `storage_quotas`, the create check. Tests: 409 below version 69 and
    before the finalize; a tenant administrator cannot set the tenant's limit;
    an export and import keep limits.
 5. **Enforcement for streams.** The estimate, the answer file, the rate limit
-   charging encoded bytes and commits. Tests: a refused publish leaves its
-   sequence usable; a held batch is still answered; `cost` equals the bytes the
-   log grew by, state updates included; a full tenant can read, ack, trim and
-   write again; a leader killed while its tenant is at the limit loses no
-   acknowledged record and its members' logs match; the overshoot in a
-   simulated cluster stays under the formula; a pipelined producer ends with
-   every batch once. A paired benchmark shows no cost with no limit set. Kafka
-   and MQTT are checked with the real client libraries the test suites use.
+   charging encoded bytes, and commits (#4000). It needs #3999, which 0.8.0 is
+   to carry. Tests: a refused publish leaves its sequence usable; a held batch
+   is still answered; `cost` equals the bytes the log grew by, state updates
+   included; a full tenant can read, ack, trim and write again; a leader killed
+   while its tenant is at the limit loses no acknowledged record and its
+   members' logs match; the overshoot in a simulated cluster stays under the
+   formula; a pipelined producer ends with every batch once. A paired benchmark
+   shows no cost with no limit set. Kafka and MQTT are checked with the real
+   client libraries the test suites use.
 6. **Caches and counters.** The check before `write_cache`. Tests: deletes at
    the limit free space; a counter add is refused and a get is not.
 7. **Namespace limits and standalone brokers**, and the status of this page,
    the security page and the threat model.
 
-Slices 1 to 5 are what closes the threat for streams. Slice 6 has to ship in
-the same release, or a cache is the way around the quota. A refusal is a write
-that was never proposed, so slices 1 and 3 to 7 change nothing the TLA+ models
-describe. Slice 2 changes when segments seal and when a cache log is purged. It
-has to be checked against the purge and head trim models before it is written.
+Slices 1 to 5 bound what a tenant with a limit can keep in streams, apart from
+repeated claim extensions. A tenant without a limit can still fill a disk
+unless the broker's reserve is set. Slice 6 has to ship in the same release, or
+a cache is the way around the quota. A refusal is a write that was never
+proposed, so slices 1 and 3 to 7 change nothing the TLA+ models describe. Slice
+2 changes when segments seal and when a cache log is purged. It has to be
+checked against the purge and head trim models before it is written.
 
 ## Open questions
 
 - Whether real Kafka producers surface `POLICY_VIOLATION` cleanly for a
   transient condition. Slice 1 decides with the clients in hand.
-- Whether 256 KiB/s of group writes is enough to drain a busy tenant at its
-  limit. It is about 2,500 entries of 100 bytes a second, and comes from no
-  measurement.
-- How often rolling before a trim makes small segments for tenants that trim
-  every few megabytes, and what that costs.
+- Whether 10% is a good group ceiling. It comes from no measurement. Queues of
+  very small records are the case to measure, since they can get stuck at it.
 - Whether the control-plane leader is comfortable with the reports of a cluster
   with tens of thousands of busy shards. At 1024 shards a request, 10,000
   changing shards are ten requests every 5 s.
