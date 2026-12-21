@@ -551,3 +551,35 @@ async fn an_open_reads_the_tenant_status_once() {
         "a keyring before the marker"
     );
 }
+
+/// **A sealed copy is never reported as restorable by a check that holds no
+/// key**, which a restore with none refuses too. With its keys it is checked
+/// like any other.
+#[tokio::test]
+async fn a_sealed_copy_checked_without_its_key_is_refused() {
+    let root = Root::new();
+    let dir = root.shard_dir();
+    let config = keyed("t");
+    {
+        let copies = root.open();
+        let opened = open(&copies, &dir, &config).await;
+        write(&opened, 6).await;
+        opened.log.close().await.expect("close");
+    }
+    let check = |config: &LogConfig, point| {
+        crate::raft_copy::check_copy(&dir, "t/ns/orders/0", point, Some(1), config, None)
+    };
+    let plain = LogConfig {
+        keyrings: None,
+        ..config.clone()
+    };
+    let err = check(&plain, 4).expect_err("no key");
+    assert!(err.to_string().contains("its key was not given"), "{err}");
+    crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 4, Some(1), plain, None)
+        .await
+        .expect_err("a restore without the key");
+
+    let keyed = config.keyed_in(&dir).expect("the copy's keys");
+    check(&keyed, 4).expect("a sound copy");
+    check(&keyed, 60).expect_err("past the end");
+}

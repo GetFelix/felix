@@ -19,7 +19,8 @@ use anyhow::{Context, Result, bail};
 use felix_broker::LogKind;
 use felix_storage::disk_log::engine_marker;
 use felix_storage::disk_log::layout::incarnation_dir;
-use felix_storage::raft_copy::restore_copy;
+use felix_storage::log::LogConfig;
+use felix_storage::raft_copy::{check_copy, restore_copy};
 use felix_storage::raft_log::SnapshotEnd;
 use serde::Deserialize;
 
@@ -30,20 +31,32 @@ const FORMAT_VERSION: u32 = 1;
 
 const USAGE: &str = "\
 usage: felix-broker restore-point --point FILE [--node NODE]
+       felix-broker restore-point --check DIR --point FILE [--node NODE]
 
 Cuts every shard log in the broker's durable storage back to the backup
 point in FILE. Run it with the broker stopped. With --node, only the shards
 the point names NODE as leader of; without it, every shard in the point
-whose data is present here.";
+whose data is present here.
+
+--check changes nothing. It reads the copy of a broker's data directory in DIR
+and says which shards could not be cut back to the point, so a copy made too
+late or damaged is found when it is made. Exits 1 when any could not, or when
+DIR holds none of the point's shards.";
 
 /// Run `restore-point`; `args` starts after the subcommand.
 pub async fn run(args: Vec<String>) -> Result<()> {
     let mut point = None;
     let mut node = None;
+    let mut check = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--point" => point = Some(PathBuf::from(args.next().context("--point needs a file")?)),
+            "--check" => {
+                check = Some(PathBuf::from(
+                    args.next().context("--check needs a directory")?,
+                ));
+            }
             "--node" => node = Some(args.next().context("--node needs a node id")?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -56,6 +69,15 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         bail!("{USAGE}");
     };
     let manifest = Manifest::read(&point)?;
+    if let Some(copy) = check {
+        let checked = check_copies(&manifest, node.as_deref(), &copy)?;
+        println!(
+            "all {checked} logs in {} can be restored to point {:?}",
+            copy.display(),
+            manifest.name
+        );
+        return Ok(());
+    }
     let durable = DurableStorageConfig::from_env()?
         .context("FELIX_DURABLE_STORAGE_DIR is not set, so this broker keeps no logs to restore")?;
     let config = BrokerConfig::from_env_or_yaml().context("load broker configuration")?;
@@ -71,6 +93,65 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         manifest.name
     );
     Ok(())
+}
+
+/// Check that every log [`restore`] would cut under `root` can be cut, writing
+/// nothing. Returns how many there are; the error names each that cannot.
+pub(crate) fn check_copies(manifest: &Manifest, node: Option<&str>, root: &Path) -> Result<usize> {
+    let plan = manifest.plan(node, root)?;
+    if plan.is_empty() {
+        bail!(
+            "{} holds none of the point's shards, so there was nothing to check",
+            root.display()
+        );
+    }
+    let mut failed = 0;
+    for cut in &plan {
+        let shard = &cut.shard;
+        if let Err(err) = check_one(cut, root) {
+            failed += 1;
+            println!("{} {:?}: {err:#}", shard.label(), cut.kind);
+        }
+    }
+    if failed > 0 {
+        bail!(
+            "{failed} of {} logs in {} cannot be restored to point {:?}; copy them again, or \
+             take a new point",
+            plan.len(),
+            root.display(),
+            manifest.name
+        );
+    }
+    Ok(plan.len())
+}
+
+fn check_one(cut: &Cut, root: &Path) -> Result<()> {
+    let shard = &cut.shard;
+    let dir = log_dir(root, cut.kind, shard);
+    if !engine_marker::claimed_for_raft(&dir, &shard.label())? {
+        bail!(
+            "{} is not a Raft copy, so it cannot be checked",
+            dir.display()
+        );
+    }
+    check_copy(
+        &dir,
+        &shard.label(),
+        cut.offset,
+        records_term(cut),
+        &LogConfig::default(),
+        Some(snapshot_end_reader(shard.kind)),
+    )?;
+    Ok(())
+}
+
+/// The term a restore checks the entry below the cut against. Only the
+/// records log has a Raft point; a point taken before terms were recorded
+/// checks none.
+fn records_term(cut: &Cut) -> Option<u64> {
+    matches!(cut.kind, LogKind::Stream | LogKind::Cache)
+        .then_some(cut.shard.end_term)
+        .flatten()
 }
 
 /// Cut the logs under `root` back to `manifest` and give the directory a new
@@ -113,17 +194,12 @@ pub(crate) async fn restore(
                 .context("a Raft copy needs durable storage")?
                 .config()
                 .clone();
-            // Only the records log has a Raft point; a point taken before
-            // terms were recorded checks none.
-            let term = matches!(cut.kind, LogKind::Stream | LogKind::Cache)
-                .then_some(shard.end_term)
-                .flatten();
             restore_copy(
                 root,
                 &dir,
                 &shard.label(),
                 cut.offset,
-                term,
+                records_term(cut),
                 config,
                 Some(snapshot_end_reader(shard.kind)),
             )

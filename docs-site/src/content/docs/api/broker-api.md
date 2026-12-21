@@ -1147,6 +1147,10 @@ of the entry that membership is from). `felixctl` takes a shard's point
 only when a majority of each voter set answered. Only the member that leads
 and serves its term gives a `shards` entry.
 
+A request also holds the broker's cache snapshots back for ten minutes, so the
+logs can be copied while they still reach below these offsets. See
+[what a backup point does not guarantee](/deployment/backup-and-restore/#what-it-does-not-guarantee).
+
 `felixctl backup-point` is what reads this; see
 [Backup and restore](/deployment/backup-and-restore/).
 

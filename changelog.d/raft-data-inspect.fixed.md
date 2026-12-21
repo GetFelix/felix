@@ -2,6 +2,6 @@
   record logs of older releases, so it reported every Raft shard as clean and
   empty. It now verifies every frame and says what an open would do. A
   directory it cannot read is an error with exit status 1, and `inspect
-  records`, which does not read Raft logs, says so. For an
-  encrypted shard it checks the stored bytes, names the sealed files it could
-  not open without the key, and exits 1.
+  records`, which does not read Raft logs, says so. For
+  an encrypted shard it checks the stored bytes, names the sealed files it
+  could not open without the key, and exits 1.

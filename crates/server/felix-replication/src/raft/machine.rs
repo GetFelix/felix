@@ -34,6 +34,7 @@ use openraft::{EntryPayload, OptionalSend};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 
+use super::backup_hold::{BackupHold, PutOff};
 use super::cache::{CacheState, CacheWatch, Cut, Writes, cache_snapshot_end};
 use super::codec::{ShardCodec, StoredMembership, invalid};
 use super::commit::{self, Commits, Holds, Skips};
@@ -90,6 +91,9 @@ pub(crate) struct Machine {
     carry_offsets: CarryOffsets,
     /// What this member has applied, and so knows committed.
     commits: Commits,
+    /// Puts this member's cache snapshots off while a backup copies its log.
+    backup_hold: Option<Arc<BackupHold>>,
+    put_off: Option<PutOff>,
     /// `commits` as the read bound and the commit waits see it, moved once
     /// per run of applied entries.
     published: watch::Sender<Commits>,
@@ -202,6 +206,8 @@ impl Machine {
             state,
             carry_offsets: Arc::new(|| false),
             commits,
+            backup_hold: None,
+            put_off: None,
             published,
             applied,
             skips: skips.clone(),
@@ -1256,6 +1262,11 @@ impl Machine {
         self.carry_offsets = gate;
     }
 
+    /// Put cache snapshots off while `hold` says so.
+    pub(crate) fn hold_for_backup(&mut self, hold: Arc<BackupHold>) {
+        self.backup_hold = Some(hold);
+    }
+
     /// Let the purge driver ask for a stream snapshot below the applied
     /// entry, folded from `reader`. Returns where it asks.
     pub(crate) fn purging(
@@ -1451,10 +1462,17 @@ impl RaftStateMachine<ShardTypes> for Machine {
         // Deferring is safe: openraft asks again `cache_snapshot_every`
         // entries later and the log is purged later. Only a forced build
         // (one a follower or a restart needs) takes the cut regardless.
+        // A backup under way defers it the same way ([`BackupHold`]).
         let cut = match &self.cache {
             Some(cache) => {
                 let mut state = cache.write();
                 if !force && state.layered() {
+                    return None;
+                }
+                if !force
+                    && let Some(hold) = &self.backup_hold
+                    && hold.puts_off(&mut self.put_off)
+                {
                     return None;
                 }
                 Some(state.cut())

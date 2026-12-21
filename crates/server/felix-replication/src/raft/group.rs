@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use bytes::Bytes;
 
+use super::backup_hold::BackupHold;
 use super::cache::{Answer, CacheCommand, CacheWatch, MARK_RETRY_MICROS, WatchSignal};
 use super::codec::ShardCodec;
 use super::commit::{self, Commits, SkipClaim, Skips};
@@ -776,6 +777,8 @@ pub(crate) struct Host {
     /// See [`super::GroupRuntime::propose_cache_batch_entries_when`]. `None`
     /// never packs cache writes.
     pub(crate) cache_batch_entries: Option<machine::CarryOffsets>,
+    /// See [`super::GroupRuntime::hold_for_backup`].
+    pub(crate) backup_hold: Arc<BackupHold>,
     /// The group thread its tasks run on. `None` runs them on the runtime
     /// the group is opened on.
     pub(crate) thread: Option<Placed>,
@@ -834,6 +837,7 @@ impl Group {
             carry_offsets,
             batch_entries,
             cache_batch_entries,
+            backup_hold,
             thread,
         } = host;
         // Leader restore makes a member lead without an election, which a
@@ -916,6 +920,7 @@ impl Group {
         if let Some(gate) = carry_offsets {
             machine.carry_offsets_when(gate);
         }
+        machine.hold_for_backup(backup_hold);
         let purge_at = machine.purging(log.reader());
         #[cfg(test)]
         let apply_hold = Arc::clone(&machine.hold);
