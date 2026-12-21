@@ -160,7 +160,7 @@ fn documented_copy(from: &Path, to: &Path) -> bool {
     documented_copy_in("sh", "", from, to)
 }
 
-/// [`documented_copy`] in `shell`, with `prelude` run first to stand in for a
+/// [`documented_copy`] in `shell`, a command and its options, with `prelude` run first to stand in for a
 /// broker or a failing disk.
 fn documented_copy_in(shell: &str, prelude: &str, from: &Path, to: &Path) -> bool {
     let start = RUNBOOK.find("copy_shard() (").expect("the copy function");
@@ -171,25 +171,35 @@ fn documented_copy_in(shell: &str, prelude: &str, from: &Path, to: &Path) -> boo
         "an interactive zsh does not read comments, so a pasted one breaks the function"
     );
     let script = format!("{prelude}\n{function}\ncopy_shard \"$1\" \"$2\"\n");
-    std::process::Command::new(shell)
-        .args(["-c", &script, shell])
+    shell_command(shell)
+        .args(["-c", &script, "copy_shard"])
         .args([from, to])
         .status()
         .expect("run the documented copy")
         .success()
 }
 
-/// The shells the runbook names: `sh`, `bash`, and `zsh` where it is
-/// installed.
+fn shell_command(shell: &str) -> std::process::Command {
+    let mut words = shell.split(' ');
+    let mut command = std::process::Command::new(words.next().expect("a shell"));
+    command.args(words);
+    command
+}
+
+/// The shells the runbook names, each as it starts and with the options a
+/// backup script sets. `zsh` may not be installed, and some `sh` have no
+/// `pipefail`.
 fn shells() -> Vec<&'static str> {
-    let installed = |shell: &str| {
-        std::process::Command::new(shell)
+    let runs = |shell: &&str| {
+        shell_command(shell)
             .args(["-c", "true"])
+            .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
     };
-    let mut shells = vec!["sh", "bash"];
-    shells.extend(installed("zsh").then_some("zsh"));
+    let optional = ["sh -euo pipefail", "zsh", "zsh -euo pipefail"];
+    let mut shells = vec!["sh", "bash", "bash -euo pipefail"];
+    shells.extend(optional.into_iter().filter(runs));
     shells
 }
 
