@@ -168,6 +168,7 @@ never have dialled the one that shipped to it.
 | `1 << 30` | `RAFT_BASE_PULL` | answers a base pull (message 11 under "Raft messages"): the learner of a re-formed stream group asks a voter for the base entries below the gap, which the gap snapshot does not carry. Offered with `RAFT`; a learner asks only a voter that offers it. A start past the base, or a copy with no base, is refused as unreachable |
 | `1 << 29` | `RAFT_LAYOUTS` | answers a `HelloCapable` that offers this bit with the Raft body layouts it reads, when it offers `RAFT` (see "Raft layouts" below). Every current broker offers the bit when it dials |
 | `1 << 31` | `RAFT_CONTROL_PORT` | answers a `HelloCapable` that offers this bit with the port of its Raft control listener, when it has one (see "Raft control listener" below). Offered by a broker that would send heartbeats and votes there |
+| `1 << 32` | `RAFT_FORWARD_INCARNATION` | compares the incarnation a forward names with the Raft group it serves the forward through. A peer with `FORWARD_INCARNATION` alone reads the name and may ignore it on a Raft shard, as the 0.8 previews do. Every 0.8.0 listener offers it. It is not in the baseline and no request needs it, so a cluster can roll from a preview; a later release can require it |
 
 The bits the hybrid engine used are retired and never offered again. They
 are listed under "Retired numbers".
@@ -846,7 +847,8 @@ During a rolling upgrade, v0.8.0-preview.4 and older 0.8 previews read the
 envelope and ignore the incarnation on a Raft shard, and they name none when
 they route to one. A forward to or from such a broker is therefore unchecked, as
 it was before the upgrade, and nothing is refused because of the mix. The check
-holds between two brokers once both run 0.8.0.
+holds between two brokers once both run 0.8.0. An owner that makes it on Raft
+shards offers `RAFT_FORWARD_INCARNATION`.
 
 ### Pinging a leader
 

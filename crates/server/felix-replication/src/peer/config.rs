@@ -253,11 +253,13 @@ impl PeerTransportConfig {
     /// What this broker offers its peers in the handshake.
     pub fn capabilities(&self) -> felix_wire::internal::PeerCapabilities {
         use felix_wire::internal::PeerCapabilities;
-        PeerCapabilities::BASELINE.union(if self.client_certs {
-            PeerCapabilities::CLIENT_CERTS
-        } else {
-            PeerCapabilities::NONE
-        })
+        PeerCapabilities::BASELINE
+            .union(PeerCapabilities::RAFT_FORWARD_INCARNATION)
+            .union(if self.client_certs {
+                PeerCapabilities::CLIENT_CERTS
+            } else {
+                PeerCapabilities::NONE
+            })
     }
 
     /// What an outgoing connection offers: [`Self::capabilities`] plus the
