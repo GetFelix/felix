@@ -17,7 +17,7 @@ pub use proposed::{
     Attribution, IdempotentProposal, OwedRecords, ProducerTurn, ProposalCommitted, ProposalFailed,
     ProposedPublish,
 };
-pub(in crate::broker) use proposed::{Expected, HeldTrim};
+pub(in crate::broker) use proposed::{Expected, HeldCommit, HeldTrim};
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -259,10 +259,9 @@ impl Broker {
                 Some(publisher) => vec![Some(publisher.clone()); payloads.len()],
                 None => Vec::new(),
             };
-            // Lets a trim refuse a commit stream without reading its log.
-            if matches!(append, Append::Commit { .. }) {
-                handle.state.commits.seen.store(true, Ordering::Release);
-            }
+            // Before the append, so a trim checked after this refuses.
+            let commit =
+                matches!(append, Append::Commit { .. }).then(|| handle.state.commits.begin());
             let (pending, turn) = match append {
                 Append::Plain => {
                     durable
@@ -359,6 +358,9 @@ impl Broker {
                     None => return Ok(None),
                 },
             };
+            if let Some(commit) = commit {
+                commit.landed();
+            }
             claimed.durable = Some(ClaimedDurable {
                 pending,
                 turn,
