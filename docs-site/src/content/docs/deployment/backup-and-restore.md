@@ -121,35 +121,41 @@ the leader's log. See
    The shard directory is named after the tenant, namespace, name and shard
    (`t1_ns_orders_0-<hash>`; see
    [the storage format](https://github.com/GetFelix/felix/blob/main/docs/storage-format.md#directory-layout)).
-   Copy the whole directory with this function, caches first:
+   Copy the whole directory with this function, caches first. It takes the
+   live shard directory and the directory to write, and runs in `sh`, `bash`
+   and `zsh`:
 
    ```sh
-   # copy_shard LIVE_DIR BACKUP_DIR
    copy_shard() (
      live=$1 copy=$2.partial
      rm -rf "$copy" && mkdir -p "$copy" || exit 1
 
-     # The small files, then a segment still being prepared, then the live
-     # segments oldest first. The live segments are listed once.
-     small=$(ls -A "$live" | grep -Ev '\.(frames|fidx)$')
-     next=$(ls -A "$live" | grep -E '^pending-.*\.frames$')
-     for file in $small $next; do
-       # A temporary or prepared file can be renamed before it is read.
-       cp -p "$live/$file" "$copy/" || [ ! -e "$live/$file" ] || exit 1
-     done
-     segments=$(ls -A "$live" | grep -E '^[0-9]+\.frames$' | LC_ALL=C sort)
-     for file in $segments; do
-       cp -p "$live/$file" "$copy/" || exit 1
-     done
+     { ls -A "$live" | grep -Ev '\.(frames|fidx)$'
+       ls -A "$live" | grep -E '^pending-.*\.frames$'
+     } | while IFS= read -r file; do
+       cp -p "$live/$file" "$copy/" && continue
+       [ ! -e "$live/$file" ] && [ ! -e "$copy/$file" ] || exit 1
+     done || exit 1
 
-     if [ -z "$segments" ]; then
-       echo "$live: no .frames segments, not a shard directory" >&2
+     ls -A "$live" | grep -E '^[0-9]+\.frames$' | LC_ALL=C sort |
+       while IFS= read -r file; do
+         cp -p "$live/$file" "$copy/" || exit 1
+       done || exit 1
+
+     for file in engine raft-copy ballot frames.mark; do
+       [ -s "$copy/$file" ] && continue
+       echo "$live: no $file in the copy" >&2
+       exit 1
+     done
+     if ! ls "$copy" | grep -qE '^[0-9]+\.frames$'; then
+       echo "$live: no .frames segment in the copy" >&2
        exit 1
      fi
-     # The log's head was dropped, or a data key was added or removed, while
-     # the segments were being copied.
      for file in raft-purged keyring; do
-       [ ! -e "$live/$file" ] || cmp -s "$live/$file" "$copy/$file" || exit 1
+       [ ! -e "$live/$file" ] && continue
+       cmp -s "$live/$file" "$copy/$file" && continue
+       echo "$live: $file changed during the copy" >&2
+       exit 1
      done
      rm -rf "$2" && mv "$copy" "$2"
    )
@@ -160,18 +166,29 @@ the leader's log. See
    ```
 
    If it fails, run it again for that shard: the broker dropped or renamed a
-   file while it was being copied. If it says there are no `.frames` segments,
-   the path is wrong. A failed copy stays in `BACKUP_DIR.partial` and is not a
-   backup.
+   file while it was being copied. If it fails every time, the message says
+   why, for example a path that is not a shard directory or a full disk. A
+   failed copy stays in `<backup directory>.partial` and is not a backup.
 
-   A shard's records are in its `.frames` files. The small files, such as
-   `frames.mark`, `ballot`, `raft-purged` and an encrypted shard's `keyring`, say what the group may assume
-   about them, so a copy without them cannot be restored. Copied first, none
-   of them claims more than the segments copied after them hold. The `.fidx`
-   indexes are left out because the broker rebuilds them. The copy may run
-   past the point: records are never rewritten in place, so the bytes below
-   the point are final, and whatever lands after them is cut on restore. A
-   torn last record is repaired when the copy is opened.
+   A shard's records are in its `.frames` files. The small files say what the
+   group may assume about them. Every shard that has had a leader has these
+   four, and the function refuses a copy without them: `engine` (without it
+   the restore does not read the directory as a Raft copy), `raft-copy` (which
+   copy this is), `ballot` (its vote) and `frames.mark` (how much of the log
+   was synced).
+
+   The function copies the small files first, so that none of them claims more
+   than the segments copied after them hold, then a segment the broker has
+   prepared but not started, then the segments oldest first. It lists the
+   segments once. A small or prepared file may be renamed away before it is
+   read, and only that is skipped; any other failed `cp` fails the copy. A
+   changed `raft-purged` means the broker dropped the start of the log during
+   the copy, and a changed `keyring` that an encrypted shard's data keys changed. The `.fidx` indexes are left out because the broker rebuilds
+   them.
+
+   The copy may run past the point: records are never rewritten in place, so
+   the bytes below the point are final, and whatever lands after them is cut
+   on restore. A torn last record is repaired when the copy is opened.
 
 3. **Store the manifest with the copies.** A copy without its manifest cannot
    be cut back to a committed point.
