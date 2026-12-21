@@ -78,6 +78,7 @@ a segment) should be rejected on its first four bytes rather than misparsed.
     ballot                                   ← the leader that generation was accepted from
     producers                                ← producer snapshot, when any producer wrote here
     offload.manifest                         ← segments copied to the object store, once offload has run
+    offload.removing                         ← copies being deleted from the object store, only until they are gone
     keys.idx                                 ← a cache shard's key index, once compaction has run
   acme_default_orders_0-0d3aed4b998d2798-0006411a0ccf2e40/
                                              ← the same shard of a stream with incarnation 0x6411a0ccf2e40
@@ -521,6 +522,22 @@ is the only record that its records still exist, so a manifest that is present
 and does not decode fails the open. Absent reads as empty. A truncation drops
 the entries holding offsets at or after the cut, and a reset drops them all,
 both before any segment is touched.
+
+## `offload.removing`: copies being deleted
+
+While a shard deletes copies past `LogConfig::offload_retention`, this file
+names them. It has the layout of `offload.manifest`, always version 2, so the
+tenant key tag is explicit. It is written before the entries leave the
+manifest and removed once the objects are gone. A copy named in both files
+belongs to the manifest. The tenant key census counts both. A file that does
+not decode deletes nothing and makes the census incomplete, so it blocks
+retiring a key; it does not fail the open. A broker that predates it ignores
+it, and the copies it names stay in the store until a newer one opens the
+shard.
+
+The archive holds the same bytes beside the first copy, as `<key>.removing`,
+while the deletion runs. See [`docs/durable-storage.md`](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md), "Tiered storage:
+offload".
 
 ## `producers`: the producer snapshot
 

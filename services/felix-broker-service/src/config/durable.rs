@@ -81,6 +81,8 @@ impl DurableStorageConfig {
             sealed_cache: Some(SealedFileCache::new(max_open_sealed_segments)),
             // Set per store: only stream logs offload. See `stream_log`.
             offload: None,
+            // Only an offloading log has copies to bound.
+            offload_retention: LogConfig::default().offload_retention,
             // Set from the broker's cluster configuration when the stores open.
             retention_hold: LogConfig::default().retention_hold,
             // The broker's own logs are stream, cache and counter logs.

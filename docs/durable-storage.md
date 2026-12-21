@@ -1685,6 +1685,7 @@ forwarded publishes (#1209).
 | `felix_storage_recovery_truncated_bytes` | bytes discarded from a torn tail |
 | `felix_storage_producer_state_rebuilt_total` | opens or truncations that read sealed segments to rebuild idempotent producers' state, because the snapshot was missing or out of date |
 | `felix_storage_offload_segments_total`, `felix_storage_offload_bytes_total` | segments and bytes copied to the object store, verified and recorded |
+| `felix_storage_offload_expired_segments_total`, `felix_storage_offload_expired_bytes_total` | copies and bytes deleted from the object store past `offload_retention` |
 | `felix_storage_offload_failures_total` | offload passes that failed, a missing or read-only directory included; while they keep failing, retention cannot delete a segment without a copy or any after it |
 | `felix_storage_offload_failing_logs` | logs whose last offload pass failed; non-zero means local disk is growing past retention |
 | `felix_storage_offload_held_bytes` | bytes retention would delete but keeps until offload copies them |
@@ -2753,6 +2754,13 @@ on for stream logs (`LogConfig::offload` in the library). Cache, counter and
 consumer group logs never offload. The only backend so far is a directory,
 through the `object_store` crate's local filesystem backend.
 
+A Raft shard's log does not offload, and every durable stream shard a broker
+serves runs on Raft. So on a broker `FELIX_DURABLE_OFFLOAD_DIR` copies nothing
+today, and this section describes `felix-storage` used as a library. The
+leader's uploader in the tiered storage design
+([#2285](https://github.com/GetFelix/felix/issues/2285)) is what brings copies
+to Raft shards.
+
 A pass runs on the retention timer (`FELIX_DURABLE_RETENTION_INTERVAL_SECONDS`),
 before retention, and the timer runs whenever offload is on, with or without a
 retention bound. For each sealed segment that has no recorded copy, oldest
@@ -2832,6 +2840,46 @@ offsets at or after the cut, and a reset drops them all. The manifest is
 written before the log is cut, so an entry never outlives the records it
 describes. The objects stay in the store, unrecorded.
 
+**Expiring copies.** Local retention never deletes a copy: the copies are the
+longer history, and by default they are kept for good. `LogConfig::offload_retention`
+bounds them on its own, by the total size of a shard's copies, by the age of
+the newest record in a copy, or by both. It is unset by default and has no
+broker variable. A pass that copied and trimmed without an error then deletes
+the oldest copies past the bound. It stops at the first copy within the bound,
+and at the first whose segment is still on local disk, since the next pass
+would only make that copy again.
+
+Each step is on disk before the next one starts:
+
+1. check that every chosen object is there, and write a witness beside the
+   first one, `<key>.removing`, with the same bytes as the next step's file;
+2. write `offload.removing` in the shard directory, naming the copies;
+3. take their entries out of `offload.manifest`;
+4. delete the objects;
+5. check the witness again, delete `offload.removing`, then the witness.
+
+The tenant key census reads `offload.manifest` and then `offload.removing`, so
+a key version is counted until every object that names it is gone. A pass
+finishes an earlier deletion before it starts a new one.
+
+| Crash after | What is left | What the next pass does |
+| --- | --- | --- |
+| step 1 | every copy, recorded, and a witness nothing local names | chooses again and writes the witness again |
+| step 2 | every copy, recorded, and named in `offload.removing` | removes `offload.removing`, keeps the entries, then chooses again under the bound it has now |
+| step 3 | every copy, named only in `offload.removing` | deletes the objects |
+| part of step 4 | some of the copies, all named in `offload.removing` | deletes the rest; one already gone is fine |
+| step 4 | no copy, still named in `offload.removing` | removes `offload.removing` |
+| `offload.removing` deleted | a witness nothing local names | nothing; the file is a few hundred bytes and stays until the shard is deleted |
+
+So the manifest never names a copy that expiry deleted, and no copy is left
+that neither file names. An archive that is not mounted looks as if every copy
+were gone, which is what the witness is for: without one that matches, a pass
+deletes nothing, clears nothing and fails, and the census goes on counting. A
+copy missing before step 1 keeps its entry for the same reason. A copy someone
+deleted by hand therefore stays recorded, holds back the copies after it, and
+fails each pass with its key in the error. While a deletion is unfinished its
+keys are not uploaded to.
+
 **Deleting a stream** deletes its copies too, before its local directories
 go (see [Deleting a stream](#deleting-a-stream)).
 
@@ -2854,6 +2902,14 @@ manifest is rewritten whole for every copy it records.
 > `recovery_accepts_a_head_gap_the_manifest_covers` and
 > `recovery_still_refuses_a_gap_the_manifest_does_not_cover`.
 > `truncation_forgets_the_copies_it_cuts_into`.
+> `a_crash_at_any_step_is_finished_by_the_next_pass`: each row of the table
+> above, with the census taken at the crash and after the next pass.
+> `a_power_loss_at_any_step_leaves_every_copy_named`: the same under a
+> simulated power loss (Linux only).
+> `an_unmounted_archive_never_passes_for_deleted_copies`,
+> `copies_are_kept_for_good_without_a_bound`,
+> `a_copy_whose_segment_is_still_local_is_kept` and
+> `a_key_still_being_deleted_is_not_uploaded_to`.
 > `an_unreachable_archive_does_not_fail_the_open_or_publishes`,
 > `retention_keeps_and_reports_segments_while_the_archive_is_down_then_resumes`
 > and `a_read_only_archive_does_not_fail_the_open_and_nothing_is_deleted`: an

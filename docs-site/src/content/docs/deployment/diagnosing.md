@@ -394,7 +394,7 @@ Each entry names a reason, and per node the node id:
 | `report_predates_rotation` | the node's census was counted against keys from before the rotation, or the tenant's new key does not open there | wait for its next census; if it stays, see `behind` in the broker's `GET /encryption/tenant-keys` |
 | `incomplete` | the node's census could not read every keyring | read `census.incomplete` on the broker's `GET /encryption/tenant-keys` |
 | `holds_keyrings` | keyrings on the node are still wrapped to the version | wait for the rewrap pass, which runs after each rotation at 64 keyrings a second; `felix_tenant_keys_rewrap_at_rest_failed_total` and `felix_tenant_keys_rewrap_at_rest_skipped` show what it cannot move |
-| `holds_offloaded` | offloaded segments were uploaded under the version | they keep it pinned until their manifest entries go; retention does not remove them yet ([#3983](https://github.com/GetFelix/felix/issues/3983)) |
+| `holds_offloaded` | offloaded segments were uploaded under the version | delete the stream, or bound the copies with `LogConfig::offload_retention` where `felix-storage` runs as a library; local retention keeps them on purpose, and the broker has no setting for it. A broker's own shards do not offload, so it should not meet this |
 | `unsure` | offloaded segments of the tenant from before manifests named a version | as for `holds_offloaded` |
 
 A `down` or `left` node blocks like a live one: its disk can come back with

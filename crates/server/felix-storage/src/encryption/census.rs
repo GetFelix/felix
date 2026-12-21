@@ -20,7 +20,11 @@
 //!   under that lock taken exclusively.
 //!
 //! It also reads each shard's offload manifest, which names the version the
-//! shard's keyring was wrapped to when each segment was uploaded. An upload
+//! shard's keyring was wrapped to when each segment was uploaded, and then
+//! `offload.removing`, which names the copies being deleted. A deletion
+//! writes that file before it takes the entries out of the manifest and
+//! removes it once the objects are gone, so in that order one of the two
+//! reads finds every copy that still exists. An upload
 //! names its version through an [`Upload`] from before it reads the
 //! keyring's version until its entry is recorded, and the census counts the
 //! version of every upload under way, so an entry recorded after the walk
@@ -241,7 +245,8 @@ impl Walk {
         // Sorted, so a test can place a change between two directories.
         found.sort_by_key(|entry| entry.file_name());
         let has = |name: &str| found.iter().any(|entry| entry.file_name() == name);
-        let (has_keyring, has_manifest) = (has(KEYRING_FILE), has(manifest::FILE_NAME));
+        let has_keyring = has(KEYRING_FILE);
+        let has_manifest = has(manifest::FILE_NAME) || has(manifest::REMOVING_FILE_NAME);
         for entry in found {
             let name = entry.file_name();
             let path = entry.path();
@@ -268,11 +273,19 @@ impl Walk {
         }
     }
 
-    /// The versions `dir`'s offload manifest names. A version 1 entry of a
-    /// shard with a keyring names none, which makes the shard unsure.
+    /// The versions `dir`'s offload manifest and its unfinished deletions
+    /// name. A version 1 entry of a shard with a keyring names none, which
+    /// makes the shard unsure.
     fn manifest(&mut self, dir: &Path, has_keyring: bool) {
-        let path = manifest::path_in(dir);
-        match manifest::load_for(dir, has_keyring) {
+        // In this order: see the module documentation.
+        let recorded = manifest::load_for(dir, has_keyring);
+        self.offloaded(manifest::path_in(dir), recorded);
+        let removing = manifest::load_removing(dir).map(Option::unwrap_or_default);
+        self.offloaded(dir.join(manifest::REMOVING_FILE_NAME), removing);
+    }
+
+    fn offloaded(&mut self, path: PathBuf, read: crate::Result<manifest::Manifest>) {
+        match read {
             Ok(read) => {
                 let keys = read.tenant_keys();
                 if !keys.versions.is_empty() || keys.unsure {

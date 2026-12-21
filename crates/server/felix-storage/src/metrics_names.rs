@@ -117,6 +117,10 @@ pub const RETENTION_FAILURES_TOTAL: &str = "felix_storage_retention_failures_tot
 pub const OFFLOAD_SEGMENTS_TOTAL: &str = "felix_storage_offload_segments_total";
 /// Bytes copied to the object store.
 pub const OFFLOAD_BYTES_TOTAL: &str = "felix_storage_offload_bytes_total";
+/// Copies deleted from the object store past the offload retention bounds.
+pub const OFFLOAD_EXPIRED_SEGMENTS_TOTAL: &str = "felix_storage_offload_expired_segments_total";
+/// Bytes of the copies deleted past the offload retention bounds.
+pub const OFFLOAD_EXPIRED_BYTES_TOTAL: &str = "felix_storage_offload_expired_bytes_total";
 /// Segment offloads that failed. The segment stays local and the next pass
 /// retries it; retention cannot delete it until one succeeds.
 pub const OFFLOAD_FAILURES_TOTAL: &str = "felix_storage_offload_failures_total";

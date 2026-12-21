@@ -96,6 +96,7 @@ a segment, should be rejected on its first four bytes rather than misparsed.
     producers                                ← producer snapshot, when any producer wrote here
     head                                     ← trim records' head entries, written at every rollover
     offload.manifest                         ← segments copied to the object store, once offload has run
+    offload.removing                         ← copies being deleted from the object store, only until they are gone
     keys.idx                                 ← a cache shard's key index, once compaction has run
     keyring                                  ← the shard's wrapped data keys, once encryption at rest is on
   acme_default_orders_0-0d3aed4b998d2798-0006411a0ccf2e40/
@@ -2493,10 +2494,10 @@ tag. It reads as "no tenant key" when the shard has no keyring and as "not
 known" when it has one, and a shard with a not-known entry makes the census
 report its tenant as unsure. When a plaintext shard gets its keyring, the
 step that makes it rewrites the file first as version 2 with its entries tagged
-"no tenant key", so later opens do not guess. Today only a truncation or a reset removes an
-entry. Retention does not
-([#3983](https://github.com/GetFelix/felix/issues/3983)), so the version
-stays pinned, which blocks a retire and loses nothing.
+"no tenant key", so later opens do not guess. An entry goes with a truncation,
+a reset, or the deletion of its copy past `LogConfig::offload_retention`.
+Local retention keeps it, so without that bound the version stays pinned,
+which blocks a retire and loses nothing.
 
 A key is `<node id>/<shard directory name>/<base offset>-<segment id>.segment`,
 with both numbers zero-padded to 20 digits. The node id keeps replicas of one
@@ -2514,6 +2515,22 @@ is the only record that its records still exist, so a manifest that is present
 and does not decode fails the open. Absent reads as empty. A truncation drops
 the entries holding offsets at or after the cut, and a reset drops them all,
 both before any segment is touched.
+
+## `offload.removing`: copies being deleted
+
+While a shard deletes copies past `LogConfig::offload_retention`, this file
+names them. It has the layout of `offload.manifest`, always version 2, so the
+tenant key tag is explicit. It is written before the entries leave the
+manifest and removed once the objects are gone. A copy named in both files
+belongs to the manifest. The tenant key census counts both. A file that does
+not decode deletes nothing and makes the census incomplete, so it blocks
+retiring a key; it does not fail the open. A broker that predates it ignores
+it, and the copies it names stay in the store until a newer one opens the
+shard.
+
+The archive holds the same bytes beside the first copy, as `<key>.removing`,
+while the deletion runs. See `docs/durable-storage.md`, "Tiered storage:
+offload".
 
 ## `producers`: the producer snapshot
 

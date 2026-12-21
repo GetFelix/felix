@@ -104,6 +104,9 @@ impl LogInner {
     /// and the error is returned once it is done. A segment past the bounds
     /// without a recorded copy is kept, however long offload keeps failing,
     /// and reported as held.
+    ///
+    /// Copies past their own bounds are deleted last, and only after a pass
+    /// whose uploads and deletions both worked.
     pub(super) async fn sweep_retention(self: Arc<Self>) -> Result<RetentionOutcome> {
         let offloaded = self.offload_pass().await;
         // A failure is logged, on a backoff, by the pass itself.
@@ -125,6 +128,7 @@ impl LogInner {
             return offloaded.map(|_| RetentionOutcome::default());
         }
         let inner = Arc::clone(&self);
+        let expire = offloaded.is_ok();
         let retained = felix_common::blocking::spawn(move || -> Result<RetentionOutcome> {
             let bounds = *inner.retention_bounds.lock();
             let mut outcome = if bounds.is_set() {
@@ -146,6 +150,9 @@ impl LogInner {
                 metrics::gauge!(metrics_names::RETENTION_BASE_OFFSET)
                     .set(outcome.base_offset as f64);
                 inner.drop_unnamed_keys();
+            }
+            if expire {
+                inner.expire_copies()?;
             }
             Ok(outcome)
         })

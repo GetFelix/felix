@@ -350,6 +350,7 @@ async fn crash_at(stop: Stop) {
         Stop::Unlinked => {
             assert!(recovered.base_offset() > 0);
         }
+        _ => unreachable!("{stop:?} is a step of deleting copies; see `expiry`"),
     }
 
     recovered.enforce_retention_now().await.expect("pass");
@@ -695,6 +696,8 @@ async fn a_failed_removal_sync_is_not_retried() {
     assert!(again.expect_err("retry").is_sync_failure());
 }
 
+mod expiry;
+
 mod key_versions {
     use std::sync::Arc;
 
@@ -704,7 +707,7 @@ mod key_versions {
     use crate::disk_log::offload::manifest::UploadedUnder;
     use crate::encryption::{KeyringSource, TenantKeys};
 
-    struct OneKey(Arc<HybridPrivateKey>);
+    pub(super) struct OneKey(pub(super) Arc<HybridPrivateKey>);
 
     impl TenantKeys for OneKey {
         fn current(&self, _tenant: &str) -> Option<Arc<HybridPrivateKey>> {
@@ -717,7 +720,7 @@ mod key_versions {
     }
 
     /// An encrypting log with offload on, and the key its keyring starts under.
-    async fn sealed_log(root: &Path) -> (DiskLog, Arc<HybridPrivateKey>, LogConfig) {
+    pub(super) async fn sealed_log(root: &Path) -> (DiskLog, Arc<HybridPrivateKey>, LogConfig) {
         let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
         let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&key))) as _);
         std::fs::create_dir_all(root.join("log")).expect("dir");

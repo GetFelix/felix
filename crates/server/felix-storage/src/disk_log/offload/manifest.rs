@@ -39,6 +39,10 @@ const TAG_UNKNOWN: u8 = 2;
 const TAG_NO_TENANT_KEY: u8 = 0;
 const TAG_TENANT_KEY: u8 = 1;
 pub(crate) const FILE_NAME: &str = "offload.manifest";
+/// The copies being deleted from the store, in the manifest's format. Written
+/// before they leave the manifest and removed once their objects are gone, so
+/// the tenant key census still counts them in between.
+pub(crate) const REMOVING_FILE_NAME: &str = "offload.removing";
 
 /// The tenant key a keyring was wrapped to when a segment was uploaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +186,26 @@ impl Manifest {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.last_offset < offset);
         self.entries.len() != before
+    }
+
+    /// The entries of `of`, for [`REMOVING_FILE_NAME`]. Always version 2, so
+    /// what each one says about its tenant key does not depend on whether the
+    /// shard has a keyring by the time the file is read.
+    pub(super) fn removing(of: Vec<ManifestEntry>) -> Self {
+        Self {
+            entries: of,
+            keyed: true,
+        }
+    }
+
+    /// Whether some entry's copy is at `key`.
+    pub(super) fn names(&self, key: &str) -> bool {
+        self.entries.iter().any(|entry| entry.key == key)
+    }
+
+    /// Drop the entries `removing` holds.
+    pub(super) fn forget_all_of(&mut self, removing: &Manifest) {
+        self.entries.retain(|entry| !removing.names(&entry.key));
     }
 
     /// Drop every entry. For a reset, which discards the whole history.
@@ -427,14 +451,43 @@ pub(crate) fn load_as(dir: &Path, v1_entries: UploadedUnder) -> Result<Manifest>
 /// Write a shard's manifest durably. Returns once the new manifest and its
 /// directory entry are flushed, which is what makes an unlink after it safe.
 pub(crate) fn store(dir: &Path, manifest: &Manifest) -> Result<()> {
-    let path = path_in(dir);
+    store_at(dir, &path_in(dir), manifest)
+}
+
+/// The copies being deleted from the store, or `None` when none are.
+pub(crate) fn load_removing(dir: &Path) -> Result<Option<Manifest>> {
+    let path = dir.join(REMOVING_FILE_NAME);
+    match crate::fs::read(&path) {
+        Ok(bytes) => Manifest::decode_as(&bytes, UploadedUnder::Unknown)
+            .map(Some)
+            .ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} does not decode; it names offloaded copies that were being deleted",
+                        path.display()
+                    ),
+                ))
+            }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(StorageError::Io(err)),
+    }
+}
+
+/// Write [`REMOVING_FILE_NAME`], durably. Called holding the manifest lock,
+/// since it shares the manifest's temporary.
+pub(super) fn store_removing(dir: &Path, removing: &Manifest) -> Result<()> {
+    store_at(dir, &dir.join(REMOVING_FILE_NAME), removing)
+}
+
+fn store_at(dir: &Path, path: &Path, manifest: &Manifest) -> Result<()> {
     let temporary = path.with_extension("tmp");
     {
         let file = crate::fs::File::create(&temporary).map_err(StorageError::Io)?;
         crate::io::write_all(&file, &manifest.encode()).map_err(StorageError::Io)?;
         crate::io::sync_all(&file).map_err(StorageError::Io)?;
     }
-    crate::fs::rename(&temporary, &path).map_err(StorageError::Io)?;
+    crate::fs::rename(&temporary, path).map_err(StorageError::Io)?;
     sync_dir(dir).map_err(StorageError::Io)?;
     Ok(())
 }

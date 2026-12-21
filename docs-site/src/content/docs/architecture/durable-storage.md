@@ -581,9 +581,10 @@ printing wrong numbers.
 - **Retention is off by default.** A stream's own `retention` bounds its shard
   logs, and a bound it leaves unset comes from `FELIX_DURABLE_RETENTION_BYTES`
   or `FELIX_DURABLE_RETENTION_SECONDS`. A patch takes effect without a restart.
-- **Offload, but no cold reads.** With `FELIX_DURABLE_OFFLOAD_DIR` set, a
-  stream log's sealed segments are copied to that directory, checked by size
-  and CRC-32, and recorded in a per-shard `offload.manifest` before retention
+- **Offload in the library only, and no cold reads.** Raft shards do not
+  offload yet, so on a broker the setting copies nothing. In `felix-storage`,
+  with `LogConfig::offload` set, a
+  log's sealed segments are copied to a directory, checked by size and CRC-32, and recorded in a per-shard `offload.manifest` before retention
   may delete them. Keys start with the broker's node id (`FELIX_NODE_ID`, or an
   id kept in `node-id` under the data directory), so brokers can share one
   offload directory. A crash at any step leaves the local segment or a recorded

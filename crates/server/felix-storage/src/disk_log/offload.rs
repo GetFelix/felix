@@ -21,7 +21,11 @@
 //!
 //! Reads do not use the copies yet; below the local head they still report
 //! `Trimmed`.
+//!
+//! A copy outlives its local segment, for good unless
+//! `LogConfig::offload_retention` bounds the copies too (see `expiry`).
 
+mod expiry;
 pub(crate) mod manifest;
 
 use std::path::{Path, PathBuf};
@@ -66,6 +70,9 @@ pub(super) struct Offloader {
     /// holding shutdown up for the rest of its uploads.
     halted: AtomicBool,
     pub(super) health: Mutex<Health>,
+    /// Held while copies are being deleted: one deletion at a time owns the
+    /// shard's `offload.removing`.
+    expiring: Mutex<()>,
     #[cfg(test)]
     pub(super) faults: test_hooks::Faults,
 }
@@ -134,6 +141,7 @@ impl Offloader {
             prefix,
             halted: AtomicBool::new(false),
             health: Mutex::new(Health::default()),
+            expiring: Mutex::new(()),
             #[cfg(test)]
             faults: test_hooks::Faults::default(),
         })
@@ -462,30 +470,9 @@ impl LogInner {
 
     async fn copy_pending(self: &Arc<Self>, offloader: &Offloader) -> Result<OffloadOutcome> {
         let mut outcome = OffloadOutcome::default();
-        let (generation, sealed) = self.segments.read().sealed_locators();
-        let pending: Vec<SealedLocator> = {
-            let manifest = self.manifest.lock();
-            sealed
-                .into_iter()
-                .filter(|locator| {
-                    let descriptor = locator.descriptor();
-                    if manifest.records(descriptor) {
-                        return false;
-                    }
-                    if manifest.overlaps(descriptor.base_offset, descriptor.last_offset) {
-                        // A recorded copy of other records at these offsets.
-                        // Recording this one too would leave two answers for
-                        // one offset, so it stays local until someone looks.
-                        tracing::warn!(
-                            shard = %self.label,
-                            segment = descriptor.id,
-                            "offload manifest disagrees with a local segment; not copying it",
-                        );
-                        return false;
-                    }
-                    true
-                })
-                .collect()
+        let (generation, pending) = {
+            let inner = Arc::clone(self);
+            blocking(move || inner.uncopied()).await?
         };
         if pending.is_empty() {
             return Ok(outcome);
@@ -546,6 +533,50 @@ impl LogInner {
             metrics::counter!(metrics_names::OFFLOAD_BYTES_TOTAL).increment(entry.size_bytes);
         }
         Ok(outcome)
+    }
+
+    /// The sealed segments with no recorded copy, oldest first, and the
+    /// generation they were listed at.
+    fn uncopied(&self) -> Result<(u64, Vec<SealedLocator>)> {
+        let (generation, sealed) = self.segments.read().sealed_locators();
+        let manifest = self.manifest.lock();
+        let mut pending: Vec<SealedLocator> = sealed
+            .into_iter()
+            .filter(|locator| {
+                let descriptor = locator.descriptor();
+                if manifest.records(descriptor) {
+                    return false;
+                }
+                if manifest.overlaps(descriptor.base_offset, descriptor.last_offset) {
+                    // A recorded copy of other records at these offsets.
+                    // Recording this one too would leave two answers for
+                    // one offset, so it stays local until someone looks.
+                    tracing::warn!(
+                        shard = %self.label,
+                        segment = descriptor.id,
+                        "offload manifest disagrees with a local segment; not copying it",
+                    );
+                    return false;
+                }
+                true
+            })
+            .collect();
+        if let (false, Some(offloader)) = (pending.is_empty(), &self.offloader) {
+            // A key an unfinished deletion still holds: that deletion would
+            // take a new copy written there. Read under the manifest lock,
+            // which the deletion takes to start.
+            let removing = match manifest::load_removing(&self.dir) {
+                Ok(removing) => removing,
+                // Nothing is deleted on the word of a file that does not
+                // decode.
+                Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => None,
+                Err(err) => return Err(err),
+            };
+            if let Some(removing) = removing {
+                pending.retain(|locator| !removing.names(&offloader.key_for(locator.descriptor())));
+            }
+        }
+        Ok((generation, pending))
     }
 
     /// Record a verified copy, unless the segment it was taken from changed.
@@ -619,8 +650,8 @@ fn remove_copies_from(target: &OffloadTarget, shard_dir: &Path) -> Result<()> {
     // prefix; it must not keep a deleted stream's directory forever. Any
     // other read failure (EIO, EACCES) says nothing about the manifest, so
     // it fails the retire and the retry sees the manifest again.
-    let recorded = match manifest::load(shard_dir) {
-        Ok(manifest) => manifest.entries().to_vec(),
+    let mut keys: Vec<String> = match manifest::load(shard_dir) {
+        Ok(manifest) => keys_of(&manifest).collect(),
         Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
             tracing::warn!(
                 dir = %shard_dir.display(),
@@ -631,8 +662,24 @@ fn remove_copies_from(target: &OffloadTarget, shard_dir: &Path) -> Result<()> {
         }
         Err(err) => return Err(err),
     };
-    for entry in &recorded {
-        let Some(path) = key_path(root, &entry.key) else {
+    // Copies whose deletion was under way, and the file it left beside them.
+    match manifest::load_removing(shard_dir) {
+        Ok(Some(removing)) => {
+            keys.extend(keys_of(&removing));
+            keys.extend(expiry::witness_key(&removing));
+        }
+        Ok(None) => {}
+        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::warn!(
+                dir = %shard_dir.display(),
+                error = %err,
+                "deleting a retired shard's offloaded copies without its list of unfinished deletions"
+            );
+        }
+        Err(err) => return Err(err),
+    }
+    for key in &keys {
+        let Some(path) = key_path(root, key) else {
             continue;
         };
         match crate::fs::remove_file(&path) {
@@ -656,6 +703,10 @@ fn remove_copies_from(target: &OffloadTarget, shard_dir: &Path) -> Result<()> {
         Err(err) => return Err(StorageError::Io(err)),
     }
     Ok(())
+}
+
+fn keys_of(manifest: &Manifest) -> impl Iterator<Item = String> + '_ {
+    manifest.entries().iter().map(|entry| entry.key.clone())
 }
 
 /// Archives a failed sync stopped for the rest of the process. A retry would
@@ -765,6 +816,19 @@ pub(super) mod test_hooks {
         Recorded,
         /// Retention unlinked the first recorded segment.
         Unlinked,
+        /// The archive holds the witness of a deletion of copies; nothing
+        /// local names it yet.
+        Witnessed,
+        /// `offload.removing` names the copies; the manifest still does too.
+        Intended,
+        /// The manifest no longer names the copies; every object is there.
+        Dropped,
+        /// The first object is gone.
+        ObjectDeleted,
+        /// Every object is gone; `offload.removing` still names them.
+        AllDeleted,
+        /// `offload.removing` is gone; the witness is still there.
+        Cleared,
     }
 
     #[derive(Debug, Default)]

@@ -577,6 +577,37 @@ fn offloaded_segments_are_counted_by_the_version_they_were_uploaded_under() {
     assert!(census.unsure_tenants.is_empty());
 }
 
+/// Copies being deleted have left the manifest and may still be in the
+/// store, so their version counts until `offload.removing` is gone, and one
+/// that does not decode hides versions.
+#[test]
+fn copies_being_deleted_are_counted_until_their_list_is_gone() {
+    let held = Arc::new(Held::default());
+    let old = held.rotate();
+    let new = held.rotate();
+    let root = tempdir().unwrap();
+    let root = root.path();
+    let shard = root.join("orders-0");
+    keyring_in(&shard, &held, new);
+    manifest_in(&shard, UploadedUnder::Tenant(old));
+    let removing = shard.join(manifest::REMOVING_FILE_NAME);
+    std::fs::rename(manifest::path_in(&shard), &removing).unwrap();
+
+    let take = || Census::take(&[root.to_path_buf()], &source(&held));
+    assert_eq!(offloaded(&take(), old), 1);
+
+    std::fs::write(&removing, b"torn").unwrap();
+    assert_eq!(
+        take().incomplete,
+        Some(Incomplete::UndecodableManifest(removing.clone()))
+    );
+
+    std::fs::remove_file(&removing).unwrap();
+    let census = take();
+    assert!(census.complete(), "{:?}", census.incomplete);
+    assert!(census.offloaded.is_empty());
+}
+
 /// An entry from before manifests named a version, in a shard with a
 /// keyring, makes its tenant unsure. Without a keyring it names no key.
 #[test]

@@ -2166,7 +2166,9 @@ generates one and keeps it in `node-id` under `FELIX_DURABLE_STORAGE_DIR`.
 export FELIX_DURABLE_OFFLOAD_DIR="/mnt/felix-cold"
 ```
 
-**Note**: Nothing reads the copies yet. A read below the local head still
+**Note**: Raft shards do not offload yet, and a broker's durable streams all run on Raft, so today the setting copies nothing on a broker
+([#2285](https://github.com/GetFelix/felix/issues/2285)). The rest of this entry
+describes the offload in `felix-storage`. Nothing reads the copies yet. A read below the local head still
 reports `CursorTooOld`. The directory is written through the `object_store`
 crate's local filesystem backend; other backends are not wired up. The
 directory is opened by the first copy, not at startup, so a missing or

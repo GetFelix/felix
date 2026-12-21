@@ -145,6 +145,15 @@ pub struct LogConfig {
     /// Compaction's trimming honours it too, but the broker sets it only for
     /// stream logs.
     pub offload: Option<OffloadTarget>,
+    /// Bounds on the shard's copies in the object store: their total size,
+    /// and how old the newest record in one may get. Unset (the default)
+    /// keeps every copy for good, however short [`Self::retention`] keeps
+    /// the segments locally.
+    ///
+    /// Copies go oldest first, each one whole, and only once the local
+    /// segment is gone, so this never shortens what the log itself serves.
+    /// Ignored without [`Self::offload`].
+    pub offload_retention: Retention,
     /// Whether retention is held at the commit offset from the moment the log
     /// opens, before retention first runs. The default keeps what the log's
     /// replica state recorded. See `DiskLog::hold_retention_at_commit`.
@@ -352,6 +361,13 @@ impl LogConfig {
             ));
         }
         self.check_retention(self.retention())?;
+        if self.offload_retention.bytes == Some(0)
+            || self.offload_retention.age == Some(Duration::ZERO)
+        {
+            return Err(StorageError::InvalidConfig(
+                "offload_retention bounds must be greater than zero; omit them to keep every copy",
+            ));
+        }
         if let Some(target) = &self.offload
             && !is_valid_offload_node(target.node())
         {
@@ -548,6 +564,7 @@ impl Default for LogConfig {
             max_open_sealed_segments: 256,
             sealed_cache: None,
             offload: None,
+            offload_retention: Retention::default(),
             retention_hold: RetentionHold::AsSaved,
             raft_log: false,
             keys: None,

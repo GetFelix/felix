@@ -280,6 +280,8 @@ The durable log. Every series is process-wide, not per stream. Compare `felix_st
 | `felix_storage_retention_failures_total` | counter | - | Retention passes that failed. The next pass retries, but a persistent rise means the log grows unbounded. |
 | `felix_storage_offload_segments_total` | counter | - | Sealed segments copied to the object store, verified and recorded. |
 | `felix_storage_offload_bytes_total` | counter | - | Bytes copied to the object store. |
+| `felix_storage_offload_expired_segments_total` | counter | - | Copies deleted from the object store past the bound on the copies. |
+| `felix_storage_offload_expired_bytes_total` | counter | - | Bytes of the copies deleted past the bound on the copies. |
 | `felix_storage_offload_failures_total` | counter | - | Segment offloads that failed. The segment stays local and retention cannot delete it until a later pass succeeds. |
 | `felix_storage_offload_failing_logs` | gauge | - | Offloaded logs whose last pass failed. Non-zero means local disk is growing past retention. |
 | `felix_storage_offload_held_bytes` | gauge | - | Bytes retention would delete but keeps because they have no recorded copy yet. |
