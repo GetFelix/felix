@@ -1311,6 +1311,85 @@ mod on_raft {
         Ok(())
     }
 
+    /// **An idempotent batch counts against the ingress byte budgets until
+    /// it is answered**, and so does a re-send that waits for the first
+    /// one's commit. If its bytes were freed at the proposal, a producer
+    /// could pipeline any amount to a group whose followers lag.
+    #[tokio::test]
+    async fn an_idempotent_batch_holds_its_budget_until_it_is_answered() -> Result<()> {
+        use crate::serving::quic::handlers::publish::admit_unqueued;
+
+        let (net, members, leader) = fixture::trio().await;
+        let leading = &members[leader];
+        let orders = fixture::key("orders", 0);
+        let term = leading.shards.leading(&orders).expect("term");
+        let config = BrokerConfig {
+            pub_workers_per_conn: 1,
+            pub_queue_depth: 64,
+            publish_quorum_timeout_ms: 20_000,
+            ..BrokerConfig::default()
+        };
+        let cluster = ClusterContext {
+            engine: Arc::clone(&leading.engine),
+            ..ClusterContext::default()
+        };
+        let publish_ctx = build_publish_context(Arc::clone(&leading.broker), &config, cluster);
+        let handle = leading
+            .broker
+            .resolve_stream_handle("t1", "ns", "orders", 0)
+            .await?;
+        let free = || {
+            [
+                publish_ctx.identity.admission.available(),
+                publish_ctx.conn_admission.available(),
+                publish_ctx.admission.available(),
+            ]
+        };
+        let budgets = free();
+
+        // The followers take heartbeats but no entries: the leader keeps
+        // its lease and writes, and nothing commits.
+        for (at, member) in members.iter().enumerate() {
+            if at != leader {
+                net.starved.lock().insert(member.name.to_string());
+            }
+        }
+        let raft = leading.shards.shard_for(&orders).expect("a member");
+        let proposed = raft.proposals();
+        let mut answers = Vec::new();
+        for (sequence, payload) in [(0, b"zero"), (1, b"one."), (0, b"zero")] {
+            let (mut job, answer) = idempotent(&handle, &orders, term, sequence, payload);
+            let permit = admit_unqueued(&publish_ctx, "t1", &job.payloads).await;
+            job.admission_permit = Some(permit.expect("room"));
+            publish_ctx.scheduler.send(job).await;
+            answers.push(answer);
+        }
+        fixture::until("both batches to be proposed", || {
+            raft.proposals() == proposed + 2
+        })
+        .await;
+        // Long enough for the re-send, which is not proposed, to be waiting.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for answer in &mut answers {
+            assert!(answer.try_recv().is_err(), "answered without a majority");
+        }
+        assert_eq!(
+            free(),
+            budgets.map(|bytes| bytes - 12),
+            "a batch nobody was answered for left the budgets"
+        );
+
+        net.starved.lock().clear();
+        let mut offsets = Vec::new();
+        for answer in answers {
+            offsets.push(answer.await?.expect("acknowledged"));
+        }
+        assert_eq!(offsets[2], offsets[0], "the re-send was written again");
+        fixture::until("the budgets to be free", || free() == budgets).await;
+        fixture::stop(&members).await;
+        Ok(())
+    }
+
     /// Plain publishes queued on one Raft shard's lane: merged into one
     /// proposal, each answered with its own offsets.
     mod merged {
