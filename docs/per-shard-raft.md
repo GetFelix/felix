@@ -6576,13 +6576,13 @@ interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`), then twice as long each
 time up to 30 seconds. The backoff is per shard, so one that has been stuck
 for hours does not slow the reads for one that starts waiting now, and a
 shard that stops and starts again within 30 seconds carries its backoff on. A
-snapshot that fails is tried again on the same backoff. The watch keeps long-polling between them, so placement changes still arrive at
-once. A shard whose target it already holds keeps that target through a
-withheld view and starts no re-reads. Each re-read reads every assignment
-and runs a routing pass, so a registered broker that stays down after a
-restore costs one such pass per broker every 30 seconds
-(`felix_broker_shard_watch_withheld_rereads_total`). The same re-reads bring
-in the voters a move ended on, and a move that does not finish costs the same.
+snapshot that fails is tried again on the same backoff. Long polls go on in
+between, so placement changes still arrive at once. A shard whose target is
+already held keeps it through a withheld view and starts no re-reads. The same
+re-reads bring in the voters a move ended on. Each one reads every assignment
+and runs a routing pass (`felix_broker_shard_watch_withheld_rereads_total`).
+One stuck shard costs each broker that every 30 seconds; a steady stream of
+moves can cost it up to once per sync interval.
 
 A copy id report the control plane refused while the view was withheld goes
 again on the first tick after the view stops withholding, instead of waiting

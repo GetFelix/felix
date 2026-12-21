@@ -1840,3 +1840,107 @@ async fn a_failed_reread_is_retried_without_waiting_out_a_long_poll() {
     server.abort();
     settled.expect("the failed re-read was not tried again");
 }
+
+/// **A renewal that cancels a re-read gets a plain poll, and the re-read goes
+/// out right after.** An urgent request is not cancelled, so sending it as a
+/// snapshot would hold the renewal for as long as a full read takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_urgent_request_after_a_cancelled_reread_is_a_plain_poll() {
+    use std::sync::Mutex;
+
+    use axum::{Json, Router, routing::get};
+
+    let requests: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let rereading = Arc::new(Notify::new());
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get({
+                let (requests, rereading) = (Arc::clone(&requests), Arc::clone(&rereading));
+                move || async move {
+                    let nth = {
+                        let mut requests = requests.lock().expect("requests");
+                        requests.push("snapshot");
+                        requests.iter().filter(|r| **r == "snapshot").count()
+                    };
+                    // The first re-read is held until the watch drops it.
+                    if nth == 2 {
+                        rereading.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Json(serde_json::json!({
+                        "items": [{
+                            "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+                            "leader": "b0", "replicas": ["b1"], "generation": 1,
+                            "state": "active",
+                            "raft_voters": {
+                                "incarnation": 0, "epoch": 0, "members": { "b1": 1, "b2": 2 }
+                            }
+                        }],
+                        "next_seq": 10
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get({
+                let requests = Arc::clone(&requests);
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    requests.lock().expect("requests").push("poll");
+                    let wait = query
+                        .get("wait_ms")
+                        .and_then(|ms| ms.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Json(serde_json::json!({ "items": [], "next_seq": 10 }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let lease = Arc::new(crate::cluster::lease::LeaseState::new(Duration::from_secs(
+        30,
+    )));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::new(RwLock::new(ShardOwnership::default())),
+        Arc::new(Notify::new()),
+        Duration::from_millis(100),
+        Some(Arc::clone(&lease)),
+        true,
+        shutdown.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), rereading.notified())
+        .await
+        .expect("no re-read went out");
+    let before = requests.lock().expect("requests").len();
+    lease.want_view();
+    let followed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let after = requests.lock().expect("requests")[before..].to_vec();
+            if after.len() >= 2 {
+                return after;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    watch.await.expect("watch");
+    server.abort();
+    let followed = followed.expect("the watch stopped asking");
+    assert_eq!(followed[..2], ["poll", "snapshot"]);
+}
