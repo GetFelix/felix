@@ -1521,11 +1521,13 @@ older reader failing to decode the answer.
   routing, `0` when it knows nothing of it. A client inspecting a whole
   stream asks shard 0 first and learns the count from it.
 - `role` is this broker's place in the assignment its routing holds.
-  `phase` is `active` for the leader of a Raft group here and `unassigned`
-  otherwise.
+  `phase` is `active` for the leader of a Raft group here, `failed` when this
+  broker could not open its copy of the shard, with the error in `detail`, and
+  `unassigned` otherwise.
 - `serving` is false with a `reason` whenever this broker does not take writes
-  for the shard: `not_assigned_here` (another broker leads it) or `opening`
-  (its routes name this broker, and no group runs the shard here).
+  for the shard: `not_assigned_here` (another broker leads it), `opening`
+  (its routes name this broker, and no group runs the shard here) or `failed`
+  (its copy here did not open).
 - `fence` is never set: no shard waits for its replicas to take a
   generation before it serves.
 - `committed` is a leader's commit mark: every record below it is held by a
