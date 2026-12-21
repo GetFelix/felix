@@ -2135,7 +2135,9 @@ one. A broker the restore skipped starts with an empty data directory.
 
 `felixctl data inspect segments <data-dir>` reports, read-only, without starting a broker, every shard's
 segments, whether their records and indexes verify, and what startup would do
-with each one. `felixctl data inspect records <data-dir> <tenant/namespace/name/shard> --offset N`
+with each one. It reads a Raft shard's frames through the same checks an open makes, and
+a directory it cannot read is an error. For the record logs of releases before 0.8,
+`felixctl data inspect records <data-dir> <tenant/namespace/name/shard> --offset N`
 decodes the records around one offset: read-only, seeking with the sparse index (checked, not
 trusted), and stopping at the first record that does not verify. It runs the same recovery plan
 to tell a torn tail from damage and to leave out a rollover's leftover segments. See "A broker

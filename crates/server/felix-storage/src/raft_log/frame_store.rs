@@ -2375,7 +2375,7 @@ fn build_spare(inner: &Arc<Inner>) {
 
 /// The re-form epochs in `dir`'s `raft-epoch`, by index: the frame log
 /// finds their offsets where their bases end.
-fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
+pub(crate) fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
     let Some(file) = crate::raft_copy::epoch_file::load(dir)? else {
         return Ok(Vec::new());
     };

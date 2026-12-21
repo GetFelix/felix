@@ -20,6 +20,11 @@ fn damage_log(dir: &Path) -> impl FnOnce() {
     move || std::fs::write(&segment, sound).expect("repair the segment")
 }
 
+/// The exit status of `felix-broker inspect segments` over the data directory.
+fn inspect(root: &Path) -> u8 {
+    crate::inspect::run(vec!["segments".into(), root.display().to_string()])
+}
+
 /// **A one-copy shard whose log is damaged is refused, and everything an
 /// operator looks at says so:** the failure is counted, the gauge the alert
 /// reads names one shard, and `shard_inspect` answers `failed` with the
@@ -41,7 +46,9 @@ async fn a_damaged_log_is_counted_and_shown_with_its_error() {
         orders_dir(&broker)
     };
     assert_eq!(gauges.get(OPEN_FAILED), Some(0.0));
+    assert_eq!(inspect(root.path()), 0);
     let repair = damage_log(&dir);
+    assert_eq!(inspect(root.path()), crate::inspect::EXIT_DAMAGED);
 
     let broker = broker(root.path()).await;
     let shards = shards(&broker);

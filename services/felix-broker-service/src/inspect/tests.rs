@@ -135,6 +135,31 @@ async fn rot_in_a_sealed_segment_is_damage_with_status_7() {
     assert_eq!(exit_of(&[report]), EXIT_DAMAGED);
 }
 
+/// **A directory that cannot be read as a log is an error**, and the shards
+/// beside it are still reported.
+#[tokio::test]
+async fn a_shard_that_cannot_be_read_is_never_clean() {
+    let data = tempfile::tempdir().expect("dir");
+    let dir = write_shard(data.path(), 3).await;
+    let unknown = dir.with_file_name("unknown");
+    std::fs::create_dir(&unknown).expect("directory");
+    std::fs::write(unknown.join("notes.txt"), b"not a log").expect("write");
+    let shard = ShardDir {
+        store: Store::Stream,
+        name: "unknown".into(),
+        path: unknown.clone(),
+    };
+    let err = inspect_shard(&unknown, &config()).expect_err("no log in it");
+    let report = unreadable_json(&shard, &err.to_string());
+    let sound = report_of(&dir);
+    let text = render(&[sound.clone(), report.clone()], false);
+    assert!(text.contains("not checked"), "{text}");
+    assert!(text.contains("no log segment"), "{text}");
+    let (code, why) = verdict(&[sound, report]);
+    assert_eq!(code, 1);
+    assert!(why.expect("a reason").contains("could not be checked"));
+}
+
 fn args(list: &[&str]) -> Result<Parsed, String> {
     parse(list.iter().map(|arg| arg.to_string()).collect())
 }
@@ -355,6 +380,11 @@ fn every_startup_action_is_described() {
         (
             json!({"action": "create_first_segment"}),
             "start an empty log",
+        ),
+        (
+            json!({"action": "replace_copy"}),
+            "move the copy aside, which a storage error poisoned, and open empty under a new \
+             copy id",
         ),
         (json!({"action": "something_new"}), "something_new"),
     ];

@@ -35,7 +35,8 @@ placement pass would do with each shard and why it is waiting.
 `felixctl data inspect segments` reads a broker's data directory from disk,
 without starting a broker: every shard's segments, whether their records and indexes
 verify, and what startup would do with each shard. It is the tool for a broker
-that will not start. `felixctl data inspect records` then decodes the records
+that will not start. For a log an older release wrote,
+`felixctl data inspect records` then decodes the records
 around one offset of one shard, so you can see what sits at the position
 `inspect segments` named. Both are read-only.
 
@@ -530,6 +531,9 @@ every shard, also get their segments listed. `RECORDS CHECK` comes from reading
 every record, which startup does not do for sealed segments: `torn tail` is
 damage in the shape an unfinished write leaves at the end of a file, `damaged`
 is anything else, and the segment's `NEXT` and `RECORDS` are then unknown.
+On a shard this release wrote, which is a Raft log in `.frames` files,
+`SEGMENT` is the index of the segment's first Raft entry, and an entry can
+hold many records or none.
 `INDEX` compares the index file with one rebuilt from the segment: `matches`,
 `behind` (normal for the active segment), `missing` or `stale`. `--json` prints
 one line per shard with `startup`, `actions` (the writes startup would make)
@@ -538,7 +542,7 @@ and `segments`.
 `STARTUP` is the verdict the broker's startup recovery reaches, from the same
 code: it plans what it will do before it writes anything, and `inspect` runs
 only the plan. The exit status says the same for scripts: 0 clean, 6 repair,
-7 refuse or damaged records.
+7 refuse or damaged records, and 1 when a shard's directory could not be read.
 
 - `clean`: the shard opens as it is. A missing or stale index does not change
   this; startup rebuilds indexes from their segments.
@@ -557,12 +561,23 @@ only the plan. The exit status says the same for scripts: 0 clean, 6 repair,
   instead. `--verify-all-on-open` shows what the broker would do with
   `FELIX_DURABLE_VERIFY_ALL_ON_OPEN=true`, which checks everything at startup.
 
+- `not checked: ...`: a file could not be read, or the directory holds no log
+  this build knows. Nothing is known of the shard, so do not read it as clean.
+  A broker refuses a Raft copy whose small files, such as `raft-purged`, do not
+  decode.
+- `repair: move the copy aside, which a storage error poisoned...`: the copy
+  failed a write or a flush earlier. The broker opens empty under a new copy id
+  and catches up from the group.
+
 A checksum failure on the very last record of the newest segment counts as
 damage, not a torn tail, unless `FELIX_DURABLE_REPAIR_CHECKSUM_TAIL` is `true`.
 The header verified, so the record is complete and may have been acknowledged.
 That setting is defensible with `FsyncMode::None` and not with `OnCommit`.
 
-**Looking at the records around the damage.** `inspect segments` says where a
+**Looking at the records around the damage, on a log from an older release.**
+`felixctl data inspect records` reads the `.log` segments that releases before
+0.8 wrote. It does not read a Raft shard's `.frames`: it exits 1 for one and
+says so. `inspect segments` says where a
 segment stops verifying, as a segment and a byte. `felixctl data inspect records`
 decodes the records near an offset of one shard, so you can see which records
 are readable, what they hold, and where the first bad one sits. Reach the data
