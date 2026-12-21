@@ -491,7 +491,8 @@ serving fine.
 
 The control plane's metadata lives in the Raft members' volumes: snapshot
 those at the storage layer. The volumes hold every tenant's signing-key seeds,
-so keep the snapshots as secret as the keys. There is no export tool; see
+so keep the snapshots as secret as the keys. There is no export tool, and
+restoring the group from these snapshots is untested; see
 [Metadata Raft](/architecture/metadata-raft/#restoring-beyond-quorum-loss).
 Broker volumes hold the streams themselves. Volume snapshots are not a
 consistent backup: nothing coordinates them with each other or with the

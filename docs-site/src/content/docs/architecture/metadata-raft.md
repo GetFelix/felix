@@ -182,10 +182,9 @@ wipe while the first member is still catching up is the usual cause, and it
 clears on its own once that member has caught up. If it does not clear in
 `FELIX_RAFT_FLOOR_REPORT_AFTER_MS` (default 60 s), the member logs an error,
 sets `felix_meta_raft_floor_blocked` to 1, and its readiness check reports
-the block and the members it waits on. If those members are lost for good
-and a member that kept its volume still leads, accept the loss on each
-blocked member, naming every member it waits on (even one that is only
-catching up):
+the block and the members it waits on. If those members are lost for good,
+you can accept the loss on each blocked member, naming every member it waits
+on (even one that is only catching up):
 
 ```bash
 curl --fail-with-body -X POST \
@@ -199,14 +198,18 @@ This is the bootstrap listener (`FELIX_BOOTSTRAP_ENABLED`,
 `FELIX_BOOTSTRAP_BIND_ADDR`, `FELIX_OPERATOR_TOKEN_SHA256`), not the peer port. Send
 it to each blocked member, and use `https://` with the client certificate
 if you set `FELIX_BOOTSTRAP_TLS_*`. The member logs the waiver with its
-reason and goes on. Writes that only the lost members held may be gone. If
-snapshots of the lost volumes hold them, [restore the group from
-snapshots](#restoring-beyond-quorum-loss) instead of sending the waiver.
-The waiver is refused (409, with the reason) before the block is reported or if it misses a
-member, and a restart of the blocked member drops it. A waiver does not
-let a member vote, so if no member that kept its volume leads (the leader
-was one of the lost ones), no waiver helps: restore the group from snapshots. The steps are in
-[the design doc](https://github.com/GetFelix/felix/blob/main/docs/metadata-raft-design.md#past-the-failure-tolerance).
+reason and goes on with its catch-up. Writes that only the lost members held
+may be gone. The waiver is refused (409, with the reason) before the block is
+reported or if it misses a member, and a restart of the blocked member drops it.
+
+The waiver does not bring back a group that lost a majority of its volumes.
+The blocked member follows a leader again only after that leader has recorded
+the member's return, and recording it takes a majority of members that already
+follow the leader. A member still catching up counts if its own return is
+recorded. With two of three volumes lost at once there is no such majority, and
+both emptied members keep waiting. See
+[Restoring beyond quorum loss](#restoring-beyond-quorum-loss) before you change
+anything, and [the design doc](https://github.com/GetFelix/felix/blob/main/docs/metadata-raft-design.md#past-the-failure-tolerance).
 
 Upgrading an existing Raft group to a release with the peer listener is not
 a rolling change: old members send unauthenticated RPCs to the API port, and
@@ -362,51 +365,36 @@ recorded that in a ConfigMap; every start after that is `existing`.
 
 ## Restoring beyond quorum loss
 
-Try these in order.
+If a majority of members are down but their volumes are intact, start them
+again. The group resumes with everything it had committed.
 
-1. **Bring the members back with their volumes.** The group runs again once a
-   majority of them is up. Nothing is lost.
-2. **Replace the lost volumes, if a member that kept its volume still leads.**
-   Start the others empty. They catch up from the leader, and if they block, the
-   `waive-lost` call [above](#configuring-it) lets them go on.
-3. **Restore the members from snapshots of their volumes**, taken at the
-   storage layer before the loss:
-   1. Stop every broker and every control-plane member.
-   2. Give each member the snapshot of its own volume, the whole of
-      `FELIX_RAFT_DATA_DIR`. You need snapshots for a majority of the members.
-      A member without one starts on an empty volume. Do not give one member
-      another's snapshot, and do not start one on a volume that survived the
-      loss beside restored ones: the group may drop what only that volume holds.
-   3. Start every member with `FELIX_RAFT_INITIAL_CLUSTER_STATE=existing`.
-      Empty members catch up from the restored ones.
-   4. Restore the brokers to a backup point taken no later than the oldest of
-      these snapshots, then start them. See
-      [Restoring a Raft cluster](/deployment/backup-and-restore/#restoring-a-raft-cluster).
+Felix 0.8 has no tested procedure for a group in which a majority of members
+lost their volumes. [Issue #4034](https://github.com/GetFelix/felix/issues/4034)
+tracks one for v0.9.0. If this happens:
 
-   Whatever was written after the oldest of the snapshots may be gone.
-4. **Start over.** With no majority of volumes or snapshots, the metadata is
-   gone. Empty every member's volume and start them all with
-   `FELIX_RAFT_INITIAL_CLUSTER_STATE=new` and a new `FELIX_RAFT_CLUSTER_ID`, so
-   that no old volume can join later. That is a new group on an empty
-   catalog, so create the tenants, streams and credentials again. Brokers
-   [refuse to start](/deployment/upgrades/#a-recreated-control-plane) on data
-   directories from the old group, so give them empty ones.
+1. Stop every control-plane member.
+2. Copy every surviving member volume and every volume snapshot somewhere safe.
+   Any one of them may hold the best remaining copy of the metadata.
+3. Erase nothing, and do not start a member on an empty volume.
+4. Leave the brokers' data directories as they are.
 
-`felix-controlplane raft form-without` is only for a group that has never
-formed: it lets a first start, in step 4 for example, go ahead without a
-machine that is not coming back. It restores nothing, and it refuses a volume
-that holds Raft state.
+These do not recover the group:
 
-There is no way back through an export. `POST /internal/bootstrap/import-state`
-takes a state, but no command or route writes one.
+- `raft/waive-lost` cannot finish without a majority that follows the leader
+  ([above](#configuring-it)).
+- `felix-controlplane raft form-without` only helps a group that never formed.
+- `POST /internal/bootstrap/import-state` takes a state that no command or
+  route writes.
+- A new group starts with an empty catalog. The tenants, their signing keys and
+  the shard assignments are gone, and brokers
+  [refuse to start](/deployment/upgrades/#a-recreated-control-plane) on their
+  old data. Brokers given empty directories lose every stream and cache.
 
-A restore rewinds node incarnations and replica reports together, which lets
-placement replace a running leader on an old report while it still serves on
-its lease. That is why every broker is stopped first. A broker kept running
-across a restore to an earlier point also refuses a stream whose restored
-incarnation is below the one it holds, since it never moves a name back; run
-`felixctl data restore-point` with the matching backup point, or delete and
-recreate the stream (see `docs/durable-storage.md`, "Deleting a stream").
+To avoid this, put each member and its volume in a separate failure domain, and
+replace one volume at a time, waiting for the member to catch up before the
+next. Take scheduled snapshots of every member's volume too. They hold every
+tenant's signing keys, so keep them secret. Restoring a group from them is
+untested.
 
 ## How it is built
 
