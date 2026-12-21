@@ -1260,12 +1260,34 @@ header and last index entry, and the first read that reaches a segment opens
 its file and loads its sparse index into a cache shared by every log opened
 with the same `LogConfig::sealed_cache` (a provider's logs together when it
 is unset), bounded by `LogConfig::max_open_sealed_segments` (default 256 for a
-standalone log; the broker sets 4,096 through
+standalone log; the broker sets 1,024 through
 `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` and shares one cache across all its
-logs; least recently used evicted). A read in flight when a segment is
-deleted, truncated or its log closed may still use the handle it opened, but
-never caches it. Retention chooses segments and deletes their files outside the
-segment lock; the lock is held only to drop them from the list.
+logs; least recently used evicted). The loaded indexes are also held to 1 MiB
+for each segment the cache may hold, all together, so 1 GiB on a broker at the
+default. A read in flight when a segment is deleted, truncated or its log
+closed may still use the handle it opened, but never caches it.
+
+A Raft shard's log (`<id>.frames` segments) shares the cache and its bound,
+and keeps only the sparse index there: each read opens the segment's file and
+closes it again. An index takes about 6 MiB for each GiB of small entries at
+the default spacing, and less for entries larger than 4 KiB. What a read needs
+of it depends on the read:
+
+- Appends, and reads of the active segment and of the segment being sealed,
+  use the index their writer holds. A read that starts at a sealed segment's
+  first entry, or past its last index entry, needs no index either.
+- A page read from inside a sealed segment loads its index on the blocking
+  pool, with the log's lock let go. Readers that arrive meanwhile wait for
+  that one load. The index is checked as it is at open, and one that is
+  missing or stale is rebuilt from the frames and written back.
+- Looking up one entry (its offset, or the entry that holds an offset) loads
+  nothing. It takes the index from the cache or searches the file in place.
+
+A purge, a truncation or a snapshot install drops the removed segments' indexes,
+and no load still running can put them back.
+
+Retention chooses segments and deletes their files outside the segment lock;
+the lock is held only to drop them from the list.
 
 ### Opening and closing shards
 
