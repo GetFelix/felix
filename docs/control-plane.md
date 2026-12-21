@@ -1406,8 +1406,10 @@ Two deliberate omissions:
 
 - **`NodeCapacity::weight` is ignored.** Weighted rendezvous needs a logarithm,
   and floating point that must agree bit-for-bit across every instance is a bad
-  foundation for a decision that has to be identical everywhere. `max_shards` is
-  honoured, as a hard cap.
+  foundation for a decision that has to be identical everywhere. `max_shards`
+  caps first placement, balance and operator moves. A copy that replaces one
+  or fills a short set ignores it (`newcomer_beside`), since a missing copy
+  is worse than a full broker.
 - **No label affinity.** Region is the only hard placement constraint, and
   zone the only preference; see below.
 
