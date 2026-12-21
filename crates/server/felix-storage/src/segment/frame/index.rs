@@ -80,15 +80,16 @@ impl FrameIndex {
     }
 
     /// The last entry in the file at `path` that `reaches` the target of a
-    /// lookup, found with a few small reads and no load. `None` when none
-    /// does or the file is not `segment`'s index. As after a load, the
-    /// reader checks the frame there before it starts at it.
+    /// lookup, found with a few small reads and no load, and the last entry
+    /// of all, which tells a file cut short. `None` when the file cannot be
+    /// read or is not `segment`'s index. As after a load, the reader checks
+    /// the frame at an entry before it starts there.
     #[cfg(feature = "raft")]
     pub(crate) fn search_file(
         path: &Path,
         segment: &FrameSegmentHeader,
         reaches: impl Fn(&FrameIndexEntry) -> bool,
-    ) -> Option<FrameIndexEntry> {
+    ) -> Option<(Option<FrameIndexEntry>, Option<FrameIndexEntry>)> {
         let file = File::open(path).ok()?;
         let mut header = [0; 24];
         if crate::io::read_at(&file, &mut header, 0).ok()? < header.len()
@@ -97,16 +98,21 @@ impl FrameIndex {
             return None;
         }
         let bytes = file.metadata().ok()?.len().checked_sub(INDEX_HEADER_LEN)?;
+        let entry_at = |at: u64| {
+            let mut entry = [0; FRAME_INDEX_ENTRY_LEN as usize];
+            let position = INDEX_HEADER_LEN + at * FRAME_INDEX_ENTRY_LEN;
+            let read = crate::io::read_at(&file, &mut entry, position).ok()?;
+            (read == entry.len()).then(|| FrameIndexEntry::decode(&entry))
+        };
         let (mut below, mut above) = (0, bytes / FRAME_INDEX_ENTRY_LEN);
+        let last = match above.checked_sub(1) {
+            Some(at) => Some(entry_at(at)?),
+            None => None,
+        };
         let mut found = None;
         while below < above {
             let at = below + (above - below) / 2;
-            let mut entry = [0; FRAME_INDEX_ENTRY_LEN as usize];
-            let position = INDEX_HEADER_LEN + at * FRAME_INDEX_ENTRY_LEN;
-            if crate::io::read_at(&file, &mut entry, position).ok()? < entry.len() {
-                return None;
-            }
-            let entry = FrameIndexEntry::decode(&entry);
+            let entry = entry_at(at)?;
             if reaches(&entry) {
                 found = Some(entry);
                 below = at + 1;
@@ -114,7 +120,7 @@ impl FrameIndex {
                 above = at;
             }
         }
-        found
+        Some((found, last))
     }
 
     /// Load an index file for `segment`, whose whole frames end at

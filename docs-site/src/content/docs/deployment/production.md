@@ -156,8 +156,11 @@ open. What a read of an older, sealed segment loads is kept in one cache for
 the whole broker, for at most 1,024 segments however many shards it has.
 `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` sets that number: a larger cache
 saves the index load a catch-up reader pays on each miss. A slot costs up to
-1 MiB of index memory, so the default cache can reach 1 GiB. Lower the setting
-on a broker with a small memory limit. A slot can also cost one descriptor:
+1 MiB of index memory, so the default cache can reach 1 GiB. It gets there once
+readers have walked about 170 GiB of small records. If you grow the Helm chart's
+volume past that, lower the setting or raise the broker's memory limit. The
+indexes of the segments being written, and those that running reads hold, are not
+counted in the cache. A slot can also cost one descriptor:
 the logs of shards that do not run on Raft keep the segment's file open as
 well. The broker holds the cache to a quarter of the open-file limit and logs
 when it does. So 2,000 shards on a broker are 12,000 open files, plus

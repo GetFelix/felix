@@ -1263,14 +1263,17 @@ standalone log; the broker sets 1,024 through
 `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` and shares one cache across all its
 logs; least recently used evicted). The loaded indexes are also held to 1 MiB
 for each segment the cache may hold, all together, so 1 GiB on a broker at the
-default. A read in flight when a segment is deleted, truncated or its log
-closed may still use the handle it opened, but never caches it.
+default. That bounds the cache alone: the index of each log's active segment,
+and the indexes that reads in flight hold, come on top. A read in flight when a
+segment is deleted, truncated or its log closed may still use the handle it
+opened, but never caches it.
 
 A Raft shard's log (`<id>.frames` segments) shares the cache and its bound,
 and keeps only the sparse index there: each read opens the segment's file and
 closes it again. An index takes about 6 MiB for each GiB of small entries at
-the default spacing, and less for entries larger than 4 KiB. What a read needs
-of it depends on the read:
+the default spacing, and less for entries larger than 4 KiB, so at the default
+setting the 1 MiB for each segment starts to limit the cache at about 170 GiB of
+small entries. What a read needs of it depends on the read:
 
 - Appends, and reads of the active segment and of the segment being sealed,
   use the index their writer holds. A read that starts at a sealed segment's
@@ -1278,9 +1281,14 @@ of it depends on the read:
 - A page read from inside a sealed segment loads its index on the blocking
   pool, with the log's lock let go. Readers that arrive meanwhile wait for
   that one load. The index is checked as it is at open, and one that is
-  missing or stale is rebuilt from the frames and written back.
+  missing or stale is rebuilt from the frames and written back. If a damaged
+  frame stops the rebuild, a file that still ends at the entry it should is used
+  as it is, and only the reads that reach the damage fail. With no such file,
+  every read from inside the segment that needs the index fails.
 - Looking up one entry (its offset, or the entry that holds an offset) loads
-  nothing. It takes the index from the cache or searches the file in place.
+  nothing. It takes the index from the cache or searches the file in place. If
+  the file is missing or cut short, the lookup walks the frames and has the index
+  loaded and repaired in the background.
 
 A purge, a truncation or a snapshot install drops the removed segments' indexes,
 and no load still running can put them back.

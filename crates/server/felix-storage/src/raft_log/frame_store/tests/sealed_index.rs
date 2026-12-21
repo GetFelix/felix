@@ -231,36 +231,64 @@ async fn a_stale_index_is_rebuilt_when_it_is_loaded_again() {
             None => std::fs::remove_file(&file).expect("remove"),
             Some(bytes) => std::fs::write(&file, bytes).expect("write"),
         }
-        // A lookup reads around it without loading.
         let loads = cache.0.loads();
-        assert_eq!(
-            store.end_offset_of(from).expect("lookup"),
-            Some(from.get() + 1)
-        );
-        assert_eq!(cache.0.loads(), loads);
         assert_eq!(page(&store, from).await.expect("read"), expected);
         assert_eq!(cache.0.loads(), loads + 1);
         assert_eq!(std::fs::read(&file).expect("index"), sound);
     }
 }
 
-/// **Damage in the frames a load checks fails the read** and is not hidden
-/// by a rebuilt index.
+/// **Damage near a segment's end fails the reads that reach it**, and the
+/// entries before it are still served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_tail_fails_the_load() {
+async fn a_damaged_tail_fails_only_the_reads_that_reach_it() {
     let dir = tempdir().expect("dir");
-    let cache = SealedFileCache::new(1);
-    let store = reopened(dir.path(), &cache, 300).await;
-    let path = store
-        .dir()
-        .join(format!("{:020}.frames", segments(&store)[1]));
+    let store = reopened(dir.path(), &SealedFileCache::new(1), 300).await;
+    let firsts = segments(&store);
+    let path = store.dir().join(format!("{:020}.frames", firsts[1]));
     let mut bytes = std::fs::read(&path).expect("segment");
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
     std::fs::write(&path, bytes).expect("write");
-    let err = page(&store, middles(&store)[1]).await.expect_err("damaged");
+    let from = middles(&store)[1];
+    assert_eq!(page(&store, from).await.expect("read")[0], from.get());
+    let damaged = Index::new(firsts[2].get() - 1);
+    let err = page(&store, damaged).await.expect_err("damaged");
     assert!(matches!(err, StorageError::Corruption(_)), "{err}");
-    assert_eq!(cache.0.len(), 0);
+
+    // Without the file there is nothing to go by but the frames.
+    std::fs::remove_file(index_file(&store, firsts[1])).expect("remove");
+    page(&store, middles(&store)[3]).await.expect("evict");
+    let err = page(&store, from).await.expect_err("damaged");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+}
+
+/// **A lookup that finds the index file missing or short has it repaired**,
+/// so the next ones do not walk the segment too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lookup_has_an_unusable_index_repaired() {
+    for short in [false, true] {
+        let dir = tempdir().expect("dir");
+        let cache = SealedFileCache::new(4);
+        let store = reopened(dir.path(), &cache, 300).await;
+        let from = middles(&store)[1];
+        let file = index_file(&store, segments(&store)[1]);
+        let sound = std::fs::read(&file).expect("index");
+        if short {
+            std::fs::write(&file, &sound[..sound.len() - 24]).expect("write");
+        } else {
+            std::fs::remove_file(&file).expect("remove");
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                store.end_offset_of(from).expect("lookup"),
+                Some(from.get() + 1)
+            );
+        }
+        let repaired = || std::fs::read(&file).is_ok_and(|bytes| bytes == sound);
+        assert!(until(repaired).await, "not repaired, short {short}");
+        assert_eq!(cache.0.loads(), 1);
+    }
 }
 
 /// **Many readers of one cold segment load its index once.**
@@ -375,6 +403,90 @@ async fn a_cut_under_a_cold_read_is_never_read_through_the_old_index() {
     drop(store);
     let store = open_sharing(dir.path(), &cache);
     assert_eq!(store.tail_index_now(), Index::new(300));
+}
+
+/// The last few entries of one segment, then into the middle of the next,
+/// whose index is cold: a read from here stops with a part of its page read.
+async fn half_a_page(store: &FrameStore) -> (Index, tokio::task::JoinHandle<Vec<(u64, usize)>>) {
+    let firsts = segments(store);
+    let from = Index::new(firsts[2].get() - 4);
+    let before = store.seal_reached(SealStep::IndexCold);
+    page(store, middles(store)[1]).await.expect("warm");
+    let warmed = store.seal_reached(SealStep::IndexCold);
+    assert_eq!(warmed, before + 1);
+    store.hold_seal(SealStep::IndexCold);
+    let read = tokio::spawn({
+        let store = store.clone();
+        async move {
+            let read = RaftStore::read_entries(&store, from, 1 << 20)
+                .await
+                .expect("read");
+            read.iter()
+                .map(|(index, record)| (index.get(), record.payload.len()))
+                .collect()
+        }
+    });
+    assert!(
+        until(|| store.seal_reached(SealStep::IndexCold) > warmed).await,
+        "the read never went cold"
+    );
+    (from, read)
+}
+
+/// **A page half read when its entries are cut starts over**, so it never
+/// joins entries from both sides of the cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_half_read_at_a_cut_starts_over() {
+    let dir = tempdir().expect("dir");
+    let store = reopened(dir.path(), &SealedFileCache::new(8), 300).await;
+    let (from, read) = half_a_page(&store).await;
+    let cut = from.next();
+    RaftStore::truncate(&store, cut).await.expect("cut");
+    for at in cut.get()..300 {
+        put_sized(&store, at, 37).await;
+    }
+    store.sync().await.expect("sync");
+    store.release_seals();
+    let read = finished(read).await;
+    assert_eq!(read[0].0, from.get());
+    assert!(read.len() > 8, "{} entries", read.len());
+    for (at, (index, size)) in read.iter().enumerate() {
+        assert_eq!(*index, from.get() + at as u64);
+        assert_eq!(*size == 37, *index >= cut.get(), "entry {index}");
+    }
+}
+
+/// **A page half read when its entries are purged starts over** at the
+/// oldest entry left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_half_read_at_a_purge_starts_over() {
+    let dir = tempdir().expect("dir");
+    let store = reopened(dir.path(), &SealedFileCache::new(8), 300).await;
+    let firsts = segments(&store);
+    let (_, read) = half_a_page(&store).await;
+    RaftStore::save_committed(&store, Index::new(299), 1)
+        .await
+        .expect("commit");
+    store.trim_before(firsts[4]).await.expect("purge");
+    store.release_seals();
+    let read: Vec<u64> = finished(read).await.iter().map(|(at, _)| *at).collect();
+    assert_eq!(read, (firsts[4].get()..300).collect::<Vec<_>>());
+}
+
+/// **A read stopped cold when its log closes ends with `Closed`**, also when
+/// the directory is gone by the time it loads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_read_ends_when_its_log_closes_and_its_directory_goes() {
+    let parent = tempdir().expect("dir");
+    let dir = parent.path().join("log");
+    std::fs::create_dir(&dir).expect("dir");
+    let store = reopened(&dir, &SealedFileCache::new(4), 300).await;
+    let cold = stopped_cold(&store, middles(&store)[1]).await;
+    store.close().await.expect("close");
+    std::fs::remove_dir_all(&dir).expect("remove");
+    store.release_seals();
+    let err = finished(cold).await.expect_err("closed");
+    assert!(matches!(err, StorageError::Closed(_)), "{err}");
 }
 
 /// **A poisoned or closed log's index files are left alone**: the

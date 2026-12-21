@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
-    ColdSegment, EpochGap, FrameLog, FrameLogConfig, LogStart, ReadError, ReformSkip, Warm,
+    ColdSegment, EpochGap, FrameLog, FrameLogConfig, LogStart, ReadError, ReformSkip, Repair, Warm,
     offset_after, remove_segments,
 };
 use super::purged;
@@ -406,6 +406,7 @@ impl FrameStore {
             #[cfg(test)]
             fail_seal_sync: AtomicBool::new(false),
         });
+        repair_indexes(&inner);
         build_spare(&inner);
         if let FsyncMode::Periodic { interval } = fsync_mode
             && !sync_every(Arc::downgrade(&inner), interval)
@@ -1619,7 +1620,15 @@ impl Inner {
         mut read: impl FnMut(&FrameLog, &Warm) -> std::result::Result<T, ReadError>,
     ) -> Result<T> {
         loop {
-            let cold = match read(&self.log.read(), warm) {
+            let page = {
+                let log = self.log.read();
+                // Looked at again each time round, under the lock that a
+                // close takes: once it is done the directory may be another
+                // log's, and the segments it left listed never load.
+                self.check_open()?;
+                read(&log, warm)
+            };
+            let cold = match page {
                 Ok(page) => {
                     warm.page_done();
                     return Ok(page);
@@ -1629,17 +1638,13 @@ impl Inner {
             };
             #[cfg(test)]
             self.gates.park(SealStep::IndexCold);
-            match cold.load(share) {
-                Ok(loaded) => {
-                    if loaded.rebuilt {
-                        self.rewrite_index(&cold, &loaded.index);
-                    }
-                    warm.hold(&cold, loaded.index);
-                }
+            match self.load_index(&cold, share) {
+                Ok(index) => warm.hold(&cold, index),
                 Err(err) => {
                     // Under the lock, so a cut that has begun is done. A
                     // segment cut or removed under the load has nothing to
-                    // report: the read looks at the log again without it.
+                    // report: the read looks at the log again without it, or
+                    // finds the log closed.
                     let log = self.log.read();
                     log.check_usable()?;
                     if !cold.forgotten() {
@@ -1648,6 +1653,15 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// Load the index of `cold`, and put it on disk if it had to be rebuilt.
+    fn load_index(&self, cold: &ColdSegment, share: bool) -> Result<Arc<FrameIndex>> {
+        let loaded = cold.load(share)?;
+        if loaded.rebuilt {
+            self.rewrite_index(cold, &loaded.index);
+        }
+        Ok(loaded.index)
     }
 
     /// Put a rebuilt index on disk, unless the log stopped or let go of the
@@ -2331,6 +2345,28 @@ impl crate::log::AppendOnlyLog for FrameStore {
 
 fn written_through_raft() -> StorageError {
     StorageError::Unsupported("a frame log is written and cut only through its Raft log")
+}
+
+/// Load the indexes that lookups find unusable on the blocking pool, as a
+/// page read would: the lookup itself holds the log's lock.
+fn repair_indexes(inner: &Arc<Inner>) {
+    let weak = Arc::downgrade(inner);
+    let repair = Repair(Box::new(move |cold| {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Weak::clone(&weak);
+        let _runtime = runtime.enter();
+        drop(felix_common::blocking::spawn(move || {
+            if let Some(inner) = weak.upgrade()
+                && let Err(err) = inner.load_index(&cold, true)
+                && !cold.forgotten()
+            {
+                tracing::warn!(log = inner.label, %err, "could not repair a sealed segment's index");
+            }
+        }));
+    }));
+    inner.log.write().repair_with(repair);
 }
 
 /// Build a spare segment for the next roll on the blocking pool, unless the

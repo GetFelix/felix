@@ -44,7 +44,7 @@ use crate::segment::frame::stamp;
 mod mark;
 mod sealed_index;
 pub(crate) use mark::FILE_NAME as MARK_FILE_NAME;
-pub(crate) use sealed_index::{ColdSegment, ReadError, Warm};
+pub(crate) use sealed_index::{ColdSegment, ReadError, Repair, Warm};
 use sealed_index::{IndexRef, Sealed, Seek};
 
 /// How a [`FrameLog`] lays out its segments.
@@ -276,6 +276,8 @@ pub struct FrameLog {
     sealed: Vec<Sealed>,
     /// Where the sealed segments' indexes are kept between reads.
     indexes: Arc<SealedFiles>,
+    /// What a lookup that finds an index file unusable asks, once set.
+    repair: Option<Repair>,
     /// Under a provisional name while `pending` is not yet renamed.
     active: FrameWriter,
     /// The newest sealed segment while its sync and the active segment's
@@ -606,6 +608,7 @@ impl FrameLog {
             config,
             sealed,
             indexes,
+            repair: None,
             active,
             pending: None,
             spare: None,
@@ -1419,7 +1422,7 @@ impl FrameLog {
         let target = *segments.last().expect("one segment is never removed");
         let (target_index, target_end, target_next) = match self.sealed.get(segments.len() - 1) {
             Some(sealed) => (
-                sealed.lookup(&self.dir, Seek::Index(from)),
+                sealed.lookup(&self.dir, Seek::Index(from), || ()),
                 sealed.end,
                 sealed.next_index,
             ),
@@ -1495,7 +1498,7 @@ impl FrameLog {
         let index = sealed.next_index.prev()?;
         let frame = reader
             .frame_at_index(
-                &sealed.lookup(&self.dir, Seek::Index(index)),
+                &sealed.lookup(&self.dir, Seek::Index(index), || ()),
                 index,
                 sealed.end,
             )
@@ -1739,7 +1742,7 @@ impl FrameLog {
         warm: &Warm,
     ) -> std::result::Result<Vec<Frame>, ReadError> {
         self.read_with(self.oldest_index(), from, until, |segment, seek| {
-            segment.page(self, seek, warm)
+            segment.page(seek, warm)
         })
     }
 
@@ -1823,7 +1826,7 @@ impl FrameLog {
                 // The newest sealed segment's writer goes when its seal does.
                 held: match &self.pending {
                     Some(pending) if at + 1 == self.sealed.len() => Held::Writer(&pending.writer),
-                    _ => Held::Sealed(sealed, &self.dir),
+                    _ => Held::Sealed(sealed, self),
                 },
             },
             None => SegmentView {
@@ -1860,6 +1863,15 @@ impl FrameLog {
             .collect()
     }
 
+    fn cold(&self, sealed: &Sealed) -> ColdSegment {
+        sealed.cold(&self.dir, &self.label, &self.config)
+    }
+
+    /// Have lookups that find an index file unusable ask `repair`.
+    pub(crate) fn repair_with(&mut self, repair: Repair) {
+        self.repair = Some(repair);
+    }
+
     /// The log is closed: drop its indexes from the cache now, though a
     /// clone of its store may keep it a while.
     pub(crate) fn forget_indexes(&self) {
@@ -1892,8 +1904,8 @@ enum Held<'a> {
     /// In memory with its writer: the active segment, and the newest sealed
     /// one until its seal is finished.
     Writer(&'a FrameWriter),
-    /// On disk, in the directory named, and perhaps in the cache.
-    Sealed(&'a Sealed, &'a Path),
+    /// On disk, in the directory of the log named, and perhaps in the cache.
+    Sealed(&'a Sealed, &'a FrameLog),
 }
 
 impl<'a> SegmentView<'a> {
@@ -1901,8 +1913,8 @@ impl<'a> SegmentView<'a> {
         let first = self.header.first_index;
         match self.held {
             Held::Writer(writer) => FrameReader::open(writer.path(), first.get(), label),
-            Held::Sealed(_, dir) => {
-                FrameReader::open(&segment_path(dir, first), first.get(), label)
+            Held::Sealed(_, log) => {
+                FrameReader::open(&segment_path(&log.dir, first), first.get(), label)
             }
         }
     }
@@ -1911,22 +1923,21 @@ impl<'a> SegmentView<'a> {
     fn lookup(&self, seek: Seek) -> IndexRef<'a> {
         match self.held {
             Held::Writer(writer) => IndexRef::Writer(writer.index()),
-            Held::Sealed(sealed, dir) => sealed.lookup(dir, seek),
+            Held::Sealed(sealed, log) => sealed.lookup(&log.dir, seek, || {
+                if let Some(repair) = &log.repair {
+                    sealed.ask_for(repair, || log.cold(sealed));
+                }
+            }),
         }
     }
 
     /// The index for a page of entries at `seek`, if it is in memory.
-    fn page(
-        &self,
-        log: &FrameLog,
-        seek: Seek,
-        warm: &Warm,
-    ) -> std::result::Result<IndexRef<'a>, ReadError> {
+    fn page(&self, seek: Seek, warm: &Warm) -> std::result::Result<IndexRef<'a>, ReadError> {
         match self.held {
             Held::Writer(writer) => Ok(IndexRef::Writer(writer.index())),
-            Held::Sealed(sealed, dir) => sealed.page(seek, warm).ok_or_else(|| {
-                ReadError::Cold(Box::new(sealed.cold(dir, &log.label, &log.config)))
-            }),
+            Held::Sealed(sealed, log) => sealed
+                .page(seek, warm)
+                .ok_or_else(|| ReadError::Cold(Box::new(log.cold(sealed)))),
         }
     }
 }
