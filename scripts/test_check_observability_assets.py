@@ -45,6 +45,12 @@ class Recorded(unittest.TestCase):
         files = {"crates/a/src/lib.rs": 'QueueBytes::new(\n    LIMIT,\n    0,\n    "felix_lost_total",\n)'}
         self.assertEqual(recorded(files), {"crates/a/src/lib.rs"})
 
+    def test_every_name_passed_to_such_a_function_counts(self):
+        call = 'enqueue_with_policy(tx, size(item), "felix_kept_total", "felix_lost_total")'
+        after = ';\nlet name = "felix_other_total";'
+        found = check.recording_files({"crates/a/src/lib.rs": call + after})
+        self.assertEqual(sorted(name for name in found if found[name]), ["felix_kept_total", "felix_lost_total"])
+
     def test_a_mention_is_not_a_recording(self):
         for mention in (
             "use a::names::LOST;",
