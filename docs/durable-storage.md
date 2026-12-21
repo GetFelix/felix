@@ -1688,8 +1688,13 @@ forwarded publishes (#1209).
 | `felix_storage_offload_failing_logs` | logs whose last offload pass failed; non-zero means local disk is growing past retention |
 | `felix_storage_offload_held_bytes` | bytes retention would delete but keeps until offload copies them |
 
-The first two together answer the question that actually comes up: *is durability
-the bottleneck?* If sync dominates append, the fsync policy is the cost.
+Of these, a broker's shards record only the `felix_storage_sync_*` series and
+`felix_storage_full_total`. The rest come from the record log, which only the
+library opens. A Raft shard's retention reports
+`felix_broker_raft_retention_trims_refused_total` instead.
+
+In the library, the first two together answer the question that actually comes
+up: *is durability the bottleneck?* If sync dominates append, the fsync policy is the cost.
 
 ## Storage identity
 
