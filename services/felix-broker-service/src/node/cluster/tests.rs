@@ -395,3 +395,191 @@ fn the_peer_transport_gets_its_own_runtime_only_where_it_helps() {
     let standalone = crate::config::RaftSettings::default();
     assert!(raft_control_runtime(&BrokerConfig::default(), standalone).is_none());
 }
+
+/// **A shard of a tenant known to have no key is refused, then sealed, once
+/// the assignment feed names the tenant.** Through the node's own wiring:
+/// the shard tasks, the broker's hooks and the tenant key store. No refresh
+/// has brought the key when the assignment arrives.
+#[tokio::test]
+async fn a_shard_assigned_after_a_tenants_first_key_is_refused_until_it_can_be_sealed() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use base64::Engine as _;
+    use felix_storage::encryption::{TenantKeys, TenantStatus};
+
+    use crate::cluster::client_endpoints::ClientEndpoints;
+    use crate::node::encryption;
+    use crate::shards::raft::tests as raft;
+    use crate::shards::routing::EngineShards;
+    use crate::test_support::fake_link::FakeLink;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let secrets = tempfile::tempdir().expect("secrets");
+    let custody = felix_keys::LocalCustody::generate().expect("root key");
+    custody
+        .save(&secrets.path().join("root.key"))
+        .expect("save");
+    crate::cluster::controlplane_group::write(root.path(), "group-a").expect("group");
+    let sealed = felix_keys::SealedTenantKey::seal(
+        &felix_keys::HybridPrivateKey::generate().expect("tenant key"),
+        &custody,
+        &felix_keys::SealedTenantKey::context("group-a", "t1"),
+    )
+    .expect("sealed");
+    let kid = sealed.id().to_string();
+    let key = serde_json::json!({
+        "current": kid,
+        "keys": [{
+            "kid": kid,
+            "sealed": base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
+            "created_at_secs": 1,
+        }],
+    });
+
+    // The control plane's key routes: no key, then unreachable, then the key.
+    const NO_KEY: u8 = 0;
+    const DOWN: u8 = 1;
+    const KEY: u8 = 2;
+    let phase = Arc::new(AtomicU8::new(NO_KEY));
+    let all = {
+        let (phase, key) = (Arc::clone(&phase), key.clone());
+        move || {
+            let tenants = match phase.load(Ordering::SeqCst) {
+                NO_KEY => Ok(serde_json::json!({})),
+                KEY => Ok(serde_json::json!({ "t1": key.clone() })),
+                _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+            };
+            async move { tenants.map(|tenants| Json(serde_json::json!({ "tenants": tenants }))) }
+        }
+    };
+    let one = {
+        let phase = Arc::clone(&phase);
+        move || {
+            let answer = match phase.load(Ordering::SeqCst) {
+                NO_KEY => Err(StatusCode::NOT_FOUND),
+                KEY => Ok(Json(key.clone())),
+                _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+            };
+            async move { answer }
+        }
+    };
+    let routes = axum::Router::new()
+        .route("/v1/encryption-keys", get(all))
+        .route("/v1/tenants/{tenant}/encryption-keys", get(one));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let controlplane_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+
+    let config = BrokerConfig {
+        controlplane_url: Some(controlplane_url),
+        controlplane_sync_interval_ms: 20,
+        encryption_root_key_file: Some(secrets.path().join("root.key")),
+        membership: Some(MembershipConfig {
+            node_id: "broker-a".to_string(),
+            advertise_addr: "127.0.0.1:7001".to_string(),
+            client_advertise_addr: None,
+            kafka_advertise_addr: None,
+            region: "local".to_string(),
+            zone: None,
+            internal: false,
+            durable_storage: true,
+            region_bridges: Vec::new(),
+            features: Default::default(),
+        }),
+        ..BrokerConfig::default()
+    };
+    let (status, stop) = (Arc::default(), CancellationToken::new());
+    let keys = encryption::keyrings(&config, Some(root.path()), &None, &stop, &status)
+        .await
+        .expect("keyrings")
+        .expect("a root key");
+    keys.keys.seal_when(|| true);
+    let broker = raft::registered(
+        Broker::new(EphemeralCache::new().into()),
+        root.path(),
+        1,
+        raft::INCARNATION,
+        felix_broker::ConsistencyLevel::Leader,
+        felix_storage::log::LogConfig {
+            fsync_mode: felix_storage::log::FsyncMode::None,
+            preallocate_segments: false,
+            keyrings: Some(keys.keyrings.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    encryption::follow_tenants(&broker, &status);
+    raft::until("the broker hears that the tenant has no key", || {
+        matches!(keys.keys.status("t1"), TenantStatus::Plaintext)
+            && status.report().unresolved_tenants == 0
+    })
+    .await;
+
+    // The key is added and a shard placed, before a refresh can list the key.
+    phase.store(DOWN, Ordering::SeqCst);
+    let members = raft::shards(&broker);
+    let orders = raft::key("orders", 0);
+    let link = FakeLink::default().reply(
+        "assignment_snapshot",
+        serde_json::json!({
+            "items": [{
+                "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+                "leader": "broker-a", "replicas": ["broker-a"], "generation": 1,
+                "state": "active", "incarnation": raft::INCARNATION,
+            }],
+            "next_seq": 1,
+            "encrypting_tenants": ["t1"],
+        }),
+    );
+    let tasks = spawn_shard_tasks(ShardTaskDeps {
+        config: &config,
+        cluster: &shard_state(&config),
+        link: &Some(link),
+        credential: &None,
+        client_endpoints: &Arc::new(ClientEndpoints::new()),
+        broker: &broker,
+        fleet: &raft::no_fleet(),
+        nodes: Default::default(),
+        engine_shards: Some(Arc::clone(&members) as Arc<dyn EngineShards>),
+        raft_members: Some(Arc::clone(&members)),
+        sync_shutdown: &stop,
+    })
+    .expect("shard tasks");
+    raft::until("the shard to be asked for", || {
+        status.report().unresolved_tenants > 0 || members.shard_for(&orders).is_some()
+    })
+    .await;
+    assert!(
+        members.shard_for(&orders).is_none(),
+        "a shard placed after the tenant's first key opened in the clear"
+    );
+
+    phase.store(KEY, Ordering::SeqCst);
+    raft::until("the shard to open once the key arrives", || {
+        members.shard_for(&orders).is_some()
+    })
+    .await;
+    assert!(
+        has_keyring(root.path()),
+        "the shard opened without a keyring"
+    );
+
+    stop.cancel();
+    let _ = tokio::join!(tasks.watch, tasks.feed);
+    members.shutdown().await;
+    server.abort();
+}
+
+/// Whether any directory under `dir` holds a shard's keyring.
+fn has_keyring(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).expect("dir").any(|entry| {
+        let entry = entry.expect("entry");
+        entry.file_name() == "keyring"
+            || (entry.file_type().expect("type").is_dir() && has_keyring(&entry.path()))
+    })
+}

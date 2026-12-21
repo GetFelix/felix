@@ -180,3 +180,23 @@ async fn a_parked_stream_refuses_as_not_ready_and_is_not_cached() {
     broker.unpark_stream("t1", "ns", "waits").await;
     assert!(matches!(route("waits").await, PublishRoute::Local { .. }));
 }
+
+/// A publish to a registered stream whose shard its Raft member has not
+/// opened yet is refused as not ready, not as a stream that does not exist.
+#[tokio::test]
+async fn a_shard_its_engine_has_not_opened_refuses_as_not_ready() {
+    let dir = tempfile::tempdir().expect("dir");
+    let broker = crate::shards::raft::tests::broker(dir.path()).await;
+    let unopened = broker.resolve_stream_handle("t1", "ns", "orders", 0).await;
+    assert!(matches!(
+        unopened,
+        Err(felix_broker::BrokerError::ShardNotOpen { .. })
+    ));
+    let Err(refused) =
+        resolve_publish(&broker, None, None, None, "t1", "ns", "orders", None, None).await
+    else {
+        panic!("an unopened shard took a publish");
+    };
+    assert_eq!(refused.code, felix_wire::ErrorCode::ShardUnavailable);
+    assert_eq!(refused.retry, felix_wire::RetryClass::Retry);
+}

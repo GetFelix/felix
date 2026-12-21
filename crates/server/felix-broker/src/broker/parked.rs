@@ -27,11 +27,12 @@ impl Broker {
         if !streams.contains_key(&key) {
             self.mounts.set(&key, metadata.mount.as_deref());
         }
-        let new = self.parked_mut().insert(key, metadata).is_none();
-        if new {
+        let before = self.parked_mut().insert(key, metadata.clone());
+        // Not on every retry: each change rewrites the saved view.
+        if before.as_ref() != Some(&metadata) {
             self.catalog_changed();
         }
-        new
+        before.is_none()
     }
 
     /// Forget a parked stream: it registered, or it was deleted.

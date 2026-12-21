@@ -59,6 +59,23 @@ async fn a_parked_stream_is_not_ready_and_an_unlisted_one_is_not_found() {
     }
 }
 
+/// The saved view follows a parked stream's metadata, and is not rewritten
+/// by a retry that parks it unchanged.
+#[tokio::test]
+async fn only_a_changed_parked_stream_changes_the_catalog() {
+    let broker = broker().await;
+    let park = async |shards| {
+        let before = broker.catalog_changes();
+        broker
+            .park_stream("t", "ns", "s", metadata(shards, "m/"))
+            .await;
+        broker.catalog_changes() - before
+    };
+    assert_eq!(park(1).await, 1);
+    assert_eq!(park(1).await, 0);
+    assert_eq!(park(2).await, 1);
+}
+
 /// A parked stream is listed beside the registered ones and holds its mount,
 /// until it registers or is deleted.
 #[tokio::test]
