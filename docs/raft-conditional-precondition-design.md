@@ -183,7 +183,7 @@ change:
   (`crates/server/felix-broker/src/broker/publish/proposed.rs:857` `gap`),
   and releasing a gap restarts the replay ring
   (`crates/server/felix-broker/src/broker/publish/completion.rs:736` `restart_ring`,
-  `crates/server/felix-broker/src/stream/state.rs:330` `clear`). A gap is
+  `crates/server/felix-broker/src/stream/state.rs:340` `clear`). A gap is
   for an unknown outcome. Today a mismatch is held as a blank, which keeps
   the ring
   (`crates/server/felix-broker/src/stream/committed.rs:460` `blank`). Held

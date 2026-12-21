@@ -69,8 +69,6 @@ struct Forwarding<P> {
 /// it, never to a stream created again under its name since.
 struct Resolved {
     handle: StreamHandle,
-    /// The stream's incarnation here, if this broker knows one.
-    incarnation: Option<u64>,
 }
 
 impl Resolved {
@@ -79,8 +77,7 @@ impl Resolved {
     /// gone, so is the stream. Otherwise its registrations and its routes
     /// are not in step yet, which passes.
     fn misrouted(&self, incarnation: u64) -> Option<Sent> {
-        let ours = self.incarnation?;
-        if incarnation == 0 || incarnation == ours {
+        if incarnation == 0 || incarnation == self.handle.incarnation() {
             return None;
         }
         Some(match self.handle.is_active() {
@@ -204,11 +201,6 @@ impl<P: PeerRequester + Send + Sync + 'static> Writes for BrokerWrites<P> {
             shard: target.shard,
             kind: ShardKind::Stream,
         };
-        // Read before the handle: a stream created again in between is then
-        // refused rather than taken for this one.
-        let incarnation =
-            self.broker
-                .stream_incarnation(&batch.tenant_id, &target.namespace, &target.stream);
         let handle = self
             .broker
             .resolve_stream_handle(
@@ -222,10 +214,7 @@ impl<P: PeerRequester + Send + Sync + 'static> Writes for BrokerWrites<P> {
         if handle.log().is_none() {
             return Err(WriteError::Refused(Refusal::StreamUnavailable));
         }
-        let stream = Resolved {
-            handle,
-            incarnation,
-        };
+        let stream = Resolved { handle };
 
         if self.engine.runs_raft() {
             self.write_records(&batch, &key, &stream).await

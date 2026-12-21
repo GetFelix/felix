@@ -191,6 +191,12 @@ impl ForwardingHandler {
                 return error(correlation_id, ErrorCode::Unavailable, err.to_string());
             }
         };
+        // The stream registered here can be ahead of the routes and the
+        // groups. The fanout below is through this very handle, so it
+        // reaches only the subscribers of the stream the requester named.
+        if let Some(denial) = other_incarnation(&key, &publish.shard, handle.incarnation()) {
+            return denial.into_publish_answer(correlation_id);
+        }
 
         if let Some(raft) = on_raft {
             return self.apply_on_raft(&raft, &handle, publish, publisher).await;
@@ -340,6 +346,12 @@ impl ForwardingHandler {
             Err(err @ felix_broker::BrokerError::RecordHeadersNotEnabled { .. }) => {
                 metrics::record_served(metrics::OUTCOME_REFUSED);
                 error(correlation_id, ErrorCode::UnsupportedKind, err.to_string())
+            }
+            // Deleted since the handle was taken. Checked before anything is
+            // fanned out, so the requester may try again.
+            Err(err @ felix_broker::BrokerError::StreamHandleInactive(_)) => {
+                metrics::record_served(metrics::OUTCOME_REFUSED);
+                error(correlation_id, ErrorCode::Unavailable, err.to_string())
             }
             Err(err) => {
                 // The owner accepted the request and the write failed. Distinct

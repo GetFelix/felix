@@ -118,9 +118,9 @@ memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:815` `check_acknowledgeable`
-- MQTT: `serving/mqtt/writes.rs:498` `check_acknowledgeable`
+- MQTT: `serving/mqtt/writes.rs:487` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
-- Forwarded writes: `serving/forward/owner.rs:296` `check_acknowledgeable`
+- Forwarded writes: `serving/forward/owner.rs:302` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
 `RaftShard::admit_local_ack` (`raft/engine.rs:202` `admit_local_ack`) says the lease holds;

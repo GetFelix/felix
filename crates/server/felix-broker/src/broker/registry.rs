@@ -246,7 +246,7 @@ impl Broker {
                 .open_durable_log(&key.tenant_id, &key.namespace, &key.stream, 0, &metadata)
                 .await?;
             let handle_id = self.next_stream_handle.fetch_add(1, Ordering::Relaxed);
-            let state = Arc::new(StreamState::new(
+            let state = StreamState::new(
                 handle_id,
                 self.topic_capacity,
                 self.subscriber_queue_policy,
@@ -254,7 +254,8 @@ impl Broker {
                 &self.ring_bytes,
                 durable,
                 metadata.consistency,
-            ));
+            );
+            let state = Arc::new(state.of_incarnation(metadata.incarnation));
             self.bind_reads(&state, &topic);
             self.hydrate_durable_stream(&state).await?;
 

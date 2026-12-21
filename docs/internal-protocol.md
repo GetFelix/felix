@@ -831,6 +831,10 @@ well as writes:
   with the memory group's once the write holds the group's order. A group cannot
   be replaced while a write holds it, and nothing has been fanned out yet.
 
+A publish is also compared with the stream registered on the owner, whose catalog
+can be ahead of its routes and its groups. The batch is fanned out through the
+handle that was compared, so a stream registered later is not reached.
+
 Any mismatch is answered `StaleRoute` and nothing is written: the ingress
 broker's routes are for a stream that was deleted, or the owner's are. The
 ingress broker tries again within its attempt limit. If the refusals go on, it

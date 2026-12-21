@@ -453,23 +453,39 @@ async fn a_cache_op_routed_to_the_deleted_cache_does_not_reach_the_new_one() {
     owner.stop().await;
 }
 
+/// What waits at the owner while the stream and the cache are created again.
+#[derive(Debug, Clone, Copy)]
+enum Waiting {
+    Publish,
+    Put,
+}
+
 /// **A re-creation after the owner's check does not let the write through.**
-/// The owner waits for the tenant's keys with both checks passed; the stream
+/// The owner waits for the tenant's keys with the check passed; the stream
 /// and the cache are created again meanwhile. The write was checked against
-/// the deleted ones' groups and is proposed to no other.
+/// the deleted one's group and is proposed to no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recreation_between_the_check_and_the_proposal_is_not_written_to() {
-    for _ in 0..5 {
-        if recreated_after_the_check().await {
-            return;
+    for waiting in [Waiting::Publish, Waiting::Put] {
+        let mut in_time = false;
+        for _ in 0..5 {
+            in_time = recreated_after_the_check(waiting).await;
+            if in_time {
+                break;
+            }
         }
+        assert!(
+            in_time,
+            "{waiting:?}: never led again while the owner waited"
+        );
     }
-    panic!("the shards were never led again while the owner waited");
 }
 
 /// Whether the re-creation was over before the owner stopped waiting for the
-/// keys, which a loaded machine can miss.
-async fn recreated_after_the_check() -> bool {
+/// keys, which a loaded machine can miss. One write at a time: the owner asks
+/// for a tenant's keys once however many requests wait, so its request says
+/// that this write has passed the check.
+async fn recreated_after_the_check(waiting: Waiting) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let credentials = Credentials::new();
@@ -484,12 +500,8 @@ async fn recreated_after_the_check() -> bool {
     let owner = Owner::new(auth).await;
     let sender = Sender::new(owner.addr, &credentials).await;
 
-    let publish = sender.publish(b"stale");
-    let put = sender.cache("k", put_request(Bytes::from_static(b"stale"), None));
     let meanwhile = async {
         let (mut asked, _) = keys.accept().await.expect("the keys are asked for");
-        // Time for the second request to pass its check as well.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let started = tokio::time::Instant::now();
         owner.recreate().await;
         let took = started.elapsed();
@@ -503,17 +515,28 @@ async fn recreated_after_the_check() -> bool {
         let _ = asked.write_all(answer.as_bytes()).await;
         (asked, took)
     };
-    let (published, put, (_asked, took)) = tokio::join!(publish, put, meanwhile);
-
-    assert_eq!(owner.stored().await, [""; 0], "written to the new stream");
-    assert_eq!(owner.cached("k").await, None, "written to the new cache");
     // The owner waits 5 s for the keys. Within that, the write is sent again
     // by the sender and meets the check.
-    let in_time = took < Duration::from_secs(4);
-    if in_time {
-        stale(published);
-        stale_to_client(put);
-    }
+    let in_time = |took: Duration| took < Duration::from_secs(4);
+    let in_time = match waiting {
+        Waiting::Publish => {
+            let (published, (_asked, took)) = tokio::join!(sender.publish(b"stale"), meanwhile);
+            assert_eq!(owner.stored().await, [""; 0], "written to the new stream");
+            if in_time(took) {
+                stale(published);
+            }
+            in_time(took)
+        }
+        Waiting::Put => {
+            let request = put_request(Bytes::from_static(b"stale"), None);
+            let (put, (_asked, took)) = tokio::join!(sender.cache("k", request), meanwhile);
+            assert_eq!(owner.cached("k").await, None, "written to the new cache");
+            if in_time(took) {
+                stale_to_client(put);
+            }
+            in_time(took)
+        }
+    };
     sender.stop().await;
     owner.stop().await;
     in_time
