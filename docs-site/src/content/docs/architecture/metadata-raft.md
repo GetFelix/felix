@@ -199,12 +199,13 @@ This is the bootstrap listener (`FELIX_BOOTSTRAP_ENABLED`,
 `FELIX_BOOTSTRAP_BIND_ADDR`, `FELIX_OPERATOR_TOKEN_SHA256`), not the peer port. Send
 it to each blocked member, and use `https://` with the client certificate
 if you set `FELIX_BOOTSTRAP_TLS_*`. The member logs the waiver with its
-reason and goes on. Writes that only the lost members held may be gone;
-[restore from an export](#restoring-beyond-quorum-loss) to get them back.
+reason and goes on. Writes that only the lost members held may be gone. If
+snapshots of the lost volumes hold them, [restore the group from
+snapshots](#restoring-beyond-quorum-loss) instead of sending the waiver.
 The waiver is refused (409, with the reason) before the block is reported or if it misses a
 member, and a restart of the blocked member drops it. A waiver does not
 let a member vote, so if no member that kept its volume leads (the leader
-was one of the lost ones), no waiver helps: restore from an export. The steps are in
+was one of the lost ones), no waiver helps: restore the group from snapshots. The steps are in
 [the design doc](https://github.com/GetFelix/felix/blob/main/docs/metadata-raft-design.md#past-the-failure-tolerance).
 
 Upgrading an existing Raft group to a release with the peer listener is not
@@ -361,28 +362,51 @@ recorded that in a ConfigMap; every start after that is `existing`.
 
 ## Restoring beyond quorum loss
 
-If the group cannot form a quorum again, an operator can load an exported
-state with `POST /internal/bootstrap/import-state` on the bootstrap listener
-(`FELIX_BOOTSTRAP_ENABLED`, `FELIX_BOOTSTRAP_BIND_ADDR`) with the operator
-token in `X-Felix-Operator-Token`. Members hold only its digest
-(`FELIX_OPERATOR_TOKEN_SHA256`); see
-[operator routes](/security/hardening/#operator-routes). The body is `{"state": <exported state>, "overwrite": false}`.
-The peer `propose` route refuses this command, so it never comes from a peer.
+Try these in order.
 
-Under Raft only the leader takes it. A follower answers `421` with code
-`not_leader`, naming the leader's member id, and writes nothing; send it
-there. The route answers `409` when the store holds state and `overwrite` is
-not `true`. A `503` means the write may still have committed, so read the
-store before you retry, above all with `overwrite`: a second import would
-wipe whatever was written after the first. Bringing members back is still the first thing to try.
+1. **Bring the members back with their volumes.** The group runs again once a
+   majority of them is up. Nothing is lost.
+2. **Replace the lost volumes, if a member that kept its volume still leads.**
+   Start the others empty. They catch up from the leader, and if they block, the
+   `waive-lost` call [above](#configuring-it) lets them go on.
+3. **Restore the members from snapshots of their volumes**, taken at the
+   storage layer before the loss:
+   1. Stop every broker and every control-plane member.
+   2. Give each member the snapshot of its own volume, the whole of
+      `FELIX_RAFT_DATA_DIR`. You need snapshots for a majority of the members.
+      A member without one starts on an empty volume. Do not give one member
+      another's snapshot, and do not start one on a volume that survived the
+      loss beside restored ones: the group may drop what only that volume holds.
+   3. Start every member with `FELIX_RAFT_INITIAL_CLUSTER_STATE=existing`.
+      Empty members catch up from the restored ones.
+   4. Restore the brokers to a backup point taken no later than the oldest of
+      these snapshots, then start them. See
+      [Restoring a Raft cluster](/deployment/backup-and-restore/#restoring-a-raft-cluster).
 
-A broker kept running across a restore to an earlier point refuses a stream
-whose restored incarnation is below the one it holds, since it never moves a
-name back; run `felixctl data restore-point` with the matching backup point, or
-delete and recreate the stream (see `docs/durable-storage.md`, "Deleting a
-stream"). A restore also rewinds node incarnations and replica reports
-together, which lets placement replace a running leader on an old report while
-it still serves on its lease, so stop every broker before an import.
+   Whatever was written after the oldest of the snapshots may be gone.
+4. **Start over.** With no majority of volumes or snapshots, the metadata is
+   gone. Empty every member's volume and start them all with
+   `FELIX_RAFT_INITIAL_CLUSTER_STATE=new` and a new `FELIX_RAFT_CLUSTER_ID`, so
+   that no old volume can join later. That is a new group on an empty
+   catalog, so create the tenants, streams and credentials again. Brokers
+   [refuse to start](/deployment/upgrades/#a-recreated-control-plane) on data
+   directories from the old group, so give them empty ones.
+
+`felix-controlplane raft form-without` is only for a group that has never
+formed: it lets a first start, in step 4 for example, go ahead without a
+machine that is not coming back. It restores nothing, and it refuses a volume
+that holds Raft state.
+
+There is no way back through an export. `POST /internal/bootstrap/import-state`
+takes a state, but no command or route writes one.
+
+A restore rewinds node incarnations and replica reports together, which lets
+placement replace a running leader on an old report while it still serves on
+its lease. That is why every broker is stopped first. A broker kept running
+across a restore to an earlier point also refuses a stream whose restored
+incarnation is below the one it holds, since it never moves a name back; run
+`felixctl data restore-point` with the matching backup point, or delete and
+recreate the stream (see `docs/durable-storage.md`, "Deleting a stream").
 
 ## How it is built
 
