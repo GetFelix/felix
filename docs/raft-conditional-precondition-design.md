@@ -36,7 +36,7 @@ The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
 `offset_mismatch` with the offset after the blank
 (`crates/server/felix-broker/src/broker/publish/proposed.rs:791` `missed`,
-`:906` `mismatch`). A conditional answer always waits for the commit, at
+`:891` `mismatch`). A conditional answer always waits for the commit, at
 every ack level
 (`crates/server/felix-broker/src/broker/publish/proposed.rs:260` `answer_early`).
 
@@ -183,7 +183,7 @@ change:
   (`crates/server/felix-broker/src/broker/publish/proposed.rs:874` `gap`),
   and releasing a gap restarts the replay ring
   (`crates/server/felix-broker/src/broker/publish/completion.rs:745` `restart_ring`,
-  `crates/server/felix-broker/src/stream/state.rs:408` `clear`). A gap is
+  `crates/server/felix-broker/src/stream/state.rs:412` `clear`). A gap is
   for an unknown outcome. Today a mismatch is held as a blank, which keeps
   the ring
   (`crates/server/felix-broker/src/stream/committed.rs:460` `blank`). Held
