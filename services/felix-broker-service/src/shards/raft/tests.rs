@@ -2891,7 +2891,7 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         node_id: members[leader].name.to_string(),
         advertise_addr: addr_of(members[leader].name).expect("addr"),
         generation: term,
-        incarnation: 0,
+        incarnation: INCARNATION,
     };
     until("the follower knows its leader", || {
         EngineShards::dispatch(&*follower.shards, &orders, &addr_of) == Some(to_leader.clone())
@@ -2933,7 +2933,7 @@ async fn a_request_off_the_leader_is_routed_to_it() {
             node_id: "broker-a".to_string(),
             advertise_addr: addr_of("broker-a").expect("addr"),
             generation: 0,
-            incarnation: 0,
+            incarnation: INCARNATION,
         })
     );
     assert_eq!(
@@ -3003,7 +3003,7 @@ async fn a_restarted_follower_forwards_before_it_hears_its_leader() {
         node_id: leader.name.to_string(),
         advertise_addr: addr_of(leader.name).expect("addr"),
         generation: term,
-        incarnation: 0,
+        incarnation: INCARNATION,
     };
     until("the restarted follower forwards to its leader", || {
         EngineShards::dispatch(&*restarted.shards, &orders, &addr_of) == Some(to_leader.clone())
@@ -3027,6 +3027,7 @@ async fn a_shard_placed_here_with_no_member_open_is_not_ready() {
         Placed {
             leader: "broker-a".to_string(),
             voters: Default::default(),
+            incarnation: INCARNATION,
         },
     );
 
@@ -3053,6 +3054,7 @@ async fn an_mqtt_reader_of_a_leaderless_raft_member_waits() {
         Placed {
             leader: "broker-a".to_string(),
             voters: Default::default(),
+            incarnation: INCARNATION,
         },
     );
     let reads = crate::serving::mqtt::BrokerReads::new(Arc::clone(&broker), Some(ingress(&shards)));

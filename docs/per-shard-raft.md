@@ -4639,6 +4639,15 @@ holds the shard. A publish routed at a
 term the broker no longer serves is refused with nothing written. Readers
 at every level are bound by the commit index. A forwarded publish is
 checked against the term the owner serves now, not the one the sender saw.
+It names the stream's incarnation, and the owner refuses it with `StaleRoute`
+if its group is for another one: the terms of a stream created again under the
+name start over, so they cannot tell the two apart ("Naming the stream
+incarnation" in `docs/internal-protocol.md`).
+
+> `services/felix-broker-service/src/serving/forward/owner/tests/incarnation.rs`,
+> `a_publish_routed_to_the_deleted_stream_does_not_reach_the_new_one`,
+> `a_cache_op_routed_to_the_deleted_cache_does_not_reach_the_new_one` and
+> `a_recreation_between_the_check_and_the_proposal_is_not_written_to`.
 
 `FELIX_ACK_ON_COMMIT` does not apply to a shard on Raft. With it set to `0`
 a stream that is not on Raft, such as an in-memory one, is acknowledged when the publish is queued; a Raft

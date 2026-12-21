@@ -156,7 +156,7 @@ never have dialled the one that shipped to it.
 | `1 << 10` | `STORAGE_IDENTITY` | answers a `HelloCapable` that offers this bit with its storage identity (see "Storage identity" below) |
 | `1 << 11` | `NODE_INCARNATION` | answers a `HelloCapable` that offers this bit with its node incarnation, and closes the connection once that changes (see "Node incarnation" below) |
 | `1 << 12` | `LANE_RENEWAL` | offered by a caller: it replaces a request stream it gets no answer on, so the listener may drop a stream whose in-order handler overran (see "The transport") |
-| `1 << 13` | `FORWARD_INCARNATION` | reads a forwarded publish or cache op inside an `Incarnated` frame, and refuses one whose incarnation is not the one its routes name (see "Naming the stream incarnation") |
+| `1 << 13` | `FORWARD_INCARNATION` | reads a forwarded publish or cache op inside an `Incarnated` frame, and refuses one whose incarnation is not the one it serves the shard for (see "Naming the stream incarnation") |
 | `1 << 17` | `RECORD_HEADERS` | reads `HeaderedForwardPublish`, a forward whose records carry their key-and-headers block. A forward holding a block goes only to a peer that offered it |
 | `1 << 18` | `SEQUENCED_FORWARDS` | reads `SequencedForwardPublish` and applies it as the named producer's idempotent batch, answering a batch its log already holds with that batch's offsets (see "A forward that names its producer"). It goes only to a peer that offered both this and `RECORD_HEADERS` |
 | `1 << 19` | `REFUSAL_REASONS` | offered by a caller: it reads a `ReplicateError`'s reason fields, so a refusal to it carries them after the detail (see "Refusal reasons" under "Errors") |
@@ -475,8 +475,9 @@ A forward can also name the incarnation of the stream its route was for. The
 owner checks that first, because generations of two incarnations say nothing
 about each other: a stream deleted and created again can start at the
 generation the deleted one had, for example after a control-plane restore
-rewinds the change sequence. Any other incarnation than the one the owner's
-routes name is answered `StaleRoute`. See
+rewinds the change sequence. On a Raft shard the generation is a term, which
+starts over with each group, so the incarnation is the only check there. Any
+other incarnation than the one the owner serves is answered `StaleRoute`. See
 [Naming the stream incarnation](#naming-the-stream-incarnation).
 
 ### Authorization across a forward
@@ -803,20 +804,49 @@ A frame without an incarnation is the inner kind byte for byte. One envelope
 only, around a forward whose correlation id matches; anything else is
 malformed.
 
-A forwarded publish or cache op names the incarnation of the assignment the
-ingress broker routed it by, in the same envelope, when it is not 0. Every
-owner it reaches offered `FORWARD_INCARNATION`, which is in the baseline. For a
-stream or cache from before incarnations, the forward is its own kind byte for
-byte and is checked by generation alone.
+A forwarded publish or cache op names the incarnation its route was for, in the
+same envelope, when that is not 0. On a Raft shard this is the incarnation of
+the group the ingress broker's own member belongs to, or of the placement when
+it holds no member. On an in-memory shard it is the assignment's. Every owner it
+reaches offered `FORWARD_INCARNATION`, which is in the baseline. For a stream or
+cache from before incarnations, the forward is its own kind byte for byte and is
+checked by generation alone, or on Raft not at all.
 
-The owner compares the named incarnation with the one its own routes give the
-shard, before the generation. If its routes are behind, it waits for them as it
-does for a newer generation. Any mismatch is answered `StaleRoute` and nothing
-is written: the ingress broker's routes are for a stream that was deleted, or
-the owner's are. A forward that names none is checked by generation alone,
-which is what an ingress broker from before the check sends. Recreating a name
-deleted before incarnations were finalized is refused by the control plane, so
-an incarnation-0 route for a name that now has an incarnation does not arise.
+The incarnation is read once, when the request is routed, and stays with it
+through every retry and `NotLeader` redirect of that forward. If the ingress
+broker's routes change in between, the forward still names the old one and is
+refused. The MQTT listener is the one sender that routes a message again for
+each send. It compares each new route with the incarnation the message was
+resolved to, and sends nothing while the two differ.
+
+The owner compares the named incarnation before the generation, for reads as
+well as writes:
+
+- **Raft shard**: with the group the request is then served by. The owner looks
+  that group up once, checks its incarnation, and proposes to it or reads from
+  it. A group that closed in the meantime refuses, so a stream or cache created
+  again after the check is not reached.
+- **In-memory shard**: with the incarnation its routes give the shard, and again
+  with the memory group's once the write holds the group's order. A group cannot
+  be replaced while a write holds it, and nothing has been fanned out yet.
+
+Any mismatch is answered `StaleRoute` and nothing is written: the ingress
+broker's routes are for a stream that was deleted, or the owner's are. The
+ingress broker tries again within its attempt limit. If the refusals go on, it
+answers the client `shard_unavailable` with the reason `stale`, which a client
+retries. An MQTT publish is held for the rest of the forward budget and then
+refused as `not_owner`, or reported as unknown if an earlier send of it lost its
+answer.
+
+A forward that names no incarnation is served as before the check. Recreating a
+name deleted before incarnations were finalized is refused by the control plane,
+so an incarnation-0 route for a name that now has an incarnation does not arise.
+
+During a rolling upgrade, v0.8.0-preview.4 and older 0.8 previews read the
+envelope and ignore the incarnation on a Raft shard, and they name none when
+they route to one. A forward to or from such a broker is therefore unchecked, as
+it was before the upgrade, and nothing is refused because of the mix. The check
+holds between two brokers once both run 0.8.0.
 
 ### Pinging a leader
 

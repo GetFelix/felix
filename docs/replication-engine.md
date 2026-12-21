@@ -103,14 +103,14 @@ The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
 `Completion::commit` makes the batch durable. On a Raft shard the batch then
 goes to the group through `RaftShard::propose`
-(`raft/engine.rs:152` `propose`), which returns once the leader has written it or, for a
+(`raft/engine.rs:166` `propose`), which returns once the leader has written it or, for a
 `Quorum` write, the commit index has passed it. openraft replicates it to the
 followers, which store it at the leader's offsets.
 
 ### 2. Commit mark
 
 The commit mark is openraft's commit index. `RaftShard::await_commit`
-(`raft/engine.rs:227` `await_commit`) waits on it. A publish to a Raft shard
+(`raft/engine.rs:241` `await_commit`) waits on it. A publish to a Raft shard
 reaches it through the shard's `RaftShard`, which `StreamEngine::raft` looks
 up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 `services/felix-broker-service/src/shards/engine.rs`). Any other shard, in
@@ -118,12 +118,12 @@ memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:815` `check_acknowledgeable`
-- MQTT: `serving/mqtt/writes.rs:455` `check_acknowledgeable`
+- MQTT: `serving/mqtt/writes.rs:498` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
-- Forwarded writes: `serving/forward/owner.rs:272` `check_acknowledgeable`
+- Forwarded writes: `serving/forward/owner.rs:296` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
-`RaftShard::admit_local_ack` (`raft/engine.rs:188` `admit_local_ack`) says the lease holds;
+`RaftShard::admit_local_ack` (`raft/engine.rs:202` `admit_local_ack`) says the lease holds;
 when it refuses, the write waits on the commit index like a `Quorum` write.
 Caches and counters are Raft state machines in the shard's group, so their
 writes wait on the same commit index (`raft/cache.rs`).
@@ -133,7 +133,7 @@ writes wait on the same commit index (`raft/cache.rs`).
 Raft elects the leader, and a term takes the place of the control plane's
 generation. A follower refuses a stale leader's messages by term. One module
 answers which term a shard is served in here, `raft/lead.rs`, read through
-`RaftShard::open_term` (`raft/engine.rs:334` `open_term`). A new leader's
+`RaftShard::open_term` (`raft/engine.rs:348` `open_term`). A new leader's
 term starts when its blank entry commits; the engine then asks the broker's
 `TermHook` (`engine/host.rs:35` `term_starting`) to get ready, and serves the
 term only once it answers. When the term ends it closes first, then tells the
@@ -160,14 +160,14 @@ The broker learns of a change through the routing feed, so
 
 ### 5. Read bound
 
-`RaftShard::read_bound` (`raft/engine.rs:287` `read_bound`) gives the highest offset a
+`RaftShard::read_bound` (`raft/engine.rs:301` `read_bound`) gives the highest offset a
 reader may see: the commit index, at every consistency level. The broker
 core's readers take it through `StreamEngine::committed_bound`
 (`services/felix-broker-service/src/shards/engine.rs`), which
 `CommittedReads` hands to the broker's `ReadBounds` trait
 (`crates/server/felix-broker/src/stream/committed.rs:66` `ReadBounds`). A
 reader of a Raft shard's state confirms the broker still leads with one
-read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
+read-index round (`RaftShard::confirm_read`, `raft/engine.rs:320`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease and has no caller left: an in-memory shard's group reads go through its
 memory group. Callers: `serving/kafka.rs:340` `read_bound`,

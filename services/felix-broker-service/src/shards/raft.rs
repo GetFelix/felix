@@ -1367,7 +1367,7 @@ impl RaftShards {
         }
         // Read without cloning the member's metrics: a forwarded publish
         // asks this every time.
-        let Some((leader_hint, term)) = self.runtime.leader_hint(key) else {
+        let Some((leader_hint, term)) = raft.leader_hint() else {
             return Followed::ByPlacement;
         };
         // The hint, not the heard leader: a restarted follower forwards at
@@ -1390,7 +1390,11 @@ impl RaftShards {
             }
             // Electing, or elected here and still moving to the tail.
             None => Followed::Electing,
-            Some(broker) => Followed::Leader { broker, term },
+            Some(broker) => Followed::Leader {
+                broker,
+                term,
+                incarnation: raft.incarnation(),
+            },
         }
     }
 
@@ -1413,7 +1417,7 @@ impl RaftShards {
                 node_id: to.to_string(),
                 advertise_addr,
                 generation: 0,
-                incarnation: 0,
+                incarnation: placed.incarnation,
             },
             None => Dispatch::Unavailable(Reason::OwnerUnavailable(to.to_string())),
         })
@@ -1593,8 +1597,13 @@ fn admitted(assignment: &ShardAssignment) -> (BTreeSet<String>, BTreeSet<String>
 enum Followed {
     /// This broker leads and serves the term.
     Leads(u64),
-    /// Another broker leads, as far as the member here was told.
-    Leader { broker: String, term: u64 },
+    /// Another broker leads, as far as the member here was told, the group
+    /// of the stream or cache at `incarnation`.
+    Leader {
+        broker: String,
+        term: u64,
+        incarnation: u64,
+    },
     /// No leader yet, or elected here and not serving its term yet.
     Electing,
     /// No member here can say: route by placement.
@@ -1610,6 +1619,9 @@ pub(crate) struct Placed {
     /// The brokers holding the voters the group's leader last reported for
     /// the shard's incarnation and epoch. Empty before any report.
     pub(crate) voters: BTreeSet<String>,
+    /// The incarnation of the stream or cache this placement is for, which a
+    /// forward routed by it names.
+    pub(crate) incarnation: u64,
 }
 
 impl Placed {
@@ -1626,6 +1638,7 @@ impl Placed {
         Self {
             leader: assignment.leader.clone(),
             voters,
+            incarnation: assignment.incarnation,
         }
     }
 
@@ -2244,12 +2257,16 @@ impl EngineShards for RaftShards {
             Followed::ByPlacement => self.dispatch_without_member(key, nodes)?,
             Followed::Leads(term) => Dispatch::Local { generation: term },
             Followed::Electing => Dispatch::Unavailable(Reason::NotReady),
-            Followed::Leader { broker, term } => match nodes(&broker) {
+            Followed::Leader {
+                broker,
+                term,
+                incarnation,
+            } => match nodes(&broker) {
                 Some(advertise_addr) => Dispatch::Forward {
                     node_id: broker,
                     advertise_addr,
                     generation: term,
-                    incarnation: 0,
+                    incarnation,
                 },
                 None => Dispatch::Unavailable(Reason::OwnerUnavailable(broker)),
             },
