@@ -121,3 +121,62 @@ async fn a_shard_owned_elsewhere_resolves_to_its_owner() {
         _ => panic!("expected a forward to the owner"),
     }
 }
+
+/// A publish to a stream waiting for its tenant's key is refused as not
+/// ready, through one connection's cache too, and the same connection
+/// publishes as soon as the stream registers. An unlisted stream is not
+/// found.
+#[tokio::test]
+async fn a_parked_stream_refuses_as_not_ready_and_is_not_cached() {
+    use crate::serving::quic::handlers::publish::route::{Authority, resolve_route};
+    use crate::serving::quic::handlers::publish::{PublishRoute, stream_cache::StreamHandleCache};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let broker = durable_broker(dir.path(), ConsistencyLevel::Leader).await;
+    let metadata = StreamMetadata {
+        durable: true,
+        shards: 1,
+        ..Default::default()
+    };
+    broker
+        .park_stream("t1", "ns", "waits", metadata.clone())
+        .await;
+    let mut cache = StreamHandleCache::default();
+    let mut scratch = String::new();
+    let authority = Authority {
+        ingress: None,
+        lease: None,
+        engine: None,
+    };
+    let mut route = async |stream: &str| {
+        resolve_route(
+            &broker,
+            authority,
+            &mut cache,
+            &mut scratch,
+            "t1",
+            "ns",
+            stream,
+            0,
+        )
+        .await
+    };
+    for _ in 0..2 {
+        let PublishRoute::Refused(refused) = route("waits").await else {
+            panic!("a parked stream took a publish");
+        };
+        assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
+        assert_eq!(refused.retry(), felix_wire::RetryClass::Retry);
+    }
+    let PublishRoute::Refused(refused) = route("missing").await else {
+        panic!("an unlisted stream took a publish");
+    };
+    assert_eq!(refused.code(), &felix_wire::ErrorCode::NotFound);
+
+    broker
+        .register_stream("t1", "ns", "waits", metadata)
+        .await
+        .expect("stream");
+    broker.unpark_stream("t1", "ns", "waits").await;
+    assert!(matches!(route("waits").await, PublishRoute::Local { .. }));
+}

@@ -55,11 +55,10 @@ pub(crate) async fn inspect(
         }
         None => {
             let exists = match key.kind {
-                ShardKind::Stream => {
-                    broker
-                        .stream_exists(&key.tenant_id, &key.namespace, &key.stream)
-                        .await
-                }
+                ShardKind::Stream => broker
+                    .listed_stream(&key.tenant_id, &key.namespace, &key.stream)
+                    .await
+                    .is_some(),
                 ShardKind::Cache => {
                     broker
                         .cache_exists(&key.tenant_id, &key.namespace, &key.stream)

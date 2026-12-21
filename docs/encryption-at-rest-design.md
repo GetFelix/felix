@@ -328,8 +328,15 @@ and the metrics listener's `GET /encryption/tenant-keys` reports
 and, once one has been taken, the last keyring `census`,
 with the gauges `felix_tenant_keys_unresolved_tenants` and
 `felix_tenant_keys_keyrings_on_older_keys`. A stream whose tenant is unresolved is
-skipped by the catalog sync and applied once the tenant resolves, so it does
-not hold up other tenants' streams or readiness. A tenant the control plane
+parked by the catalog sync, or at a start from the broker's saved view, and
+registered once the tenant resolves, so it does not hold up other tenants'
+streams or readiness. While it is parked, every lookup of it answers as for a
+Raft shard that is not open yet: `shard_unavailable` with reason `not_ready`
+to a Felix client, which retries, and `NOT_LEADER_OR_FOLLOWER` to a Kafka
+client, which refreshes its metadata and asks again. Shard discovery, Kafka
+metadata and the MQTT mount table list it like any other stream. A stream the
+control plane does not list is still not found. The parked set is in
+`crates/server/felix-broker/src/broker/parked.rs`. A tenant the control plane
 deletes is forgotten as unknown or listed, so one made again under the same id
 is asked about anew.
 

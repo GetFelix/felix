@@ -174,6 +174,13 @@ pub(crate) async fn resolve_route(
                 error = %err,
                 "publish refused: stream does not resolve",
             );
+            // A shard that only has to open first is asked again, so it is
+            // neither cached nor called not found.
+            let refusal = ClientError::from_broker(&err, err.to_string());
+            if *refusal.code() == felix_wire::ErrorCode::ShardUnavailable {
+                count_publish("unroutable");
+                return PublishRoute::Refused(refusal);
+            }
             None
         }
     };

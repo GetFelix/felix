@@ -280,13 +280,21 @@ pub(super) async fn sync_into(
                     );
                 }
                 // The snapshot is the whole catalog: what was parked and is
-                // not in it is gone.
-                state.parked.clear();
+                // not in it is gone. The rest stay parked while it applies,
+                // so none of them reads as unknown meanwhile.
+                broker
+                    .retain_parked_streams(|tenant_id, namespace, stream| {
+                        named.contains(&(
+                            tenant_id.to_owned(),
+                            namespace.to_owned(),
+                            stream.to_owned(),
+                        ))
+                    })
+                    .await;
                 for stream in snapshot.items {
                     let metadata = stream.metadata()?;
                     apply_or_park(
                         broker,
-                        state,
                         stream.tenant_id,
                         stream.namespace,
                         stream.stream,
@@ -335,7 +343,11 @@ pub(super) async fn sync_into(
                         }
                         TenantChangeOp::Deleted => {
                             let _ = broker.remove_tenant(&change.tenant_id).await?;
-                            state.parked.retain(|key, _| key.0 != change.tenant_id);
+                            broker
+                                .retain_parked_streams(|tenant_id, _, _| {
+                                    tenant_id != change.tenant_id
+                                })
+                                .await;
                         }
                     }
                     if let Some(seq) = applied {
@@ -388,9 +400,12 @@ pub(super) async fn sync_into(
                             }
                         }
                         NamespaceChangeOp::Deleted => {
-                            state.parked.retain(|key, _| {
-                                !(key.0 == change.key.tenant_id && key.1 == change.key.namespace)
-                            });
+                            broker
+                                .retain_parked_streams(|tenant_id, namespace, _| {
+                                    (tenant_id, namespace)
+                                        != (&change.key.tenant_id, &change.key.namespace)
+                                })
+                                .await;
                             match broker
                                 .remove_namespace(&change.key.tenant_id, &change.key.namespace)
                                 .await
@@ -502,7 +517,7 @@ pub(super) async fn sync_into(
     // 4. Apply stream changes last so existence checks have up-to-date scopes.
     // Not in the pass that just parked them.
     if !reseeded {
-        retry_parked(broker, state).await?;
+        retry_parked(broker).await?;
     }
     for _ in 0..MAX_PAGES_PER_FEED {
         match fetch_changes(source, bearer, state.next_stream_seq).await {
@@ -528,7 +543,6 @@ pub(super) async fn sync_into(
                                 let metadata = stream.metadata()?;
                                 apply_or_park(
                                     broker,
-                                    state,
                                     stream.tenant_id,
                                     stream.namespace,
                                     stream.stream,
@@ -548,11 +562,13 @@ pub(super) async fn sync_into(
                                 .as_ref()
                                 .map(|stream| stream.incarnation)
                                 .filter(|incarnation| *incarnation != 0));
-                            state.parked.remove(&(
-                                change.key.tenant_id.clone(),
-                                change.key.namespace.clone(),
-                                change.key.stream.clone(),
-                            ));
+                            broker
+                                .unpark_stream(
+                                    &change.key.tenant_id,
+                                    &change.key.namespace,
+                                    &change.key.stream,
+                                )
+                                .await;
                             match broker
                                 .remove_stream_from_catalog(
                                     &change.key.tenant_id,

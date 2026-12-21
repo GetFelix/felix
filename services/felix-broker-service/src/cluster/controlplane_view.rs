@@ -245,8 +245,7 @@ impl Sources {
         for (kind, tenant, namespace, name) in names.into_keys() {
             match kind {
                 ShardKind::Stream => {
-                    if let Some(metadata) =
-                        self.broker.stream_metadata(tenant, namespace, name).await
+                    if let Some(metadata) = self.broker.listed_stream(tenant, namespace, name).await
                     {
                         catalog
                             .streams

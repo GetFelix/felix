@@ -120,16 +120,18 @@ pub(super) async fn stream_shards(
         // only thing that knows whether the stream exists. It is
         // served here and unplaced, which is one shard.
         None => felix_router::StreamPlacement {
-            shards: u32::from(broker.stream_exists(&tenant_id, &namespace, &stream).await),
+            shards: u32::from(
+                broker
+                    .listed_stream(&tenant_id, &namespace, &stream)
+                    .await
+                    .is_some(),
+            ),
             routing: Default::default(),
         },
     };
     // Only for a stream this broker knows.
     let ack_durability = {
-        match broker
-            .stream_metadata(&tenant_id, &namespace, &stream)
-            .await
-        {
+        match broker.listed_stream(&tenant_id, &namespace, &stream).await {
             Some(metadata) => {
                 // Per shard, then the weakest: the view is for the whole stream,
                 // and a shard another broker owns, or whose group is not formed
@@ -348,9 +350,10 @@ pub(super) async fn shard_owners(
         // generation to report.
         None => {
             let exists = match shard_kind {
-                crate::shards::ShardKind::Stream => {
-                    broker.stream_exists(&tenant_id, &namespace, &name).await
-                }
+                crate::shards::ShardKind::Stream => broker
+                    .listed_stream(&tenant_id, &namespace, &name)
+                    .await
+                    .is_some(),
                 crate::shards::ShardKind::Cache => {
                     broker.cache_exists(&tenant_id, &namespace, &name).await
                 }

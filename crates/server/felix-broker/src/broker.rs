@@ -14,6 +14,7 @@ mod inspect;
 mod keys;
 mod metadata;
 mod mounts;
+mod parked;
 mod publish;
 mod read;
 mod registry;
@@ -117,6 +118,9 @@ pub struct Broker {
     // The streams in `streams` registered as in memory, kept in step with it
     // under its lock so the log opens can check durability without an await.
     in_memory_streams: std::sync::RwLock<hashbrown::HashSet<StreamKey, RandomState>>,
+    // Streams waiting for their tenant's key, written under the lock of
+    // `streams`.
+    parked_streams: std::sync::RwLock<HashMap<StreamKey, StreamMetadata, RandomState>>,
     // Map of cache key -> metadata for existence checks.
     caches: RwLock<HashMap<CacheKey, CacheMetadata, RandomState>>,
     // Map of tenant id -> active marker.
@@ -254,6 +258,9 @@ impl Broker {
             streams: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             mounts: Default::default(),
             in_memory_streams: std::sync::RwLock::new(hashbrown::HashSet::with_hasher(
+                felix_common::random::hash_state(),
+            )),
+            parked_streams: std::sync::RwLock::new(HashMap::with_hasher(
                 felix_common::random::hash_state(),
             )),
             caches: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),

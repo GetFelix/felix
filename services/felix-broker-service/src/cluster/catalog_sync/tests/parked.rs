@@ -157,11 +157,19 @@ async fn a_stream_with_an_unavailable_key_does_not_block_others_and_is_applied_l
     );
     assert!(fixture.broker.stream_exists("b", "ns", "orders").await);
     assert!(!fixture.broker.stream_exists("a", "ns", "orders").await);
+    let lookup = fixture.broker.resolve_stream_handle("a", "ns", "orders", 0);
+    assert!(
+        matches!(
+            lookup.await,
+            Err(felix_broker::BrokerError::TenantKeyUnavailable(_))
+        ),
+        "a listed stream reads as one that does not exist"
+    );
 
     fixture.resolved.store(true, Ordering::SeqCst);
     sync_into(&fixture.broker, &fixture.source, None, &mut state).await?;
     assert!(fixture.broker.stream_exists("a", "ns", "orders").await);
-    assert!(state.parked.is_empty());
+    assert!(fixture.broker.parked_streams().is_empty());
     fixture.finish().await;
     Ok(())
 }
@@ -171,12 +179,12 @@ async fn a_namespace_delete_drops_the_streams_parked_under_it() -> Result<()> {
     let fixture = fixture().await?;
     let mut state = SyncState::new();
     sync_into(&fixture.broker, &fixture.source, None, &mut state).await?;
-    assert_eq!(state.parked.len(), 1);
+    assert_eq!(fixture.broker.parked_streams().len(), 1);
 
     fixture.delete_namespace.store(true, Ordering::SeqCst);
     fixture.resolved.store(true, Ordering::SeqCst);
     sync_into(&fixture.broker, &fixture.source, None, &mut state).await?;
-    assert!(state.parked.is_empty());
+    assert!(fixture.broker.parked_streams().is_empty());
     assert!(
         !fixture.broker.stream_exists("a", "ns", "orders").await,
         "a stream opened under a namespace the control plane deleted"
@@ -280,5 +288,38 @@ async fn a_tenant_named_as_encrypting_is_told_before_its_items_are_registered() 
     }
     let _ = stop.send(());
     let _ = handle.await;
+    Ok(())
+}
+
+/// A broker that starts from its saved view with the control plane down
+/// parks a stream whose tenant's key is unavailable, and the first snapshot
+/// forgets one it does not list.
+#[tokio::test]
+async fn a_stream_from_the_saved_view_is_parked_until_the_snapshot_settles_it() -> Result<()> {
+    let fixture = fixture().await?;
+    let mut dropped = durable("a");
+    dropped.stream = "dropped".to_string();
+    let catalog = crate::cluster::controlplane_view::Catalog {
+        streams: vec![durable("a"), dropped],
+        ..Default::default()
+    };
+    let mut state = SyncState::new();
+    state.provisional = seed_provisional(&fixture.broker, &catalog).await;
+    for stream in ["orders", "dropped"] {
+        let lookup = fixture.broker.resolve_stream_handle("a", "ns", stream, 0);
+        assert!(
+            matches!(
+                lookup.await,
+                Err(felix_broker::BrokerError::TenantKeyUnavailable(_))
+            ),
+            "{stream}"
+        );
+    }
+
+    sync_into(&fixture.broker, &fixture.source, None, &mut state).await?;
+    let parked = fixture.broker.parked_streams();
+    let names: Vec<_> = parked.iter().map(|(_, _, stream, _)| stream).collect();
+    assert_eq!(names, ["orders"]);
+    fixture.finish().await;
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::Broker;
-use super::keys::{StreamKeyRef, TopicKey, TopicKeyRef};
+use super::keys::{TopicKey, TopicKeyRef};
 use super::metadata::{ConsistencyLevel, StreamMetadata};
 use super::publish::LogDelivery;
 use crate::durable::StreamLog;
@@ -405,14 +405,9 @@ impl Broker {
         stream: &str,
         shard: u32,
     ) -> std::result::Result<Arc<StreamState>, BrokerError> {
-        let stream_key = StreamKeyRef::new(tenant_id, namespace, stream);
-        let metadata = self.streams.read().await.get(&stream_key).cloned().ok_or(
-            BrokerError::StreamNotFound {
-                tenant_id: tenant_id.to_string(),
-                namespace: namespace.to_string(),
-                stream: stream.to_string(),
-            },
-        )?;
+        let metadata = self
+            .registered_stream(tenant_id, namespace, stream, shard)
+            .await?;
         if shard >= metadata.shards.max(1) {
             // Asking for a shard the stream does not have is a routing bug, and
             // opening a log for it would create a directory nothing will ever
@@ -462,14 +457,9 @@ impl Broker {
         shard: u32,
         log: StreamLog,
     ) -> Result<StreamHandle> {
-        let stream_key = StreamKeyRef::new(tenant_id, namespace, stream);
-        let metadata = self.streams.read().await.get(&stream_key).cloned().ok_or(
-            BrokerError::StreamNotFound {
-                tenant_id: tenant_id.to_string(),
-                namespace: namespace.to_string(),
-                stream: stream.to_string(),
-            },
-        )?;
+        let metadata = self
+            .registered_stream(tenant_id, namespace, stream, shard)
+            .await?;
         if !metadata.durable {
             return Err(BrokerError::StreamNotDurable {
                 tenant_id: tenant_id.to_string(),
