@@ -146,10 +146,11 @@ the leader's log. See
        echo "$live: no .frames segments, not a shard directory" >&2
        exit 1
      fi
-     # The log's head was dropped while it was being copied.
-     if [ -e "$live/raft-purged" ]; then
-       cmp -s "$live/raft-purged" "$copy/raft-purged" || exit 1
-     fi
+     # The log's head was dropped, or a data key was added or removed, while
+     # the segments were being copied.
+     for file in raft-purged keyring; do
+       [ ! -e "$live/$file" ] || cmp -s "$live/$file" "$copy/$file" || exit 1
+     done
      rm -rf "$2" && mv "$copy" "$2"
    )
 
@@ -164,7 +165,7 @@ the leader's log. See
    backup.
 
    A shard's records are in its `.frames` files. The small files, such as
-   `frames.mark`, `ballot` and `raft-purged`, say what the group may assume
+   `frames.mark`, `ballot`, `raft-purged` and an encrypted shard's `keyring`, say what the group may assume
    about them, so a copy without them cannot be restored. Copied first, none
    of them claims more than the segments copied after them hold. The `.fidx`
    indexes are left out because the broker rebuilds them. The copy may run
