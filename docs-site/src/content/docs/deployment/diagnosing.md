@@ -426,7 +426,9 @@ them was written.
   [`raft_stream_purge`](/deployment/upgrades/#raft_stream_purge). Until then
   retention hides records and frees no disk.
 - The stream holds atomic commits, which refuse trims.
-- A copy is down or behind. The others keep the records it still needs.
+- A copy is behind but still answers. The shard's leader keeps its own log
+  until that copy has the records. The other members do not wait, and neither
+  does the leader for a copy that has stopped answering.
 
 **What to do.** Set a bound or fix the cause above, and the next pass frees the
 space. If the disk is already full, add space first: a member needs room to

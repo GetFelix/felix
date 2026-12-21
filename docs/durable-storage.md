@@ -2282,7 +2282,21 @@ fail rather than print the wrong numbers.
 - **No tiered storage.** A Raft shard cannot offload, so a broker with
   `FELIX_DURABLE_OFFLOAD_DIR` set refuses to start. The record log can copy
   sealed segments to a directory, and nothing reads the copies back. See
-  [Tiered storage: offload](#tiered-storage-offload).
+  [Tiered storage: offload](#tiered-storage-offload) below.
+
+## Retention
+
+A durable log grows until something deletes from it. Two bounds, both optional
+and both off by default:
+
+| setting | meaning |
+| --- | --- |
+| `retention_bytes` | delete oldest sealed segments once the log exceeds this size |
+| `retention_age` | delete sealed segments whose newest record is older than this |
+| `retention_check_interval` | how often the bounds are evaluated (default 60s) |
+
+These properties are worth knowing, because each rules out a class of surprise:
+
 - **Whole segments, from the head only.** Records are never rewritten, which is
   what lets recovery keep trusting "valid bytes end at EOF". A partial segment is
   never trimmed.
@@ -2749,7 +2763,8 @@ serves keeps its log as Raft frames, which cannot offload yet
 `FELIX_DURABLE_OFFLOAD_DIR` set refuses to start
 (`an_offload_directory_is_refused`), since it would copy nothing and retention
 would delete the only copy. The rest of this section describes the library,
-where `LogConfig::offload` turns it on. The only backend so far is a directory,
+where `LogConfig::offload` turns it on for stream logs. Cache, counter and
+consumer group logs never offload. The only backend so far is a directory,
 through the `object_store` crate's local filesystem backend.
 
 A pass runs on the retention timer (`FELIX_DURABLE_RETENTION_INTERVAL_SECONDS`),

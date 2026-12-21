@@ -108,8 +108,10 @@ passes.
 
 Leave room for three things the formula leaves out:
 
-- **A Quorum follower that is down.** Retention keeps records a majority has
-  not acknowledged, so a shard grows past its bound until the follower returns.
+- **A copy that is behind.** A shard's leader keeps the records a copy still
+  needs for as long as that copy answers, so the shard grows past its bound on
+  the leader until the copy has caught up. It does not wait for a copy that has
+  stopped answering.
 - **Copies in flight.** A move, a restore or a drain copies a whole shard log
   to another broker. Placement starts a bounded number per pass; keep free
   space for a few shard logs on every broker.
