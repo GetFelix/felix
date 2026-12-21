@@ -808,6 +808,12 @@ group's members never counts them as empty or as holding the group.
 
 ### Restoring beyond quorum loss
 
+The operator's way back is snapshots of the members' volumes, or an empty
+group; the steps are in
+`docs-site/src/content/docs/architecture/metadata-raft.md`, "Restoring beyond
+quorum loss". The import below has no source an operator can use: no command
+or route writes the state it takes.
+
 The state machine's snapshot format can be loaded into a group with the
 `ImportState` command. The peer listener's `propose` route refuses it; the
 operator path is `POST /internal/bootstrap/import-state` on the bootstrap

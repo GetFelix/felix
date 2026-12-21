@@ -685,13 +685,13 @@ A broker refuses to start when:
   control plane recorded its group id on an empty catalog. That control plane
   was created fresh, so nothing says which catalog the data belongs to.
 
-If the control plane lost its volumes, first restore its metadata from its
-latest export with `import` (see [backup and restore](/deployment/backup-and-restore/#restoring)).
-An export carries the old group id, so the brokers accept it and keep their
-data. An export taken before group ids existed has none: the control plane
-keeps its new id and adopts brokers that have no group record yet. A broker
-that already names a group needs an export carrying that group's id, so take
-an export after the upgrade records the identity. Otherwise stop the broker,
+If the control plane lost its volumes, first restore them from snapshots (see
+[Restoring beyond quorum loss](/architecture/metadata-raft/#restoring-beyond-quorum-loss)).
+A snapshot carries the old group id, so the brokers accept it and keep their
+data. A snapshot from before the group recorded its id has none: the group
+picks a new one when it starts, and adopts only brokers that have no group
+record yet. So take a snapshot after the upgrade records the identity. With no
+snapshot, stop the broker,
 wipe its whole data directory, and start it again. It joins as a new, empty broker and takes its
 shards from the others.
 
