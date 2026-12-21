@@ -303,7 +303,7 @@ pub(super) async fn record_raft_copy_id(
 /// second, and a change per report would push placement's changes out of the
 /// feed's window. The voters go the same way, and a broker does route by them:
 /// one whose view waits on a report takes a snapshot instead
-/// (`awaits_reported_voters` in its shard watch).
+/// (`awaiting_reread` in its shard watch).
 ///
 /// `mark_formed`: a report from a broker the stored target names also marks
 /// the group formed, also in place; false for a Raft entry proposed below

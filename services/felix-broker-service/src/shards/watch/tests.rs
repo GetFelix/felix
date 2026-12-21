@@ -361,10 +361,10 @@ fn a_target_at_a_higher_placement_incarnation_is_newer() {
 fn a_withheld_view_marks_the_held_target_until_an_open_one() {
     let mut owned = ShardOwnership::default();
     assert!(owned.apply(&key(0), Some(assignment(0, "broker-a", 3))));
-    assert!(!owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_none());
     assert!(owned.apply(&key(0), Some(targeted(1, 0, true))), "withheld");
     assert_eq!(target_of(&owned), (None, true));
-    assert!(owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_some());
     assert!(
         !owned.apply(&key(0), Some(targeted(1, 0, true))),
         "still withheld"
@@ -374,7 +374,7 @@ fn a_withheld_view_marks_the_held_target_until_an_open_one() {
         "the target"
     );
     assert_eq!(target_of(&owned), (Some((1, 1)), false));
-    assert!(!owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_none());
 
     // Withheld again, then the same target in the open: only the mark goes.
     assert!(owned.apply(&key(0), Some(targeted(1, 0, true))));
@@ -397,7 +397,7 @@ fn a_withheld_cache_shard_without_a_target_is_read_again() {
     cache.key.kind = ShardKind::Cache;
     let mut owned = ShardOwnership::default();
     assert!(owned.apply(&cache.key.clone(), Some(cache)));
-    assert!(owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_some());
 }
 
 /// Shard 0 placed on `leader`, with the voters its group last reported.
@@ -421,7 +421,7 @@ fn a_view_waits_on_voters_that_leave_out_the_placed_leader() {
     let waits = |held: ShardAssignment| {
         let mut owned = ShardOwnership::default();
         assert!(owned.apply(&key(0), Some(held)));
-        owned.awaits_reported_voters()
+        owned.awaiting_reread().next().is_some()
     };
     assert!(waits(voting("broker-a", &["broker-b", "broker-c"])));
     assert!(!waits(voting("broker-b", &["broker-b", "broker-c"])));
@@ -1666,7 +1666,7 @@ async fn withheld_rereads_back_off_and_stop_once_every_untargeted_shard_has_one(
     );
     let held = ownership.read().await;
     assert!(
-        !held.withholds_untargeted_groups(),
+        held.awaiting_reread().next().is_none(),
         "a shard with a held target keeps the re-reads going"
     );
     assert!(held.get(&key(0)).expect("shard 0").targets_withheld);
@@ -1674,4 +1674,169 @@ async fn withheld_rereads_back_off_and_stop_once_every_untargeted_shard_has_one(
         held.get(&key(0)).expect("shard 0").target.is_some(),
         "held target kept"
     );
+}
+
+/// How long until the next re-read, `None` when none is scheduled.
+fn next_reread(reread: &Reread) -> Option<Duration> {
+    reread
+        .next_at()
+        .map(|at| at.duration_since(tokio::time::Instant::now()))
+}
+
+/// Takes re-reads as they fall due until `for_` has passed, with `waiting`
+/// still waiting after each, and answers how many it took.
+async fn reread_for(reread: &mut Reread, for_: Duration, waiting: &[ShardKey]) -> usize {
+    let until = tokio::time::Instant::now() + for_;
+    let mut taken = 0;
+    while let Some(at) = reread.next_at().filter(|at| *at <= until) {
+        tokio::time::sleep_until(at).await;
+        assert!(reread.due());
+        reread.taken();
+        reread.observe(waiting.iter());
+        taken += 1;
+    }
+    tokio::time::sleep_until(until).await;
+    taken
+}
+
+/// **A shard that starts waiting is read for at the first interval, however
+/// long another has been stuck.** Otherwise one move that never finishes
+/// costs every later one [`MAX_REREAD`].
+#[tokio::test(start_paused = true)]
+async fn a_newly_waiting_shard_restarts_the_reread_backoff() {
+    let first = Duration::from_secs(1);
+    let mut reread = Reread::new(first);
+    reread.observe([key(0)].iter());
+    reread_for(&mut reread, Duration::from_secs(300), &[key(0)]).await;
+    reread.taken();
+    reread.observe([key(0)].iter());
+    assert_eq!(next_reread(&reread), Some(MAX_REREAD));
+
+    let both = [key(0), key(1)];
+    reread.observe(both.iter());
+    assert_eq!(next_reread(&reread), Some(first));
+    tokio::time::sleep(first).await;
+    reread.taken();
+    reread.observe(both.iter());
+    assert_eq!(next_reread(&reread), Some(first * 2));
+
+    // Shard 1 is done: shard 0 goes on at its own pace.
+    reread.observe([key(0)].iter());
+    assert_eq!(next_reread(&reread), Some(MAX_REREAD));
+    reread.observe(std::iter::empty());
+    assert_eq!(next_reread(&reread), None);
+}
+
+/// A shard that waits, stops and waits again carries its backoff on, beside a
+/// stuck shard or alone. One that has been quiet for [`MAX_REREAD`] starts over.
+#[tokio::test(start_paused = true)]
+async fn a_flapping_shard_does_not_hold_rereads_at_the_first_interval() {
+    let first = Duration::from_secs(1);
+    for stuck in [&[][..], &[key(0)][..]] {
+        let mut reread = Reread::new(first);
+        let flapping: Vec<ShardKey> = stuck.iter().cloned().chain([key(1)]).collect();
+        let mut taken = 0;
+        for _ in 0..100 {
+            reread.observe(flapping.iter());
+            taken += reread_for(&mut reread, first, &flapping).await;
+            reread.observe(stuck.iter());
+            taken += reread_for(&mut reread, first * 2, stuck).await;
+        }
+        // 300 seconds at one read each MAX_REREAD, and the steps up to it.
+        assert!(taken <= 16, "{taken} re-reads beside {} stuck", stuck.len());
+
+        reread.observe(stuck.iter());
+        tokio::time::sleep(MAX_REREAD).await;
+        reread.observe(stuck.iter());
+        reread.observe(flapping.iter());
+        assert!(next_reread(&reread) <= Some(first));
+    }
+}
+
+/// **A re-read that fails is tried again on the backoff.** Nothing else asks:
+/// the feed is silent, so the next request is a whole long poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reread_is_retried_without_waiting_out_a_long_poll() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::response::IntoResponse;
+    use axum::{Json, Router, http::StatusCode, routing::get};
+
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get({
+                let snapshots = Arc::clone(&snapshots);
+                move || async move {
+                    let voters = match snapshots.fetch_add(1, Ordering::SeqCst) {
+                        0 => serde_json::json!({ "b1": 1, "b2": 2 }),
+                        1 | 2 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        _ => serde_json::json!({ "b0": 4, "b1": 1 }),
+                    };
+                    Json(serde_json::json!({
+                        "items": [{
+                            "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+                            "leader": "b0", "replicas": ["b1"], "generation": 1,
+                            "state": "active",
+                            "raft_voters": { "incarnation": 0, "epoch": 0, "members": voters }
+                        }],
+                        "next_seq": 10
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get(
+                |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let wait = query
+                        .get("wait_ms")
+                        .and_then(|ms| ms.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Json(serde_json::json!({ "items": [], "next_seq": 10 }))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let ownership = Arc::new(RwLock::new(ShardOwnership::default()));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::clone(&ownership),
+        Arc::new(Notify::new()),
+        Duration::from_millis(100),
+        None,
+        true,
+        shutdown.clone(),
+    ));
+    let settled = tokio::time::timeout(LONG_POLL_WAIT / 2, async {
+        loop {
+            let held = ownership.read().await;
+            if held.get(&key(0)).is_some() && held.awaiting_reread().next().is_none() {
+                return;
+            }
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    watch.await.expect("watch");
+    server.abort();
+    settled.expect("the failed re-read was not tried again");
 }

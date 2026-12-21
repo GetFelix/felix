@@ -295,3 +295,134 @@ async fn brokers_outside_the_set_name_the_leader_a_raft_move_brought_in() {
     }
     cluster.shutdown().await;
 }
+
+/// **A client that enters through a broker outside the set is served after
+/// the old voter that broker used to name goes down (#3992).** The refusal
+/// for a broker that is down keeps the client where it entered, so before the
+/// fix it never reached the shard, which had a leader and a majority all along.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_client_entering_outside_the_moved_set_is_served_with_an_old_voter_down() {
+    if !opted_in() {
+        return;
+    }
+    let converged_within = Duration::from_secs(180);
+    let mut cluster = Cluster::start(ClusterConfig {
+        nodes: 5,
+        ..raft_cluster()
+    })
+    .await
+    .expect("start cluster");
+    let (old, mut followers, _) = stored_set(&cluster).await;
+    let mut members = followers.clone();
+    members.push(old.clone());
+    voters_become(&cluster, &members, converged_within).await;
+    let mut outside = cluster
+        .node_ids()
+        .into_iter()
+        .filter(|node| !members.contains(node));
+    let destination = outside.next().expect("a broker outside the set");
+    let spare = outside.next().expect("a second broker outside the set");
+    let before = b"before the move".to_vec();
+    publish_until_acked(&cluster, &old, &before).await;
+
+    let step = cluster
+        .start_move(STREAM, 0, &destination)
+        .await
+        .expect("a move outside the set is taken");
+    assert_eq!(step, "raft_replace");
+    let mut moved = followers.clone();
+    moved.push(destination.clone());
+    voters_become(&cluster, &moved, converged_within).await;
+    // A repair of the set would be a change in the feed, and would bring the
+    // new voters to every broker by itself.
+    cluster.pause_placement().await.expect("pause placement");
+
+    // The lowest old voter is the one `old` names from the set it held.
+    followers.sort();
+    let named = followers[0].clone();
+    cluster.stop_node(&named).await.expect("stop an old voter");
+
+    for entry in [&old, &spare] {
+        let after = format!("after, through {entry}").into_bytes();
+        publish_until_acked(&cluster, entry, &after).await;
+        replays_through(&cluster, entry, &[before.clone(), after]).await;
+    }
+    cluster.shutdown().await;
+}
+
+/// Publishes `payload` through `entry` until it is acknowledged.
+async fn publish_until_acked(cluster: &Cluster, entry: &str, payload: &[u8]) {
+    let last = std::cell::RefCell::new(None);
+    let acked = felix_cluster::wait::until(
+        Duration::from_secs(60),
+        "a publish to be acknowledged",
+        || async {
+            let sent = cluster.publish_via(entry, STREAM, payload.to_vec()).await;
+            let ok = sent.is_ok();
+            *last.borrow_mut() = sent.err();
+            ok
+        },
+    )
+    .await;
+    if let Err(err) = acked {
+        panic!("publish through {entry}: {err:#}; last {:?}", last.borrow());
+    }
+}
+
+/// One cluster client that knows only `entry` replays the stream until it has
+/// seen all of `owed`.
+async fn replays_through(cluster: &Cluster, entry: &str, owed: &[Vec<u8>]) {
+    let addr = cluster.node(entry).expect("entry broker").client_addr;
+    let client = felix_cluster::client::connect_cluster(
+        &[addr],
+        &cluster.tenant_id,
+        &cluster.client_token(),
+    )
+    .await
+    .expect("connect through the entry broker");
+    let client = std::sync::Arc::new(client);
+    let deadline =
+        tokio::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(60));
+    let mut last = String::from("nothing yet");
+    while tokio::time::Instant::now() < deadline {
+        let mut missing = owed.to_vec();
+        match client
+            .subscribe_from(
+                &cluster.tenant_id,
+                &cluster.namespace,
+                STREAM,
+                Some(felix_client::StartPosition::Earliest),
+            )
+            .await
+        {
+            Err(err) => last = format!("{err:#}"),
+            Ok(mut subscription) => {
+                while !missing.is_empty() {
+                    match tokio::time::timeout(Duration::from_secs(5), subscription.next_event())
+                        .await
+                    {
+                        Ok(Ok(Some(event))) => missing.retain(|owed| owed[..] != event.payload[..]),
+                        Ok(Ok(None)) => {
+                            last = format!("ended with {} records missing", missing.len());
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            last = format!("{} records missing: {err:#}", missing.len());
+                            break;
+                        }
+                        Err(_) => {
+                            last = format!("quiet with {} records missing", missing.len());
+                            break;
+                        }
+                    }
+                }
+                if missing.is_empty() {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("a client entering at {entry} was never served: {last}");
+}

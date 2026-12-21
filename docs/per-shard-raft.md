@@ -4697,9 +4697,11 @@ next changed (#3992).
 > `routes_skip_a_placed_leader_that_is_not_a_voter`,
 > `routes_prefer_a_live_voter_mid_move`.
 > `services/felix-broker-service/src/shards/watch/tests.rs`,
-> `a_finished_moves_voters_are_read_again`.
+> `a_finished_moves_voters_are_read_again`,
+> `a_newly_waiting_shard_restarts_the_reread_backoff`.
 > `crates/testing/felix-cluster/tests/raft_shards/moves.rs`,
-> `brokers_outside_the_set_name_the_leader_a_raft_move_brought_in`.
+> `brokers_outside_the_set_name_the_leader_a_raft_move_brought_in`,
+> `a_client_entering_outside_the_moved_set_is_served_with_an_old_voter_down`.
 
 When the broker stops, every member is stopped and its log closed before
 storage is flushed.
@@ -6568,8 +6570,10 @@ ends it writes no change, so a target read while withheld would never be
 sent again. A Raft broker's watch therefore takes a snapshot while a
 stream or cache shard it holds no target for is withheld: first after one sync
 interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`), then twice as long each
-time up to 30 seconds, and from the sync interval again once none is. It
-keeps long-polling between them, so placement changes still arrive at
+time up to 30 seconds. The backoff is per shard, so one that has been stuck
+for hours does not slow the reads for one that starts waiting now, and a
+shard that stops and starts again within 30 seconds carries its backoff on. A
+snapshot that fails is tried again on the same backoff. The watch keeps long-polling between them, so placement changes still arrive at
 once. A shard whose target it already holds keeps that target through a
 withheld view and starts no re-reads. Each re-read reads every assignment
 and runs a routing pass, so a registered broker that stays down after a
@@ -6577,9 +6581,9 @@ restore costs one such pass per broker every 30 seconds
 (`felix_broker_shard_watch_withheld_rereads_total`). The same re-reads bring
 in the voters a move ended on, and a move that does not finish costs the same.
 
-A copy id report the control plane refused while the view was withheld goes again on
-the first tick after the view stops withholding, instead of waiting out its
-backoff.
+A copy id report the control plane refused while the view was withheld goes
+again on the first tick after the view stops withholding, instead of waiting
+out its backoff.
 
 The control plane takes ids from metadata level 41 for a durable stream's
 shard or a cache's shard on a cluster whose engine is Raft
