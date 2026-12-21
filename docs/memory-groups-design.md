@@ -440,7 +440,7 @@ them.
 
 1. **Release.** When `in_memory_step` would place the shard on another broker
    while the old owner is still serving (live or draining,
-   `placement/plan.rs:196` `is_serving`), it writes a release instead: the
+   `placement/plan.rs:200` `is_serving`), it writes a release instead: the
    same leader, the next generation, and `successor` naming the chosen
    broker. No broker opens a group from a release. Today a `successor` on an
    in-memory assignment is a hybrid leftover that `hybrid_leftovers` clears

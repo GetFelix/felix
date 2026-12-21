@@ -553,17 +553,13 @@ FELIX_DURABLE_FSYNC_MODE=on_commit \
 
 | Metric | Answers |
 | --- | --- |
-| `felix_storage_append_duration_seconds` | how long a durable publish takes end to end |
-| `felix_storage_sync_duration_seconds` | how much of that is the device |
+| `felix_storage_sync_duration_seconds` | how long one device flush takes |
 | `felix_storage_sync_batch_appends` | group-commit fan-in in records per flush; near 1 under single-record load means no batching |
-| `felix_storage_unsynced_bytes` | data a crash would lose right now |
 | `felix_storage_sync_failures_total` | non-zero means acknowledged durability is in doubt |
 | `felix_storage_full_total` | writes and log creations refused because the disk or quota was full; none of them wrote anything |
-| `felix_storage_recovery_truncated_bytes` | bytes discarded from a torn tail |
-| `felix_storage_producer_state_rebuilt_total` | opens or truncations that read sealed segments to rebuild idempotent producers' state, because the snapshot was missing or out of date |
 
-The first two together tell you whether durability is the bottleneck. If sync
-dominates append, the fsync policy is the cost.
+Compare the flush time with your publish latency to see whether durability is
+the bottleneck. If the flush is most of it, the fsync policy is the cost.
 
 ## See it work
 

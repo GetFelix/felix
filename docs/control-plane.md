@@ -2471,6 +2471,7 @@ Control plane:
 | `felix_shard_assignment_changes_total{op}` | shard ownership changes: `assigned`, `updated`, `unassigned` |
 | `felix_shards_placed_total` | shards given a leader by reconciliation |
 | `felix_shards_unplaceable` | shards with no eligible leader right now; non-zero needs attention |
+| `felix_shards_without_majority` | durable shards with no majority of their voters on serving brokers, so they take no writes; placement keeps them where they are, so `felix_shards_unplaceable` does not count them |
 | `felix_shards_zone_unspread` | shards whose copies share a zone although brokers in other zones could hold them; non-zero means a zone is out of room or a spreading move is waiting for a slot |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor |
 | `felix_shard_replicas_missing` | the copies under-replicated shards are missing between them |

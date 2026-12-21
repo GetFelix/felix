@@ -5,6 +5,10 @@ A dashboard panel that queries a metric nobody registers stays empty forever and
 looks like "no traffic". So every `felix_*` name in deploy/observability/ has to
 appear as a string literal in non-test Rust under crates/ or services/.
 
+Registered is not enough: a metric can be recorded only by code a broker no
+longer runs, which leaves the alert that reads it unable to fire. So each name
+the assets use must also be recorded outside the files in NOT_ON_A_BROKER.
+
 Also checks that:
   * the chart's copy of the rules is byte-identical to the shipped file,
   * every alert carries a runbook_url that points at a real docs page and, when
@@ -49,9 +53,21 @@ TELEMETRY_ONLY_OK = {"felix_publish_latency_ms", "felix_broker_ingress_queue_dep
 # Files that read metrics by name without registering them.
 CONSUMERS = ("bin/soak/",)
 
+# The record log. Every shard a broker serves keeps its log as Raft frames, so
+# nothing recorded only here ever reaches a broker's /metrics.
+NOT_ON_A_BROKER = (
+    "crates/server/felix-storage/src/disk_log.rs",
+    "crates/server/felix-storage/src/disk_log/",
+    "crates/server/felix-storage/src/segment/writer.rs",
+)
+
 NAME = re.compile(r"\bfelix_[a-z0-9_]+")
 LITERAL = re.compile(r'"(felix_[a-z0-9_]+)"')
 TELEMETRY_MACRO = re.compile(r't_(?:counter|gauge|histogram)!\(\s*"(felix_[a-z0-9_]+)"')
+CONST = re.compile(r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:\'static\s+)?str\s*=\s*"(felix_[a-z0-9_]+)"')
+IMPORT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s[^;]*;", flags=re.M)
+COMMENT = re.compile(r"^\s*//.*$", flags=re.M)
+WORD = re.compile(r"\b[A-Z][A-Z0-9_]+\b")
 SUFFIXES = ("_sum", "_count")
 
 failures: list[str] = []
@@ -62,24 +78,72 @@ def fail(message: str) -> None:
     print(f"  FAIL {message}")
 
 
-def registered_names() -> tuple[set[str], set[str]]:
-    """Every metric name in non-test code, and those only the telemetry macros record."""
-    names: set[str] = set()
-    gated: set[str] = set()
+def sources() -> dict[str, str]:
+    """Non-test Rust by repository path."""
+    found: dict[str, str] = {}
     for base in ("crates", "services"):
         for path in (ROOT / base).rglob("*.rs"):
             rel = path.relative_to(ROOT)
-            parts = rel.parts
-            if "tests" in parts or "testing" in parts or path.name == "tests.rs":
+            if "tests" in rel.parts or "testing" in rel.parts or path.name == "tests.rs":
                 continue
             if any(marker in rel.as_posix() for marker in CONSUMERS):
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            gated.update(TELEMETRY_MACRO.findall(text))
-            plain = TELEMETRY_MACRO.sub("", text)
-            names.update(LITERAL.findall(plain))
+            found[rel.as_posix()] = path.read_text(encoding="utf-8", errors="replace")
+    return found
+
+
+def registered_names(files: dict[str, str]) -> tuple[set[str], set[str]]:
+    """Every metric name in the code, and those only the telemetry macros record."""
+    names: set[str] = set()
+    gated: set[str] = set()
+    for text in files.values():
+        gated.update(TELEMETRY_MACRO.findall(text))
+        names.update(LITERAL.findall(TELEMETRY_MACRO.sub("", text)))
     gated -= names
     return names | gated, gated
+
+
+def recording_files(files: dict[str, str]) -> dict[str, set[str]]:
+    """Metric name -> the files that use it for more than declaring it.
+
+    A name in a `const` is recorded where the constant is used: imports and
+    comments do not count. Constants are matched by name within a crate.
+    """
+    recorded: dict[str, set[str]] = {}
+    constants: dict[tuple[str, str], str] = {}
+    code: dict[str, str] = {}
+    for path, text in files.items():
+        crate = path.partition("/src/")[0]
+        text = COMMENT.sub("", text)
+        for constant, name in CONST.findall(text):
+            constants[(crate, constant)] = name
+            recorded.setdefault(name, set())
+        text = IMPORT.sub("", CONST.sub("", text))
+        code[path] = text
+        for name in LITERAL.findall(text):
+            recorded.setdefault(name, set()).add(path)
+    for path, text in code.items():
+        crate = path.partition("/src/")[0]
+        for word in set(WORD.findall(text)):
+            name = constants.get((crate, word))
+            if name is not None:
+                recorded[name].add(path)
+    return recorded
+
+
+def check_recorded(source: str, texts: list[str], recorded: dict[str, set[str]]) -> None:
+    for raw in sorted({name for text in texts for name in NAME.findall(text)}):
+        name = raw
+        for suffix in SUFFIXES:
+            if name.endswith(suffix) and name[: -len(suffix)] in recorded:
+                name = name[: -len(suffix)]
+        if name not in recorded:
+            continue  # check_names reports it
+        live = [path for path in recorded[name] if not path.startswith(NOT_ON_A_BROKER)]
+        if live:
+            continue
+        where = ", ".join(sorted(recorded[name])) or "nowhere"
+        fail(f"{source}: `{raw}` is never recorded on a broker (recorded in: {where})")
 
 
 def dashboard_queries(node: object) -> list[str]:
@@ -174,7 +238,9 @@ def check_guide(known: set[str], gated: set[str]) -> None:
 
 
 def main() -> int:
-    known, gated = registered_names()
+    files = sources()
+    known, gated = registered_names(files)
+    recorded = recording_files(files)
     if len(known) < 100:
         fail(f"found only {len(known)} registered metrics; the scan is broken")
 
@@ -182,6 +248,7 @@ def main() -> int:
     rules = parse_rules(rules_text)
     exprs = [expr for _, expr, _ in rules]
     check_names(str(RULES.relative_to(ROOT)), exprs, known, gated)
+    check_recorded(str(RULES.relative_to(ROOT)), exprs, recorded)
     check_runbooks(rules)
     check_guide(known, gated)
 
@@ -190,6 +257,7 @@ def main() -> int:
     if not queries:
         fail("the dashboard has no queries")
     check_names(str(DASHBOARD.relative_to(ROOT)), queries, known, gated)
+    check_recorded(str(DASHBOARD.relative_to(ROOT)), queries, recorded)
 
     if not CHART_RULES.is_file() or CHART_RULES.read_text() != rules_text:
         fail(f"{CHART_RULES.relative_to(ROOT)} differs from {RULES.relative_to(ROOT)}; copy it over")

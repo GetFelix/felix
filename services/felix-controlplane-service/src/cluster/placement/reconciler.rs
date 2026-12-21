@@ -26,6 +26,11 @@ pub const SHARDS_ZONE_UNSPREAD: &str = "felix_shards_zone_unspread";
 /// means placement has nowhere to put the copy, or is paused.
 pub const SHARDS_UNDER_REPLICATED: &str = "felix_shards_under_replicated";
 
+/// Durable shards whose Raft group has no majority of its voters on serving
+/// brokers. They take no writes until enough brokers are back or an operator
+/// re-forms the group.
+pub const SHARDS_WITHOUT_MAJORITY: &str = "felix_shards_without_majority";
+
 /// The copies under-replicated shards are missing between them.
 pub const SHARD_REPLICAS_MISSING: &str = "felix_shard_replicas_missing";
 
@@ -80,6 +85,9 @@ pub const PLACEMENT_LEASE_INTERVALS: u64 = 3;
 /// Promotions to a caught-up replica are not limited; the data is already
 /// there and the replica set was spread when it was chosen.
 pub const FAILOVERS_PER_PASS: usize = 64;
+
+/// How many shards without a majority one log line names.
+const NAMED_WITHOUT_MAJORITY: usize = 10;
 
 /// What one reconciliation pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,6 +206,9 @@ pub struct PlacementMemory {
     /// Shards short of their replication factor at the last pass, so the
     /// change is logged once.
     under_replicated: usize,
+    /// Shards without a serving majority in the last pass, logged when the
+    /// list changes.
+    without_majority: Vec<ShardKey>,
     /// A new cluster's features are finalized, or it is not new
     /// ([`crate::cluster::fleet::settle_before_first_placement`]).
     new_cluster_settled: bool,
@@ -225,6 +236,12 @@ pub async fn reconcile_remembering(
     };
     let outcome = apply_pass(store, &pass, &mut memory.clock).await;
     memory.under_replicated = log_replication(memory.under_replicated, &pass.plan);
+    if memory.without_majority != pass.plan.without_majority {
+        log_without_majority(&pass.plan);
+        memory
+            .without_majority
+            .clone_from(&pass.plan.without_majority);
+    }
     outcome
 }
 
@@ -658,6 +675,7 @@ pub(super) async fn apply_pass(
     metrics::gauge!(SHARDS_ZONE_UNSPREAD).set(plan.unspread.len() as f64);
     metrics::gauge!(SHARDS_UNDER_REPLICATED).set(plan.under_replicated.len() as f64);
     metrics::gauge!(SHARD_REPLICAS_MISSING).set(f64::from(plan.missing_copies));
+    metrics::gauge!(SHARDS_WITHOUT_MAJORITY).set(plan.without_majority.len() as f64);
     outcome
 }
 
@@ -738,6 +756,9 @@ pub fn spawn_reconciler(
                 continue;
             }
             reconcile_remembering(store.as_ref(), &liveness, policy.clone(), &mut memory).await;
+            if !held {
+                clear_without_majority();
+            }
         }
         if held {
             // Hand over now rather than when the lease runs out.
@@ -766,9 +787,42 @@ fn log_replication(before: usize, plan: &Plan) -> usize {
     now
 }
 
+/// Drop the count an instance that does not hold the placement lease can no
+/// longer keep current. Left alone it would hold a critical alert up after
+/// the shards came back.
+fn clear_without_majority() {
+    metrics::gauge!(SHARDS_WITHOUT_MAJORITY).set(0.0);
+}
+
+/// Name the shards that cannot serve for want of a majority, so the alert on
+/// the gauge leads to them. At most [`NAMED_WITHOUT_MAJORITY`], since a lost
+/// zone can take thousands.
+fn log_without_majority(plan: &Plan) {
+    let lost = &plan.without_majority;
+    if lost.is_empty() {
+        tracing::info!("every durable shard has a majority of its voters on serving brokers");
+        return;
+    }
+    let named: Vec<String> = lost
+        .iter()
+        .take(NAMED_WITHOUT_MAJORITY)
+        .map(|key| {
+            format!(
+                "{} {}/{}/{}/{}",
+                key.kind, key.tenant_id, key.namespace, key.stream, key.shard
+            )
+        })
+        .collect();
+    tracing::warn!(
+        shards = lost.len(),
+        first = ?named,
+        "durable shards have no majority of their voters on serving brokers and cannot serve",
+    );
+}
+
 /// Whether this instance holds the lease after an acquire, logged when that
 /// changes.
-fn hold(holder: &str, held: bool, lease: Option<crate::store::PlacementLease>) -> bool {
+pub(super) fn hold(holder: &str, held: bool, lease: Option<crate::store::PlacementLease>) -> bool {
     let holds = lease.is_some();
     if let Some(lease) = lease
         && lease.taken
@@ -781,6 +835,7 @@ fn hold(holder: &str, held: bool, lease: Option<crate::store::PlacementLease>) -
         );
     } else if held && !holds {
         tracing::info!(holder, "this instance no longer runs placement");
+        clear_without_majority();
     }
     metrics::gauge!(PLACEMENT_LEASE_HELD).set(if holds { 1.0 } else { 0.0 });
     holds
