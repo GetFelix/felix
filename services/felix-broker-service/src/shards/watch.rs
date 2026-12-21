@@ -953,10 +953,9 @@ pub async fn run(
         } else {
             reread.cap(LONG_POLL_WAIT)
         };
-        let rereading = checkpoint.is_some() && reread.due();
-        if rereading {
-            mm::record_reread();
-        }
+        // A renewal or a new term is not made to wait for a whole snapshot. The
+        // re-read stays due and goes out next.
+        let rereading = checkpoint.is_some() && !urgent && reread.due();
 
         // Read per poll, not once: a refreshed token has to reach this loop
         // without it knowing refresh exists.
@@ -989,6 +988,7 @@ pub async fn run(
         // Whatever it answered: after a failure the next one is due on the
         // same schedule, and polls go on until then.
         if rereading {
+            mm::record_reread();
             reread.taken();
         }
 
