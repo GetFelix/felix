@@ -7,7 +7,11 @@ appear as a string literal in non-test Rust under crates/ or services/.
 
 Registered is not enough: a metric can be recorded only by code a broker no
 longer runs, which leaves the alert that reads it unable to fire. So each name
-the assets use must also be recorded outside the files in NOT_ON_A_BROKER.
+must also be recorded in some file outside NOT_ON_A_BROKER. Recorded means the
+name, or a constant holding it from any crate, is the first argument of a
+counter!, gauge! or histogram! call (or its t_ form), or is passed to one of the
+functions in RECORDERS. The check does not follow calls: a recording site in
+code nothing runs, outside those files, still counts.
 
 Also checks that:
   * the chart's copy of the rules is byte-identical to the shipped file,
@@ -65,9 +69,12 @@ NAME = re.compile(r"\bfelix_[a-z0-9_]+")
 LITERAL = re.compile(r'"(felix_[a-z0-9_]+)"')
 TELEMETRY_MACRO = re.compile(r't_(?:counter|gauge|histogram)!\(\s*"(felix_[a-z0-9_]+)"')
 CONST = re.compile(r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:\'static\s+)?str\s*=\s*"(felix_[a-z0-9_]+)"')
-IMPORT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s[^;]*;", flags=re.M)
 COMMENT = re.compile(r"^\s*//.*$", flags=re.M)
-WORD = re.compile(r"\b[A-Z][A-Z0-9_]+\b")
+# Functions that take a metric's name and record it.
+RECORDERS = ("QueueBytes::new", "decrement_depth", "reset_local_depth_only")
+METRIC = r'(?:"(felix_[a-z0-9_]+)"|(?:\w+::)*([A-Z][A-Z0-9_]*)\b)'
+RECORDED = re.compile(r"\b(?:t_)?(?:counter|gauge|histogram)!\s*[({\[]\s*" + METRIC)
+PASSED = re.compile(r"\b(?:" + "|".join(RECORDERS) + r')\s*\([^;"]*"(felix_[a-z0-9_]+)"')
 SUFFIXES = ("_sum", "_count")
 
 failures: list[str] = []
@@ -104,31 +111,32 @@ def registered_names(files: dict[str, str]) -> tuple[set[str], set[str]]:
 
 
 def recording_files(files: dict[str, str]) -> dict[str, set[str]]:
-    """Metric name -> the files that use it for more than declaring it.
-
-    A name in a `const` is recorded where the constant is used: imports and
-    comments do not count. Constants are matched by name within a crate.
-    """
+    """Metric name -> the files that record it, empty for one only declared."""
     recorded: dict[str, set[str]] = {}
-    constants: dict[tuple[str, str], str] = {}
-    code: dict[str, str] = {}
-    for path, text in files.items():
-        crate = path.partition("/src/")[0]
-        text = COMMENT.sub("", text)
-        for constant, name in CONST.findall(text):
-            constants[(crate, constant)] = name
-            recorded.setdefault(name, set())
-        text = IMPORT.sub("", CONST.sub("", text))
-        code[path] = text
-        for name in LITERAL.findall(text):
-            recorded.setdefault(name, set()).add(path)
+    # A constant can be recorded from another crate. When two crates use one
+    # constant name for different metrics, the recording file's own crate wins.
+    constants: dict[str, dict[str, str]] = {}
+    code = {path: COMMENT.sub("", text) for path, text in files.items()}
     for path, text in code.items():
-        crate = path.partition("/src/")[0]
-        for word in set(WORD.findall(text)):
-            name = constants.get((crate, word))
-            if name is not None:
+        for constant, name in CONST.findall(text):
+            constants.setdefault(constant, {})[crate_of(path)] = name
+            recorded.setdefault(name, set())
+        for name in LITERAL.findall(text):
+            recorded.setdefault(name, set())
+    for path, text in code.items():
+        for literal, constant in RECORDED.findall(text):
+            by_crate = constants.get(constant, {})
+            own = by_crate.get(crate_of(path))
+            names = [literal] if literal else [own] if own else by_crate.values()
+            for name in names:
                 recorded[name].add(path)
+        for name in PASSED.findall(text):
+            recorded[name].add(path)
     return recorded
+
+
+def crate_of(path: str) -> str:
+    return path.partition("/src/")[0]
 
 
 def check_recorded(source: str, texts: list[str], recorded: dict[str, set[str]]) -> None:
