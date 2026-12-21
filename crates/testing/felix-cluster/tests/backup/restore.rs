@@ -151,26 +151,76 @@ fn shard_key(cluster: &Cluster, shard: u32) -> ShardKey {
     }
 }
 
-/// Copy a shard directory a broker is writing to, the way the runbook says:
-/// the small files first, then the segments oldest first, so no file claims
-/// more than the segments copied after it hold.
+/// The runbook, whose copy function these tests run.
+const RUNBOOK: &str =
+    include_str!("../../../../../docs-site/src/content/docs/deployment/backup-and-restore.md");
+
+/// Run the runbook's `copy_shard` on a shard directory; whether it succeeded.
+fn documented_copy(from: &Path, to: &Path) -> bool {
+    let start = RUNBOOK.find("copy_shard() (").expect("the copy function");
+    let end = start + RUNBOOK[start..].find("\n   )\n").expect("its end") + "\n   )\n".len();
+    let script = format!("{}\ncopy_shard \"$1\" \"$2\"\n", &RUNBOOK[start..end]);
+    std::process::Command::new("sh")
+        .args(["-c", &script, "sh"])
+        .args([from, to])
+        .status()
+        .expect("run the documented copy")
+        .success()
+}
+
+/// Copy a shard directory a broker is writing to, the way the runbook says.
+/// It asks for another try when a file went away under the copy.
 fn copy_live_shard(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("create the copy");
-    let mut names: Vec<String> = std::fs::read_dir(from)
-        .expect("list the shard")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .into_string()
-                .expect("name")
-        })
-        .collect();
-    let is_segment = |name: &str| name.ends_with(".frames") || name.ends_with(".fidx");
-    names.sort_by_key(|name| (is_segment(name), name.clone()));
-    for name in names {
-        // A temporary a rename is about to replace can vanish mid-listing.
-        let _ = std::fs::copy(from.join(&name), to.join(&name));
+    assert!(
+        (0..5).any(|_| documented_copy(from, to)),
+        "the documented copy of {} never succeeded",
+        from.display()
+    );
+}
+
+/// **The documented copy takes a whole Raft shard directory**, and refuses
+/// one with no frame segments rather than leave a backup with no records.
+#[test]
+fn the_documented_copy_takes_a_whole_raft_shard_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (live, copy) = (dir.path().join("live"), dir.path().join("backup/live"));
+    std::fs::create_dir_all(&live).expect("live dir");
+    let write = |name: &str| std::fs::write(live.join(name), name).expect("write");
+    write("frames.mark");
+    write("00000000000000000000.log");
+    assert!(
+        !documented_copy(&live, &copy),
+        "a directory without frame segments is no Raft shard"
+    );
+    assert!(!copy.exists(), "a refused copy must not look like a backup");
+
+    let kept = [
+        "00000000000000000001.frames",
+        "00000000000000000900.frames",
+        "ballot",
+        "frames.mark",
+        "pending-00000000000000000003.frames",
+        "raft-purged",
+        "raft-snapshot",
+    ];
+    kept.iter().for_each(|name| write(name));
+    write("00000000000000000001.fidx");
+    std::fs::remove_file(live.join("00000000000000000000.log")).expect("remove");
+    // The second run replaces the first copy.
+    for _ in 0..2 {
+        assert!(documented_copy(&live, &copy));
+        let mut copied: Vec<_> = std::fs::read_dir(&copy)
+            .expect("list the copy")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect();
+        copied.sort();
+        assert_eq!(copied, kept);
     }
 }
 

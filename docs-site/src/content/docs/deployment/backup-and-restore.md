@@ -72,12 +72,11 @@ the leader's log. See
   committed offset is its leader's acknowledged tail, which a failover could
   have lost; the point captures what the leader held, not what would have
   survived.
-- **Caches and counters compact.** Their logs are rewritten
-  into a fresh log appended at the tail. A copy taken after a compaction that
-  followed the point no longer holds the log as it stood at the point, and the
-  restore refuses it (`offset … is outside this log`). Copy those directories
-  first, right after taking the point; if a restore refuses one, take a new
-  point and copy again.
+- **A copy taken too late is refused.** A shard's group snapshots its state
+  and drops the log below the snapshot. A copy taken after a snapshot past the
+  point cannot be cut back to the point, and the restore refuses it. Caches
+  do this most often, so copy them first, right after taking the point. If a
+  restore refuses a copy, take a new point and copy again.
 - **Brokers with no cluster** have no assignments, so there is nothing to take
   a point of. Stop a single broker and copy its data directory instead, and
   restore it as described under
@@ -114,23 +113,64 @@ the leader's log. See
    the manifest, from the broker the manifest names as `leader`, under that
    broker's `FELIX_DURABLE_STORAGE_DIR`:
 
-   | Log | Directory |
+   | Shard | Directory |
    |---|---|
-   | stream records | `<root>/<shard dir>` |
-   | cache records | `<root>/caches/<shard dir>` |
-   | counters | `<root>/counters/<shard dir>` |
+   | stream | `<root>/<shard dir>` |
+   | cache, counters included | `<root>/caches/<shard dir>` |
 
    The shard directory is named after the tenant, namespace, name and shard
    (`t1_ns_orders_0-<hash>`; see
    [the storage format](https://github.com/GetFelix/felix/blob/main/docs/storage-format.md#directory-layout)).
-   Within each directory copy the small files first (`durable.mark`,
-   `replica`, `epochs`, `producers`), then the `.log` segments oldest first,
-   then the `.index` files. That order keeps every file from claiming more
-   than the segments copied after it hold. The copy may run past the point:
-   records are never rewritten in place, so the bytes below the point are
-   final, and whatever lands after them is cut on restore. A torn last record
-   is repaired when the copy is opened. Copy the cache and counter
-   directories first, for the compaction reason above.
+   Copy the whole directory with this function, caches first:
+
+   ```sh
+   # copy_shard LIVE_DIR BACKUP_DIR
+   copy_shard() (
+     live=$1 copy=$2.partial
+     rm -rf "$copy" && mkdir -p "$copy" || exit 1
+
+     # The small files, then a segment still being prepared, then the live
+     # segments oldest first. The live segments are listed once.
+     small=$(ls -A "$live" | grep -Ev '\.(frames|fidx)$')
+     next=$(ls -A "$live" | grep -E '^pending-.*\.frames$')
+     for file in $small $next; do
+       # A temporary or prepared file can be renamed before it is read.
+       cp -p "$live/$file" "$copy/" || [ ! -e "$live/$file" ] || exit 1
+     done
+     segments=$(ls -A "$live" | grep -E '^[0-9]+\.frames$' | LC_ALL=C sort)
+     for file in $segments; do
+       cp -p "$live/$file" "$copy/" || exit 1
+     done
+
+     if [ -z "$segments" ]; then
+       echo "$live: no .frames segments, not a shard directory" >&2
+       exit 1
+     fi
+     # The log's head was dropped while it was being copied.
+     if [ -e "$live/raft-purged" ]; then
+       cmp -s "$live/raft-purged" "$copy/raft-purged" || exit 1
+     fi
+     rm -rf "$2" && mv "$copy" "$2"
+   )
+
+   root=/var/lib/felix backup=/backups/nightly-2026-09-27/broker-1
+   copy_shard "$root/caches/t1_ns_prices_0-<hash>" "$backup/caches/t1_ns_prices_0-<hash>"
+   copy_shard "$root/t1_ns_orders_0-<hash>" "$backup/t1_ns_orders_0-<hash>"
+   ```
+
+   If it fails, run it again for that shard: the broker dropped or renamed a
+   file while it was being copied. If it says there are no `.frames` segments,
+   the path is wrong. A failed copy stays in `BACKUP_DIR.partial` and is not a
+   backup.
+
+   A shard's records are in its `.frames` files. The small files, such as
+   `frames.mark`, `ballot` and `raft-purged`, say what the group may assume
+   about them, so a copy without them cannot be restored. Copied first, none
+   of them claims more than the segments copied after them hold. The `.fidx`
+   indexes are left out because the broker rebuilds them. The copy may run
+   past the point: records are never rewritten in place, so the bytes below
+   the point are final, and whatever lands after them is cut on restore. A
+   torn last record is repaired when the copy is opened.
 
 3. **Store the manifest with the copies.** A copy without its manifest cannot
    be cut back to a committed point.

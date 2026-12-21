@@ -2108,9 +2108,14 @@ only add bytes past them, rollover seals and starts a new file, and
 preallocation reserves blocks without moving the file size. A copy taken after
 the point therefore holds every byte below it, and whatever it caught past it,
 a torn last record included, is either repaired by recovery on open or cut by
-the restore. The small files are copied before the segments (`durable.mark`,
-`replica`, `epochs`, `producers`), so none of them claims more than the
-segments copied after them hold; each is also rewritten or rebuilt by the cut.
+the restore. The small files are copied before the segments, so none of them
+claims more than the segments copied after them hold. A Raft shard's
+directory holds `.frames` segments and its own small files (`frames.mark`,
+`ballot`, `raft-purged` and others), and the runbook copies all of it
+(`the_documented_copy_takes_a_whole_raft_shard_directory`).
+`felixctl data restore-point` cuts a Raft copy with `restore_copy`; the rest
+of this section is about the record log, whose small files (`durable.mark`,
+`replica`, `epochs`, `producers`) the cut rewrites or rebuilds.
 
 `restore_to(offset)` is truncation with one difference. Ordinary truncation
 refuses to cut below the commit offset (`StorageError::BelowCommit`), because
