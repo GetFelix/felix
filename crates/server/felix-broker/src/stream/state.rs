@@ -198,6 +198,10 @@ impl CommitScan {
         self.0.lock().seen = true;
     }
 
+    pub(crate) fn seen(&self) -> bool {
+        self.0.lock().seen
+    }
+
     /// Whether a trim is refused without reading the log.
     pub(crate) fn blocked(&self) -> bool {
         let known = self.0.lock();
