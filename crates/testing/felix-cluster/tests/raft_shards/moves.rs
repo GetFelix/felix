@@ -6,11 +6,11 @@
 
 use std::time::Duration;
 
-use felix_cluster::{Cluster, Fault};
+use felix_cluster::{Cluster, ClusterConfig, Fault};
 
 use super::{
-    STREAM, Sent, copies, four_broker_raft_cluster, opted_in, publish_tried, replay_holding,
-    stored_set, voters_become,
+    STREAM, Sent, copies, four_broker_raft_cluster, opted_in, publish_tried, raft_cluster,
+    replay_holding, stored_set, voters_become,
 };
 
 /// Every member in `members` holds each acknowledged record once, and no
@@ -224,5 +224,74 @@ async fn a_raft_move_to_a_cut_off_learner_does_not_hold_up_writes() {
         acked.push(payload);
     }
     assert_each_holds(&cluster, &want, &acked, &sent).await;
+    cluster.shutdown().await;
+}
+
+/// **Once a move outside the set finishes, the brokers left outside it send
+/// clients to the new leader.** Those are the broker the move took the seat
+/// from and one that never held a copy. The voters the move ended on are
+/// stored without a change in the assignment feed, so a broker that did not
+/// look again would name a voter of the old set for good, up or not (#3992).
+#[tokio::test]
+#[serial_test::serial]
+async fn brokers_outside_the_set_name_the_leader_a_raft_move_brought_in() {
+    if !opted_in() {
+        return;
+    }
+    let converged_within = Duration::from_secs(180);
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 5,
+        ..raft_cluster()
+    })
+    .await
+    .expect("start cluster");
+    let (old, followers, _) = stored_set(&cluster).await;
+    let mut members = followers.clone();
+    members.push(old.clone());
+    voters_become(&cluster, &members, converged_within).await;
+    let mut outside = cluster
+        .node_ids()
+        .into_iter()
+        .filter(|node| !members.contains(node));
+    let destination = outside.next().expect("a broker outside the set");
+    let spare = outside.next().expect("a second broker outside the set");
+
+    let step = cluster
+        .start_move(STREAM, 0, &destination)
+        .await
+        .expect("a move outside the set is taken");
+    assert_eq!(step, "raft_replace");
+    let mut moved = followers.clone();
+    moved.push(destination.clone());
+    voters_become(&cluster, &moved, converged_within).await;
+
+    // Past the longest wait between two re-reads of the assignments.
+    let told_within = Duration::from_secs(60);
+    for node in [&old, &spare] {
+        let last = std::cell::RefCell::new(None);
+        let told = felix_cluster::wait::until(
+            told_within,
+            "a broker outside the set to name the new leader",
+            || async {
+                let named = match cluster.replay_on(node, STREAM).await {
+                    Ok(_) => Err("served the replay itself".to_string()),
+                    Err(err) => err
+                        .downcast_ref::<felix_client::NotLeaderError>()
+                        .map(|redirect| redirect.node_id.clone())
+                        .ok_or_else(|| format!("{err:#}")),
+                };
+                let right = named.as_ref() == Ok(&destination);
+                *last.borrow_mut() = Some(named);
+                right
+            },
+        )
+        .await;
+        if let Err(err) = told {
+            panic!(
+                "{node}, outside {moved:?}: {err:#}; it last answered {:?}",
+                last.borrow()
+            );
+        }
+    }
     cluster.shutdown().await;
 }

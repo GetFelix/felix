@@ -13,7 +13,6 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +27,7 @@ use felix_replication::engine::{TermHook, TermStart};
 use felix_replication::raft::{
     GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
 };
+use felix_router::NodeAt;
 use felix_storage::log::{FsyncMode, LogConfig};
 use felix_storage::raft_copy::{CopyRoot, EpochBase, holds_log_without_copy};
 use felix_storage::raft_log::FrameStore;
@@ -1400,18 +1400,19 @@ impl RaftShards {
     fn dispatch_without_member(
         &self,
         key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+        nodes: &dyn Fn(&str) -> Option<NodeAt>,
     ) -> Option<Dispatch> {
         let placed = self.placed.lock().get(key).cloned()?;
         // Placed here and a voter: the member is still opening, or its open
         // failed and the next feed pass tries again.
-        let Some(to) = placed.route(&self.local) else {
+        let live = |broker: &str| nodes(broker).is_some_and(|node| node.live);
+        let Some(to) = placed.route(&self.local, &live) else {
             return Some(Dispatch::Unavailable(Reason::NotReady));
         };
         Some(match nodes(to) {
-            Some(advertise_addr) => Dispatch::Forward {
+            Some(node) => Dispatch::Forward {
                 node_id: to.to_string(),
-                advertise_addr,
+                advertise_addr: node.addr,
                 generation: 0,
                 incarnation: 0,
             },
@@ -1580,10 +1581,7 @@ fn admitted(assignment: &ShardAssignment) -> (BTreeSet<String>, BTreeSet<String>
         current.extend(pending.replicas.iter().cloned());
     }
     let mut blank = current.clone();
-    if let Some(voters) = &assignment.raft_voters
-        && voters.incarnation == assignment.incarnation
-        && voters.epoch == assignment.group_epoch()
-    {
+    if let Some(voters) = assignment.reported_voters() {
         blank.extend(voters.members.keys().cloned());
     }
     (blank, current)
@@ -1615,12 +1613,7 @@ pub(crate) struct Placed {
 impl Placed {
     fn of(assignment: &ShardAssignment) -> Self {
         let voters = assignment
-            .raft_voters
-            .as_ref()
-            .filter(|voters| {
-                voters.incarnation == assignment.incarnation
-                    && voters.epoch == assignment.group_epoch()
-            })
+            .reported_voters()
             .map(|voters| voters.members.keys().cloned().collect())
             .unwrap_or_default();
         Self {
@@ -1635,11 +1628,19 @@ impl Placed {
     /// set placement names the destination before the group has added it,
     /// and the destination answers not ready until it hears the leader
     /// (#3011), so the request goes to a reported voter, which knows the
-    /// leader. A voter placed here whose member is not open yet answers not
-    /// ready, as it is the one that will serve.
-    pub(crate) fn route(&self, local: &str) -> Option<&str> {
+    /// leader: a `live` one if there is one, as naming a voter that is down
+    /// refuses a request the others would answer. A voter placed here whose
+    /// member is not open yet answers not ready, as it is the one that will
+    /// serve.
+    pub(crate) fn route(&self, local: &str, live: &dyn Fn(&str) -> bool) -> Option<&str> {
         let leader = Some(self.leader.as_str()).filter(|leader| !leader.is_empty());
-        let others = || self.voters.iter().map(String::as_str).find(|v| *v != local);
+        let voters = || {
+            self.voters
+                .iter()
+                .map(String::as_str)
+                .filter(|v| *v != local)
+        };
+        let others = || voters().find(|v| live(v)).or_else(|| voters().next());
         match leader {
             _ if self.voters.is_empty() => leader.filter(|leader| *leader != local),
             Some(leader) if leader != local && self.voters.contains(leader) => Some(leader),
@@ -2232,11 +2233,7 @@ impl EngineShards for RaftShards {
         })
     }
 
-    fn dispatch(
-        &self,
-        key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
-    ) -> Option<Dispatch> {
+    fn dispatch(&self, key: &ShardKey, nodes: &dyn Fn(&str) -> Option<NodeAt>) -> Option<Dispatch> {
         if let Some(dispatch) = self.memory.dispatch(key) {
             return Some(dispatch);
         }
@@ -2245,9 +2242,9 @@ impl EngineShards for RaftShards {
             Followed::Leads(term) => Dispatch::Local { generation: term },
             Followed::Electing => Dispatch::Unavailable(Reason::NotReady),
             Followed::Leader { broker, term } => match nodes(&broker) {
-                Some(advertise_addr) => Dispatch::Forward {
+                Some(node) => Dispatch::Forward {
                     node_id: broker,
-                    advertise_addr,
+                    advertise_addr: node.addr,
                     generation: term,
                     incarnation: 0,
                 },

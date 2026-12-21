@@ -265,6 +265,21 @@ impl ShardAssignment {
         }
     }
 
+    /// The voters the control plane last took from the group's leader, when
+    /// they are for the incarnation and epoch the shard is at.
+    pub(crate) fn reported_voters(&self) -> Option<&RaftVoters> {
+        self.raft_voters.as_ref().filter(|voters| {
+            voters.incarnation == self.incarnation && voters.epoch == self.group_epoch()
+        })
+    }
+
+    /// Whether the voters held here leave out the leader placement names: a
+    /// move is bringing it in, or has and the report never reached the feed.
+    fn leader_not_reported_voting(&self) -> bool {
+        self.reported_voters()
+            .is_some_and(|voters| !voters.members.contains_key(&self.leader))
+    }
+
     /// The bases of every re-form up to [`Self::group_epoch`], when the
     /// record is past epoch 0 and holds one per epoch at this incarnation.
     pub fn epoch_bases(&self) -> Option<Vec<felix_storage::raft_copy::EpochBase>> {
@@ -688,6 +703,21 @@ impl ShardOwnership {
                 )
         })
     }
+
+    /// Whether some shard's held voters leave out its placed leader. The
+    /// control plane stores the voters a leader reports without writing a
+    /// change, so only a fresh read shows that the move finished. Until one
+    /// does, requests here go to a voter of the old set (#3992).
+    pub(crate) fn awaits_reported_voters(&self) -> bool {
+        self.assignments
+            .values()
+            .any(ShardAssignment::leader_not_reported_voting)
+    }
+
+    /// Whether a snapshot can show something the change feed will not send.
+    fn wants_reread(&self) -> bool {
+        self.withholds_untargeted_groups() || self.awaits_reported_voters()
+    }
 }
 
 /// Whether `next` is at `current`'s incarnation, generation and set.
@@ -872,10 +902,11 @@ pub fn check_continuity(since: u64, first_seq: Option<u64>, next_seq: u64) -> Op
 /// moved something, so the routing feed acts on it now rather than at its
 /// next tick.
 ///
-/// With `reread_withheld`, set on a broker that runs Raft shards, a view that
-/// withheld the target of a stream shard this broker holds none for is read
-/// again by a snapshot, an `interval` later and then backing off to
-/// [`MAX_REREAD`], until no such shard is withheld. Polls go on between them.
+/// With `reread_unsent`, set on a broker that runs Raft shards, a view that
+/// waits on something the control plane stores without a change is read again
+/// by a snapshot, an `interval` later and then backing off to [`MAX_REREAD`],
+/// until nothing waits: a withheld target this broker holds none for, or the
+/// voters of a move to a leader outside the set. Polls go on between them.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     link: impl ControlPlaneLink,
@@ -887,7 +918,7 @@ pub async fn run(
     changed: Arc<Notify>,
     interval: Duration,
     lease: Option<Arc<crate::cluster::lease::LeaseState>>,
-    reread_withheld: bool,
+    reread_unsent: bool,
     shutdown: CancellationToken,
 ) {
     if let Some(lease) = &lease {
@@ -929,7 +960,7 @@ pub async fn run(
         };
         let rereading = checkpoint.is_some() && reread.due();
         if rereading {
-            mm::record_withheld_reread();
+            mm::record_reread();
             reread.taken();
         }
 
@@ -985,9 +1016,7 @@ pub async fn run(
                 if moved || urgent {
                     changed.notify_one();
                 }
-                reread.observe(
-                    reread_withheld && ownership.read().await.withholds_untargeted_groups(),
-                );
+                reread.observe(reread_unsent && ownership.read().await.wants_reread());
                 reread.cap(next_delay(interval, moved || advanced, started.elapsed()))
             }
             Ok(Progress::Behind) => {
@@ -1034,14 +1063,15 @@ pub async fn run(
     }
 }
 
-/// The longest a withheld target waits between re-reads. Kept well under a
-/// minute: a group cannot form until its target is seen.
+/// The longest a view waits between re-reads. Kept well under a minute: a
+/// group cannot form until its target is seen.
 const MAX_REREAD: Duration = Duration::from_secs(30);
 
-/// When to read withheld targets again. Each snapshot reads every
-/// assignment and wakes the routing feed, and a broker that stays down
-/// keeps targets withheld for as long as it is registered, so the reads
-/// back off from the sync interval, and start over once nothing is withheld.
+/// When to take the next snapshot for [`ShardOwnership::wants_reread`]. Each
+/// one reads every assignment and wakes the routing feed, and the wait can be
+/// long: a broker that stays down keeps targets withheld for as long as it is
+/// registered, and a move has no time limit. So the reads back off from the
+/// sync interval, and start over once nothing waits.
 struct Reread {
     first: Duration,
     next: Duration,
@@ -1075,9 +1105,9 @@ impl Reread {
         self.next = self.next.saturating_mul(2).min(MAX_REREAD);
     }
 
-    /// After an answer: whether a target-less stream shard is withheld.
-    fn observe(&mut self, withheld: bool) {
-        if !withheld {
+    /// After an answer: whether the view still waits on a re-read.
+    fn observe(&mut self, waits: bool) {
+        if !waits {
             self.at = None;
             self.next = self.first;
         } else if self.at.is_none() {

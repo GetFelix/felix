@@ -25,6 +25,10 @@ fn placed(leader: &str, voters: &[&str]) -> Placed {
     }
 }
 
+fn live(addr: SocketAddr) -> NodeAt {
+    NodeAt { addr, live: true }
+}
+
 /// **A move's destination with no member sends requests to a voter, not
 /// "not ready".** Placement names broker-a leader before the group has added
 /// it; broker-b and broker-c are the voters its leader reported.
@@ -40,7 +44,7 @@ async fn a_destination_with_no_member_forwards_to_a_reported_voter() {
     shards.take(&mut assignments([moved.clone()])).await;
     assert!(shards.shard_for(&orders).is_none());
     let addr: SocketAddr = "127.0.0.1:7000".parse().expect("addr");
-    match shards.dispatch(&orders, &|_| Some(addr)) {
+    match shards.dispatch(&orders, &|_| Some(live(addr))) {
         Some(Dispatch::Forward { node_id, .. }) => assert_eq!(node_id, "broker-b"),
         other => panic!("expected a forward to broker-b, got {other:?}"),
     }
@@ -52,7 +56,7 @@ async fn a_destination_with_no_member_forwards_to_a_reported_voter() {
     });
     shards.take(&mut assignments([moved])).await;
     assert!(matches!(
-        shards.dispatch(&orders, &|_| Some(addr)),
+        shards.dispatch(&orders, &|_| Some(live(addr))),
         Some(Dispatch::Unavailable(Reason::NotReady))
     ));
     shards.shutdown().await;
@@ -64,19 +68,38 @@ async fn a_destination_with_no_member_forwards_to_a_reported_voter() {
 #[test]
 fn routes_skip_a_placed_leader_that_is_not_a_voter() {
     // Before any report: placement's leader, as before.
-    assert_eq!(placed("broker-a", &[]).route("broker-b"), Some("broker-a"));
-    assert_eq!(placed("broker-a", &[]).route("broker-a"), None);
-    assert_eq!(placed("", &[]).route("broker-a"), None);
+    assert_eq!(
+        placed("broker-a", &[]).route("broker-b", &|_| true),
+        Some("broker-a")
+    );
+    assert_eq!(placed("broker-a", &[]).route("broker-a", &|_| true), None);
+    assert_eq!(placed("", &[]).route("broker-a", &|_| true), None);
     // A voter leads in placement: everyone else goes there.
     let settled = placed("broker-b", &["broker-b", "broker-c"]);
-    assert_eq!(settled.route("broker-d"), Some("broker-b"));
-    assert_eq!(settled.route("broker-c"), Some("broker-b"));
-    assert_eq!(settled.route("broker-b"), None);
+    assert_eq!(settled.route("broker-d", &|_| true), Some("broker-b"));
+    assert_eq!(settled.route("broker-c", &|_| true), Some("broker-b"));
+    assert_eq!(settled.route("broker-b", &|_| true), None);
     // Mid move: broker-a is named but holds no voter yet.
     let moving = placed("broker-a", &["broker-b", "broker-c"]);
-    assert_eq!(moving.route("broker-d"), Some("broker-b"));
-    assert_eq!(moving.route("broker-a"), Some("broker-b"));
-    assert_eq!(moving.route("broker-b"), Some("broker-c"));
+    assert_eq!(moving.route("broker-d", &|_| true), Some("broker-b"));
+    assert_eq!(moving.route("broker-a", &|_| true), Some("broker-b"));
+    assert_eq!(moving.route("broker-b", &|_| true), Some("broker-c"));
+}
+
+/// **Mid move, a voter the cluster reports down is not named while another is
+/// up.** The refusal a client gets for a broker that is down does not send it
+/// to another broker, so it would stay on this one.
+#[test]
+fn routes_prefer_a_live_voter_mid_move() {
+    let moving = placed("broker-a", &["broker-b", "broker-c"]);
+    let b_down = |broker: &str| broker != "broker-b";
+    assert_eq!(moving.route("broker-d", &b_down), Some("broker-c"));
+    assert_eq!(moving.route("broker-a", &b_down), Some("broker-c"));
+    // No voter is up: still a voter, never the destination.
+    assert_eq!(moving.route("broker-d", &|_| false), Some("broker-b"));
+    // Placement's leader votes, so it is the answer whatever its state.
+    let settled = placed("broker-b", &["broker-b", "broker-c"]);
+    assert_eq!(settled.route("broker-d", &b_down), Some("broker-b"));
 }
 
 /// **A member that was elected here but is not leading yet answers not
@@ -106,7 +129,7 @@ async fn an_elected_member_not_leading_yet_does_not_forward() {
         placed("broker-a", &["broker-b", "broker-c"]),
     );
     assert_eq!(
-        shards.dispatch(&orders, &|name| addr_of(name)),
+        shards.dispatch(&orders, &node_of),
         Some(Dispatch::Unavailable(Reason::NotReady))
     );
     EngineShards::shutdown(&*shards).await;
@@ -140,7 +163,7 @@ async fn a_non_voter_member_with_no_leader_forwards_to_a_voter() {
         orders.clone(),
         placed("broker-a", &["broker-b", "broker-c"]),
     );
-    match member.shards.dispatch(&orders, &|name| addr_of(name)) {
+    match member.shards.dispatch(&orders, &node_of) {
         Some(Dispatch::Forward { node_id, .. }) => assert_eq!(node_id, "broker-b"),
         other => panic!("expected a forward to broker-b, got {other:?}"),
     }
