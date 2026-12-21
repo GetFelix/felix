@@ -450,8 +450,8 @@ startup time for eager detection.
 Recovery plans every repair before it makes any, and
 `felixctl data inspect segments` runs that plan alone: it reports what startup would
 do with a data directory, read-only, without a broker, and
-`felixctl data inspect records` decodes the records around one offset the same
-way. See
+`felixctl data inspect records` decodes the records around one offset of a log
+that a release before 0.8 wrote. See
 [Diagnosing a cluster](/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard).
 
 Anything that deletes segments does it one synced unlink at a time, in an

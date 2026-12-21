@@ -22,7 +22,7 @@ fn segment_header(first_index: u64, base_offset: u64) -> Vec<u8> {
 const LABEL: &str = "t/ns/raft/0";
 
 /// Small segments, so a log of a dozen entries spans several.
-fn config() -> FrameLogConfig {
+pub(super) fn config() -> FrameLogConfig {
     FrameLogConfig {
         segment_bytes: FRAME_SEGMENT_HEADER_LEN + 150,
         index_spacing_bytes: 48,
@@ -32,7 +32,7 @@ fn config() -> FrameLogConfig {
     }
 }
 
-const START: LogStart = LogStart {
+pub(super) const START: LogStart = LogStart {
     index: Index::new(1),
     offset: 1,
 };
@@ -119,7 +119,7 @@ fn new_dir() -> TempDir {
     tempdir().expect("dir")
 }
 
-fn filled(dir: &Path, to: u64) -> FrameLog {
+pub(super) fn filled(dir: &Path, to: u64) -> FrameLog {
     let mut log = open(dir, None).expect("open");
     append(&mut log, &history(1, to)).expect("append");
     log
@@ -920,4 +920,4 @@ mod crash_points;
 
 mod epoch_start;
 mod offset_rule;
-mod sealed;
+pub(super) mod sealed;

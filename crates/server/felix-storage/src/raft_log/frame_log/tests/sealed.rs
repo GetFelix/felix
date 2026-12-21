@@ -8,7 +8,7 @@ use crate::encryption::Keyring;
 use crate::log::Index;
 use crate::segment::frame::SEALED_FORMAT_VERSION;
 
-fn keys() -> SegmentKeys {
+pub(in crate::raft_log::frame_log) fn keys() -> SegmentKeys {
     let tenant = HybridPrivateKey::generate().expect("tenant key");
     SegmentKeys::new(
         Keyring::create(b"t", tenant.public_key(), 0)
@@ -17,15 +17,25 @@ fn keys() -> SegmentKeys {
     )
 }
 
-fn sealed_config(keys: &SegmentKeys) -> FrameLogConfig {
+pub(in crate::raft_log::frame_log) fn sealed_config(keys: &SegmentKeys) -> FrameLogConfig {
     FrameLogConfig {
         keys: Some(keys.clone()),
         ..config()
     }
 }
 
-fn open_sealed(dir: &Path, keys: &SegmentKeys) -> Result<FrameLog> {
+pub(in crate::raft_log::frame_log) fn open_sealed(
+    dir: &Path,
+    keys: &SegmentKeys,
+) -> Result<FrameLog> {
     FrameLog::open(dir, LABEL, sealed_config(keys), START, None, &[])
+}
+
+/// Entries 1 to `to` in a sealed log under `keys`, closed.
+pub(in crate::raft_log::frame_log) fn filled_sealed(dir: &Path, keys: &SegmentKeys, to: u64) {
+    let mut log = open_sealed(dir, keys).expect("open");
+    append(&mut log, &history(1, to)).expect("append");
+    log.sync().expect("sync");
 }
 
 /// The format version of the segment at `first`.

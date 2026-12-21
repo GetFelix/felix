@@ -135,6 +135,61 @@ async fn rot_in_a_sealed_segment_is_damage_with_status_7() {
     assert_eq!(exit_of(&[report]), EXIT_DAMAGED);
 }
 
+/// **A directory that cannot be read as a log is an error**, and the shards
+/// beside it are still reported.
+#[tokio::test]
+async fn a_shard_that_cannot_be_read_is_never_clean() {
+    let data = tempfile::tempdir().expect("dir");
+    let dir = write_shard(data.path(), 3).await;
+    let unknown = dir.with_file_name("unknown");
+    std::fs::create_dir(&unknown).expect("directory");
+    std::fs::write(unknown.join("notes.txt"), b"not a log").expect("write");
+    let shard = ShardDir {
+        store: Store::Stream,
+        name: "unknown".into(),
+        path: unknown.clone(),
+    };
+    let err = inspect_shard(&unknown, &config()).expect_err("no log in it");
+    let report = unreadable_json(&shard, &err.to_string());
+    let sound = report_of(&dir);
+    let text = render(&[sound.clone(), report.clone()], false);
+    assert!(text.contains("not checked"), "{text}");
+    assert!(text.contains("no log segment"), "{text}");
+    let (code, why) = verdict(&[sound, report]);
+    assert_eq!(code, 1);
+    assert!(why.expect("a reason").contains("could not be checked"));
+}
+
+/// **A shard with sealed files is never clean to a tool with no key**, and
+/// damage beside it still decides the exit status.
+#[tokio::test]
+async fn a_sealed_shard_says_its_contents_were_not_checked() {
+    let data = tempfile::tempdir().expect("dir");
+    let dir = write_shard(data.path(), 3).await;
+    let shard = ShardDir {
+        store: Store::Stream,
+        name: "sealed".into(),
+        path: dir.clone(),
+    };
+    let mut report = inspect_shard(&dir, &config()).expect("report");
+    report.unchecked = vec!["raft-snapshot".into()];
+    let sealed = shard_json(&shard, &report);
+    assert_eq!(sealed["startup"]["verdict"], "sealed");
+    let text = render(std::slice::from_ref(&sealed), false);
+    assert!(
+        text.contains("contents not checked without the key"),
+        "{text}"
+    );
+    assert!(!text.contains("clean"), "{text}");
+    let (code, why) = verdict(std::slice::from_ref(&sealed));
+    assert_eq!(code, 1);
+    assert!(why.expect("a reason").contains("without the key"));
+
+    let mut damaged = sealed.clone();
+    damaged["startup"]["verdict"] = "refuse".into();
+    assert_eq!(verdict(&[sealed, damaged]).0, EXIT_DAMAGED);
+}
+
 fn args(list: &[&str]) -> Result<Parsed, String> {
     parse(list.iter().map(|arg| arg.to_string()).collect())
 }
@@ -355,6 +410,11 @@ fn every_startup_action_is_described() {
         (
             json!({"action": "create_first_segment"}),
             "start an empty log",
+        ),
+        (
+            json!({"action": "replace_copy"}),
+            "move the copy aside, which a storage error poisoned, and open empty under a new \
+             copy id",
         ),
         (json!({"action": "something_new"}), "something_new"),
     ];

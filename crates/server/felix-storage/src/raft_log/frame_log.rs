@@ -42,7 +42,9 @@ use crate::log::Index;
 pub use crate::segment::frame::offset_after;
 use crate::segment::frame::stamp;
 
+mod examine;
 mod mark;
+pub(crate) use examine::{entries_ending_at, examine};
 pub(crate) use mark::FILE_NAME as MARK_FILE_NAME;
 
 /// How a [`FrameLog`] lays out its segments.
@@ -2253,28 +2255,17 @@ pub(crate) fn remove_segments(dir: &Path, firsts: &[Index]) -> Result<()> {
 /// is lost. Otherwise it is removed with every other provisional file. See
 /// `docs/storage-format.md`, "A Raft log of frames".
 fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Result<u64> {
-    let mut files = Vec::new();
-    let mut next = now_micros();
-    for entry in read_dir(dir)? {
-        let name = entry?.file_name();
-        let Some((number, segment)) = name.to_str().and_then(parse_provisional_file_name) else {
-            continue;
-        };
-        next = next.max(number.saturating_add(1));
-        files.push((dir.join(&name), segment));
-    }
+    let files = provisional_files(dir)?;
+    let next = files
+        .iter()
+        .map(|file| file.number.saturating_add(1))
+        .fold(now_micros(), u64::max);
     if files.is_empty() {
         return Ok(next);
     }
-    let mut headed: Vec<(&PathBuf, FrameSegmentHeader)> = Vec::new();
-    for (path, segment) in &files {
-        if *segment && let Some(header) = provisional_header(path)? {
-            headed.push((path, header));
-        }
-    }
     let newest = segment_firsts(dir)?.last().copied();
-    let kept = match (headed.as_slice(), newest) {
-        ([(path, header)], Some(newest)) if follows_newest(dir, label, config, newest, header)? => {
+    let kept = match (adoptable(dir, label, config, &files, newest)?, newest) {
+        (Some((path, header)), Some(newest)) => {
             // The order a flush keeps: the sealed segment, then this one,
             // then the name.
             sync_data(
@@ -2283,21 +2274,21 @@ fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Resul
                     .write(true)
                     .open(segment_path(dir, newest))?,
             )?;
-            sync_data(&OpenOptions::new().read(true).write(true).open(path)?)?;
-            rename(path, segment_path(dir, header.first_index))?;
+            sync_data(&OpenOptions::new().read(true).write(true).open(&path)?)?;
+            rename(&path, segment_path(dir, header.first_index))?;
             tracing::info!(
                 log = label,
                 segment = %header.first_index,
                 "kept a segment whose seal a crash interrupted"
             );
-            Some(*path)
+            Some(path)
         }
         _ => None,
     };
-    for (path, _) in &files {
+    for ProvisionalFile { path, .. } in &files {
         // Dealt with, for a simulation that tore it.
         crate::fs::note_torn_tail(path);
-        if kept == Some(path) {
+        if kept.as_ref() == Some(path) {
             continue;
         }
         match remove_file(path) {
@@ -2324,6 +2315,51 @@ pub(crate) fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeade
     let mut bytes = [0; SEALED_FRAME_SEGMENT_HEADER_LEN as usize];
     let read = crate::io::read_at(&file, &mut bytes, 0)?;
     Ok(FrameSegmentHeader::decode(&bytes[..read]).ok())
+}
+
+/// A provisional file, by the number and kind its name gives.
+struct ProvisionalFile {
+    path: PathBuf,
+    number: u64,
+    /// A segment, not an index.
+    segment: bool,
+}
+
+fn provisional_files(dir: &Path) -> Result<Vec<ProvisionalFile>> {
+    let mut files = Vec::new();
+    for entry in read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some((number, segment)) = name.to_str().and_then(parse_provisional_file_name) {
+            files.push(ProvisionalFile {
+                path: dir.join(&name),
+                number,
+                segment,
+            });
+        }
+    }
+    Ok(files)
+}
+
+/// The one of `files` an open gives its live name, after `newest`: see
+/// [`settle_provisional`].
+fn adoptable(
+    dir: &Path,
+    label: &str,
+    config: &FrameLogConfig,
+    files: &[ProvisionalFile],
+    newest: Option<Index>,
+) -> Result<Option<(PathBuf, FrameSegmentHeader)>> {
+    let mut headed = Vec::new();
+    for file in files.iter().filter(|file| file.segment) {
+        if let Some(header) = provisional_header(&file.path)? {
+            headed.push((file.path.clone(), header));
+        }
+    }
+    let (Some(newest), [(_, header)]) = (newest, headed.as_slice()) else {
+        return Ok(None);
+    };
+    let follows = follows_newest(dir, label, config, newest, header)?;
+    Ok(headed.pop().filter(|_| follows))
 }
 
 /// Whether segment `newest` holds a frame, has no torn tail, and ends

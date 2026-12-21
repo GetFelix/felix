@@ -662,8 +662,8 @@ with `behind` added when it has a position) and `next_cursor`, or `node_id` and
 
 A broker that will not start cannot answer these. Its data directory is read
 offline with `felixctl data inspect segments` for the segments and what
-startup would do, and `felixctl data inspect records` for the records around
-an offset. See
+startup would do. For a log an older release wrote,
+`felixctl data inspect records` shows the records around an offset. See
 [Diagnosing a cluster](/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard).
 
 ### Permissions
