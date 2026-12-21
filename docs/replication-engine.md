@@ -100,7 +100,7 @@ through the same service code
 ### 1. Append
 
 The broker's publish path takes offsets before it waits on durability
-(`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
+(`crates/server/felix-broker/src/broker/publish.rs:268`, `begin_append`), then
 `Completion::commit` makes the batch durable. On a Raft shard the batch then
 goes to the group through `RaftShard::propose`
 (`raft/engine.rs:152` `propose`), which returns once the leader has written it or, for a

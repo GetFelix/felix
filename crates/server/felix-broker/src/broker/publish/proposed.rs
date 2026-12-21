@@ -24,7 +24,7 @@ use crate::broker::Broker;
 use crate::broker::shards::StreamHandle;
 use crate::commit::StateOp;
 use crate::error::{BrokerError, Result};
-use crate::stream::{HeldBatch, TrimRecord};
+use crate::stream::{CommitInFlight, HeldBatch, TrimRecord};
 
 type Committing<E> =
     Pin<Box<dyn Future<Output = std::result::Result<ProposalCommitted, ProposalFailed<E>>> + Send>>;
@@ -216,7 +216,7 @@ impl Broker {
         attribution: Attribution,
         expected: Option<Expected<E>>,
         trim: Option<HeldTrim>,
-        commit: Option<Arc<[StateOp]>>,
+        commit: Option<HeldCommit>,
         stalled_after: Duration,
         propose: impl FnOnce(u64) -> F,
     ) -> Result<ProposedPublish<E>>
@@ -744,6 +744,13 @@ async fn in_view_driving(mut in_view: oneshot::Receiver<()>, release: &mut Optio
     let _ = in_view.await;
 }
 
+/// An atomic commit's state updates, and its hold on head trims until its
+/// outcome is known.
+pub(in crate::broker) struct HeldCommit {
+    pub(in crate::broker) ops: Arc<[StateOp]>,
+    pub(in crate::broker) in_flight: CommitInFlight,
+}
+
 /// Wait for the commit, then for the turn of the batch handed over before
 /// this one, and join the hold. The turn is released however this ends.
 ///
@@ -765,22 +772,12 @@ async fn finish<E>(
     timestamp_micros: u64,
     expected: Option<Expected<E>>,
     trim: Option<HeldTrim>,
-    commit: Option<Arc<[StateOp]>>,
+    commit: Option<HeldCommit>,
     committed: Committing<E>,
     turn: CommitTurn<'static>,
     refuse: oneshot::Sender<E>,
 ) -> Finished<E> {
-    // A refusal is answered before the turn: the batch took no offset, so
-    // an earlier batch that never settles must not hold it. The turn below
-    // is still taken, so the hold and the settle order are unchanged.
-    let committed = committed.await.map_err(|failed| ProposalFailed {
-        error: match failed.refused {
-            true => refuse.send(failed.error).err(),
-            false => Some(failed.error),
-        },
-        written_end: failed.written_end,
-        refused: failed.refused,
-    });
+    let committed = committed.await;
     let count = payloads.len() as u64;
     // Where the engine says the batch starts. It took at most one offset
     // per record.
@@ -803,6 +800,26 @@ async fn finish<E>(
             "an engine's committed batch does not fit its records"
         );
     }
+    // Before any answer, so a trim sent after it finds this commit settled.
+    // Refused, blanked or unknown, its hold on trims ends here: the log says
+    // what was written.
+    let commit = commit.map(|HeldCommit { ops, in_flight }| {
+        if committed.is_ok() && missed.is_none() {
+            in_flight.landed();
+        }
+        ops
+    });
+    // A refusal is answered before the turn: the batch took no offset, so
+    // an earlier batch that never settles must not hold it. The turn below
+    // is still taken, so the hold and the settle order are unchanged.
+    let committed = committed.map_err(|failed| ProposalFailed {
+        error: match failed.refused {
+            true => refuse.send(failed.error).err(),
+            false => Some(failed.error),
+        },
+        written_end: failed.written_end,
+        refused: failed.refused,
+    });
     // Never reset, so a wait cannot be refused.
     let _ = turn.wait().await;
     let state = &handle.state;

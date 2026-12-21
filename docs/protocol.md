@@ -238,7 +238,9 @@ refused like any other trim. Refusals:
   `trim_past_tail`.
 - An in-memory stream: `invalid_request`, `detail.reason` = `not_durable`.
 - A stream holding atomic commits: `stream_has_commits`. A commit's state
-  lives in its record, which a trim would remove.
+  lives in its record, which a trim would remove. A commit still in flight
+  gets the same answer, since it may land. A commit that was refused does
+  not.
 - The fleet has not finalized `head_trim`: `feature_not_enabled`,
   `detail.reason` = `head_trim`. A lone broker allows trims from the start.
   On a shard that runs on Raft the fleet must also have finalized
