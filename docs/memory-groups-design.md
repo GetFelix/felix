@@ -165,7 +165,7 @@ These are documented, and every one is kept:
 - Idempotent producer sequences last as long as the owner.
 - A replication factor above 1 is accepted and ignored: the shard has one
   copy (`placement/plan.rs:747-753` `replication_factor`, and the stream API
-  skips the live-broker check for it, `api/streams.rs:194` `durable`).
+  skips the live-broker check for it, `api/streams.rs:195` `durable`).
 - Waiting for the control plane: with it down, a lost owner is not replaced.
 
 The status tables say an in-memory stream "runs no Raft group" (rows
