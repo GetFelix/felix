@@ -58,6 +58,12 @@ struct Served {
 }
 
 async fn served() -> Served {
+    served_at(0, 0).await
+}
+
+/// [`served`], with the stream and its group at incarnation `group` while
+/// the owner's routes still name `routed`.
+async fn served_at(routed: u64, group: u64) -> Served {
     let root = tempfile::tempdir().expect("tempdir");
     let config = felix_storage::log::LogConfig {
         fsync_mode: felix_storage::log::FsyncMode::None,
@@ -80,6 +86,7 @@ async fn served() -> Served {
             StreamMetadata {
                 durable: false,
                 shards: 1,
+                incarnation: group,
                 ..Default::default()
             },
         )
@@ -117,7 +124,7 @@ async fn served() -> Served {
         Arc::clone(&broker),
         Duration::from_secs(1),
         Credentials::new().auth,
-        router(),
+        router_at(routed),
         |engine| {
             let ingress = engine.serving().expect("a cluster engine");
             ingress.bind_lease(Arc::clone(&lease));
@@ -127,6 +134,7 @@ async fn served() -> Served {
     );
     let mut assignment = crate::test_support::memory_groups::ticks_on(LOCAL, GENERATION);
     assignment.key = key.clone();
+    assignment.incarnation = group;
     shards
         .serve_memory(&[(key.clone(), assignment)].into_iter().collect())
         .await;
@@ -320,4 +328,27 @@ async fn a_forward_to_a_released_in_memory_shard_is_refused_unwritten() {
         !matches!(heard, Ok(Some(_))),
         "the refused forward reached a subscriber: {heard:?}"
     );
+}
+
+/// **A forward for a deleted in-memory stream is not written to the group of
+/// the one created again**, though the owner's routes have not caught up with
+/// its groups and the generations are equal.
+#[tokio::test]
+async fn a_forward_for_another_incarnation_does_not_reach_a_memory_group() {
+    let served = served_at(5, 6).await;
+    let mut subscription = served
+        .broker
+        .subscribe(TENANT, NAMESPACE, STREAM, 0)
+        .await
+        .expect("subscribe");
+    let mut stale = forwarded();
+    stale.shard.incarnation = Some(5);
+    match served.handler.apply(stale).await {
+        InternalMessage::ForwardPublishError(err) => {
+            assert_eq!(err.code, ErrorCode::StaleRoute, "{}", err.detail);
+        }
+        other => panic!("written to the new stream: {other:?}"),
+    }
+    let delivered = tokio::time::timeout(Duration::from_millis(200), subscription.recv()).await;
+    assert!(delivered.is_err(), "delivered: {delivered:?}");
 }
