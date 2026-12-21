@@ -206,9 +206,10 @@ stream that sets none, and the oldest segments are discarded. A resume below the
 gets a typed error, not a silent restart at the tail. Unset,
 nothing deletes segments and a log grows without bound.
 
-Tiered storage is partial ([#172](https://github.com/GetFelix/felix/issues/172)):
-with `FELIX_DURABLE_OFFLOAD_DIR` set, sealed segments are copied to a directory
-before retention deletes them, but nothing reads the copies back yet. Stream
+Tiered storage is not available yet
+([#172](https://github.com/GetFelix/felix/issues/172)): a segment retention
+drops is gone, and a broker refuses to start with `FELIX_DURABLE_OFFLOAD_DIR`
+set. Stream
 snapshots are not implemented. Compaction exists, but for
 the cache rather than for streams: a cache log reclaims superseded and expired
 records, and a stream log never rewrites a record at all.
