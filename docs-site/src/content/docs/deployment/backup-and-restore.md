@@ -130,14 +130,14 @@ the leader's log. See
      live=$1 copy=$2.partial
      rm -rf "$copy" && mkdir -p "$copy" || exit 1
 
-     { ls -A "$live" | grep -Ev '\.(frames|fidx)$'
-       ls -A "$live" | grep -E '^pending-.*\.frames$'
+     { ls -A "$live" | grep -Ev '\.(frames|fidx)$' || :
+       ls -A "$live" | grep -E '^pending-.*\.frames$' || :
      } | while IFS= read -r file; do
        cp -p "$live/$file" "$copy/" && continue
        [ ! -e "$live/$file" ] && [ ! -e "$copy/$file" ] || exit 1
      done || exit 1
 
-     ls -A "$live" | grep -E '^[0-9]+\.frames$' | LC_ALL=C sort |
+     { ls -A "$live" | grep -E '^[0-9]+\.frames$' || :; } | LC_ALL=C sort |
        while IFS= read -r file; do
          cp -p "$live/$file" "$copy/" || exit 1
        done || exit 1
@@ -147,7 +147,7 @@ the leader's log. See
        echo "$live: no $file in the copy" >&2
        exit 1
      done
-     if ! ls "$copy" | grep -qE '^[0-9]+\.frames$'; then
+     if ! ls "$copy" | grep -E '^[0-9]+\.frames$' >/dev/null; then
        echo "$live: no .frames segment in the copy" >&2
        exit 1
      fi
@@ -199,12 +199,11 @@ the leader's log. See
    [Metadata Raft](/architecture/metadata-raft/) and the Kubernetes
    [Backups](/deployment/kubernetes/#backups) notes). The manifest's
    `metadata_version` is the assignment change sequence the point was read
-   against.
+   against. Restoring the metadata from these snapshots is untested
+   ([issue #4034](https://github.com/GetFelix/felix/issues/4034)).
 
-A broker still running when the control plane's metadata is restored needs
-no restart, even if it registered after the backup was taken. Its next
-heartbeat answer asks it to register again, and it does without giving up
-its lease. A broker that is draining is not asked while the drain lasts.
+Stop every broker before you restore the control plane's metadata. Older
+metadata can make placement replace a leader that is still serving.
 
 ## Restoring
 
@@ -243,7 +242,10 @@ after the point is gone, and its offsets are not given out again (see the
 offset gap above). Run these in order.
 
 1. **Stop every broker, and restore the control plane's metadata** from the
-   backup taken at or after the point.
+   backup taken at or after the point. Skip the metadata restore if the control
+   plane still has its own. Felix 0.8 has no tested procedure for it: read
+   [Restoring beyond quorum loss](/architecture/metadata-raft/#restoring-beyond-quorum-loss)
+   first, and keep the current volumes.
 
 2. **Put back only the leaders' copies.** On each broker, start from an empty
    `FELIX_DURABLE_STORAGE_DIR`, and copy in the shard directories the
