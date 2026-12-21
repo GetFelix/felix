@@ -712,15 +712,16 @@ A broker refuses to start when:
   control plane recorded its group id on an empty catalog. That control plane
   was created fresh, so nothing says which catalog the data belongs to.
 
-If the control plane lost its volumes, first restore them from snapshots (see
-[Restoring beyond quorum loss](/architecture/metadata-raft/#restoring-beyond-quorum-loss)).
-A snapshot carries the old group id, so the brokers accept it and keep their
-data. A snapshot from before the group recorded its id has none: the group
-picks a new one when it starts, and adopts only brokers that have no group
-record yet. So take a snapshot after the upgrade records the identity. With no
-snapshot, stop the broker,
-wipe its whole data directory, and start it again. It joins as a new, empty broker and takes its
-shards from the others.
+If the control plane lost its volumes, leave the broker's data directory as it
+is and read
+[Restoring beyond quorum loss](/architecture/metadata-raft/#restoring-beyond-quorum-loss).
+Felix 0.8 has no tested way to bring the old group back, and the brokers hold
+the only copy of the streams.
+
+If you recreated the control plane on purpose and do not need the old data,
+stop the broker, move its data directory aside and start it with an empty one.
+It joins as a new, empty broker. When every broker does this, every stream and
+cache is lost.
 
 A broker that is already running when the control plane is recreated refuses
 the new catalog's snapshots and change-feed pages and stops, with the same
