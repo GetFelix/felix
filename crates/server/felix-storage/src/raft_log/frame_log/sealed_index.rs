@@ -9,7 +9,8 @@
 //! [`ReadError::Cold`]. Its caller lets the log's lock go, loads the index
 //! and reads again, so an append never waits for a load. A lookup of one
 //! entry loads nothing: it searches the index file in place, and it may run
-//! on an async thread.
+//! on an async thread. One that finds the file unusable asks the log's
+//! [`Repair`] to load the index, which puts the file right.
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,9 @@ struct Slot {
     key: u64,
     /// The log let go of the segment: nothing may cache or rewrite its index.
     forgotten: AtomicBool,
+    /// A lookup asked for a repair. Once is enough: if that one fails, a page
+    /// read tries again and reports why.
+    repair_asked: AtomicBool,
     /// Held by the one read that loads the index. The others wait for it
     /// and share what it loaded.
     loading: parking_lot::Mutex<Loading>,
@@ -102,6 +106,7 @@ impl Sealed {
             slot: Arc::new(Slot {
                 key: SealedFiles::next_key(),
                 forgotten: AtomicBool::new(false),
+                repair_asked: AtomicBool::new(false),
                 loading: parking_lot::Mutex::new(Loading {
                     index: Weak::new(),
                     last_entry: index.entries().last().copied(),
@@ -137,20 +142,37 @@ impl Sealed {
     }
 
     /// Enough of the index for a lookup at `seek`, loading nothing. An index
-    /// file that is missing or damaged costs a longer walk of the frames.
-    pub(super) fn lookup(&self, dir: &Path, seek: Seek) -> IndexRef<'static> {
+    /// file that is missing or damaged costs a longer walk of the frames, and
+    /// `unusable` is called.
+    pub(super) fn lookup(
+        &self,
+        dir: &Path,
+        seek: Seek,
+        unusable: impl FnOnce(),
+    ) -> IndexRef<'static> {
         if let Some(near) = self.near(seek) {
             return IndexRef::Near(near);
         }
         if let Some(index) = self.slot.cache.get_frames(self.slot.key) {
             return IndexRef::Shared(index);
         }
-        let entry = FrameIndex::search_file(
+        let (found, last) = FrameIndex::search_file(
             &index_path(dir, self.header.first_index),
             &self.header,
             |entry| seek.reaches(entry),
-        );
-        IndexRef::Near(FrameIndex::of_entry(&self.header, entry))
+        )
+        .unwrap_or_default();
+        if last != self.last_entry {
+            unusable();
+        }
+        IndexRef::Near(FrameIndex::of_entry(&self.header, found))
+    }
+
+    /// Have `repair` load this segment's index, the first time it is asked.
+    pub(super) fn ask_for(&self, repair: &Repair, cold: impl FnOnce() -> ColdSegment) {
+        if !self.slot.repair_asked.swap(true, Ordering::Relaxed) {
+            (repair.0)(cold());
+        }
     }
 
     /// The index for a page read at `seek`, or `None` when it has to be
@@ -188,6 +210,16 @@ impl Sealed {
 impl Drop for Sealed {
     fn drop(&mut self) {
         self.forget();
+    }
+}
+
+/// Loads a segment's index somewhere else than the thread that asks, which
+/// holds the log's lock.
+pub(crate) struct Repair(pub(crate) Box<dyn Fn(ColdSegment) + Send + Sync>);
+
+impl std::fmt::Debug for Repair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Repair")
     }
 }
 
@@ -252,7 +284,10 @@ impl ColdSegment {
     ///
     /// It is checked as at open: the file has to be this segment's, end at
     /// the entry the log knows is last, and the frames after that entry have
-    /// to check out. Otherwise the index is rebuilt from the frames.
+    /// to check out. Otherwise the index is rebuilt from the frames. When a
+    /// damaged frame stops that, a file that is right but for the tail check
+    /// is used as it is: each read checks the frames it returns, so only
+    /// those that reach the damage fail.
     pub(crate) fn load(&self, share: bool) -> Result<Loaded> {
         let mut loading = self.slot.loading.lock();
         let (index, rebuilt) = match loading.index.upgrade() {
@@ -262,9 +297,21 @@ impl ColdSegment {
                 if share {
                     self.slot.cache.note_load();
                 }
-                let (index, rebuilt) = match self.checked_file(loading.last_entry)? {
-                    Some(index) => (index, false),
-                    None => (self.rebuild()?, true),
+                let (index, rebuilt) = match self.file_index(loading.last_entry)? {
+                    (Some(index), true) => (index, false),
+                    (unchecked, _) => match (self.rebuild(), unchecked) {
+                        (Ok(index), _) => (index, true),
+                        (Err(err @ StorageError::Corruption(_)), Some(index)) => {
+                            tracing::warn!(
+                                log = self.label,
+                                segment = %self.header.first_index,
+                                %err,
+                                "a sealed segment is damaged; reads fail where they reach it"
+                            );
+                            (index, false)
+                        }
+                        (Err(err), _) => return Err(err),
+                    },
                 };
                 (Arc::new(index), rebuilt)
             }
@@ -300,7 +347,12 @@ impl ColdSegment {
         }
     }
 
-    fn checked_file(&self, last_entry: Option<FrameIndexEntry>) -> Result<Option<FrameIndex>> {
+    /// The index in the file, if that is this segment's and ends where it
+    /// should, and whether the frames after its last entry check out.
+    fn file_index(
+        &self,
+        last_entry: Option<FrameIndexEntry>,
+    ) -> Result<(Option<FrameIndex>, bool)> {
         let first = self.header.first_index;
         let reader = self
             .config
@@ -311,12 +363,12 @@ impl ColdSegment {
         let Some(index) = FrameIndex::load(&index_path(&self.dir, first), &self.header, self.end)
             .filter(|index| index.entries().last() == last_entry.as_ref())
         else {
-            return Ok(None);
+            return Ok((None, false));
         };
-        let tail = reader.check_tail(&index, self.end)?;
-        Ok(tail
-            .is_some_and(|tail| tail.last.index.next() == self.next_index)
-            .then_some(index))
+        let sound = reader
+            .check_tail(&index, self.end)?
+            .is_some_and(|tail| tail.last.index.next() == self.next_index);
+        Ok((Some(index), sound))
     }
 
     fn rebuild(&self) -> Result<FrameIndex> {
