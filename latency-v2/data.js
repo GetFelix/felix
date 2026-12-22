@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797922691082,
+  "lastUpdate": 1797929818779,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112926,6 +112926,72 @@ window.BENCHMARK_DATA = {
             "range": "537.98",
             "unit": "us",
             "extra": "trials: 5\nmedian: 565.00\nmean: 912.60\nstdev: 537.98\ncv: 58.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7760b33bf2b7042268894fa0fc7ef8ca85fdbc6d",
+          "message": "build(deps): bump casbin from 2.20.0 to 3.0.0 (#3996)\n\ncasbin 3.0.0 for the control plane's role checks. Five new tests pin what must be denied: non-members, an empty policy and other tenants among them.\n\nSpec-Unaffected: a dependency version and tests.",
+          "timestamp": "2026-12-22T08:49:32Z",
+          "tree_id": "2d081a83141bbdf9856b30bacb14753cfec2fb33",
+          "url": "https://github.com/GetFelix/felix/commit/7760b33bf2b7042268894fa0fc7ef8ca85fdbc6d"
+        },
+        "date": 1797929787514,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 64.60\nstdev: 0.55\ncv: 0.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 92,
+            "range": "3.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 92.60\nstdev: 3.91\ncv: 4.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 122,
+            "range": "272.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 296.20\nstdev: 272.96\ncv: 92.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 83,
+            "range": "2.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 83.00\nmean: 84.80\nstdev: 2.95\ncv: 3.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 180,
+            "range": "170.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 180.00\nmean: 274.60\nstdev: 170.35\ncv: 62.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 333,
+            "range": "640.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 333.00\nmean: 745.40\nstdev: 640.92\ncv: 85.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
