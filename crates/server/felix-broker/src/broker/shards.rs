@@ -40,8 +40,8 @@ pub trait EngineLogs: Send + Sync + std::fmt::Debug {
         through: u64,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-    /// [`Self::close_through`] for a cache's shards that the engine keeps in
-    /// memory. The broker forgets the cache once this returns.
+    /// [`Self::close_through`] for a cache's shards, on a log or in memory. A
+    /// stream of the same name keeps its own members.
     fn close_cache_through<'a>(
         &'a self,
         tenant_id: &'a str,

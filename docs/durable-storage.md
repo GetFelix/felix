@@ -1646,7 +1646,10 @@ above, applied to the cache store (`caches/`) and the counter store
   (`an_older_incarnation_is_refused`,
   `a_deleted_incarnation_is_not_registered_again`). A higher incarnation
   closes the held one's logs, ends its watches, and keeps its data until a
-  delete covers it.
+  delete covers it. Its Raft group closes in the same step, so an operation
+  that arrives before the new group opens is refused as retryable and never
+  reaches the old one
+  (`a_recreated_durable_cache_keeps_what_it_acknowledged_before_the_next_pass`).
 - **Data goes only on the control plane's word**: a `Deleted` change with
   `deleted_through` (or a payload naming a non-zero incarnation), a snapshot
   tombstone, applied before the snapshot's caches, or an operator's
