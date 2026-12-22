@@ -933,6 +933,18 @@ pub(crate) fn adopt_pending(dir: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether [`adopt_pending`] would empty the log in `dir` or put another in
+/// its place, so what is there now is not what an open serves. Reads only.
+pub(super) fn replaces_log(dir: &Path) -> io::Result<bool> {
+    if crate::fs::try_exists(dir.join(super::base_discard::DISCARD))?
+        || crate::fs::try_exists(dir.join(ADOPTING))?
+    {
+        return Ok(true);
+    }
+    let staged = super::staging::staged(dir)?;
+    Ok(staged.is_some() && holds_nothing(dir)?)
+}
+
 /// `dir`'s log, opened under `lock`, which the start holds throughout.
 fn open_under(
     dir: &Path,

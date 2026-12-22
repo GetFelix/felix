@@ -98,6 +98,18 @@ fn copy_live(from: &Path, to: &Path) {
     }
 }
 
+/// The first file called `name` anywhere under `dir`.
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).expect("dir").find_map(|entry| {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            find(&path, name)
+        } else {
+            (path.file_name()? == name).then_some(path)
+        }
+    })
+}
+
 /// **A cache under steady writes gives a copy that restores**: its snapshots
 /// wait for the copy, the check passes it, and the restore cuts it. Once the
 /// hold ends the cache snapshots and drops its log again.
@@ -137,6 +149,22 @@ async fn a_busy_cache_copied_after_the_point_can_be_restored() {
 
     let broker = cache_broker_of(backup.path(), "sessions", 1).await;
     let storage = broker.durable_storage().cloned();
+
+    // Without its `engine` file the copy would be opened as a record log.
+    let engine = find(backup.path(), "engine").expect("a Raft copy");
+    let mark = std::fs::read(&engine).expect("read");
+    std::fs::remove_file(&engine).expect("remove");
+    check_copies(&manifest, caches, backup.path(), &LogConfig::default()).expect_err("unmarked");
+    let refused =
+        crate::restore::restore(&manifest, caches, backup.path(), &broker, storage.clone())
+            .await
+            .expect_err("unmarked");
+    assert!(
+        refused.to_string().contains("no `engine` file"),
+        "{refused:#}"
+    );
+    std::fs::write(&engine, mark).expect("put back");
+
     let cut = crate::restore::restore(&manifest, caches, backup.path(), &broker, storage)
         .await
         .expect("restore-point");

@@ -85,8 +85,8 @@ the leader's log. See
   anyway once its log has gained 1 GiB, or once the broker's held logs have
   gained 5 GiB together and its own the most. The broker logs that and counts
   it in `felix_broker_raft_backup_holds_ended_total`. Asking again starts the
-  ten minutes over, but a cache that has waited twenty minutes snapshots
-  anyway, and a broker that restarts forgets the wait. Copy the caches within
+  ten minutes over, but a cache that has put a snapshot off for twenty minutes
+  takes it anyway, and a broker that restarts forgets the wait. Copy the caches within
   ten minutes, and check the copy (step 4 below), which finds one that was
   spoiled.
 

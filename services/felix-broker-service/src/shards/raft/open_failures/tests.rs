@@ -11,14 +11,15 @@ async fn wait_after(
     failures.failed(assignment, "damaged".to_string());
     failures.back_off(assignment, tries, took);
     let start = Instant::now();
-    while !failures.due(assignment) {
+    while !failures.due(assignment, true) {
         tokio::time::advance(Duration::from_millis(500)).await;
     }
     start.elapsed()
 }
 
 /// **A copy that keeps failing is tried less and less often**, up to once a
-/// minute, and one whose open is slow waits ten times what it cost.
+/// minute, and one whose open is slow waits ten times what it cost, up to ten
+/// minutes.
 #[tokio::test(start_paused = true)]
 async fn a_copy_that_keeps_failing_waits_longer() {
     let mut failures = OpenFailures::default();
@@ -32,8 +33,11 @@ async fn a_copy_that_keeps_failing_waits_longer() {
         );
     }
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
-    let slow = Duration::from_secs(240);
+    let slow = Duration::from_secs(20);
     assert_eq!(wait_after(&mut failures, &copy, slow).await, slow * 10);
+    let slower = Duration::from_secs(3600);
+    let longest = Duration::from_secs(600);
+    assert_eq!(wait_after(&mut failures, &copy, slower).await, longest);
 
     failures.opened(&copy.key);
     let first = wait_after(&mut failures, &copy, Duration::ZERO).await;
@@ -47,8 +51,22 @@ async fn a_new_incarnation_is_tried_at_once() {
     let copy = assigned(key("orders", 0), 1);
     failures.failed(&copy, "damaged".to_string());
     failures.back_off(&copy, 5, Duration::ZERO);
-    assert!(!failures.due(&copy));
+    assert!(!failures.due(&copy, true));
     let next = assigned(key("orders", 0), 2);
-    assert!(failures.due(&next));
+    assert!(failures.due(&next, true));
     assert_eq!(failures.tries(&next), 0);
+}
+
+/// **A shard that comes back is tried at once**, though while it was away
+/// its copy kept waiting.
+#[tokio::test(start_paused = true)]
+async fn a_shard_that_moved_away_and_back_starts_over() {
+    let mut failures = OpenFailures::default();
+    let copy = assigned(key("orders", 0), 1);
+    failures.failed(&copy, "damaged".to_string());
+    failures.back_off(&copy, 5, Duration::ZERO);
+    assert_eq!(failures.settle(|_| Some(false)), 0);
+    assert!(!failures.due(&copy, false));
+    assert!(failures.due(&copy, true));
+    assert_eq!(failures.tries(&copy), 0);
 }

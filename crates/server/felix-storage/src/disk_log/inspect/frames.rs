@@ -4,13 +4,13 @@
 use std::path::Path;
 
 use super::{Action, ShardReport, Startup};
-use crate::disk_log::{VoteFile, carried_floor, durable_mark, engine_marker};
+use crate::disk_log::{VoteFile, carried_floor, durable_mark, engine_marker, producers};
 use crate::error::{Corruption, CorruptionKind, CorruptionSite};
 use crate::log::Index;
 use crate::log::LogConfig;
-use crate::raft_copy::copy_file;
+use crate::raft_copy::{check_files, copy_file};
 use crate::raft_log::frame_store::{FrameStoreConfig, epochs, saved_committed};
-use crate::raft_log::{frame_log, missing_entries, purged_point, reserved, snapshot};
+use crate::raft_log::{frame_log, missing_entries, purged_point, snapshot};
 use crate::{Result, StorageError};
 
 /// What the Raft copy in `dir` holds and what an open would do with it.
@@ -20,8 +20,10 @@ use crate::{Result, StorageError};
 /// the copy has no log.
 pub(super) fn inspect(dir: &Path, label: &str, config: &LogConfig) -> Result<ShardReport> {
     engine_marker::refuse_record_raft_log(dir)?;
+    engine_marker::claimed_for_raft(dir, label)?;
     let copy = copy_file::load(dir)?;
-    reserved::load_reservation(dir)?;
+    check_files(dir)?;
+    producers::load_forgotten(dir)?;
     carried_floor::load(dir)?;
     VoteFile::open(dir)?;
     saved_committed(dir)?;

@@ -61,6 +61,7 @@ pub(crate) use epoch_file::{EpochAt, EpochFile};
 pub use epoch_file::{EpochBase, EpochLogId};
 pub use fresh_epoch::{FreshEpoch, abandon_start_due, write_fresh_epoch};
 pub use gate::{Behind, ControlPlaneCopy, Evidence, Gate, GatePassed, Unchecked, check};
+pub(crate) use judge::check_files;
 pub use judge::{
     CopyRoot, KeptCopy, OpenedCopy, RotateReason, Rotation, highest_reserved,
     holds_log_without_copy, hybrid_data_under, hybrid_log_under, kept_copies, reached_before,

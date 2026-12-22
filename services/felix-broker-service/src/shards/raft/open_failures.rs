@@ -12,11 +12,14 @@ use crate::shards::ShardKey;
 use crate::shards::watch::ShardAssignment;
 
 /// The longest a copy that failed quickly waits between tries.
-const MAX_WAIT: Duration = Duration::from_secs(60);
+const MAX_QUICK_WAIT: Duration = Duration::from_secs(60);
 
 /// A copy waits this many times what its failed open took, so opens of a
-/// damaged one take at most a tenth of the feed's time.
+/// damaged one take about a tenth of the feed's time, up to [`MAX_WAIT`].
 const TIMES_THE_COST: u32 = 10;
+
+/// The longest any copy waits, so one mended by hand is not left for hours.
+const MAX_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub(super) struct OpenFailures(HashMap<ShardKey, Failure>);
@@ -58,8 +61,9 @@ impl OpenFailures {
     pub(super) fn back_off(&mut self, assignment: &ShardAssignment, tries: u32, took: Duration) {
         if let Some(failure) = self.0.get_mut(&assignment.key) {
             failure.tries = tries.saturating_add(1);
-            let wait = Duration::from_secs(1 << tries.min(6)).min(MAX_WAIT);
-            failure.not_before = Some(Instant::now() + wait.max(took * TIMES_THE_COST));
+            let wait = Duration::from_secs(1 << tries.min(6)).min(MAX_QUICK_WAIT);
+            let cost = took.saturating_mul(TIMES_THE_COST);
+            failure.not_before = Some(Instant::now() + wait.max(cost).min(MAX_WAIT));
         }
     }
 
@@ -75,12 +79,19 @@ impl OpenFailures {
         self.0.remove(key);
     }
 
-    /// Whether `assignment`'s copy may be tried now.
-    pub(super) fn due(&self, assignment: &ShardAssignment) -> bool {
-        self.0.get(&assignment.key).is_none_or(|failure| {
-            failure.tried != part_of(assignment)
-                || failure.not_before.is_none_or(|at| Instant::now() >= at)
-        })
+    /// Whether `assignment`'s copy may be tried now. `placed` says whether
+    /// placement names this broker for it. A shard that moved away and came
+    /// back starts over: it may have been mended in between.
+    pub(super) fn due(&mut self, assignment: &ShardAssignment, placed: bool) -> bool {
+        let Some(failure) = self.0.get_mut(&assignment.key) else {
+            return true;
+        };
+        if placed && !failure.placed {
+            failure.tries = 0;
+            failure.not_before = None;
+        }
+        failure.tried != part_of(assignment)
+            || failure.not_before.is_none_or(|at| Instant::now() >= at)
     }
 
     /// Why `key`'s copy could not be opened, if placement still wants it.
@@ -91,8 +102,9 @@ impl OpenFailures {
 
     /// Settle a pass: `placed` says whether placement names this broker for
     /// a shard, or `None` to forget it. Returns how many copies placement
-    /// wants here and could not get. One it moved away from only keeps its
-    /// wait, as its group may still name it and it is tried again.
+    /// wants here and could not get. One it moved away from keeps its wait
+    /// while it is away, as its group may still name it and every pass would
+    /// try it.
     pub(super) fn settle(&mut self, placed: impl Fn(&ShardKey) -> Option<bool>) -> usize {
         self.0.retain(|key, failure| match placed(key) {
             Some(placed) => {

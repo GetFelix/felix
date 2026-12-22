@@ -135,7 +135,7 @@ pub(crate) fn check_copies(
 fn check_one(cut: &Cut, root: &Path, config: &LogConfig) -> Result<()> {
     let shard = &cut.shard;
     let dir = log_dir(root, cut.kind, shard);
-    if !engine_marker::claimed_for_raft(&dir, &shard.label())? {
+    if !engine_marker::copied_from_raft(&dir, &shard.label())? {
         bail!(
             "{} is not a Raft copy, so it cannot be checked",
             dir.display()
@@ -195,7 +195,7 @@ pub(crate) async fn restore(
         // A Raft member's directory is never opened as a plain log; it is
         // cut where it lies, so a re-form at the point reads it as the base.
         let dir = log_dir(root, cut.kind, shard);
-        if engine_marker::claimed_for_raft(&dir, &shard.label())? {
+        if engine_marker::copied_from_raft(&dir, &shard.label())? {
             let config = storage
                 .as_ref()
                 .context("a Raft copy needs durable storage")?

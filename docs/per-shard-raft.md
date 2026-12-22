@@ -3172,14 +3172,16 @@ entries above it, so its log is cut to the snapshot:
   a copy of the log taken in that time can be cut back to them. The request
   first waits, five seconds at most, for snapshots already being built. The
   listener has no authentication, so the hold has bounds: a member snapshots
-  all the same once it has deferred for twenty minutes, once its log has
+  all the same once it has put a snapshot off for twenty minutes, once its log has
   gained 1 GiB (`backup_hold_shard_bytes`), or once the broker's held logs
   have gained 5 GiB together and its own the most
   (`backup_hold_broker_bytes`). Each is logged and counted in
   `felix_broker_raft_backup_holds_ended_total`. A deferred snapshot is taken
   when the hold lapses even if the cache has gone quiet, which openraft alone
-  would not ask for. The hold is in memory, so a restart drops it, and
-  `restore-point --check` finds a copy that was spoiled.
+  would not ask for. Only that
+  snapshot, or a hold that lapses with none owed, starts the bounds over, so
+  requests on a timer cannot keep a cache from snapshotting. The hold is in
+  memory, so a restart drops it, and `restore-point --check` finds a copy that was spoiled.
 - Encoding a snapshot and parsing one are CPU work. Across all groups on a
   broker, at most half the cores (at least one) do it at once. The rest
   wait, so many groups snapshotting or restarting together do not take

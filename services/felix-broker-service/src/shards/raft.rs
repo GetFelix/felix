@@ -2022,7 +2022,12 @@ impl EngineShards for RaftShards {
                         }
                         continue;
                     }
-                    if !self.restarts.lock().due(key) || !self.failed_opens.lock().due(assignment) {
+                    if !self.restarts.lock().due(key)
+                        || !self
+                            .failed_opens
+                            .lock()
+                            .due(assignment, brokers.contains(self.local.as_str()))
+                    {
                         if keep {
                             short.push(held());
                         }
