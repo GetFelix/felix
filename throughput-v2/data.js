@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797800601770,
+  "lastUpdate": 1797901074158,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88556,6 +88556,58 @@ window.BENCHMARK_DATA = {
             "range": "6576.91",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1237090.22\nmean: 1237681.83\nstdev: 6576.91\ncv: 0.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e1eb710755b5ef55bb79180a80edd7b99f4dd9a",
+          "message": "broker: restore three guarantees Raft shards lost since 0.7.3 (#4022)\n\nThree things v0.7.3 got right and Raft shards in 0.8 did not. Each was reproduced with a test that fails without its fix.\n\n- **#4001:** on a standalone broker, a cache write right after a delete and re-create could be acknowledged and then lost. Registering the new cache now closes the old one's durable members first. A write that arrives before the new group opens gets a retryable refusal.\n- **#4003:** deleting a stream closed an older cache of the same name. The close now matches the kind as well as the name.\n- **#4002:** idempotent batches left the ingress byte budgets before their commit was answered, so slow followers could let memory grow. They now hold their budget until the answer, like plain publishes and like v0.7.3.\n\n**Behaviour to know about:** a producer that pipelines more than 16 MiB on one connection while commits are slow now sees backpressure. The 0.8 previews let it through.\n\n\n\nSpec-Unaffected: catalog deletes, ingress admission and placement re-reads only; no modelled step changes.",
+          "timestamp": "2026-12-22T00:32:36Z",
+          "tree_id": "3d32deab5ff174b0f2fce57e66a1d047aa5127f0",
+          "url": "https://github.com/GetFelix/felix/commit/5e1eb710755b5ef55bb79180a80edd7b99f4dd9a"
+        },
+        "date": 1797901073139,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 357497.2,
+            "range": "14669.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357497.20\nmean: 363307.98\nstdev: 14669.83\ncv: 4.04%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 357497.2,
+            "range": "14669.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357497.20\nmean: 363307.98\nstdev: 14669.83\ncv: 4.04%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84186.2,
+            "range": "446.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84186.20\nmean: 84080.53\nstdev: 446.25\ncv: 0.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 841862.04,
+            "range": "4462.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 841862.04\nmean: 840805.28\nstdev: 4462.54\ncv: 0.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
