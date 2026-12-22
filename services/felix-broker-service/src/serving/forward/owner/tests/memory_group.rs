@@ -58,12 +58,12 @@ struct Served {
 }
 
 async fn served() -> Served {
-    served_at(0, 0).await
+    served_at(0, 0, 0).await
 }
 
-/// [`served`], with the stream and its group at incarnation `group` while
-/// the owner's routes still name `routed`.
-async fn served_at(routed: u64, group: u64) -> Served {
+/// [`served`], with the stream registered at incarnation `registered`, its
+/// group at `group`, and the owner's routes at `routed`.
+async fn served_at(registered: u64, group: u64, routed: u64) -> Served {
     let root = tempfile::tempdir().expect("tempdir");
     let config = felix_storage::log::LogConfig {
         fsync_mode: felix_storage::log::FsyncMode::None,
@@ -138,6 +138,26 @@ async fn served_at(routed: u64, group: u64) -> Served {
     shards
         .serve_memory(&[(key.clone(), assignment)].into_iter().collect())
         .await;
+    if registered != group {
+        // A group opens only for the registered stream, so the catalog moves
+        // on once it is serving.
+        broker
+            .register_stream(
+                TENANT,
+                NAMESPACE,
+                STREAM,
+                StreamMetadata {
+                    durable: false,
+                    shards: 1,
+                    incarnation: registered,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("created again");
+        let engine = shards.memory();
+        assert_eq!(engine.incarnation(&key), Some(group), "the group is gone");
+    }
     Served {
         broker,
         runtime,
@@ -335,7 +355,7 @@ async fn a_forward_to_a_released_in_memory_shard_is_refused_unwritten() {
 /// its groups and the generations are equal.
 #[tokio::test]
 async fn a_forward_for_another_incarnation_does_not_reach_a_memory_group() {
-    let served = served_at(5, 6).await;
+    let served = served_at(6, 6, 5).await;
     let mut subscription = served
         .broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)
@@ -348,6 +368,39 @@ async fn a_forward_for_another_incarnation_does_not_reach_a_memory_group() {
             assert_eq!(err.code, ErrorCode::StaleRoute, "{}", err.detail);
         }
         other => panic!("written to the new stream: {other:?}"),
+    }
+    let delivered = tokio::time::timeout(Duration::from_millis(200), subscription.recv()).await;
+    assert!(delivered.is_err(), "delivered: {delivered:?}");
+}
+
+/// **A forward for a deleted in-memory stream does not reach the subscribers
+/// of the one created again** when only the catalog has caught up: the
+/// owner's routes and its memory group still belong to the deleted one.
+#[tokio::test]
+async fn a_forward_does_not_reach_subscribers_of_a_later_registration() {
+    let served = served_at(6, 5, 5).await;
+    let mut subscription = served
+        .broker
+        .subscribe(TENANT, NAMESPACE, STREAM, 0)
+        .await
+        .expect("subscribe");
+    for producer in [
+        None,
+        Some(ForwardProducer {
+            producer_id: 41,
+            sequence: 0,
+            per_record: false,
+        }),
+    ] {
+        let mut stale = forwarded();
+        stale.shard.incarnation = Some(5);
+        stale.producer = producer;
+        match served.handler.apply(stale).await {
+            InternalMessage::ForwardPublishError(err) => {
+                assert_eq!(err.code, ErrorCode::StaleRoute, "{}", err.detail);
+            }
+            other => panic!("delivered to the new stream: {other:?}"),
+        }
     }
     let delivered = tokio::time::timeout(Duration::from_millis(200), subscription.recv()).await;
     assert!(delivered.is_err(), "delivered: {delivered:?}");

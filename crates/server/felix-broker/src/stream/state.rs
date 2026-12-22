@@ -32,6 +32,9 @@ use crate::handoff::{Ending, FeedEnd, ShardHandoff, ShardMoved};
 #[derive(Debug)]
 pub(crate) struct StreamState {
     pub(crate) handle_id: u64,
+    /// The incarnation of the stream this shard belongs to. Fixed: a stream
+    /// created again gets states of its own.
+    pub(crate) incarnation: u64,
     pub(crate) active: AtomicBool,
     // Snapshot used by publish hot path: lock-free read, no per-publish allocation.
     pub(crate) subscribers_snapshot: ArcSwap<Vec<SubscriberEntry>>,
@@ -177,6 +180,12 @@ impl CommitScan {
 }
 
 impl StreamState {
+    /// The state of the stream at `incarnation`.
+    pub(crate) fn of_incarnation(mut self, incarnation: u64) -> Self {
+        self.incarnation = incarnation;
+        self
+    }
+
     /// A stream over its engine's log. Readers at every level stop at what
     /// the engine says is committed.
     pub(crate) fn on_engine_log(mut self) -> Self {
@@ -204,6 +213,7 @@ impl StreamState {
     ) -> Self {
         Self {
             handle_id,
+            incarnation: 0,
             consistency: AtomicU8::new(consistency.as_u8()),
             active: AtomicBool::new(true),
             subscribers_snapshot: ArcSwap::from_pointee(Vec::new()),

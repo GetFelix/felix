@@ -854,6 +854,16 @@ async fn a_forwarded_conditional_put_answers_with_its_outcome() {
 #[tokio::test]
 async fn a_forward_for_another_incarnation_is_refused_and_writes_nothing() {
     let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
+    let created_again = StreamMetadata {
+        durable: true,
+        shards: 1,
+        incarnation: 5,
+        ..Default::default()
+    };
+    broker
+        .register_stream(TENANT, NAMESPACE, STREAM, created_again)
+        .await
+        .expect("stream");
     let credentials = Credentials::new();
     let handler = handler_routed(
         Arc::clone(&broker),
