@@ -2,7 +2,7 @@
 //!
 //! Run with `cargo test -p felix-cluster --test backup restore::`.
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use felix_cluster::{Cluster, ClusterConfig, StreamSpec, broker_binary};
 use felix_storage::disk_log::layout::shard_dir;
@@ -153,27 +153,212 @@ fn shard_key(cluster: &Cluster, shard: u32) -> ShardKey {
     }
 }
 
-/// Copy a shard directory a broker is writing to, the way the runbook says:
-/// the small files first, then the segments oldest first, so no file claims
-/// more than the segments copied after it hold.
-fn copy_live_shard(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("create the copy");
-    let mut names: Vec<String> = std::fs::read_dir(from)
-        .expect("list the shard")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .into_string()
-                .expect("name")
-        })
-        .collect();
-    let is_segment = |name: &str| name.ends_with(".frames") || name.ends_with(".fidx");
-    names.sort_by_key(|name| (is_segment(name), name.clone()));
-    for name in names {
-        // A temporary a rename is about to replace can vanish mid-listing.
-        let _ = std::fs::copy(from.join(&name), to.join(&name));
+/// The runbook, whose copy function these tests run.
+const RUNBOOK: &str =
+    include_str!("../../../../../docs-site/src/content/docs/deployment/backup-and-restore.md");
+
+/// Run the runbook's `copy_shard` on a shard directory; whether it succeeded.
+fn documented_copy(from: &Path, to: &Path) -> bool {
+    documented_copy_in("sh", "", from, to)
+}
+
+/// [`documented_copy`] in `shell`, a command and its options, with `prelude` run first to stand in for a
+/// broker or a failing disk.
+fn documented_copy_in(shell: &str, prelude: &str, from: &Path, to: &Path) -> bool {
+    let start = RUNBOOK.find("copy_shard() (").expect("the copy function");
+    let end = start + RUNBOOK[start..].find("\n   )\n").expect("its end") + "\n   )\n".len();
+    let function = &RUNBOOK[start..end];
+    assert!(
+        !function.contains('#'),
+        "an interactive zsh does not read comments, so a pasted one breaks the function"
+    );
+    let script = format!("{prelude}\n{function}\ncopy_shard \"$1\" \"$2\"\n");
+    shell_command(shell)
+        .args(["-c", &script, "copy_shard"])
+        .args([from, to])
+        .status()
+        .expect("run the documented copy")
+        .success()
+}
+
+fn shell_command(shell: &str) -> std::process::Command {
+    let mut words = shell.split(' ');
+    let mut command = std::process::Command::new(words.next().expect("a shell"));
+    command.args(words);
+    command
+}
+
+/// The shells the runbook names, each as it starts and with the options a
+/// backup script sets. `zsh` may not be installed, and some `sh` have no
+/// `pipefail`.
+fn shells() -> Vec<&'static str> {
+    let runs = |shell: &&str| {
+        shell_command(shell)
+            .args(["-c", "true"])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let optional = ["sh -euo pipefail", "zsh", "zsh -euo pipefail"];
+    let mut shells = vec!["sh", "bash", "bash -euo pipefail"];
+    shells.extend(optional.into_iter().filter(runs));
+    shells
+}
+
+/// The files of a shard with one segment that never purged or snapshotted.
+const YOUNG: [&str; 5] = [
+    "00000000000000000001.frames",
+    "ballot",
+    "engine",
+    "frames.mark",
+    "raft-copy",
+];
+
+/// A shard directory holding `names`, and where its copy goes.
+struct Shard {
+    _dir: tempfile::TempDir,
+    live: PathBuf,
+    copy: PathBuf,
+}
+
+impl Shard {
+    fn of(names: &[&str]) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).expect("live dir");
+        for name in names {
+            std::fs::write(live.join(name), name).expect("write");
+        }
+        Self {
+            copy: dir.path().join("backup/live"),
+            live,
+            _dir: dir,
+        }
     }
+
+    fn copy_in(&self, shell: &str, prelude: &str) -> bool {
+        documented_copy_in(shell, prelude, &self.live, &self.copy)
+    }
+
+    fn copied(&self) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(&self.copy)
+            .expect("list the copy")
+            .map(|entry| entry.expect("entry").file_name())
+            .map(|name| name.into_string().expect("name"))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// Copy a shard directory a broker is writing to, the way the runbook says.
+/// It asks for another try when a file went away under the copy.
+fn copy_live_shard(from: &Path, to: &Path) {
+    assert!(
+        (0..5).any(|_| documented_copy(from, to)),
+        "the documented copy of {} never succeeded",
+        from.display()
+    );
+}
+
+/// **The documented copy takes a whole Raft shard directory** in every shell
+/// it names, the smallest a leader can have included.
+#[test]
+fn the_documented_copy_takes_a_whole_raft_shard_directory() {
+    let mut grown = YOUNG.to_vec();
+    grown.extend([
+        "00000000000000000900.frames",
+        "pending-00000000000000000003.frames",
+        "raft-purged",
+        "raft-snapshot",
+    ]);
+    grown.sort_unstable();
+    for shell in shells() {
+        for names in [&YOUNG[..], &grown] {
+            let shard = Shard::of(names);
+            std::fs::write(shard.live.join("00000000000000000001.fidx"), "x").expect("index");
+            // The second run replaces the first copy.
+            for _ in 0..2 {
+                assert!(shard.copy_in(shell, ""), "{shell}");
+                assert_eq!(shard.copied(), names, "{shell}");
+            }
+        }
+    }
+}
+
+/// **The documented copy fails when a file every copy needs is missing**
+/// rather than leave a backup that cannot be restored.
+#[test]
+fn the_documented_copy_refuses_a_directory_without_a_needed_file() {
+    for shell in shells() {
+        for missing in YOUNG {
+            let shard = Shard::of(&YOUNG);
+            std::fs::remove_file(shard.live.join(missing)).expect("remove");
+            assert!(!shard.copy_in(shell, ""), "{shell}: no {missing}");
+            assert!(!shard.copy.exists(), "{shell}: a refused copy was kept");
+        }
+    }
+}
+
+/// **A `cp` that fails on a file that is still there fails the copy.** Only a
+/// file the broker renamed away is skipped.
+#[test]
+fn the_documented_copy_fails_on_a_copy_error_but_skips_a_vanished_file() {
+    let mut names = YOUNG.to_vec();
+    names.extend(["raft-snapshot", "00000000000000000900.frames"]);
+    let gone = "raft-reserved.tmp";
+    names.push(gone);
+    for shell in shells() {
+        for broken in ["raft-snapshot", "00000000000000000001.frames"] {
+            let shard = Shard::of(&names);
+            let disk =
+                format!("cp() {{ case $2 in */{broken}) return 1 ;; esac; command cp \"$@\"; }}");
+            assert!(!shard.copy_in(shell, &disk), "{shell}: {broken}");
+            assert!(
+                !shard.copy.exists(),
+                "{shell}: {broken}: a failed copy was kept"
+            );
+        }
+        let shard = Shard::of(&names);
+        let broker =
+            format!("cp() {{ case $2 in */{gone}) rm \"$2\" ;; esac; command cp \"$@\"; }}");
+        assert!(shard.copy_in(shell, &broker), "{shell}: {gone}");
+        assert!(!shard.copied().contains(&gone.to_string()), "{shell}");
+        // Cut short by a full disk just as the broker removed it.
+        let shard = Shard::of(&names);
+        let both = format!(
+            "cp() {{ command cp \"$@\"; case $2 in */{gone}) rm \"$2\"; return 1 ;; esac; }}"
+        );
+        assert!(!shard.copy_in(shell, &both), "{shell}: a partial {gone}");
+    }
+}
+
+/// **The documented copy fails when the broker drops the log's head under
+/// it.** `raft-purged` was copied first, so it would not match the segments
+/// that followed.
+#[test]
+fn the_documented_copy_fails_when_the_log_changes_under_it() {
+    for shell in shells() {
+        copy_while_changing(shell, "raft-purged");
+    }
+}
+
+/// Copy a shard whose `changed` is rewritten as a segment is copied, then
+/// again with nothing changing.
+fn copy_while_changing(shell: &str, changed: &str) {
+    let mut names = YOUNG.to_vec();
+    names.push(changed);
+    let shard = Shard::of(&names);
+    let broker = format!(
+        "cp() {{ command cp \"$@\"; case $2 in *.frames) echo new > '{}' ;; esac; }}",
+        shard.live.join(changed).display()
+    );
+    assert!(!shard.copy_in(shell, &broker), "{shell}: {changed}");
+    assert!(
+        !shard.copy.exists(),
+        "{shell}: {changed}: a failed copy was kept"
+    );
+    assert!(shard.copy_in(shell, ""), "{shell}: {changed}: the next try");
 }
 
 /// Open a copied shard directory as `felix-broker restore-point` does: a

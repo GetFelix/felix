@@ -18,9 +18,11 @@ pub const APPLIED_TOTAL: &str = "felix_broker_shard_changes_applied_total";
 pub const STALE_TOTAL: &str = "felix_broker_shard_changes_stale_total";
 /// Forced resyncs, by `reason`: `gap_in_history` or `sequence_reset`.
 pub const RESYNCS_TOTAL: &str = "felix_broker_shard_watch_resyncs_total";
-/// Snapshots taken to read again a Raft target the control plane withheld
-/// from a shard with none held. Rising for long means a registered broker
-/// has not acknowledged the placement incarnation.
+/// Snapshots taken to read again what the control plane sends no change for:
+/// a Raft target withheld from a shard with none held, or the voters of a
+/// move to a leader outside the set. Rising for long means a registered
+/// broker has not acknowledged the placement incarnation, or a move is not
+/// finishing.
 pub const WITHHELD_REREADS_TOTAL: &str = "felix_broker_shard_watch_withheld_rereads_total";
 /// Polls that failed outright.
 pub const FAILURES_TOTAL: &str = "felix_broker_shard_watch_failures_total";
@@ -53,7 +55,7 @@ pub fn record_stale_change() {
     metrics::counter!(STALE_TOTAL).increment(1);
 }
 
-pub fn record_withheld_reread() {
+pub fn record_reread() {
     metrics::counter!(WITHHELD_REREADS_TOTAL).increment(1);
 }
 

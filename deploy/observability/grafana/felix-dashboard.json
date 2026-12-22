@@ -283,13 +283,13 @@
     },
     {
       "type": "timeseries",
-      "title": "p99 append and flush",
+      "title": "p99 flush",
       "id": 7,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "If flush dominates append, the fsync policy is the cost.",
+      "description": "Time inside one device flush, on the slowest broker. Under fsync on_commit every publish waits for one.",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -327,17 +327,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (instance) (felix_storage_append_duration_seconds{quantile=\"0.99\",instance=~\"$instance\"})",
-          "legendFormat": "append {{instance}}"
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
           "expr": "max by (instance) (felix_storage_sync_duration_seconds{quantile=\"0.99\",instance=~\"$instance\"})",
-          "legendFormat": "flush {{instance}}"
+          "legendFormat": "{{instance}}"
         }
       ]
     },
@@ -1011,7 +1002,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Under-replicated shards",
+      "title": "Shards short of copies",
       "id": 23,
       "datasource": {
         "type": "prometheus",
@@ -1084,6 +1075,15 @@
           },
           "expr": "felix_shards_unplaceable",
           "legendFormat": "unplaceable shards"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "felix_shards_without_majority",
+          "legendFormat": "shards without a majority"
         }
       ]
     },
@@ -1311,7 +1311,7 @@
     },
     {
       "type": "row",
-      "title": "Storage and retention",
+      "title": "Retention",
       "id": 29,
       "collapsed": false,
       "gridPos": {
@@ -1324,13 +1324,13 @@
     },
     {
       "type": "timeseries",
-      "title": "Append throughput",
-      "id": 30,
+      "title": "Retention that could not trim",
+      "id": 31,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "",
+      "description": "Passes in the last 30 minutes on a shard leader that could not hide what retention drops. The broker log names the shard and the reason. Should stay at zero.",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1339,7 +1339,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps",
+          "unit": "short",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
@@ -1368,128 +1368,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(felix_storage_append_bytes_total{instance=~\"$instance\"}[1m]))",
+          "expr": "sum by (instance) (increase(felix_broker_raft_retention_trims_refused_total{instance=~\"$instance\"}[30m]))",
           "legendFormat": "{{instance}}"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Retention",
-      "id": 31,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "Bytes per second reclaimed by retention, and failed passes.",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 70
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "stacking": {
-              "mode": "none"
-            },
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (instance) (rate(felix_storage_retention_bytes_reclaimed_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "reclaimed {{instance}}"
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (instance) (increase(felix_storage_retention_failures_total{instance=~\"$instance\"}[30m]))",
-          "legendFormat": "failed passes (30m) {{instance}}"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Offload",
-      "id": 32,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "Bytes retention keeps because no archived copy exists yet, and logs whose last offload pass failed.",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 70
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "stacking": {
-              "mode": "none"
-            },
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (instance) (felix_storage_offload_held_bytes{instance=~\"$instance\"})",
-          "legendFormat": "held bytes {{instance}}"
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (instance) (felix_storage_offload_failing_logs{instance=~\"$instance\"})",
-          "legendFormat": "failing logs {{instance}}"
         }
       ]
     },

@@ -208,7 +208,10 @@ impl Broker {
             // subset of them and opening all of them would create a log per
             // shard on every broker in the cluster.
             let topic = TopicKey::new(&key.tenant_id, &key.namespace, &key.stream, 0);
-            if let Some(state) = self.topics.read().await.get(&topic).cloned() {
+            // Its own statement: in the `if let` the guard would live through
+            // the body, which waits for `streams`, against the lock order.
+            let live = self.topics.read().await.get(&topic).cloned();
+            if let Some(state) = live {
                 let mut streams = self.streams.write().await;
                 if let Some(existing) = streams.get(&key)
                     && existing.durable != metadata.durable
@@ -246,7 +249,7 @@ impl Broker {
                 .open_durable_log(&key.tenant_id, &key.namespace, &key.stream, 0, &metadata)
                 .await?;
             let handle_id = self.next_stream_handle.fetch_add(1, Ordering::Relaxed);
-            let state = Arc::new(StreamState::new(
+            let state = StreamState::new(
                 handle_id,
                 self.topic_capacity,
                 self.subscriber_queue_policy,
@@ -254,7 +257,8 @@ impl Broker {
                 &self.ring_bytes,
                 durable,
                 metadata.consistency,
-            ));
+            );
+            let state = Arc::new(state.of_incarnation(metadata.incarnation));
             self.bind_reads(&state, &topic);
             self.hydrate_durable_stream(&state).await?;
 

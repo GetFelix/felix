@@ -1136,7 +1136,8 @@ of its log: one past the last record a reader may see. It is what the leader
 has acknowledged, so a restore cut there keeps every acknowledged write.
 `generation` is the leader's term, and `end_term` is the term of the entry
 below `records`. A shard whose leader has no committed answer yet is left out,
-so ask again shortly. A broker with no cluster leads nothing and answers with empty
+so ask again shortly. An in-memory stream's shard has no log and is never
+listed. A broker with no cluster leads nothing and answers with empty
 lists.
 
 On a Raft broker the answer also has `raft_members`: every Raft member open

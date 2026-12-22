@@ -168,7 +168,7 @@ How a broker joins the cluster, holds its lease and follows shard assignments.
 | `felix_broker_shard_watch_snapshots_total` | counter | - | Assignment snapshots taken. Rises at start and on every forced resync. |
 | `felix_broker_shard_watch_resyncs_total` | counter | `reason` | Forced resyncs: `gap_in_history` or `sequence_reset`. |
 | `felix_broker_shard_watch_failures_total` | counter | - | Watch polls that failed outright. |
-| `felix_broker_shard_watch_withheld_rereads_total` | counter | - | Snapshots a Raft broker took to read again a target the control plane withheld from a shard it holds none for. Rising for long means a registered broker has not acknowledged the placement incarnation. |
+| `felix_broker_shard_watch_withheld_rereads_total` | counter | - | Snapshots a Raft broker took to read again a target the control plane withheld from a shard it holds none for, or the voters of a move to a leader outside the shard's set. Rising for long means a registered broker has not acknowledged the placement incarnation, or a move is not finishing. |
 | `felix_broker_shard_changes_applied_total` | counter | - | Assignment changes applied. |
 | `felix_broker_shard_changes_stale_total` | counter | - | Changes ignored for carrying a generation at or below the one held. Routine in small numbers; it is what makes duplicate delivery harmless. |
 
@@ -228,7 +228,17 @@ The per-shard Raft groups: elections, membership, snapshots and how a leader rep
 
 ## Storage
 
-The durable log. Every series is process-wide, not per stream. Compare `felix_storage_append_duration_seconds` with `felix_storage_sync_duration_seconds` to see whether the fsync policy is the cost, and read `felix_storage_sync_batch_appends` for group-commit fan-in. See [Durable storage](/architecture/durable-storage/).
+The durable log. Every series is process-wide, not per stream. Read `felix_storage_sync_duration_seconds` for the cost of the fsync policy and `felix_storage_sync_batch_appends` for group-commit fan-in. See [Durable storage](/architecture/durable-storage/).
+
+A broker keeps every shard's log as Raft frames, and most of these series come
+from the older record log, which only the storage library opens. On a broker's
+`/metrics` you will not see `felix_storage_append_*`, `felix_storage_read_*`,
+`felix_storage_recovery_*`, `felix_storage_replica_state_*`,
+`felix_storage_retention_*`, `felix_storage_offload_*`,
+`felix_storage_segment_roll_*`, `felix_storage_segment_count`,
+`felix_storage_unsynced_bytes`, `felix_storage_open_sealed_segments` or
+`felix_storage_producer_state_rebuilt_total`. For a shard's retention use
+`felix_broker_raft_retention_trims_refused_total`.
 
 | Metric | Type | Labels | Measures |
 | --- | --- | --- | --- |
@@ -326,6 +336,7 @@ Shard placement and moves, run by the instance holding the placement lease.
 | `felix_shard_assignment_changes_total` | counter | `op` | Shard assignment changes published to the changefeed, by `op`. |
 | `felix_shards_placed_total` | counter | - | Shards assigned a leader. |
 | `felix_shards_unplaceable` | gauge | - | Shards with no eligible leader right now. Non-zero means capacity or liveness needs attention. |
+| `felix_shards_without_majority` | gauge | - | Durable shards whose group has no majority of its voters on serving brokers, so they take no writes. Placement keeps such a shard where it is, so `felix_shards_unplaceable` does not count it. Set by the instance that runs placement; the control-plane log names the shards. |
 | `felix_shards_under_replicated` | gauge | - | Shards with fewer copies on serving brokers than their replication factor. |
 | `felix_shards_zone_unspread` | gauge | - | Shards whose copies share a zone although live brokers in other zones could hold them. |
 | `felix_shard_replicas_missing` | gauge | - | Copies that under-replicated shards are missing between them. |

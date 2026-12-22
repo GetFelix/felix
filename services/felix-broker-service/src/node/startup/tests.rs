@@ -51,7 +51,6 @@ async fn wiring_registers_no_stream_a_directory_holds() {
     let durable = DurableStorageConfig {
         root: root.path().to_path_buf(),
         log: Default::default(),
-        offload_dir: None,
     };
     let config = BrokerConfig::default();
     let lock = storage::lock_root(root.path()).expect("lock");
@@ -154,7 +153,6 @@ fn storage_opens_only_under_the_lock_on_its_root() {
     let durable = DurableStorageConfig {
         root: root.path().to_path_buf(),
         log: Default::default(),
-        offload_dir: None,
     };
     let lock = storage::lock_root(other.path()).expect("lock");
     let Err(err) = open_storage(&BrokerConfig::default(), Some((durable, &lock)), None) else {

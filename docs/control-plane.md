@@ -1392,8 +1392,10 @@ Two deliberate omissions:
 
 - **`NodeCapacity::weight` is ignored.** Weighted rendezvous needs a logarithm,
   and floating point that must agree bit-for-bit across every instance is a bad
-  foundation for a decision that has to be identical everywhere. `max_shards` is
-  honoured, as a hard cap.
+  foundation for a decision that has to be identical everywhere. `max_shards`
+  caps first placement, balance and operator moves. A copy that replaces one
+  or fills a short set ignores it (`newcomer_beside`), since a missing copy
+  is worse than a full broker.
 - **No label affinity.** Region is the only hard placement constraint, and
   zone the only preference; see below.
 
@@ -2454,6 +2456,7 @@ Control plane:
 | `felix_shard_assignment_changes_total{op}` | shard ownership changes: `assigned`, `updated`, `unassigned` |
 | `felix_shards_placed_total` | shards given a leader by reconciliation |
 | `felix_shards_unplaceable` | shards with no eligible leader right now; non-zero needs attention |
+| `felix_shards_without_majority` | durable shards with no majority of their voters on serving brokers, so they take no writes; placement keeps them where they are, so `felix_shards_unplaceable` does not count them |
 | `felix_shards_zone_unspread` | shards whose copies share a zone although brokers in other zones could hold them; non-zero means a zone is out of room or a spreading move is waiting for a slot |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor |
 | `felix_shard_replicas_missing` | the copies under-replicated shards are missing between them |
@@ -2485,7 +2488,7 @@ Broker side:
 | `felix_broker_shard_changes_stale_total` | changes dropped for a stale generation or incarnation; small numbers are routine, and are what makes duplicate delivery harmless |
 | `felix_broker_shard_watch_resyncs_total{reason}` | forced resnapshots: `gap_in_history` or `sequence_reset` |
 | `felix_broker_shard_watch_failures_total` | polls that failed outright |
-| `felix_broker_shard_watch_withheld_rereads_total` | snapshots taken to read again a Raft target withheld from a shard with none held |
+| `felix_broker_shard_watch_withheld_rereads_total` | snapshots taken to read again a Raft target withheld from a shard with none held, or the voters of a move to a leader outside the set |
 
 Broker:
 

@@ -115,6 +115,13 @@ impl EngineMemory {
         self.served.lock().contains_key(key)
     }
 
+    /// The incarnation of the stream or cache `key` is served for here. A
+    /// close forgets it before it closes the group, so once a write has its
+    /// turn in a group this never names an older one.
+    pub(crate) fn incarnation(&self, key: &ShardKey) -> Option<u64> {
+        Some(self.served.lock().get(key)?.incarnation)
+    }
+
     /// Whether a new reader of `key` is served here, at which generation,
     /// or why not. `None` for a shard the engine does not serve in memory.
     pub(super) fn reads(&self, key: &ShardKey) -> Option<Result<u64, MemoryRefusal>> {

@@ -265,6 +265,38 @@ impl ShardAssignment {
         }
     }
 
+    /// The voters the control plane last took from the group's leader, when
+    /// they are for the incarnation and epoch the shard is at.
+    pub(crate) fn reported_voters(&self) -> Option<&RaftVoters> {
+        self.raft_voters.as_ref().filter(|voters| {
+            voters.incarnation == self.incarnation && voters.epoch == self.group_epoch()
+        })
+    }
+
+    /// Whether the newest view withheld the Raft target while none is held
+    /// here, so the group cannot form yet. The control plane decides
+    /// withholding at read time and writes no change when it stops, so only a
+    /// fresh read shows the target.
+    fn withheld_untargeted(&self) -> bool {
+        self.targets_withheld
+            && self.target.is_none()
+            // Both kinds form a group only on the stored target.
+            && matches!(
+                self.key.kind,
+                crate::shards::ShardKind::Stream | crate::shards::ShardKind::Cache
+            )
+    }
+
+    /// Whether the voters held here leave out the leader placement names: a
+    /// move is bringing it in, or has. The control plane stores the voters a
+    /// leader reports without writing a change, so only a fresh read shows
+    /// that the move finished. Until one does, requests here go to a voter of
+    /// the old set (#3992).
+    fn leader_not_reported_voting(&self) -> bool {
+        self.reported_voters()
+            .is_some_and(|voters| !voters.members.contains_key(&self.leader))
+    }
+
     /// The bases of every re-form up to [`Self::group_epoch`], when the
     /// record is past epoch 0 and holds one per epoch at this incarnation.
     pub fn epoch_bases(&self) -> Option<Vec<felix_storage::raft_copy::EpochBase>> {
@@ -673,20 +705,13 @@ impl ShardOwnership {
         self.assignments.is_empty()
     }
 
-    /// Whether the newest view of some stream or cache shard withheld its
-    /// Raft target while this broker holds none for it, so its group cannot form
-    /// yet. The control plane decides withholding at read time and writes no
-    /// change when it stops, so only a fresh read shows the target.
-    pub(crate) fn withholds_untargeted_groups(&self) -> bool {
-        self.assignments.values().any(|assignment| {
-            assignment.targets_withheld
-                && assignment.target.is_none()
-                // Both kinds form a group only on the stored target.
-                && matches!(
-                    assignment.key.kind,
-                    crate::shards::ShardKind::Stream | crate::shards::ShardKind::Cache
-                )
-        })
+    /// The shards a snapshot can show something about that the change feed
+    /// will not send.
+    fn awaiting_reread(&self) -> impl Iterator<Item = &ShardKey> {
+        self.assignments
+            .iter()
+            .filter(|(_, held)| held.withheld_untargeted() || held.leader_not_reported_voting())
+            .map(|(key, _)| key)
     }
 }
 
@@ -872,10 +897,11 @@ pub fn check_continuity(since: u64, first_seq: Option<u64>, next_seq: u64) -> Op
 /// moved something, so the routing feed acts on it now rather than at its
 /// next tick.
 ///
-/// With `reread_withheld`, set on a broker that runs Raft shards, a view that
-/// withheld the target of a stream shard this broker holds none for is read
-/// again by a snapshot, an `interval` later and then backing off to
-/// [`MAX_REREAD`], until no such shard is withheld. Polls go on between them.
+/// With `reread_unsent`, set on a broker that runs Raft shards, a view that
+/// waits on something the control plane stores without a change is read again
+/// by a snapshot, an `interval` later and then backing off per shard to
+/// [`MAX_REREAD`], until nothing waits: a withheld target this broker holds none for, or the
+/// voters of a move to a leader outside the set. Polls go on between them.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     link: impl ControlPlaneLink,
@@ -887,7 +913,7 @@ pub async fn run(
     changed: Arc<Notify>,
     interval: Duration,
     lease: Option<Arc<crate::cluster::lease::LeaseState>>,
-    reread_withheld: bool,
+    reread_unsent: bool,
     shutdown: CancellationToken,
 ) {
     if let Some(lease) = &lease {
@@ -927,11 +953,9 @@ pub async fn run(
         } else {
             reread.cap(LONG_POLL_WAIT)
         };
-        let rereading = checkpoint.is_some() && reread.due();
-        if rereading {
-            mm::record_withheld_reread();
-            reread.taken();
-        }
+        // A renewal or a new term is not made to wait for a whole snapshot. The
+        // re-read stays due and goes out next.
+        let rereading = checkpoint.is_some() && !urgent && reread.due();
 
         // Read per poll, not once: a refreshed token has to reach this loop
         // without it knowing refresh exists.
@@ -961,6 +985,12 @@ pub async fn run(
                 }
             } => result,
         };
+        // Whatever it answered: after a failure the next one is due on the
+        // same schedule, and polls go on until then.
+        if rereading {
+            mm::record_reread();
+            reread.taken();
+        }
 
         delay = match result {
             Ok(Progress::At {
@@ -985,9 +1015,9 @@ pub async fn run(
                 if moved || urgent {
                     changed.notify_one();
                 }
-                reread.observe(
-                    reread_withheld && ownership.read().await.withholds_untargeted_groups(),
-                );
+                if reread_unsent {
+                    reread.observe(ownership.read().await.awaiting_reread());
+                }
                 reread.cap(next_delay(interval, moved || advanced, started.elapsed()))
             }
             Ok(Progress::Behind) => {
@@ -1034,55 +1064,95 @@ pub async fn run(
     }
 }
 
-/// The longest a withheld target waits between re-reads. Kept well under a
-/// minute: a group cannot form until its target is seen.
+/// The longest a view waits between re-reads. Kept well under a minute: a
+/// group cannot form until its target is seen.
 const MAX_REREAD: Duration = Duration::from_secs(30);
 
-/// When to read withheld targets again. Each snapshot reads every
-/// assignment and wakes the routing feed, and a broker that stays down
-/// keeps targets withheld for as long as it is registered, so the reads
-/// back off from the sync interval, and start over once nothing is withheld.
+/// When to take the next snapshot for [`ShardOwnership::awaiting_reread`].
+/// Each one reads every assignment and wakes the routing feed, and a wait can
+/// be long: a broker that stays down keeps targets withheld for as long as it
+/// is registered, and a move has no time limit. So the reads back off from the
+/// sync interval, and stop once nothing waits.
+///
+/// The backoff is kept per shard, so a shard stuck for hours does not slow
+/// the reads for a move that starts now. One snapshot serves every shard that
+/// waits and counts against each.
 struct Reread {
     first: Duration,
+    shards: HashMap<ShardKey, Backoff>,
+}
+
+struct Backoff {
     next: Duration,
+    /// When this shard's next re-read is due; `None` while it does not wait.
     at: Option<tokio::time::Instant>,
+    waits: bool,
+    /// When it was last seen waiting.
+    seen: tokio::time::Instant,
 }
 
 impl Reread {
     fn new(interval: Duration) -> Self {
-        let first = interval.min(MAX_REREAD);
         Self {
-            first,
-            next: first,
-            at: None,
+            first: interval.min(MAX_REREAD),
+            shards: HashMap::default(),
         }
     }
 
+    fn next_at(&self) -> Option<tokio::time::Instant> {
+        self.shards.values().filter_map(|shard| shard.at).min()
+    }
+
     fn due(&self) -> bool {
-        self.at.is_some_and(|at| at <= tokio::time::Instant::now())
+        self.next_at()
+            .is_some_and(|at| at <= tokio::time::Instant::now())
     }
 
     /// `wait`, cut short so the next request goes out when a re-read is due.
     fn cap(&self, wait: Duration) -> Duration {
-        match self.at {
+        match self.next_at() {
             Some(at) => wait.min(at.saturating_duration_since(tokio::time::Instant::now())),
             None => wait,
         }
     }
 
+    /// After a re-read, answered or failed.
     fn taken(&mut self) {
-        self.at = None;
-        self.next = self.next.saturating_mul(2).min(MAX_REREAD);
+        let now = tokio::time::Instant::now();
+        for shard in self.shards.values_mut().filter(|s| s.at.is_some()) {
+            shard.next = shard.next.saturating_mul(2).min(MAX_REREAD);
+            shard.at = Some(now + shard.next);
+        }
     }
 
-    /// After an answer: whether a target-less stream shard is withheld.
-    fn observe(&mut self, withheld: bool) {
-        if !withheld {
-            self.at = None;
-            self.next = self.first;
-        } else if self.at.is_none() {
-            self.at = Some(tokio::time::Instant::now() + self.next);
+    /// After an answer: the shards that still wait on a re-read. One that
+    /// stopped keeps its backoff for [`MAX_REREAD`], so a shard that starts
+    /// and stops waiting cannot keep the reads at the shortest interval.
+    fn observe<'a>(&mut self, waiting: impl Iterator<Item = &'a ShardKey>) {
+        let now = tokio::time::Instant::now();
+        for shard in self.shards.values_mut() {
+            shard.waits = false;
         }
+        for key in waiting {
+            let shard = match self.shards.get_mut(key) {
+                Some(shard) => shard,
+                None => self.shards.entry(key.clone()).or_insert(Backoff {
+                    next: self.first,
+                    at: None,
+                    waits: true,
+                    seen: now,
+                }),
+            };
+            shard.at.get_or_insert(now + shard.next);
+            shard.waits = true;
+            shard.seen = now;
+        }
+        self.shards.retain(|_, shard| {
+            if !shard.waits {
+                shard.at = None;
+            }
+            shard.waits || now.duration_since(shard.seen) < MAX_REREAD
+        });
     }
 }
 

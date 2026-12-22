@@ -11,8 +11,7 @@ engine page". Read its "Decisions" first.
 The page covers the engine interface as Raft needs it, how thousands of
 groups share one timer and one heartbeat message per peer, how the write
 fence, leases and read bound map to Raft, and how all of it is tested and
-gated. It ends with the pull request split, what is left for later, and the
-questions.
+gated. It ends with what is left for later and the questions.
 
 Six scope decisions for 0.8 were made after a design review (issue #2167).
 The aim is that Raft carries the safety and Felix's own layer around it
@@ -249,65 +248,39 @@ members wait for the control plane too, even with a witness: a restarted broker 
 control plane has checked it. (`FELIX_UNIFIED_FENCE=0`, which let them open on the
 witness, is retired and ignored.)
 
-**Voting before the restore check.** Before `FELIX_UNIFIED_FENCE` was retired, a broker with
-`FELIX_START_WITHOUT_CONTROLPLANE` on and `FELIX_UNIFIED_FENCE=0` that
-started from its view ran the gate at once, with no incarnation verdict
-(issue #3102). With the leader also dead, the copies still up could not
-elect otherwise, and the shard would wait for the control plane. What
-stands in for the verdict is the run witness, twice:
+**Voting before the restore check.** No start does this now. The code has a
+path for it: the gate runs at once, with no incarnation verdict, and the run
+witness stands in (issue #3102). The witness names the directory, the boot
+and the token of the last start (`docs/durable-storage.md`, "The run
+witness"), and its copy of the root sequence is exact for votes. It misses
+two cases that the control plane catches:
 
-- The start qualified for its view only because the witness names this
-  directory, this boot and the token the last start wrote
-  (`docs/durable-storage.md`, "The run witness"). So the root is the one
-  the last run on this machine left, or a copy taken during that run.
-- The gate compares the root's sequence with the witness's copy, which is
-  exact for votes. A copy taken during the last run and put back is behind
-  it as soon as one vote or one batch of log marks followed the copy.
+- A copy taken in the last run before that run recorded its registration,
+  with no mark written since.
+- A second machine that runs a copy of the directory under the same node id.
+  Both machines hold the same copy ids, and each can vote once in one term.
 
-The control plane is not asked for its copy until the restore check has
-heard from it, so a control plane that takes no connection does not hold
-the vote up. A root with marks and no witness copy of its sequence is
-still held until the control plane has one.
+So a start from the saved view waits. The cost is that a shard with two live
+copies of three can stay without a leader while the control plane is down and
+a broker restarts. Starting a copy of a live directory elsewhere needs
+`felix-broker rotate-storage-id` first, as a restored snapshot does.
 
-Members that open this way vote and replicate but do not lead until the
-broker has registered (`GroupRuntime::stand_after`): they do not stand, do
-not take their old leadership back at the start, refuse a leadership
-transfer, and form no group, since forming one elects the member that
-forms it. The broker serves no client before it registers, so a group it
-led would serve nobody while a peer that could lead it waited.
+Two rules hold on that path:
 
-When the control plane answers, the deferred restore check runs as before.
-A directory it finds restored gets a new storage id and the broker stops.
-That rotation now finds the mark log open, so the open log stops instead of
-writing again: once the root's storage id is no longer the one the log was
-opened under, every mark write fails, and with it every vote and every
-append that waits on a mark, and the file is not put back by a rewrite or
-a reopen (`marks.rs`, `under_id`). The restart finds a root with no marks
-under the new id, and every copy rejoins as a new member.
-
-What this gives up against a start that waits:
-
-- **A copy taken in the last run before that run recorded its
-  registration, with no mark written since.** The incarnation verdict
-  would rotate it. The witness passes it, as it passes any root put back
-  inside the last mark interval ("What the gate cannot see"). The members
-  vote until the control plane answers, then the check rotates the root.
-- **A second machine that runs a copy of the directory under the same node
-  id.** The control plane registers it at a later incarnation, and a start
-  that asks is rotated for it. A start from the view does not ask, so both
-  machines hold the same copy ids, and each can vote once in one term.
-  Starting a copy of a live directory elsewhere needs
-  `felix-broker rotate-storage-id` first, as a restored snapshot does.
-
-Both are why the switch was retired and a start from the view now waits. The
-gain it gave up: a shard with two live copies of three stays available while
-the control plane is down and a broker restarts.
+- Members that open before the broker has registered vote and replicate but
+  do not lead (`GroupRuntime::stand_after`). They do not stand, do not take
+  old leadership back, refuse a transfer, and form no group. The broker
+  serves no client yet, so a group it led would serve nobody.
+- A rotation that finds the mark log open stops it. Once the root's storage
+  id is not the one the log was opened under, every mark write fails, and
+  with it every vote and append that waits on a mark. No rewrite or reopen
+  puts the file back (`marks.rs`, `under_id`).
 
 > Tests: `node::cluster::tests::a_view_start_under_the_pin_rule_opens_its_raft_root_before_the_restore_check`,
 > `raft::tests::a_member_of_an_unregistered_broker_votes_but_does_not_lead`,
 > `raft::tests::a_member_of_an_unregistered_broker_forms_no_group`,
 > and `raft_copy::tests::gate::a_rotation_under_an_open_mark_log_stops_it_and_leaves_no_marks`
-> cover the path, which no start takes now. On a cluster,
+> cover the path. On a cluster,
 > `failures::replica_election::a_broker_restarted_while_the_control_plane_is_down_waits_for_it_under_the_unified_fence`
 > checks that a start from the view waits.
 
@@ -675,25 +648,18 @@ marker is not a record: a directory holding only the marker is a new one,
 and when a directory is rotated into `.kept/` the new directory is marked
 again before its copy file is written.
 
-**Directories from before copy ids are refused.** Builds from before the
-broker opened its members through the gate ran every member as copy 0, with
-a log and no copy file. Opened as a copy, such a directory has no copy
-file and would rotate. Every member of its group is such a directory, so
-all of them would rotate, the group would be left with no voter, and the
-brokers would form it again on empty logs: records the old group
-acknowledged would be gone from the stream with nothing said. Adopting the
-directory as it is would need proof that it was not put back from a copy,
-and it never had marks to give one. So the broker refuses it: a shard
-directory that holds a log and no copy file is not opened, is left
-untouched, and is logged once at error level, and the shard answers "not
-ready". Every release with Raft shards writes the copy file first, so only
-test clusters hold such directories. To clear one, delete the stream and create it again, or stop
-every broker that holds the shard and remove the shard's directory on each.
-Removing a copy file by hand is refused the same way; to make a copy start
-over, remove its whole shard directory. A directory from such a build that
-never wrote a segment, a follower that only saved a vote for one, is not
-refused and rotates. That is safe: its group's leader wrote segments and is
-refused, so the group does not form again.
+**Directories from before copy ids are refused.** A shard directory that
+holds a log and no copy file is not opened. It is left untouched and logged
+once at error level, and the shard answers "not ready". If it rotated
+instead, so would every other member of its group. The brokers would then
+form the group again on empty logs and lose acknowledged records silently.
+Every release with Raft shards writes the copy file first, so only test
+clusters hold such directories. To clear one, delete the stream and create it
+again, or stop every broker that holds the shard and remove the shard's
+directory on each. Removing a copy file by hand is refused the same way; to
+make a copy start over, remove its whole shard directory. A directory with no
+copy file and no segment only ever saved a vote. It rotates, which is safe
+because its group's leader wrote segments and is refused.
 
 ### Reclaiming kept copies
 
@@ -1460,7 +1426,7 @@ finishes, and a start that cannot keep them fails (#2640):
 - a voter's saved commit is at or above the base's end, which the gap
   clause of the vouch rule relies on.
 
-`check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:596`
+`check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:630`
 `check_started`), after the steps that save the commit and the reservation,
 and before the `reform-building` marker goes. A start opens a `DiskLog`
 only: no start path opens a frame log.
@@ -2521,14 +2487,10 @@ Rules for the ticker:
   one. Any restart is a bug to look at, so the count is there for the
   broker's health check to read when the runtime is wired in (#2233).
 
-Cost: 9 microseconds is a floor. It is the average over ticks every
-10 ms, four of five of which send nothing, while a due tick sends a
-heartbeat at up to about 43 microseconds. So 2,000 members at a 500 ms
-idle heartbeat cost 1.2% to 5.7% of a core against the 2% limit, before
-follower handling. The #2231 stub-group run decides. A late or
-skipped tick is safe for the same reason a dropped one is. Idle CPU is
-measured now, on the group runtime with stub groups, before any shard
-runs on it. See Questions, 15.
+Cost: ticks every 10 ms, four of five of which send nothing, average 9
+microseconds. A due tick sends a heartbeat and takes up to about 43. "The
+groups-per-broker gate" has the measured idle CPU. A late or skipped tick is safe for the same reason a
+dropped one is. See Questions, 15.
 
 Timer values are in Questions, 4. A leader is suspected after 5
 seconds in 0.7, so Raft does not need 50 ms heartbeats to match that failover
@@ -3074,9 +3036,10 @@ one runs its own pass. A zero retention interval, valid while no stream
 sets retention, starts no timer. The pass judges only segments above the
 floor: the ones already hidden are taken as dropped without reading them,
 so an age bound does not reread them on every tick. A stream holding atomic commits
-refuses trims, so retention does not hide its records either. A Raft log
-never offloads (`FELIX_DURABLE_OFFLOAD_DIR`), since only a purge may drop its
-segments.
+refuses trims, so retention does not hide its records either. A commit still
+in flight refuses only the pass it overlaps ("Atomic commits" below). A Raft log
+never offloads, since only a purge may drop its segments, and a broker refuses
+to start with `FELIX_DURABLE_OFFLOAD_DIR` set.
 
 With the purge on, a member's segment files stay near the bound: the bound
 itself, the segment the purge point falls in, and the open segment. On a
@@ -3102,6 +3065,9 @@ every ten seconds. A slow `append` names its own `started_after`, `wrote`,
 > `the_leader_trims_what_the_streams_retention_drops`,
 > `retention_trims_a_shard_when_a_publish_lands_mid_pass`,
 > `a_member_not_leading_proposes_no_trim`,
+> `a_commit_off_its_offset_does_not_stop_trims`,
+> `a_commit_that_was_not_appended_does_not_stop_trims`,
+> `a_trim_overlapping_a_commit_that_lands_is_refused`,
 > `retention_writes_nothing_until_raft_head_trim_is_finalized`,
 > `a_zero_retention_interval_starts_no_timer`,
 > `a_raft_member_does_not_offload`;
@@ -4656,6 +4622,14 @@ holds the shard. A publish routed at a
 term the broker no longer serves is refused with nothing written. Readers
 at every level are bound by the commit index. A forwarded publish is
 checked against the term the owner serves now, not the one the sender saw.
+It names the stream's incarnation, and the owner refuses it with `StaleRoute`
+if its group is for another one: a stream created again starts its terms over
+("Naming the stream incarnation" in `docs/internal-protocol.md`).
+
+> `services/felix-broker-service/src/serving/forward/owner/tests/incarnation.rs`,
+> `a_publish_routed_to_the_deleted_stream_does_not_reach_the_new_one`,
+> `a_cache_op_routed_to_the_deleted_cache_does_not_reach_the_new_one` and
+> `a_recreation_between_the_check_and_the_proposal_is_not_written_to`.
 
 `FELIX_ACK_ON_COMMIT` does not apply to a shard on Raft. With it set to `0`
 a stream that is not on Raft, such as an in-memory one, is acknowledged when the publish is queued; a Raft
@@ -4696,12 +4670,29 @@ before the group has added it. Until its learner hears from the leader, the
 destination knows no leader to forward to. So while placement's leader is
 not among the voters the group's leader last reported for the shard, a
 broker with no member, or with a member that knows no leader and is not a
-reported voter, forwards to a reported voter instead (#3011). That voter
-knows the leader. Before any report, placement's leader is used as before.
+reported voter, forwards to a reported voter instead (#3011), one the
+cluster reports live if there is one. That voter knows the leader. Before
+any report, placement's leader is used as before.
+
+The control plane stores the reported voters without writing a change to the
+assignment feed, so the feed never says that the move finished. While the
+voters a broker holds leave out placement's leader, its shard watch takes a
+snapshot again, on the schedule withheld targets use ("Where a target comes
+from"), and requests go to the new leader once a snapshot shows it voting.
+Otherwise the brokers outside the new set would send clients to a voter of the
+old one until the shard's placement next changed (#3992).
 
 > `services/felix-broker-service/src/shards/raft/tests/seat_move.rs`,
 > `a_destination_with_no_member_forwards_to_a_reported_voter`,
-> `routes_skip_a_placed_leader_that_is_not_a_voter`.
+> `routes_skip_a_placed_leader_that_is_not_a_voter`,
+> `routes_prefer_a_live_voter_mid_move`,
+> `a_forward_outside_placement_names_the_stream_created_again`.
+> `services/felix-broker-service/src/shards/watch/tests.rs`,
+> `a_finished_moves_voters_are_read_again`,
+> `a_newly_waiting_shard_restarts_the_reread_backoff`.
+> `crates/testing/felix-cluster/tests/raft_shards/moves.rs`,
+> `brokers_outside_the_set_name_the_leader_a_raft_move_brought_in`,
+> `a_client_entering_outside_the_moved_set_is_served_with_an_old_voter_down`.
 
 When the broker stops, every member is stopped and its log closed before
 storage is flushed.
@@ -4853,25 +4844,25 @@ would cost a turn per message and keep a 64-message window slow. If the proposal
 its outcome unknown, the messages are settled in order: each is sent again
 on its own and answered from whichever log holds it by then.
 
-A member that does not lead the group forwards the whole batch to the
-leader in one forward, `RecordSequencedForwardPublish`, which marks each
+A broker that does not lead the group, whether or not it holds a copy,
+forwards the whole batch to the leader in one forward, `RecordSequencedForwardPublish`, which marks each
 message as its own batch at the next sequence, and the leader proposes them
 in one proposal, so the batch again costs one commit round trip
 plus the forward. That needs a leader that offers
-`RECORD_SEQUENCED_FORWARDS`; to any other, and from a broker that is not a
-member, each message is forwarded on its own under its sequence. A forward
+`RECORD_SEQUENCED_FORWARDS`; to any other, each message is forwarded on its
+own under its sequence. A forward
 that fails partway is answered as a lost leadership, and the sender sends
 each message again on its own, answered from the log. Until
 the cluster finalizes `raft_record_headers` an MQTT message, which always
 carries headers, is refused `record_headers_disabled`. While the shard has
-no leader (an election), a broker that is a member of its group waits for
+no leader (an election), the broker waits for
 one within the forward budget, as dispatch waits for a shard
 that is not ready, rather than refusing the message `not_owner`. So does a
-member that still names a leader that has died, or one elected that has not
+broker that still names a leader that has died, or one elected that has not
 opened its term: the forward fails with nothing written and is sent again
 until the next leader takes it or the budget is spent. A refusal
 that waiting cannot change, such as an anonymous connection's message for
-a shard led elsewhere, is answered at once. If a message partway through a
+a shard led elsewhere or a leader in a region this broker cannot forward to, is answered at once. If a message partway through a
 batch fails, the messages before it are acknowledged and only it and the
 ones after it get the refusal, or the closed connection when their outcome
 is unknown.
@@ -5452,11 +5443,36 @@ on Raft waits for the fleet feature `raft_atomic_commit`, which needs
 `atomic_commit`. A new cluster starts with it finalized. Until the control
 plane finalizes it a clustered broker refuses a commit on a Raft shard with
 `invalid_request` and nothing proposed. A lone broker allows it from the
-start. The layout stays 5. A head trim on a stream holding commits is
-refused (`stream_has_commits`).
+start. The layout stays 5.
+
+A head trim on a stream holding commits is refused (`stream_has_commits`),
+a client's or retention's. The leader decides it so:
+
+- From just before a commit is proposed until its outcome is known, every
+  trim is refused, since the commit may land.
+- Once a commit lands, every later trim is refused.
+- A commit that was refused, or stored as a blank, wrote nothing and leaves
+  nothing behind. Trims go through again as soon as it is answered.
+- A commit whose outcome is never learned (the leader stepped down, or its
+  wait failed) is looked up in the log. The next trim reads the records
+  below the tail for a commit. One the group committed refuses trims for
+  good. One a later leader may still cut refuses that trim only, and the
+  next trim looks again. If the entry is not in the log yet, it can only
+  land at or above the tail the trim read, so above its floor.
+
+A trim does not read the whole log each time. The broker keeps how far it
+found no commit, up to what the group had committed, and reads on from
+there. A publisher's timeout settles nothing: the commit keeps refusing
+trims until the engine knows its outcome.
 
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
 > `an_atomic_commit_applies_whole_on_every_member`;
+> `crates/server/felix-broker/src/broker/trim/tests.rs`,
+> `a_refused_commit_leaves_another_in_flight_blocking_trims`,
+> `a_commit_of_unknown_outcome_blocks_trims_only_while_the_log_holds_it`,
+> `a_scan_cut_short_by_a_commit_in_flight_refuses_the_trim`,
+> `a_log_reset_under_a_scan_is_scanned_again`,
+> `a_reset_keeps_a_commit_in_flight_blocking_trims`;
 > `crates/server/felix-replication/src/raft/wire/tests.rs`,
 > `a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build`;
 > `services/felix-broker-service/src/serving/quic/streams/tests/raft_publish_if.rs`,
@@ -6570,16 +6586,20 @@ ends it writes no change, so a target read while withheld would never be
 sent again. A Raft broker's watch therefore takes a snapshot while a
 stream or cache shard it holds no target for is withheld: first after one sync
 interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`), then twice as long each
-time up to 30 seconds, and from the sync interval again once none is. It
-keeps long-polling between them, so placement changes still arrive at
-once. A shard whose target it already holds keeps that target through a
-withheld view and starts no re-reads. Each re-read reads every assignment
-and runs a routing pass, so a registered broker that stays down after a
-restore costs one such pass per broker every 30 seconds
-(`felix_broker_shard_watch_withheld_rereads_total`). A copy id
-report the control plane refused while the view was withheld goes again on
-the first tick after the view stops withholding, instead of waiting out its
-backoff.
+time up to 30 seconds. The backoff is per shard, so a stuck shard does not
+slow the reads for another, and a shard that stops and starts again within 30
+seconds carries its backoff on. A snapshot that fails is tried again on the
+same backoff. Long polls go on in between, so placement changes still arrive
+at once. A shard whose target is already held keeps it through a withheld view
+and starts no re-reads. The same re-reads bring in the voters a move ended on.
+Each one reads every assignment and runs a routing pass
+(`felix_broker_shard_watch_withheld_rereads_total`). One stuck shard costs
+each broker that every 30 seconds; a steady stream of moves can cost it up to
+once per sync interval.
+
+A copy id report the control plane refused while the view was withheld goes
+again on the first tick after the view stops withholding, instead of waiting
+out its backoff.
 
 The control plane takes ids from metadata level 41 for a durable stream's
 shard or a cache's shard on a cluster whose engine is Raft
@@ -7591,10 +7611,8 @@ are removed separately.
 
 The simulator builds Raft-engine clusters through the same service code. All
 four modes (`off`, `clocks`, `placement`, `power-loss`) run against them,
-with the history checkers unchanged. They are turned on as the code they
-need lands: `off` and `clocks` with stream shards, `placement` with
-membership, `power-loss` with copy ids and re-forming. Cluster checkers
-are named after `FelixRaft.tla`: one leader per term, acknowledged records held by the
+with the history checkers unchanged. Cluster checkers are named after
+`FelixRaft.tla`: one leader per term, acknowledged records held by the
 leader, election settles.
 
 Acceptance cases carried over from open issues:
@@ -7823,12 +7841,9 @@ members per broker, about a third of them leaders. No group sleeps in
 
 The idle CPU limits were set when idle groups slept. Decided (issue #2167):
 they stay, and the due-group ticker with slower idle timers has to meet
-them. That is measured now, on the group runtime (#2231) with stub
-groups, before stream shards exist. The cell is given a new budget only if
-that run still misses, and sleep returns only after that ("Deferred: sleep
-and wake"). `release-gate.md` still asks for every group asleep and no
-ticks to sleeping groups. Those two conditions go with the gate follow-up
-(issue #2298).
+them. The cell is given a new budget only if longer idle timers and
+coalescing still miss, and sleep returns only after that ("Deferred: sleep
+and wake").
 
 Measured on the group runtime (Linux, release build, three runtimes in one
 process as three brokers, RF 3, real peers and no network, 1 s idle
@@ -7877,17 +7892,9 @@ count, so the figure can sit above what the members hold. It is a report
 with no bound on it, and no figure is quoted here until the nightly run has
 produced one. Memory while publishers are writing is not measured.
 
-The earlier pin measured 414 KB of live heap per member and 1.4 MB
-reserved, and the same run grew from 233 MB to 313 MB resident in ten
-minutes. The engine's command and response queues were preallocated for
-4,096 commands and walked as a ring, so an idle member slowly made every
-page of them resident (openraft#2312, Felix #2335). openraft#2313 resets a
-drained queue to its start, and openraft#2314 starts the queues at 64
-slots and grows them on demand.
-
-The two kinds of number are not the same measure. The design's figures were
-resident memory, and the test counts allocated bytes. Resident memory on
-real brokers, against 0.7, is still to be measured (#2314).
+The test counts allocated bytes, and the design's figures were resident
+memory, so the two are not the same measure. Resident memory on real brokers,
+against 0.7, is still to be measured (#2314).
 
 Each member's log also keeps its newest records in memory, so replication
 and apply read fresh entries without the segments: up to 4 MiB of applied
@@ -7948,32 +7955,6 @@ operator's side is on the site, under Production, "Open files".
 Closing the files of idle shards was priced and not built: it would put
 an open on the first write after idle, and the default hard limits
 already hold over 80,000 shards.
-
-## Pull request split
-
-Each pull request is safe to merge on its own. Raft is the only
-engine on main; `hybrid-retirement.md` orders the deletion of what is left.
-
-| # | Pull request | Depends on | Why it is safe alone |
-| --- | --- | --- | --- |
-| 1 (#2227) | Engine trait gains `Written`, `admit_local_ack`, `opened` and `placement_changed`. Merged | | Additions only. No behaviour change. Existing tests and seeds pass unchanged |
-| 2 (#2229) | Store liveness: disk probe, epochs, per-peer exchange. Deferred to the next release with sleep ("Deferred: sleep and wake"). Nothing in 0.8 reads it | | Not built for 0.8 |
-| 3 (#2231) | Group runtime: type config, member id, group registry, node ticker with idle heartbeats, the written and flushed positions. Built. Peer messages for Raft on the broker transport, behind the negotiated `RAFT` capability, built in #2314 | track 2 adapter; openraft main at the commit that adds `Trigger::tick`, until 0.10.1 is released (#2215, #2313) | Behind the feature. No shard uses it. A peer without the capability is never sent a Raft message |
-| 4 (#2233) | Stream shards on Raft: `propose` through `client_write` with the adapter appending and its two signals (flushed, written at index), `await_commit`, `read_bound`, read index, `opened` and `deposed`, and the written-majority acknowledgement for `Quorum` on a `Periodic` stream. No adoption and no term gate. The publish path answers `Leader` writes on the lease (row 11). Simulator `off` and `clocks` on fresh Raft clusters with a fixed member set. The group simulation (`docs/simulation.md`, "Raft groups") runs the engine without a broker service | 1, 3, and #2248 (a Raft log refuses any fsync mode but on commit) | Behind the feature, fresh clusters only. The lease is row 11. No membership change, no power loss yet |
-| 5 (#2235) | Membership: the target set recorded before the leader proposes, learner, joint change, transfer, leader reports with the commit offset, routing hints, single-voter RF 1 groups. Simulator `placement` | 4 | Behind the feature. Needs the model's joint consensus config first |
-| 12 (#2250) | Copy ids per shard directory, the restore check and the root sequence before voting, votes always fsynced: built (`felix_storage::raft_copy`, `GroupRuntime::open_copy`), including the control plane's copy of the root sequence and the broker opening its groups through the restore check (#2441). A shard whose every copy rotated is held instead of formed again (#2620). The bulk re-form command with `plan` and `apply` and the restored RF 1 copy that starts by itself are in "Re-forming a group". No other automatic re-form. Simulator `power-loss` | 5 | Behind the feature. Needs the model's identity and re-form configs first |
-| 11 (#2249) | The leader lease: the vote hold for restarted members, then `admit_local_ack` on `last_quorum_acked`, falling back to the commit wait. Built: the vote hold with its exemptions, `admit_local_ack` and `await_ack`, the void, the transfer entry point, the suspend check and the config inequality ("Acknowledging a write"), and the publish path asking the check for a `Leader` stream (#2436) | 4 | Behind the feature. The model's lease configs passed (#2422) |
-| 6 (#2238) | Cache and counters in one group: state machine, compaction by each member's snapshot, conditional expiry delete, request ids on every write | 4 | Behind the feature |
-| 7 (#2239) | Deferred out of 0.8 ("Deferred: sleep and wake"). Sleep and wake, the hold on restarted members from campaigning, and the `sleep` simulator mode | 2, 4 | Not built for 0.8 |
-| 8 (#2241) | Heartbeat coalescing: heartbeats for one broker sent together within a 1 ms window, behind the negotiated `RAFT_BEATS` capability. Built (#2939) | 3 | A peer without the capability is sent each heartbeat on its own |
-| 9 (#2242) | The switch of a running shard to Raft. Not needed: no 0.7 cluster is upgraded ("Moving a shard from the hybrid to Raft") | | Not built for 0.8 |
-| 10 (#2243) | Gate runs: A/B cells, groups-per-broker run, the added Raft-shard seeds, write-up in `docs/` | 4 to 6, 8, 9, 11, 12 | Workflows and docs only |
-
-Rows are in merge order. 11 and 12 were split out after review, which is
-why their numbers are out of sequence.
-
-TLA+ additions (issue #2244, part of #2198) land in the model's own pull
-requests, ahead of the pull requests that name them.
 
 ## Later, only if the gate's latency cells need it, and modelled first
 
@@ -8269,40 +8250,18 @@ answers. These are the starts, and what each relies on:
 
 ### Expected gain
 
-The profile puts the gap between Raft and 0.7 on `Quorum
-periodic` at the fsync on the commit path: 97 `fdatasync` calls per 1,000
-messages on Raft against 0.4 on 0.7, with p50 latency at 4.1 ms
-against 1.95 ms. Taking the fsync off the commit should move that cell
-from 118k toward 0.7's 198k (+40 to +65 percent), and `Leader
-periodic`, which also commits behind the fsync, a little. Part of the fsync
-count is the exact log mark, a second synced write per flush, which the
-batched mark removes on its own (Questions, 11), so the gain must be
-measured after that change, on the three-box layout. `on_commit` cells do
-not move.
+Without written commits, the profile puts the gap between Raft and 0.7 on
+`Quorum` `periodic` at the fsync on the commit path: 97 `fdatasync` calls per
+1,000 messages against 0.4, and p50 latency at 4.1 ms against 1.95 ms.
+`on_commit` cells do not move.
 
-The same fsync sets single-node latency at low load, even where the ack
-does not wait for it. A `Quorum` or `Leader` publish on a `periodic`
-broker is answered once its entry is written, but its log still flushes
-behind every append, so with one publish in flight each publish shares the
-machine with the last one's flush. Measured with `FELIX_HOP_TRACE=1`, one
-publish in flight, 1 KiB, on a Mac (microseconds, p50 / p99):
-
-| Engine, consistency | Append begins | Written | Ack written |
-|---|---|---|---|
-| 0.7, `Leader` | (no Raft log) | 13 / 19 | 17 / 24 |
-| Raft, `Leader` | 10 / 56 | 42 / 2762 | 55 / 2803 |
-| Raft, `Quorum` | 19 / 62 | 97 / 2548 | 119 / 2607 |
-| Raft, either, log flushed on the broker's own mode | 6 / 9 | 20 / 27 | 28 / 41 |
-
-The last row is a local experiment, not a setting: the log opened with the
-broker's `periodic` mode, as counting a written entry would. The write
-itself costs the same as 0.7's (about 14 us). Every stage is slower
-under the per-append flush, including the ones before the log, so this is
-contention with the flush, not work the append does. On macOS that flush
-is `F_FULLFSYNC`, which empties the drive's cache and takes about 1.8 ms;
-Linux's `fdatasync` on NVMe is far cheaper, so the gap there should be
-smaller, and it needs measuring on the boxes. The fix is written commits,
-not a weaker flush.
+The same fsync slows a lone publisher, even where the acknowledgement does
+not wait for it, because each publish shares the machine with the last one's
+flush. With one publish in flight on a Mac, 1 KiB, a `Leader` write was
+acknowledged at 55 us p50 and 2,803 us p99 with a flush per append, and at 28
+and 41 us with the log on the broker's `periodic` mode. `F_FULLFSYNC` makes
+that gap larger on macOS than on Linux. The fix is written commits, not a
+weaker flush.
 
 ### What is built
 
@@ -8453,20 +8412,12 @@ are in the next milestone. Nothing in this section is built or gated for
 0.8. It is kept so the design, and the holes the model found in it, are
 not lost.
 
-What moves out with sleep:
-
-- **Store liveness (#2229).** Nothing in 0.8 reads it. The 0.8 lease
-  rests on openraft's `last_quorum_acked` and the follower's window
-  ("Acknowledging a write"), and a dead leader is noticed by Raft's
-  election timeout. Store liveness was there to wake sleeping groups and,
-  later, to back leases that survive sleep. It moves to the next release
-  with sleep and is not built for 0.8.
-- The `sleep` simulator mode and its checkers.
-- The model's sleep module and the rules for #2310.
-- The gate rows and cells about sleeping groups: all groups asleep, no
-  ticks to sleeping groups, the first write after sleep, broker loss with
-  sleeping leaders, and the disk probe's cost.
-- Questions 5, 8 and 14.
+Store liveness (#2229) wakes sleeping groups and could later back leases that
+survive sleep. Nothing in 0.8 reads it: the 0.8 lease rests on openraft's
+`last_quorum_acked` and the follower's window ("Acknowledging a write"), and
+Raft's election timeout notices a dead leader. The `sleep` simulator mode, the
+model's sleep module, the rules for #2310 and the gate cells about sleeping
+groups wait with it.
 
 With sleep, an idle group is not ticked, sends no heartbeats and runs no
 election timer. It wakes on a write, on any Raft message, or when the
@@ -8732,13 +8683,9 @@ timeout (2.5 to 3.5 s).
 
 ### Questions for when sleep returns
 
-**Does 0.8 ship leases that survive sleep (store-liveness leases)?**
-Recommended: no. Ship sleep with a lapsed lease first. It adds no safety
-argument and costs one round on the first write after idle. Leases backed
-by store liveness need a change inside openraft's vote handling and a
-checked model, and a mistake there is two leaders acknowledging. Take it
-after the model covers it and the upstream issue (openraft#1651) has a
-shape.
+**Does the first version with sleep have leases that survive it?**
+Recommended: no. A lapsed lease costs one round on the first write after idle
+and adds no safety argument ("Leases that survive sleep").
 
 **Is sleep on by default when Raft first lands?** Recommended: on by
 default from the pull request that adds it, and every gate run has it
@@ -8767,27 +8714,21 @@ sleeping leader they share.
 
 ## Questions
 
-Each has a recommendation, judged on safety and performance only. The
-ones settled by the decisions of issue #2167 say so.
+Each has a recommendation or a decision, judged on safety and performance
+only. Other pages and the model's configs cite these by number, so the
+numbers stay.
 
 1. **Do RF 1 shards run a single-voter Raft group, or stay outside Raft on
-   the control-plane lease?** Recommended: a single-voter group, and only
-   together with the re-form path, because a single voter that rotates its
-   id leaves a group nobody can elect in. It removes the control-plane
-   lease and its bug class, and a move is a membership change instead of a
-   second mechanism. The cost is about 180 KB per shard and whatever
-   `client_write` adds per batch, which the single-node cell must show
-   is within the gate. A restored RF 1 copy restarts as its own
-   single voter. One that lost its records waits for the operator
-   command.
+   the control-plane lease?** A single-voter group ("Shards with one
+   replica"). It removes the control-plane lease and its bug class, and a
+   move is a membership change instead of a second mechanism. The cost is the
+   group's memory and whatever `client_write` adds per batch.
 
-2. **Is `allow_log_reversion` on for shard groups?** The engine page says
-   the adapter sets it for every group. Recommended: off for shard groups.
-   Off is not enough on its own: it stops a leader that sees a follower go
-   backwards, and does not stop that follower from voting. The safety comes
-   from copy ids per shard directory, rotation, and the restore check
-   before a restarted broker votes. The control plane's group is track 3's
-   call.
+2. **Is `allow_log_reversion` on for shard groups?** No. Off is not enough on
+   its own: it stops a leader that sees a follower go backwards, and does not
+   stop that follower from voting. The safety comes from copy ids per shard
+   directory, rotation, and the restore check before a restarted broker
+   votes.
 
 3. **What is the heartbeat-coalescing interim?** Decided: Felix sends
    heartbeats together itself, the way openraft#2390 shows, behind
@@ -8808,11 +8749,10 @@ ones settled by the decisions of issue #2167 say so.
    two can be lost ("Idle groups"). The liveness values
    are kept under "Deferred: sleep and wake".
 
-5. **Does 0.8 ship leases that survive sleep?** Moot for 0.8: sleep is
-   deferred. Kept under "Deferred: sleep and wake".
+5. **Does 0.8 ship leases that survive sleep?** Moot: sleep is deferred
+   ("Leases that survive sleep").
 
-6. **Is there a switch from the hybrid?** Moot: no 0.7 cluster is
-   upgraded, so no running shard moves to Raft ("Moving a shard from the
+6. **Is there a switch from the hybrid?** No ("Moving a shard from the
    hybrid to Raft").
 
 7. **Does a leader open at the blank entry's commit, or as soon as its vote
@@ -8821,104 +8761,65 @@ ones settled by the decisions of issue #2167 say so.
    its commit index or has a lease, and every one of those writes would wait
    for the blank entry anyway.
 
-8. **Is sleep on by default when Raft first lands?** Moot for 0.8: sleep
-   is deferred. Kept under "Deferred: sleep and wake".
+8. **Is sleep on by default when Raft first lands?** Moot: sleep is deferred
+   ("Questions for when sleep returns").
 
 9. **Do Raft lease reads replace read-index rounds for `Quorum` reads in
    0.8?** Recommended: not at first. Read index is safe without any clock
    assumption. Turn lease reads on only if the `Quorum` read p99 cell misses
    the gate, and only after the model's lease configs pass.
 
-10. **Is re-forming a group automatic?** Decided (issue #2167): no. It is
-    an operator command, explicit, documented and lossy, and nothing
-    triggers it. This reverses the earlier recommendation. A group that
-    lost a majority of its voters stays unavailable until the command is
-    run. It is one bulk command for a broker or the cluster, with a dry
-    run. It lists every broker placed in the epoch, removed ones included,
-    with what it holds, refuses while one of them is unreachable and not
-    declared dead, leaves a group
-    with a leader alone, and stops the reachable copies durably
-    ("Re-forming a group"). The one exception is a restored RF 1 copy
-    that is the only broker placed in the epoch, which restarts as its
-    single voter.
+10. **Is re-forming a group automatic?** Decided (issue #2167): no. It is an
+    explicit, lossy operator command with a dry run, and a group that lost a
+    majority of its voters stays unavailable until it is run ("Re-forming a
+    group" has the rules and the reason). The exceptions are RF 1 copies: a
+    restored one that is the only broker placed in the epoch, and one a
+    relaxed crash rotated ("A cluster's RF 1 shard re-forms itself").
 
 11. **Is the per-shard log mark exact, or a floor that trails?** A shard
     directory that goes back by less than one mark interval, with no vote
     saved since, can vote for a candidate that lacks an acknowledged record
     ("What this does not catch"). Two options. (a) Accept it as a named
-    residual: keep the trailing floor with a short interval (start: one
-    second), say in the operations docs that restoring a single shard
-    directory is unsupported unless its copy id is removed first, and pin
-    the model twin as an expected violation. (b) Make the mark exact by
-    syncing it on the group-commit flush, so any reverted directory is
-    below its mark. That is a second synced write on the hot path, and an
-    A/B cell must price it. Recommended: (a). The fault needs something
-    outside Felix to roll back one directory under a running data root
-    within a second of an acknowledged write, and whole-root restores,
-    wipes and crashes are all caught by other checks. (b) charges every
-    write for it. If the A/B cell shows the exact mark is free because it
-    shares the flush that already happens, take (b).
-    Decided: (a), with a one-second interval. The exact mark was not free:
-    every flush round on every member appended to the root's mark file,
-    synced it and rewrote the run witness before Raft heard of the flush,
-    one shared writer for every shard of the root. On three build boxes
-    (RF 3, six shards, 1 KiB records in batches of 16) the batched mark
-    raised Quorum throughput by 23% with fsync on commit and 27% with
-    periodic fsync, cut the batch ack p50 and p99 by about a fifth, left
-    Leader unchanged, and cut fdatasync calls per 1000 messages from about
-    104 to 69 and renames from about 41 to 0.15. The broker now ships
-    `LogMarkMode::Batched(1 s)`, and the model pins the residual
-    (`FelixRaftIdentityMarkBatched.cfg` and
+    residual, with a short interval, and pin the model twin as an expected
+    violation. (b) Make the mark exact by syncing it on every group-commit
+    flush, so any reverted directory is below its mark.
+    Decided: (a), with a one-second interval (`LogMarkMode::Batched(1 s)`).
+    The fault needs something outside Felix to roll back one directory under
+    a running data root within a second of an acknowledged write. Whole-root
+    restores, wipes and crashes are caught by other checks. The exact mark
+    charges every write for it: on three build boxes (RF 3, six shards, 1 KiB
+    records in batches of 16) the batched mark raised `Quorum` throughput by
+    23% with fsync on commit and 27% with periodic fsync. The model pins the
+    residual (`FelixRaftIdentityMarkBatched.cfg` and
     `FelixRaftIdentityRootRestoreYoung.cfg` must fail `AckedHeldByLeader`;
     `FelixRaftIdentityBatched.cfg`, `FelixRaftIdentityDirRestore.cfg` and
     `FelixRaftIdentityRootRestoreBatched.cfg` pass).
 
-12. **Does the control plane keep each broker's root sequence?** The run
-    witness alone catches a same-run restore only while the machine stays
-    up. The usual restore is the other one: the latest snapshot put on a
-    restarted or replaced machine, which has no witness (issue #2303). Two
-    options. (a) The heartbeat carries the synced sequence and the control
-    plane stores the highest. (b) Witness only, and every restore of a
-    live snapshot needs the operator command. Recommended: (a), with the
-    command documented as the supported way either way. (a) costs one
-    metadata write per broker per heartbeat in which the sequence changed.
-    It leaves a window back to the last value the control plane stored:
-    one heartbeat normally, the whole outage when the control plane was
-    down while the broker voted. (b) makes safety rest on an operator
-    remembering a step every time, and a miss is two leaders in one term.
-    Decided (issue #2441): (a), and the command is
-    `felix-broker rotate-storage-id`.
+12. **Does the control plane keep each broker's root sequence?** Decided
+    (issue #2441): yes, and the operator command for a restored live snapshot
+    is `felix-broker rotate-storage-id`. The run witness alone catches a
+    same-run restore only while the machine stays up, and the usual restore
+    is the latest snapshot on a restarted or replaced machine, which has no
+    witness (issue #2303). Relying on the command alone would make safety
+    rest on an operator remembering a step, and a miss is two leaders in one
+    term. The window left is in "The root sequence".
 
-13. **Is the trailing offset floor enough?** After a majority of a group's
-    disks is lost at once, offsets acknowledged since the last floor the
-    control plane stored can be given out again (issue #2305). That is one
-    report interval, or the whole outage if the control plane was down. A
-    crash or a power cut cannot cause it, since Raft logs are fsync on
-    commit. Closing it fully means telling the control plane of every
-    commit, which puts the control plane on the write path.
-    Decided: accept. A re-form after a majority of disks is lost or
-    restored at once starts at the last reported commit floor, so offsets
-    acknowledged inside the last report interval and lost with that
-    majority can be reused. The trailing-floor TLA twin pins it. The
-    report interval stays short (start: one second, one batched metadata
-    write per broker), and the loss of a majority of disks is documented
-    as where this shows. The records themselves are already lost in that
-    case. The floor only keeps a reader from seeing other records under
-    most of their offsets. Issue #2305 closes when the re-form command of
-    #2250 uses `ReformPlan::first_index`.
+13. **Is the trailing offset floor enough?** Decided: accept it. After a
+    majority of a group's disks is lost or restored at once, a re-form starts
+    at the last commit floor the control plane stored, so offsets
+    acknowledged after that report can be given out again (issue #2305). That
+    is one report interval, or the whole outage if the control plane was
+    down. Closing it fully means telling the control plane of every commit,
+    which puts it on the write path. The report interval stays short (one
+    second, one batched metadata write per broker). The records are already
+    lost in that case. The floor only keeps a reader from seeing other
+    records under most of their offsets. The trailing-floor TLA twin pins it.
 
-14. **What does a false alarm about a follower cost?** Moot for 0.8: it
-    is about sleep, which is deferred. Kept under "Deferred: sleep and
-    wake".
+14. **What does a false alarm about a follower cost?** Moot for 0.8: it is
+    about sleep ("Questions for when sleep returns").
 
 15. **Does the due-group ticker meet the idle CPU limits without sleep?**
-    The limits (under 2% of a core at 2,000 members, under 5% at 5,000)
-    were set when idle groups slept. Decided (issue #2167): keep them,
-    tick only due groups with slower idle timers, and measure now on the
-    group runtime with stub groups. By the estimate, 5,000 members at a
-    500 ms idle heartbeat is about 3,300 ticks a second, or 3% of a core,
-    before the cost of sending and answering the heartbeats. Measured: it
-    misses, at 2.8% for 2,000 members with a 1 s idle heartbeat ("The
-    groups-per-broker gate"). Recommended: first a longer idle heartbeat
-    and coalescing, then a new budget for the cell, and sleep only after
-    that.
+    Measured: no, at 2.8% of a core for 2,000 members with a 1 s idle
+    heartbeat, against 2% ("The groups-per-broker gate"). Decided (issue
+    #2167): the limits stay. Recommended: first a longer idle heartbeat and
+    coalescing, then a new budget for the cell, and sleep only after that.
