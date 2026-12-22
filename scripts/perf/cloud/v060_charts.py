@@ -102,6 +102,8 @@ def load(root):
         r = summarize.cell_row(d) or {}
         if not r.get("done") or r.get("legacy"):
             continue
+        if r.get("append_counter"):
+            print(f"{d.name}: no append counter; append charts leave it out", file=sys.stderr)
         ack, dl = latencies(d)
         groups.setdefault(group, []).append({
             "payload": r.get("ss_publish_mb_s"),

@@ -400,13 +400,16 @@ trim_text() {
 }
 
 # kv_nums: summarize.py --kv on stdin -> "append ingress drops cores", empty without a steady window.
+# append is "-" for a build with no append counter.
 kv_nums() {
-  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") printf "%.1f %.1f %.0f %.2f\n", v["ss_append_mb_s"], v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"] }'
+  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") a = sprintf("%.1f", v["ss_append_mb_s"]); else if (v["append_counter"] == "missing") a = "-"; if (a != "") printf "%s %.1f %.0f %.2f\n", a, v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"] }'
 }
 self_test() {
   local got
   got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\n' | kv_nums)"
   [ "${got}" = "12.3 100.0 3 7.50" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nappend_counter=missing\n' | kv_nums)"
+  [ "${got}" = "- 100.0 3 7.50" ] || { echo "!! self-test: kv_nums without an append counter gave '${got}'" >&2; return 1; }
   [ -z "$(printf '' | kv_nums)" ] || { echo "!! self-test: kv_nums on empty input" >&2; return 1; }
   grep -q -- '"--kv"' "${here}/summarize.py" || { echo "!! self-test: summarize.py has no --kv" >&2; return 1; }
   echo "self-test: kv parsing ok"
@@ -947,7 +950,9 @@ headline() {
   esac
   read -r a i d c <<<"$(cell_nums "${dir}")"
   if [ -z "${a}" ]; then echo "no steady window; $(ackpcts "${dir}")"; return; fi
-  echo "append ${a} MB/s (cluster, ${copies}), ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(fwd_line "${dir}"); $(balance "${dir}")"
+  local app="append ${a} MB/s (cluster, ${copies})"
+  [ "${a}" != - ] || app="no append counter (ingress is accepted bytes, not bytes on disk)"
+  echo "${app}, ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(fwd_line "${dir}"); $(balance "${dir}")"
 }
 
 # ------------------------------------------------------------ the cells
@@ -1055,9 +1060,9 @@ echo __RUNOK__' > "${OUT}/rf3/fleet-features-before.txt" 2>&1
 read -r -d '' FAIL_PY <<'PY' || true
 import glob, json, re, statistics as st, sys
 cdir, kill_t, restart_t = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
-bins = {}
+bins, accepted = {}, {}
 for path in glob.glob(cdir + "/felixperf-broker-*.series.tsv"):
-    cols, prev = None, None
+    cols, prev = None, {}
     for line in open(path, errors="replace"):
         if line.startswith("#"):
             continue
@@ -1066,14 +1071,23 @@ for path in glob.glob(cdir + "/felixperf-broker-*.series.tsv"):
             cols = parts
             continue
         if len(parts) != len(cols) or "NA" in parts:
-            prev = None
+            prev = {}
             continue
         row = dict(zip(cols, parts))
-        cur = (float(row["t"]), float(row["append_bytes"]))
-        if prev and cur[0] > prev[0] and cur[1] >= prev[1]:
-            sec = int(cur[0])
-            bins[sec] = bins.get(sec, 0.0) + (cur[1] - prev[1]) / (cur[0] - prev[0])
-        prev = cur
+        t = float(row["t"])
+        for key, into in (("append_bytes", bins), ("publish_bytes", accepted)):
+            if key not in row:
+                continue
+            cur = (t, float(row[key]))
+            was = prev.get(key)
+            if was and cur[0] > was[0] and cur[1] >= was[1]:
+                sec = int(cur[0])
+                into[sec] = into.get(sec, 0.0) + (cur[1] - was[1]) / (cur[0] - was[0])
+            prev[key] = cur
+# A build with no append counter on Raft streams: follow what was accepted.
+no_counter = not any(bins.values()) and any(accepted.values())
+if no_counter:
+    bins = accepted
 if not bins:
     print("no series"); sys.exit(0)
 k, r = int(kill_t), int(restart_t)
@@ -1092,10 +1106,13 @@ rec1 = first(k, 50)
 rec2 = first(r, 90)
 low = min((pct(bins.get(s, 0.0)) for s in range(k, r)), default=0)
 zero = sum(1 for s in range(k, r) if pct(bins.get(s, 0.0)) < 10)
-print("baseline_append_mb_s=%.0f" % (base / 1e6))
+if no_counter:
+    print("no append counter: accepted publish bytes below, not bytes on disk")
+print("baseline_%s_mb_s=%.0f" % ("accepted" if no_counter else "append", base / 1e6))
 print("stall_secs_below_10pct=%d" % zero)
 print("secs_to_50pct_after_kill=%s" % rec1)
-print("min_pct_during_outage=%.0f mean_pct_during_outage=%.0f (two of three copies append, so about 67 is the best possible)" % (low, pct(st.mean(down)) if down else 0))
+best = "" if no_counter else " (two of three copies append, so about 67 is the best possible)"
+print("min_pct_during_outage=%.0f mean_pct_during_outage=%.0f%s" % (low, pct(st.mean(down)) if down else 0, best))
 print("secs_to_90pct_after_restart=%s" % rec2)
 PY
 

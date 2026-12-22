@@ -69,6 +69,7 @@ def load(root):
             "payload": r.get("ss_publish_mb_s"),
             "wire": r.get("ss_ingress_mb_s"),
             "append": r.get("ss_append_mb_s"),
+            "no_append": r.get("append_counter") == "missing",
             "cores": r.get("ss_cores"),
             "drops": r.get("ss_drops_s"),
             "durable": "durable" in (r.get("stream") or ""),
@@ -107,7 +108,7 @@ def table(groups, names):
         out.append("| " + " | ".join([
             g, f"{len(ok)}/{len(ts)}",
             mid([t["payload"] for t in ok]), mid([t["wire"] for t in ok]),
-            mid([t["append"] for t in ok]) if durable else "-",
+            "no counter" if any(t["no_append"] for t in ok) else mid([t["append"] for t in ok]) if durable else "-",
             mid([t["cores"] for t in ok], 2), mid([t["drops"] for t in ok]),
             mid([t["shed"] for t in ok], 1), pcts(ok, "ack"), pcts(ok, "del"),
         ]) + " |")
@@ -123,11 +124,15 @@ def gate(groups):
         if not old:
             continue
         key = "append" if any(t["durable"] for t in groups[g]) else "payload"
+        label = g[len("s0-new-"):]
+        # One side without an append counter puts both on accepted payload.
+        if key == "append" and any(t["no_append"] for t in groups[g] + old):
+            key, label = "payload", label + " (accepted payload: no append counter)"
         n = [t[key] for t in groups[g] if t["done"] and t[key]]
         o = [t[key] for t in old if t["done"] and t[key]]
         if not n or not o:
             continue
-        rows.append(f"| {g[len('s0-new-'):]} | {st.median(o):.0f} | {st.median(n):.0f} | "
+        rows.append(f"| {label} | {st.median(o):.0f} | {st.median(n):.0f} | "
                     f"{100 * (st.median(n) / st.median(o) - 1):+.1f}% |")
     return "\n".join(rows)
 

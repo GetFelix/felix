@@ -1296,6 +1296,62 @@ fn a_flush_records_the_storage_flush_metrics() {
     );
 }
 
+/// **A frame log counts its appends as a record log does**, per write and by
+/// record: a blank holds none, and a batch entry holds several.
+#[test]
+fn an_append_records_the_storage_append_metrics() {
+    use crate::metrics_names::{APPEND_BATCH_RECORDS, APPEND_BYTES_TOTAL, APPEND_RECORDS_TOTAL};
+    use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord};
+
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut log = store.inner.log.write();
+    let frame = |index: u64, offset: u64, records: usize| Frame {
+        switched: false,
+        kind: match records {
+            0 => FrameKind::Blank,
+            _ => FrameKind::Data { producer: None },
+        },
+        index: Index::new(index),
+        generation: 1,
+        base_offset: offset,
+        body: match records {
+            0 => FrameBody::Opaque(bytes::Bytes::from(1u64.to_be_bytes().to_vec())),
+            _ => FrameBody::Records(vec![
+                FrameRecord {
+                    timestamp_micros: 0,
+                    payload: bytes::Bytes::from_static(b"x"),
+                    headers: None,
+                    publisher: None,
+                };
+                records
+            ]),
+        },
+    };
+    let (index, offset) = (log.next_index().get(), log.next_offset());
+    let first = [frame(index, offset, 1), frame(index + 1, offset + 1, 0)];
+    // The blank takes an offset, and is still no record.
+    let after_blank = crate::segment::frame::offset_after(offset + 1, 0, false).expect("offset");
+    let second = [frame(index + 2, after_blank, 3)];
+    let last = crate::segment::frame::offset_after(after_blank, 3, false).expect("offset");
+    let only_blank = [frame(index + 3, last, 0)];
+    let bytes: Vec<f64> = [&first[..], &second[..], &only_blank[..]]
+        .iter()
+        .map(|frames| frames.iter().map(Frame::encoded_len).sum::<u64>() as f64)
+        .collect();
+
+    let appends = Flushes::default();
+    metrics::with_local_recorder(&appends, || {
+        log.append(&first).expect("append");
+        log.append(&second).expect("append");
+        log.append(&only_blank).expect("append");
+    });
+    let seen = appends.0.lock();
+    assert_eq!(seen.get(APPEND_RECORDS_TOTAL), Some(&vec![1.0, 3.0]));
+    assert_eq!(seen.get(APPEND_BATCH_RECORDS), Some(&vec![1.0, 3.0]));
+    assert_eq!(seen.get(APPEND_BYTES_TOTAL), Some(&bytes));
+}
+
 /// **A new segment and its spare start with a small reservation**, not a
 /// whole segment's blocks, which hundreds of shards on one disk would run
 /// out of.

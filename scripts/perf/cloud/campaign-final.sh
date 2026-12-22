@@ -519,13 +519,16 @@ trim_text() {
 }
 
 # kv_nums: summarize.py --kv on stdin -> "append ingress drops cores", empty without a steady window.
+# append is "-" for a build with no append counter.
 kv_nums() {
-  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") printf "%.1f %.1f %.0f %.2f\n", v["ss_append_mb_s"], v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"] }'
+  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") a = sprintf("%.1f", v["ss_append_mb_s"]); else if (v["append_counter"] == "missing") a = "-"; if (a != "") printf "%s %.1f %.0f %.2f\n", a, v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"] }'
 }
 self_test() {
   local got
   got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\n' | kv_nums)"
   [ "${got}" = "12.3 100.0 3 7.50" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nappend_counter=missing\n' | kv_nums)"
+  [ "${got}" = "- 100.0 3 7.50" ] || { echo "!! self-test: kv_nums without an append counter gave '${got}'" >&2; return 1; }
   [ -z "$(printf '' | kv_nums)" ] || { echo "!! self-test: kv_nums on empty input" >&2; return 1; }
   grep -q -- '"--kv"' "${here}/summarize.py" || { echo "!! self-test: summarize.py has no --kv" >&2; return 1; }
   echo "self-test: kv parsing ok"
@@ -871,7 +874,9 @@ headline() {
   esac
   read -r a i d c <<<"$(cell_nums "${dir}")"
   if [ -z "${a}" ]; then echo "no steady window; $(ackpcts "${dir}"); $(ack_proof "${dir}")"; return; fi
-  echo "append ${a} MB/s, ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(ack_proof "${dir}")"
+  local app="append ${a} MB/s"
+  [ "${a}" != - ] || app="no append counter (ingress is accepted bytes, not bytes on disk)"
+  echo "${app}, ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(ack_proof "${dir}")"
 }
 metric() {   # metric <cell> <mem|dur>: the number the gate compares
   local a i d c
@@ -923,7 +928,7 @@ run_entry() {   # 0 ran, 2 already done, 1 could not start
 
 # ------------------------------------------------------------- stage 0 gate
 gate_check() {
-  local s i t m p b fl k lbl nv ov v ref line bad=0 incomplete=0 spec name
+  local s i t m p b fl k lbl nv ov v c by ref line bad=0 incomplete=0 spec name
   # One retry for gate cells that did not finish; a flaky cell should not end the campaign.
   for ((i = 0; i < M; i++)); do
     [ "${PSTEP[i]}" = s0 ] || continue
@@ -936,10 +941,18 @@ gate_check() {
     set -- ${s}
     m="$1"; p="$2"; b="$3"; fl="$4"; k="$5"
     lbl="$(shape_label "${m}" "${p}" "${b}" "${fl}" "${k}")"
-    nv=""; ov=""
+    nv=""; ov=""; by="${m}"
+    # One build without an append counter puts both sides on accepted bytes.
+    if [ "${m}" = dur ]; then
+      for t in $(seq 1 "${GATE_TRIALS}"); do
+        for c in "s0-new-${lbl}-t${t}" "s0-p9-${lbl}-t${t}"; do
+          if is_done "${c}" && [ "$(metric "${c}" dur)" = - ]; then by=mem; fi
+        done
+      done
+    fi
     for t in $(seq 1 "${GATE_TRIALS}"); do
-      if is_done "s0-new-${lbl}-t${t}"; then v="$(metric "s0-new-${lbl}-t${t}" "${m}")"; [ -n "${v}" ] && nv="${nv:+${nv},}${v}"; fi
-      if is_done "s0-p9-${lbl}-t${t}"; then v="$(metric "s0-p9-${lbl}-t${t}" "${m}")"; [ -n "${v}" ] && ov="${ov:+${ov},}${v}"; fi
+      if is_done "s0-new-${lbl}-t${t}"; then v="$(metric "s0-new-${lbl}-t${t}" "${by}")"; [ -n "${v}" ] && nv="${nv:+${nv},}${v}"; fi
+      if is_done "s0-p9-${lbl}-t${t}"; then v="$(metric "s0-p9-${lbl}-t${t}" "${by}")"; [ -n "${v}" ] && ov="${ov:+${ov},}${v}"; fi
     done
     line="$(python3 -I -c '
 import sys, statistics as st
@@ -952,6 +965,7 @@ d = (n / o - 1) * 100 if o else 0.0
 print("%s: new %.1f p9 %.1f MB/s, %+.1f%% (new %s, p9 %s)%s" % (lab, n, o, d, "/".join("%.1f" % x for x in new), "/".join("%.1f" % x for x in old), "  SLOWER" if d < -pct else ""))
 sys.exit(1 if d < -pct else 0)' "${lbl}" "${nv}" "${ov}" "${GATE_PCT}" "${GATE_TRIALS}")"
     case $? in 0) ;; 2) incomplete=1 ;; *) bad=1 ;; esac
+    [ "${by}" = "${m}" ] || line="${line} [both sides accepted bytes, not appended: a build has no append counter]"
     plog "  gate ${line}"
   done
   if [ "${bad}" = 1 ] || [ "${incomplete}" = 1 ]; then
