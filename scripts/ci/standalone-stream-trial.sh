@@ -33,7 +33,7 @@ secs=${5:?seconds}; out=${6:?output file}
 for n in "$payload" "$batch" "$secs"; do
   [[ "$n" =~ ^[0-9]{1,9}$ ]] || { echo "payload, batch and seconds must be numbers" >&2; exit 2; }
 done
-publishers=16 in_flight=64
+publishers=${PUBLISHERS:-16} in_flight=64
 if [ -n "${IN_FLIGHT:-}" ]; then
   [[ "$IN_FLIGHT" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "IN_FLIGHT must be a number" >&2; exit 2; }
   publishers=1 in_flight=$IN_FLIGHT
