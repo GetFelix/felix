@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797913676020,
+  "lastUpdate": 1797914506423,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112728,6 +112728,72 @@ window.BENCHMARK_DATA = {
             "range": "196.15",
             "unit": "us",
             "extra": "trials: 5\nmedian: 509.00\nmean: 563.20\nstdev: 196.15\ncv: 34.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5ef37980fbdb3c3c51c45cbb38850971061a114a",
+          "message": "Commit trims, forwarding and MQTT fixes (#4048)\n\nFour reviewed fixes for main that kept conflicting in the same design doc. They land together to save two CI rounds. No code conflicted between them. Each was reviewed on its own PR, which has the details.\n\n## A refused atomic commit no longer stops trims (#4041)\n\nOne refused commit made a stream refuse head trims, and retention with them, until its leader changed. Only a commit that landed does that now. The same change as #4024.\n\n## Brokers outside a moved shard name its new leader (#4035: #3992)\n\nThey kept naming a broker of the old set. A client that entered through them could be refused while that broker was down.\n\n## A forward meant for a deleted stream or cache is refused (#4035: #3998)\n\nThe sender now names the incarnation it routed to, and the owner compares it with the group it uses. Before, a write could land in a stream created again under the same name.\n\n## MQTT publishes through a broker without a copy (as #4043 on 0.8: #4030)\n\nThey were refused. They are now forwarded to the leader, as native and Kafka publishes are. A shard in a region that cannot be routed to is refused at once.\n\n## Docs\n\n`docs/per-shard-raft.md` was at its length limit, so it is cut by about 150 lines: finished plan steps, superseded options and old measurements. Decisions and their reasons stay.\n\nThe same changes as on release/0.8.\n\nSpec-Unaffected: request routing, when a refused commit stops trims, docs and tests. Group membership, elections, commit and the lease rules do not change.",
+          "timestamp": "2026-12-22T04:35:25Z",
+          "tree_id": "274264a080db3360d1af1ff6d846ec23f95ff863",
+          "url": "https://github.com/GetFelix/felix/commit/5ef37980fbdb3c3c51c45cbb38850971061a114a"
+        },
+        "date": 1797914485265,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 89,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 89.00\nstdev: 1.00\ncv: 1.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 128,
+            "range": "3.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 128.00\nmean: 126.00\nstdev: 3.74\ncv: 2.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 167,
+            "range": "439.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 167.00\nmean: 363.20\nstdev: 439.84\ncv: 121.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 122,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 122.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 244,
+            "range": "3.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 244.00\nmean: 244.20\nstdev: 3.77\ncv: 1.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 352,
+            "range": "135.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 352.00\nmean: 386.40\nstdev: 135.16\ncv: 34.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
