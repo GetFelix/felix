@@ -106,9 +106,13 @@ the wait ends fails over, exactly as it did without a handoff. `0` turns the
 handoff off.
 
 A shard still led here when the wait ends fails over by election: its Raft group
-picks a new leader among the other copies. A record a majority holds is not
-lost, so nothing acknowledged goes missing, but the shard refuses writes until
-the election finishes.
+picks a new leader among the other copies. The shard refuses writes until the
+election finishes. A record a majority holds is not lost, so nothing a `Quorum`
+stream acknowledged goes missing. A `Leader` stream answers once its leader has
+the record, and a stopping broker does not wait for its followers to catch up
+([#4013](https://github.com/GetFelix/felix/issues/4013)). If they were behind,
+the records only it held are lost. Use `Quorum` for a stream that cannot lose
+them, or raise the timeout so the handoff finishes.
 
 A leadership hand-over copies nothing, so replicated shards go quickly. Watch
 `felix_broker_shutdown_handoff_duration_ms` and size the timeout from it. A
