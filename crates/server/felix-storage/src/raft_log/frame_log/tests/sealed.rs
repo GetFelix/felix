@@ -6,9 +6,9 @@ use felix_keys::HybridPrivateKey;
 use super::*;
 use crate::encryption::Keyring;
 use crate::log::Index;
-use crate::segment::frame::SEALED_FORMAT_VERSION;
+use crate::segment::frame::{FRAME_HEADER_LEN, SEALED_FORMAT_VERSION};
 
-fn keys() -> SegmentKeys {
+pub(in crate::raft_log::frame_log) fn keys() -> SegmentKeys {
     let tenant = HybridPrivateKey::generate().expect("tenant key");
     SegmentKeys::new(
         Keyring::create(b"t", tenant.public_key(), 0)
@@ -17,15 +17,25 @@ fn keys() -> SegmentKeys {
     )
 }
 
-fn sealed_config(keys: &SegmentKeys) -> FrameLogConfig {
+pub(in crate::raft_log::frame_log) fn sealed_config(keys: &SegmentKeys) -> FrameLogConfig {
     FrameLogConfig {
         keys: Some(keys.clone()),
         ..config()
     }
 }
 
-fn open_sealed(dir: &Path, keys: &SegmentKeys) -> Result<FrameLog> {
+pub(in crate::raft_log::frame_log) fn open_sealed(
+    dir: &Path,
+    keys: &SegmentKeys,
+) -> Result<FrameLog> {
     FrameLog::open(dir, LABEL, sealed_config(keys), START, None, &[])
+}
+
+/// Entries 1 to `to` in a sealed log under `keys`, closed.
+pub(in crate::raft_log::frame_log) fn filled_sealed(dir: &Path, keys: &SegmentKeys, to: u64) {
+    let mut log = open_sealed(dir, keys).expect("open");
+    append(&mut log, &history(1, to)).expect("append");
+    log.sync().expect("sync");
 }
 
 /// The format version of the segment at `first`.
@@ -414,4 +424,37 @@ fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
         .expect("sealed");
     let log = open_sealed(dir.path(), &keys).expect("reopen");
     assert_eq!(entries(&log, 1, 21), history(1, 20));
+}
+
+/// **`verify_all` checks a sealed log's every frame, and without the key says
+/// which key it lacks** in place of opening.
+#[test]
+fn verify_all_checks_a_sealed_log_and_names_a_missing_key() {
+    let dir = new_dir();
+    let keys = keys();
+    filled_sealed(dir.path(), &keys, 12);
+    let verify = |keys: Option<&SegmentKeys>| {
+        let config = FrameLogConfig {
+            verify_all: true,
+            keys: keys.cloned(),
+            ..config()
+        };
+        FrameLog::open(dir.path(), LABEL, config, START, None, &[])
+    };
+    drop(verify(Some(&keys)).expect("a sound log"));
+    let refused = verify(None).expect_err("no key");
+    assert!(
+        matches!(&refused, StorageError::Corruption(detail)
+            if matches!(detail.kind, CorruptionKind::SegmentKey { .. })),
+        "{refused}"
+    );
+
+    // The first frame's body, which an ordinary open does not read.
+    let first = segment_path(dir.path(), Index::new(1));
+    let mut bytes = std::fs::read(&first).expect("read");
+    bytes[(SEALED_FRAME_SEGMENT_HEADER_LEN + FRAME_HEADER_LEN + 2) as usize] ^= 0xFF;
+    std::fs::write(&first, bytes).expect("rot");
+    drop(open_sealed(dir.path(), &keys).expect("an ordinary open"));
+    let refused = verify(Some(&keys)).expect_err("rot");
+    assert!(refused.to_string().contains("checksum"), "{refused}");
 }

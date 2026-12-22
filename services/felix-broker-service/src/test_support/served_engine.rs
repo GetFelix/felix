@@ -11,7 +11,6 @@
 //! engine serves every key of any kind, for tests that say nothing of the
 //! lease.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use felix_common::random::HashMap;
@@ -19,7 +18,7 @@ use felix_replication::raft::MemoryRefusal;
 
 use crate::cluster::lease::LeaseState;
 use crate::shards::{ShardKey, ShardKind};
-use felix_router::{Resolution, ShardRouter};
+use felix_router::{NodeAt, Resolution, ShardRouter};
 
 use crate::shards::routing::{Dispatch, EngineShards, IngressRouter, Taken, to_router_key};
 use crate::shards::watch::ShardAssignment;
@@ -128,7 +127,7 @@ impl EngineShards for ServedEngine {
         Box::pin(std::future::ready(Taken::new()))
     }
 
-    fn dispatch(&self, key: &ShardKey, _: &dyn Fn(&str) -> Option<SocketAddr>) -> Option<Dispatch> {
+    fn dispatch(&self, key: &ShardKey, _: &dyn Fn(&str) -> Option<NodeAt>) -> Option<Dispatch> {
         let generation = match &self.router {
             None => GENERATION,
             Some(router) => match router.resolve(&to_router_key(key)) {

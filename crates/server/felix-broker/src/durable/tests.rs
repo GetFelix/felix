@@ -285,9 +285,11 @@ pub(crate) mod frames {
                 index_spacing_bytes: 4096,
                 preallocate: false,
                 repair_checksum_tail: false,
+                verify_all: false,
                 keys: None,
             },
             fsync_mode: FsyncMode::None,
+            max_records_per_read: 10_000,
             sealed_cache: felix_storage::log::SealedFileCache::new(256),
         };
         FrameStore::open(dir, "t/ns/raft/0", config).expect("open")

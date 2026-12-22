@@ -23,7 +23,7 @@
 #
 # Knobs: AB_PAIRS, AB_PAYLOADS (4096 256), AB_KEYS (48, Felix keys),
 # AB_STREAMS (NATS streams, default AB_KEYS), AB_TRIALS (4, even), FELIX_BEST_REF
-# (main), FELIX_BEST_ENV and FELIX_BEST_CLIENT_ENV (session A's shapes
+# (main), FELIX_LABEL (a version for the Felix cells' names), FELIX_BEST_ENV and FELIX_BEST_CLIENT_ENV (session A's shapes
 # profile), and the nats-lib.sh shape knobs for NATS (FAST_WINDOW, ...).
 set -uo pipefail
 # shellcheck source=scripts/perf/cloud/nats/nats-lib.sh
@@ -56,7 +56,7 @@ felix_ab() {
   [ -n "${fsync}" ] && env="$(printf '%s' "${env}" | sed -E "s/FELIX_DURABLE_FSYNC_MODE=[a-z_]+/FELIX_DURABLE_FSYNC_MODE=${fsync}/")"
   if [ "${RESUME}" = 1 ] && [ -e "${OUT}/cells/$(tagged "${name}")/done" ]; then log "skip ${name} (done)"; return 0; fi
   nats_agent_on "${NATS_VM}" "nats-agent stop
-felix-agent wipe
+$(felix_clear_cmd)
 nats-agent trim" > "${OUT}/system/nats/ab-felix-prep.txt" 2>&1 || {
     echo "!! could not hand the broker to Felix; see ${OUT}/system/nats/ab-felix-prep.txt" >&2
     FAILED_CELLS="${FAILED_CELLS} ${name}"; return 0; }
@@ -66,7 +66,7 @@ nats-agent trim" > "${OUT}/system/nats/ab-felix-prep.txt" 2>&1 || {
   # shellcheck disable=SC2086 # FELIX_BEST_ENV is a list of KEY=VALUE words
   stage "${FELIX_BEST_REF}" ${env}
   # shellcheck disable=SC2046 # ingest_flags prints words
-  CELL_LOADGEN_ENV="${FELIX_BEST_CLIENT_ENV}" cell "${name}" "${NGEN}" \
+  CELL_LOADGEN_ENV="${FELIX_BEST_CLIENT_ENV}" felix_cell "${stream}" "${name}" "${NGEN}" \
     $(PAYLOAD="${p}" BATCH="${b}" IN_FLIGHT="${f}" ingest_flags "${stream}" "${AB_KEYS}" "${PUBS_PER_GEN}")
 }
 
@@ -85,7 +85,7 @@ pair() {
     per-async) fstream=perf-durable; fb=64; ff=64; fsync=periodic; nmode=default; nkind=js-async; nwin="${AB_ASYNC_WINDOW}"; nflow=1 ;;
     *) echo "!! unknown pair ${pr}" >&2; return 0 ;;
   esac
-  local fname="ab-felix-${pr}-p${p}-k${AB_KEYS}-t${t}" nname="ab-nats-${pr}-p${p}-s${AB_STREAMS}-t${t}"
+  local fname="ab-felix-${FELIX_LABEL:+${FELIX_LABEL}-}${pr}-p${p}-k${AB_KEYS}-t${t}" nname="ab-nats-${pr}-p${p}-s${AB_STREAMS}-t${t}"
   if [ "${first}" = 1 ]; then
     felix_ab "${fname}" "${fstream}" "${p}" "${fb}" "${ff}" "${fsync}"
     nats_cell "${nname}" "${nmode}" "${nkind}" "${p}" "${AB_NATS_PUBS}" "${nwin}" "${nflow}" "${AB_STREAMS}"

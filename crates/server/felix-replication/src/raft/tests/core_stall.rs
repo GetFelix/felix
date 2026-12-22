@@ -6,6 +6,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use felix_storage::raft_log::SlowCall;
+
 use super::*;
 
 /// How long the leader's flushes are held: one slow fsync.
@@ -30,12 +32,20 @@ async fn longest_answer(
     raft: &openraft::Raft<ShardTypes, machine::Machine>,
     window: Duration,
 ) -> Duration {
+    longest_answer_at(raft, window).await.0
+}
+
+/// As [`longest_answer`], with when it was asked.
+async fn longest_answer_at(
+    raft: &openraft::Raft<ShardTypes, machine::Machine>,
+    window: Duration,
+) -> (Duration, Instant) {
     let until = Instant::now() + window;
-    let mut longest = Duration::ZERO;
+    let mut longest = (Duration::ZERO, Instant::now());
     while Instant::now() < until {
         let asked = Instant::now();
         let _ = tokio::time::timeout(PATIENCE, raft.with_raft_state(|_| ())).await;
-        longest = longest.max(asked.elapsed());
+        longest = longest.max((asked.elapsed(), asked));
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     longest
@@ -440,8 +450,124 @@ async fn a_paced_leader_spreads_the_wait_and_keeps_answering() {
 /// follower's flushes held, the writes it is sent fill segments past their
 /// ceiling, and its core keeps answering: it writes past the ceiling
 /// instead of waiting.
+///
+/// The core does await its own writes, so a disk that stalls can hold it up.
+/// Only that is tried again; a wait in our code fails at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_core_never_waits_on_a_pending_seal() {
+    const TRIES: u32 = 3;
+    for attempt in 1..=TRIES {
+        let answer = answer_with_a_follower_seal_held(None).await;
+        if answer.took < CORE_BOUND {
+            return;
+        }
+        answer.print(attempt);
+        assert!(
+            answer.is_slow_disk(),
+            "the follower's core waited {:?} while a seal was held, {:?} of it not in a write",
+            answer.took,
+            answer.outside_writes()
+        );
+    }
+    panic!("the follower's core answered nothing for {CORE_BOUND:?} in each of {TRIES} tries");
+}
+
+/// The test above tells a slow write from a wait by the split the log
+/// reports, so a write that takes long shows up there as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_write_under_a_held_seal_is_reported_as_a_write() {
+    const SLOW: Duration = Duration::from_millis(600);
+    let answer = answer_with_a_follower_seal_held(Some(SLOW)).await;
+    assert!(answer.took >= CORE_BOUND, "{answer:?}");
+    assert!(
+        answer.calls.iter().any(|call| call.wrote >= SLOW),
+        "{answer:?}"
+    );
+}
+
+/// What counts as a slow disk: only time inside the log's file writes, and
+/// only the part of it the core's silence covers.
+#[test]
+fn only_time_in_a_write_counts_as_a_slow_disk() {
+    let ms = Duration::from_millis;
+    let asked = Instant::now() + ms(1000);
+    let answer = |began: Instant, took: u64, wrote: u64| Answer {
+        took: ms(600),
+        asked,
+        after_hold: ms(1000),
+        calls: vec![SlowCall {
+            call: "append",
+            began,
+            took: ms(took),
+            started_after: Duration::ZERO,
+            wrote: ms(wrote),
+            backed_off: Duration::ZERO,
+            polled_late: ms(took - wrote),
+        }],
+    };
+    assert!(answer(asked, 600, 595).is_slow_disk());
+    assert!(!answer(asked, 600, 0).is_slow_disk(), "a wait");
+    assert!(!answer(asked, 600, 300).is_slow_disk(), "half of it a wait");
+    let over_before = answer(asked - ms(590), 600, 600);
+    assert!(!over_before.is_slow_disk(), "a write that ended early on");
+    let no_call = Answer {
+        calls: Vec::new(),
+        ..answer(asked, 600, 600)
+    };
+    assert!(!no_call.is_slow_disk(), "no log call at all");
+}
+
+/// The longest a core may go without answering here.
+const CORE_BOUND: Duration = Duration::from_millis(500);
+
+/// The longest a follower's core took to answer while its flushes were held.
+#[derive(Debug)]
+struct Answer {
+    took: Duration,
+    asked: Instant,
+    /// How long after the hold began it was asked.
+    after_hold: Duration,
+    /// The calls into the follower's log that ran meanwhile.
+    calls: Vec<SlowCall>,
+}
+
+impl Answer {
+    /// The part of the wait that no file write of the log accounts for.
+    fn outside_writes(&self) -> Duration {
+        let until = self.asked + self.took;
+        let writes = self.calls.iter().map(|call| {
+            let shared = (call.began + call.took)
+                .min(until)
+                .saturating_duration_since(call.began.max(self.asked));
+            call.wrote.min(shared)
+        });
+        self.took.saturating_sub(writes.sum())
+    }
+
+    /// Whether the wait was a write's, but for what a busy machine adds.
+    fn is_slow_disk(&self) -> bool {
+        self.outside_writes() < Duration::from_millis(100)
+    }
+
+    /// To the process's stderr, which libtest does not capture, so a run
+    /// that passes shows it too.
+    fn print(&self, attempt: u32) {
+        use std::io::Write;
+        let mut text = format!(
+            "held follower seal, try {attempt}: the core took {:?} to answer, asked {:?} into the {SLOW_FLUSH:?} hold\n",
+            self.took, self.after_hold
+        );
+        for call in &self.calls {
+            text += &format!("  {call:?}\n");
+        }
+        let _ = std::io::stderr().write_all(text.as_bytes());
+    }
+}
+
+/// Form a group, hold one follower's flushes while it is written to, and
+/// return its core's longest answer meanwhile. With `slow_write`, one of its
+/// writes takes that much longer.
+async fn answer_with_a_follower_seal_held(slow_write: Option<Duration>) -> Answer {
     const SEGMENT: u64 = 64 * 1024;
     const PAYLOAD: usize = 4 * 1024;
     let mut cluster = Cluster::new(true);
@@ -499,21 +625,33 @@ async fn a_follower_core_never_waits_on_a_pending_seal() {
             })
         })
         .collect();
-    let longest = longest_answer(&following, SLOW_FLUSH).await;
+    let held = Instant::now();
+    if let Some(slow) = slow_write {
+        log.delay_next_write(slow);
+    }
+    let (took, asked) = longest_answer_at(&following, SLOW_FLUSH).await;
     writing.store(false, Ordering::Relaxed);
     for writer in writers {
         writer.await.expect("writer");
     }
     let written = (last() - before) * PAYLOAD as u64;
-    eprintln!("held follower seal: longest core answer {longest:?}, {written} bytes written");
+    eprintln!("held follower seal: longest core answer {took:?}, {written} bytes written");
     assert!(
         written > 3 * SEGMENT,
         "the follower never passed the ceiling ({written} bytes)"
     );
-    assert!(
-        longest < Duration::from_millis(500),
-        "the follower's core answered nothing for {longest:?} while a seal was held"
-    );
+    let mut calls = cluster
+        .runtime(follower)
+        .group(&shard(0))
+        .expect("group")
+        .slow_calls();
+    calls.retain(|call| call.began < asked + took && call.began + call.took > asked);
     assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
     cluster.stop().await;
+    Answer {
+        took,
+        asked,
+        after_hold: asked - held,
+        calls,
+    }
 }

@@ -81,6 +81,18 @@ the leader's log. See
   a point of. Stop a single broker and copy its data directory instead, and
   restore it as described under
   [Restoring a standalone broker](#restoring-a-standalone-broker).
+- **Cache snapshots wait ten minutes for the copy.** A snapshot past the
+  point would leave the copy with nothing to cut back to. So a broker that is
+  asked for its offsets stops snapshotting its caches for ten minutes, and
+  their logs grow by everything written in that time:
+  [leave disk for it](/deployment/production/#disk). A cache shard snapshots
+  anyway once its log has gained 1 GiB, or once the broker's held logs have
+  gained 5 GiB together and its own the most. The broker logs that and counts
+  it in `felix_broker_raft_backup_holds_ended_total`. Asking again starts the
+  ten minutes over, but a cache that has put a snapshot off for twenty minutes
+  takes it anyway, and a broker that restarts forgets the wait. Copy the caches within
+  ten minutes, and check the copy (step 4 below), which finds one that was
+  spoiled.
 
 ## Taking a backup
 
@@ -172,10 +184,19 @@ the leader's log. See
 
    A shard's records are in its `.frames` files. The small files say what the
    group may assume about them. Every shard that has had a leader has these
-   four, and the function refuses a copy without them: `engine` (without it
-   the restore does not read the directory as a Raft copy), `raft-copy` (which
-   copy this is), `ballot` (its vote) and `frames.mark` (how much of the log
-   was synced).
+   four, and the function refuses a copy without them: `engine` (which says
+   Raft wrote the log), `raft-copy` (which copy this is), `ballot` (its vote)
+   and `frames.mark` (how much of the log was synced).
+
+   The rest exist only once something wrote them: `raft-committed`,
+   `raft-epoch`, `raft-floor`, `raft-purged`, `raft-reform-alone`,
+   `raft-reserved`, `raft-reserved-carried`, `raft-snapshot`,
+   `raft-stopped`, `producers.forgotten` and `keyring`.
+
+   Copy the whole directory, never a selection of it. The check in step 4
+   cannot notice every file that is missing. Without `producers.forgotten` a
+   record that a producer sends again can be taken as new, and without
+   `raft-floor` records that retention trimmed can come back.
 
    The function copies the small files first, so that none of them claims more
    than the segments copied after them hold, then a segment the broker has
@@ -183,8 +204,8 @@ the leader's log. See
    segments once. A small or prepared file may be renamed away before it is
    read, and only that is skipped; any other failed `cp` fails the copy. A
    changed `raft-purged` means the broker dropped the start of the log during
-   the copy, and a changed `keyring` that an encrypted shard's data keys changed. The `.fidx` indexes are left out because the broker rebuilds
-   them.
+   the copy, and a changed `keyring` that an encrypted shard's data keys
+   changed. The `.fidx` indexes are left out because the broker rebuilds them.
 
    The copy may run past the point: records are never rewritten in place, so
    the bytes below the point are final, and whatever lands after them is cut
@@ -193,7 +214,38 @@ the leader's log. See
 3. **Store the manifest with the copies.** A copy without its manifest cannot
    be cut back to a committed point.
 
-4. **Back up the control plane's metadata** from a state taken at or after the
+4. **Check the copy, right after making it.** Put
+   the copied directories under one directory per broker, laid out as in the
+   broker's data directory, and run this for each leader in the manifest:
+
+   ```bash
+   felixctl data restore-point --check /backups/nightly-2026-09-27/broker-1 \
+     --point nightly-2026-09-27.backup-point.json --node broker-1
+   ```
+
+   It reads the copy, changes nothing, and decides as the restore does: a
+   copy it passes is one the restore cuts. It verifies the checksum of every
+   record, and that the snapshot and the log of each shard leave no entry out
+   between them. Run it with the broker's `FELIX_DURABLE_*` settings if you
+   changed them. When every shard can be restored it says so and exits 0:
+
+   ```text
+   all 3 logs in /backups/nightly-2026-09-27/broker-1 can be restored to point "nightly-2026-09-27"
+   ```
+
+   Otherwise it names each shard that cannot, with the reason, and exits 1. If
+   the reason is that a snapshot covers the point, or that the log was purged,
+   take a new point and copy again. For a copy that is short, damaged or
+   missing entries, copying that shard again is enough. A copy that a disk
+   error poisoned is refused too: copy it again once the broker has replaced
+   its own.
+
+   `restore-point` holds no tenant key. On a cluster with an encryption root
+   key ([`FELIX_ENCRYPTION_ROOT_KEY_FILE`](/reference/environment-variables/#felix_encryption_root_key_file))
+   it cannot check or restore an encrypted copy yet, and says so. Copying the
+   shard again does not help.
+
+5. **Back up the control plane's metadata** from a state taken at or after the
    point, so every stream and assignment the point names exists in it. That is
    a storage-layer snapshot of the members' volumes (see
    [Metadata Raft](/architecture/metadata-raft/) and the Kubernetes
@@ -282,7 +334,8 @@ offset gap above). Run these in order.
    moved on cannot be cut back. It also refuses when the record below the
    point was written in another term than the point records: the leader
    lost a `Leader` write and a newer leader wrote over it before the copy.
-   Take a new point and copy again.
+   Take a new point and copy again. The restore makes every check that
+   `--check` makes, so it reads each copy in full before it cuts it.
 
 4. **Start every broker.** The Raft shards stay "not ready" and wait for a
    re-form; nothing is lost by waiting.
@@ -443,7 +496,7 @@ every copy of a shard is rebuilt this way: for that, restore from a backup point
 
 Keep taking backup points and copying the leaders' shard directories as
 described above, and keep the metadata backups. `felixctl backup-point` and the
-live copies change nothing on the cluster, and the Raft restore above is the
+live copies change no data on the cluster, and the Raft restore above is the
 way back from them.
 
 ## See also

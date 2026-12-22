@@ -174,6 +174,13 @@ pub enum CorruptionKind {
         needed: u64,
         available: u64,
     },
+    /// A Raft log does not hold the entries at indexes `first` to `last`, and
+    /// no snapshot stands in for them: segments are gone, or the copy's files
+    /// were read before and after a purge.
+    EntriesMissing {
+        first: u64,
+        last: u64,
+    },
     /// A batch frame header did not verify, so its length cannot be trusted.
     FrameHeaderChecksum {
         expected: u32,
@@ -347,6 +354,11 @@ impl fmt::Display for CorruptionKind {
             CorruptionKind::FrameHeaderCut { needed, available } => write!(
                 f,
                 "file ends inside a batch frame header: its unverified kind asks for {needed} bytes, {available} remain"
+            ),
+            CorruptionKind::EntriesMissing { first, last } => write!(
+                f,
+                "entries {first} to {last} are missing: they are not in the log, and its snapshot \
+                 and purged id do not account for them"
             ),
             CorruptionKind::FrameHeaderChecksum { expected, found } => write!(
                 f,

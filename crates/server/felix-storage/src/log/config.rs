@@ -197,7 +197,9 @@ impl SealedFileCache {
 
 impl std::fmt::Debug for SealedFileCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SealedFileCache").finish_non_exhaustive()
+        f.debug_struct("SealedFileCache")
+            .field("capacity", &self.0.capacity())
+            .finish_non_exhaustive()
     }
 }
 

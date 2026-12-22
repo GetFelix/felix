@@ -106,7 +106,7 @@ which matters when you have many small shards. Retention runs every
 `FELIX_DURABLE_RETENTION_INTERVAL_SECONDS` (60), so usage overshoots between
 passes.
 
-Leave room for three things the formula leaves out:
+Leave room for four things the formula leaves out:
 
 - **A copy that is behind.** A shard's leader keeps the records a copy still
   needs for as long as that copy answers, so the shard grows past its bound on
@@ -115,13 +115,19 @@ Leave room for three things the formula leaves out:
 - **Copies in flight.** A move, a restore or a drain copies a whole shard log
   to another broker. Placement starts a bounded number per pass; keep free
   space for a few shard logs on every broker.
+- **A backup under way.** Reading a broker's backup offsets holds its cache
+  snapshots back for ten minutes, and the caches' logs grow by what is written
+  meanwhile: up to 1 GiB for a shard and 5 GiB for the broker, a tenth of the
+  chart's default 50 GiB volume. Past either, snapshots resume and
+  `felix_broker_raft_backup_holds_ended_total` counts it. Anyone who can reach
+  the metrics port can start a hold, so keep that space free on every broker.
 - **Retention that cannot trim.** A shard's leader that cannot hide what
   retention drops counts `felix_broker_raft_retention_trims_refused_total`, and
   the shard grows until a pass succeeds. See
   [A broker's disk is filling](/deployment/diagnosing/#a-brokers-disk-is-filling).
 
-Log-backed caches compact rather than evict, at up to
-`FELIX_STORAGE_COMPACTION_BYTES_PER_SEC`. The other storage knobs are under
+A cache shard snapshots its state and drops the log below the snapshot. The
+storage knobs are under
 [Durable storage](/reference/environment-variables/#durable-storage-configuration).
 
 ### CPU and network
