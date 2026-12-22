@@ -67,6 +67,11 @@ fi
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib.sh
 source "${here}/lib.sh"
+if [ "${CLOUD}" = azure ]; then
+  : "${AZ_TIMEOUT:=2400}"   # a deployment is one call
+  # shellcheck source=campaign-lib.sh
+  source "${here}/campaign-lib.sh"
+fi
 : "${BROKER_VM_SIZE:=$(provider_default_size broker)}"
 : "${LOADGEN_VM_SIZE:=$(provider_default_size loadgen)}"
 : "${CONTROLPLANE_VM_SIZE:=$(provider_default_size controlplane)}"
@@ -114,10 +119,65 @@ echo ">> session ${SESSION}: tier ${TIER}, ${LOCATION}, brokers from ${release_d
 echo "   loadgen from ${loadgen_spec}"
 provider_check
 provider_preflight
+
+# ------------------------------------------------------------------- the money (Azure)
+# From here to the end, something must hold a stop time for the VMs, and a failure must not
+# leave them billing: before Azure's shutdown is confirmed on every VM the group is deleted, and
+# after that the VMs are deallocated and the group kept for a look.
+stage=""
+provision_exit() {
+  local rc=$?
+  set +e
+  trap '' INT TERM HUP
+  [ -z "${BLOCK_PID}" ] || stop_tree "${BLOCK_PID}"
+  if [ "${rc}" != 0 ]; then
+    case "${stage}" in
+      creating)
+        echo "!! session.sh failed before every VM had a confirmed shutdown; deleting ${group}" >&2
+        provider_teardown && spend_note gone ;;
+      stoppable)
+        echo "!! session.sh failed; deallocating ${group}. SESSION=${SESSION} ${here}/teardown.sh deletes it" >&2
+        dealloc ;;
+    esac
+  fi
+  release_campaign
+  exit "${rc}"
+}
+if [ "${CLOUD}" = azure ]; then
+  shutdown_time=0000; session_id=dry-run
+  stop_hours="${TEARDOWN_AFTER_H:-8}"; [ "${stop_hours}" -le 23 ] || stop_hours=23
+fi
+if [ "${CLOUD}" = azure ] && [ "${DRY_RUN:-0}" != 1 ]; then
+  claim_campaign
+  trap provision_exit EXIT
+  trap 'exit 143' INT TERM HUP
+  [ "${NEW_BUDGET:-0}" != 1 ] || new_ledger
+  other_sessions_ok
+  state="$(provider_group_state)"
+  [ "${state}" = gone ] || { echo "!! ${group} already exists (${state}); tear it down or use another SESSION" >&2; exit 1; }
+  session_id="$(openssl rand -hex 16)"
+  echo "${session_id}" > "${FELIX_PERF_STATE}/${SESSION}.id"
+  data_disk=1; [ "${USE_LOCAL_NVME:-false}" != true ] || data_disk=0
+  idle="$(idle_price "${BROKER_COUNT:-3}" "${LOADGEN_COUNT:-1}" "${data_disk}")"
+  rate="$(awk -v b="$(vm_price "${BROKER_VM_SIZE}")" -v nb="${BROKER_COUNT:-3}" -v g="$(vm_price "${LOADGEN_VM_SIZE}")" -v ng="${LOADGEN_COUNT:-1}" \
+    -v g0="$(vm_price "${LOADGEN0_VM_SIZE:-${LOADGEN_VM_SIZE}}")" -v c="$(vm_price "${CONTROLPLANE_VM_SIZE}")" 'BEGIN { printf "%.3f", nb * b + (ng - 1) * g + g0 + c }')"
+  left="$(seconds_left "${stop_hours}" "${rate}" "${idle}")" || { echo "!! ${left}" >&2; exit 1; }
+  stop_at=$(( $(date +%s) + left ))
+  shutdown_time="$(utc "${stop_at}" %H%M)"
+  spend_note start; spend_note rate "${rate}"; spend_note idle "${idle}"
+  stage=creating
+fi
 provider_create_session
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo ">> dry run: nothing was created" >&2
   exit 0
+fi
+
+if [ "${CLOUD}" = azure ]; then
+  # shellcheck disable=SC2046 # a list of names
+  provider_confirm_stop "${shutdown_time}" $(provider_expected_vms) || exit 1
+  spend_note until "${stop_at}"
+  DEADLINE="${stop_at}"
 fi
 
 # The inventory is the contract between the session's scripts.
@@ -170,11 +230,9 @@ BROKER_LOCAL_SSDS=${BROKER_LOCAL_SSDS}
 GINV
 fi
 echo ">> inventory: ${here}/sessions/${SESSION}.env"
-if [ "${CLOUD}" = azure ] && [ "${DRY_RUN:-0}" != 1 ]; then
-  # Billing has started, and provisioning can still fail or hang. A campaign adds its price.
-  mkdir -p "${here}/sessions/logs"
-  echo "$(date +%s) ${SESSION} start" >> "${SPEND_LEDGER:-${here}/sessions/logs/spend.log}"
-  provider_stop_after 3 || echo "!! could not set the VMs' auto-shutdown; they run until you stop them" >&2
+if [ "${CLOUD}" = azure ]; then
+  BROKER_IPS="${brokers}"; LOADGENS="${loadgens}"   # what dealloc reads
+  stage=stoppable
 fi
 
 # Wait for cloud-init via run-command (not SSH): the loadgen writes the
@@ -224,8 +282,9 @@ ASSIGNMENTS_OUT="${here}/sessions/${SESSION}-results/system/assignments.txt" \
 
 echo ">> auto-teardown backstop at +${TEARDOWN_AFTER_H:-8}h"
 provider_set_backstop "${TEARDOWN_AFTER_H:-8}"
-if [ "${CLOUD}" = azure ] && [ "${DRY_RUN:-0}" != 1 ]; then
-  provider_stop_after "${TEARDOWN_AFTER_H:-8}" || echo "!! could not set the VMs' auto-shutdown; they run until you stop them" >&2
+if [ "${CLOUD}" = azure ]; then
+  left="$(seconds_left "${stop_hours}" "${rate}" "${idle}")" || { echo "!! ${left}" >&2; exit 1; }
+  cloud_stop_at $(( $(date +%s) + left ))
 fi
 
 echo ">> ready. Next: a driver (session-a.sh / session-b.sh / session-c.sh) or run.sh, e.g."

@@ -1,40 +1,135 @@
 #!/usr/bin/env bash
-# What both campaigns do about money: a deadline that stops them and the VMs, a spend ledger,
-# and a verified deallocate on every way out. Sourced, never run.
+# What session.sh and both campaigns do about money: one ledger of what was spent, a stop time
+# that Azure holds, one campaign at a time, and a verified deallocate on every way out. Sourced,
+# never run.
 #
-# The deadline is also set in Azure, as each VM's auto-shutdown time, which deallocates it. So
-# it holds when this machine sleeps, crashes or is unplugged.
+# The stop time is each VM's auto-shutdown schedule, which deallocates it. So it holds when this
+# machine sleeps, crashes or is unplugged.
 
 : "${MAX_SPEND:=45}"          # dollars, over every session in the ledger
-: "${SPEND_RESERVE:=1}"       # dollars kept back for deallocating
+: "${SPEND_RESERVE:=1}"       # dollars kept back for deallocating, and disks until teardown
 : "${KEEP_HOURS:=1}"          # NO_DEALLOC=1 keeps the VMs this long, then Azure deallocates them
 : "${RUNCMD_TIMEOUT:=900}"    # seconds a run-command call may take
 : "${AZ_TIMEOUT:=600}"        # seconds any other az call may take
 export RUNCMD_TIMEOUT AZ_TIMEOUT   # provider/azure.sh applies them, in child scripts too
-_campaign_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# One line per event: <epoch> <session> start|rate|until|stop [value]. Start a new file for a
-# new budget.
-: "${SPEND_LEDGER:=${_campaign_dir}/sessions/logs/spend.log}"
+# Outside every checkout, so that another worktree, or a deleted one, does not start from $0.
+: "${FELIX_PERF_STATE:=${HOME}/.local/state/felix-perf}"
+SPEND_LEDGER="${FELIX_PERF_STATE}/spend.log"
+LEDGER_HEAD="felix-perf-ledger 1"
+CAMPAIGN_LOCK="${FELIX_PERF_STATE}/campaign.lock"
 DEADLINE=0
 VMS_STARTED=0
 BLOCK_PID=""
+LOCK_HELD=0
 
-spend_note() { mkdir -p "$(dirname "${SPEND_LEDGER}")"; echo "$(date +%s) ${SESSION} $*" >> "${SPEND_LEDGER}"; }
-# spent: dollars so far. A session without a rate counts at the dearer cluster price.
-spent() {
-  [ -s "${SPEND_LEDGER}" ] || { echo 0.00; return; }
+declare -F plog >/dev/null || plog() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+# -------------------------------------------------------------- one at a time
+# claim_campaign: session.sh and the campaigns share one budget, so only one of them runs. A
+# lock left by a crash is not taken over: whoever removes it has looked at the VMs first.
+claim_campaign() {
+  mkdir -p "${FELIX_PERF_STATE}"
+  if mkdir "${CAMPAIGN_LOCK}" 2>/dev/null; then
+    echo "$$ ${SESSION} $(basename "$0")" > "${CAMPAIGN_LOCK}/owner"; LOCK_HELD=1
+    return 0
+  fi
+  local owner; owner="$(cat "${CAMPAIGN_LOCK}/owner" 2>/dev/null)"
+  if [ -n "${owner}" ] && kill -0 "${owner%% *}" 2>/dev/null; then
+    echo "!! another campaign or session.sh is running (${owner}); they share one budget, so run one at a time" >&2
+  else
+    echo "!! ${CAMPAIGN_LOCK} was left by a run that died (${owner:-unknown}); check its VMs, then remove that directory" >&2
+  fi
+  return 1
+}
+release_campaign() {
+  [ "${LOCK_HELD}" = 1 ] || return 0
+  rm -f "${CAMPAIGN_LOCK}/owner"; rmdir "${CAMPAIGN_LOCK}"; LOCK_HELD=0
+}
+
+# -------------------------------------------------------------------- prices
+# Dollars an hour, Azure retail list for centralus and westus3 (prices.azure.com, 2026-10-22).
+vm_price() {
+  case "$1" in
+    Standard_L8as_v4) echo 0.677 ;;
+    Standard_L4as_v4) echo 0.388 ;;
+    Standard_D4as_v5) echo 0.194 ;;
+    Standard_D2as_v5) echo 0.0972 ;;
+    *) echo 1.0 ;;   # not listed: high on purpose
+  esac
+}
+# idle_price <brokers> <generators> <broker data disk 0|1>: what bills while the VMs are
+# deallocated, until teardown. Premium SSD P10 for a generator's OS disk and a broker's data
+# disk, P4 for the other OS disks, and the public address.
+idle_price() { awk -v b="$1" -v g="$2" -v d="$3" 'BEGIN { printf "%.3f", (g + b * d) * 0.027 + (b + 1) * 0.0072 + 0.005 }'; }
+
+# -------------------------------------------------------------------- ledger
+# <epoch> <session> <event> [value], after a header line:
+#   start          VMs may be billing        rate, idle   dollars an hour, running and deallocated
+#   until <epoch>  Azure stops them then     stop, gone   verified deallocated, verified deleted
+# A lost ledger is not started again here, where it would read as $0.
+spend_note() { [ -s "${SPEND_LEDGER}" ] && echo "$(date +%s) ${SESSION} $*" >> "${SPEND_LEDGER}"; }
+# ledger_ok: a missing or damaged ledger is not an empty one.
+ledger_ok() {
+  [ -s "${SPEND_LEDGER}" ] || { echo "!! no spend ledger at ${SPEND_LEDGER}; restore it, or start a new budget with NEW_BUDGET=1 ./session.sh" >&2; return 1; }
+  awk -v head="${LEDGER_HEAD}" '
+    NR == 1 { if ($0 != head) bad = 1; next }
+    $1 !~ /^[0-9]+$/ || $2 == "" || $3 !~ /^(start|rate|idle|until|stop|gone)$/ { bad = 1 }
+    $3 ~ /^(rate|idle|until)$/ && $4 !~ /^[0-9.]+$/ { bad = 1 }
+    END { exit bad }' "${SPEND_LEDGER}" || { echo "!! ${SPEND_LEDGER} is damaged; not guessing what was spent" >&2; return 1; }
+}
+new_ledger() {
+  [ ! -e "${SPEND_LEDGER}" ] || { echo "!! NEW_BUDGET=1, but ${SPEND_LEDGER} exists; move it away first" >&2; return 1; }
+  mkdir -p "${FELIX_PERF_STATE}"; echo "${LEDGER_HEAD}" > "${SPEND_LEDGER}"
+}
+# spend_by_session: "<session> <dollars> running|idle|gone" per line. A session without a rate
+# counts at the dearer cluster price.
+spend_by_session() {
+  ledger_ok || return 1
   awk -v now="$(date +%s)" '
-    function close_at(s, t) { if (s in open) { if ((s in until) && until[s] < t) t = until[s]; if (t > open[s]) secs[s] += t - open[s]; delete open[s] } }
-    $3 == "start" { if ((($2 in until) && until[$2] < $1)) close_at($2, $1); if (!($2 in open)) { open[$2] = $1; delete until[$2] } }
+    function close_at(s, t) {
+      if (!(s in open)) return
+      if ((s in until) && until[s] < t) t = until[s]
+      if (t > open[s]) secs[s] += t - open[s]
+      delete open[s]
+    }
+    NR == 1 { next }
+    !($2 in first) { first[$2] = $1; order[++n] = $2 }
+    $3 == "start" { if (($2 in until) && until[$2] < $1) close_at($2, $1); if (!($2 in open)) { open[$2] = $1; delete until[$2] }; delete gone[$2] }
     $3 == "until" { until[$2] = $4 }
     $3 == "rate" { rate[$2] = $4 }
+    $3 == "idle" { idle[$2] = $4 }
     $3 == "stop" { close_at($2, $1) }
+    $3 == "gone" { close_at($2, $1); gone[$2] = $1 }
     END {
-      for (s in rate) close_at(s, now)
-      for (s in open) secs[s] += now - open[s]
-      for (s in secs) t += secs[s] / 3600 * ((s in rate) ? rate[s] : 2.04)
-      printf "%.2f\n", t
+      for (i = 1; i <= n; i++) {
+        s = order[i]
+        state = (s in gone) ? "gone" : ((s in open) && !((s in until) && until[s] <= now)) ? "running" : "idle"
+        close_at(s, now)
+        end = (s in gone) ? gone[s] : now
+        printf "%s %.2f %s\n", s, (secs[s] * ((s in rate) ? rate[s] : 2.04) + (end - first[s]) * ((s in idle) ? idle[s] : 0.15)) / 3600, state
+      }
     }' "${SPEND_LEDGER}"
+}
+spent() { local t; t="$(spend_by_session)" || return 1; printf '%s\n' "${t}" | awk '{ t += $2 } END { printf "%.2f\n", t }'; }
+# others_idle: dollars an hour that other sessions still cost, from their latest idle price.
+others_idle() {
+  spend_by_session | awk -v me="${SESSION}" '$1 != me && $3 != "gone" { print $1 }' | while read -r s; do
+    awk -v s="${s}" '$2 == s && $3 == "idle" { v = $4 } END { print (v == "") ? 0.15 : v }' "${SPEND_LEDGER}"
+  done | awk '{ t += $1 } END { printf "%.3f", t }'
+}
+# other_sessions_ok: say what the rest of the budget went on, and refuse while another session's
+# VMs run.
+other_sessions_ok() {
+  local list s d st
+  list="$(spend_by_session)" || return 1
+  while read -r s d st; do
+    [ -n "${s}" ] && [ "${s}" != "${SESSION}" ] || continue
+    case "${st}" in
+      running) echo "!! session ${s} is still running and spends the same budget (\$${d} so far); stop it first" >&2; return 1 ;;
+      idle) plog "WARN session ${s} is deallocated but not torn down: \$${d} so far, and its disks and address still bill" ;;
+      gone) plog "session ${s} is gone; it spent \$${d}" ;;
+    esac
+  done <<<"${list}"
 }
 
 vm_names() {
@@ -47,30 +142,40 @@ vm_names() {
 # utc <epoch> <format>: BSD and GNU date.
 utc() { date -u -r "$1" "+$2" 2>/dev/null || date -u -d "@$1" "+$2"; }
 
-# cloud_stop_at <epoch>: have Azure deallocate every VM then. Its schedule is a time of day, so
-# anything past 23 h is brought forward.
+# cloud_stop_at <epoch>: have Azure deallocate every VM then, and read back that it will. Its
+# schedule is a time of day, so anything past 23 h is brought forward.
 cloud_stop_at() {
-  local at="$1" vm max
+  local at="$1" max
   max=$(( $(date +%s) + 82800 ))
   [ "${at}" -le "${max}" ] || at="${max}"
-  for vm in $(vm_names); do
-    az vm auto-shutdown -g "${GROUP}" -n "${vm}" --time "$(utc "${at}" %H%M)" -o none \
-      || az vm auto-shutdown -g "${GROUP}" -n "${vm}" --time "$(utc "${at}" %H%M)" -o none || return 1
-  done
+  # shellcheck disable=SC2046 # a list of names
+  provider_set_stop "$(utc "${at}" %H%M)" $(vm_names) || return 1
   DEADLINE="${at}"
   spend_note start; spend_note until "${at}"
 }
 
-# set_deadline <hours> <dollars an hour>: the earlier of the hours and the money left. Call it
-# before starting a VM. Refuses under an hour: Azure may not honour a time that close.
+# seconds_left <hours> <VM dollars an hour> <idle dollars an hour>: the earlier of the hours and
+# the money left. Fails under an hour: Azure may not honour a stop time that close.
+seconds_left() {
+  local secs used
+  used="$(spent)" || return 1
+  secs="$(awk -v h="$1" -v r="$2" -v i="$3" -v o="$(others_idle)" -v m="${MAX_SPEND}" -v k="${SPEND_RESERVE}" -v s="${used}" \
+    'BEGIN { l = (m - s - k) / (r + i + o); if (l < h) h = l; printf "%d", h * 3600 }')"
+  [ "${secs}" -ge 3600 ] || { echo "spend stop: \$${used} of \$${MAX_SPEND} is spent (${SPEND_LEDGER}); under an hour left"; return 1; }
+  echo "${secs}"
+}
+
+# set_deadline <hours> <VM dollars an hour> <idle dollars an hour>: have Azure stop the VMs at the
+# earlier of the hours and the money left. Call it before starting a VM.
 set_deadline() {
-  local secs
-  secs="$(awk -v h="$1" -v r="$2" -v m="${MAX_SPEND}" -v k="${SPEND_RESERVE}" -v s="$(spent)" \
-    'BEGIN { l = (m - s - k) / r; if (l < h) h = l; printf "%d", h * 3600 }')"
-  [ "${secs}" -ge 3600 ] || { plog "FAIL spend stop: \$$(spent) of \$${MAX_SPEND} is spent (${SPEND_LEDGER}); under an hour left"; return 1; }
-  cloud_stop_at $(( $(date +%s) + secs )) || { plog "FAIL could not set the auto-shutdown time on every VM"; return 1; }
-  spend_note rate "$2"
-  plog "stop: Azure deallocates the VMs at $(utc "${DEADLINE}" %H:%M) UTC; \$$(spent) of \$${MAX_SPEND} spent so far"
+  local secs used
+  used="$(spent)" || { plog "FAIL no usable spend ledger at ${SPEND_LEDGER}"; return 1; }
+  grep -q " ${SESSION} start" "${SPEND_LEDGER}" || { plog "FAIL ${SPEND_LEDGER} does not know session ${SESSION}; its cost so far is unknown"; return 1; }
+  other_sessions_ok || { plog "FAIL another session is running on this budget"; return 1; }
+  secs="$(seconds_left "$@")" || { plog "FAIL ${secs}"; return 1; }
+  cloud_stop_at $(( $(date +%s) + secs )) || { plog "FAIL no confirmed auto-shutdown on every VM"; return 1; }
+  spend_note rate "$2"; spend_note idle "$3"
+  plog "stop: Azure deallocates the VMs at $(utc "${DEADLINE}" %H:%M) UTC; \$${used} of \$${MAX_SPEND} spent so far"
 }
 
 # stop_if_over <tenths of minutes> <what>: end the campaign, which deallocates, when the next
@@ -139,11 +244,12 @@ run_child() {
   return "${rc}"
 }
 
-# whole_cost <tenths> <dollars an hour> <broker builds>: the dry run's last line. Provisioning
-# is an estimate: 30 min, and 20 for each broker build on generator 0.
+# whole_cost <tenths> <VM dollars an hour> <idle dollars an hour> <broker builds>: the dry run's
+# last line. Provisioning is an estimate: 30 min, and 20 for each broker build on generator 0.
 whole_cost() {
-  local prov=$(( 30 + 20 * $3 ))
-  printf 'with provisioning and builds (about %d min): %s h, $%s; the campaign stops at $%s, and $%s is in the ledger\n' "${prov}" \
-    "$(awk -v x="$1" -v p="${prov}" 'BEGIN { printf "%.1f", x / 600 + p / 60 }')" \
-    "$(awk -v x="$1" -v p="${prov}" -v r="$2" 'BEGIN { printf "%.1f", (x / 600 + p / 60) * r }')" "${MAX_SPEND}" "$(spent)"
+  local prov=$(( 30 + 20 * $4 )) used
+  used="$(spent 2>/dev/null)" && used="\$${used} is in the ledger" || used="there is no ledger yet"
+  awk -v x="$1" -v p="${prov}" -v r="$2" -v i="$3" -v m="${MAX_SPEND}" -v u="${used}" 'BEGIN {
+    h = x / 600 + p / 60
+    printf "with provisioning and builds (about %d min), disks and address: %.1f h, $%.1f; the campaign stops at $%s, and %s\n", p, h, h * (r + i), m, u }'
 }

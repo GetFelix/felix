@@ -10,7 +10,7 @@ with `CLOUD=azure` or `CLOUD=gcp` in `session.env` (Azure is the default).
 | Unit of a session | one resource group, one Bicep deployment | one network plus every VM labelled `felix-perf=<session>` |
 | How the scripts reach a VM | `az vm run-command` over HTTPS | ssh as `felix` through an IAP tunnel; VMs have no external address and reach the internet through Cloud NAT |
 | Local NVMe | L-series sizes (`Standard_L*`) | local SSD on any N2 size, or the built-in disks of `-lssd` sizes |
-| Cost cap | a group tag; teardown is manual | `--max-run-duration` on every VM: GCP deletes it, default 8 h |
+| Cost cap | an auto-shutdown time on every VM, default 8 h; teardown is manual | `--max-run-duration` on every VM: GCP deletes it, default 8 h |
 | Teardown | delete the resource group | delete by label, then the network |
 | Placement | proximity placement group (tier t1) or three zones (t2) | one zone; compact placement policy for the brokers |
 
@@ -279,9 +279,11 @@ validates it with the control plane's own OIDC validator.
   `RELEASE_URL` or the `RELEASE_TAG` release. Every generator **builds**
   `felix-loadgen` from `LOADGEN_REF` (default `main`) once, before any run.
 - **Budget guardrails**: everything is in the one group; `teardown.sh`
-  deletes it. On Azure, `session.sh` sets each VM's auto-shutdown time to
-  `TEARDOWN_AFTER_H` (8) hours ahead, at which Azure deallocates it. The
-  `autoTeardownAfter` tag only marks a group left behind; nothing acts on it.
+  deletes it. On Azure each VM is deployed with an auto-shutdown time,
+  `TEARDOWN_AFTER_H` (8) hours ahead, at which Azure deallocates it, and the cost
+  goes in a ledger ([Stopping and spending](#the-final-campaign-driver)). The
+  first session needs `NEW_BUDGET=1`. The `autoTeardownAfter` tag only marks a
+  group left behind; nothing acts on it.
 - **Honesty rules**: compare only within a session; keep the machines
   otherwise idle during `run.sh`; every published number cites the
   `session.json` beside it.
@@ -291,8 +293,8 @@ validates it with the control plane's own OIDC validator.
 One driver per session runs its whole matrix unattended and writes
 `sessions/<name>-results/`. Re-running a driver resumes: finished cells are
 kept (`RESUME=0` redoes them). The three sessions are separate resource groups,
-so they can run at the same time in different regions, each against that
-region's vCPU quota (A needs about 30, B and C about 22).
+each against its region's vCPU quota (A needs about 30, B and C about 22). On
+Azure they share one spending limit, so they run one after the other.
 
 ```bash
 # A: one L8as_v4 NVMe broker, four generators. #557/#559 listener sweep, #547 on NVMe.
@@ -430,36 +432,69 @@ release write-up needs (all default to `0`/empty, which is the full plan):
 | `SKIP_DF=1` | Drop the shipped-defaults stage (`df`) and its paired `rab` arm. |
 | `SKIP_SW=1` | Drop the listener and receive-window sweeps. |
 | `SKIP_NATS_LAT=1` | Drop the NATS latency block. |
-| `BASELINE_REF=v0.6.2` | A paired baseline arm (the `rab` step): that release's broker and loadgen run alternating with `BUILD_SHA` on the same VMs. See "The baseline arm" below. It needs `SKIP_GATE=1`. The ref is resolved with local `git rev-parse`; a 40-char sha also works. `RELEASE_SHA` sets the same thing directly. The baseline sha is recorded in `final/baseline-sha`; a resume with another `BASELINE_REF` into the same results dir is refused. |
+| `BASELINE_REF=v0.6.2` | A paired baseline arm (the `pair` step): that release's broker and loadgen run alternating with `BUILD_SHA` on the same VMs. See "The baseline arm" below. It needs `SKIP_GATE=1`. The ref is resolved with local `git rev-parse`; a 40-char sha also works. `RELEASE_SHA` sets the same thing directly. |
 | `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
 | `SKIP_NATS_TUNE=1` | Drop the NATS stream-count tune; the pairings use `KEYS` (48) streams. |
-| `SKIP_M2_FF=1` | Drop the matrix's fire-and-forget cells, except the headline one. |
+| `PAGE_ONLY=1` | Replace the plan with two trials of every figure on the website, the v0.6.2 pairs and the NATS pairings. It sets the `SKIP_*` knobs above and takes no trim. |
+| `SMOKE_ONLY=1` | With a baseline: stop after the smoke cells and their check. |
 
-**The baseline arm.** `rab-rel-*` cells run the baseline and `rab-base-*` cells run
-`BUILD_SHA`, in blocks of new, old, old, new. Each arm has its own broker, control plane
+**The baseline arm.** With a baseline, every Felix cell name starts with its version:
+`v062-*` ran the baseline and `v080-*` ran `BUILD_SHA`. (Set `NEW_ARM` if `BUILD_SHA` is not
+0.8.) The two run in blocks of old, new, new, old. Each arm has its own broker, control plane
 and `felix-loadgen`. One load generator for both would be fairer, but none works: a 0.8
 broker refuses the v0.6.2 client and a 0.8 client refuses a v0.6.2 broker, with one
 broker as with three. Each switch wipes the broker's data, restarts the control plane
 empty and seeds again. The checks and `identity.txt` are those of the cluster campaign
-([Paired baseline](#paired-baseline)). The arm runs first, so a baseline that does not
-work stops the campaign before the rest is paid for.
+([Paired baseline](#paired-baseline)).
 
 **Durable cells** start on a stream that was just deleted and created again, on a trimmed
-disk. They do not wipe `/data/felix`: a 0.8 broker that loses its directory comes back as
-a new copy and cannot lead a shard whose only copy was the old one.
+disk, with or without a baseline. Before 0.8 they wiped `/data/felix`. That no longer works
+with one broker: a 0.8 broker that loses its directory comes back as a new copy and cannot
+lead a shard whose only copy was the old one.
 
-**A $45 session.** These settings cover the single broker with its v0.6.2 arm, ten NATS
-pairings and the cluster with its baseline. The dry runs give $21.5 and $19.7, $41.2
-together, with provisioning, builds, setup and the smoke cells. Untrimmed it is $51.2.
+**The smoke check.** A run with a baseline first measures two 30-second cells per arm, then
+prints `PASS` or `FAIL` for each of these, in the progress log and `smoke-check.txt`:
+
+- Azure holds a shutdown time for every VM, the ledger has this session's prices and stop
+  time, and every broker passed the fio gate
+- in each arm, the brokers and control plane run its build, its fleet features are on, and
+  all generators have the same loadgen, which differs between the arms
+- in each arm, no send failed, at most 1% were forwarded, every broker fsynced, and the
+  acks came from as many shards as planned (48 on the single broker). That cell gives the
+  loadgen no shard count, so it uses the one the broker reports
+
+No measured cell starts without `PASS` on every line, and the check runs again on every start.
+
+**The website's figures.** These commands measure one broker with its v0.6.2 pairs and ten
+NATS pairings, then the cluster with its v0.6.2 pairs, two trials each. The dry runs give
+$25.2 and $16.2, $41.4 together. That includes provisioning, builds, setup, the smoke cells,
+disks and the address. Load `session.env` first, and check that `az bicep version` works;
+without it `session.sh` stops before creating anything. Run the second session after the
+first is torn down.
 
 ```bash
-export BUILD_SHA=<sha> BASELINE_REF=v0.6.2
-SESSION=<single> SKIP_GATE=1 SKIP_DF=1 SKIP_SW=1 SKIP_NATS_LAT=1 RAB_ONLY_HEADLINE=1 MAX_HOURS=22 \
-  SKIP_NATS_TUNE=1 SKIP_M2_FF=1 CURVE_TRIALS=1 ./campaign-final.sh --dry-run --trim=8
-SESSION=<cluster> SKIP_LATP=1 SKIP_CACHE=1 SKIP_LF=1 SKIP_FAIL=1 ./campaign-rf3.sh --dry-run --trim=4
+export MAX_SPEND=45 PAGE_ONLY=1 BASELINE_REF=v0.6.2 BUILD_SHA=<40-char sha>
+export SESSION=<single>
+NEW_BUDGET=1 LOCATION=centralus BROKER_COUNT=1 BROKER_VM_SIZE=Standard_L8as_v4 USE_LOCAL_NVME=true \
+  LOADGEN_COUNT=4 SHARDS=48 BROKER_REFS="$BUILD_SHA $BASELINE_REF" LOADGEN_REF=$BUILD_SHA TEARDOWN_AFTER_H=3 ./session.sh
+./campaign-final.sh --dry-run --trim=0
+SMOKE_ONLY=1 NO_DEALLOC=1 ./campaign-final.sh --trim=0     # Azure stops the VMs after KEEP_HOURS
+nohup ./campaign-final.sh --trim=0 &
+./teardown.sh                                              # when it has finished
+
+export SESSION=<cluster>
+./campaign-rf3.sh --print-provision                        # the session.sh command; the ledger carries on
+./campaign-rf3.sh --dry-run --trim=0
+SMOKE_ONLY=1 NO_DEALLOC=1 ./campaign-rf3.sh --trim=0
+nohup ./campaign-rf3.sh --trim=0 &
+./teardown.sh
 ```
 
-It starts and repairs the deallocated session, runs the preflight, records
+To stay under $42 the plan leaves out the fire-and-forget cells (the page shows them only
+against NATS), the curve at 4 in flight, plain keys, the NATS tune and latency, and on the
+cluster the batch-1 shapes and all latency but durable 256 B.
+
+The campaign starts and repairs the deallocated session, runs the preflight, records
 the system facts, then runs a gate (the pinned build against preview.9 on the
 headline cells, fail below -3%), the matrix, latency, the NATS pairings and
 the sweeps, in that priority order. The dry run trims the plan to fit
@@ -470,15 +505,25 @@ apart from the overrides listed at the top of the script.
 
 **Stopping and spending** (`campaign-lib.sh`, both campaigns):
 
-- Before it starts a VM, a campaign sets the auto-shutdown time of every VM in Azure,
-  which then deallocates them even if this machine is off. The time is `MAX_HOURS` ahead,
-  or when `MAX_SPEND` ($45) runs out if that is sooner. If a time cannot be set, the
-  campaign does not start. The subscription needs the `Microsoft.DevTestLab` resource
-  provider registered.
-- `sessions/logs/spend.log` records when each session started and stopped, and its price,
-  so one `MAX_SPEND` covers both campaigns. `session.sh` starts the clock when the VMs
-  exist. Use a new `SPEND_LEDGER` file for a new budget. These are list-price estimates,
+- Azure holds an auto-shutdown time for every VM and deallocates them then, even if this
+  machine is off. `session.sh` puts it in the deployment, `TEARDOWN_AFTER_H` ahead. A
+  campaign moves it to `MAX_HOURS` ahead, or to when `MAX_SPEND` ($45) runs out if that is
+  sooner. Both read it back from Azure for every expected VM. If one is missing or cannot
+  be read, `session.sh` deletes the group and a campaign does not start. The subscription
+  needs the `Microsoft.DevTestLab` resource provider registered.
+- `~/.local/state/felix-perf/spend.log` (`FELIX_PERF_STATE`) is the ledger: when each session
+  started and stopped, and its price with VMs running and with only disks and the address
+  left. One `MAX_SPEND` covers every session in it. `session.sh` writes the first line before
+  it deploys. A missing or damaged ledger stops everything. `NEW_BUDGET=1 ./session.sh`
+  starts one, never over an old one: move that away first. These are list-price estimates,
   not Azure's bill.
+- One campaign or `session.sh` runs at a time, and neither starts while another session's VMs
+  run. A deallocated session that was not torn down keeps costing about $3 a day. Its cost
+  so far is logged at each start and comes out of the same budget.
+- `session.sh` refuses a resource group that exists. If it fails or is interrupted before
+  every shutdown time is confirmed, it deletes the group; after that it deallocates the
+  VMs. `teardown.sh` deletes only a group with the tag this session was given, and waits
+  until it is gone.
 - Before each cell and NATS block, the campaign stops if that work would pass the time.
 - On success, failure or a signal, the VMs in the inventory are deallocated, and the
   campaign exits non-zero unless a listing shows all of them deallocated. A signal during
@@ -487,6 +532,12 @@ apart from the overrides listed at the top of the script.
   deallocated anyway.
 - Every `az` call is bounded: `RUNCMD_TIMEOUT` (900 s, 2700 s for builds) for
   run-command and `AZ_TIMEOUT` (600 s) for the rest.
+
+**Invalid cells** (every driver). A cell counts only if each broker and the control plane was
+the same process before and after it, every generator reported, and no send failed. Otherwise
+`invalid.txt` says why, the cell is tried again, and the old copy goes to `cells-invalid/`.
+`summary.md` and `cells.csv` give no rates for it. The failover cell is exempt. Retried
+publishes do not spoil a cell; `cells.csv` has them as `publish_retries`.
 
 **Exact conditions.** Every main-campaign Felix cell runs the durability
 profile, set explicitly on the broker: `FELIX_ACK_ON_COMMIT=1` (acked
@@ -611,22 +662,23 @@ and wait, stream recreations, one reserved full reset) leaves 45 minutes under
 next to `BUILD_SHA`. Without it only `BUILD_SHA` is measured.
 
 ```bash
-export SESSION=<name> BUILD_SHA=<sha> BASELINE_REF=v0.6.2 SKIP_LATP=1 SKIP_CACHE=1 SKIP_LF=1 SKIP_FAIL=1
-./campaign-rf3.sh --print-provision                                  # builds both releases while provisioning
-./campaign-rf3.sh --dry-run
-MAT_TRIALS=0 LAT_TRIALS=0 NO_DEALLOC=1 ./campaign-rf3.sh             # smoke cells only; Azure stops the VMs after KEEP_HOURS
-nohup ./campaign-rf3.sh &                                            # the rest
+export SESSION=<name> BUILD_SHA=<sha> BASELINE_REF=v0.6.2 PAGE_ONLY=1 MAX_SPEND=45
+./campaign-rf3.sh --print-provision                              # builds both releases while provisioning
+./campaign-rf3.sh --dry-run --trim=0
+SMOKE_ONLY=1 NO_DEALLOC=1 ./campaign-rf3.sh --trim=0             # Azure stops the VMs after KEEP_HOURS
+nohup ./campaign-rf3.sh --trim=0 &                               # the rest
 ```
 
-With those four steps skipped, the plan goes from 24 cells, 4.5 h and $9 to 52
-cells, 9.4 h and $19. The default `MAX_HOURS` is 11 with a baseline. The last line of the
-dry run adds the time for provisioning and builds.
+`PAGE_ONLY=1` measures the batch-64 shapes and durable 256 B latency, 24 cells with the smoke
+cells. Without it, `SKIP_LATP`, `SKIP_CACHE`, `SKIP_LF` and `SKIP_FAIL` still apply, and the
+whole matrix and all latency cells are paired. The default `MAX_HOURS` is 11 with a baseline.
+The last line of the dry run adds provisioning, builds, disks and the address.
 
-**Order.** The `m` and `lat` cells run on both arms with the same flags; baseline
-cells are named `rf3-base-*`. A block is one trial of all of them on one arm, and the
-blocks run baseline, new, new, baseline, so drift over the session falls on both arms
-about equally. Two short smoke cells per arm come first, and the campaign stops there
-if either arm fails them twice. The other steps run on `BUILD_SHA` only.
+**Order.** The `m` and `lat` cells run on both arms with the same flags, as `v062-rf3-*` and
+`v080-rf3-*`. A block is one trial of all of them on one arm, and the blocks run old, new,
+new, old, so drift over the session falls on both arms about equally. The smoke cells and
+their check come first, as in [the final campaign](#the-final-campaign-driver). The other
+steps run on `BUILD_SHA` only.
 
 **Switching arms.** The brokers are wiped and trimmed, the control plane restarts
 empty on the arm's build, and the tenant and streams are created again. Before
@@ -675,7 +727,7 @@ each broker's fsync count. A wrong build, a broker setting missing from the proc
 environment, or a durable cell that flushed on fewer than two brokers discards the
 cell and stops the campaign.
 
-**Resuming.** Run the same command again. `rf3/arms` holds both commits, and a resume
+**Resuming.** Run the same command again. `rf3/arms` (`final/arms` for the other campaign) holds both commits, and a resume
 with other builds or without the baseline is refused. If the VMs were stopped in
 between, a cell whose other half had not run is moved to `cells-unpaired/` and measured
 again with it, because the VMs may be on other hosts. The campaign exits non-zero while
@@ -683,7 +735,8 @@ any pair is incomplete.
 
 `python3 -m unittest scripts/perf/cloud/test_rf3_baseline.py` and `test_campaign_final.py`
 beside it run whole campaigns against a pretend cluster, with no cloud access. The second
-covers the timeouts, the spend stop and deallocation in both campaigns.
+covers the timeouts, the spend stop and deallocation in both campaigns, and `test_session.py`
+what `session.sh` and `teardown.sh` leave behind when they fail.
 
 ### What is committed, and what is not
 

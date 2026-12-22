@@ -188,8 +188,8 @@ cmd_counters_install() {
 
 # snapshot [--env]: the counters a cell is diffed on. --env adds the running
 # binary and its full FELIX_* environment, which is what makes a row
-# attributable to a build and a configuration. --env --running adds the build
-# the process was started from.
+# attributable to a build and a configuration. proc.pid, proc.start and boot name the
+# process, so a restart between two snapshots shows, and run.ref the build it was started from.
 cmd_snapshot() {
   echo "__SNAP_BEGIN__"
   echo "t=$(date +%s.%N)"
@@ -197,6 +197,12 @@ cmd_snapshot() {
   if [ -n "$pid" ]; then
     awk '{ print "proc.ticks=" $14 + $15 }' "/proc/$pid/stat"
     awk '/^Threads/ { print "proc.threads=" $2 } /^VmRSS/ { print "proc.rss_kb=" $2 }' "/proc/$pid/status"
+    echo "proc.pid=$pid"
+    awk '{ print "proc.start=" $22 }' "/proc/$pid/stat"
+    echo "boot=$(cat /proc/sys/kernel/random/boot_id)"
+    # /usr/local/bin says what the next start runs; this is the process itself.
+    exe=$(readlink "/proc/$pid/exe" || true)
+    echo "run.ref=$(cat "$(dirname "$exe")/REF" 2>/dev/null || echo "unknown $exe")"
   fi
   url=$(metrics_url || true)
   if [ -n "$url" ]; then
@@ -247,11 +253,6 @@ cmd_snapshot() {
         echo "bin.$kind.ref=$(cat "$(dirname "$bin")/REF" 2>/dev/null || echo unknown)"
       fi
     done
-    if [ "${2:-}" = "--running" ]; then
-      # The links above say what the next start runs; this is the process itself.
-      exe=$(readlink "/proc/${pid:-none}/exe" || true)
-      echo "run.ref=$(cat "$(dirname "$exe")/REF" 2>/dev/null || echo "unknown $exe")"
-    fi
     if [ -n "$pid" ]; then
       # Nothing secret is expected here (the node token is a file), but redact
       # by name anyway: results are committed.

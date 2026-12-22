@@ -31,11 +31,14 @@
 #         Last, because it leaves the shard leaders unbalanced and runs on the
 #         finalized (lease-free) fleet when lf ran.
 #
-# BASELINE_REF=v0.6.2 (any tag, ref or sha) adds a paired baseline arm to m and lat, named
-# rf3-base-*, on the same VMs. Both steps then run in blocks, one trial of every m and lat cell
-# on one arm, ordered base new new base, after a short smoke cell pair that stops the campaign
-# when either arm does not work. rf3-baseline.sh does the switching and the checks; see README
-# "Paired baseline". Unset, nothing below changes.
+# BASELINE_REF=v0.6.2 (any tag, ref or sha) adds a paired baseline arm to m and lat on the same
+# VMs. Cell names then start with their version, v080-rf3-* and v062-rf3-*. Both steps run in
+# blocks, one trial of every m and lat cell on one arm, ordered v062 v080 v080 v062, after short
+# smoke cells and a PASS/FAIL check that stops the campaign. SMOKE_ONLY=1 ends there.
+# rf3-baseline.sh does the switching and the checks; see README "Paired baseline". Unset, none of
+# this applies.
+#
+# PAGE_ONLY=1 keeps what the website shows, the batch-64 shapes, and durable latency at 256 B.
 #
 # Forwarding (publish through an entry broker) is not measured: the cluster client is
 # the default, so the matrix runs owner-direct only. SKIP_LATP, SKIP_CACHE, SKIP_LF and
@@ -64,7 +67,6 @@ logs_dir="${here}/sessions/logs"
 mkdir -p "${logs_dir}"
 PLOG="${logs_dir}/rf3-campaign.log"     # progress: one line per step and finished cell
 RUNOUT="${logs_dir}/rf3-campaign.out"   # full harness output
-LOCK="${logs_dir}/rf3-campaign.pid"
 
 dry=0
 printprov=0
@@ -93,6 +95,9 @@ fi
 : "${LOADGEN_SHA:=${BUILD_SHA}}"
 # The baseline arm. Its loadgen builds from the same ref: no build speaks to both sides of 0.8.
 : "${BASELINE_REF:=}"
+: "${PAGE_ONLY:=0}"
+: "${SMOKE_ONLY:=0}"
+if [ "${PAGE_ONLY}" = 1 ]; then SKIP_LATP=1; SKIP_CACHE=1; SKIP_LF=1; SKIP_FAIL=1; fi
 BASELINE_SHA=""
 if [ -n "${BASELINE_REF}" ]; then
   if [[ "${BASELINE_REF}" =~ ^[0-9a-f]{40}$ ]]; then BASELINE_SHA="${BASELINE_REF}"
@@ -219,6 +224,8 @@ stream_of() { [ "$1" = dur ] && echo perf-durable-quorum || echo perf-quorum; }
 source "${here}/campaign-lib.sh"
 # shellcheck source=rf3-baseline.sh
 source "${here}/rf3-baseline.sh"
+RF3=rf3
+[ -z "${BASELINE_SHA}" ] || RF3="${NEW_ARM}-rf3"   # every cell of a comparison names its version
 TRIM=0
 OVER=0
 trim_has() { [ "${TRIM}" -ge "$1" ]; }
@@ -228,6 +235,7 @@ plan_m() {
   local pre="$1" t="$2" m p b order="mem dur"
   [ $((t % 2)) = 0 ] && order="dur mem"
   for p in 256 4096; do for b in 1 64; do
+    [ "${PAGE_ONLY}" = 1 ] && [ "${b}" = 1 ] && continue
     # The headline shapes keep every trial; the others lose trial 2 at trim 4.
     if trim_has 4 && [ "${t}" -gt 1 ] && ! { [ "${p}" = 256 ] && [ "${b}" = 1 ]; } && ! { [ "${p}" = 4096 ] && [ "${b}" = 64 ]; }; then continue; fi
     for m in ${order}; do
@@ -239,6 +247,7 @@ plan_m() {
 plan_lat() {
   local pre="$1" t="$2" m p
   for p in 256 4096; do for m in mem dur; do
+    [ "${PAGE_ONLY}" = 1 ] && [ "${m} ${p}" != "dur 256" ] && continue
     add "${pre}-lat-${m}-p${p}-t${t}" lat lat "$(stream_of "${m}")" "${p}" 1 1 "${BASE_B}" -
   done; done
 }
@@ -250,11 +259,11 @@ build_plan() {
   local t m p order pre tr c
   PSTEP=(); PSPEC=()
   if [ -n "${BASELINE_SHA}" ]; then
-    # Setup leaves the new arm up, so its smoke cells cost no switch, and the base arm's
+    # Setup leaves the new arm up, so its smoke cells cost no switch, and the baseline's
     # lead into the first block.
-    plan_smoke rf3; plan_smoke rf3-base
+    plan_smoke "${RF3}"; plan_smoke "${BASE_ARM}-rf3"
     for ((t = 1; t <= MAT_TRIALS || t <= LAT_TRIALS; t++)); do
-      order="rf3-base rf3"; [ $((t % 2)) = 0 ] && order="rf3 rf3-base"
+      order="${BASE_ARM}-rf3 ${RF3}"; [ $((t % 2)) = 0 ] && order="${RF3} ${BASE_ARM}-rf3"
       for pre in ${order}; do
         [ "${t}" -gt "${MAT_TRIALS}" ] || plan_m "${pre}" "${t}"
         [ "${t}" -gt "${LAT_TRIALS}" ] || plan_lat "${pre}" "${t}"
@@ -266,14 +275,14 @@ build_plan() {
   fi
   if ! trim_has 1 && [ "${SKIP_LATP:-0}" != 1 ]; then
     for t in $(seq 1 "${LAT_TRIALS}"); do for p in 256 4096; do for m in mem dur; do
-      add "rf3-latp-${m}-p${p}-t${t}" latp lat "$(stream_of "${m}")" "${p}" 1 1 "${BASE_B} ${LATP_B}" -
+      add "${RF3}-latp-${m}-p${p}-t${t}" latp lat "$(stream_of "${m}")" "${p}" 1 1 "${BASE_B} ${LATP_B}" -
     done; done; done
   fi
   # cache: Quorum put and get.
   # Guarded like lf: BSD seq counts down.
   [ "${SKIP_CACHE:-0}" = 1 ] || for t in $(seq 1 "${CACHE_TRIALS}"); do for c in 1 8 32; do
     trim_has 7 && [ "${t}" -gt 1 ] && continue
-    add "rf3-qcache-c${c}-t${t}" cache cache perf-quorum 256 1 0 "${BASE_B}" "${c}"
+    add "${RF3}-qcache-c${c}-t${t}" cache cache perf-quorum 256 1 0 "${BASE_B}" "${c}"
   done; done
   # lf: after the one-way finalize. A new cluster finalizes every feature
   # itself (#1457), so the matrix above already ran lease-free; SKIP_LF=1 drops
@@ -281,7 +290,7 @@ build_plan() {
   local lf_trials="${LF_TRIALS}"
   [ "${SKIP_LF:-0}" = 1 ] && lf_trials=0
   [ "${lf_trials}" = 0 ] || add "finalize-lease-free" lf fin - - - - "${BASE_B}" -
-  pre=rf3-lf
+  pre="${RF3}-lf"
   # Guarded: BSD seq counts down, so `seq 1 0` prints 1 and 0.
   [ "${lf_trials}" -gt 0 ] && for t in $(seq 1 "${lf_trials}"); do
     trim_has 2 && [ "${t}" -gt 1 ] && continue
@@ -301,7 +310,7 @@ build_plan() {
   done
   # fail: last.
   [ "${SKIP_FAIL:-0}" = 1 ] || for t in $(seq 1 "${FAIL_TRIALS}"); do
-    add "rf3-fail-t${t}" fail fail perf-failover 4096 64 "${INFLIGHT}" "${BASE_B}" owner
+    add "${RF3}-fail-t${t}" fail fail perf-failover 4096 64 "${INFLIGHT}" "${BASE_B}" owner
   done
 }
 
@@ -323,7 +332,7 @@ spec_x10() {
   esac
 }
 compute_rem() {   # COST[i] = tenths of minutes for entry i; REM[i] = pending tenths of entries i..end
-  local i acc=0 c name kind stream benv prevkey="" arm prevarm=new
+  local i acc=0 c name kind stream benv prevkey="" arm prevarm="${NEW_ARM}"
   M=${#PSPEC[@]}
   REM=(); COST=()
   for ((i = 0; i < M; i++)); do
@@ -358,7 +367,14 @@ budget_x10() { echo $(( MAX_HOURS * 600 - SLACK_MIN * 10 )); }
 
 choose_trim() {
   local saved="${OUT}/rf3/trim" lvl
-  if [ -n "${TRIM_ARG}" ]; then TRIM="${TRIM_ARG}"; build_plan; compute_rem; return; fi
+  if [ "${PAGE_ONLY}" = 1 ] && [ "${TRIM_ARG:-0}" != 0 ]; then echo "!! PAGE_ONLY has no spare cells; use --trim=0" >&2; exit 2; fi
+  [ "${PAGE_ONLY}" = 0 ] || TRIM_ARG=0
+  # Kept for a resume without --trim, but not from a smoke run.
+  if [ -n "${TRIM_ARG}" ]; then
+    TRIM="${TRIM_ARG}"; build_plan; compute_rem
+    [ "${dry}" = 1 ] || [ "${SMOKE_ONLY}" = 1 ] || echo "${TRIM}" > "${saved}"
+    return
+  fi
   if [ -s "${saved}" ] && [ "${dry}" = 0 ]; then TRIM="$(cat "${saved}")"; build_plan; compute_rem; return; fi
   for lvl in 0 1 2 3 4 5 6 7; do
     TRIM="${lvl}"; build_plan
@@ -367,7 +383,7 @@ choose_trim() {
   done
   OVER=0
   [ "$(total_x10)" -le "$(budget_x10)" ] || OVER=1
-  [ "${dry}" = 0 ] && { mkdir -p "${OUT}/rf3"; echo "${TRIM}" > "${saved}"; }
+  [ "${dry}" = 0 ] && [ "${SMOKE_ONLY}" = 0 ] && { mkdir -p "${OUT}/rf3"; echo "${TRIM}" > "${saved}"; }
   IGNORE_DONE=0 compute_rem
 }
 trim_text() {
@@ -403,8 +419,8 @@ if [ "${dry}" = 1 ]; then
   echo "session ${SESSION} (${LOCATION})  results ${OUT}"
   echo "BUILD_SHA ${BUILD_SHA}  (brokers and control plane); LOADGEN_SHA ${LOADGEN_SHA}"
   if [ -n "${BASELINE_SHA}" ]; then
-    echo "baseline arm: ${BASELINE_REF} ${BASELINE_SHA} (brokers and control plane); loadgen ${BASELINE_LOADGEN_SHA}"
-    echo "arm order: smoke new base, then by block of every m and lat cell: base new, new base, ..."
+    echo "baseline arm ${BASE_ARM}: ${BASELINE_REF} ${BASELINE_SHA} (brokers and control plane); loadgen ${BASELINE_LOADGEN_SHA}; ${NEW_ARM} is BUILD_SHA"
+    echo "arm order: smoke ${NEW_ARM} ${BASE_ARM}, then by block of every m and lat cell: ${BASE_ARM} ${NEW_ARM}, ${NEW_ARM} ${BASE_ARM}, ..."
     echo "baseline fleet features: ${BASELINE_FEATURES}"
   fi
   echo "topology: ${NBROKERS} x Standard_L4as_v4 (local NVMe RAID0, zones 1/2/3), ${NGEN} x Standard_D4as_v5, 1 x Standard_D2as_v5; RF=3, ${SHARDS} shards"
@@ -435,25 +451,22 @@ if [ "${dry}" = 1 ]; then
   [ "${OVER}" = 1 ] && echo "!! WARNING: even the deepest trim exceeds ${MAX_HOURS} h; a live run refuses without --force"
   printf 'cells %d, total about %s h incl. one reserved full reset (slack %s min under %s h), estimated cost $%s at $%s/h (%d x $%s + %d x $%s + $%s; budget %s h)\n' "${M}" "$(hours_of "${tot}")" "$(( (MAX_HOURS * 600 - tot) / 10 ))" "${MAX_HOURS}" \
     "$(awk -v x="${tot}" -v p="${perh}" 'BEGIN { printf "%.0f", x / 600 * p }')" "${perh}" "${NBROKERS}" "${PRICE_BROKER}" "${NGEN}" "${PRICE_GEN}" "${PRICE_CP}" "${MAX_HOURS}"
-  whole_cost "${tot}" "${perh}" "$([ -n "${BASELINE_SHA}" ] && echo 2 || echo 1)"
+  whole_cost "${tot}" "${perh}" "$(idle_price "${NBROKERS}" "${NGEN}" 0)" "$([ -n "${BASELINE_SHA}" ] && echo 2 || echo 1)"
   exit 0
 fi
 
 # ---------------------------------------------------------------- live run
-if [ -s "${LOCK}" ] && kill -0 "$(cat "${LOCK}")" 2>/dev/null; then
-  echo "!! rf3-campaign already running (pid $(cat "${LOCK}"))" >&2; exit 1
-fi
 [[ "${BUILD_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "!! BUILD_SHA must be a 40-char commit sha" >&2; exit 2; }
 [[ "${LOADGEN_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "!! LOADGEN_SHA must be a 40-char commit sha" >&2; exit 2; }
 [ -z "${BASELINE_SHA}" ] || [[ "${BASELINE_LOADGEN_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "!! BASELINE_LOADGEN_SHA must be a 40-char commit sha" >&2; exit 2; }
 [ -f "${here}/sessions/${SESSION}.env" ] || { echo "!! no sessions/${SESSION}.env" >&2; exit 2; }
-echo $$ > "${LOCK}"
+claim_campaign || exit 1
 on_exit() {
   local rc=$?
   trap '' INT TERM HUP   # a second signal must not cut the deallocation short
   [ "${PLACEMENT_PAUSED:-0}" = 0 ] || [ "${VMS_STARTED}" = 0 ] || placement_resume
   release_vms "${rc}"; rc=$?
-  rm -f "${LOCK}"
+  release_campaign
   exit "${rc}"
 }
 trap on_exit EXIT
@@ -483,7 +496,7 @@ why="$(record_arms 2>&1)" || die "${why#!! }"
 choose_trim
 if [ "${OVER}" = 1 ] && [ "${FORCE}" != 1 ]; then
   echo "!! the deepest trim still exceeds ${MAX_HOURS} h ($(hours_of "$(total_x10)") h); refusing without --force" >&2
-  plog "FAIL plan exceeds ${MAX_HOURS} h ($(hours_of "$(total_x10)") h); not started"; rm -f "${LOCK}"; exit 3
+  plog "FAIL plan exceeds ${MAX_HOURS} h ($(hours_of "$(total_x10)") h); not started"; exit 3
 fi
 plog "[0/${M}]  START rf3 campaign on ${BUILD_SHA:0:8} (${SESSION}), trim ${TRIM} ($(trim_text "${TRIM}"))  ETA $(eta "$(total_x10)")"
 
@@ -498,7 +511,6 @@ source "${here}/rf3-streams.sh"
 export SESSION CELL_SECS RESUME=1 WIPE_DURABLE=0 PROFILE=0 SETTLE_SECS=15
 export EXTRA_LOADGEN_ENV="${CLIENT_B}"
 export EXTRA_BROKER_ENV="FELIX_MTU_UPPER_BOUND=3872"   # applied last by merge_env
-[ -z "${BASELINE_SHA}" ] || SNAPSHOT_FLAGS="--env --running"
 
 # ------------------------------------------------------------------- setup
 do_mtu() {
@@ -746,7 +758,7 @@ heavy_reset() {
 
 setup_session() {
   local down f vm
-  set_deadline "${MAX_HOURS}" "$(price_per_hour)" || die "no stop time for the VMs"
+  set_deadline "${MAX_HOURS}" "$(price_per_hour)" "$(idle_price "${NBROKERS}" "${NGEN}" 0)" || die "no stop time for the VMs"
   down="$(az vm list -g "${GROUP}" -d --query "[?powerState!='VM running'].name" -o tsv 2>/dev/null)"
   if [ -z "${down}" ] && [ -e "${OUT}/rf3/setup.ok" ]; then
     plog "setup: session already running and prepared; skipping"
@@ -765,7 +777,7 @@ setup_session() {
     unpair_stale || die "could not set aside half-measured pairs"
     compute_rem
     ensure_arm_builds || die "baseline builds"
-    switch_arm new
+    switch_arm "${NEW_ARM}"
   else
     SESSION="${SESSION}" "${here}/reseed.sh" > "${OUT}/rf3/reseed.txt" 2>&1 || die "reseed (see ${OUT}/rf3/reseed.txt)"
     distribute_token || die "client token"
@@ -796,7 +808,8 @@ collect_facts() {
     echo "CELL_SECS=${CELL_SECS} PER=${PER} NGEN=${NGEN} KEYS=${KEYS} SHARDS=${SHARDS} INFLIGHT=${INFLIGHT} RF=3"
     echo "FAIL_SECS=${FAIL_SECS} FAIL_KILL_AFTER=${FAIL_KILL_AFTER} FAIL_DOWN_SECS=${FAIL_DOWN_SECS} FAIL_VICTIM=${FAIL_VICTIM}"
     if [ -n "${BASELINE_SHA}" ]; then
-      echo "BASELINE ${BASELINE_REF} ${BASELINE_SHA}, loadgen ${BASELINE_LOADGEN_SHA}; each arm runs its own brokers, control plane and loadgen on wiped data"
+      echo "${BASE_ARM}: baseline ${BASELINE_REF} ${BASELINE_SHA}; ${NEW_ARM}: ${BUILD_SHA}"
+      echo "baseline loadgen ${BASELINE_LOADGEN_SHA}; each arm runs its own brokers, control plane and loadgen on wiped data"
       echo "baseline features finalized: ${BASELINE_FEATURES}"
       echo "latency cells: shard 0 led by ${BROKER_VMS[${LAT_LEADER}]} in both arms"
       echo "durable Quorum ack, on_commit: ${BASELINE_REF} answers after the leader and one follower fsynced; BUILD_SHA after any two of three did (Raft commit). In memory: one copy on the owner in both, no fsync"
@@ -972,13 +985,14 @@ ingest_mode_flags() {
 }
 
 run_entry() {   # 0 ran, 2 already done, 1 could not start
-  local name step kind stream p b f benv extra durable=0 flags=() cppid="" PIN_LAT=0 CELL_SECS="${CELL_SECS}"
+  local name step kind stream p b f benv extra durable=0 flags=() PIN_LAT=0 CELL_SECS="${CELL_SECS}" shards="${SHARDS}"
   IFS='|' read -r name step kind stream p b f benv extra <<<"$1"
   is_done "${name}" && { log "skip ${name} (done)"; return 2; }
   if [ -n "${BASELINE_SHA}" ]; then
     switch_arm "$(arm_of "${name}")"
     [ "${kind}" != lat ] || PIN_LAT=1
-    [ "${step}" != smoke ] || CELL_SECS="${SMOKE_SECS}"
+    # Without --shards the loadgen uses the count the broker tells it, which the smoke check reads.
+    [ "${step}" != smoke ] || { CELL_SECS="${SMOKE_SECS}"; shards=""; }
   fi
   case "${kind}" in
     fin) do_finalize; return $? ;;
@@ -990,13 +1004,11 @@ run_entry() {   # 0 ran, 2 already done, 1 could not start
   prep_cell "${stream}" "${durable}" || { echo "!! ${name}: prep failed" >&2; return 1; }
   if [ -n "${BASELINE_SHA}" ]; then
     [ "${PIN_LAT}" = 0 ] || { pin_lat_leader "${stream}" && ensure_ready; } || { echo "!! ${name}: latency leader not in place" >&2; return 1; }
-    # Beside the cell's own broker snapshots; run-command takes one call per VM at a time.
-    ( agent_on "$(cp_vm)" "felix-agent snapshot --env --running" > "${OUT}/rf3/${name}.cp.txt" 2>&1 ) & cppid=$!
   fi
   case "${kind}" in
     ingest)
       # shellcheck disable=SC2207 # ingest_flags prints words
-      flags=($(SHARDS="${SHARDS}" PAYLOAD="${p}" BATCH="${b}" IN_FLIGHT="${f}" ingest_flags "${stream}" "${KEYS}" "${PER}"))
+      flags=($(SHARDS="${shards}" PAYLOAD="${p}" BATCH="${b}" IN_FLIGHT="${f}" ingest_flags "${stream}" "${KEYS}" "${PER}"))
       flags+=($(ingest_mode_flags "${extra}" "${b}"))
       cell "${name}" "${NGEN}" "${flags[@]}" ;;
     lat)
@@ -1010,7 +1022,6 @@ run_entry() {   # 0 ran, 2 already done, 1 could not start
       cell "${name}" 1 --scenario cache --cache perf-quorum --payload-bytes 256 --concurrency "${extra}" --total "${f}" ;;
   esac
   if [ -n "${BASELINE_SHA}" ]; then
-    wait "${cppid}"
     ! is_done "${name}" || check_cell "${name}" "${durable}" || die "${name} did not run what it should have (see ${OUT}/cells/${name}/identity.txt)"
   fi
   return 0
@@ -1260,7 +1271,7 @@ run_failover() {
   rm -rf "${dir}"
   # CELL_SECS is read when ingest_flags runs, so it is set before the flags are built.
   (
-    CELL_SECS="${FAIL_SECS}"
+    CELL_SECS="${FAIL_SECS}" ALLOW_RESTART=1
     # shellcheck disable=SC2207 # ingest_flags prints words
     ffl=($(SHARDS="${SHARDS}" PAYLOAD=4096 BATCH=64 IN_FLIGHT="${INFLIGHT}" ingest_flags perf-failover "${KEYS}" "${PER}") --cluster)
     cell "${name}" "${NGEN}" "${ffl[@]}"
@@ -1345,6 +1356,7 @@ for ((i = 0; i < M; i++)); do
   [ "${skipstep}" = 1 ] && continue
   [ "${step}" = lf ] && [ "${LF_SKIP}" = 1 ] && continue
   IFS='|' read -r _ _ kind _ <<<"${PSPEC[i]}"
+  [ "${step}" = smoke ] || after_smoke
   is_done "${name}" || stop_if_over "${COST[i]}" "${name}"
   run_entry "${PSPEC[i]}"; rc=$?
   [ "${rc}" = 2 ] && continue

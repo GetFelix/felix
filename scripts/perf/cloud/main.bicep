@@ -69,6 +69,11 @@ param useLocalNvme bool = false
 @maxValue(64)
 param brokerListeners int = 1
 
+@description('UTC time of day, HHmm, at which Azure deallocates every VM. In the deployment, so that no VM exists without one if the machine running session.sh goes away.')
+@minLength(4)
+@maxLength(4)
+param shutdownTime string
+
 var prefix = 'felixperf'
 var vnetCidr = '10.60.0.0/24'
 
@@ -319,6 +324,47 @@ resource loadgens 'Microsoft.Compute/virtualMachines@2024-07-01' = [
         customData: loadgenInit
       }
       networkProfile: { networkInterfaces: [{ id: loadgenNics[i].id }] }
+    }
+  }
+]
+
+// The name is the one `az vm auto-shutdown` uses, so the campaigns move this schedule.
+resource brokerStops 'Microsoft.DevTestLab/schedules@2018-09-15' = [
+  for i in range(0, brokerCount): {
+    name: 'shutdown-computevm-${prefix}-broker-${i}'
+    location: location
+    properties: {
+      status: 'Enabled'
+      taskType: 'ComputeVmShutdownTask'
+      dailyRecurrence: { time: shutdownTime }
+      timeZoneId: 'UTC'
+      targetResourceId: brokers[i].id
+    }
+  }
+]
+
+resource controlPlaneStop 'Microsoft.DevTestLab/schedules@2018-09-15' = {
+  name: 'shutdown-computevm-${prefix}-controlplane'
+  location: location
+  properties: {
+    status: 'Enabled'
+    taskType: 'ComputeVmShutdownTask'
+    dailyRecurrence: { time: shutdownTime }
+    timeZoneId: 'UTC'
+    targetResourceId: controlPlane.id
+  }
+}
+
+resource loadgenStops 'Microsoft.DevTestLab/schedules@2018-09-15' = [
+  for i in range(0, loadgenCount): {
+    name: i == 0 ? 'shutdown-computevm-${prefix}-loadgen' : 'shutdown-computevm-${prefix}-loadgen-${i + 1}'
+    location: location
+    properties: {
+      status: 'Enabled'
+      taskType: 'ComputeVmShutdownTask'
+      dailyRecurrence: { time: shutdownTime }
+      timeZoneId: 'UTC'
+      targetResourceId: loadgens[i].id
     }
   }
 ]

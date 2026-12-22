@@ -256,13 +256,17 @@ nats-agent snapshot" "${NATS_VM}" || rc=1
   fetch_series "${dir}" "${name}"
   cell_line "${dir}"
 
-  local got bad="" mtu f busy
+  local got bad="" mtu f busy was now
   got="$(grep -l '^NATS_BENCH_JSON' "${dir}"/*.run.txt 2>/dev/null | wc -l | tr -d ' ')"
   grep -qs '"ran_out":true' "${dir}"/*.run.txt && bad="${bad} count-ran-out"
   for f in "${dir}/${NATS_VM}.before.txt" "${dir}"/*.armed.txt; do
     mtu="$(sed -n 's/^host\.mtu=//p' "${f}" | head -1)"
     [ "${mtu}" = "${EXPECT_MTU}" ] || bad="${bad} mtu:$(basename "${f}" | cut -d. -f1)=${mtu:-?}"
   done
+  # Restart=on-failure would hide a crash as a slow cell.
+  was="$(sed -n 's/^proc\.id=//p' "${dir}/${NATS_VM}.before.txt" | tail -1)"
+  now="$(sed -n 's/^proc\.id=//p' "${dir}/${NATS_VM}.after.txt" | tail -1)"
+  { [ -n "${was}" ] && [ "${was}" = "${now}" ]; } || bad="${bad} nats-restarted:${was:-?}->${now:-?}"
   busy="$(cat "${dir}"/*.after.txt 2>/dev/null | sed -n 's/^s\.cpu_busy=//p' | sort -n | tail -1)"
   echo "gen_cpu_busy_max=${busy:-}" >> "${dir}/meta.env"
   if [ -n "${busy}" ] && awk -v b="${busy}" -v m="${NATS_GEN_BUSY_MAX}" 'BEGIN { exit !(b > m) }'; then

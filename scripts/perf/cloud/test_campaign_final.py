@@ -19,29 +19,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_rf3_baseline as rf3  # noqa: E402
 
 HERE, NEW, BASE = rf3.HERE, rf3.NEW, rf3.BASE
-SUB = "00000000-1111-2222-3333-444444444444"
-FINAL = {"SKIP_GATE": "1", "SKIP_DF": "1", "SKIP_SW": "1", "SKIP_NATS_LAT": "1", "SKIP_NATS_TUNE": "1",
-         "SKIP_M2_FF": "1", "RAB_ONLY_HEADLINE": "1", "CURVE_TRIALS": "1", "TRIM": "8", "TRIM_FORCE": "8", "MAX_HOURS": "22"}
+SUB = rf3.SUB
+FINAL = {"PAGE_ONLY": "1"}
 
-# Logs each change, and can hang, refuse to stop the VMs or fail to list them.
-AZ = """#!/usr/bin/env bash
-case "$*" in
-  "vm deallocate"*|"vm start"*|"vm auto-shutdown"*) echo "az $*" >> "$STATE/az" ;;
-esac
-case "$*" in
-  "vm auto-shutdown"*) [ -z "${NO_SCHEDULE:-}" ] || exit 1 ;;
-  *"powerState!="*) [ -e "$SETUP_OK" ] || echo felixperf-broker-0 ;;
-  *"[name,powerState]"*)
-    [ -z "${LIST_FAILS:-}" ] || exit 1
-    for v in broker-0 broker-1 broker-2 controlplane loadgen loadgen1 loadgen2 loadgen3; do
-      printf 'felixperf-%s\\tVM %s\\n' "$v" "${POWER:-deallocated}"; done ;;
-esac
-"""
 INTERLEAVE = """#!/usr/bin/env bash
 echo "nats $FELIX_RESET $STREAM_RF $STREAM_CONSISTENCY" >> "$STATE/log"
 [ -z "${BLOCK_HANGS:-}" ] || { touch "$STATE/blocked"; sleep 300; }
 for t in $(seq 1 "$AB_TRIALS"); do for pr in $AB_PAIRS; do for p in $AB_PAYLOADS; do
-  for c in "ab-felix-$pr-p$p-k$AB_KEYS-t$t" "ab-nats-$pr-p$p-s$AB_STREAMS-t$t"; do mkdir -p "$OUT/cells/$c"; touch "$OUT/cells/$c/done"; done
+  for c in "ab-felix-$FELIX_LABEL-$pr-p$p-k$AB_KEYS-t$t" "ab-nats-$pr-p$p-s$AB_STREAMS-t$t"; do mkdir -p "$OUT/cells/$c"; touch "$OUT/cells/$c/done"; done
 done; done; done
 """
 FAKES = rf3.FAKES + r"""
@@ -56,18 +41,15 @@ agent_on() {
   case "$2" in
     *"felix-agent wipe"*) echo "wipe" >> "$STATE/log" ;;
     *"felix-agent snapshot"*) snap 0 ;;
-    *lg.sha256=*) echo "$2" | sed -n 's/.*loadgen\.\([a-z]*\)\.ref.*= \(.\).*/\1 \2/p' > "$STATE/lg"; echo "lg.sha256=0" ;;
-    *loadgen.new.ref*) echo "$BUILD_SHA" ;;
-    *loadgen.rel.ref*) echo "$BASELINE_REF" ;;
+    *lg.sha256=*) echo "$2" | sed -n 's/.*loadgen\.\([a-z0-9]*\)\.ref.*= \(.\).*/\1 \2/p' > "$STATE/lg"; echo "lg.sha256=$(cut -d' ' -f2 "$STATE/lg")" ;;
+    *loadgen.v080.ref*) echo "$BUILD_SHA" ;;
+    *loadgen.v062.ref*) echo "$BASELINE_REF" ;;
   esac
 }
 cell() {
-  local d="${OUT}/cells/$1"
-  echo "cell $1 $(cut -c1 "$STATE/build") $(cat "$STATE/lg")" >> "$STATE/log"
+  echo "cell $1 $(cut -c1 "$STATE/build") $(cat "$STATE/lg") secs=${CELL_SECS}" >> "$STATE/log"
   case "$1" in ${FAIL_CELL:-none}) return 0 ;; esac
-  mkdir -p "$d"
-  snap 0 > "$d/felixperf-broker-0.before.txt"; snap 5 > "$d/felixperf-broker-0.after.txt"
-  touch "$d/done"
+  pretend_result "$1" "$*"
 }
 """
 
@@ -75,40 +57,11 @@ cell() {
 class Final(rf3.Run):
     """The pretend cluster of rf3.Run, with one broker and campaign-final.sh."""
 
-    campaign, plan, brokers, fakes = "campaign-final.sh", FINAL, "10.0.0.1", FAKES
+    campaign, step, plan, brokers, fakes, shards = "campaign-final.sh", "final", FINAL, "10.0.0.1", FAKES, 48
 
     def setUp(self):
         super().setUp()
-        self.script(self.c.parent / "bin/az", AZ)
         self.script(self.c / "nats/interleave.sh", INTERLEAVE)
-        inv = self.c / "sessions/t.env"
-        inv.write_text(inv.read_text().replace("10.0.0.1,10.0.0.2,10.0.0.3", self.brokers))
-        self.path = self.c / self.campaign
-        text, mark = self.path.read_text(), "\nsetup_session\n"
-        if "fakes.sh" not in text:
-            self.assertEqual(text.count(mark), 1)
-            self.path.write_text(text.replace(mark, '\nsource "${here}/fakes.sh"' + mark))
-        (self.c / "fakes.sh").write_text(self.fakes)
-        self.ledger = self.c / "sessions/logs/spend.log"
-
-    def env(self, **env):
-        ok = "final/setup.ok" if self.campaign == "campaign-final.sh" else "rf3/setup.ok"
-        return {**os.environ, "PATH": f"{self.c.parent}/bin:{os.environ['PATH']}", "SESSION": "t", "OUT": str(self.out),
-                "STATE": str(self.state), "SETUP_OK": str(self.out / ok), "AZURE_SUBSCRIPTION_ID": SUB, "CLOUD": "azure",
-                "BUILD_SHA": NEW, "BASELINE_REF": BASE, **self.plan, **env}
-
-    def start(self, **env):
-        for f in ("log", "az"):
-            (self.state / f).write_text("")
-        return subprocess.Popen([str(self.path)], env=self.env(**env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-
-    def finish(self, p):
-        out = p.communicate(timeout=240)[0]
-        logs = "".join(f.read_text() for f in sorted((self.c / "sessions/logs").glob("*-campaign.*")))
-        return p.returncode, (self.state / "log").read_text().splitlines(), out + logs
-
-    def run_it(self, **env):
-        return self.finish(self.start(**env))
 
     def az(self, verb):
         return [line for line in (self.state / "az").read_text().splitlines() if line.startswith(f"az vm {verb}")]
@@ -128,31 +81,51 @@ class Pairs(Final):
         rc, log, out = self.run_it()
         self.assertEqual(rc, 0, out)
         cells = [line.split() for line in log if line.startswith("cell ")]
-        rab = [c for c in cells if c[1].startswith("rab-")]
-        self.assertEqual(len(rab), 28)
-        self.assertEqual(cells[:28], rab)
-        for _, name, build, tag, loadgen in cells:
-            want = ("b", "rel", "b") if name.startswith("rab-rel-") else ("a", "new", "a")
-            self.assertEqual((build, tag, loadgen), want, name)
+        old = [c[1] for c in cells if c[1].startswith("v062-")]
+        self.assertEqual(len(old), 2 + 14)
+        for _, name, build, tag, loadgen, secs in cells:
+            self.assertEqual((build, tag, loadgen), ("b", "v062", "b") if name in old else ("a", "v080", "a"), name)
+            self.assertEqual(secs, "secs=30" if "-smoke-" in name else "secs=90")
         self.assertEqual([line for line in log if line.startswith(("reseed", "wipe"))],
-                         ["wipe", f"reseed {NEW}", "wipe", f"reseed {BASE}", "wipe", f"reseed {NEW}"])
+                         [x for sha in (NEW, BASE, NEW, BASE, NEW) for x in ("wipe", f"reseed {sha}")])
         self.assertIn("nats recreate 1 Leader", log)
-        ident = (self.out / "cells/rab-rel-l1-oncommit-p256-t1/identity.txt").read_text()
-        self.assertIn(f"loadgen={BASE} lg.sha256=0", ident)
+        ident = (self.out / "cells/v062-l1-oncommit-p256-t1/identity.txt").read_text()
+        self.assertIn(f"loadgen={BASE} lg.sha256=b", ident)
         self.assertIn(f"felixperf-controlplane running=x {BASE}", ident)
         # A durable cell starts on a stream made just before it.
-        i = next(i for i, line in enumerate(log) if line.startswith("cell rab-rel-l1-oncommit-p256-t1"))
+        i = next(i for i, line in enumerate(log) if line.startswith("cell v062-l1-oncommit-p256-t1"))
         self.assertEqual(log[i - 1], "recreate perf-durable")
+        self.assertIn("arm", (self.out / "cells.csv").read_text().splitlines()[0].split(","))
         self.assertStopped(out)
 
-    def test_first_cell_failing_twice_stops_before_the_rest_is_paid_for(self):
-        rc, log, out = self.run_it(FAIL_CELL="rab-rel-*")
+    def test_smoke_cell_failing_twice_stops_before_the_rest_is_paid_for(self):
+        rc, log, out = self.run_it(FAIL_CELL="v062-*")
         self.assertNotEqual(rc, 0)
-        self.assertEqual(len([line for line in log if line.startswith("cell rab-rel-")]), 2, log)
+        self.assertEqual(self.cells(log), ["v080-smoke-dur-p4096-b64", "v080-smoke-lat-dur-p256"] + ["v062-smoke-dur-p4096-b64"] * 2)
         self.assertStopped(out)
+
+    def test_stream_with_another_shard_count(self):
+        rc, log, out = self.run_it(BROKER_SHARDS="12")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL v080 shards: acks from 12, the highest 11; want 48", out)
+        self.assertEqual([c for c in self.cells(log) if "-smoke-" not in c], [])
+        inv = self.c / "sessions/t.env"
+        inv.write_text(inv.read_text().replace("SHARDS=48", "SHARDS=12"))
+        rc, log, out = self.run_it()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("SHARDS=12, and the cells expect 48", out)
+        self.assertEqual(log, [])
+
+    def test_smoke_trim_is_not_kept(self):
+        plan = {"PAGE_ONLY": "0", "SKIP_GATE": "1", "MAX_HOURS": "40", "SMOKE_ONLY": "1", "NO_DEALLOC": "1"}
+        rc, _, out = self.run_it(**plan)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((self.own / "trim").exists())
+        rc, _, out = self.run_it(TRIM_FORCE="8", FAIL_CELL="v080-m-*", **{**plan, "SMOKE_ONLY": "0", "STOP": "1"})
+        self.assertEqual((self.own / "trim").read_text(), "8\n")
 
     def test_gate_is_refused_and_the_vms_stopped(self):
-        rc, log, out = self.run_it(SKIP_GATE="0", FORCE="1")
+        rc, log, out = self.run_it(PAGE_ONLY="0", FORCE="1")
         self.assertNotEqual(rc, 0)
         self.assertIn("set SKIP_GATE=1", out)
         self.assertEqual(log, [])
@@ -161,8 +134,8 @@ class Pairs(Final):
 
 class Money(Final):
     def test_azure_holds_the_stop_time_before_anything_starts(self):
-        (self.out / "rf3/setup.ok").unlink()
-        self.run_it(FAIL_CELL="rab-*")
+        (self.own / "setup.ok").unlink()
+        self.run_it(FAIL_CELL="v0*")
         n = len(self.brokers.split(",")) + 5
         first = (self.state / "az").read_text().splitlines()[: n + 1]
         self.assertTrue(all(re.search(r"auto-shutdown .* --time \d{4} ", line) for line in first[:n]), first)
@@ -175,7 +148,8 @@ class Money(Final):
         self.assertStopped(out)
 
     def test_budget_already_spent(self):
-        self.ledger.write_text(f"{int(time.time()) - 79200} x start\n{int(time.time())} x stop\n")   # 22 h at $2.04
+        now = int(time.time())   # 21 h at $2.10, and the disks
+        self.ledger.write_text(f"felix-perf-ledger 1\n{now} t start\n{now - 75600} x start\n{now - 75600} x rate 2.1\n{now - 75600} x idle 0.1\n{now} x gone\n")
         rc, log, out = self.run_it()
         self.assertNotEqual(rc, 0)
         self.assertIn("FAIL spend stop", out)
@@ -183,8 +157,8 @@ class Money(Final):
         self.assertStopped(out)
 
     def test_stops_before_work_the_budget_cannot_cover(self):
-        # About $2.40 left, over an hour at either price but too little for the long work.
-        rc, _, out = self.run_it(MAX_SPEND="3.4")
+        # About $2.40 left, over an hour but too little for the NATS block, which is all that is asked for.
+        rc, _, out = self.run_it(MAX_SPEND="4.4")
         self.assertNotEqual(rc, 0)
         self.assertRegex(out, r"FAIL spend stop: \S+ would run past")
         self.assertStopped(out)
@@ -206,7 +180,7 @@ class Money(Final):
 
     def test_unverified_stop_is_an_error(self):
         for env in ({"LIST_FAILS": "1"}, {"POWER": "running"}):
-            rc, _, out = self.run_it(FAIL_CELL="rab-*", **env)
+            rc, _, out = self.run_it(FAIL_CELL="v0*", **env)
             self.assertNotEqual(rc, 0)
             self.assertIn("NOT VERIFIED DEALLOCATED", out)
             self.assertNotIn("deallocated (verified", out)
@@ -223,7 +197,7 @@ class Money(Final):
         self.assertLessEqual((limit.tm_hour * 60 + limit.tm_min - got) % 1440, 5)
 
     def test_failed_run_never_keeps_the_vms(self):
-        rc, _, out = self.run_it(NO_DEALLOC="1", FAIL_CELL="rab-*")
+        rc, _, out = self.run_it(NO_DEALLOC="1", FAIL_CELL="v0*")
         self.assertNotEqual(rc, 0)
         self.assertStopped(out)
 
@@ -231,7 +205,8 @@ class Money(Final):
 class ClusterMoney(Money):
     """The same, for campaign-rf3.sh."""
 
-    campaign, plan, brokers, fakes = "campaign-rf3.sh", rf3.SKIP, "10.0.0.1,10.0.0.2,10.0.0.3", rf3.FAKES + r"""
+    campaign, step, plan, shards = "campaign-rf3.sh", "rf3", {**rf3.SKIP, "PAGE_ONLY": "1"}, 12
+    brokers, fakes = "10.0.0.1,10.0.0.2,10.0.0.3", rf3.FAKES + r"""
 eval "real_$(declare -f cell)"
 cell() {
   [ -z "${FAIL_CELL:-}" ] || exit 9
@@ -248,6 +223,49 @@ cell() {
         self.assertRegex(out, r"FAIL spend stop: \S+ would run past")
         self.assertEqual(len([line for line in log if line.startswith("cell ")]), 1)
         self.assertStopped(out)
+
+
+class Page(unittest.TestCase):
+    """PAGE_ONLY: what the $45 buys."""
+
+    SHOWN = {f"m-{s}-ack-spread" for s in ("mem-p256-b1", "mem-p256-b64", "mem-p4096-b1", "mem-p4096-b64", "mem-p65536-b64",
+                                           "dur-p256-b1", "dur-p256-b64", "dur-p4096-b1", "dur-p4096-b64", "dur-p65536-b64")}
+    SHOWN |= {f"l1-{s}-p{p}" for s in ("oncommit", "periodic", "inmem") for p in (256, 4096)}
+    SHOWN |= {f"lc-{m}-p{p}-f{f}" for m in ("mem", "dur") for p in (256, 4096) for f in (1, 16)}
+    PAIRED = {"m-dur-p4096-b64-ack-spread", "m-mem-p4096-b64-ack-spread", "m-mem-p256-b64-ack-spread", "m-mem-p256-b1-ack-spread",
+              "l1-oncommit-p256", "l1-oncommit-p4096", "l1-inmem-p256"}
+    CLUSTER = {f"rf3-q-{m}-p{p}-b64-ack" for m in ("mem", "dur") for p in (256, 4096)} | {"rf3-lat-dur-p256"}
+
+    def plan(self, campaign, *args, **env):
+        with tempfile.TemporaryDirectory() as t:
+            r = subprocess.run([str(HERE / campaign), "--dry-run", *args], capture_output=True, text=True,
+                               env={**os.environ, "SESSION": "t", "OUT": t, "FELIX_PERF_STATE": t, "BUILD_SHA": NEW,
+                                    "BASELINE_REF": "v0.6.2", "PAGE_ONLY": "1", **env})
+        names = [n for n in re.findall(r"^\[ *\d+/\d+\] (\S+)", r.stdout, re.M) if "-smoke-" not in n and not n.startswith("nats")]
+        return r, names
+
+    def test_two_trials_of_every_figure_for_under_42_dollars(self):
+        total = 0
+        for campaign, shown, paired in (("campaign-final.sh", self.SHOWN, self.PAIRED), ("campaign-rf3.sh", self.CLUSTER, self.CLUSTER)):
+            r, names = self.plan(campaign, "--trim=0")
+            want = [f"v080-{c}-t{t}" for c in shown for t in (1, 2)] + [f"v062-{c}-t{t}" for c in paired for t in (1, 2)]
+            self.assertEqual(sorted(names), sorted(want))
+            for c in paired:   # each pair in a different order in its two trials
+                first = [names.index(f"v062-{c}-t{t}") < names.index(f"v080-{c}-t{t}") for t in (1, 2)]
+                self.assertEqual(first, [True, False], c)
+            total += float(re.search(r"disks and address: [\d.]+ h, \$([\d.]+)", r.stdout).group(1))
+        self.assertLessEqual(total, 42)
+        self.assertGreater(total, 30)
+
+    def test_no_trim_can_take_a_trial_away(self):
+        for campaign in ("campaign-final.sh", "campaign-rf3.sh"):
+            self.assertEqual(self.plan(campaign, "--trim=4")[0].returncode, 2)
+
+    def test_without_a_baseline_nothing_is_renamed(self):
+        for campaign, first in (("campaign-final.sh", "s0-new-mem-p256-b1-ack-spread-t1"), ("campaign-rf3.sh", "rf3-q-mem-p256-b1-ack-t1")):
+            r, names = self.plan(campaign, BASELINE_REF="", PAGE_ONLY="0")
+            self.assertEqual(names[0], first)
+            self.assertNotRegex(r.stdout, r"smoke|v080|v062")
 
 
 class Timeouts(unittest.TestCase):

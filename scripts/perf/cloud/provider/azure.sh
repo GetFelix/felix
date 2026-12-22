@@ -65,9 +65,26 @@ provider_default_size() {
   esac
 }
 
-# provider_preflight: refuse to start when the quota is short. Azure reports a
-# short quota itself at deployment time, so there is nothing to check first.
-provider_preflight() { :; }
+# provider_preflight: everything that can fail before something bills. Azure reports a short
+# quota itself at deployment time. Sets compiled and my_ip.
+provider_preflight() {
+  # Compile to plain ARM JSON and deploy THAT, so the deployment never touches
+  # az's bundled bicep, which ships the wrong architecture on Apple Silicon
+  # (an ELF binary in a macOS install). Prefer a real `bicep` on PATH; fall back
+  # to az's, which works once check_version is off and a good binary is in place.
+  compiled="${here}/main.json"
+  if command -v bicep >/dev/null 2>&1; then
+    cli bicep build "${here}/main.bicep" --outfile "${compiled}"
+  else
+    cli az bicep build --file "${here}/main.bicep" --outfile "${compiled}"
+  fi
+
+  # allowedSshCidr no longer gates a working path in (we use run-command, not
+  # SSH), but the NSG rule and the parameter remain so a human CAN open a shell
+  # for debugging from their own address. 0.0.0.0/0 would be the wrong default;
+  # resolve the operator's address and scope the rule to it.
+  my_ip="$(curl -fsS https://api.ipify.org)"
+}
 
 # provider_run_on <vm> <local-script-file>: run the script on the VM as root
 # (dash) and print its combined output. The caller checks for __RUNOK__.
@@ -130,28 +147,13 @@ provider_vm_sizes() { az vm list -g "${GROUP}" --query '[].[name,hardwareProfile
 # loadgen_ip, loadgen_private_ip, cp_ip, brokers (comma list of private IPs)
 # and loadgens (space list of generator names). Reads the session.sh variables.
 provider_create_session() {
-  local compiled my_ip deployment
-  cli az group create --name "${group}" --location "${LOCATION}" --output none
+  local deployment out pid
+  cli az group create --name "${group}" --location "${LOCATION}" --tags "felix-perf-id=${session_id}" --output none
 
-  # Compile to plain ARM JSON and deploy THAT, so the deployment never touches
-  # az's bundled bicep, which ships the wrong architecture on Apple Silicon
-  # (an ELF binary in a macOS install). Prefer a real `bicep` on PATH; fall back
-  # to az's, which works once check_version is off and a good binary is in place.
-  compiled="${here}/main.json"
-  if command -v bicep >/dev/null 2>&1; then
-    cli bicep build "${here}/main.bicep" --outfile "${compiled}"
-  else
-    cli az bicep build --file "${here}/main.bicep" --outfile "${compiled}"
-  fi
-
-  # allowedSshCidr no longer gates a working path in (we use run-command, not
-  # SSH), but the NSG rule and the parameter remain so a human CAN open a shell
-  # for debugging from their own address. 0.0.0.0/0 would be the wrong default;
-  # resolve the operator's address and scope the rule to it.
-  my_ip="$(curl -fsS https://api.ipify.org)"
-
-  deployment=$(cli az deployment group create \
-    --resource-group "${group}" \
+  # In the background, so a signal is acted on now and not when the deployment ends.
+  out="${FELIX_SCRATCH}/deployment-${SESSION}.json"
+  cli az deployment group create \
+    --resource-group "${group}" --name session \
     --template-file "${compiled}" \
     --parameters \
       tier="${TIER}" \
@@ -171,7 +173,12 @@ provider_create_session() {
       sshPublicKey="$(cat "${SSH_KEY_FILE}")" \
       allowedSshCidr="${my_ip}/32" \
       bootstrapToken="${bootstrap_token}" \
-    --query properties.outputs --output json)
+      shutdownTime="${shutdown_time}" \
+    --query properties.outputs --output json > "${out}" & pid=$!
+  BLOCK_PID="${pid}"
+  wait "${pid}"
+  BLOCK_PID=""
+  deployment="$(cat "${out}")"
 
   loadgen_ip=$(jq -r .loadgenPublicIp.value <<<"${deployment}")
   loadgen_private_ip=$(jq -r .loadgenPrivateIp.value <<<"${deployment}")
@@ -180,15 +187,41 @@ provider_create_session() {
   loadgens=$(jq -r '.loadgenNames.value | join(" ")' <<<"${deployment}")
 }
 
-# provider_stop_after <hours>: Azure deallocates each VM then, whatever happens to this machine.
-# Its schedule is a time of day, so 23 h is the most.
-provider_stop_after() {
-  local h="$1" at vm
-  [ "${h}" -le 23 ] || h=23
-  at="$(date -u -v+"${h}"H +%H%M 2>/dev/null || date -u -d "+${h} hours" +%H%M)"
-  for vm in $(az vm list -g "${group}" --query '[].name' -o tsv); do
-    cli az vm auto-shutdown -g "${group}" -n "${vm}" --time "${at}" -o none || return 1
+# provider_expected_vms: the VMs main.bicep creates for this session.
+provider_expected_vms() {
+  local i
+  for ((i = 0; i < ${BROKER_COUNT:-3}; i++)); do echo "felixperf-broker-${i}"; done
+  echo felixperf-controlplane
+  echo felixperf-loadgen
+  for ((i = 2; i <= ${LOADGEN_COUNT:-1}; i++)); do echo "felixperf-loadgen-${i}"; done
+}
+
+# provider_confirm_stop <HHMM> <vm>...: these are exactly the group's VMs, and Azure holds an
+# enabled shutdown at that time, UTC, for each. Anything it cannot read is a failure.
+provider_confirm_stop() {
+  local at="$1" have want vm got
+  shift
+  [ "$#" -gt 0 ] || { echo "!! no VMs to confirm a shutdown for" >&2; return 1; }
+  have="$(az vm list -g "${GROUP}" --query '[].name' -o tsv 2>/dev/null)" || { echo "!! could not list the VMs of ${GROUP}" >&2; return 1; }
+  have="$(printf '%s\n' "${have}" | sort)"; want="$(printf '%s\n' "$@" | sort)"
+  [ "${have}" = "${want}" ] || { echo "!! ${GROUP} has VMs [${have//$'\n'/ }], expected [${want//$'\n'/ }]" >&2; return 1; }
+  for vm in "$@"; do
+    got="$(az resource show -g "${GROUP}" -n "shutdown-computevm-${vm}" --resource-type Microsoft.DevTestLab/schedules \
+      --query "join(' ', [properties.status, properties.dailyRecurrence.time, properties.timeZoneId])" -o tsv 2>/dev/null)"
+    [ "${got}" = "Enabled ${at} UTC" ] || { echo "!! ${vm}: auto-shutdown is '${got:-missing}', want 'Enabled ${at} UTC'" >&2; return 1; }
   done
+}
+
+# provider_set_stop <HHMM> <vm>...: have Azure deallocate them then, whatever happens to this
+# machine.
+provider_set_stop() {
+  local at="$1" vm
+  shift
+  for vm in "$@"; do
+    cli az vm auto-shutdown -g "${GROUP}" -n "${vm}" --time "${at}" -o none \
+      || cli az vm auto-shutdown -g "${GROUP}" -n "${vm}" --time "${at}" -o none || return 1
+  done
+  provider_confirm_stop "${at}" "$@"
 }
 
 # provider_set_backstop <hours>: tag the group so a forgotten session is easy to find.
@@ -198,9 +231,41 @@ provider_set_backstop() {
     --output none
 }
 
-# provider_teardown: delete everything the session created.
+# provider_group_state: ours, gone, or a reason it is neither. Ours means it carries the id that
+# session.sh gave this session, not only its name.
+provider_group_state() {
+  local id want
+  case "$(az group exists --name "${GROUP}" 2>/dev/null)" in
+    false) echo gone; return ;;
+    true) ;;
+    *) echo "unknown: Azure did not say whether ${GROUP} exists"; return ;;
+  esac
+  want="$(cat "${FELIX_PERF_STATE}/${SESSION}.id" 2>/dev/null)"
+  id="$(az group show --name "${GROUP}" --query 'tags."felix-perf-id"' -o tsv 2>/dev/null)"
+  if [ -n "${want}" ] && [ "${id}" = "${want}" ]; then echo ours
+  else echo "foreign: ${GROUP} carries id '${id:-none}', this session has '${want:-none}'"; fi
+}
+
+# provider_teardown: delete everything the session created, and wait until it is gone.
 provider_teardown() {
-  echo ">> deleting ${group}"
-  cli az group delete --name "${group}" --yes --no-wait
-  echo ">> deletion running in Azure; verify later with: az group exists --name ${group}"
+  local state="" try asked=0
+  if [ "${DRY_RUN:-0}" = 1 ]; then cli az group delete --name "${GROUP}" --yes --no-wait; return 0; fi
+  for ((try = 0; try < ${TEARDOWN_POLLS:-90}; try++)); do
+    state="$(provider_group_state)"
+    case "${state}" in
+      gone) echo ">> ${GROUP} is gone"; return 0 ;;
+      foreign*) echo "!! not deleting: ${state}" >&2; return 1 ;;
+      ours)
+        # Asked again every few minutes: a deployment being cancelled can refuse the first.
+        if [ $((asked % 15)) = 0 ]; then
+          echo ">> deleting ${GROUP}"
+          az deployment group cancel --resource-group "${GROUP}" --name session -o none 2>/dev/null || true
+          az group delete --name "${GROUP}" --yes --no-wait || true
+        fi
+        asked=$((asked + 1)) ;;
+    esac
+    sleep "${TEARDOWN_POLL_SECS:-20}"
+  done
+  echo "!!!! ${GROUP} is not verified deleted (${state}); it may still bill, delete it by hand" >&2
+  return 1
 }

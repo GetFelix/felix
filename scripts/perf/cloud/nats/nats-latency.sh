@@ -138,7 +138,7 @@ pair() {
     core) nmode=default; nkind=core ;;
     *) echo "!! unknown pair ${pr}" >&2; return 0 ;;
   esac
-  local fname="felix-lat-${pr}-p${p}-t${t}" nname="nats-lat-${pr}-p${p}-t${t}"
+  local fname="felix-lat-${FELIX_LABEL:+${FELIX_LABEL}-}${pr}-p${p}-t${t}" nname="nats-lat-${pr}-p${p}-t${t}"
   if [ -z "${fstream}" ]; then
     nats_lat "${nname}" "${nmode}" "${nkind}" "${p}"
   elif [ "${first}" = 1 ]; then

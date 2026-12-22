@@ -23,7 +23,7 @@
 #
 # Knobs: AB_PAIRS, AB_PAYLOADS (4096 256), AB_KEYS (48, Felix keys),
 # AB_STREAMS (NATS streams, default AB_KEYS), AB_TRIALS (4, even), FELIX_BEST_REF
-# (main), FELIX_BEST_ENV and FELIX_BEST_CLIENT_ENV (session A's shapes
+# (main), FELIX_LABEL (a version for the Felix cells' names), FELIX_BEST_ENV and FELIX_BEST_CLIENT_ENV (session A's shapes
 # profile), and the nats-lib.sh shape knobs for NATS (FAST_WINDOW, ...).
 set -uo pipefail
 # shellcheck source=scripts/perf/cloud/nats/nats-lib.sh
@@ -85,7 +85,7 @@ pair() {
     per-async) fstream=perf-durable; fb=64; ff=64; fsync=periodic; nmode=default; nkind=js-async; nwin="${AB_ASYNC_WINDOW}"; nflow=1 ;;
     *) echo "!! unknown pair ${pr}" >&2; return 0 ;;
   esac
-  local fname="ab-felix-${pr}-p${p}-k${AB_KEYS}-t${t}" nname="ab-nats-${pr}-p${p}-s${AB_STREAMS}-t${t}"
+  local fname="ab-felix-${FELIX_LABEL:+${FELIX_LABEL}-}${pr}-p${p}-k${AB_KEYS}-t${t}" nname="ab-nats-${pr}-p${p}-s${AB_STREAMS}-t${t}"
   if [ "${first}" = 1 ]; then
     felix_ab "${fname}" "${fstream}" "${p}" "${fb}" "${ff}" "${fsync}"
     nats_cell "${nname}" "${nmode}" "${nkind}" "${p}" "${AB_NATS_PUBS}" "${nwin}" "${nflow}" "${AB_STREAMS}"
