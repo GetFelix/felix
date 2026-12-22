@@ -494,11 +494,11 @@ async fn a_batch_for_an_in_memory_shard_without_a_group_is_refused() {
         .resolve_stream_handle("acme", "ns", "plant", 0)
         .await
         .expect("handle");
-    let stream = super::super::Resolved { handle };
-    assert!(!stream.handle.is_durable());
+    assert!(!handle.is_durable());
+    let stream = super::super::Pinned { incarnation: 0 };
 
     let result = writes
-        .write_batch(&batch(0, 41, &["plant/a"]), &shard(), &stream, None, None)
+        .write_batch(&batch(0, 41, &["plant/a"]), &shard(), stream, None, None)
         .await;
     assert_eq!(result, Err(WriteError::Refused(Refusal::NotOwner)));
 }

@@ -4848,21 +4848,21 @@ would cost a turn per message and keep a 64-message window slow. If the proposal
 its outcome unknown, the messages are settled in order: each is sent again
 on its own and answered from whichever log holds it by then.
 
-A member that does not lead the group forwards the whole batch to the
-leader in one forward, `RecordSequencedForwardPublish`, which marks each
+A broker that does not lead the group, whether or not it holds a copy,
+forwards the whole batch to the leader in one forward, `RecordSequencedForwardPublish`, which marks each
 message as its own batch at the next sequence, and the leader proposes them
 in one proposal, so the batch again costs one commit round trip
 plus the forward. That needs a leader that offers
-`RECORD_SEQUENCED_FORWARDS`; to any other, and from a broker that is not a
-member, each message is forwarded on its own under its sequence. A forward
+`RECORD_SEQUENCED_FORWARDS`; to any other, each message is forwarded on its
+own under its sequence. A forward
 that fails partway is answered as a lost leadership, and the sender sends
 each message again on its own, answered from the log. Until
 the cluster finalizes `raft_record_headers` an MQTT message, which always
 carries headers, is refused `record_headers_disabled`. While the shard has
-no leader (an election), a broker that is a member of its group waits for
+no leader (an election), the broker waits for
 one within the forward budget, as dispatch waits for a shard
 that is not ready, rather than refusing the message `not_owner`. So does a
-member that still names a leader that has died, or one elected that has not
+broker that still names a leader that has died, or one elected that has not
 opened its term: the forward fails with nothing written and is sent again
 until the next leader takes it or the budget is spent. A refusal
 that waiting cannot change, such as an anonymous connection's message for

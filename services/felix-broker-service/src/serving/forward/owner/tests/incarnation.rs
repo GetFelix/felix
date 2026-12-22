@@ -13,8 +13,8 @@ use crate::shards::routing::{Dispatch, EngineShards, IngressRouter, dispatch_wri
 use felix_replication::peer::{PeerPool, PeerServer, PeerTransportConfig};
 use tokio_util::sync::CancellationToken;
 
-const OLD: u64 = fixture::INCARNATION;
-const NEW: u64 = OLD + 1;
+pub(super) const OLD: u64 = fixture::INCARNATION;
+pub(super) const NEW: u64 = OLD + 1;
 const SENDER: &str = "broker-b";
 
 fn cache_shard() -> crate::shards::ShardKey {
@@ -60,7 +60,7 @@ async fn broker_on(root: &TempDir) -> Arc<Broker> {
 }
 
 /// Delete the stream and the cache on `broker` and create both again.
-async fn recreate(broker: &Broker) {
+pub(super) async fn recreate(broker: &Broker) {
     let removed = broker
         .remove_stream_from_catalog(TENANT, NAMESPACE, STREAM, Some(OLD))
         .await;
@@ -91,16 +91,16 @@ async fn recreate(broker: &Broker) {
 
 /// `broker-a`, which leads `orders` and `sessions` on Raft and listens for
 /// forwards.
-struct Owner {
-    broker: Arc<Broker>,
-    shards: Arc<RaftShards>,
-    addr: std::net::SocketAddr,
+pub(super) struct Owner {
+    pub(super) broker: Arc<Broker>,
+    pub(super) shards: Arc<RaftShards>,
+    pub(super) addr: std::net::SocketAddr,
     stop: CancellationToken,
     _root: TempDir,
 }
 
 impl Owner {
-    async fn new(auth: Arc<BrokerAuth>) -> Self {
+    pub(super) async fn new(auth: Arc<BrokerAuth>) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let broker = broker_on(&root).await;
         let shards = fixture::batched_shards(&broker);
@@ -132,7 +132,7 @@ impl Owner {
     }
 
     /// Lead both shards at `incarnation`.
-    async fn serve(&self, incarnation: u64) {
+    pub(super) async fn serve(&self, incarnation: u64) {
         let both = [fixture::key(STREAM, 0), cache_shard()];
         // Each pass is the whole feed, so both are fed until both are led.
         let assigned = both.clone().map(|key| fixture::assigned(key, incarnation));
@@ -150,12 +150,12 @@ impl Owner {
         }
     }
 
-    async fn recreate(&self) {
+    pub(super) async fn recreate(&self) {
         recreate(&self.broker).await;
         self.serve(NEW).await;
     }
 
-    async fn stored(&self) -> Vec<Bytes> {
+    pub(super) async fn stored(&self) -> Vec<Bytes> {
         self.broker
             .read_durable(TENANT, NAMESPACE, STREAM, 0, 0, 1 << 20)
             .await
@@ -165,19 +165,19 @@ impl Owner {
             .collect()
     }
 
-    async fn cached(&self, key: &str) -> Option<Bytes> {
+    pub(super) async fn cached(&self, key: &str) -> Option<Bytes> {
         let raft = self.shards.shard_for(&cache_shard()).expect("a member");
         let read = raft.cache_read(key, Duration::from_secs(5)).await;
         read.expect("read").map(|(value, _)| value)
     }
 
-    async fn counted(&self, key: &str) -> Option<i64> {
+    pub(super) async fn counted(&self, key: &str) -> Option<i64> {
         let raft = self.shards.shard_for(&cache_shard()).expect("a member");
         let read = raft.counter_read(key, Duration::from_secs(5)).await;
         read.expect("read")
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.stop.cancel();
         EngineShards::shutdown(&*self.shards).await;
     }
@@ -185,18 +185,18 @@ impl Owner {
 
 /// `broker-b`, which holds no member of either shard and forwards by
 /// placement.
-struct Sender {
-    broker: Arc<Broker>,
-    shards: Arc<RaftShards>,
-    ingress: Arc<IngressRouter>,
-    engine: Arc<StreamEngine>,
-    pool: Arc<PeerPool>,
-    token: String,
+pub(super) struct Sender {
+    pub(super) broker: Arc<Broker>,
+    pub(super) shards: Arc<RaftShards>,
+    pub(super) ingress: Arc<IngressRouter>,
+    pub(super) engine: Arc<StreamEngine>,
+    pub(super) pool: Arc<PeerPool>,
+    pub(super) token: String,
     _root: TempDir,
 }
 
 impl Sender {
-    async fn new(owner: std::net::SocketAddr, credentials: &Credentials) -> Self {
+    pub(super) async fn new(owner: std::net::SocketAddr, credentials: &Credentials) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let broker = broker_on(&root).await;
         let runtime = felix_replication::raft::GroupRuntime::start(
@@ -234,14 +234,14 @@ impl Sender {
     }
 
     /// The assignment feed brings both shards at `incarnation`.
-    async fn sees(&self, incarnation: u64) {
+    pub(super) async fn sees(&self, incarnation: u64) {
         let both = [fixture::key(STREAM, 0), cache_shard()];
         let assigned = both.map(|key| fixture::assigned(key, incarnation));
         self.shards.take(&mut fixture::assignments(assigned)).await;
     }
 
     /// Where this broker's routes send `shard` now.
-    async fn resolve(&self, shard: &crate::shards::ShardKey) -> ForwardTarget {
+    pub(super) async fn resolve(&self, shard: &crate::shards::ShardKey) -> ForwardTarget {
         match dispatch_write(Some(&self.ingress), &self.engine, shard).await {
             Dispatch::Forward {
                 node_id,
@@ -258,7 +258,7 @@ impl Sender {
         }
     }
 
-    async fn publish_to(
+    pub(super) async fn publish_to(
         &self,
         target: &ForwardTarget,
         payload: &'static [u8],
@@ -278,12 +278,19 @@ impl Sender {
         .await
     }
 
-    async fn publish(&self, payload: &'static [u8]) -> Result<Option<(u64, u64)>, ForwardError> {
+    pub(super) async fn publish(
+        &self,
+        payload: &'static [u8],
+    ) -> Result<Option<(u64, u64)>, ForwardError> {
         let target = self.resolve(&fixture::key(STREAM, 0)).await;
         self.publish_to(&target, payload, None).await
     }
 
-    async fn cache(&self, key: &str, request: CacheRequest) -> anyhow::Result<Option<Bytes>> {
+    pub(super) async fn cache(
+        &self,
+        key: &str,
+        request: CacheRequest,
+    ) -> anyhow::Result<Option<Bytes>> {
         apply_cache_op(
             (&self.engine, Duration::from_secs(10)),
             Some(&self.ingress),
@@ -298,7 +305,7 @@ impl Sender {
         .await
     }
 
-    async fn count(&self, key: &str, delta: Option<i64>) -> anyhow::Result<Option<i64>> {
+    pub(super) async fn count(&self, key: &str, delta: Option<i64>) -> anyhow::Result<Option<i64>> {
         let request = delta.map_or(CacheRequest::CounterGet, |delta| CacheRequest::CounterAdd {
             delta,
         });
@@ -317,7 +324,7 @@ impl Sender {
         .await
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.pool.shutdown().await;
         EngineShards::shutdown(&*self.shards).await;
     }
