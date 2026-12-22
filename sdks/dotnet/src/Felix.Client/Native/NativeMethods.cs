@@ -155,6 +155,19 @@ internal unsafe struct NativeCursorError
     public nuint TrimHeadersLen;
 }
 
+/// <summary><c>FelixBrokerError</c>, borrowed until the next native call on the thread.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeBrokerError
+{
+    public byte* Code;
+    public uint Retry;
+    public byte HasRetryAfter;
+    public ulong RetryAfterMs;
+    public byte* Reason;
+    public byte HasLimit;
+    public ulong LimitBytes;
+}
+
 /// <summary><c>FelixStateValue</c>, borrowed for the length of a callback.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeStateValue
@@ -189,6 +202,19 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(Lib)]
     internal static partial byte felix_last_cursor_error(NativeCursorError* result);
+
+    [LibraryImport(Lib)]
+    internal static partial byte felix_last_broker_error(NativeBrokerError* result);
+
+    [LibraryImport(Lib)]
+    internal static partial byte felix_last_lag_error(ulong* resumeFrom);
+
+    [LibraryImport(Lib)]
+    internal static partial int felix_client_flush(
+        nint client,
+        nint cancel,
+        delegate* unmanaged[Cdecl]<nint, int, byte*, void> callback,
+        nint userData);
 
     [LibraryImport(Lib)]
     internal static partial void felix_client_free(nint client);
@@ -1022,6 +1048,41 @@ internal static unsafe partial class NativeMethods
             unchecked((long)native.Requested),
             unchecked((long)native.Available),
             headers);
+    }
+
+    /// <summary>
+    /// The broker's refusal behind the last failure on this thread. Null as well when the native library is
+    /// not loadable, so a status can be turned into an exception without it.
+    /// </summary>
+    internal static BrokerErrorDetails? LastBroker()
+    {
+        NativeBrokerError native;
+        try
+        {
+            if (felix_last_broker_error(&native) == 0)
+            {
+                return null;
+            }
+        }
+        catch (DllNotFoundException)
+        {
+            return null;
+        }
+
+        return new BrokerErrorDetails(
+            Utf8(native.Code) ?? string.Empty,
+            (RetryClass)native.Retry,
+            // Capped, since a TimeSpan holds less than the wire's 64 bits of milliseconds.
+            native.HasRetryAfter != 0 ? TimeSpan.FromMilliseconds(Math.Min(native.RetryAfterMs, int.MaxValue)) : null,
+            Utf8(native.Reason),
+            native.HasLimit != 0 ? unchecked((long)native.LimitBytes) : null);
+    }
+
+    /// <summary>The first dropped offset, when the last failure on this thread was a lag.</summary>
+    internal static long? LastLag()
+    {
+        ulong resumeFrom;
+        return felix_last_lag_error(&resumeFrom) != 0 ? unchecked((long)resumeFrom) : null;
     }
 
     internal static string? Utf8(byte* ptr) => ptr is null ? null : Marshal.PtrToStringUTF8((nint)ptr);

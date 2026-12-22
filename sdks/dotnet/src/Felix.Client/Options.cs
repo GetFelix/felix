@@ -44,6 +44,11 @@ public enum CloseReason
     StreamDeleted = 2,
     /// <summary>A subscription made with an end offset delivered every record below it.</summary>
     ReachedEnd = 3,
+    /// <summary>
+    /// A read failed and the subscription cannot go on, because it was a range or its stream is in memory.
+    /// Records may have been missed; subscribe again.
+    /// </summary>
+    Failed = 4,
 }
 
 /// <summary>What a subscription does when its client-side queue is full.</summary>
