@@ -140,6 +140,7 @@ fn the_manifest_round_trips_and_leaves_out_logs_a_shard_does_not_have() {
             incarnation: 0,
             end_term: None,
         }],
+        in_memory: Vec::new(),
     };
     let json = serde_json::to_value(&manifest).expect("json");
     assert_eq!(json["format_version"], 1);
@@ -251,9 +252,10 @@ async fn a_raft_shard_unlisted_in_one_round_is_read_on_its_leader_in_the_next() 
             }
         }
     };
-    let shards = collect_rounds(round, &assigned, Duration::ZERO)
+    let shards = collect_rounds(round, &assigned, &BTreeSet::new(), Duration::ZERO)
         .await
-        .expect("the second round has a leader");
+        .expect("the second round has a leader")
+        .shards;
     assert_eq!(shards.len(), 1);
     assert_eq!(shards[0].leader, "b");
     assert_eq!(shards[0].logs.records, 42);
@@ -266,7 +268,7 @@ async fn a_raft_shard_unlisted_in_one_round_is_read_on_its_leader_in_the_next() 
 fn a_hybrid_shard_whose_leader_did_not_answer_is_missing() {
     let assigned = [assignment("orders", 0, "a", 3)];
     let round: Round = vec![("a".to_string(), Err(anyhow::anyhow!("refused")))];
-    let missing = match_round(&assigned, &round).expect_err("no answer");
+    let missing = match_round(&assigned, &BTreeSet::new(), &round).expect_err("no answer");
     assert!(missing[0].contains("refused"), "{missing:?}");
 
     let round: Round = vec![(
@@ -276,7 +278,9 @@ fn a_hybrid_shard_whose_leader_did_not_answer_is_missing() {
               "generation": 3, "logs": { "records": 9 } }
         ] }))),
     )];
-    let shards = match_round(&assigned, &round).expect("point");
+    let shards = match_round(&assigned, &BTreeSet::new(), &round)
+        .expect("point")
+        .shards;
     assert_eq!(shards[0].leader, "a");
     assert_eq!(shards[0].logs.records, 9);
 }
@@ -302,7 +306,7 @@ fn round_of(answering: Vec<(&str, BrokerOffsets)>, cut_off: &[&str]) -> Round {
 async fn a_deposed_leader_answering_alone_gives_no_point() {
     let assigned = [assignment("orders", 0, "a", 3)];
     let round = || async { round_of(vec![("a", raft_answer("a", 4, Some(40)))], &["b", "c"]) };
-    let err = collect_rounds(round, &assigned, Duration::ZERO)
+    let err = collect_rounds(round, &assigned, &BTreeSet::new(), Duration::ZERO)
         .await
         .expect_err("one voter of three is no majority");
     let err = format!("{err:#}");
@@ -322,7 +326,9 @@ fn a_majority_with_both_leaders_reads_the_newest() {
         ],
         &["c"],
     );
-    let shards = match_round(&assigned, &round).expect("point");
+    let shards = match_round(&assigned, &BTreeSet::new(), &round)
+        .expect("point")
+        .shards;
     assert_eq!(shards[0].leader, "b");
     assert_eq!(shards[0].logs.records, 55);
 }
@@ -339,7 +345,8 @@ fn a_majority_without_the_new_leader_gives_no_point() {
         ],
         &["b"],
     );
-    let missing = match_round(&assigned, &round).expect_err("no leader at term 5");
+    let missing =
+        match_round(&assigned, &BTreeSet::new(), &round).expect_err("no leader at term 5");
     assert!(missing[0].contains("term 5"), "{missing:?}");
 }
 
@@ -355,7 +362,7 @@ fn a_joint_membership_needs_both_majorities() {
         vec![("a", at("a", None)), ("b", at("b", Some(70)))],
         &["c", "d", "e"],
     );
-    let missing = match_round(&assigned, &round).expect_err("old majority only");
+    let missing = match_round(&assigned, &BTreeSet::new(), &round).expect_err("old majority only");
     assert!(missing[0].contains("0 of its 3 voters"), "{missing:?}");
 
     let round = round_of(
@@ -367,7 +374,9 @@ fn a_joint_membership_needs_both_majorities() {
         ],
         &["c"],
     );
-    let shards = match_round(&assigned, &round).expect("both majorities");
+    let shards = match_round(&assigned, &BTreeSet::new(), &round)
+        .expect("both majorities")
+        .shards;
     assert_eq!(shards[0].leader, "b");
     assert_eq!(shards[0].logs.records, 70);
 }
@@ -391,7 +400,8 @@ fn a_stale_membership_is_not_counted_against() {
         ],
         &["b", "d"],
     );
-    let missing = match_round(&assigned, &round).expect_err("one voter of {a, b, d}");
+    let missing =
+        match_round(&assigned, &BTreeSet::new(), &round).expect_err("one voter of {a, b, d}");
     assert!(missing[0].contains("1 of its 3 voters"), "{missing:?}");
 }
 
@@ -403,7 +413,9 @@ fn a_single_voter_group_makes_a_point() {
         vec![("a", member_answer(("a", 1), 2, Some(9), &[&["a"]], [1, 1]))],
         &[],
     );
-    let shards = match_round(&assigned, &round).expect("point");
+    let shards = match_round(&assigned, &BTreeSet::new(), &round)
+        .expect("point")
+        .shards;
     assert_eq!(shards[0].leader, "a");
     assert_eq!(shards[0].logs.records, 9);
 }
@@ -423,7 +435,7 @@ fn a_learner_or_a_new_copy_does_not_count() {
         ],
         &["c"],
     );
-    let missing = match_round(&assigned, &round).expect_err("one voter answered");
+    let missing = match_round(&assigned, &BTreeSet::new(), &round).expect_err("one voter answered");
     assert!(missing[0].contains("1 of its 3 voters"), "{missing:?}");
 }
 
@@ -439,6 +451,95 @@ fn an_answer_without_voters_gives_no_point() {
             "kind": "stream", "term": 4 }]
     }));
     let round = round_of(vec![("a", old)], &[]);
-    let missing = match_round(&assigned, &round).expect_err("no voters known");
+    let missing = match_round(&assigned, &BTreeSet::new(), &round).expect_err("no voters known");
     assert!(missing[0].contains("reports its voters"), "{missing:?}");
+}
+
+fn catalog(streams: &[(&str, bool)]) -> Vec<CatalogStream> {
+    streams
+        .iter()
+        .map(|(stream, durable)| CatalogStream {
+            tenant_id: "t".to_string(),
+            namespace: "ns".to_string(),
+            stream: stream.to_string(),
+            durable: *durable,
+        })
+        .collect()
+}
+
+/// **An in-memory stream does not stop the point, and the manifest names
+/// it.** No broker lists its shard, since it has no log to list.
+#[test]
+fn an_in_memory_shard_is_left_out_by_name() {
+    let assigned = [
+        assignment("orders", 0, "a", 3),
+        assignment("ticks", 0, "a", 1),
+    ];
+    let in_memory = in_memory_shards(&assigned, &catalog(&[("orders", true), ("ticks", false)]));
+    let round = round_of(vec![("a", raft_answer("a", 7, Some(42)))], &[]);
+    let missing = match_round(&assigned, &in_memory, &round).expect_err("orders has no majority");
+    assert_eq!(
+        missing.len(),
+        1,
+        "only the durable shard is missing: {missing:?}"
+    );
+
+    let round = round_of(
+        vec![("a", member_answer(("a", 1), 7, Some(42), &[&["a"]], [1, 1]))],
+        &[],
+    );
+    let collected = match_round(&assigned, &in_memory, &round).expect("point");
+    assert_eq!(collected.shards.len(), 1);
+    assert_eq!(collected.shards[0].name, "orders");
+    assert_eq!(collected.left_out, vec![assigned[1].left_out()]);
+
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        name: "nightly".to_string(),
+        taken_at_millis: 0,
+        metadata_version: 1,
+        shards: collected.shards,
+        in_memory: collected.left_out,
+    };
+    assert!(render_summary(&manifest).contains("left out, in memory only: t/ns/ticks/0"));
+}
+
+/// **A durable shard no broker answers for still fails the point.** Only the
+/// catalog saying `durable: false` leaves a shard out. One it calls durable,
+/// one it does not list and a cache of the same name are all missing.
+#[test]
+fn a_durable_shard_nobody_vouches_for_is_missing_not_in_memory() {
+    let mut cache = assignment("ticks", 0, "a", 1);
+    cache.kind = "cache".to_string();
+    let assigned = [
+        assignment("orders", 0, "a", 3),
+        assignment("unlisted", 0, "a", 1),
+        cache,
+    ];
+    let in_memory = in_memory_shards(&assigned, &catalog(&[("orders", true), ("ticks", false)]));
+    assert!(in_memory.is_empty(), "{in_memory:?}");
+    let round = round_of(
+        vec![("a", answer(serde_json::json!({ "shards": [] })))],
+        &[],
+    );
+    let missing = match_round(&assigned, &in_memory, &round).expect_err("nobody vouches");
+    assert_eq!(missing.len(), 3, "{missing:?}");
+
+    // A catalog entry that does not say is durable.
+    let silent: CatalogStream = serde_json::from_value(
+        serde_json::json!({ "tenant_id": "t", "namespace": "ns", "stream": "orders" }),
+    )
+    .expect("parse");
+    assert!(silent.durable);
+}
+
+/// A shard with a Raft member has a log on disk, so it stays in the point
+/// even when the catalog calls its stream in-memory.
+#[test]
+fn a_shard_with_a_raft_member_is_never_left_out() {
+    let assigned = [assignment("orders", 0, "a", 3)];
+    let in_memory = in_memory_shards(&assigned, &catalog(&[("orders", false)]));
+    assert_eq!(in_memory.len(), 1);
+    let round = round_of(vec![("a", raft_answer("a", 7, None))], &["b", "c"]);
+    match_round(&assigned, &in_memory, &round).expect_err("a member is listed, and no leader");
 }

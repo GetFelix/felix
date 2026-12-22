@@ -286,67 +286,28 @@ fn the_summary_names_the_durability_policy() {
     );
 }
 
+/// **A broker does not start with an offload directory set**, with durable
+/// storage or without, because nothing would be copied to it. Set but blank
+/// is unset, as for every other variable here.
 #[serial]
 #[test]
-fn offload_is_off_unless_a_directory_is_set_and_reaches_only_stream_logs() {
-    with_env(&[("FELIX_DURABLE_STORAGE_DIR", "/var/lib/felix")], || {
+fn an_offload_directory_is_refused() {
+    let storage = ("FELIX_DURABLE_STORAGE_DIR", "/var/lib/felix");
+    let offload = ("FELIX_DURABLE_OFFLOAD_DIR", "/mnt/cold");
+    for vars in [&[storage, offload][..], &[offload][..]] {
+        with_env(vars, || {
+            let err = DurableStorageConfig::from_env()
+                .expect_err("offload is refused")
+                .to_string();
+            assert!(err.contains("Unset FELIX_DURABLE_OFFLOAD_DIR"), "{err}");
+        });
+    }
+    with_env(&[storage, ("FELIX_DURABLE_OFFLOAD_DIR", " ")], || {
         let config = DurableStorageConfig::from_env()
             .expect("config")
             .expect("enabled");
-        assert_eq!(config.offload_dir, None);
-        assert_eq!(config.stream_log(None).expect("config").offload, None);
+        assert_eq!(config.log.offload, None);
     });
-    with_env(
-        &[
-            ("FELIX_DURABLE_STORAGE_DIR", "/var/lib/felix"),
-            ("FELIX_DURABLE_OFFLOAD_DIR", "/mnt/cold"),
-        ],
-        || {
-            let config = DurableStorageConfig::from_env()
-                .expect("config")
-                .expect("enabled");
-            assert_eq!(
-                config.log.offload, None,
-                "caches and counters do not offload"
-            );
-            assert_eq!(
-                config.stream_log(Some("broker-a")).expect("config").offload,
-                Some(OffloadTarget::LocalDir {
-                    dir: PathBuf::from("/mnt/cold"),
-                    node: "broker-a".to_string(),
-                })
-            );
-        },
-    );
-}
-
-#[test]
-fn a_broker_without_a_node_id_offloads_under_one_kept_in_its_data_directory() {
-    let dir = tempfile::tempdir().expect("dir");
-    let config = |root: &std::path::Path| DurableStorageConfig {
-        root: root.to_path_buf(),
-        log: LogConfig::default(),
-        offload_dir: Some(PathBuf::from("/mnt/cold")),
-    };
-    let node =
-        |config: &DurableStorageConfig| match config.stream_log(None).expect("config").offload {
-            Some(OffloadTarget::LocalDir { node, .. }) => node,
-            None => panic!("offload is on"),
-        };
-    let first = node(&config(dir.path()));
-    assert!(!first.is_empty());
-    assert_eq!(node(&config(dir.path())), first, "a restart keeps the id");
-    let other = tempfile::tempdir().expect("other");
-    assert_ne!(
-        node(&config(other.path())),
-        first,
-        "another broker's differs"
-    );
-    config(dir.path())
-        .stream_log(None)
-        .expect("config")
-        .validate()
-        .expect("a generated id is a valid key segment");
 }
 
 #[serial]
@@ -403,7 +364,7 @@ async fn every_log_writes_v9_from_its_first_segment_and_reopens() {
                 .expect("enabled")
         },
     );
-    let stream = config.stream_log(Some("node-a")).expect("stream config");
+    let stream = config.log.clone();
     assert!(!stream.raft_log);
     let stream_dir = root.path().join("stream");
     let record = |payload: &'static str| felix_storage::log::AppendRecord {

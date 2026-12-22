@@ -3078,8 +3078,8 @@ sets retention, starts no timer. The pass judges only segments above the
 floor: the ones already hidden are taken as dropped without reading them,
 so an age bound does not reread them on every tick. A stream holding atomic commits
 refuses trims, so retention does not hide its records either. A Raft log
-never offloads (`FELIX_DURABLE_OFFLOAD_DIR`), since only a purge may drop its
-segments.
+never offloads, since only a purge may drop its segments, and a broker refuses
+to start with `FELIX_DURABLE_OFFLOAD_DIR` set.
 
 With the purge on, a member's segment files stay near the bound: the bound
 itself, the segment the purge point falls in, and the open segment. On a
