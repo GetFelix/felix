@@ -261,7 +261,7 @@ async fn put_sized(store: &FrameStore, index: u64, size: usize) {
 /// **A catch-up page of large entries then small ones takes few steps.** The
 /// step follows the last entries read, so the small entries after eight
 /// 512 KiB ones are read 64 at a time, not one at a time until a running
-/// average catches up. Each step is a `read_held` under the log's read lock.
+/// average catches up. Each step is a `read_page` under the log's read lock.
 #[tokio::test]
 async fn a_page_of_large_then_small_entries_takes_few_steps() {
     let dir = tempdir().expect("dir");

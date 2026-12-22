@@ -283,7 +283,7 @@ from the older record log, which only the storage library opens. On a broker's
 | `felix_storage_raft_log_admit_wait_seconds` | histogram | - | How long a Raft leader held a drain of writes before proposing it: up to 2.5 s from when a write was queued, while a segment's worth of its log was unsynced or for a seal its log has written past the ceiling for, or, in a group with other voters, while more than half its log's ceiling overshoot was unsynced and would take over 500 ms to sync at the measured rate. A paced drain waits its bytes over the measured sync rate, after the drain before it. |
 | `felix_storage_raft_log_ceiling_passed_total` | counter | - | Seals a Raft log's appends wrote on past the ceiling for while the seal was still pending. Later appends for the same seal go past without counting. A steady rise means the disk is not keeping up with the writes. |
 | `felix_storage_raft_log_roll_fallback_total` | counter | - | Raft log segment rolls that found no spare segment ready and created the file under the log's lock. |
-| `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose file and index are open, across every log. |
+| `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose index is in memory, across every log. At most `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS`. |
 | `felix_storage_retention_segments_deleted_total` | counter | - | Sealed segments deleted by retention. |
 | `felix_storage_retention_bytes_reclaimed_total` | counter | - | Bytes reclaimed by retention. |
 | `felix_storage_retention_base_offset` | gauge | - | Oldest offset still readable. Rises only when retention deletes a segment. |

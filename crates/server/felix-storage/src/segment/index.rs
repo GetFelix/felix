@@ -52,6 +52,9 @@ impl SparseIndex {
 
         let mut index = Self::new(base_offset);
         let mut at = INDEX_HEADER_LEN as usize;
+        index
+            .entries
+            .reserve_exact((buf.len() - at) / INDEX_ENTRY_LEN as usize);
         // A torn final entry is expected after a crash — stop at the last whole
         // one instead of discarding the file.
         while at + (INDEX_ENTRY_LEN as usize) <= buf.len() {
@@ -90,6 +93,11 @@ impl SparseIndex {
 
     pub fn base_offset(&self) -> Offset {
         self.base_offset
+    }
+
+    /// The memory its entries take.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<IndexEntry>()
     }
 
     pub fn entries(&self) -> &[IndexEntry] {

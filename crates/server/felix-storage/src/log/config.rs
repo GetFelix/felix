@@ -123,7 +123,9 @@ pub struct LogConfig {
     /// that reaches it and closed again when this many others have been used
     /// since. The index is about 1/256 of its segment at the default spacing,
     /// so this bounds both descriptors and index memory by what is being read
-    /// rather than by what is retained. The active segment of every open log
+    /// rather than by what is retained. The indexes together take at most
+    /// 1 MiB for each segment allowed here. A Raft log of frames keeps only
+    /// the index, not the file. The active segment of every open log
     /// is always open and does not count.
     pub max_open_sealed_segments: usize,
     /// One cache of open sealed segments for every log opened with this
