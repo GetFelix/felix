@@ -11,11 +11,15 @@ use crate::test_support::memory_groups::{EngineServed, LOCAL, engine_served, tic
 use super::*;
 
 async fn served() -> (EngineServed, PublishContext) {
+    served_with(&BrokerConfig::default()).await
+}
+
+async fn served_with(config: &BrokerConfig) -> (EngineServed, PublishContext) {
     let served = engine_served().await;
     served.feed(&[ticks_on(LOCAL, 5)]).await;
     let ctx = build_publish_context(
         Arc::clone(&served.broker),
-        &BrokerConfig::default(),
+        config,
         ClusterContext {
             engine: Arc::clone(&served.engine),
             ..ClusterContext::default()
@@ -120,9 +124,10 @@ async fn queue_together(
 /// What subscribers get for `publishes` queued together: each delivery's
 /// records and publisher.
 async fn deliveries(
+    config: &BrokerConfig,
     publishes: &[(Vec<Bytes>, Option<&'static str>)],
 ) -> Vec<(Vec<Bytes>, Option<Bytes>)> {
-    let (served, ctx) = served().await;
+    let (served, ctx) = served_with(config).await;
     let handle = served
         .broker
         .resolve_stream_handle("t1", "ns", "ticks", 0)
@@ -161,7 +166,7 @@ fn tick(n: usize) -> Bytes {
 #[tokio::test]
 async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
     let sent: Vec<_> = (0..8).map(|n| (vec![tick(n)], None)).collect();
-    let got = deliveries(&sent).await;
+    let got = deliveries(&BrokerConfig::default(), &sent).await;
     assert_eq!(got, [((0..8).map(tick).collect(), None)]);
 }
 
@@ -170,12 +175,15 @@ async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
 /// the publisher either way.
 #[tokio::test]
 async fn queued_in_memory_publishes_keep_their_publisher() {
-    let got = deliveries(&[
-        (vec![tick(0)], Some("alice")),
-        (vec![tick(1)], Some("alice")),
-        (vec![tick(2)], Some("bob")),
-        (vec![tick(3)], Some("alice")),
-    ])
+    let got = deliveries(
+        &BrokerConfig::default(),
+        &[
+            (vec![tick(0)], Some("alice")),
+            (vec![tick(1)], Some("alice")),
+            (vec![tick(2)], Some("bob")),
+            (vec![tick(3)], Some("alice")),
+        ],
+    )
     .await;
     let alice = Some(Bytes::from_static(b"alice"));
     let bob = Some(Bytes::from_static(b"bob"));
@@ -189,14 +197,29 @@ async fn queued_in_memory_publishes_keep_their_publisher() {
     );
 }
 
-/// **Full batches are not joined past one event frame**, so subscribers keep
-/// sharing one encoded frame.
+/// **A group stays within one event frame**, whichever limit sets it, so
+/// subscribers keep sharing one encoded frame.
 #[tokio::test]
-async fn queued_in_memory_batches_stay_within_an_event_frame() {
-    let frame = BrokerConfig::default().event_batch_max_events;
-    let batch = |from: usize| (from..from + frame).map(tick).collect::<Vec<_>>();
-    let got = deliveries(&[(batch(0), None), (batch(frame), None)]).await;
-    assert_eq!(got, [(batch(0), None), (batch(frame), None)]);
+async fn queued_in_memory_publishes_stay_within_an_event_frame() {
+    let limits: [fn(&mut BrokerConfig); 3] = [
+        |config| config.event_batch_max_events = 2,
+        |config| config.fanout_batch_size = 2,
+        |config| config.event_batch_max_bytes = 2 * tick(0).len(),
+    ];
+    let sent: Vec<_> = (0..4).map(|n| (vec![tick(n)], None)).collect();
+    for (at, limit) in limits.into_iter().enumerate() {
+        let mut config = BrokerConfig::default();
+        limit(&mut config);
+        let got = deliveries(&config, &sent).await;
+        assert_eq!(
+            got,
+            [
+                (vec![tick(0), tick(1)], None),
+                (vec![tick(2), tick(3)], None),
+            ],
+            "limit {at}"
+        );
+    }
 }
 
 /// **A refused group answers every publish in it.**

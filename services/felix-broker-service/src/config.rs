@@ -348,6 +348,16 @@ impl std::fmt::Debug for BrokerConfig {
 }
 
 impl BrokerConfig {
+    /// Most payload bytes and records one event frame to a subscriber carries.
+    pub(crate) fn event_frame_limits(&self) -> (usize, usize) {
+        (
+            self.event_batch_max_bytes.max(1),
+            self.event_batch_max_events
+                .min(self.fanout_batch_size)
+                .max(1),
+        )
+    }
+
     /// Every client-facing listener address, in bind order.
     ///
     /// Consecutive ports from `quic_bind`. The first is the one an existing
