@@ -5,4 +5,6 @@
   more brokers than copies, a device could publish only through some of the
   brokers. A broker without a copy now also waits for the next leader during an
   election, and sends a batch of queued messages in one forward, as a follower
-  does.
+  does. When the shard's leader is in a region the broker cannot forward to, the
+  message is refused `not_owner` at once, on a follower too, instead of after the
+  forward budget.
