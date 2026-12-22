@@ -72,6 +72,8 @@ type fixture struct {
 	Stream            string   `json:"durable_stream"`
 	MissingStream     string   `json:"missing_stream"`
 	UnauthorizedToken string   `json:"unauthorized_token"`
+	GroupToken        string   `json:"group_operator_token"`
+	Cache             string   `json:"cache"`
 }
 
 func loadFixture(t *testing.T) *fixture {
@@ -94,8 +96,13 @@ func loadFixture(t *testing.T) *fixture {
 // connect opens a client with the fixture's token and the stream under test.
 func (f *fixture) connect(t *testing.T) (*Client, *Stream) {
 	t.Helper()
+	return f.connectAs(t, f.Token)
+}
+
+func (f *fixture) connectAs(t *testing.T, token string) (*Client, *Stream) {
+	t.Helper()
 	c, err := Connect(t.Context(), Config{
-		Addrs: f.Addrs, Tenant: f.Tenant, Token: f.Token, CAFile: f.CAFile,
+		Addrs: f.Addrs, Tenant: f.Tenant, Token: token, CAFile: f.CAFile,
 		Publishers: true, Timestamps: true,
 	})
 	if err != nil {
@@ -362,5 +369,290 @@ func TestFixtureSubscribeReadsEveryShard(t *testing.T) {
 	defer resumed.Close()
 	if got, _ := read(resumed, 2); !slices.Equal(got, []string{"8", "9"}) {
 		t.Fatalf("resumed with %v", got)
+	}
+}
+
+// within bounds a fixture test, which must not hang on a record that never comes.
+func within(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// makeGroup creates a group at the tail and deletes it with the test.
+func (f *fixture) makeGroup(t *testing.T, name string) (member, operator *Group) {
+	t.Helper()
+	_, stream := f.connect(t)
+	_, managed := f.connectAs(t, f.GroupToken)
+	operator = managed.Group(name)
+	positions, err := operator.Create(within(t), StartLatest())
+	must(t, err)
+	for shard, p := range positions {
+		if !p.Moved {
+			t.Errorf("shard %d already had the group", shard)
+		}
+	}
+	return stream.Group(name), operator
+}
+
+func TestFixtureGroup(t *testing.T) {
+	noLeaks(t)
+	ctx, f := within(t), loadFixture(t)
+	group, operator := f.makeGroup(t, "go-"+rand.Text())
+	if again, err := operator.Create(ctx, StartEarliest()); err != nil || again[0].Moved {
+		t.Fatal(again, err)
+	}
+	if _, err := group.Create(ctx, StartLatest()); !errors.Is(err, ErrAuth) {
+		t.Errorf("creating without the permission: got %v", err)
+	}
+	_, stream := f.connect(t)
+	first := publish(t, stream, "a", WithShard(0))
+	for _, payload := range []string{"b", "c"} {
+		publish(t, stream, payload, WithShard(0))
+	}
+	poll := func(count int) (got []GroupRecord) {
+		t.Helper()
+		for len(got) < count {
+			records, err := group.PollShard(ctx, 0, PollOptions{MaxRecords: uint32(count - len(got)), Wait: 2 * time.Second})
+			must(t, err)
+			got = append(got, records...)
+		}
+		return got
+	}
+	got := poll(3)
+	for i, r := range got {
+		if string(r.Payload) != string("abc"[i]) || r.Offset != first+uint64(i) || r.Attempts != 1 {
+			t.Fatalf("record %d: %+v", i, r)
+		}
+	}
+
+	must(t, group.Nack(ctx, got[0], 0))
+	again := poll(1)[0]
+	if again.Offset != first || again.Attempts != 2 {
+		t.Fatalf("%+v", again)
+	}
+	if held, err := group.Extend(ctx, again, 30*time.Second); err != nil || held <= 0 {
+		t.Fatal(held, err)
+	}
+	must(t, group.Ack(ctx, again))
+	must(t, group.Ack(ctx, got[1]))
+
+	must(t, group.DeadLetter(ctx, got[2]))
+	if dead, err := group.DeadLetters(ctx, 0); err != nil || !slices.Equal(dead, []uint64{first + 2}) {
+		t.Fatal(dead, err)
+	}
+	if infos, err := group.Describe(ctx); err != nil || infos[0].DeadLetters != 1 || len(infos) < 2 {
+		t.Fatal(infos, err)
+	}
+	must(t, operator.Redrive(ctx, 0, first+2))
+	redriven := poll(1)[0]
+	must(t, group.DeadLetter(ctx, redriven))
+	must(t, operator.Discard(ctx, 0, first+2))
+	if dead, err := group.DeadLetters(ctx, 0); err != nil || len(dead) != 0 {
+		t.Fatal(dead, err)
+	}
+
+	if position, err := operator.SeekShard(ctx, 0, StartAt(first)); err != nil || position.Offset != first {
+		t.Fatal(position, err)
+	}
+	if replayed := poll(1)[0]; string(replayed.Payload) != "a" {
+		t.Fatalf("%+v", replayed)
+	}
+	for _, want := range []bool{true, false} {
+		if existed, err := operator.Delete(ctx); err != nil || existed != want {
+			t.Fatal(existed, err)
+		}
+	}
+}
+
+func TestFixtureGroupReader(t *testing.T) {
+	noLeaks(t)
+	ctx, f := within(t), loadFixture(t)
+	group, operator := f.makeGroup(t, "go-"+rand.Text())
+	defer operator.Delete(ctx)
+	reader, err := group.Open(ctx)
+	must(t, err)
+	defer reader.Close()
+	if reader.Shards() < 2 {
+		t.Fatal(reader.Shards())
+	}
+	_, stream := f.connect(t)
+	for shard := range reader.Shards() {
+		publish(t, stream, fmt.Sprint(shard), WithShard(shard))
+	}
+	seen := map[uint32]bool{}
+	for len(seen) < int(reader.Shards()) {
+		records, err := reader.Poll(ctx, 10)
+		must(t, err)
+		for _, r := range records {
+			if string(r.Payload) != fmt.Sprint(r.Shard) || seen[r.Shard] {
+				t.Errorf("%+v", r)
+			}
+			seen[r.Shard] = true
+			must(t, group.Ack(ctx, r))
+		}
+		if len(records) == 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+func TestFixtureCommit(t *testing.T) {
+	noLeaks(t)
+	ctx := within(t)
+	_, stream := loadFixture(t).connect(t)
+	entity, status := EntityKey([]byte(rand.Text())), rand.Text()
+	event := []byte(rand.Text())
+	sub, err := stream.Subscribe(ctx)
+	must(t, err)
+	defer sub.Close()
+
+	at, err := stream.Commit(ctx, entity, Commit{Event: event, Changes: []StateChange{PutState(status, []byte("new"))}})
+	must(t, err)
+	state, err := stream.State(ctx, entity, status)
+	must(t, err)
+	if version, ok := state.Version(); !state.Found || string(state.Value) != "new" || !ok || version != at {
+		t.Fatalf("committed at %d, read %+v", at, state)
+	}
+	var shard uint32
+	for ev, err := range sub.Events(ctx) {
+		must(t, err)
+		if string(ev.Payload) == string(event) {
+			if offsetOf(t, ev) != at {
+				t.Fatalf("committed at %d, delivered at %d", at, offsetOf(t, ev))
+			}
+			shard = ev.Shard
+			break
+		}
+	}
+
+	remove := Commit{Event: []byte("gone"), Changes: []StateChange{DeleteState(status)}}
+	next, written, err := stream.CommitIf(ctx, entity, remove, at)
+	if err != nil || written || next <= at {
+		t.Fatal(next, written, err)
+	}
+	if at, written, err = stream.CommitIf(ctx, EntityOnShard(shard, nil), remove, next); err != nil || !written || at != next {
+		t.Fatal(at, written, err)
+	}
+	if state, err := stream.State(ctx, EntityOnShard(shard, nil), status); err != nil || state.Found {
+		t.Fatalf("%+v, %v", state, err)
+	}
+}
+
+func TestFixtureCache(t *testing.T) {
+	noLeaks(t)
+	ctx, f := within(t), loadFixture(t)
+	c, _ := f.connect(t)
+	cache, key := c.Cache(f.Tenant, f.Namespace, f.Cache), "go-"+rand.Text()
+
+	if _, ok, err := cache.Get(ctx, key); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+	must(t, cache.Put(ctx, key, nil, time.Hour))
+	if value, ok, err := cache.Get(ctx, key); err != nil || !ok || len(value) != 0 {
+		t.Fatal(value, ok, err)
+	}
+	if write, err := cache.PutIfAbsent(ctx, key, []byte("x"), 0); err != nil || write.Applied {
+		t.Fatal(write, err)
+	}
+	_, version, _, err := cache.GetVersion(ctx, key)
+	must(t, err)
+	if write, err := cache.PutIfVersion(ctx, key, []byte("two"), 0, version); err != nil || !write.Applied {
+		t.Fatal(write, err)
+	}
+	if write, err := cache.DeleteIfVersion(ctx, key, version); err != nil || write.Applied {
+		t.Fatal(write, err)
+	}
+	if value, ok, err := cache.Delete(ctx, key); err != nil || !ok || string(value) != "two" {
+		t.Fatal(value, ok, err)
+	}
+
+	hits := key + "-hits"
+	if _, ok, err := cache.Counter(ctx, hits); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+	for _, step := range [][2]int64{{5, 5}, {-5, 0}} {
+		if value, err := cache.AddCounter(ctx, hits, step[0]); err != nil || value != step[1] {
+			t.Fatal(value, err)
+		}
+	}
+	if value, ok, err := cache.Counter(ctx, hits); err != nil || !ok || value != 0 {
+		t.Fatal(value, ok, err)
+	}
+}
+
+func TestFixtureWatch(t *testing.T) {
+	noLeaks(t)
+	ctx, f := within(t), loadFixture(t)
+	c, _ := f.connect(t)
+	cache, prefix := c.Cache(f.Tenant, f.Namespace, f.Cache), "go-"+rand.Text()+"-"
+	put := func(from, to int) {
+		t.Helper()
+		for i := from; i < to; i++ {
+			must(t, cache.Put(ctx, fmt.Sprint(prefix, i), []byte("v"), 0))
+		}
+	}
+	read := func(w *Watch, count int) (keys []string) {
+		t.Helper()
+		for change, err := range w.Changes(ctx) {
+			must(t, err)
+			text := "state"
+			if change.Kind != ChangeStateComplete {
+				text = strings.TrimPrefix(change.Key, prefix)
+			}
+			if keys = append(keys, text); len(keys) == count {
+				break
+			}
+		}
+		slices.Sort(keys)
+		return keys
+	}
+	put(0, 4)
+	watch, err := cache.WatchPrefix(ctx, prefix, WithState())
+	must(t, err)
+	defer watch.Close()
+	if size, ok := watch.StateSize(); !ok || size != 4 {
+		t.Fatal(size, ok)
+	}
+	if got := read(watch, 5); !slices.Equal(got, []string{"0", "1", "2", "3", "state"}) {
+		t.Fatal(got)
+	}
+	positions, err := watch.Positions()
+	must(t, err)
+	watch.Close()
+	put(4, 8)
+	resumed, err := cache.WatchPrefix(ctx, prefix, ResumeWatch(positions))
+	must(t, err)
+	defer resumed.Close()
+	if got := read(resumed, 4); !slices.Equal(got, []string{"4", "5", "6", "7"}) {
+		t.Fatal(got)
+	}
+
+	key := prefix + "0"
+	one, err := cache.WatchKey(ctx, key)
+	must(t, err)
+	defer one.Close()
+	must(t, cache.Put(ctx, key, []byte("w"), 0))
+	_, _, err = cache.Delete(ctx, key)
+	must(t, err)
+	changed, err := one.Next(ctx)
+	if err != nil || changed.Kind != ChangePut || string(changed.Value) != "w" {
+		t.Fatal(changed, err)
+	}
+	from, err := cache.WatchKey(ctx, key, WatchFrom(changed.Offset+1))
+	must(t, err)
+	defer from.Close()
+	for _, w := range []*Watch{one, from} {
+		if deleted, err := w.Next(ctx); err != nil || deleted.Kind != ChangeDelete || deleted.Offset <= changed.Offset {
+			t.Fatal(deleted, err)
+		}
 	}
 }

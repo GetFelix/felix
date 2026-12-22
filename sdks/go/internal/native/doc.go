@@ -3,13 +3,14 @@
 //
 // # Who owns what
 //
-// Handles. A client or subscription is owned by one [Handle]. A call holds the
-// handle's read lock while it is inside the C function that starts it, and
-// Close takes the write lock before it frees, so the library never sees a
-// handle freed under a call that is starting. Calls already started are not
-// waited for: the library completes them as cancelled. The first Close frees,
-// later ones do nothing, and a Handle the garbage collector finds is freed the
-// same way. A call keeps its Handle reachable until it returns.
+// Handles. A client, subscription, group reader or watch is owned by one
+// [Handle]. A call holds the handle's read lock while it is inside the C
+// function that starts it, and Close takes the write lock before it frees, so
+// the library never sees a handle freed under a call that is starting. Calls
+// already started are not waited for: the library completes them as cancelled.
+// The first Close frees, later ones do nothing, and a Handle the garbage
+// collector finds is freed the same way. A call keeps its Handle reachable
+// until it returns.
 //
 // Calls. The library runs one callback for each call it accepts and none for a
 // call it refuses. The callback finds its call through a [runtime/cgo.Handle]
