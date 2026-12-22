@@ -3078,8 +3078,8 @@ sets retention, starts no timer. The pass judges only segments above the
 floor: the ones already hidden are taken as dropped without reading them,
 so an age bound does not reread them on every tick. A stream holding atomic commits
 refuses trims, so retention does not hide its records either. A Raft log
-never offloads (`FELIX_DURABLE_OFFLOAD_DIR`), since only a purge may drop its
-segments.
+never offloads, since only a purge may drop its segments, and a broker refuses
+to start with `FELIX_DURABLE_OFFLOAD_DIR` set.
 
 With the purge on, a member's segment files stay near the bound: the bound
 itself, the segment the purge point falls in, and the open segment. On a
@@ -7927,13 +7927,12 @@ A Raft member opens no file of its own. The count is the log's: six
 files per held shard (the active segment three times, its index, the
 durable mark, and the shard's directory, held open for the lock that
 refuses a second open of a Raft log). A log without Raft takes no lock and
-holds five. Sealed segments that were
-read stay open in one cache shared by every log the broker opens (stream,
-cache, counter and group logs, and Raft copies given the same
-`LogConfig::sealed_cache`), at most 1,024 of them by default
-(`FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS`, held to a quarter of the
-open-file limit), so they add a fixed amount per broker and nothing per
-shard. A broker that opens a cache or counter shard
+holds five. What a read of a sealed segment loads stays in one cache shared
+by every log the broker opens, Raft copies included, for at most 1,024
+segments by default (`FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS`, held to a
+quarter of the open-file limit). For a Raft copy that is the segment's index
+and no open file. For a log without Raft it is the file too, so sealed
+segments add at most a fixed amount per broker and nothing per shard. A broker that opens a cache or counter shard
 pays for it like any other. Votes and replica state are written to a temporary file, renamed
 and closed. `crates/server/felix-replication/tests/raft_open_files.rs`
 measures it on 120 idle members, and on logs that rolled several segments

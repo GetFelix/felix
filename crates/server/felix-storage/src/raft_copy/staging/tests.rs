@@ -60,6 +60,7 @@ impl Store for FrameStore {
             },
             fsync_mode: FsyncMode::OnCommit,
             max_records_per_read: 10_000,
+            sealed_cache: crate::log::SealedFileCache::new(256),
         }
     }
 

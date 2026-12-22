@@ -171,28 +171,21 @@ the rest share `_overflow`, so a non-zero overflow counter means the busiest
 tenant may be hiding there. Quotas are set with the `FELIX_TENANT_PUBLISH_*`
 variables in the [environment reference](/reference/environment-variables/#connection-limits-and-tenant-quotas).
 
-**Is durability the bottleneck?** Compare append time against sync time, and
-watch the group-commit fan-in:
+**Is durability the bottleneck?** Compare publish latency
+(`felix_publish_latency_ms`, telemetry builds only) or the Quorum wait against
+sync time, and watch the group-commit fan-in:
 
 ```prometheus
-felix_storage_append_duration_seconds
 felix_storage_sync_duration_seconds
 felix_storage_sync_batch_appends       # records made durable per device flush
-felix_storage_unsynced_bytes           # what a crash would lose right now, for the log that last reported (see below)
 felix_storage_sync_failures_total      # non-zero: acknowledged durability in doubt
 felix_storage_full_total               # writes refused on a full disk; nothing written
-felix_storage_replica_state_writes_total            # generation, commit offset and hold writes
-felix_storage_replica_state_write_duration_seconds  # each is two flushes and a rename
 ```
 
-If sync dominates append, the fsync policy is the cost.
+If sync dominates, the fsync policy is the cost.
 
-`felix_storage_unsynced_bytes` and `felix_storage_segment_count` are gauges
-every log sets in turn, so each reads the value of whichever log wrote last, not
-a total across logs. Neither is on the dashboard. `felix_storage_sync_batch_appends`
-is recorded only under `on_commit`; under the default `periodic` mode it has no
-samples. A
-`sync_batch_appends` near 1 under concurrent single-record publishes means
+`felix_storage_sync_batch_appends` is recorded only under `on_commit`; under the
+default `periodic` mode it has no samples. A `sync_batch_appends` near 1 under concurrent single-record publishes means
 appends are serializing on the device instead of sharing a flush. It counts
 records, so a client batch of N reads N on its own.
 
@@ -403,8 +396,8 @@ rate(felix_storage_sync_batch_appends_sum[5m]) / rate(felix_storage_sync_batch_a
 
 Felix ships a Grafana dashboard and Prometheus alert rules in
 [`deploy/observability/`](https://github.com/GetFelix/felix/tree/main/deploy/observability).
-Every metric in them is one the code registers; `task docs:evidence` fails when
-one is not. Plan capacity with them alongside
+Every metric in them is one a broker or control plane records;
+`task docs:evidence` fails when one is not. Plan capacity with them alongside
 [Running in production](/deployment/production/).
 
 ### Dashboard
@@ -414,7 +407,7 @@ page, or provision it from a file. It asks for a Prometheus data source and
 offers a broker filter. Sections:
 
 - **Traffic**: publish rate by result, payload throughput, delivered rate, and
-  p99 publish latency, Quorum wait, append and flush time.
+  p99 publish latency, Quorum wait and flush time.
 - **Subscribers**: dropped records, byte-bound drops, queued bytes, cache watch
   queues, queue and quota pressure, and refused connections.
 - **Durability**: device flushes, flush failures and full disks, and a
@@ -422,13 +415,13 @@ offers a broker filter. Sections:
   empty unless brokers run `FELIX_DURABLE_FSYNC_MODE=on_commit`, because only
   that mode records the metric.
 - **Replication and leadership**: halted and rebuilding replicas, lag,
-  under-replicated shards, the lease, Quorum failures, leader changes and
+  under-replicated shards, shards without a majority, the lease, Quorum failures, leader changes and
   heartbeat age.
-- **Storage and retention**: append throughput, retention and offload.
+- **Retention**: passes that could not trim a shard.
 - **Control plane**: brokers by lifecycle, placement health, shard moves, and
   broker transitions.
 
-The Quorum wait and append panels are always on. Latencies are exported as
+The Quorum wait and flush panels are always on. Latencies are exported as
 summaries, which cannot be averaged across brokers, so those panels show the
 worst broker.
 
@@ -465,16 +458,18 @@ under-replication alerts if you change `FELIX_SHARD_RESTORE_AFTER_MS`.
 | `FelixRevocationFeedStale` | No good revocation poll for 60 s | warning | A revoked token is still accepted for new sessions. |
 | `FelixRaftShardOpenFailed` | `felix_broker_raft_shards_open_failed` above 0 for 5 minutes | critical | This broker cannot open its copy of a shard, for example because the log is damaged. `felixctl inspect shard` shows the error. See [A broker will not start, or will not open a shard](/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard). |
 | `FelixRaftShardStopped` | `felix_broker_raft_shards_stopped_on_storage_error` above 0 for 15 minutes | critical | A copy stopped on a storage error is in no majority. `shard_inspect` on the broker shows the term and the error. |
+| `FelixRaftMembershipStuck` | `felix_broker_raft_membership_stuck` above 0 for 15 minutes | warning | A voter change does not go through, so a drain or a replacement does not finish. The broker log names the groups. |
+| `FelixRaftShardsOffPlacement` | `felix_broker_raft_shards_off_placement` above 0 for 1 hour | warning | A shard's voters are not the brokers placement names. Do not stop a drained broker while it holds. Raise the hour if copying your largest shard takes longer. |
 | `FelixSubscriberDrops` | Subscriber queue drops for 10 minutes | warning | Subscribers are missing records. |
 | `FelixAckedPublishesDropped` | Publishes acknowledged and then not written | critical | Acks on accept lost a record. |
 | `FelixPublishWorkerRestarted` | A publish executor was replaced after a panic | warning | Should stay at zero. |
 | `FelixStorageSyncFailures` | A device flush failed | critical | Acknowledged durability is in doubt. |
 | `FelixStorageFull` | A write was refused on a full disk | critical | Nothing was written by the refused writes. |
-| `FelixRetentionFailing` | A retention pass failed in 30 minutes | warning | Logs grow past their bounds. |
-| `FelixOffloadFailing` | Offload failing for 15 minutes | warning | Local disk grows past retention. |
+| `FelixRetentionFailing` | A shard leader's retention pass was refused in 30 minutes (`felix_broker_raft_retention_trims_refused_total`) | warning | The shard's log grows past its bounds. |
 | `FelixDrainForced` | A drain deadline cancelled work | warning | Work was dropped at shutdown. |
 | `FelixClientConnectionsRefused` | Connection limit refusals for 5 minutes | warning | A client or per-IP limit is full. |
 | `FelixShardsUnderReplicated` | Under-replicated shards for 15 minutes | warning | See [Under-replicated shards](#under-replicated-shards). |
+| `FelixShardsWithoutMajority` | `felix_shards_without_majority` above 0 for 5 minutes | critical | Durable shards take no writes: too few of their voters are on serving brokers. See [A shard has lost its majority](/deployment/diagnosing/#a-shard-has-lost-its-majority). |
 | `FelixShardsUnplaceable` | Shards without an eligible leader for 10 minutes | critical | Capacity or liveness needs attention. |
 | `FelixShardsZoneUnspread` | Shards keep copies in one zone for 1 hour | info | A zone lacks room. |
 | `FelixBrokerMarkedDown` | A node moved from live to down | warning | A failure, as opposed to a drain. |

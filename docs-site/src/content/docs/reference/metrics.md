@@ -243,7 +243,17 @@ The per-shard Raft groups: elections, membership, snapshots and how a leader rep
 
 ## Storage
 
-The durable log. Every series is process-wide, not per stream. Compare `felix_storage_append_duration_seconds` with `felix_storage_sync_duration_seconds` to see whether the fsync policy is the cost, and read `felix_storage_sync_batch_appends` for group-commit fan-in. See [Durable storage](/architecture/durable-storage/).
+The durable log. Every series is process-wide, not per stream. Read `felix_storage_sync_duration_seconds` for the cost of the fsync policy and `felix_storage_sync_batch_appends` for group-commit fan-in. See [Durable storage](/architecture/durable-storage/).
+
+A broker keeps every shard's log as Raft frames, and most of these series come
+from the older record log, which only the storage library opens. On a broker's
+`/metrics` you will not see `felix_storage_append_*`, `felix_storage_read_*`,
+`felix_storage_recovery_*`, `felix_storage_replica_state_*`,
+`felix_storage_retention_*`, `felix_storage_offload_*`,
+`felix_storage_segment_roll_*`, `felix_storage_segment_count`,
+`felix_storage_unsynced_bytes`, `felix_storage_open_sealed_segments` or
+`felix_storage_producer_state_rebuilt_total`. For a shard's retention use
+`felix_broker_raft_retention_trims_refused_total`.
 
 | Metric | Type | Labels | Measures |
 | --- | --- | --- | --- |
@@ -275,7 +285,7 @@ The durable log. Every series is process-wide, not per stream. Compare `felix_st
 | `felix_storage_raft_log_admit_wait_seconds` | histogram | - | How long a Raft leader held a drain of writes before proposing it: up to 2.5 s from when a write was queued, while a segment's worth of its log was unsynced or for a seal its log has written past the ceiling for, or, in a group with other voters, while more than half its log's ceiling overshoot was unsynced and would take over 500 ms to sync at the measured rate. A paced drain waits its bytes over the measured sync rate, after the drain before it. |
 | `felix_storage_raft_log_ceiling_passed_total` | counter | - | Seals a Raft log's appends wrote on past the ceiling for while the seal was still pending. Later appends for the same seal go past without counting. A steady rise means the disk is not keeping up with the writes. |
 | `felix_storage_raft_log_roll_fallback_total` | counter | - | Raft log segment rolls that found no spare segment ready and created the file under the log's lock. |
-| `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose file and index are open, across every log. |
+| `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose index is in memory, across every log. At most `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS`. |
 | `felix_storage_retention_segments_deleted_total` | counter | - | Sealed segments deleted by retention. |
 | `felix_storage_retention_bytes_reclaimed_total` | counter | - | Bytes reclaimed by retention. |
 | `felix_storage_retention_base_offset` | gauge | - | Oldest offset still readable. Rises only when retention deletes a segment. |
@@ -342,6 +352,7 @@ Shard placement and moves, run by the instance holding the placement lease.
 | `felix_shard_assignment_changes_total` | counter | `op` | Shard assignment changes published to the changefeed, by `op`. |
 | `felix_shards_placed_total` | counter | - | Shards assigned a leader. |
 | `felix_shards_unplaceable` | gauge | - | Shards with no eligible leader right now. Non-zero means capacity or liveness needs attention. |
+| `felix_shards_without_majority` | gauge | - | Durable shards whose group has no majority of its voters on serving brokers, so they take no writes. Placement keeps such a shard where it is, so `felix_shards_unplaceable` does not count it. Set by the instance that runs placement; the control-plane log names the shards. |
 | `felix_shards_under_replicated` | gauge | - | Shards with fewer copies on serving brokers than their replication factor. |
 | `felix_shards_zone_unspread` | gauge | - | Shards whose copies share a zone although live brokers in other zones could hold them. |
 | `felix_shard_replicas_missing` | gauge | - | Copies that under-replicated shards are missing between them. |

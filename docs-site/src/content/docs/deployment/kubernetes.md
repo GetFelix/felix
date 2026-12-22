@@ -432,17 +432,22 @@ helm upgrade felix deploy/helm/felix -n felix --reuse-values --set broker.replic
 
 New brokers register, and placement moves shards onto them from whichever
 brokers lead more than their share, one move at a time by default. It is done
-when `felix_shard_moves_waiting` is `0` and no assignment has a `successor`:
+when `felix_shard_moves_waiting` on the control plane is `0` and every broker
+reports `0` shards whose voters are not the brokers placement names:
 
 ```bash
-curl -s -H "Authorization: Bearer $OPERATOR_TOKEN" \
-  http://felix-controlplane.felix.svc:8443/v1/shard-assignments |
-  jq '[.items[] | select(.successor)] | length'
+for i in 0 1 2 3 4; do
+  kubectl -n felix exec felix-broker-$i -- wget -qO- http://127.0.0.1:8080/metrics |
+    grep '^felix_broker_raft_shards_off_placement ' || echo "felix-broker-$i: no answer"
+done
 ```
 
 Scaling in removes the highest ordinals. Drain each first (`POST
 /v1/nodes/{id}/drain` with an operator token), wait until no assignment names
-it as leader or replica, then lower `replicas`. Lowering `replicas` without
+it as leader or replica and the loop above prints `0` for every broker, then
+lower `replicas`. The first alone is too early: the copy that replaces the
+broker's may not vote yet, and stopping it then can leave a shard without a
+majority. Lowering `replicas` without
 draining is a failover per shard it leads, and a follower slot that stays
 pointed at a broker that no longer exists. The budget refuses a value it
 cannot keep a quorum under. What a move does, how long it takes, the exact
@@ -486,7 +491,8 @@ serving fine.
 
 The control plane's metadata lives in the Raft members' volumes: snapshot
 those at the storage layer. The volumes hold every tenant's signing-key seeds,
-so keep the snapshots as secret as the keys. There is no export tool; see
+so keep the snapshots as secret as the keys. There is no export tool, and
+restoring the group from these snapshots is untested; see
 [Metadata Raft](/architecture/metadata-raft/#restoring-beyond-quorum-loss).
 Broker volumes hold the streams themselves. Volume snapshots are not a
 consistent backup: nothing coordinates them with each other or with the

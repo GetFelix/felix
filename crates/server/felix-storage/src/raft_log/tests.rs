@@ -179,6 +179,7 @@ pub(crate) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
         },
         fsync_mode,
         max_records_per_read: 10_000,
+        sealed_cache: crate::log::SealedFileCache::new(256),
     }
 }
 

@@ -403,6 +403,7 @@ mod engine_log {
             },
             fsync_mode: felix_storage::log::FsyncMode::None,
             max_records_per_read: 10_000,
+            sealed_cache: felix_storage::log::SealedFileCache::new(256),
         };
         let frames = FrameStore::open(dir.path(), "t1/ns/orders/0", config).expect("open");
         let records = (0..2)

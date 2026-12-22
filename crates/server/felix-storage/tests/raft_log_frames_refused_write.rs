@@ -117,6 +117,7 @@ fn open(dir: &tempfile::TempDir) -> Log {
         },
         fsync_mode: FsyncMode::OnCommit,
         max_records_per_read: 10_000,
+        sealed_cache: felix_storage::log::SealedFileCache::new(256),
     };
     let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
     RaftLog::on_frames(store, Codec, TailBudget::process()).expect("a Raft log")

@@ -1251,7 +1251,7 @@ stream starts empty; see [Deleting a stream](#deleting-a-stream).
 | `FELIX_DURABLE_REPAIR_CHECKSUM_TAIL` | `false` | Truncate a complete trailing record that fails its checksum (see below) |
 | `FELIX_STORAGE_IO_URING` | `0` | Submit device flushes to `io_uring` instead of the log's flush thread (Linux only) |
 | `FELIX_STORAGE_COMPACTION_BYTES_PER_SEC` | `67108864` | I/O budget for cache and counter compaction, per store; `0` is unlimited |
-| `FELIX_DURABLE_OFFLOAD_DIR` | unset | Copy stream logs' sealed segments to this directory before retention deletes them; see [Tiered storage: offload](#tiered-storage-offload) |
+| `FELIX_DURABLE_OFFLOAD_DIR` | unset | Refused: a broker does not start with it set, because a Raft shard cannot offload; see [Tiered storage: offload](#tiered-storage-offload) |
 
 Invalid combinations fail at startup, not at the first publish.
 
@@ -1267,12 +1267,42 @@ header and last index entry, and the first read that reaches a segment opens
 its file and loads its sparse index into a cache shared by every log opened
 with the same `LogConfig::sealed_cache` (a provider's logs together when it
 is unset), bounded by `LogConfig::max_open_sealed_segments` (default 256 for a
-standalone log; the broker sets 4,096 through
+standalone log; the broker sets 1,024 through
 `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` and shares one cache across all its
-logs; least recently used evicted). A read in flight when a segment is
-deleted, truncated or its log closed may still use the handle it opened, but
-never caches it. Retention chooses segments and deletes their files outside the
-segment lock; the lock is held only to drop them from the list.
+logs; least recently used evicted). The loaded indexes are also held to 1 MiB
+for each segment the cache may hold, all together, so 1 GiB on a broker at the
+default. That bounds the cache alone: the index of each log's active segment,
+and the indexes that reads in flight hold, come on top. A read in flight when a
+segment is deleted, truncated or its log closed may still use the handle it
+opened, but never caches it.
+
+A Raft shard's log (`<id>.frames` segments) shares the cache and its bound,
+and keeps only the sparse index there: each read opens the segment's file and
+closes it again. An index takes about 6 MiB for each GiB of small entries at
+the default spacing, and less for entries larger than 4 KiB, so at the default
+setting the 1 MiB for each segment starts to limit the cache at about 170 GiB of
+small entries. What a read needs of it depends on the read:
+
+- Appends, and reads of the active segment and of the segment being sealed,
+  use the index their writer holds. A read that starts at a sealed segment's
+  first entry, or past its last index entry, needs no index either.
+- A page read from inside a sealed segment loads its index on the blocking
+  pool, with the log's lock let go. Readers that arrive meanwhile wait for
+  that one load. The index is checked as it is at open, and one that is
+  missing or stale is rebuilt from the frames and written back. If a damaged
+  frame stops the rebuild, a file that still ends at the entry it should is used
+  as it is, and only the reads that reach the damage fail. With no such file,
+  every read from inside the segment that needs the index fails.
+- Looking up one entry (its offset, or the entry that holds an offset) loads
+  nothing. It takes the index from the cache or searches the file in place. If
+  the file is missing or cut short, the lookup walks the frames and has the index
+  loaded and repaired in the background.
+
+A purge, a truncation or a snapshot install drops the removed segments' indexes,
+and no load still running can put them back.
+
+Retention chooses segments and deletes their files outside the segment lock;
+the lock is held only to drop them from the list.
 
 ### Opening and closing shards
 
@@ -1480,7 +1510,7 @@ The order is fixed. The broker first writes the marker with `retiring 1` and
 the deleted incarnation; that write is the commit point. If the registered
 incarnation is covered it unregisters it and ends its subscriptions, then
 closes its logs (a handle held elsewhere fails with `StorageError::Closed`).
-With offload on, each covered shard's copies are deleted from the offload
+With offload on (the library only), each covered shard's copies are deleted from the offload
 directory next: every key its manifest records, then its node's prefix for
 that shard, recorded or not. A copy that cannot be removed, or a manifest that
 cannot be read for an I/O reason, fails the delete and leaves the shard's
@@ -1653,7 +1683,10 @@ above, applied to the cache store (`caches/`) and the counter store
   (`an_older_incarnation_is_refused`,
   `a_deleted_incarnation_is_not_registered_again`). A higher incarnation
   closes the held one's logs, ends its watches, and keeps its data until a
-  delete covers it.
+  delete covers it. Its Raft group closes in the same step, so an operation
+  that arrives before the new group opens is refused as retryable and never
+  reaches the old one
+  (`a_recreated_durable_cache_keeps_what_it_acknowledged_before_the_next_pass`).
 - **Data goes only on the control plane's word**: a `Deleted` change with
   `deleted_through` (or a payload naming a non-zero incarnation), a snapshot
   tombstone, applied before the snapshot's caches, or an operator's
@@ -1696,8 +1729,13 @@ forwarded publishes (#1209).
 | `felix_storage_offload_failing_logs` | logs whose last offload pass failed; non-zero means local disk is growing past retention |
 | `felix_storage_offload_held_bytes` | bytes retention would delete but keeps until offload copies them |
 
-The first two together answer the question that actually comes up: *is durability
-the bottleneck?* If sync dominates append, the fsync policy is the cost.
+Of these, a broker's shards record only the `felix_storage_sync_*` series and
+`felix_storage_full_total`. The rest come from the record log, which only the
+library opens. A Raft shard's retention reports
+`felix_broker_raft_retention_trims_refused_total` instead.
+
+In the library, the first two together answer the question that actually comes
+up: *is durability the bottleneck?* If sync dominates append, the fsync policy is the cost.
 
 ## Storage identity
 
@@ -2120,9 +2158,14 @@ only add bytes past them, rollover seals and starts a new file, and
 preallocation reserves blocks without moving the file size. A copy taken after
 the point therefore holds every byte below it, and whatever it caught past it,
 a torn last record included, is either repaired by recovery on open or cut by
-the restore. The small files are copied before the segments (`durable.mark`,
-`replica`, `epochs`, `producers`), so none of them claims more than the
-segments copied after them hold; each is also rewritten or rebuilt by the cut.
+the restore. The small files are copied before the segments, so none of them
+claims more than the segments copied after them hold. A Raft shard's
+directory holds `.frames` segments and its own small files (`frames.mark`,
+`ballot`, `raft-purged` and others), and the runbook copies all of it
+(`the_documented_copy_takes_a_whole_raft_shard_directory`).
+`felixctl data restore-point` cuts a Raft copy with `restore_copy`; the rest
+of this section is about the record log, whose small files (`durable.mark`,
+`replica`, `epochs`, `producers`) the cut rewrites or rebuilds.
 
 `restore_to(offset)` is truncation with one difference. Ordinary truncation
 refuses to cut below the commit offset (`StorageError::BelowCommit`), because
@@ -2227,8 +2270,8 @@ crash, and the lock stays held until the process exits. The broker still
 exits on time. A simulated broker holds the lock too.
 
 Two directories a broker uses outside its data directory are not locked,
-because they are shared: the offload directory
-(`FELIX_DURABLE_OFFLOAD_DIR`), an archive several brokers may write to, and
+because they are shared: the library's offload directory, an archive several
+brokers may write to, and
 the run witness directory under `/dev/shm`, which every broker on the
 machine uses.
 
@@ -2284,11 +2327,9 @@ fail rather than print the wrong numbers.
   are deleted from the head, `base_offset` rises, and offsets below it report
   `Trimmed` (storage) or `CursorTooOld` (broker) rather than a short read. See
   [Retention](#retention) below.
-- **Offload, but no cold reads.** With `FELIX_DURABLE_OFFLOAD_DIR` set, sealed
-  segments are copied to a directory through `object_store`'s local backend,
-  and retention deletes only segments with a verified copy. Nothing reads the
-  copies yet: below the local head a read still returns `Trimmed`. There is no
-  cloud backend and no cold cache. See
+- **No tiered storage.** A Raft shard cannot offload, so a broker with
+  `FELIX_DURABLE_OFFLOAD_DIR` set refuses to start. The record log can copy
+  sealed segments to a directory, and nothing reads the copies back. See
   [Tiered storage: offload](#tiered-storage-offload) below.
 
 ## Retention
@@ -2762,8 +2803,15 @@ Offload is the first part of tiered storage
 (a shared tier recorded through Raft, and cold reads) is in
 [`tiered-storage-design.md`](tiered-storage-design.md). Offload copies sealed
 segments to an object store, and it makes retention wait for a copy before it
-deletes a segment. It is off by default. `FELIX_DURABLE_OFFLOAD_DIR` turns it
-on for stream logs (`LogConfig::offload` in the library). Cache, counter and
+deletes a segment.
+
+**No broker runs it.** It is part of the record log, and every shard a broker
+serves keeps its log as Raft frames, which cannot offload yet
+([#2285](https://github.com/GetFelix/felix/issues/2285)). A broker with
+`FELIX_DURABLE_OFFLOAD_DIR` set refuses to start
+(`an_offload_directory_is_refused`), since it would copy nothing and retention
+would delete the only copy. The rest of this section describes the library,
+where `LogConfig::offload` turns it on for stream logs. Cache, counter and
 consumer group logs never offload. The only backend so far is a directory,
 through the `object_store` crate's local filesystem backend.
 
@@ -2830,9 +2878,9 @@ with each failure report the broker logs at error level `retention is keeping
 segments past their bound until offload can copy them`. Fix the archive (mount
 it, make it writable, free space on it) before the local disk fills; deletion
 resumes on the first pass after it is back. If the disk fills first, writes to
-it are refused as with any full disk (`felix_storage_full_total`); unsetting
-`FELIX_DURABLE_OFFLOAD_DIR` and restarting lets retention delete without a
-copy, which gives up the copies of those segments.
+it are refused as with any full disk (`felix_storage_full_total`); opening the
+log without `LogConfig::offload` lets retention delete without a copy, which
+gives up the copies of those segments.
 
 **Recovery.** The manifest is authoritative, like `replica`: a manifest that
 does not decode fails the open. A gap in the local chain is still corruption,
