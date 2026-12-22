@@ -213,8 +213,8 @@ audit logs, Kafka migration, multi-tenant SaaS and data residency.
   <Card title="Not built yet" icon="seti:plan">
     - Load-aware placement: shards are balanced by count, not by traffic, disk or CPU
     - End-to-end payload encryption, encryption at rest, and audit logging
-    - Reading offloaded segments back: tiered storage stops at copying sealed
-      segments to a directory
+    - Tiered storage: copying old segments to an object store and reading them
+      back
     - Cross-region bridges with explicit data movement
     - A Go client (Rust, Python, TypeScript and C# ship today)
   </Card>

@@ -46,6 +46,11 @@ brokers keep running, are cut back to the point on restore.
   that only copies the log and does not vote counts for nothing. Short of
   a majority the shard is asked about again a few times, and then the
   command fails naming it. A single-broker shard needs only that broker.
+- **An in-memory stream is left out, by name.** It keeps no log, so there is
+  nothing to copy or restore. The control plane's stream catalog says which
+  streams are in memory. The command never works it out from a broker that did
+  not answer: a durable shard nobody vouches for still fails the point. The
+  shards left out are printed and listed in the manifest under `in_memory`.
 
 "Acknowledged" means what the ack promised. A durable `Leader` publish is acknowledged
 after the leader's write, so a record acknowledged before the barrier is in
@@ -67,16 +72,27 @@ the leader's log. See
   committed offset is its leader's acknowledged tail, which a failover could
   have lost; the point captures what the leader held, not what would have
   survived.
-- **Caches and counters compact.** Their logs are rewritten
-  into a fresh log appended at the tail. A copy taken after a compaction that
-  followed the point no longer holds the log as it stood at the point, and the
-  restore refuses it (`offset … is outside this log`). Copy those directories
-  first, right after taking the point; if a restore refuses one, take a new
-  point and copy again.
+- **A copy taken too late is refused.** A shard's group snapshots its state
+  and drops the log below the snapshot. A copy taken after a snapshot past the
+  point cannot be cut back to the point, and the restore refuses it. Caches
+  do this most often, so copy them first, right after taking the point. If a
+  restore refuses a copy, take a new point and copy again.
 - **Brokers with no cluster** have no assignments, so there is nothing to take
   a point of. Stop a single broker and copy its data directory instead, and
   restore it as described under
   [Restoring a standalone broker](#restoring-a-standalone-broker).
+- **Cache snapshots wait ten minutes for the copy.** A snapshot past the
+  point would leave the copy with nothing to cut back to. So a broker that is
+  asked for its offsets stops snapshotting its caches for ten minutes, and
+  their logs grow by everything written in that time:
+  [leave disk for it](/deployment/production/#disk). A cache shard snapshots
+  anyway once its log has gained 1 GiB, or once the broker's held logs have
+  gained 5 GiB together and its own the most. The broker logs that and counts
+  it in `felix_broker_raft_backup_holds_ended_total`. Asking again starts the
+  ten minutes over, but a cache that has put a snapshot off for twenty minutes
+  takes it anyway, and a broker that restarts forgets the wait. Copy the caches within
+  ten minutes, and check the copy (step 4 below), which finds one that was
+  spoiled.
 
 ## Taking a backup
 
@@ -91,10 +107,11 @@ the leader's log. See
 
    ```text
    backup point "nightly-2026-09-27" at 1790467200000 ms, metadata version 4182
-   SHARD                   LEADER    GENERATION  RECORDS  CURSORS  DEAD_LETTERS  COUNTERS
-   t1/ns/orders/0          broker-1  7           918233   12       0             -
-   t1/ns/orders/1          broker-2  5           901112   12       0             -
-   t1/ns/prices/0 (cache)  broker-0  3           44120    -        -             310
+   SHARD                   LEADER    GENERATION  RECORDS  COUNTERS
+   t1/ns/orders/0          broker-1  7           918233   -
+   t1/ns/orders/1          broker-2  5           901112   -
+   t1/ns/prices/0 (cache)  broker-0  3           44120    -
+   left out, in memory only: t1/ns/ticks/0
    wrote nightly-2026-09-27.backup-point.json
    ```
 
@@ -108,39 +125,132 @@ the leader's log. See
    the manifest, from the broker the manifest names as `leader`, under that
    broker's `FELIX_DURABLE_STORAGE_DIR`:
 
-   | Log | Directory |
+   | Shard | Directory |
    |---|---|
-   | stream records | `<root>/<shard dir>` |
-   | cache records | `<root>/caches/<shard dir>` |
-   | counters | `<root>/counters/<shard dir>` |
+   | stream | `<root>/<shard dir>` |
+   | cache, counters included | `<root>/caches/<shard dir>` |
 
    The shard directory is named after the tenant, namespace, name and shard
    (`t1_ns_orders_0-<hash>`; see
    [the storage format](https://github.com/GetFelix/felix/blob/main/docs/storage-format.md#directory-layout)).
-   Within each directory copy the small files first (`durable.mark`,
-   `replica`, `epochs`, `producers`), then the `.log` segments oldest first,
-   then the `.index` files. That order keeps every file from claiming more
-   than the segments copied after it hold. The copy may run past the point:
-   records are never rewritten in place, so the bytes below the point are
-   final, and whatever lands after them is cut on restore. A torn last record
-   is repaired when the copy is opened. Copy the cache and counter
-   directories first, for the compaction reason above.
+   Copy the whole directory with this function, caches first. It takes the
+   live shard directory and the directory to write, and runs in `sh`, `bash`
+   and `zsh`:
+
+   ```sh
+   copy_shard() (
+     live=$1 copy=$2.partial
+     rm -rf "$copy" && mkdir -p "$copy" || exit 1
+
+     { ls -A "$live" | grep -Ev '\.(frames|fidx)$' || :
+       ls -A "$live" | grep -E '^pending-.*\.frames$' || :
+     } | while IFS= read -r file; do
+       cp -p "$live/$file" "$copy/" && continue
+       [ ! -e "$live/$file" ] && [ ! -e "$copy/$file" ] || exit 1
+     done || exit 1
+
+     { ls -A "$live" | grep -E '^[0-9]+\.frames$' || :; } | LC_ALL=C sort |
+       while IFS= read -r file; do
+         cp -p "$live/$file" "$copy/" || exit 1
+       done || exit 1
+
+     for file in engine raft-copy ballot frames.mark; do
+       [ -s "$copy/$file" ] && continue
+       echo "$live: no $file in the copy" >&2
+       exit 1
+     done
+     if ! ls "$copy" | grep -E '^[0-9]+\.frames$' >/dev/null; then
+       echo "$live: no .frames segment in the copy" >&2
+       exit 1
+     fi
+     for file in raft-purged; do
+       [ ! -e "$live/$file" ] && continue
+       cmp -s "$live/$file" "$copy/$file" && continue
+       echo "$live: $file changed during the copy" >&2
+       exit 1
+     done
+     rm -rf "$2" && mv "$copy" "$2"
+   )
+
+   root=/var/lib/felix backup=/backups/nightly-2026-09-27/broker-1
+   copy_shard "$root/caches/t1_ns_prices_0-<hash>" "$backup/caches/t1_ns_prices_0-<hash>"
+   copy_shard "$root/t1_ns_orders_0-<hash>" "$backup/t1_ns_orders_0-<hash>"
+   ```
+
+   If it fails, run it again for that shard: the broker dropped or renamed a
+   file while it was being copied. If it fails every time, the message says
+   why, for example a path that is not a shard directory or a full disk. A
+   failed copy stays in `<backup directory>.partial` and is not a backup.
+
+   A shard's records are in its `.frames` files. The small files say what the
+   group may assume about them. Every shard that has had a leader has these
+   four, and the function refuses a copy without them: `engine` (which says
+   Raft wrote the log), `raft-copy` (which copy this is), `ballot` (its vote)
+   and `frames.mark` (how much of the log was synced).
+
+   The rest exist only once something wrote them: `raft-committed`,
+   `raft-epoch`, `raft-floor`, `raft-purged`, `raft-reform-alone`,
+   `raft-reserved`, `raft-reserved-carried`, `raft-snapshot`,
+   `raft-stopped` and `producers.forgotten`.
+
+   Copy the whole directory, never a selection of it. The check in step 4
+   cannot notice every file that is missing. Without `producers.forgotten` a
+   record that a producer sends again can be taken as new, and without
+   `raft-floor` records that retention trimmed can come back.
+
+   The function copies the small files first, so that none of them claims more
+   than the segments copied after them hold, then a segment the broker has
+   prepared but not started, then the segments oldest first. It lists the
+   segments once. A small or prepared file may be renamed away before it is
+   read, and only that is skipped; any other failed `cp` fails the copy. A
+   changed `raft-purged` means the broker dropped the start of the log during
+   the copy. The `.fidx` indexes are left out because the broker rebuilds
+   them.
+
+   The copy may run past the point: records are never rewritten in place, so
+   the bytes below the point are final, and whatever lands after them is cut
+   on restore. A torn last record is repaired when the copy is opened.
 
 3. **Store the manifest with the copies.** A copy without its manifest cannot
    be cut back to a committed point.
 
-4. **Back up the control plane's metadata** from a state taken at or after the
+4. **Check the copy, right after making it.** Put
+   the copied directories under one directory per broker, laid out as in the
+   broker's data directory, and run this for each leader in the manifest:
+
+   ```bash
+   felixctl data restore-point --check /backups/nightly-2026-09-27/broker-1 \
+     --point nightly-2026-09-27.backup-point.json --node broker-1
+   ```
+
+   It reads the copy, changes nothing, and decides as the restore does: a
+   copy it passes is one the restore cuts. It verifies the checksum of every
+   record, and that the snapshot and the log of each shard leave no entry out
+   between them. Run it with the broker's `FELIX_DURABLE_*` settings if you
+   changed them. When every shard can be restored it says so and exits 0:
+
+   ```text
+   all 3 logs in /backups/nightly-2026-09-27/broker-1 can be restored to point "nightly-2026-09-27"
+   ```
+
+   Otherwise it names each shard that cannot, with the reason, and exits 1. If
+   the reason is that a snapshot covers the point, or that the log was purged,
+   take a new point and copy again. For a copy that is short, damaged or
+   missing entries, copying that shard again is enough. A copy that a disk
+   error poisoned is refused too: copy it again once the broker has replaced
+   its own.
+
+5. **Back up the control plane's metadata** from a state taken at or after the
    point, so every stream and assignment the point names exists in it. That is
    a storage-layer snapshot of the members' volumes (see
    [Metadata Raft](/architecture/metadata-raft/) and the Kubernetes
    [Backups](/deployment/kubernetes/#backups) notes). The manifest's
    `metadata_version` is the assignment change sequence the point was read
-   against.
+   against. Restoring the metadata from these snapshots is untested
+   ([issue #4034](https://github.com/GetFelix/felix/issues/4034)).
 
-A broker still running when the control plane's metadata is restored needs
-no restart, even if it registered after the backup was taken. Its next
-heartbeat answer asks it to register again, and it does without giving up
-its lease. A broker that is draining is not asked while the drain lasts.
+Stop every broker before you restore the control plane's metadata. Older
+metadata can make placement replace a leader that is still serving.
 
 ## Restoring
 
@@ -179,7 +289,10 @@ after the point is gone, and its offsets are not given out again (see the
 offset gap above). Run these in order.
 
 1. **Stop every broker, and restore the control plane's metadata** from the
-   backup taken at or after the point.
+   backup taken at or after the point. Skip the metadata restore if the control
+   plane still has its own. Felix 0.8 has no tested procedure for it: read
+   [Restoring beyond quorum loss](/architecture/metadata-raft/#restoring-beyond-quorum-loss)
+   first, and keep the current volumes.
 
 2. **Put back only the leaders' copies.** On each broker, start from an empty
    `FELIX_DURABLE_STORAGE_DIR`, and copy in the shard directories the
@@ -216,7 +329,8 @@ offset gap above). Run these in order.
    moved on cannot be cut back. It also refuses when the record below the
    point was written in another term than the point records: the leader
    lost a `Leader` write and a newer leader wrote over it before the copy.
-   Take a new point and copy again.
+   Take a new point and copy again. The restore makes every check that
+   `--check` makes, so it reads each copy in full before it cuts it.
 
 4. **Start every broker.** The Raft shards stay "not ready" and wait for a
    re-form; nothing is lost by waiting.
@@ -377,7 +491,7 @@ every copy of a shard is rebuilt this way: for that, restore from a backup point
 
 Keep taking backup points and copying the leaders' shard directories as
 described above, and keep the metadata backups. `felixctl backup-point` and the
-live copies change nothing on the cluster, and the Raft restore above is the
+live copies change no data on the cluster, and the Raft restore above is the
 way back from them.
 
 ## See also

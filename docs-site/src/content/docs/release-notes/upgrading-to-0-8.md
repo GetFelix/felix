@@ -61,7 +61,9 @@ Keep the old data directories if you may want to go back to 0.7.
 
 6. Publish any records you kept from 0.7.
 7. Remove retired variables from your configuration (see
-   [Retired settings](#retired-settings)).
+   [Retired settings](#retired-settings)). `FELIX_DURABLE_OFFLOAD_DIR` has to
+   go before step 4, since a 0.8 broker
+   [refuses to start with it set](#felix_durable_offload_dir-is-refused).
 
 To go back, stop everything and start 0.7 on the directories you moved aside.
 Do not start 0.7 on a directory 0.8 wrote.
@@ -110,7 +112,8 @@ In every case the fix is the same: start on an empty directory.
 These belonged to the 0.7 replication protocol. A 0.8 broker or control plane
 that finds one set warns at start, by name, that nothing reads it, and it has
 no effect.
-None of them stops the process, except `FELIX_SHARD_ENGINE` as below.
+None of them stops the process, except `FELIX_SHARD_ENGINE` and
+`FELIX_DURABLE_OFFLOAD_DIR` as below.
 
 - `FELIX_INTERNAL_ELECTION`, `FELIX_INTERNAL_FENCE`, `FELIX_UNIFIED_FENCE`
 - `FELIX_QUORUM_READS`: every `Quorum` read on Raft confirms leadership with a
@@ -137,6 +140,23 @@ shards run only on Raft; leave FELIX_SHARD_ENGINE unset
 
 Any other value is refused as well. See
 [the `FELIX_SHARD_ENGINE` row](/reference/environment-variables/).
+
+### `FELIX_DURABLE_OFFLOAD_DIR` is refused
+
+0.7 copied sealed segments to this directory before retention deleted them. A
+Raft shard cannot offload yet, and ignoring the setting would let retention
+delete the only copy of each segment, so a 0.8 broker with it set does not
+start. Unset it, and set retention for the history you need, or none, on the
+broker's own disk. Offload on Raft is tracked in
+[#2285](https://github.com/GetFelix/felix/issues/2285).
+
+0.8 leaves the copies 0.7 made alone. It does not read, record or delete them,
+also when you delete a stream of the same name. 0.7 could not read them back
+either. Each object is a whole 0.7 segment, byte for byte, under
+`<node id>/<shard directory>/`. The `offload.manifest` files in the 0.7 data
+directory you moved aside say which offsets each one holds, so keep that
+directory for as long as you keep the copies. If you go back to 0.7 on it, with
+the variable set again, 0.7 carries on from those manifests.
 
 ## What stays the same
 

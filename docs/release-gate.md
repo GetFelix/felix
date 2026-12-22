@@ -248,6 +248,16 @@ Otherwise the cell is undecided and rounds are added: 6, then 12, then 24.
 A cell still undecided at 24 rounds fails as not measured, and is rerun on
 a dedicated runner. So every cell is decided within 24 rounds.
 
+**The dedicated runner.** `scripts/perf/gate-perf-vm.sh` runs this A/B on one quiet
+GCP VM with the workflow's own rules: the round loop is
+`scripts/ci/gate-perf-rounds.sh`, the cell table and input checks are the
+workflow's Plan step, and the baseline is patched by
+`scripts/ci/gate-baseline-patch.sh`. The VM has no internet, so `prepare`
+vendors the crates of the head and the baseline tag into two tarballs on a
+machine that has it, and `start` builds both sides with `--offline` on the VM.
+`status`, `fetch` (which runs `gate_perf.py compare` on the results) and
+`teardown` do the rest. The VM deletes itself after 12 hours.
+
 **What the rule promises.** The interval is this wide, and not 95%, because it is
 looked at three times and six rounds are few. A candidate whose true
 median is exactly at the bound passes with a chance of 1 in 64 at 6 rounds
@@ -273,6 +283,19 @@ p99), the runner was not steady and the cell's verdict is void. Whether
 the interval contains 1.0 is not tested: across thirty cells a steady
 runner would miss it somewhere in most runs.
 
+**The p99 of a full disk.** `rf3-1k` sends as fast as its writes are acknowledged.
+Three brokers then write about 400 MB/s to the runner's one disk, which is all the
+fastest hosted runners take. The side that reaches that limit queues behind the disk and
+shows a worse p99 than a side that stops just short of it. 0.8 reached it and v0.7.3 did
+not: 0.8 had the lower p50, and about twice the p99 (#3899). With both sides held at
+100,000 records/s on a fast disk, 0.8's p99 was 12.8 ms against 17.5 ms.
+
+Decided: `rf3-1k` is judged on throughput, and its p99 is printed as informational.
+`rf3-1k-paced` offers both sides 100,000 records/s and is judged on throughput and p99 by
+the paired rule. If the baseline gets less than 97% of that rate, the runner is too slow
+for the cell, and a p99 that would pass or is undecided is void. A clear fail stands. The p99 of every other cell gates as
+before.
+
 **What a cell may claim.** Request latency comes only from cells with batch
 1. A batched cell is judged on throughput and on its batch latency, which
 compares the two sides and says nothing about one request. Throughput is
@@ -284,7 +307,7 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 | # | Cell | Sizes | Release A/B | Engine A/B |
 | --- | --- | --- | --- | --- |
 | 1 | Single node, RF 1 | 1 KiB and 64 KiB. Batch 1 for p50 and p99, batch 64 for throughput | 0.97. p99 1.10. For 0.8.0 against v0.7.x: 0.85, p50 0.85 turned over, p99 1.20 (see "Single node in 0.8.0") | 0.90 and 1.20 |
-| 2 | RF 3 steady, `Quorum` | The same | 0.97. p99 1.10 | 0.90 and 1.20 |
+| 2 | RF 3 steady, `Quorum` | The same, and 1 KiB batch 64 at a fixed 100,000 records/s (`rf3-1k-paced`) | 0.97. p99 1.10, except `rf3-1k`, whose p99 is reported and judged on `rf3-1k-paced` (see "The p99 of a full disk") | 0.90 and 1.20 |
 | 3 | RF 3 steady, `Leader`, delivered latency | 1 KiB, batch 1 | 0.97 for p50. p99 1.10 | At most one replication round trip over the hybrid |
 | 4 | Fanout 10, batch 64 | 16 KiB and 64 KiB | 0.97 on delivered throughput. On publish-to-delivery batch latency, 0.90 for p50 and 1.10 for p99 | 0.90 on delivered throughput, 1.20 on the batch latency |
 | 5 | Cache, mixed puts and counter adds | 1 KiB. Batch 1 for p99, batch 64 for throughput | 0.97. p99 1.10. Fsyncs per write no higher, counted | 0.90 and 1.20 |
@@ -406,7 +429,7 @@ once per release for the write-up. They do not gate.
 | Raft history rules | Unit tests of each rule, with a history that must fail it | In every campaign | In every campaign |
 | Crash points of the Raft log, the metadata store and the conversion tool | Yes | Fuzz | Green on the release commit |
 | Storage power-loss suite | Eight seeds per scenario | 110 seeds | Green |
-| TLA+ | The registered configs | Walks, and the nightly exhaustive jobs | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267, and the nightly `FelixRaftPipeline`, `FelixRaftPipelineWide` and `FelixRaftPipelineCrashBlank` green on the release commit. `FelixRaftPlacementStaleWipeRewind` must pass on the release commit. Run it with `scripts/tla-long-gcp.sh` before the tag (about eight hours; a hosted runner stopped at 39.9M of about 47M distinct states after six, run 46961334861). Last result: passed, 46,897,862 distinct states, depth 54, 1 h 49 min on 16 cores, at 390a9bb54 |
+| TLA+ | The registered configs | Walks, and the nightly exhaustive jobs | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267, and the nightly `FelixRaftPipeline`, `FelixRaftPipelineWide` and `FelixRaftPipelineCrashBlank` green on the release commit. Four configs are known limits for 0.8 and are not required to finish: `FelixRaftWrittenCommitsReformJointDead`, `FelixRaftWrittenCommitsReformJointDeadOneSet`, `FelixRaftWrittenCommitsReformJointCutDead` and `FelixRaftMarkerCrash`. Decided: more machine time alone will not finish them and a hosted runner stops at six hours. Each has no violation in the most states it was checked to (the table in `docs/formal/README.md`, "Known limits in 0.8"), and each has a registered twin that must still fail (listed there). Shrinking them is #3923. `FelixRaftPlacementStaleWipeRewind` must pass on the release commit. Run it with `scripts/tla-long-gcp.sh` before the tag (about eight hours; a hosted runner stopped at 39.9M of about 47M distinct states after six, run 46961334861). Last result: passed, 46,897,862 distinct states, depth 54, 1 h 49 min on 16 cores, at 390a9bb54 |
 | Perf | The fast subset, advisory. Cells 1 and 2 as an engine A/B on pull requests that touch replication or storage | Cells 1, 2 and 4 as a release A/B, six rounds. A fail opens an issue | Every cell of section 3, both comparisons |
 | Failover | Cluster tests | Scale run with a killed leader | Cells 7 and 8 |
 | Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 is not run on a hosted runner |

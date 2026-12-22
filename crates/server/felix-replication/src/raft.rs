@@ -24,6 +24,7 @@
 //!
 //! openraft types stay inside this module and `felix_storage::raft_log`.
 
+mod backup_hold;
 mod base_pull;
 mod beats;
 mod cache;

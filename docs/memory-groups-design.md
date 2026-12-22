@@ -61,23 +61,23 @@ and says how to build it. Three findings shape it:
 On a Raft broker every shard assignment passes through one feed. The Raft
 engine takes the durable stream shards and every cache shard first. For a
 stream, `durable_rf` reads the stream's registration and answers `Durable::No`
-for one that is not durable (`shards/raft.rs:1055` `durable_rf`,
-`shards/raft.rs:1074` `Durable`), and `take` skips it
-(`shards/raft.rs:1723` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:970` `in_memory`), and anything left after
+for one that is not durable (`shards/raft.rs:1085` `durable_rf`,
+`shards/raft.rs:1104` `Durable`), and `take` skips it
+(`shards/raft.rs:1797` `Durable`). The in-memory path then takes every stream
+shard left (`shards/routing.rs:968` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
 `shards/raft/memory.rs`) served a shard when the assignment names this broker
 as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
-(`shards/raft/memory.rs:324` `in_memory_at`). It opened the shard's write
+(`shards/raft/memory.rs:331` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:469` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:476` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
-owner if one is known (`shards/raft/memory.rs:385` `close`,
-`shards/raft/memory.rs:484` `handoff`). A new owner starts empty.
+owner if one is known (`shards/raft/memory.rs:392` `close`,
+`shards/raft/memory.rs:491` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -118,7 +118,7 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/routing.rs:210` `require_lease`). The lease is bound to the
-ingress router at startup (`felix-broker-service/src/node.rs:282` `bind_lease`),
+ingress router at startup (`felix-broker-service/src/node.rs:285` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
@@ -141,8 +141,8 @@ one is seeded from the restore incarnation and the change sequence
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
 | `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
-| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:141` `on_raft`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2391` `head`, `shards/raft.rs:2409` `placement`) | Kept, reduced (see "The fence") |
+| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:201` `on_raft`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2492` `head`, `shards/raft.rs:2510` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
@@ -191,7 +191,7 @@ tests for the move:
 
 Nothing openraft can use. `RaftLog` is a log of records read as an
 openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
-opens on yet (`raft_log.rs:143` `RaftLog`,
+opens on yet (`raft_log.rs:144` `RaftLog`,
 `raft_log/store.rs:73` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:27` `AppendOnlyLog`), and `RaftLog` holds the
@@ -329,7 +329,7 @@ that carry offsets" says how the paths that would show one are kept shut.
 ### The ordering key is the generation, not the term
 
 Clients order owners by generation. A Raft shard's dispatch reports its term
-as the generation (`shards/raft.rs:2245` `generation`), and the client keeps a
+as the generation (`shards/raft.rs:2336` `generation`), and the client keeps a
 cached owner unless a newer answer has a higher generation
 (`felix-client/src/cluster/routing.rs:164-171` `replaces`). A new memory group
 on another broker starts again at term 1, so its term would lose to a dead
@@ -353,10 +353,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:469` `continues_to`),
+(`shards/raft/memory.rs:476` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does (`shards/raft/memory.rs:162` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:169` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -377,18 +377,18 @@ So a memory group is a **replaceable** group: it may admit or answer a write
 only while the broker's control-plane lease holds. The check moves from the
 fence into the engine, at the two places every Raft write already passes:
 admission into `propose` (next to the term check) and the answer
-(`raft/group.rs:2836` `admit`).
+(`raft/group.rs:2863` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
-answer `Leads` and so `Local` (`shards/raft.rs:2245` `Leads`) and report that
+answer `Leads` and so `Local` (`shards/raft.rs:2336` `Leads`) and report that
 it serves reads while it hears its own leader
-(`shards/raft.rs:2276-2277` `serves_reads`), so a new subscribe would be
+(`shards/raft.rs:2371-2372` `serves_reads`), so a new subscribe would be
 accepted and then hang. For a memory group both answers read the lease: on a
 lapse dispatch answers unavailable with the lease reason, `serves_reads` is
 false, and a new subscribe gets the same `LeaseLapsed` refusal it gets today.
 Existing subscribers are ended the way the engine ends a leaderless member's
-(`shards/raft.rs:1690` `end_deposed_subscriptions`), naming no owner. As
+(`shards/raft.rs:1764` `end_deposed_subscriptions`), naming no owner. As
 built, the group serves again as soon as the lease holds. Checking that the
 assignment still names this broker at its generation, and closing the group
 if it does not, is the broker's job and is not built yet.
@@ -433,14 +433,14 @@ such a shard elsewhere in one write, and the old and new owners act on it
 independently (see "The lease and the generation"). The Raft engine would
 make that worse, not better: `RaftShards::take` keeps leading a group whose
 placement names another broker and only counts it
-(`shards/raft.rs:2229-2233` `LED_OFF_PLACEMENT`), so the old group would admit
+(`shards/raft.rs:2324-2328` `LED_OFF_PLACEMENT`), so the old group would admit
 beside the new one until something closed it. A memory group is therefore
 moved in two control-plane writes, with a report from the old owner between
 them.
 
 1. **Release.** When `in_memory_step` would place the shard on another broker
    while the old owner is still serving (live or draining,
-   `placement/plan.rs:196` `is_serving`), it writes a release instead: the
+   `placement/plan.rs:200` `is_serving`), it writes a release instead: the
    same leader, the next generation, and `successor` naming the chosen
    broker. No broker opens a group from a release. Today a `successor` on an
    in-memory assignment is a hybrid leftover that `hybrid_leftovers` clears
@@ -697,9 +697,9 @@ members toward the 5,000 gate. Today the same shards cost their ring and a
 few map entries.
 
 Each member also runs its own tasks: the leadership task
-(`raft/group.rs:986` `lead`), the target driver
-(`raft/group.rs:1077` `driver`), the propose queue
-(`raft/group.rs:2913` `spawn`), and openraft's core and state machine worker.
+(`raft/group.rs:996` `lead`), the target driver
+(`raft/group.rs:1088` `driver`), the propose queue
+(`raft/group.rs:2940` `spawn`), and openraft's core and state machine worker.
 That is five tasks a group, 5,000 at 1,000 memory shards.
 
 A memory group needs less of this, and PR 3 builds it lighter. It has no
@@ -723,7 +723,7 @@ ship in 0.8 at about 72 KB each, and
 
 ### The perf gate
 
-The gate has eight durable cells (`.github/workflows/gate-perf.yml`, the
+The gate has nine durable ingest cells (`.github/workflows/gate-perf.yml`, the
 cell table) and three in-memory cells on three brokers, which run when they
 are named. `felix-cluster up --in-memory` creates the stream in memory, and
 `scripts/ci/gate-baseline-in-memory.sh` gives the baseline's harness the same

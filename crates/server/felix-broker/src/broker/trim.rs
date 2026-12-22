@@ -8,7 +8,6 @@
 //! "Conditional head trim".
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
@@ -19,7 +18,7 @@ use super::subscribe::{COMMIT_RECHECK, not_readable};
 use crate::ConsistencyLevel;
 use crate::durable::StreamLog;
 use crate::error::{BrokerError, NotReadable, Result};
-use crate::stream::ReadBound;
+use crate::stream::{ReadBound, ScanEnd};
 
 /// Bytes read per page while looking for atomic commits before a trim.
 const COMMIT_SCAN_PAGE_BYTES: usize = 1 << 20;
@@ -248,56 +247,63 @@ async fn await_committed(handle: &StreamHandle, end: u64, wait: std::time::Durat
 }
 
 /// Refuse a trim landing at `expected` on a stream that holds an atomic
-/// commit. Every record below `expected` is read once, from where an
-/// earlier trim's scan stopped; the trim then lands only at `expected`, so a
-/// commit appended after this is above it.
+/// commit, or has one in flight. Every record below `expected` is read once,
+/// from where an earlier trim's scan stopped; the trim then lands only at
+/// `expected`, so a commit appended after this is above it.
 async fn refuse_commit_stream(handle: &StreamHandle, log: &StreamLog, expected: u64) -> Result<()> {
     let commits = &handle.state.commits;
-    let scan = commits.start();
-    // An engine's log above its commit can still be cut and written again
-    // by another leader, so only what was committed before the scan read it
-    // is kept. Read after the scan, the bound could cover a commit written
-    // where the scan read a plain record.
-    let clear = match handle.state.read_bound() {
-        _ if !handle.state.engine_log => expected,
-        ReadBound::Committed(bound) => expected.min(bound),
-        _ => scan.below,
-    };
-    let mut next = scan.below.max(log.readable_base());
-    while next < expected && !commits.seen.load(Ordering::Acquire) {
-        let page = match log.read_log_from(next, COMMIT_SCAN_PAGE_BYTES).await {
-            Ok(page) => page,
-            // Retention or another trim moved the start past `next`.
-            Err(BrokerError::CursorTooOld { oldest, .. }) => {
-                next = oldest;
-                continue;
-            }
-            Err(err) => return Err(err),
+    loop {
+        let scan = commits.start();
+        // An engine's log above its commit can still be cut and written again
+        // by another leader, so only what was committed before the scan read
+        // it is kept. Read after the scan, the bound could cover a commit
+        // written where the scan read a plain record.
+        let kept = match handle.state.read_bound() {
+            _ if !handle.state.engine_log => expected,
+            ReadBound::Committed(bound) => expected.min(bound),
+            _ => scan.below,
         };
-        if page
-            .records
-            .iter()
-            .any(|record| record.offset < expected && record.mark.is_commit())
-        {
-            commits.seen.store(true, Ordering::Release);
-            break;
+        let mut next = scan.below.max(log.readable_base());
+        let mut found = false;
+        while next < expected && !commits.blocked() {
+            let page = match log.read_log_from(next, COMMIT_SCAN_PAGE_BYTES).await {
+                Ok(page) => page,
+                // Retention or another trim moved the start past `next`.
+                Err(BrokerError::CursorTooOld { oldest, .. }) => {
+                    next = oldest;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let commit = page
+                .records
+                .iter()
+                .find(|record| record.offset < expected && record.mark.is_commit());
+            if let Some(commit) = commit {
+                found = true;
+                next = commit.offset;
+                break;
+            }
+            // The tail fell short of `expected`, so the trim would be refused.
+            if page.next <= next {
+                return Err(BrokerError::OffsetMismatch {
+                    expected,
+                    tail: next,
+                });
+            }
+            next = page.next;
         }
-        // The tail fell short of `expected`, so the trim would be refused.
-        if page.next <= next {
-            return Err(BrokerError::OffsetMismatch {
-                expected,
-                tail: next,
-            });
+        #[cfg(test)]
+        handle.state.stall_trim_scan.wait().await;
+        // Kept even when the trim is refused, so the next one does not read
+        // the same records again.
+        match commits.end(scan, kept.min(next), found && next < kept) {
+            ScanEnd::Stale => continue,
+            // Short of `expected`, a commit in flight stopped the scan.
+            ScanEnd::Clear if !found && next >= expected => return Ok(()),
+            _ => return Err(BrokerError::TrimOnCommitStream),
         }
-        next = page.next;
     }
-    #[cfg(test)]
-    handle.state.stall_trim_scan.wait().await;
-    if commits.seen.load(Ordering::Acquire) {
-        return Err(BrokerError::TrimOnCommitStream);
-    }
-    commits.clear_below(scan, clear);
-    Ok(())
 }
 
 mod proposed;

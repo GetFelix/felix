@@ -279,8 +279,8 @@ On a broker that runs stream shards on Raft, each message in the batch gets a
 producer sequence of its own, the way a Kafka producer's records are numbered,
 so each message is a whole batch and a leader change never leaves part of one. The shard's leader proposes them together in one proposal, so the batch
 still costs one commit round trip
-(`docs/per-shard-raft.md`, "Kafka produce and MQTT publish"). A broker in the
-shard's group that does not lead it sends the whole batch to the leader in one
+(`docs/per-shard-raft.md`, "Kafka produce and MQTT publish"). A broker that
+does not lead the shard sends the whole batch to the leader in one
 forward marked as one record per sequence, and the leader does the same. A
 batch is acknowledged only once every message in it is committed; if the
 leader stops partway, each message is sent again on its own and the ones
@@ -297,7 +297,9 @@ how many acknowledgements one session can be owed.
 
 The QUIC publish path already forwards a publish for a shard this broker does not
 own to the shard's owner and acknowledges only once the owner answered
-(`docs/semantics.md`, "Routing"). The listener uses the same forwarding. The
+(`docs/semantics.md`, "Routing"). The listener uses the same forwarding, and
+needs no copy of the stream for it: the catalog says whether the stream exists
+and is durable, and the shard's routes say where it goes. The
 Kafka listener refuses instead, because a Kafka client reads Metadata and goes
 to the leader itself; an MQTT client has no metadata and no redirect it
 understands in 3.1.1, and 5.0's "use another server" is rarely implemented and

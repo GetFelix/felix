@@ -9,6 +9,7 @@ mod defaults;
 pub mod durable;
 mod env;
 mod file;
+mod ignored;
 pub mod kafka;
 pub mod limits;
 mod membership;
@@ -22,6 +23,7 @@ pub use durable::DurableStorageConfig;
 pub(crate) use env::{
     RaftPrerequisites, RaftSettings, ShardEngine, refuse_retired_shard_engine, shard_raft_settings,
 };
+pub use ignored::ignored_settings;
 pub use kafka::KafkaListenerConfig;
 pub use limits::{LimitsConfig, TenantQuota};
 pub use membership::MembershipConfig;

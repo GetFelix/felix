@@ -55,11 +55,11 @@
 #                 records per resume, resume loops, follower subscribers, records prefilled
 #                 before a resume cell measures (offsets are drawn from them)
 #   SIDES="raft baseline"   the sides to run, per cell and round. "baseline" measures
-#                 the release build (needs `BASELINE_REF=v0.7.2 build.sh` first): the
+#                 the release build (needs `BASELINE_REF=v0.7.3 build.sh` first): the
 #                 release's broker and control plane, hybrid by construction, with the current
 #                 loadgen. The order of the sides rotates by round, so ROUNDS a multiple of 6
 #                 balances it for two sides or three.
-#   BASELINE_REF=v0.7.2   the tag build.sh built, named in the results (default v0.7.2)
+#   BASELINE_REF=v0.7.3   the tag build.sh built, named in the results (default v0.7.3)
 #   BASELINE_NA="..."   cell ids the baseline cannot run; recorded as n/a, not failed (default none)
 #   ONLY_SIDE=raft|baseline   one engine only (a harness check, not a comparison)
 #   IDLE_GROUPS=2000 IDLE_SHARDS=10 IDLE_BATCH=200 IDLE_BATCH_WAIT_SECS=180 IDLE_SETTLE_SECS=30
@@ -91,7 +91,7 @@ fi
 : "${KEYS:=$((SHARDS * 8))}" "${FANOUT:=4}" "${FANOUT_TOTAL:=200000}" "${FANOUT_RATE:=10000}"
 : "${KAFKA_RECORDS:=1000000}" "${MQTT_CONNS:=8}" "${MQTT_WINDOW:=64}"
 : "${TAIL_SECS:=30}" "${TAIL_PUBLISHERS:=4}" "${TAIL_IN_FLIGHT:=4}" "${KAFKA_TAIL_RATE:=15000}" "${MQTT_TAIL_RATE:=15000}" "${RESUME_HISTORY:=20000}" "${RESUME_SPAN:=100}" "${RESUME_WORKERS:=4}" "${TAIL_SUBS:=4}"
-: "${SIDES:=raft baseline}" "${BASELINE_REF:=v0.7.2}" "${BASELINE_NA:=}"
+: "${SIDES:=raft baseline}" "${BASELINE_REF:=v0.7.3}" "${BASELINE_NA:=}"
 : "${SLOT_WAIT_SECS:=3600}" "${QUIET_WAIT_SECS:=300}" "${SETTLE_SECS:=10}" "${REPL_WAIT_SECS:=180}" "${RAFT_OPEN_WAIT_SECS:=30}"
 : "${IDLE_GROUPS:=2000}" "${IDLE_SHARDS:=10}" "${IDLE_BATCH:=200}" "${IDLE_BATCH_WAIT_SECS:=180}" "${IDLE_SETTLE_SECS:=30}" "${IDLE_PROBE_SECS:=180}"
 for v in IDLE_GROUPS IDLE_SHARDS IDLE_BATCH IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS IDLE_PROBE_SECS; do

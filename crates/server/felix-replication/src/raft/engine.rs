@@ -129,6 +129,20 @@ impl RaftShard {
         }
     }
 
+    /// The incarnation of the stream or cache this group belongs to. Fixed
+    /// for the group's life: one created again under the name gets a group
+    /// of its own.
+    pub fn incarnation(&self) -> u64 {
+        self.group.id.epoch
+    }
+
+    /// The member this one takes for its group's leader, heard from or not,
+    /// and its own term. `None` once the member is gone. Clones no metrics,
+    /// for per-message paths such as routing a forward.
+    pub fn leader_hint(&self) -> Option<(Option<super::MemberId>, u64)> {
+        Some(self.held().ok()?.leader_hint())
+    }
+
     /// The key of the shard this is.
     pub(crate) fn key(&self) -> &ShardKey {
         &self.group.id.shard

@@ -186,6 +186,55 @@ class PairedRule(unittest.TestCase):
             self.assertEqual(run("queue-p100"), 1)
             self.assertEqual(run("queue-p1000"), 1)
 
+    def test_flat_out_rf3_p99_is_reported_but_never_gates(self):
+        v = p99(ratios(6, 2.0, "p99_us", cell="rf3-1k"))
+        self.assertEqual((v["status"], v["informational"]), ("fail", True))
+        self.assertFalse(one(ratios(6, 0.9, cell="rf3-1k"))["informational"], "its throughput still gates")
+        for cell in ("rf3-1k-paced", "rf3-64k", "rf3-1k-b1", "rf1-1k"):
+            v = p99(ratios(6, 2.0, "p99_us", cell=cell))
+            self.assertEqual((v["status"], v["informational"]), ("fail", False), cell)
+        self.assertFalse(p99(ratios(6, 2.0, "p99_us", cell="rf3-1k"), mode="engine")["informational"])
+
+    def test_a_paced_p99_is_void_when_the_baseline_cannot_hold_the_rate(self):
+        def paced(base_rate, head_p99, target=100000):
+            row = lambda i, rate, tail: {"round": i, "target_msg_s": target, "msg_s": rate, "p99_us": tail}
+            sides = {"baseline": [row(i, base_rate, 100.0) for i in range(6)],
+                     "baseline_aa": [row(i, base_rate, 100.0) for i in range(6)],
+                     "head": [row(i, 99900, head_p99) for i in range(6)]}
+            return p99({"rf3-1k-paced": sides}, require_aa=True)
+        self.assertEqual(paced(99900, 90.0)["status"], "pass")
+        slow = paced(85000, 90.0)
+        self.assertEqual((slow["status"], slow["ok"]), ("void", False))
+        self.assertIn("0.85 of the offered rate", slow["reason"])
+        self.assertEqual(paced(85000, 200.0)["status"], "fail", "a fail stays a fail")
+        # Undecided on a saturated runner: void, so no more rounds are added.
+        row = lambda i, rate, tail: {"round": i, "target_msg_s": 100000, "msg_s": rate, "p99_us": tail}
+        tails = [60.0, 100.0, 150.0, 80.0, 130.0, 100.0]
+        for rate, want in ((76000, "void"), (99900, "undecided")):
+            sides = {"baseline": [row(i, rate, 100.0) for i in range(6)],
+                     "baseline_aa": [row(i, rate, 100.0) for i in range(6)],
+                     "head": [row(i, 99900, t) for i, t in enumerate(tails)]}
+            self.assertEqual(p99({"rf3-1k-paced": sides}, require_aa=True)["status"], want, rate)
+        unpaced = paced(99900, 90.0, target=None)
+        self.assertEqual((unpaced["status"], unpaced["ok"]), ("void", False))
+
+    def test_a_flat_out_rf3_p99_fail_leaves_the_run_passing_and_a_paced_one_does_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            def run(cell, head_rate, head_p99):
+                path = os.path.join(d, "rows")
+                with open(path, "w") as f:
+                    for i in range(6):
+                        for side, rate, tail in (("baseline", 99900, 100.0), ("head", head_rate, head_p99)):
+                            f.write(json.dumps({"cell": cell, "side": side, "round": i, "target_msg_s": 100000,
+                                                "msg_s": rate, "p99_us": tail}) + "\n")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return gate_perf.main(["compare", path])
+            self.assertEqual(run("rf3-1k", 99900, 200.0), 0)
+            self.assertEqual(run("rf3-1k", 90000, 90.0), 1)
+            self.assertEqual(run("rf3-1k-paced", 99900, 90.0), 0)
+            self.assertEqual(run("rf3-1k-paced", 99900, 200.0), 1)
+            self.assertEqual(run("rf3-1k-paced", 90000, 90.0), 1, "the head must hold the rate")
+
     def test_failover_uses_0_95_turned_over(self):
         data = ratios(6, 1.0, "outage_max_ms", cell="failover-x")
         self.assertEqual(one(data)["status"], "pass")
@@ -317,14 +366,15 @@ class SingleNodeAllowance(unittest.TestCase):
     def test_the_workflow_applies_it_only_against_a_v07_baseline(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         case = 'allow=; case "$BASELINE" in v0.7.*) allow=--single-node-allowance ;; esac'
-        self.assertEqual(text.count(case), 3)
-        self.assertEqual(len(re.findall(r"gate_perf\.py compare [^\n]*--aa \$allow", text)), 3)
-        self.assertNotIn("--single-node-allowance \\", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertEqual(text.count(case) + rounds.count(case), 3)
+        self.assertEqual(len(re.findall(r"gate_perf\.py compare [^\n]*--aa \$allow", text + rounds)), 3)
+        self.assertNotIn("--single-node-allowance \\", text + rounds)
 
 
 class Workflow(unittest.TestCase):
     def test_head_runs_in_the_middle_slot_every_round(self):
-        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        text = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
         orders = re.findall(r'sides="([a-z_ ]+)"', text)
         self.assertEqual(len(orders), 2)
         for order in orders:
@@ -342,8 +392,18 @@ class Workflow(unittest.TestCase):
         self.assertIn('"$CARGO_TARGET_DIR_BASELINE/release/felix-loadgen"', text)
         self.assertNotIn('cp "$CARGO_TARGET_DIR_HEAD/release/felix-loadgen" /tmp/felix-gate/baseline/', text)
         self.assertIn("0.8 wire baseline", text)
-        self.assertNotIn('for side in baseline head; do\n            dir=/tmp/felix-gate/$side', text)
-        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn('scripts/ci/loadgen-supports-cluster.sh "$GATE_DIR/$side/felix-loadgen"', rounds)
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", rounds)
+
+    def test_the_vm_runner_reuses_the_workflow_code(self):
+        root = pathlib.Path(__file__).parents[2]
+        vm = (root / "scripts/perf/gate-perf-vm.sh").read_text()
+        self.assertIn("scripts/ci/gate-perf-rounds.sh", vm)
+        self.assertIn("gate-baseline-patch.sh", vm)
+        self.assertIn("^      - name: Plan$", vm)
+        self.assertIn("--max-run-duration=12h --instance-termination-action=DELETE", vm)
+        self.assertEqual(subprocess.run(["bash", "-n", str(root / "scripts/perf/gate-perf-vm.sh")]).returncode, 0)
 
     def test_the_plan_job_validates_the_quick_run_inputs(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
@@ -358,7 +418,9 @@ class Workflow(unittest.TestCase):
     def test_compare_expects_the_selected_cells(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
         self.assertIn('--expect-cells "$CELLS"', text)
-        self.assertIn("for target in $TARGETS; do", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("for target in $TARGETS; do", rounds)
+        self.assertIn("gate-perf-rounds.sh", text)
 
     def test_both_sides_get_the_same_fsync_policy_and_logs_are_kept(self):
         root = pathlib.Path(__file__).parents[2]
@@ -397,20 +459,33 @@ class Workflow(unittest.TestCase):
         self.assertEqual(code, 0)
         names = out["cells"].split(",")
         self.assertIn("queue-p100", names)
-        self.assertEqual(len(names), 9)
+        self.assertIn("rf3-1k-paced", names)
+        self.assertEqual(len(names), 10)
         self.assertFalse([n for n in names if n.startswith("mem-") or n in ("queue-p1", "queue-p1000")])
         code, out, _ = self.plan_step(CELLS="queue-p1,queue-p1000")
         self.assertEqual((code, out["specs"]), (0, "queue-p1:3:1024:1 queue-p1000:3:1024:1000"))
 
     def test_queue_cells_size_the_drain_and_the_baseline_gets_the_scenario(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
-        self.assertIn("scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine \"$GATE_CELL\"", rounds)
+        patch = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-baseline-patch.sh").read_text()
+        self.assertIn("scripts/ci/gate-baseline-patch.sh /tmp/felix-gate-baseline", text)
+        self.assertIn("gate-baseline-queue.sh", patch)
 
     def test_the_paced_fanout_cell_sets_a_rate_and_the_baseline_gets_it(self):
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;", text)
-        self.assertIn("scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline", text)
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;", rounds)
+        self.assertIn("gate-baseline-fanout-rate.sh", (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-baseline-patch.sh").read_text())
+
+    def test_the_paced_rf3_cell_sets_a_rate_and_the_baseline_gets_it(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        rounds = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn('[ "$name" != rf3-1k-paced ] || ingest_rate=100000', rounds)
+        self.assertIn("INGEST_RATE=$ingest_rate QUEUE_TOTAL", rounds)
+        patch = (pathlib.Path(__file__).parents[2] / "scripts/ci/gate-baseline-patch.sh").read_text()
+        self.assertGreater(patch.index("gate-baseline-ingest-rate.sh"), patch.index("gate-baseline-fanout-rate.sh"))
 
     def test_parallel_plans_one_job_per_cell(self):
         code, out, _ = self.plan_step(PARALLEL="true")
@@ -439,8 +514,11 @@ class Workflow(unittest.TestCase):
     def test_head_env_reaches_only_the_head_brokers(self):
         root = pathlib.Path(__file__).parents[2]
         text = (root / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", text)
-        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
+        rounds = (root / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("gate-perf-rounds.sh", text)
+        self.assertIn("side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi", rounds)
+        self.assertIn("BROKER_ENV=$side_env ENGINE=$side_engine \"$GATE_CELL\"", rounds)
+        self.assertIn("GATE_CELL=${GATE_CELL:-scripts/ci/gate-perf-cell.sh}", rounds)
         cell = (root / "scripts/ci/gate-perf-cell.sh").read_text()
         self.assertIn('env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up', cell)
         self.assertIsNone(re.search(r"\beval\b", cell))
@@ -454,8 +532,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("forwarded_sends", cell)
         self.assertIn("cluster mode forwarded", cell)
         text = (root / ".github/workflows/gate-perf.yml").read_text()
-        self.assertIn("export CLUSTER", text)
-        self.assertIn("forwarded through non-owners", text)
+        rounds = (root / "scripts/ci/gate-perf-rounds.sh").read_text()
+        self.assertIn("export CLUSTER", rounds)
+        self.assertIn("forwarded through non-owners", rounds)
         self.assertIn("cluster: { type: string, default: \"on\" }", text)
         self.assertNotIn("CLUSTER=off\n", text)  # no quiet fallback
         self.assertEqual(self.run_cell(CLUSTER="auto").returncode, 2)
@@ -483,7 +562,7 @@ class Workflow(unittest.TestCase):
                 fake.chmod(0o755)
                 done = subprocess.run(["bash", "-c", f"set -euo pipefail; {script} {fake}"], capture_output=True)
                 self.assertEqual(done.returncode, want, text)
-        for path in ("scripts/ci/gate-perf-cell.sh", ".github/workflows/gate-perf.yml", ".github/workflows/perf-raft-pr.yml"):
+        for path in ("scripts/ci/gate-perf-cell.sh", "scripts/ci/gate-perf-rounds.sh", ".github/workflows/perf-raft-pr.yml"):
             self.assertIn("loadgen-supports-cluster.sh", (root / path).read_text(), path)
             self.assertNotIn("--help 2>&1 | grep", (root / path).read_text(), path)
 
@@ -657,6 +736,14 @@ class Workflow(unittest.TestCase):
             self.assertIn("cluster=false (CLUSTER=off)", done.stdout)
             self.assertFalse(json.loads(pathlib.Path(tmp, "r").read_text())["cluster"])
 
+    def test_an_ingest_rate_paces_the_load_and_is_in_the_row(self):
+        for rate, target in (("100000", 100000), ("", None)):
+            with tempfile.TemporaryDirectory() as tmp:
+                done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok"), INGEST_RATE=rate)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual("--rate 100000" in pathlib.Path(tmp, "args").read_text(), bool(rate))
+                self.assertEqual(json.loads(pathlib.Path(tmp, "r").read_text())["target_msg_s"], target)
+
     def test_forwarding_over_one_percent_fails_the_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
             done = self.cell_on(tmp, self.fake_side(tmp, "--cluster ok", forwarded=2))
@@ -754,7 +841,8 @@ class Workflow(unittest.TestCase):
             return subprocess.run(args, env=dict(os.environ, **env), capture_output=True, text=True)
 
     def test_the_cell_script_refuses_a_bad_broker_env_or_in_flight_before_starting(self):
-        for env in ({"BROKER_ENV": "lower=1"}, {"BROKER_ENV": "NOEQ"}, {"IN_FLIGHT": "x"}):
+        for env in ({"BROKER_ENV": "lower=1"}, {"BROKER_ENV": "NOEQ"}, {"IN_FLIGHT": "x"},
+                    {"INGEST_RATE": "x"}, {"INGEST_RATE": "5", "FANOUT_TOTAL": "10"}):
             done = self.run_cell(**env)
             self.assertEqual(done.returncode, 2, env)
 

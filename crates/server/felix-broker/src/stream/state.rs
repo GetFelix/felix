@@ -32,6 +32,9 @@ use crate::handoff::{Ending, FeedEnd, ShardHandoff, ShardMoved};
 #[derive(Debug)]
 pub(crate) struct StreamState {
     pub(crate) handle_id: u64,
+    /// The incarnation of the stream this shard belongs to. Fixed: a stream
+    /// created again gets states of its own.
+    pub(crate) incarnation: u64,
     pub(crate) active: AtomicBool,
     // Snapshot used by publish hot path: lock-free read, no per-publish allocation.
     pub(crate) subscribers_snapshot: ArcSwap<Vec<SubscriberEntry>>,
@@ -120,63 +123,151 @@ pub(crate) struct StreamState {
     pub(crate) stall_catch_up: Stall,
     /// What this broker knows about atomic commits in the log, for refusing
     /// a head trim on a stream that holds one. See [`CommitScan`].
-    pub(crate) commits: CommitScan,
+    pub(crate) commits: Arc<CommitScan>,
 }
 
 /// Whether a stream's log holds an atomic commit, learned without reading
 /// the whole log on every trim.
 ///
-/// `seen` is set before a commit is appended or proposed here, and when one
-/// arrives by replication or is delivered from an engine's log. `clear` is
-/// how far a scan found none. A trim scans from there to the tail it expects
-/// and then reads `seen`; since the trim lands only at that tail, a commit
-/// appended after the scan either set `seen` first or lands after the trim.
+/// A commit counts as in flight from before it is appended or proposed until
+/// its outcome is known, and a trim is refused meanwhile. One that landed
+/// sets `seen`, which refuses every later trim. One that did not leaves
+/// nothing behind, and neither does one whose outcome was never learned: the
+/// log is then what says whether it was written, and the next trim reads it.
+/// A commit still on its way to the log by then lands at or above the tail
+/// that trim checked, so above its floor.
 ///
-/// On an engine's log `clear` stays within what the engine had committed
-/// when the scan began, since entries above that can be cut and written
-/// again. A cut there needs no reset: it can only leave `seen` set for a
-/// proposed commit that went, which refuses trims it need not.
+/// `below` is how far a scan found no commit, so a trim reads only from
+/// there to the tail it expects. On an engine's log it stays within what the
+/// engine had committed when the scan began, since entries above that can be
+/// cut and written again. A commit found above it refuses the one trim, and
+/// is read again by the next.
 ///
-/// A truncation can put a different record below `clear`, so it forgets
-/// both. Its epoch keeps a scan that started before it from recording a
-/// result read from the records that went.
+/// A truncation can put a different record below `below`, so it forgets that
+/// and `seen`. Its epoch keeps a scan or a commit that started before it from
+/// recording what it learned of the records that went.
 #[derive(Debug, Default)]
-pub(crate) struct CommitScan {
-    pub(crate) seen: AtomicBool,
-    clear: Mutex<ScanMark>,
+pub(crate) struct CommitScan(Mutex<CommitsKnown>);
+
+#[derive(Debug, Default)]
+struct CommitsKnown {
+    seen: bool,
+    in_flight: usize,
+    below: u64,
+    epoch: u64,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+/// Where a scan starts, and the epoch it reads in.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ScanMark {
     pub(crate) below: u64,
     epoch: u64,
 }
 
-impl CommitScan {
-    /// Where a scan starts, and the epoch it must still be in to record what
-    /// it found.
-    pub(crate) fn start(&self) -> ScanMark {
-        *self.clear.lock()
-    }
+/// What a finished scan says of the trim it was made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanEnd {
+    /// No commit has landed and none is in flight.
+    Clear,
+    /// The log holds a commit, or one may be about to land.
+    Blocked,
+    /// The log was cut back or rebuilt under the scan.
+    Stale,
+}
 
-    /// No commit below `below`, as read from `from`'s epoch.
-    pub(crate) fn clear_below(&self, from: ScanMark, below: u64) {
-        let mut clear = self.clear.lock();
-        if clear.epoch == from.epoch {
-            clear.below = clear.below.max(below);
+/// An atomic commit whose outcome is not known yet. Dropped without
+/// [`Self::landed`], it is left to the log to say whether it was written.
+#[derive(Debug)]
+pub(crate) struct CommitInFlight {
+    commits: Arc<CommitScan>,
+    epoch: u64,
+    landed: bool,
+}
+
+impl CommitScan {
+    /// A commit is about to be appended or proposed.
+    pub(crate) fn begin(self: &Arc<Self>) -> CommitInFlight {
+        let mut known = self.0.lock();
+        known.in_flight += 1;
+        CommitInFlight {
+            commits: Arc::clone(self),
+            epoch: known.epoch,
+            landed: false,
         }
     }
 
-    /// The log was cut back or rebuilt: nothing read from it still holds.
+    /// The log holds a commit that cannot be cut.
+    pub(crate) fn saw(&self) {
+        self.0.lock().seen = true;
+    }
+
+    pub(crate) fn seen(&self) -> bool {
+        self.0.lock().seen
+    }
+
+    /// Whether a trim is refused without reading the log.
+    pub(crate) fn blocked(&self) -> bool {
+        let known = self.0.lock();
+        known.seen || known.in_flight > 0
+    }
+
+    pub(crate) fn start(&self) -> ScanMark {
+        let known = self.0.lock();
+        ScanMark {
+            below: known.below,
+            epoch: known.epoch,
+        }
+    }
+
+    /// The scan from `from` found no commit below `below`, and, with
+    /// `found`, one there that cannot be cut.
+    pub(crate) fn end(&self, from: ScanMark, below: u64, found: bool) -> ScanEnd {
+        let mut known = self.0.lock();
+        if known.epoch != from.epoch {
+            return ScanEnd::Stale;
+        }
+        known.below = known.below.max(below);
+        known.seen |= found;
+        match known.seen || known.in_flight > 0 {
+            true => ScanEnd::Blocked,
+            false => ScanEnd::Clear,
+        }
+    }
+
+    /// The log was cut back or rebuilt: nothing read from it still holds. A
+    /// commit in flight still is.
     pub(crate) fn reset(&self) {
-        let mut clear = self.clear.lock();
-        clear.epoch += 1;
-        clear.below = 0;
-        self.seen.store(false, Ordering::Release);
+        let mut known = self.0.lock();
+        known.epoch += 1;
+        known.below = 0;
+        known.seen = false;
+    }
+}
+
+impl CommitInFlight {
+    /// The commit is in the log to stay.
+    pub(crate) fn landed(mut self) {
+        self.landed = true;
+    }
+}
+
+impl Drop for CommitInFlight {
+    fn drop(&mut self) {
+        let mut known = self.commits.0.lock();
+        known.in_flight -= 1;
+        // A reset since may have cut it. The next scan starts over and finds
+        // it if it is still there.
+        known.seen |= self.landed && known.epoch == self.epoch;
     }
 }
 
 impl StreamState {
+    /// The state of the stream at `incarnation`.
+    pub(crate) fn of_incarnation(mut self, incarnation: u64) -> Self {
+        self.incarnation = incarnation;
+        self
+    }
+
     /// A stream over its engine's log. Readers at every level stop at what
     /// the engine says is committed.
     pub(crate) fn on_engine_log(mut self) -> Self {
@@ -204,6 +295,7 @@ impl StreamState {
     ) -> Self {
         Self {
             handle_id,
+            incarnation: 0,
             consistency: AtomicU8::new(consistency.as_u8()),
             active: AtomicBool::new(true),
             subscribers_snapshot: ArcSwap::from_pointee(Vec::new()),
@@ -246,7 +338,7 @@ impl StreamState {
             stall_pass_offer: Stall::default(),
             #[cfg(test)]
             stall_catch_up: Stall::default(),
-            commits: CommitScan::default(),
+            commits: Arc::default(),
         }
     }
 

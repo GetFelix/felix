@@ -20,6 +20,7 @@ mod not_leader_retry;
 mod not_ready_rotation;
 mod offsets;
 mod policy_bounds;
+mod read_dead_entry;
 mod reconnect;
 mod record_headers;
 mod reresolve;

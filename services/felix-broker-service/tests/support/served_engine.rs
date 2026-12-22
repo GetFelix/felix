@@ -5,7 +5,6 @@
 //! groups, so `memory_reads` says nothing of them. For tests about what the
 //! broker does once a shard is served here, which do not need a real group.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use felix_broker_service::shards::ShardKey;
@@ -61,7 +60,11 @@ impl EngineShards for ServedEngine {
         Box::pin(std::future::ready(Taken::new()))
     }
 
-    fn dispatch(&self, key: &ShardKey, _: &dyn Fn(&str) -> Option<SocketAddr>) -> Option<Dispatch> {
+    fn dispatch(
+        &self,
+        key: &ShardKey,
+        _: &dyn Fn(&str) -> Option<felix_router::NodeAt>,
+    ) -> Option<Dispatch> {
         let generation = self.generation(key)?;
         Some(Dispatch::Local { generation })
     }

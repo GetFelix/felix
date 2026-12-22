@@ -18,10 +18,10 @@ names the member it elected once that member reports. While a broker of the
 set is down the leader does not hand over, so this keeps the assignment
 pointing at the broker that actually serves the shard.
 
-A drain does not move a replication factor 1 shard, which waits with
-`no live node can take this shard` until an operator moves it. A lost broker
-that held the only copy cannot be replaced, and a removed copy keeps its
-directory ([#2235](https://github.com/GetFelix/felix/issues/2235)). The gauge
+A drain moves a replication factor 1 shard the same way: the new copy votes
+before the old one leaves. A lost broker that held the only copy cannot be
+replaced, and a removed copy keeps its directory
+([#2235](https://github.com/GetFelix/felix/issues/2235)). The gauge
 `felix_broker_raft_shards_off_placement` is above zero on a broker while a
 group it is in has not reached the set placement names, and drops back to
 zero once the swap finishes.
@@ -133,7 +133,7 @@ curl -X POST -H "Authorization: Bearer $OPERATOR_TOKEN" \
   http://controlplane:8443/v1/nodes/broker-2/drain
 ```
 
-Then wait until it leads nothing:
+Then wait until placement names it as no shard's leader:
 
 ```bash
 curl -s -H "Authorization: Bearer $OPERATOR_TOKEN" \
@@ -141,13 +141,19 @@ curl -s -H "Authorization: Bearer $OPERATOR_TOKEN" \
 # {"items":[]} when it is done
 ```
 
+That is enough before a restart. Before you remove the broker for good, wait
+for the checks under [Removing a broker](#removing-a-broker): placement can
+stop naming a broker before the copy that replaces its own can vote.
+
 A broker also drains itself when it is told to stop: on SIGTERM it asks for
 this drain and keeps serving until it leads nothing, for up to
 `FELIX_SHUTDOWN_HANDOFF_TIMEOUT_MS` (see
 [Handing shards off](/deployment/graceful-shutdown/#handing-shards-off)).
 That is what makes a rolling restart a series of moves. Whatever it still
 leads when that runs out fails over to caught-up replicas, and a shard with
-no replica waits for the broker to come back.
+no replica waits for the broker to come back. A `Leader` stream can lose
+records in that failover; see
+[Handing shards off](/deployment/graceful-shutdown/#handing-shards-off).
 
 Cancel a drain by putting the broker back into placement:
 
@@ -168,10 +174,10 @@ once it is back.
 
 ## Removing a broker
 
-Drain it, then wait until no assignment names it at all, as leader or as
-follower. Leading nothing is not enough: the drain also
-replaces the broker wherever it holds a copy for another leader, and does it
-while the broker still serves. Once it has left, a follower slot still naming
+Drain it, then wait for two things: no assignment names it, as leader or as
+follower, and every group has finished changing its voters. Leading nothing
+is not enough: the drain also replaces the broker wherever it holds a copy for
+another leader, and does it while the broker still serves. Once it has left, a follower slot still naming
 it runs one replica short until the restore delay
 (`FELIX_SHARD_RESTORE_AFTER_MS`) passes and placement copies the shard
 elsewhere. Draining first avoids that window. The handoff a
@@ -179,12 +185,40 @@ broker does on SIGTERM waits only for its leaderships, since a broker being
 restarted is coming back to its copies, so removing one still starts with a
 drain by hand.
 
+First, the assignments:
+
 ```bash
 curl -s -H "Authorization: Bearer $OPERATOR_TOKEN" \
   http://controlplane:8443/v1/shard-assignments |
   jq '[.items[] | select(.leader == "broker-2" or (.replicas | index("broker-2")))] | length'
-# 0 when it is done
+# 0 when placement no longer names it
 ```
+
+That alone does not make it safe to stop. Placement names the new copy as soon
+as it decides on one, and the group's voters change only after that copy has
+caught up. Until then the old broker still votes and the new one does not, so
+stopping it at replication factor 2 leaves one voter of two, and the shard
+takes no writes until the broker is back.
+
+So then check the voters, on **every** broker of the cluster, the drained one
+included:
+
+```bash
+for broker in broker-0 broker-1 broker-2 broker-3; do
+  printf '%s ' "$broker"
+  curl -sf "http://$broker:8080/metrics" |
+    grep '^felix_broker_raft_shards_off_placement ' || echo 'no answer'
+done
+# done when every broker prints 0, twice, 10 seconds apart
+```
+
+`felix_broker_raft_shards_off_placement` counts the shards on a broker whose
+voters are not the brokers placement names. Each broker refreshes it about
+every two seconds, so a single reading right after a change can be old. If a
+broker does not answer, find out why before you go on, because it may be the
+one still waiting. If the number stays above zero,
+[the metric's alert](/features/observability/#alert-rules) and
+`felixctl inspect shard` on the leader say which copy is behind.
 
 Then stop the process. Its shutdown marks it `left` with
 `POST /v1/nodes/{id}/deregister`, which is what tells the control plane this
@@ -301,9 +335,11 @@ up. The voter change follows the leader's report rather than the interval.
 | --- | --- |
 | A drain never finishes; `felix_shard_moves_waiting` is `1` | The new copy is not catching up. Run `felixctl inspect shard` on the leader and look at its members' states. |
 | `felix_shard_moves_timed_out_total` keeps rising | An operator's leader moves are not landing: the group's leader does not hand over while a majority is not caught up. Check the shard's members with `felixctl inspect shard`. |
-| A drain never finishes; no replacement ever starts | No live broker under its share has capacity (`max_shards`). |
+| A drain never finishes; no replacement ever starts | No live broker outside the shard's set may hold it, for example because of its region, or placement is paused. `felixctl placement plan` gives the reason. |
+| A broker holds more shards than its `max_shards` | `max_shards` is checked when a shard is first placed, for balance and for an operator's move. A copy added to replace a lost or draining broker, or to fill a short set, goes on a broker even past its cap. Raise the cap or add a broker. |
 | Shards moved, then moved back | The drained broker was put back to `live`, or restarted (which registers it `live`), while under its share. Drain it again. |
-| A removed broker is still listed in a shard's `replicas` | It was stopped before the drain reseated that follower. Placement replaces it once `FELIX_SHARD_RESTORE_AFTER_MS` has passed; to do it sooner, start it again, drain it, and wait for the check above to reach 0. |
-| `felix_shards_under_replicated` stays above 0 | A broker is down but not yet past the restore delay, no live broker outside the set has room (`max_shards`, region), placement is paused, or the restore is waiting for a move slot. `felixctl placement replication` shows each short shard and any copy being added. |
+| A removed broker is still listed in a shard's `replicas` | It was stopped before the drain reseated that follower. Placement replaces it once `FELIX_SHARD_RESTORE_AFTER_MS` has passed; to do it sooner, start it again, drain it, and wait for both checks under [Removing a broker](#removing-a-broker). |
+| A durable shard stopped taking writes when a drained broker was stopped | The broker was stopped before the copy that replaces it could vote. Start it again, and wait for both checks under [Removing a broker](#removing-a-broker). |
+| `felix_shards_under_replicated` stays above 0 | A broker is down but not yet past the restore delay, no live broker outside the set may hold the shard (region), placement is paused, or the restore is waiting for a move slot. `felixctl placement replication` shows each short shard and any copy being added. |
 | `POST /v1/nodes/{id}/drain` returns 409 | The broker is `down` or `left`, so there is nothing to drain. |
 | `DELETE /v1/nodes/{id}` returns 409 | The broker is still running, or a shard still names it. The message says which. |

@@ -31,7 +31,10 @@ impl Client {
     {
         let mut pace = Pace::new(&self.policy);
         loop {
-            let error = match self.follow_shard(key.clone(), pace.deadline(), &op).await {
+            let error = match self
+                .follow_shard(key.clone(), false, pace.deadline(), &op)
+                .await
+            {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };

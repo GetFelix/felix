@@ -28,6 +28,8 @@ pub(crate) struct Observed {
     pub(crate) committed: Option<u64>,
     pub(crate) accepted_generation: Option<u64>,
     pub(crate) raft: Option<InspectedRaft>,
+    /// Why this broker's copy could not be opened.
+    pub(crate) open_failure: Option<String>,
     /// A Raft leader's account of the other members, from its group.
     pub(crate) raft_replicas: Option<Vec<InspectedReplica>>,
 }
@@ -74,6 +76,7 @@ pub(crate) async fn inspect(
         remaining: lease.remaining(),
     });
     observed.raft = publish_ctx.engine.raft_view(key);
+    observed.open_failure = publish_ctx.engine.open_failure(key);
     observed.raft_replicas = publish_ctx.engine.raft_replicas(key);
     // Only a log this broker has open: opening one would create it. A Raft
     // shard's log is opened at its incarnation, so it is found through the
@@ -109,6 +112,7 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         committed,
         accepted_generation,
         raft,
+        open_failure,
         raft_replicas,
     } = observed;
     let lease_view = lease.map(|lease| InspectedLease {
@@ -164,11 +168,18 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         draining: route.draining,
         successor: route.successor.clone(),
     });
-    let (reason, detail) = if role != "leader" {
+    let failed = open_failure.is_some();
+    let (reason, detail) = if let Some(error) = open_failure {
+        (Some("failed"), Some(error))
+    } else if role != "leader" {
         let detail = match (&raft, &route) {
-            (Some(raft), _) => match &raft.leader {
-                Some(leader) => format!("{leader} leads it at term {}", raft.term),
-                None => format!("no leader is known at term {}", raft.term),
+            (Some(raft), _) => match (&raft.stopped, &raft.leader) {
+                (Some(stopped), _) => format!(
+                    "a storage error stopped this broker's copy at term {}: {}",
+                    stopped.term, stopped.error
+                ),
+                (None, Some(leader)) => format!("{leader} leads it at term {}", raft.term),
+                (None, None) => format!("no leader is known at term {}", raft.term),
             },
             (None, Some(route)) => format!(
                 "{} leads it at generation {}",
@@ -201,6 +212,7 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         shards,
         role: role.to_string(),
         phase: match (&raft, role) {
+            _ if failed => "failed",
             (Some(_), "leader") => "active",
             _ => "unassigned",
         }

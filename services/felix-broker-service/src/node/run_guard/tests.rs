@@ -95,7 +95,6 @@ fn guard_over_storage(dir: &Path, deadline: Duration) -> RunGuard {
     let durable = crate::config::DurableStorageConfig {
         root: dir.to_path_buf(),
         log: Default::default(),
-        offload_dir: None,
     };
     let stored = crate::node::startup::open_storage(
         &crate::config::BrokerConfig::default(),

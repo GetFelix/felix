@@ -1,6 +1,6 @@
 ---
 title: "Diagnosing a Cluster"
-description: "What to look at, in order, when a shard will not serve, a follower falls behind, a subscriber misses records or lags, a client is refused, local disk fills while offload is on, or a broker will not start."
+description: "What to look at, in order, when a shard will not serve, a follower falls behind, a subscriber misses records or lags, a client is refused, a broker's disk fills, or a broker will not start."
 ---
 
 This page is for a live cluster that is misbehaving. [Troubleshooting](/reference/troubleshooting/) covers the failures people hit getting a broker or client running. Sections are organised by what you see. Each one says what to run, in
@@ -35,7 +35,8 @@ placement pass would do with each shard and why it is waiting.
 `felixctl data inspect segments` reads a broker's data directory from disk,
 without starting a broker: every shard's segments, whether their records and indexes
 verify, and what startup would do with each shard. It is the tool for a broker
-that will not start. `felixctl data inspect records` then decodes the records
+that will not start. For a log an older release wrote,
+`felixctl data inspect records` then decodes the records
 around one offset of one shard, so you can see what sits at the position
 `inspect segments` named. Both are read-only.
 
@@ -123,6 +124,35 @@ the loss for it. When every copy of a shard is gone,
 gives up its log. It is refused until every broker placed in the group is
 declared dead, and every record the group held is lost. See
 [`felixctl raft`](/reference/felixctl/#felixctl-raft).
+
+## A shard has lost its majority
+
+**What you see.** `felix_shards_without_majority` is above zero on the control
+plane (the `FelixShardsWithoutMajority` alert), and the control-plane log says
+`durable shards have no majority of their voters on serving brokers`. Writes to
+those shards fail. `felix_shards_unplaceable` stays at zero, because placement
+keeps the shards on the brokers that hold their records.
+
+**What to run.**
+
+```bash
+felixctl node ls
+felixctl placement replication
+```
+
+**How to read it.** The log line names the shards. `placement replication`
+lists, under `UNAVAILABLE`, the brokers each one is missing. More than half of
+a shard's voters must be on serving brokers. A voter that came back on an empty
+disk does not count: it has a new copy id and no vote.
+
+The control plane goes by which brokers are serving, so it does not see a
+group whose brokers are all up and cannot elect, for example because they
+cannot reach each other.
+
+**What to do.** Bring the brokers back with their disks. The shards serve again
+once a majority is up. If the brokers are gone for good, re-form the groups
+from the copies that survive, as under
+[A shard has no leader](#a-shard-has-no-leader).
 
 ## A shard cannot be placed
 
@@ -367,46 +397,44 @@ count, and no tenant admin can grant it.
 **What to do.** Mint a token with the grant, or fix the tenant the client
 authenticates under. See [Authentication and RBAC](/security/authentication/).
 
-## Local disk is filling while offload is on
+## A broker's disk is filling
 
-**What you see.** With `FELIX_DURABLE_OFFLOAD_DIR` set, a broker's data disk
-keeps growing although the streams have a retention bound, and the broker logs:
+**What you see.** A broker's data disk keeps growing, writes are refused as the
+disk fills (the `FelixStorageFull` alert), or retention passes fail (the
+`FelixRetentionFailing` alert).
 
-```
-offload pass failed; un-copied segments stay on local disk until it succeeds
-retention is keeping segments past their bound until offload can copy them; local disk will keep growing
-```
-
-**What to run.** On the broker's `/metrics`:
+**What to run.** On each broker's `/metrics`, and in its data directory:
 
 ```bash
-curl -s http://broker-a:8080/metrics | grep felix_storage_offload_
+curl -s http://broker-a:8080/metrics |
+  grep -E 'felix_broker_raft_retention_trims_refused_total|felix_storage_full_total'
+du -sh /var/lib/felix/* | sort -h | tail
 ```
 
-**How to read it.** Retention deletes a segment only once its copy is verified
-and recorded, and it keeps waiting however long that takes.
-`felix_storage_offload_failing_logs` is the number of shard logs whose last
-offload pass failed, `felix_storage_offload_held_bytes` the bytes retention
-is keeping for want of a copy, and `felix_storage_offload_failures_total`
-rises once per failed pass. The log lines name the shard, the directory and
-the error. They repeat at most every 30 seconds at first, backing off to every
-15 minutes. Publishes and reads are not affected until the disk is full.
+**How to read it.** The biggest directories name the shards that hold the
+space. Each stream shard's leader hides what retention drops, and every
+member then deletes the segments below it.
+`felix_broker_raft_retention_trims_refused_total` counts the leader's passes
+that could not do that, and the broker log names the shard and the reason.
+`felix_storage_full_total` counts writes refused on a full disk. Nothing of
+them was written.
 
 **Likely causes.**
 
-- The offload directory's mount is missing, so the directory cannot be created.
-- The mount is read-only, or the broker's user cannot write to it.
-- The offload volume is full.
+- The stream has no retention bound, and the broker sets none. Nothing is
+  deleted until one of them does.
+- The cluster has not finalized
+  [`raft_stream_purge`](/deployment/upgrades/#raft_stream_purge). Until then
+  retention hides records and frees no disk.
+- The stream holds atomic commits, which refuse trims.
+- A copy is behind but still answers. The shard's leader keeps its own log
+  until that copy has the records. The other members do not wait, and neither
+  does the leader for a copy that has stopped answering.
 
-**What to do.** Fix the offload directory. The next pass, one
-`FELIX_DURABLE_RETENTION_INTERVAL_SECONDS` later, copies the backlog oldest
-first, logs `offload is copying again`, and retention deletes what it was
-holding; `felix_storage_offload_held_bytes` drops back to 0. If the data disk
-will fill before the directory can be fixed, unset `FELIX_DURABLE_OFFLOAD_DIR`
-and restart the broker: retention then deletes without waiting for a copy, and
-the segments it deletes are not offloaded. Once the disk is full, writes to
-it are refused (`felix_storage_full_total`). See
-[Durable storage](/architecture/durable-storage/).
+**What to do.** Set a bound or fix the cause above, and the next pass frees the
+space. If the disk is already full, add space first: a member needs room to
+write before it can move on. See
+[Disk](/deployment/production/#disk) for sizing.
 
 ## A broker will not start, or will not open a shard
 
@@ -417,8 +445,7 @@ it are refused (`felix_storage_full_total`). See
 - The broker runs, but `felixctl inspect shard` says the shard is `failed` with
   the open error, and `felix_broker_shard_open_failures_total` rises.
 - The broker started and logged `repaired a torn tail in the active segment`,
-  or `felix_storage_recovery_truncated_bytes` moved, and you want to know what
-  was dropped.
+  and you want to know what was dropped.
 
 For example:
 
@@ -530,6 +557,9 @@ every shard, also get their segments listed. `RECORDS CHECK` comes from reading
 every record, which startup does not do for sealed segments: `torn tail` is
 damage in the shape an unfinished write leaves at the end of a file, `damaged`
 is anything else, and the segment's `NEXT` and `RECORDS` are then unknown.
+On a shard this release wrote, which is a Raft log in `.frames` files,
+`SEGMENT` is the index of the segment's first Raft entry, and an entry can
+hold many records or none.
 `INDEX` compares the index file with one rebuilt from the segment: `matches`,
 `behind` (normal for the active segment), `missing` or `stale`. `--json` prints
 one line per shard with `startup`, `actions` (the writes startup would make)
@@ -538,7 +568,7 @@ and `segments`.
 `STARTUP` is the verdict the broker's startup recovery reaches, from the same
 code: it plans what it will do before it writes anything, and `inspect` runs
 only the plan. The exit status says the same for scripts: 0 clean, 6 repair,
-7 refuse or damaged records.
+7 refuse or damaged records, and 1 when a shard's directory could not be read.
 
 - `clean`: the shard opens as it is. A missing or stale index does not change
   this; startup rebuilds indexes from their segments.
@@ -551,18 +581,33 @@ only the plan. The exit status says the same for scripts: 0 clean, 6 repair,
 - `refuse: segment S at byte P: ...`: damage in bytes that may hold
   acknowledged records. Startup will not cut them, because that would silently
   drop records a client was told are stored.
+- `refuse: segment S at byte 0: entries M to N are missing...`: every record
+  there is sound, but the snapshot and the log do not meet, so the shard cannot rebuild its
+  state. A segment file was lost, or the directory is a copy made while the
+  broker was purging its log. Copy it again.
 - `(records fail their checksum, see below)`: startup would open the shard, but
   a record in a sealed segment does not verify. Startup only checks a sealed
   segment from its last index entry on; reads of the damaged records fail
   instead. `--verify-all-on-open` shows what the broker would do with
   `FELIX_DURABLE_VERIFY_ALL_ON_OPEN=true`, which checks everything at startup.
 
+- `not checked: ...`: a file could not be read, or the directory holds no log
+  this build knows. Nothing is known of the shard, so do not read it as clean.
+  A broker refuses a Raft copy whose small files, such as `raft-purged`, do not
+  decode.
+- `repair: move the copy aside, which a storage error poisoned...`: the copy
+  failed a write or a flush earlier. The broker opens empty under a new copy id
+  and catches up from the group.
+
 A checksum failure on the very last record of the newest segment counts as
 damage, not a torn tail, unless `FELIX_DURABLE_REPAIR_CHECKSUM_TAIL` is `true`.
 The header verified, so the record is complete and may have been acknowledged.
 That setting is defensible with `FsyncMode::None` and not with `OnCommit`.
 
-**Looking at the records around the damage.** `inspect segments` says where a
+**Looking at the records around the damage, on a log from an older release.**
+`felixctl data inspect records` reads the `.log` segments that releases before
+0.8 wrote. It does not read a Raft shard's `.frames`: it exits 1 for one and
+says so. `inspect segments` says where a
 segment stops verifying, as a segment and a byte. `felixctl data inspect records`
 decodes the records near an offset of one shard, so you can see which records
 are readable, what they hold, and where the first bad one sits. Reach the data

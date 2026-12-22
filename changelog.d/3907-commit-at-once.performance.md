@@ -1,1 +1,0 @@
-- Subscribers served by a follower get records sooner. The leader held the news of a commit for 1 to 2 ms, hoping to send it with the next write, and a follower delivers nothing until it hears. It now sends it at once. With four subscribers on a follower and a batch every 1.6 ms, the median delivery falls from 2.4 to 0.9 ms, for about 14% more broker CPU (#3907).

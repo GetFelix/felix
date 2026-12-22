@@ -68,6 +68,61 @@ impl FrameIndex {
         }
     }
 
+    /// The part of a segment's index that holds `entry` alone, or nothing:
+    /// a read of it starts there, or at the first frame.
+    #[cfg(feature = "raft")]
+    pub(crate) fn of_entry(segment: &FrameSegmentHeader, entry: Option<FrameIndexEntry>) -> Self {
+        let mut index = Self::new(segment);
+        if let Some(entry) = entry {
+            index.push(entry);
+        }
+        index
+    }
+
+    /// The last entry in the file at `path` that `reaches` the target of a
+    /// lookup, found with a few small reads and no load, and the last entry
+    /// of all, which tells a file cut short. `None` when the file cannot be
+    /// read or is not `segment`'s index. As after a load, the reader checks
+    /// the frame at an entry before it starts there.
+    #[cfg(feature = "raft")]
+    pub(crate) fn search_file(
+        path: &Path,
+        segment: &FrameSegmentHeader,
+        reaches: impl Fn(&FrameIndexEntry) -> bool,
+    ) -> Option<(Option<FrameIndexEntry>, Option<FrameIndexEntry>)> {
+        let file = File::open(path).ok()?;
+        let mut header = [0; 24];
+        if crate::io::read_at(&file, &mut header, 0).ok()? < header.len()
+            || header != Self::file_header(segment)[..24]
+        {
+            return None;
+        }
+        let bytes = file.metadata().ok()?.len().checked_sub(INDEX_HEADER_LEN)?;
+        let entry_at = |at: u64| {
+            let mut entry = [0; FRAME_INDEX_ENTRY_LEN as usize];
+            let position = INDEX_HEADER_LEN + at * FRAME_INDEX_ENTRY_LEN;
+            let read = crate::io::read_at(&file, &mut entry, position).ok()?;
+            (read == entry.len()).then(|| FrameIndexEntry::decode(&entry))
+        };
+        let (mut below, mut above) = (0, bytes / FRAME_INDEX_ENTRY_LEN);
+        let last = match above.checked_sub(1) {
+            Some(at) => Some(entry_at(at)?),
+            None => None,
+        };
+        let mut found = None;
+        while below < above {
+            let at = below + (above - below) / 2;
+            let entry = entry_at(at)?;
+            if reaches(&entry) {
+                found = Some(entry);
+                below = at + 1;
+            } else {
+                above = at;
+            }
+        }
+        Some((found, last))
+    }
+
     /// Load an index file for `segment`, whose whole frames end at
     /// `valid_end`. `None` when it is missing, belongs to another segment or
     /// is not a frame index; the caller rebuilds it with a scan. Entries at
@@ -83,6 +138,7 @@ impl FrameIndex {
         // A torn last entry is what a crash leaves; stop at the last whole one.
         let (entries, _) =
             buf[INDEX_HEADER_LEN as usize..].as_chunks::<{ FRAME_INDEX_ENTRY_LEN as usize }>();
+        index.entries.reserve_exact(entries.len());
         for entry in entries {
             let entry = FrameIndexEntry::decode(entry);
             if entry.position < valid_end {
@@ -102,6 +158,17 @@ impl FrameIndex {
         buf[8..16].copy_from_slice(&segment.base_offset.to_be_bytes());
         buf[16..24].copy_from_slice(&segment.first_index.get().to_be_bytes());
         buf
+    }
+
+    /// The memory its entries take.
+    #[cfg(feature = "raft")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<FrameIndexEntry>()
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
     }
 
     pub fn entries(&self) -> &[FrameIndexEntry] {

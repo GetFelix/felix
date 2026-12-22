@@ -162,13 +162,13 @@ How a broker joins the cluster, holds its lease and follows shard assignments.
 | `felix_broker_node_catalog_refresh_failures_total` | counter | - | Node-catalog refreshes that failed. The previous catalog is kept, so routes go stale rather than disappear. |
 | `felix_broker_fleet_feature_enabled` | gauge | `feature` | `1` for each fleet feature this broker has enabled, `0` for one it reported that no operator has finalized yet. |
 | `felix_broker_shard_assignments` | gauge | - | Assignments held after the last snapshot. |
-| `felix_broker_shard_open_failures_total` | counter | - | Local logs that could not be opened. Non-zero means a shard the cluster believes is placed here is not being served. |
+| `felix_broker_shard_open_failures_total` | counter | - | Local logs that could not be opened. Rises again on every retry. Non-zero means a shard the cluster believes is placed here is not being served; `felix_broker_raft_shards_open_failed` says whether one still is not. |
 | `felix_broker_shard_open_file_limit_total` | counter | - | Shard opens put off because the broker was out of file descriptors. Each shard is opened again on the next assignment pass. See [Open files](/deployment/production/#open-files). |
 | `felix_broker_shard_watch_checkpoint` | gauge | - | Checkpoint the assignment watch has reached. Compare with the control plane's `next_seq` to see lag. |
 | `felix_broker_shard_watch_snapshots_total` | counter | - | Assignment snapshots taken. Rises at start and on every forced resync. |
 | `felix_broker_shard_watch_resyncs_total` | counter | `reason` | Forced resyncs: `gap_in_history` or `sequence_reset`. |
 | `felix_broker_shard_watch_failures_total` | counter | - | Watch polls that failed outright. |
-| `felix_broker_shard_watch_withheld_rereads_total` | counter | - | Snapshots a Raft broker took to read again a target the control plane withheld from a shard it holds none for. Rising for long means a registered broker has not acknowledged the placement incarnation. |
+| `felix_broker_shard_watch_withheld_rereads_total` | counter | - | Snapshots a Raft broker took to read again a target the control plane withheld from a shard it holds none for, or the voters of a move to a leader outside the shard's set. Rising for long means a registered broker has not acknowledged the placement incarnation, or a move is not finishing. |
 | `felix_broker_shard_changes_applied_total` | counter | - | Assignment changes applied. |
 | `felix_broker_shard_changes_stale_total` | counter | - | Changes ignored for carrying a generation at or below the one held. Routine in small numbers; it is what makes duplicate delivery harmless. |
 
@@ -194,6 +194,7 @@ Broker-to-broker traffic: publishes forwarded to a shard's owner and the peer co
 | `felix_broker_raft_shards_off_placement` | gauge | - | Raft shards open on this broker whose group's voters are not the brokers placement names for the shard. The group's leader moves it to the target the control plane sends, so this drops back to zero once the group converges. A value that stays above zero is a member swap that is not finishing: a member of the group is down, or the new copy has not caught up. |
 | `felix_broker_raft_shards_led` | gauge | - | Raft shards whose current term this broker leads and serves writes for. Refreshed every shard feed pass, so it can trail a leader change by a couple of seconds. |
 | `felix_broker_raft_shards_led_off_placement` | gauge | - | Raft shards this broker leads whose placement names another broker as leader. The leader hands such a shard over once the named broker is caught up, so this stays above zero while a hand-over is held back (that broker is behind or down, another voter is, or the transfer is backing off), or for good when the named broker holds no voter of the group, as after a move placement staged but Raft did not carry out. |
+| `felix_broker_raft_shards_open_failed` | gauge | - | Raft shards placed on this broker whose copy it could not open the last time it tried, because the log is damaged or the disk takes no writes. It is in no majority until an open succeeds. A damaged copy is tried again after 1 second, then less often, up to once a minute, or ten times as long as the failed open took if that is longer, up to ten minutes. A broker restart clears the wait. A copy that placement has moved to another broker is not counted. `felixctl inspect shard` shows such a copy as `failed` with the error. |
 | `felix_broker_raft_shards_stopped_on_storage_error` | gauge | - | Raft shards whose copy on this broker was stopped by a storage error, such as a failed fsync, and has not heard a leader since. The other copies serve the shard, and this broker reopens its copy under a new copy id. `shard_inspect` on this broker shows the term and the error; a client refused for the shard is not told the error. A value that stays above zero is a copy that cannot catch up: with one replica, or when every copy stopped, the shard needs a re-form. Check the disk either way. |
 | `felix_broker_raft_append_ended_behind_ack_total` | counter | `answer` (`refused`, `error`) | Streams of appends from a Raft leader to a follower that ended on a refusal or an error coming after an acknowledgement in the same stream. The leader sends the rest again from what was acknowledged, one round trip later. A follower takes a leader's appends in the order sent, so this stays near zero; a steady rate means appends are lost or reordered between the brokers. |
 | `felix_broker_raft_retention_trims_refused_total` | counter | - | Retention passes on a Raft shard's leader that could not hide what the stream's retention drops: the trim was refused, for example before the fleet finalizes `raft_head_trim` or on a stream holding atomic commits, or it failed. The leader logs a warning when the reason changes. |
@@ -217,6 +218,7 @@ The per-shard Raft groups: elections, membership, snapshots and how a leader rep
 | `felix_broker_raft_membership_steps_total` | counter | `step` | Membership steps this broker wrote as a group's leader: `add_learner`, `change`, `stamp`, `leave_joint`, `transfer`, or `placed_transfer` for a hand-over to placement's leader. |
 | `felix_broker_raft_placed_transfers_total` | counter | `outcome`, `why` | Hand-overs to the leader placement names, by `outcome`: `landed` (this broker stopped leading), `failed` (it still led after the term ended, so it backs off), or `held`, counted once per reason, with `why` one of `unsettled`, `lagging`, `degraded`, `budget`, `unheard` (no majority answered the leader just before the transfer). |
 | `felix_broker_raft_snapshot_unsendable_total` | counter | - | Snapshot sends a Raft group's leader refused to start, one per attempt, because the snapshot was over the 1 GiB a member takes. Counts stream and cache groups. A member behind its leader's purge cannot catch up while this grows, and openraft tries again after its backoff, so one stuck member adds one per retry. A warning names the group and the member, once a minute per member. A cache group stays under the cap unless it is already past its state bound. |
+| `felix_broker_raft_backup_holds_ended_total` | counter | `reason` | Cache shards that snapshotted while a backup was holding their snapshots back. `reason` is `shard_bytes` (the shard's log gained 1 GiB during the hold), `broker_bytes` (the broker's held logs gained 5 GiB together, and this shard's the most) or `time` (twenty minutes of deferring, under repeated requests). A copy of that shard under way at the time may not restore: run `restore-point --check` on it. |
 | `felix_broker_raft_held_base_refusals_total` | counter | `reason` | Gap snapshots a learner of a re-formed stream group refused although it held the records below the gap it pulled. `reason` is `held_above_floor` (its log starts above the snapshot's floor), `floor_past_base`, `not_gap_end` (the snapshot is not the one at the gap's end, or the learner's epoch file names an older base) or `unreadable`. Any increase means the learner is not catching up: it logs why every 30 seconds, and drops the base and pulls it again up to four times per re-form, waiting longer each time. |
 | `felix_broker_raft_snapshots_installed_total` | counter | `kind` | Snapshots a Raft member on this broker was sent by its group's leader and installed, by `kind`: `cache` or `stream`. A member that builds its own snapshot does not count one. A cache member installs one when it is further behind than the entries its leader keeps under its last snapshot (`FELIX_SHARD_RAFT_CACHE_LOG_KEEP`). |
 | `felix_broker_raft_conditional_backstop_blanks_total` | counter | - | Conditional publishes, commits and trims that a shard leader stored as a blank because they reached the append off their expected offset. The leader sends each one with a precondition that should make this impossible, so any increase is a bug, and the broker logs an error with the index. The write is still refused: nothing off its offset is kept. |
@@ -226,7 +228,17 @@ The per-shard Raft groups: elections, membership, snapshots and how a leader rep
 
 ## Storage
 
-The durable log. Every series is process-wide, not per stream. Compare `felix_storage_append_duration_seconds` with `felix_storage_sync_duration_seconds` to see whether the fsync policy is the cost, and read `felix_storage_sync_batch_appends` for group-commit fan-in. See [Durable storage](/architecture/durable-storage/).
+The durable log. Every series is process-wide, not per stream. Read `felix_storage_sync_duration_seconds` for the cost of the fsync policy and `felix_storage_sync_batch_appends` for group-commit fan-in. See [Durable storage](/architecture/durable-storage/).
+
+A broker keeps every shard's log as Raft frames, and most of these series come
+from the older record log, which only the storage library opens. On a broker's
+`/metrics` you will not see `felix_storage_append_*`, `felix_storage_read_*`,
+`felix_storage_recovery_*`, `felix_storage_replica_state_*`,
+`felix_storage_retention_*`, `felix_storage_offload_*`,
+`felix_storage_segment_roll_*`, `felix_storage_segment_count`,
+`felix_storage_unsynced_bytes`, `felix_storage_open_sealed_segments` or
+`felix_storage_producer_state_rebuilt_total`. For a shard's retention use
+`felix_broker_raft_retention_trims_refused_total`.
 
 | Metric | Type | Labels | Measures |
 | --- | --- | --- | --- |
@@ -257,7 +269,7 @@ The durable log. Every series is process-wide, not per stream. Compare `felix_st
 | `felix_storage_raft_log_admit_wait_seconds` | histogram | - | How long a Raft leader held a drain of writes before proposing it: up to 2.5 s from when a write was queued, while a segment's worth of its log was unsynced or for a seal its log has written past the ceiling for, or, in a group with other voters, while more than half its log's ceiling overshoot was unsynced and would take over 500 ms to sync at the measured rate. A paced drain waits its bytes over the measured sync rate, after the drain before it. |
 | `felix_storage_raft_log_ceiling_passed_total` | counter | - | Seals a Raft log's appends wrote on past the ceiling for while the seal was still pending. Later appends for the same seal go past without counting. A steady rise means the disk is not keeping up with the writes. |
 | `felix_storage_raft_log_roll_fallback_total` | counter | - | Raft log segment rolls that found no spare segment ready and created the file under the log's lock. |
-| `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose file and index are open, across every log. |
+| `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose index is in memory, across every log. At most `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS`. |
 | `felix_storage_retention_segments_deleted_total` | counter | - | Sealed segments deleted by retention. |
 | `felix_storage_retention_bytes_reclaimed_total` | counter | - | Bytes reclaimed by retention. |
 | `felix_storage_retention_base_offset` | gauge | - | Oldest offset still readable. Rises only when retention deletes a segment. |
@@ -324,6 +336,7 @@ Shard placement and moves, run by the instance holding the placement lease.
 | `felix_shard_assignment_changes_total` | counter | `op` | Shard assignment changes published to the changefeed, by `op`. |
 | `felix_shards_placed_total` | counter | - | Shards assigned a leader. |
 | `felix_shards_unplaceable` | gauge | - | Shards with no eligible leader right now. Non-zero means capacity or liveness needs attention. |
+| `felix_shards_without_majority` | gauge | - | Durable shards whose group has no majority of its voters on serving brokers, so they take no writes. Placement keeps such a shard where it is, so `felix_shards_unplaceable` does not count it. Set by the instance that runs placement; the control-plane log names the shards. |
 | `felix_shards_under_replicated` | gauge | - | Shards with fewer copies on serving brokers than their replication factor. |
 | `felix_shards_zone_unspread` | gauge | - | Shards whose copies share a zone although live brokers in other zones could hold them. |
 | `felix_shard_replicas_missing` | gauge | - | Copies that under-replicated shards are missing between them. |

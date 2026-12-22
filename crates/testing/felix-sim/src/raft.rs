@@ -1097,6 +1097,9 @@ fn timers(rate_ppm: u64) -> RuntimeConfig {
         group_threads: 0,
         cache_threads: 0,
         commit_hold: at(shipped.commit_hold),
+        backup_hold: at(shipped.backup_hold),
+        backup_hold_shard_bytes: shipped.backup_hold_shard_bytes,
+        backup_hold_broker_bytes: shipped.backup_hold_broker_bytes,
     }
 }
 
@@ -1791,14 +1794,28 @@ impl Sim {
         }
     }
 
+    /// Reads on a timer. A read refused or stuck behind a barrier for 500 ms
+    /// (a deposed leader, a member cut off) is retried soon, so the reads a run records follow its faults and not
+    /// where the timer happened to land: a schedule that refused many of
+    /// them would otherwise end under the floor in `raft_seeds.rs`.
     async fn reader(self: Arc<Self>, shard: u32, mut rng: Rng, stop: CancellationToken) {
         let process = self.next_process.fetch_add(1, Ordering::Relaxed);
+        let mut refused = false;
         while !stop.is_cancelled() {
-            tokio::time::sleep(rng.between(Duration::from_millis(50), Duration::from_millis(400)))
+            let (from, to) = if refused { (10, 50) } else { (50, 400) };
+            tokio::time::sleep(rng.between(Duration::from_millis(from), Duration::from_millis(to)))
                 .await;
             let member = rng.below(self.members.len() as u64) as usize;
             let invoke = self.now();
-            if let Some(observed) = self.confirmed_read(member, shard).await {
+            let observed = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.confirmed_read(member, shard),
+            )
+            .await
+            .ok()
+            .flatten();
+            refused = observed.is_none();
+            if let Some(observed) = observed {
                 self.history.lock().ops.push(Op {
                     process,
                     invoke,

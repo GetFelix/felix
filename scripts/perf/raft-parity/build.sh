@@ -8,7 +8,7 @@
 #   SKIP_BUILD=1 scripts/perf/raft-parity/build.sh   # only redistribute
 #   BOXES=3 scripts/perf/raft-parity/build.sh        # a smoke run's one box (the build box)
 #
-# BASELINE_REF=v0.7.2 builds the release baseline instead: felix-broker and felix-controlplane from
+# BASELINE_REF=v0.7.3 builds the release baseline instead: felix-broker and felix-controlplane from
 # that tag (a separate worktree, no raft feature) into /mnt/build/raft-parity/bin-baseline, leaving
 # bin alone, together with that tag's own felix-loadgen: a current client refuses a broker that
 # does not advertise the 0.8 baseline, so a release before 0.8 needs its own. That loadgen has no
@@ -29,31 +29,41 @@ BIN=/mnt/build/raft-parity/bin
 head_lane=$lane
 if [ -n "${BASELINE_REF:-}" ]; then
   BIN=/mnt/build/raft-parity/bin-baseline
-  # The tag gets its own worktree, and so its own box build dir (remote.sh names it after the lane).
-  wt="$(dirname "$top")/parity-baseline-$BASELINE_REF"
-  [ -d "$wt" ] || git -C "$top" worktree add --detach "$wt" "refs/tags/$BASELINE_REF"
-  top=$wt; lane=$(basename "$top")
-  [ "$(git -C "$top" describe --tags --exact-match HEAD 2>/dev/null)" = "$BASELINE_REF" ] \
-    || { echo "!! $wt is not at $BASELINE_REF" >&2; exit 1; }
+  if [ "$PARITY_PROVIDER" = azure ]; then
+    # Built from the tag's archive in its own box build dir, no second worktree here.
+    git -C "$top" rev-parse -q --verify "refs/tags/$BASELINE_REF^{commit}" >/dev/null \
+      || { echo "!! no tag $BASELINE_REF here; run: git fetch --tags" >&2; exit 1; }
+    export HOST_BUILD_REF=refs/tags/$BASELINE_REF
+    lane=parity-baseline-$BASELINE_REF
+    base_commit=$(git -C "$top" rev-parse "refs/tags/$BASELINE_REF^{commit}")
+  else
+    # The tag gets its own worktree, and so its own box build dir (remote.sh names it after the lane).
+    wt="$(dirname "$top")/parity-baseline-$BASELINE_REF"
+    [ -d "$wt" ] || git -C "$top" worktree add --detach "$wt" "refs/tags/$BASELINE_REF"
+    top=$wt; lane=$(basename "$top")
+    [ "$(git -C "$top" describe --tags --exact-match HEAD 2>/dev/null)" = "$BASELINE_REF" ] \
+      || { echo "!! $wt is not at $BASELINE_REF" >&2; exit 1; }
+  fi
   on 3 "cd /mnt/build/raft-parity/bin && sha256sum -c --quiet SHA256SUMS" \
     || { echo "!! build the current binaries first (the baseline reuses their loadgen)" >&2; exit 1; }
 fi
-rev="$(git -C "$top" rev-parse HEAD)"
+rev="${base_commit:-$(git -C "$top" rev-parse HEAD)}"
 if [ -n "${BASELINE_REF:-}" ]; then
   if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    # rf3-fanout paces its publisher with pubsub --rate, which a release loadgen may lack. The
-    # head tree's script (already on box 3 from the head build) adds it to the baseline's copy.
-    # Patch and build in one invocation, so a re-sync of the tree cannot undo the patch.
-    host_build "$top" bash -c "/mnt/build/$head_lane/scripts/ci/gate-baseline-fanout-rate.sh . && cargo build --release \
+    # The gate's own patches (up flags, in-memory, queue, paced fanout and paced ingest), from the
+    # head tree already on box 3 from the head build: a release loadgen lacks --rate, which
+    # rf3-1k-paced and fanout-1k-paced need. Patch and build in one invocation, so a re-sync of
+    # the tree cannot undo the patch.
+    host_build "$top" bash -c "/mnt/build/$head_lane/scripts/ci/gate-baseline-patch.sh . && cargo build --locked --release \
       -p felix-controlplane-service --bin felix-controlplane -p felix-broker-service --bin felix-broker \
       -p felix-loadgen --bin felix-loadgen"
   fi
 elif [ "${SKIP_BUILD:-0}" != 1 ]; then
   # The broker gets its own invocation: next to the other packages,
   # `--features felix-broker-service/raft` left the Raft engine out of the binary.
-  host_build "$top" cargo build --release \
+  host_build "$top" cargo build --locked --release \
     -p felix-controlplane-service --bin felix-controlplane -p felix-loadgen --bin felix-loadgen
-  host_build "$top" cargo build --release -p felix-broker-service --features raft --bin felix-broker
+  host_build "$top" cargo build --locked --release -p felix-broker-service --features raft --bin felix-broker
 fi
 if [ -z "${BASELINE_REF:-}" ]; then
   on 3 "strings /mnt/build/$lane/target/release/felix-broker | grep -q openraft" \

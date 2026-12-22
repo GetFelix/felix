@@ -29,6 +29,10 @@ pub struct Plan {
     pub under_replicated: Vec<ShardKey>,
     /// The copies those shards are missing between them.
     pub missing_copies: u32,
+    /// Durable shards whose group has no majority on serving brokers, as the
+    /// pass found them. Each keeps its assignment, since only its own copies
+    /// can lead it, so none of them is [`Self::unplaceable`].
+    pub without_majority: Vec<ShardKey>,
     /// Copy ids placement reports for down Raft voters
     /// ([`raft_leaders::vouched_copy`]).
     pub(crate) vouched: Vec<VouchedCopy>,
@@ -267,6 +271,21 @@ fn plan_once(
             )
         })
         .collect();
+
+    let without_majority = {
+        let mut lost: Vec<ShardKey> = existing
+            .iter()
+            .filter(|assignment| {
+                placeable_of
+                    .get(owner_of(&assignment.key).as_str())
+                    .is_some_and(|placeable| placeable.durable)
+            })
+            .filter(|assignment| !assignment.has_serving_majority(&is_serving))
+            .map(|assignment| assignment.key.clone())
+            .collect();
+        lost.sort_by(|a, b| order(a).cmp(&order(b)));
+        lost
+    };
 
     for assignment in existing {
         // Every role, followers too: `max_shards` caps roles.
@@ -591,6 +610,7 @@ fn plan_once(
             unspread,
             under_replicated,
             missing_copies,
+            without_majority,
             vouched,
         },
         stream_wanted,

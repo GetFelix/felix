@@ -16,7 +16,7 @@ use crate::fs::File;
 use std::path::Path;
 
 use super::super::{offload, recovery};
-use super::{Action, Startup, label_of, verdict};
+use super::{Action, Startup, holds_raft_log, label_of, verdict};
 use crate::log::{LogConfig, Offset, RecordMark, SegmentId};
 use crate::segment::format::{check_offset_continuity, decode_record_after};
 use crate::segment::{
@@ -136,12 +136,14 @@ pub struct Seek {
 /// `repair_checksum_tail` and `verify_all_on_open` affect the result. Nothing
 /// is written.
 pub fn read_records(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Result<RecordsReport> {
+    refuse_raft_log(dir)?;
     retrying(dir, || read_once(dir, query, config))
 }
 
 /// The first record that does not verify, reading the shard from its start.
 /// `None` when every record does.
 pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
+    refuse_raft_log(dir)?;
     retrying(dir, || {
         let label = label_of(dir);
         let (_, actions) = plan(dir, &label, config)?;
@@ -162,6 +164,18 @@ pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
         }
         Ok(walk.stop)
     })
+}
+
+/// Refuse a Raft shard's log, which keeps its records in frames this read
+/// does not decode. Read as a record log it would look empty.
+fn refuse_raft_log(dir: &Path) -> Result<()> {
+    if holds_raft_log(dir, &label_of(dir))? {
+        return Err(StorageError::Unsupported(
+            "a Raft shard's log keeps its records in frames, which `inspect records` does not \
+             read; `inspect segments` checks them",
+        ));
+    }
+    Ok(())
 }
 
 /// Run `read` again once if a file vanished under it, which is retention

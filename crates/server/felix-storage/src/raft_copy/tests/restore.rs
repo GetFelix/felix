@@ -1,6 +1,7 @@
 //! Cutting a Raft copy back to a backup point.
 
-use crate::log::Index;
+use crate::log::{Index, Offset};
+use openraft::RaftLogReader;
 use openraft::storage::RaftLogStorage;
 use tempfile::TempDir;
 
@@ -8,10 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::*;
+use crate::disk_log::engine_marker;
 use crate::raft_log::RaftLog;
 use crate::raft_log::snapshot::{self, SnapshotId, StoredSnapshot};
-use crate::raft_log::tests::writes::append_flushed;
+use crate::raft_log::tests::writes::{append_flushed, vote};
 use crate::raft_log::tests::{Codec, Types, log_id, normal};
+
+mod usable;
 
 const SPACING: u64 = 4096;
 
@@ -22,6 +26,151 @@ fn broker_config() -> LogConfig {
         raft_log: false,
         ..config()
     }
+}
+
+/// The files in `dir` and their bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    entries
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), std::fs::read(path).expect("read")))
+        .collect()
+}
+
+/// [`restore_as_found`] for a log a test wrote with no copy file, which every
+/// member's directory has.
+async fn restore_copy(
+    dir: &Path,
+    label: &str,
+    point: Offset,
+    term: Option<u64>,
+    config: LogConfig,
+    ends: Option<crate::raft_log::SnapshotEnd>,
+) -> crate::Result<()> {
+    if holds_log_without_copy(dir).expect("read") {
+        name_copy(dir);
+    }
+    restore_as_found(dir, label, point, term, config, ends).await
+}
+
+fn name_copy(dir: &Path) {
+    let copy = CopyFile {
+        copy: 7,
+        // Not the id of the root a restored copy opens under.
+        minted: StorageId::from_bytes([9; 16]),
+    };
+    copy_file::store(dir, &copy).expect("copy file");
+}
+
+/// [`super::restore_copy`], checking first that [`check_copy`] gives the same
+/// verdict and changes nothing.
+async fn restore_as_found(
+    dir: &Path,
+    label: &str,
+    point: Offset,
+    term: Option<u64>,
+    config: LogConfig,
+    ends: Option<crate::raft_log::SnapshotEnd>,
+) -> crate::Result<()> {
+    let before = files(dir);
+    let checked = check_copy(dir, label, point, term, &config, ends);
+    assert_eq!(files(dir), before, "the check changed the copy");
+    let restored = super::restore_copy(dir, label, point, term, config, ends).await;
+    assert_eq!(
+        checked.is_ok(),
+        restored.is_ok(),
+        "checked as {checked:?}, restored as {restored:?}"
+    );
+    if restored.is_ok() {
+        assert_a_member_opens(&before, dir, ends).await;
+    }
+    restored
+}
+
+/// Open a clone of the cut copy as a broker does, which moves it aside for a
+/// new copy id since a restore gives the root a new storage id. Then open what
+/// it moved, the base a re-form reads, and read what openraft reads at start:
+/// every entry above the purged id, and every one above the snapshot. `before`
+/// is the copy as the check saw it.
+async fn assert_a_member_opens(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    cut: &Path,
+    ends: Option<crate::raft_log::SnapshotEnd>,
+) {
+    let root = Root::new();
+    let dir = root.shard_dir();
+    std::fs::create_dir_all(&dir).expect("dir");
+    for (path, bytes) in files(cut) {
+        std::fs::write(dir.join(path.file_name().expect("name")), bytes).expect("write");
+    }
+    let names = || before.keys().collect::<Vec<_>>();
+    // What a broker reads before it opens the copy.
+    engine_marker::claim_for_raft(&dir, SHARD).expect("claim");
+    assert!(
+        !holds_log_without_copy(&dir).expect("read"),
+        "{:?}",
+        names()
+    );
+    stopped(&dir).expect("the stop marker");
+    LocalRecord.load(&dir).expect("the plan");
+    let opened = root
+        .open()
+        .open_copy(SHARD, &dir, SHARD, config())
+        .await
+        .expect("a broker opens it");
+    let kept = opened.rotation.expect("another root's copy").kept;
+    opened.log.close().await.expect("close");
+    let Some(dir) = kept else {
+        assert!(
+            !files(cut).keys().any(|path| is_segment(path)),
+            "{:?}",
+            names()
+        );
+        return;
+    };
+    let log = super::frame_open(&dir, "t/ns/raft/0").expect("open");
+    let raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    let snapshots = match ends {
+        Some(ends) => crate::raft_log::SnapshotStore::open_reading_ends(&dir, ends),
+        None => crate::raft_log::SnapshotStore::open(&dir),
+    }
+    .expect("snapshots");
+    raft.start_after_snapshot(&snapshots).await.expect("start");
+    raft.purge_within(&snapshots)
+        .expect("purged past the snapshot");
+    let state = raft.log_state().await.expect("state");
+    let next = |index: Option<u64>| index.map_or(0, |index| index + 1);
+    let end = next(state.last_log_id.map(|id| id.index));
+    let covered = snapshots.covers().map(|id| id.index.get());
+    let purged = state.last_purged_log_id.map(|id| id.index);
+    for from in [next(purged), next(covered)] {
+        let held = raft
+            .reader()
+            .try_get_log_entries(from..end)
+            .await
+            .expect("read");
+        assert_eq!(
+            held.len() as u64,
+            end.saturating_sub(from),
+            "entries {from}..{end} of {:?}",
+            names()
+        );
+    }
+    raft.frame_store().close().await.expect("close");
+}
+
+/// Whether `path` is a segment under its live name.
+fn is_segment(path: &Path) -> bool {
+    let name = path.file_name().expect("name").to_string_lossy();
+    name.ends_with(".frames") && !name.starts_with("pending-")
 }
 
 /// A copy holding entries 0..=9 of term 1, all committed.
@@ -98,7 +247,11 @@ async fn a_copy_re_formed_past_the_point_refuses_the_cut() {
     let file = epoch_file::EpochFile {
         incarnation: 0,
         bases: vec![EpochBase {
-            base_last: None,
+            base_last: Some(epoch_file::EpochLogId {
+                index: 5,
+                epoch: 0,
+                term: 1,
+            }),
             first_index: 6,
             first_offset: None,
             lost_end: None,
@@ -322,6 +475,16 @@ async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
     log.reset_to_at_for_tests(Index::new(4), 2)
         .await
         .expect("reset");
+    let below = StoredSnapshot {
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(3),
+        }),
+        meta: bytes::Bytes::new(),
+        data: bytes::Bytes::new(),
+    };
+    snapshot::store_in(dir.path(), &below).expect("snapshot");
+    crate::raft_log::store_purged(dir.path(), Index::new(3), 1, 2, false).expect("purged");
     log.append_for_tests(Index::new(4), records(1), 1)
         .await
         .expect("entry 4");
@@ -381,7 +544,16 @@ async fn re_formed_copy() -> TempDir {
         },
     )
     .expect("epoch");
-    // The install's purge at the gap's end keeps the base below it.
+    // The start's snapshot at the gap's end; its purge keeps the base below.
+    let at_the_gaps_end = StoredSnapshot {
+        last: Some(SnapshotId {
+            term: 2,
+            index: Index::new(99),
+        }),
+        meta: bytes::Bytes::new(),
+        data: bytes::Bytes::new(),
+    };
+    snapshot::store_in(dir.path(), &at_the_gaps_end).expect("snapshot");
     raft.purge(log_id(2, 99)).await.expect("purge");
     append_flushed(&mut raft, &[normal(3, 100, "e"), normal(3, 101, "e")]).await;
     raft.frame_store().close().await.expect("close");
@@ -412,6 +584,7 @@ async fn a_point_at_an_epochs_first_offset_is_where_its_entry_starts() {
 #[tokio::test]
 async fn a_refused_cut_writes_nothing_to_the_copy() {
     let dir = committed_copy().await;
+    name_copy(dir.path());
     let mut newest: Vec<PathBuf> = std::fs::read_dir(dir.path())
         .expect("dir")
         .map(|entry| entry.expect("entry").path())
