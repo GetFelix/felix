@@ -71,7 +71,7 @@ pub(crate) use control::{
     handle_publish_batch_message,
 };
 pub(crate) use ingress::{PublishTarget, admit_unqueued, decrement_depth, reset_local_depth_only};
-pub(crate) use order::AckOrder;
+pub(crate) use order::{AckOrder, ordered_answers};
 pub(crate) use parked::ParkedPublishes;
 pub(crate) use route::{DeclaredWidth, resolve_publish_shard};
 #[cfg(test)]

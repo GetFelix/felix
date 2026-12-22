@@ -33,7 +33,7 @@ secs=${5:?seconds}; out=${6:?output file}
 for n in "$payload" "$batch" "$secs"; do
   [[ "$n" =~ ^[0-9]{1,9}$ ]] || { echo "payload, batch and seconds must be numbers" >&2; exit 2; }
 done
-publishers=4 in_flight=8
+publishers=16 in_flight=64
 if [ -n "${IN_FLIGHT:-}" ]; then
   [[ "$IN_FLIGHT" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "IN_FLIGHT must be a number" >&2; exit 2; }
   publishers=1 in_flight=$IN_FLIGHT
@@ -134,7 +134,7 @@ token '{"principal":"p:client","audience":"felix-broker","requested":["stream.pu
 admin=(-H "Authorization: Bearer $(cat "$work/admin.jwt")")
 curl "${json[@]}" -o /dev/null "${admin[@]}" -X POST "$cp/namespaces" -d "{\"namespace\":\"$ns\",\"display_name\":\"$ns\"}"
 curl "${json[@]}" -o /dev/null "${admin[@]}" -X POST "$cp/namespaces/$ns/streams" -d @- <<EOF
-{"tenant_id":"$tenant","namespace":"$ns","stream":"$stream","kind":"Stream","shards":1,"replication_factor":1,
+{"tenant_id":"$tenant","namespace":"$ns","stream":"$stream","kind":"Stream","shards":48,"replication_factor":1,
  "retention":{"max_age_seconds":null,"max_size_bytes":null},"consistency":"Leader","region":null,
  "delivery":"AtLeastOnce","durable":false,"mount":null}
 EOF
@@ -159,9 +159,12 @@ for _ in $(seq 1 60); do
 done
 sleep 3
 
+cpu() { awk '{print $14+$15}' "/proc/$broker_pid/stat"; }
+udp() { awk '/^Udp: [0-9]/{print $5}' /proc/net/snmp; }
+cpu0=$(cpu) udp0=$(udp)
 "$bin/felix-loadgen" --brokers "127.0.0.1:$quic_port" --tenant "$tenant" --namespace "$ns" \
   --token-file "$work/client.jwt" --stream "$stream" --payload-bytes "$payload" --batch "$batch" \
-  --scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs" \
+  --scenario ingest --keys 48 --shards 48 --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs" \
   --environment "$label" "${mode[@]+"${mode[@]}"}" >"$work/loadgen.log" 2>&1 &
 loadgen_pid=$!
 profile_pid=
@@ -173,7 +176,9 @@ if [ -n "${CAPTURE_DIR:-}" ] && command -v perf >/dev/null; then
     -p "$broker_pid,$loadgen_pid" -o "$work/perf.data" -- sleep 6 >/dev/null 2>&1 || true) &
   profile_pid=$!
 fi
-wait "$loadgen_pid" || { tail -20 "$work/loadgen.log" >&2; echo "loadgen failed" >&2; exit 1; }
+loadgen_rc=0; wait "$loadgen_pid" || loadgen_rc=$?
+cpu1=$(cpu) udp1=$(udp)
+[ "$loadgen_rc" = 0 ] || { tail -20 "$work/loadgen.log" >&2; echo "loadgen failed" >&2; exit 1; }
 [ -z "$profile_pid" ] || wait "$profile_pid" || true
 if [ -n "${CAPTURE_DIR:-}" ]; then
   cap=$CAPTURE_DIR/$label
@@ -227,3 +232,11 @@ jq -e '.acked_sends > 0 and ((.acked_throughput_msg_s // .throughput_msg_s) > 0)
   || { echo "::error::$label: no ingest row from the loadgen" >&2; tail -20 "$work/loadgen.log" >&2; exit 1; }
 jq -e --argjson want "$want_cluster" '.cluster == $want' "$out" >/dev/null \
   || { echo "::error::$label: asked for cluster=$want_cluster but the loadgen ran cluster=$(jq -c .cluster "$out")" >&2; exit 1; }
+
+want=${EXPECT_ORDERED:-}
+if [ -n "$want" ]; then
+  grep -E "experiment: ordered publish answers" <<<"$log" | grep -qE "on(=|\":)$want" \
+    || { echo "::error::$label: the broker does not report ordered answers $want" >&2; exit 1; }
+fi
+jq -c --argjson cpu "$((cpu1 - cpu0))" --argjson udp "$((udp1 - udp0))" --argjson hz "$(getconf CLK_TCK)" \
+  '. + {broker_cpu_us_per_msg: ($cpu / $hz * 1e6 / .acked_records), datagrams_per_msg: ($udp / .acked_records)}' "$out" > "$out.tmp" && mv "$out.tmp" "$out"

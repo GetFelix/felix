@@ -251,8 +251,10 @@ pub(super) async fn authenticate(
                 };
                 // Answered back only when granted.
                 let on_completion = match publish_window {
-                    Some(_) => felix_wire::FEATURE_PUBLISH_ANSWER_ON_COMPLETION,
-                    None => 0,
+                    Some(_) if !crate::serving::quic::handlers::publish::ordered_answers() => {
+                        felix_wire::FEATURE_PUBLISH_ANSWER_ON_COMPLETION
+                    }
+                    _ => 0,
                 };
                 (*features, *server_features_hi) = felix_wire::answer_features(
                     *features,

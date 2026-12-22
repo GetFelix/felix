@@ -27,6 +27,17 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::ack::Outgoing;
 
+/// EXPERIMENT ONLY, never merged: answer every publish in request order, as
+/// v0.6.2 did, so one binary can be compared with itself.
+pub(crate) fn ordered_answers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("FELIX_EXPERIMENT_ORDERED_ANSWERS").as_deref() == Ok("1");
+        tracing::warn!(on, "experiment: ordered publish answers");
+        on
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct AckOrder {
     enabled: AtomicBool,
@@ -69,7 +80,7 @@ impl AckOrder {
     ) {
         self.lock().push_back(Slot {
             request_id,
-            ordered: idempotent,
+            ordered: idempotent || ordered_answers(),
             answer: None,
             registered: Instant::now(),
             _window: window,
