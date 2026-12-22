@@ -405,3 +405,20 @@ async fn a_forward_does_not_reach_subscribers_of_a_later_registration() {
     let delivered = tokio::time::timeout(Duration::from_millis(200), subscription.recv()).await;
     assert!(delivered.is_err(), "delivered: {delivered:?}");
 }
+
+/// **A forward for the stream created again is not written in the deleted
+/// one's group**, which is still open here after the catalog and the routes
+/// have moved on.
+#[tokio::test]
+async fn a_forward_for_the_new_stream_is_not_written_in_the_old_group() {
+    let served = served_at(6, 5, 6).await;
+    let mut current = forwarded();
+    current.shard.incarnation = Some(6);
+    match served.handler.apply(current).await {
+        InternalMessage::ForwardPublishError(err) => {
+            assert_eq!(err.code, ErrorCode::StaleRoute, "{}", err.detail);
+            assert!(err.detail.contains("incarnation 5"), "{}", err.detail);
+        }
+        other => panic!("acknowledged through the old group: {other:?}"),
+    }
+}

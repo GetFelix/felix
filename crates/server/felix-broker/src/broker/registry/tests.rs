@@ -290,3 +290,43 @@ async fn a_streams_retention_bounds_its_log_and_updates_in_place() {
         .expect("events updated");
     assert!(fill_and_sweep(&broker, "events").await > 0);
 }
+
+/// **Registering a live stream again holds no lock on the shards while it
+/// waits for the streams.** Opening a shard takes the two in the other order,
+/// so each would wait for the other for ever.
+#[tokio::test]
+async fn a_repeated_registration_does_not_hold_the_shards_lock() {
+    let broker = std::sync::Arc::new(Broker::new(EphemeralCache::new().into()));
+    broker.register_tenant("t1").await.expect("tenant");
+    broker
+        .register_namespace("t1", "default")
+        .await
+        .expect("namespace");
+    let register = |broker: std::sync::Arc<Broker>| async move {
+        broker
+            .register_stream("t1", "default", "orders", StreamMetadata::default())
+            .await
+    };
+    register(std::sync::Arc::clone(&broker))
+        .await
+        .expect("stream");
+
+    // As a shard being opened does.
+    let streams = broker.streams.read().await;
+    let again = tokio::spawn(register(std::sync::Arc::clone(&broker)));
+    let bound = std::time::Duration::from_secs(5);
+    tokio::time::timeout(bound, async {
+        // A waiting writer keeps new readers out.
+        while broker.streams.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the registration waits for the streams");
+    let shards = tokio::time::timeout(bound, broker.topics.write()).await;
+    assert!(shards.is_ok(), "the registration holds the shards");
+
+    drop(shards);
+    drop(streams);
+    again.await.expect("task").expect("registered again");
+}

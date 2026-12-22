@@ -217,7 +217,10 @@ impl Broker {
             // subset of them and opening all of them would create a log per
             // shard on every broker in the cluster.
             let topic = TopicKey::new(&key.tenant_id, &key.namespace, &key.stream, 0);
-            if let Some(state) = self.topics.read().await.get(&topic).cloned() {
+            // Its own statement: in the `if let` the guard would live through
+            // the body, which waits for `streams`, against the lock order.
+            let live = self.topics.read().await.get(&topic).cloned();
+            if let Some(state) = live {
                 let mut streams = self.streams.write().await;
                 if let Some(existing) = streams.get(&key)
                     && existing.durable != metadata.durable
