@@ -122,16 +122,23 @@ func (w *Watch) Retained() (Offset, *Failure) {
 
 // Positions is where a prefix watch resumes on each shard.
 func (w *Watch) Positions() (map[uint32]uint64, *Failure) {
-	ptr := w.enter()
+	return readOffsets(w.Handle, func(ptr unsafe.Pointer, shards *C.uint32_t, offsets *C.uint64_t, room C.size_t, count *C.size_t, err *C.felixgo_error) C.FelixStatus {
+		return C.felixgo_read_watch_positions((*C.FelixCacheWatch)(ptr), shards, offsets, room, count, err)
+	})
+}
+
+// readOffsets collects one offset per shard, however many shards there are.
+func readOffsets(h *Handle, read func(ptr unsafe.Pointer, shards *C.uint32_t, offsets *C.uint64_t, room C.size_t, count *C.size_t, err *C.felixgo_error) C.FelixStatus) (map[uint32]uint64, *Failure) {
+	ptr := h.enter()
 	if ptr == nil {
 		return nil, &Failure{Status: StatusCancelled, HandleClosed: true}
 	}
-	defer w.leave()
+	defer h.leave()
 	for room := 16; ; {
 		shards, offsets := make([]C.uint32_t, room), make([]C.uint64_t, room)
 		var count C.size_t
 		var err C.felixgo_error
-		if C.felixgo_read_watch_positions((*C.FelixCacheWatch)(ptr), &shards[0], &offsets[0], C.size_t(room), &count, &err) != C.FELIX_STATUS_OK {
+		if read(ptr, &shards[0], &offsets[0], C.size_t(room), &count, &err) != C.FELIX_STATUS_OK {
 			return nil, ownedFailure(&err)
 		}
 		if room < int(count) {

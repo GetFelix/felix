@@ -12,7 +12,7 @@ import (
 type ShardedSubscription struct{ *Handle }
 
 // SubscribeAll opens a subscription to every shard. Each entry of shards
-// resumes after the offset beside it, and the other shards begin at start.
+// begins at the offset beside it, and the other shards at start.
 func (c *Client) SubscribeAll(ctx context.Context, name *StreamName, shards []uint32, offsets []uint64, start int32) (*ShardedSubscription, *Failure) {
 	h, failure := invoke[*Handle](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream := name.pointers()
@@ -52,6 +52,14 @@ func (s *ShardedSubscription) Shards() (uint32, *Failure) {
 	return uint32(out), nil
 }
 
+// Positions is the first offset of each shard not handed out yet. A shard
+// without offsets is absent.
+func (s *ShardedSubscription) Positions() (map[uint32]uint64, *Failure) {
+	return readOffsets(s.Handle, func(ptr unsafe.Pointer, shards *C.uint32_t, offsets *C.uint64_t, room C.size_t, count *C.size_t, err *C.felixgo_error) C.FelixStatus {
+		return C.felixgo_read_positions((*C.FelixShardedSubscription)(ptr), shards, offsets, room, count, err)
+	})
+}
+
 // The kinds of [ShardItem].
 const (
 	ShardRecord        = C.FELIX_SHARD_RECORD
@@ -60,12 +68,20 @@ const (
 )
 
 // ShardItem is what a read of every shard delivered. Event is set for
-// ShardRecord, and Message says why for ShardLost.
+// ShardRecord, and Loss for ShardLost.
 type ShardItem struct {
-	Kind    int32
-	Shard   uint32
-	Message string
-	Event   *Event
+	Kind  int32
+	Shard uint32
+	Event *Event
+	Loss  *ShardLoss
+}
+
+// ShardLoss is why a shard was lost, and what that skips.
+type ShardLoss struct {
+	Failure
+	Missed     bool // Records are missed for good.
+	HasRange   bool // First and End say which.
+	First, End uint64
 }
 
 type shardItem struct {
@@ -86,13 +102,20 @@ func (s *ShardedSubscription) Next(ctx context.Context) (ShardItem, *Failure) {
 }
 
 //export felixgoOnShardItem
-func felixgoOnShardItem(call C.uintptr_t, err *C.felixgo_error, kind C.FelixShardItemKind, shard C.uint32_t, event *C.FelixEvent) {
+func felixgoOnShardItem(call C.uintptr_t, err *C.felixgo_error, kind C.FelixShardItemKind, shard C.uint32_t, event *C.FelixEvent, loss *C.FelixShardLoss) {
 	item := shardItem{ShardItem{Kind: int32(kind), Shard: uint32(shard)}, event}
 	if event != nil {
 		live.events.Add(1)
 	}
-	if err.message != nil {
-		item.Message = C.GoString(err.message)
+	if loss != nil {
+		item.Loss = &ShardLoss{
+			Failure:  *borrowedFailure(err),
+			Missed:   bool(loss.missed),
+			HasRange: bool(loss.has_range),
+			First:    uint64(loss.first),
+			End:      uint64(loss.end),
+		}
+		err = &C.felixgo_error{}
 	}
 	complete(call, err, item)
 }

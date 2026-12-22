@@ -57,6 +57,8 @@ bool fake_cancelled(const fake_job *job);
 bool fake_outcome(const fake_job *job, bool write, FelixStatus *status, const char **message);
 void fake_clear(void);
 void fake_set_lag(uint64_t resume_from);
+void fake_set_loss(const FelixShardLoss *loss);
+void fake_set_broker(const FelixBrokerError *broker);
 void fake_set_cursor(const FelixCursorError *cursor);
 
 FelixStatus fake_ok(void);

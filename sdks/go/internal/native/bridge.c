@@ -71,8 +71,12 @@ static void on_subscribe_all(void *call, FelixStatus status, const char *message
 
 static void on_shard_item(void *call, FelixStatus status, const char *message,
                           FelixShardItemKind kind, uint32_t shard, FelixEvent *event) {
-    felixgo_error error = felixgo_finished(status, message);
-    felixgoOnShardItem((uintptr_t)call, &error, kind, shard, event);
+    /* A lost shard is an item, so its details come with an OK status. */
+    FelixShardLoss loss = {.status = FELIX_STATUS_SHARD_UNAVAILABLE};
+    bool lost = kind == FELIX_SHARD_LOST;
+    if (lost) felix_last_shard_loss(&loss);
+    felixgo_error error = felixgo_finished(lost ? loss.status : status, message);
+    felixgoOnShardItem((uintptr_t)call, &error, kind, shard, event, lost ? &loss : NULL);
 }
 
 FelixStatus felixgo_connect(const char *addrs, const char *tenant_id, const char *token,
@@ -146,7 +150,7 @@ FelixStatus felixgo_subscribe_all(const FelixClient *client, const char *tenant_
                                   const uint64_t *offsets, size_t count, FelixStartKind start,
                                   const FelixCancelToken *cancel, uintptr_t call,
                                   felixgo_error *error) {
-    return felixgo_started(felix_client_resubscribe_sharded(client, tenant_id, ns, stream, shards, offsets,
+    return felixgo_started(felix_client_subscribe_sharded_from(client, tenant_id, ns, stream, shards, offsets,
                                                     count, start, 0, cancel, on_subscribe_all,
                                                     (void *)call),
                    error);
@@ -200,4 +204,11 @@ FelixStatus felixgo_read_subscription(const FelixSubscription *subscription,
 FelixStatus felixgo_read_shards(const FelixShardedSubscription *subscription, uint32_t *out,
                                 felixgo_error *error) {
     return felixgo_started(felix_sharded_shards(subscription, out), error);
+}
+
+FelixStatus felixgo_read_positions(const FelixShardedSubscription *subscription, uint32_t *shards,
+                                   uint64_t *offsets, size_t cap, size_t *count,
+                                   felixgo_error *error) {
+    return felixgo_started(
+        felix_sharded_resume_offsets(subscription, shards, offsets, cap, count), error);
 }

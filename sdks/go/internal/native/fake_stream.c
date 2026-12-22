@@ -13,6 +13,10 @@
      ended     the same, closed by the broker
      cut       loses its connection after the first event, and recovers
      lag       a subscription falls behind after its first event
+   A subscription to every shard of these loses the shard after its first event:
+     trimmed   the next two records were removed
+     no-access the broker refuses the token
+     lag       carries on after the last event
    Names that start with "mem" are in memory: their events have no offsets, and
    "mem-cut" and "mem-drop" end for good after the first event.
    Every other stream stores what is published and delivers it. A publish with
@@ -504,7 +508,7 @@ static bool subscribe_all_step(fake_job *job) {
     j->callback(job->user_data, status, message, j->sub);
     return true;
 }
-FelixStatus felix_client_resubscribe_sharded(const FelixClient *client, const char *tenant_id,
+FelixStatus felix_client_subscribe_sharded_from(const FelixClient *client, const char *tenant_id,
                                              const char *ns, const char *stream,
                                              const uint32_t *shards, const uint64_t *offsets,
                                              size_t count, FelixStartKind start, uint64_t start_offset,
@@ -516,7 +520,7 @@ FelixStatus felix_client_resubscribe_sharded(const FelixClient *client, const ch
     snprintf(s->stream, sizeof s->stream, "%s", stream);
     for (uint32_t i = 0; i < fake_shards(stream); i++) s->next[i] = start_of(stream, i, start, start_offset);
     for (size_t i = 0; i < count; i++)
-        if (shards[i] < MAX_SHARDS) s->next[shards[i]] = offsets[i] + 1;
+        if (shards[i] < MAX_SHARDS) s->next[shards[i]] = offsets[i];
     subscribe_all_job *j = fake_job_new(sizeof *j, subscribe_all_step, client, cancel, stream, user_data);
     j->sub = s, j->callback = callback;
     FelixStatus status = fake_start(j);
@@ -533,7 +537,47 @@ FelixStatus felix_sharded_shards(const FelixShardedSubscription *s, uint32_t *ou
     return fake_ok();
 }
 
+FelixStatus felix_sharded_resume_offsets(const FelixShardedSubscription *s, uint32_t *shards,
+                                         uint64_t *offsets, size_t cap, size_t *count) {
+    fake_enter(s);
+    *count = in_memory(s->stream) ? 0 : fake_shards(s->stream);
+    for (uint32_t i = 0; i < *count && i < cap; i++) shards[i] = i, offsets[i] = s->next[i];
+    fake_leave(s);
+    return fake_ok();
+}
+
 typedef struct { fake_job job; FelixShardItemCallback callback; } next_of_all_job;
+
+/* Loses shard 0, for a stream that does. */
+static const char *lose_shard(FelixShardedSubscription *s) {
+    FelixShardLoss loss = {.status = FELIX_STATUS_CONNECTION};
+    const char *message = "connection lost";
+    if (is(s->stream, "trimmed")) {
+        loss = (FelixShardLoss){.status = FELIX_STATUS_CURSOR, .missed = true, .has_range = true,
+                                .first = s->next[0], .end = s->next[0] + 2};
+        s->next[0] = loss.end;
+        message = "records were removed";
+        fake_set_cursor(&(FelixCursorError){.reason = FELIX_CURSOR_TOO_OLD,
+                                            .requested = loss.first, .available = loss.end});
+    } else if (is(s->stream, "no-access")) {
+        loss.status = FELIX_STATUS_AUTH;
+        message = "refused";
+        fake_set_broker(&(FelixBrokerError){.code = "forbidden", .retry = FELIX_RETRY_FATAL});
+    } else if (is(s->stream, "lag")) {
+        loss.status = FELIX_STATUS_LAGGED;
+        message = "fell behind";
+        fake_set_lag(s->next[0]);
+    } else if (in_memory(s->stream)) {
+        loss.missed = true;
+        if (is(s->stream, "mem-drop")) loss.status = FELIX_STATUS_DROPPED;
+        /* The broker says to try again, which does not bring the records back. */
+        else fake_set_broker(&(FelixBrokerError){.code = "draining", .retry = FELIX_RETRY_NOW});
+    } else if (!is(s->stream, "cut")) {
+        return NULL;
+    }
+    fake_set_loss(&loss);
+    return message;
+}
 
 static bool next_of_all_step(fake_job *job) {
     static const FelixShardItemKind trouble[] = {FELIX_SHARD_LOST, FELIX_SHARD_MOVED,
@@ -542,12 +586,15 @@ static bool next_of_all_step(fake_job *job) {
     FelixStatus status = FELIX_STATUS_OK;
     FelixShardItemKind kind = FELIX_SHARD_NONE;
     FelixEvent *event = NULL;
+    const char *message = NULL;
     uint32_t shards = fake_shards(s->stream), shard = 0;
     if (fake_cancelled(job)) {
         status = FELIX_STATUS_CANCELLED;
     } else if (is(s->stream, "ended") || (is(s->stream, "wide-deleted") && s->deleted == shards)) {
         status = FELIX_STATUS_CLOSED;
-    } else if (is(s->stream, "cut") && s->turn > 0 && s->trouble < 3) {
+    } else if (s->turn > 0 && s->trouble == 0 && (message = lose_shard(s))) {
+        kind = trouble[s->trouble++];
+    } else if (s->trouble > 0 && s->trouble < 3) {
         kind = trouble[s->trouble++];
     } else {
         for (uint32_t i = 0; i < shards && !event; i++) {
@@ -566,7 +613,7 @@ static bool next_of_all_step(fake_job *job) {
     }
     atomic_store(&s->reading, false);
     ((next_of_all_job *)job)->callback(job->user_data, status,
-                                       kind == FELIX_SHARD_LOST ? "connection lost" : NULL, kind,
+                                       message, kind,
                                        shard, event);
     return true;
 }

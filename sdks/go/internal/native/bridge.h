@@ -89,8 +89,8 @@ FelixStatus felixgo_subscribe(const FelixClient *client, const char *tenant_id, 
 FelixStatus felixgo_next(const FelixSubscription *subscription, const FelixCancelToken *cancel,
                          uintptr_t call, felixgo_error *error);
 
-/* Subscribes to every shard. Each of the `count` shards listed resumes after its
-   offset, and the rest begin at `start`. */
+/* Subscribes to every shard. Each of the `count` shards listed begins at its
+   offset, and the rest at `start`. */
 FelixStatus felixgo_subscribe_all(const FelixClient *client, const char *tenant_id,
                                   const char *ns, const char *stream, const uint32_t *shards,
                                   const uint64_t *offsets, size_t count, FelixStartKind start,
@@ -231,6 +231,10 @@ FelixStatus felixgo_read_watch_positions(const FelixCacheWatch *watch, uint32_t 
 
 FelixStatus felixgo_read_shards(const FelixShardedSubscription *subscription, uint32_t *out,
                                 felixgo_error *error);
+
+FelixStatus felixgo_read_positions(const FelixShardedSubscription *subscription, uint32_t *shards,
+                                   uint64_t *offsets, size_t cap, size_t *count,
+                                   felixgo_error *error);
 
 FelixStatus felixgo_read_event(const FelixEvent *event, felixgo_event *out,
                                felixgo_error *error);

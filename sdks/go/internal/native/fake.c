@@ -74,10 +74,11 @@ void fake_unlock(void) { pthread_mutex_unlock(&state_mu); }
 
 /* Errors, kept per thread as the library does. */
 static _Thread_local char last_message[256];
-static _Thread_local bool has_message, has_cursor, has_broker, has_lag;
+static _Thread_local bool has_message, has_cursor, has_broker, has_lag, has_loss;
 static _Thread_local FelixCursorError last_cursor;
 static _Thread_local FelixBrokerError last_broker;
 static _Thread_local uint64_t last_lag;
+static _Thread_local FelixShardLoss last_loss;
 
 FelixStatus fake_ok(void) {
     has_message = false;
@@ -90,8 +91,10 @@ FelixStatus fake_refuse(const char *message) {
     has_message = true;
     return FELIX_STATUS_INVALID_ARGUMENT;
 }
-void fake_clear(void) { has_cursor = has_broker = has_lag = false; }
+void fake_clear(void) { has_cursor = has_broker = has_lag = has_loss = false; }
 void fake_set_lag(uint64_t resume_from) { last_lag = resume_from, has_lag = true; }
+void fake_set_loss(const FelixShardLoss *loss) { last_loss = *loss, has_loss = true; }
+void fake_set_broker(const FelixBrokerError *broker) { last_broker = *broker, has_broker = true; }
 void fake_set_cursor(const FelixCursorError *cursor) { last_cursor = *cursor, has_cursor = true; }
 
 const char *felix_last_error_message(void) { return has_message ? last_message : NULL; }
@@ -106,6 +109,11 @@ bool felix_last_broker_error(FelixBrokerError *out) {
 bool felix_last_lag_error(uint64_t *out) {
     if (has_lag) *out = last_lag;
     return has_lag;
+}
+
+bool felix_last_shard_loss(FelixShardLoss *out) {
+    if (has_loss) *out = last_loss;
+    return has_loss;
 }
 
 struct FelixCancelToken { fake_object o; };

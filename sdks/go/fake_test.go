@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"math/rand/v2"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -593,13 +595,78 @@ func TestALostConnectionIsReadAcross(t *testing.T) {
 	}
 }
 
+// Why a shard was lost decides what the reader does, and records that are gone
+// must not look like a failure that calling Next again repairs.
+func TestALostShardSaysWhatItMissed(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	for name, tc := range map[string]struct {
+		code   Code
+		class  Retry
+		missed *MissedRange
+		rest   string
+	}{
+		"cut":       {ErrConnection, RetryNow, nil, "bcd"},
+		"lag":       {ErrLagged, RetryNow, nil, "bcd"},
+		"no-access": {ErrAuth, RetryFatal, nil, "bcd"},
+		"trimmed":   {ErrDropped, RetryFatal, &MissedRange{}, "d"},
+		"mem-cut":   {ErrDropped, RetryFatal, nil, "bcd"},
+		"mem-drop":  {ErrDropped, RetryFatal, nil, "bcd"},
+	} {
+		stream := c.Stream("t", "n", name)
+		sub := subscribe(t, stream)
+		publish(t, stream, "a", "b", "c", "d")
+		if _, err := sub.Next(t.Context()); err != nil {
+			t.Fatal(name, err)
+		}
+		before := sub.Positions()
+		_, err := sub.Next(t.Context())
+		var e *Error
+		if !errors.As(err, &e) || e.Code != tc.code || classOf(err) != tc.class {
+			t.Fatalf("%s: got %v, %v", name, err, classOf(err))
+		}
+		if tc.missed != nil {
+			tc.missed.First, tc.missed.End = before[0], before[0]+2
+		}
+		if (e.Missed == nil) != (tc.missed == nil) || e.Missed != nil && *e.Missed != *tc.missed {
+			t.Errorf("%s: missed %v, want %v", name, e.Missed, tc.missed)
+		}
+		if after := sub.Positions(); tc.missed != nil && after[0] != tc.missed.End {
+			t.Errorf("%s: resumes at %v after %v", name, after, *tc.missed)
+		}
+		if name == "no-access" && (e.Broker == nil || e.Broker.Code != "forbidden") {
+			t.Errorf("%s: broker %v", name, e.Broker)
+		}
+		if name == "trimmed" && (e.Cursor == nil || e.Cursor.Available != tc.missed.End) {
+			t.Errorf("%s: cursor %v", name, e.Cursor)
+		}
+		// The subscription goes on whatever the error was.
+		var rest string
+		for len(rest) < len(tc.rest) {
+			ev, err := sub.Next(t.Context())
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			rest += string(ev.Payload)
+		}
+		if rest != tc.rest {
+			t.Errorf("%s: went on with %q", name, rest)
+		}
+		if _, known := sub.Positions()[0]; known == strings.HasPrefix(name, "mem") {
+			t.Errorf("%s: positions %v", name, sub.Positions())
+		}
+		sub.Close()
+	}
+}
+
 func TestSubscribeReadsEveryShard(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
 	defer c.Close()
-	wide := c.Stream("t", "n", "wide")
+	wide := c.Stream("t", "n", fresh("wide"))
 	sub := subscribe(t, wide)
-	if sub.Shards() != 3 || len(sub.Positions()) != 0 {
+	if sub.Shards() != 3 || !maps.Equal(sub.Positions(), Positions{0: 0, 1: 0, 2: 0}) {
 		t.Fatal(sub.Shards(), sub.Positions())
 	}
 	send := func(payload string, shards ...uint32) {
@@ -622,6 +689,7 @@ func TestSubscribeReadsEveryShard(t *testing.T) {
 		}
 		return got
 	}
+	defer sub.Close()
 	send("a", 0, 1)
 	send("b", 1)
 	if got := collect(sub, 3); got[0] != "a" || got[1] != "ab" {
@@ -631,16 +699,18 @@ func TestSubscribeReadsEveryShard(t *testing.T) {
 
 	// Each shard resumes on its own, and Positions outlives the subscription.
 	positions := sub.Positions()
-	if len(positions) != 2 {
+	if positions[2] != 0 || len(positions) != 3 {
 		t.Fatal(positions)
 	}
 	send("c", 0, 1, 2)
-	sub = subscribe(t, wide, ResumeAfter(positions), StartEarliest())
+	// Shard 2 delivered nothing, and its record was published while nobody was
+	// subscribed. StartLatest must not skip it.
+	sub = subscribe(t, wide, ResumeAfter(positions), StartLatest())
 	defer sub.Close()
 	if got := collect(sub, 3); got[0] != "c" || got[1] != "c" || got[2] != "c" {
 		t.Fatal(got)
 	}
-	if after := sub.Positions(); after[0] != positions[0]+1 || after[1] != positions[1]+1 || len(after) != 3 {
+	if after := sub.Positions(); after[0] != positions[0]+1 || after[1] != positions[1]+1 || after[2] != 1 {
 		t.Fatal(positions, after)
 	}
 }

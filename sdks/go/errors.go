@@ -54,8 +54,9 @@ const (
 	// Open another after the last event, or from [Error.ResumeFrom] if there
 	// was none.
 	ErrLagged Code = 29
-	// ErrDropped: the reader fell behind on an in-memory stream, and the
-	// dropped records cannot be read again. The subscription is over.
+	// ErrDropped: records were missed and this reader will not get them.
+	// [Error.Missed] says which when that is known. A [Subscription] goes on
+	// with the records after them. A [ShardSubscription] is over.
 	ErrDropped Code = 30
 )
 
@@ -74,7 +75,7 @@ var codeText = map[Code]string{
 	ErrOutcomeUnknown:    "outcome unknown",
 	ErrUnsupported:       "not supported by the broker",
 	ErrLagged:            "fell behind",
-	ErrDropped:           "fell behind, and records were lost",
+	ErrDropped:           "records were missed",
 }
 
 // Error describes the class.
@@ -132,7 +133,11 @@ type Error struct {
 	// Message is the library's or the broker's explanation. May be empty.
 	Message string
 	// Cursor is set for [ErrCursor] when the library knows where to resume.
+	// It is also set for an [ErrDropped] that a refused offset caused.
 	Cursor *Cursor
+	// Missed is set for [ErrDropped] when the offsets are known. They are not
+	// on an in-memory stream.
+	Missed *MissedRange
 	// EndReason is set for [ErrSubscriptionEnded].
 	EndReason EndReason
 	// Broker is what the broker said, or nil when the failure did not come
@@ -144,6 +149,14 @@ type Error struct {
 
 	resumeFrom native.Offset
 	over       bool // The subscription or watch that returned this is finished.
+}
+
+// MissedRange is the offsets of one shard that a reader did not get.
+type MissedRange struct {
+	// First is the first missed offset.
+	First uint64
+	// End is the offset after the last missed one, where the reader goes on.
+	End uint64
 }
 
 // BrokerError is a broker's account of a refusal.
@@ -191,11 +204,13 @@ func (e *Error) Retry() (class Retry, pause time.Duration) {
 		return RetryFatal, 0
 	case e.over:
 		return RetrySubscribe, 0
+	case e.Code == ErrDropped:
+		return RetryFatal, 0 // Reading on works, but does not bring them back.
 	case e.Broker != nil:
 		return e.Broker.retry, e.Broker.pause
 	}
 	switch e.Code {
-	case ErrConnection, ErrShardUnavailable:
+	case ErrConnection, ErrShardUnavailable, ErrLagged:
 		return RetryNow, 0
 	case ErrOverloaded:
 		return RetryAfterPause, 0
