@@ -1,4 +1,5 @@
 use felix_storage::log::Index;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use felix_broker::{ConsistencyLevel, StreamMetadata};
@@ -2878,6 +2879,11 @@ pub(crate) fn addr_of(name: &str) -> Option<SocketAddr> {
     Some(SocketAddr::from(([10, 0, 0, at as u8 + 1], 7001)))
 }
 
+/// [`addr_of`], for a broker the cluster reports live.
+pub(crate) fn node_of(name: &str) -> Option<NodeAt> {
+    addr_of(name).map(|addr| NodeAt { addr, live: true })
+}
+
 /// **A follower sends a request to the leader its group elected, and a
 /// broker with no member sends it to the placement's leader.** Neither
 /// reads the hybrid's routes, which never saw the shard.
@@ -2894,7 +2900,7 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         incarnation: INCARNATION,
     };
     until("the follower knows its leader", || {
-        EngineShards::dispatch(&*follower.shards, &orders, &addr_of) == Some(to_leader.clone())
+        EngineShards::dispatch(&*follower.shards, &orders, &node_of) == Some(to_leader.clone())
     })
     .await;
     assert_eq!(
@@ -2928,7 +2934,7 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         None
     );
     assert_eq!(
-        EngineShards::dispatch(&*outside.shards, &orders, &addr_of),
+        EngineShards::dispatch(&*outside.shards, &orders, &node_of),
         Some(Dispatch::Forward {
             node_id: "broker-a".to_string(),
             advertise_addr: addr_of("broker-a").expect("addr"),
@@ -3006,7 +3012,7 @@ async fn a_restarted_follower_forwards_before_it_hears_its_leader() {
         incarnation: INCARNATION,
     };
     until("the restarted follower forwards to its leader", || {
-        EngineShards::dispatch(&*restarted.shards, &orders, &addr_of) == Some(to_leader.clone())
+        EngineShards::dispatch(&*restarted.shards, &orders, &node_of) == Some(to_leader.clone())
     })
     .await;
     assert!(!EngineShards::serves_reads(&*restarted.shards, &orders));
@@ -3712,6 +3718,7 @@ mod restore;
 mod retarget;
 mod retention;
 mod routes_hold;
+mod same_name;
 mod seat_move;
 mod short_placement;
 mod stopped_copy;
@@ -3814,7 +3821,7 @@ async fn a_leaderless_member_placement_moved_off_routes_by_placement() {
         "still open"
     );
     assert!(EngineShards::placed_elsewhere(&*removed.shards, &orders));
-    match EngineShards::dispatch(&*removed.shards, &orders, &addr_of) {
+    match EngineShards::dispatch(&*removed.shards, &orders, &node_of) {
         Some(Dispatch::Forward { node_id, .. }) => assert_eq!(node_id, members[other].name),
         dispatched => panic!("not routed by placement: {dispatched:?}"),
     }

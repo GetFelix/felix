@@ -13,7 +13,6 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +27,7 @@ use felix_replication::engine::{TermHook, TermStart};
 use felix_replication::raft::{
     GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
 };
+use felix_router::NodeAt;
 use felix_storage::log::{FsyncMode, LogConfig};
 use felix_storage::raft_copy::{CopyRoot, EpochBase, holds_log_without_copy};
 use felix_storage::raft_log::FrameStore;
@@ -1334,6 +1334,36 @@ impl RaftShards {
         }
     }
 
+    /// Close the open members of every shard of `kind` named `name`, at
+    /// incarnation `through` or an earlier one. A stream and a cache may share
+    /// a name, so the kind is part of the match.
+    async fn close_members_through(
+        &self,
+        kind: ShardKind,
+        tenant_id: &str,
+        namespace: &str,
+        name: &str,
+        through: u64,
+    ) {
+        let mut open = self.open.lock().await;
+        let closing: Vec<ShardKey> = open
+            .iter()
+            .filter(|(key, member)| {
+                key.kind == kind
+                    && key.tenant_id == tenant_id
+                    && key.namespace == namespace
+                    && key.stream == name
+                    && member.incarnation <= through
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in closing {
+            if let Some(member) = open.remove(&key) {
+                self.close_member(&key, member).await;
+            }
+        }
+    }
+
     /// [`Self::close_member`], and for a stream shard its stream too, which
     /// ends its readers; a later open starts from the log again.
     async fn close_with_stream(&self, key: &ShardKey, member: Member) {
@@ -1404,18 +1434,19 @@ impl RaftShards {
     fn dispatch_without_member(
         &self,
         key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+        nodes: &dyn Fn(&str) -> Option<NodeAt>,
     ) -> Option<Dispatch> {
         let placed = self.placed.lock().get(key).cloned()?;
         // Placed here and a voter: the member is still opening, or its open
         // failed and the next feed pass tries again.
-        let Some(to) = placed.route(&self.local) else {
+        let live = |broker: &str| nodes(broker).is_some_and(|node| node.live);
+        let Some(to) = placed.route(&self.local, &live) else {
             return Some(Dispatch::Unavailable(Reason::NotReady));
         };
         Some(match nodes(to) {
-            Some(advertise_addr) => Dispatch::Forward {
+            Some(node) => Dispatch::Forward {
                 node_id: to.to_string(),
-                advertise_addr,
+                advertise_addr: node.addr,
                 generation: 0,
                 incarnation: placed.incarnation,
             },
@@ -1584,10 +1615,7 @@ fn admitted(assignment: &ShardAssignment) -> (BTreeSet<String>, BTreeSet<String>
         current.extend(pending.replicas.iter().cloned());
     }
     let mut blank = current.clone();
-    if let Some(voters) = &assignment.raft_voters
-        && voters.incarnation == assignment.incarnation
-        && voters.epoch == assignment.group_epoch()
-    {
+    if let Some(voters) = assignment.reported_voters() {
         blank.extend(voters.members.keys().cloned());
     }
     (blank, current)
@@ -1627,12 +1655,7 @@ pub(crate) struct Placed {
 impl Placed {
     fn of(assignment: &ShardAssignment) -> Self {
         let voters = assignment
-            .raft_voters
-            .as_ref()
-            .filter(|voters| {
-                voters.incarnation == assignment.incarnation
-                    && voters.epoch == assignment.group_epoch()
-            })
+            .reported_voters()
             .map(|voters| voters.members.keys().cloned().collect())
             .unwrap_or_default();
         Self {
@@ -1648,11 +1671,19 @@ impl Placed {
     /// set placement names the destination before the group has added it,
     /// and the destination answers not ready until it hears the leader
     /// (#3011), so the request goes to a reported voter, which knows the
-    /// leader. A voter placed here whose member is not open yet answers not
-    /// ready, as it is the one that will serve.
-    pub(crate) fn route(&self, local: &str) -> Option<&str> {
+    /// leader: a `live` one if there is one, as naming a voter that is down
+    /// refuses a request the others would answer. A voter placed here whose
+    /// member is not open yet answers not ready, as it is the one that will
+    /// serve.
+    pub(crate) fn route(&self, local: &str, live: &dyn Fn(&str) -> bool) -> Option<&str> {
         let leader = Some(self.leader.as_str()).filter(|leader| !leader.is_empty());
-        let others = || self.voters.iter().map(String::as_str).find(|v| *v != local);
+        let voters = || {
+            self.voters
+                .iter()
+                .map(String::as_str)
+                .filter(|v| *v != local)
+        };
+        let others = || voters().find(|v| live(v)).or_else(|| voters().next());
         match leader {
             _ if self.voters.is_empty() => leader.filter(|leader| *leader != local),
             Some(leader) if leader != local && self.voters.contains(leader) => Some(leader),
@@ -2245,11 +2276,7 @@ impl EngineShards for RaftShards {
         })
     }
 
-    fn dispatch(
-        &self,
-        key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
-    ) -> Option<Dispatch> {
+    fn dispatch(&self, key: &ShardKey, nodes: &dyn Fn(&str) -> Option<NodeAt>) -> Option<Dispatch> {
         if let Some(dispatch) = self.memory.dispatch(key) {
             return Some(dispatch);
         }
@@ -2262,9 +2289,9 @@ impl EngineShards for RaftShards {
                 term,
                 incarnation,
             } => match nodes(&broker) {
-                Some(advertise_addr) => Dispatch::Forward {
+                Some(node) => Dispatch::Forward {
                     node_id: broker,
-                    advertise_addr,
+                    advertise_addr: node.addr,
                     generation: term,
                     incarnation,
                 },
@@ -2471,24 +2498,8 @@ impl felix_broker::EngineLogs for RaftShards {
         through: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            {
-                let mut open = self.open.lock().await;
-                let closing: Vec<ShardKey> = open
-                    .iter()
-                    .filter(|(key, member)| {
-                        key.tenant_id == tenant_id
-                            && key.namespace == namespace
-                            && key.stream == stream
-                            && member.incarnation <= through
-                    })
-                    .map(|(key, _)| key.clone())
-                    .collect();
-                for key in closing {
-                    if let Some(member) = open.remove(&key) {
-                        self.close_member(&key, member).await;
-                    }
-                }
-            }
+            self.close_members_through(ShardKind::Stream, tenant_id, namespace, stream, through)
+                .await;
             // A cluster member's memory groups follow the control plane's
             // assignments; a standalone broker's have only this to go by.
             if self.alone.load(Ordering::Acquire) {
@@ -2507,9 +2518,11 @@ impl felix_broker::EngineLogs for RaftShards {
         through: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            // As for a stream: a standalone broker's logless caches are
-            // memory groups, closed here before a later incarnation's
-            // writes could reach the old group.
+            // As for a stream: closed here, not on the feed's next pass, before
+            // a later incarnation's writes could reach the old group.
+            self.close_members_through(ShardKind::Cache, tenant_id, namespace, cache, through)
+                .await;
+            // A standalone broker's logless caches are memory groups.
             if self.alone.load(Ordering::Acquire) {
                 self.memory
                     .close_through(tenant_id, namespace, cache, ShardKind::Cache, through)

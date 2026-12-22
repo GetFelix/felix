@@ -1519,7 +1519,7 @@ mod on_raft {
         let follower = &members[(leader + 1) % members.len()];
         fixture::until("the follower knows who leads", || {
             matches!(
-                EngineShards::dispatch(&*follower.shards, &orders, &fixture::addr_of),
+                EngineShards::dispatch(&*follower.shards, &orders, &fixture::node_of),
                 Some(Dispatch::Forward { .. })
             )
         })
@@ -1591,7 +1591,7 @@ mod on_raft {
         let follower = &members[(leader + 1) % members.len()];
         fixture::until("the follower knows who leads", || {
             matches!(
-                EngineShards::dispatch(&*follower.shards, &orders, &fixture::addr_of),
+                EngineShards::dispatch(&*follower.shards, &orders, &fixture::node_of),
                 Some(Dispatch::Forward { .. })
             )
         })
@@ -1658,7 +1658,7 @@ mod on_raft {
         let follower = &members[(leader + 1) % members.len()];
         fixture::until("the follower knows who leads", || {
             matches!(
-                EngineShards::dispatch(&*follower.shards, &orders, &fixture::addr_of),
+                EngineShards::dispatch(&*follower.shards, &orders, &fixture::node_of),
                 Some(Dispatch::Forward { .. })
             )
         })

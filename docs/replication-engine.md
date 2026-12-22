@@ -117,7 +117,7 @@ up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:815` `check_acknowledgeable`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:819` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:512` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:324` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:302` `check_acknowledgeable`
@@ -167,7 +167,7 @@ core's readers take it through `StreamEngine::committed_bound`
 `CommittedReads` hands to the broker's `ReadBounds` trait
 (`crates/server/felix-broker/src/stream/committed.rs:66` `ReadBounds`). A
 reader of a Raft shard's state confirms the broker still leads with one
-read-index round (`RaftShard::confirm_read`, `raft/engine.rs:320`
+read-index round (`RaftShard::confirm_read`, `raft/engine.rs:322`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease and has no caller left: an in-memory shard's group reads go through its
 memory group. Callers: `serving/kafka.rs:340` `read_bound`,

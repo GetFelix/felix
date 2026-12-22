@@ -2485,7 +2485,7 @@ Broker side:
 | `felix_broker_shard_changes_stale_total` | changes dropped for a stale generation or incarnation; small numbers are routine, and are what makes duplicate delivery harmless |
 | `felix_broker_shard_watch_resyncs_total{reason}` | forced resnapshots: `gap_in_history` or `sequence_reset` |
 | `felix_broker_shard_watch_failures_total` | polls that failed outright |
-| `felix_broker_shard_watch_withheld_rereads_total` | snapshots taken to read again a Raft target withheld from a shard with none held |
+| `felix_broker_shard_watch_withheld_rereads_total` | snapshots taken to read again a Raft target withheld from a shard with none held, or the voters of a move to a leader outside the set |
 
 Broker:
 

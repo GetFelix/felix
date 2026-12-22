@@ -36,7 +36,7 @@ The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
 `offset_mismatch` with the offset after the blank
 (`crates/server/felix-broker/src/broker/publish/proposed.rs:794` `missed`,
-`:906` `mismatch`). A conditional answer always waits for the commit, at
+`:874` `mismatch`). A conditional answer always waits for the commit, at
 every ack level
 (`crates/server/felix-broker/src/broker/publish/proposed.rs:260` `answer_early`).
 

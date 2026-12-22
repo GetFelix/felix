@@ -59,10 +59,9 @@ impl AdmissionPermit {
 /// mirrors the client's publish-side `PublishAdmission` (see `felix-client`), applying the same
 /// in-flight-byte budget on ingest.
 ///
-/// The permit is attached to the `PublishJob` and released only once the job has actually been
-/// claimed (or dropped before ever being enqueued), not merely once it is hand
-/// off to the channel — this is what makes the bound reflect real resident bytes rather than
-/// just admission-time bytes.
+/// The permit is attached to the `PublishJob` and released once the job is answered (or dropped
+/// before ever being enqueued). A job that is queued, or proposed to its Raft group and waiting
+/// for the commit, still has its payloads in memory, so it still counts.
 pub(crate) struct PublishAdmission {
     pub(super) semaphore: Arc<Semaphore>,
 }
