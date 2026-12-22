@@ -148,7 +148,10 @@ public sealed class FelixSubscription : IAsyncEnumerable<FelixEvent>, IAsyncDisp
     /// none (the subscription stays usable, and a timed-out or cancelled read loses nothing).
     /// </summary>
     /// <param name="timeout">How long to wait; <see cref="Timeout.InfiniteTimeSpan"/> waits indefinitely.</param>
-    /// <exception cref="FelixException">With <see cref="FelixStatus.Closed"/> once the broker has ended the stream; see <see cref="CloseReason"/>.</exception>
+    /// <exception cref="FelixException">With <see cref="FelixStatus.Closed"/> once the broker has ended the stream; see <see cref="CloseReason"/>.
+    /// After any other status, <see cref="Felix.CloseReason.Open"/> means another read can succeed and
+    /// <see cref="Felix.CloseReason.Failed"/> that the subscription is over, as it is after
+    /// <see cref="FelixStatus.Lagged"/> and <see cref="FelixStatus.Dropped"/>.</exception>
     /// <exception cref="InvalidOperationException">Another read is pending.</exception>
     public async Task<FelixEvent?> ReadAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
@@ -192,7 +195,8 @@ public sealed class FelixSubscription : IAsyncEnumerable<FelixEvent>, IAsyncDisp
             {
                 next = await ReadAsync(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
             }
-            catch (FelixException e) when (e.Status == FelixStatus.Closed)
+            // A feed that failed for good also reads as closed, and must not pass for a normal end.
+            catch (FelixException e) when (e.Status == FelixStatus.Closed && CloseReason != CloseReason.Failed)
             {
                 yield break;
             }

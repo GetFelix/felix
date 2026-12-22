@@ -12,6 +12,7 @@ public class ExceptionMappingTests
     [InlineData(FelixStatus.NotFound, false)]
     [InlineData(FelixStatus.OutcomeUnknown, false)]
     [InlineData(FelixStatus.InvalidArgument, false)]
+    [InlineData(FelixStatus.Dropped, false)]
     public void RetryClassMatchesTheCAbi(FelixStatus status, bool retryable)
     {
         var error = Assert.IsType<FelixException>(FelixException.FromStatus((int)status, "m"));

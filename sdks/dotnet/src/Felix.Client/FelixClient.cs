@@ -422,7 +422,26 @@ public sealed partial class FelixClient : IAsyncDisposable, IDisposable
         return SubscribedAsync(state, held);
     }
 
-    /// <summary>Frees the client, cancelling its pending calls.</summary>
+    /// <summary>
+    /// Sends every publish this client has accepted, then stops publishing through it. Completes once each has
+    /// been written and, if it asked for one, acknowledged.
+    /// </summary>
+    /// <remarks>
+    /// Call it before disposing the client after <see cref="AckMode.None"/> publishes, which complete once
+    /// queued: disposing drops whatever is still in the queue. Such a publish gets no answer from the broker,
+    /// so this says the records were sent, not that they were accepted.
+    /// Later publishes through this client fail, those of a producer made from it included; everything else
+    /// keeps working. A client made with <see cref="WithIdentityAsync(string, string, CancellationToken)"/> needs a flush of its own.
+    /// Cancelling stops the wait, and queued records may then be lost.
+    /// </remarks>
+    public unsafe Task FlushAsync(CancellationToken cancellationToken = default) =>
+        NativeCall.Start<bool>(handle, cancellationToken, (client, cancel, userData) =>
+            NativeMethods.felix_client_flush(client, cancel, &Callbacks.OnDone, userData));
+
+    /// <summary>
+    /// Frees the client, cancelling its pending calls. Publishes made with <see cref="AckMode.None"/> and still
+    /// queued are lost; call <see cref="FlushAsync"/> first to send them.
+    /// </summary>
     public void Dispose()
     {
         Close();
