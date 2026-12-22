@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797909496286,
+  "lastUpdate": 1797913676020,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112662,6 +112662,72 @@ window.BENCHMARK_DATA = {
             "range": "1023.98",
             "unit": "us",
             "extra": "trials: 5\nmedian: 626.00\nmean: 1123.60\nstdev: 1023.98\ncv: 91.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1da567c3eab00eb62f7ab6cce202071312d5704b",
+          "message": "perf: paired baseline arm for the RF=3 cloud campaign (#4051)\n\n* perf: paired baseline arm for the RF=3 cloud campaign\n\nBASELINE_REF=v0.6.2 measures that release beside BUILD_SHA on the same\nthree-broker VMs, in blocks ordered baseline, new, new, baseline. Each arm\nruns its own brokers, control plane and load generator on wiped data. The\ncampaign stops on a wrong build, a setting that was not applied or an arm\nthat did not form its cluster.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: own loadgen per single-broker arm, spend stop and verified teardown\n\ncampaign-final.sh runs each side of the BASELINE_REF arm with its own\nloadgen, broker and control plane, on wiped data. Durable cells recreate\ntheir stream: a single 0.8 broker cannot lead its shards after a wipe.\n\nBoth campaigns set an auto-shutdown time on every VM before starting one,\nstop at MAX_SPEND, and deallocate with verification on every way out. The\naz timeouts move to the provider, whose own az() used to replace them.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: fail closed on cloud spend, and drop cells that a restart or failed send spoiled\n\n- session.sh writes the ledger entry before the deployment, the template carries the\n  auto-shutdown schedules, and any exit before they are confirmed deletes the group.\n- One ledger outside the checkout, one campaign at a time, idle disks counted.\n- A cell counts only if every broker and the control plane was the same process before\n  and after it and no send failed. The summary has no numbers for a group without one.\n- Cells and files are named v062 and v080. A PASS/FAIL smoke check comes before any\n  measured cell. PAGE_ONLY=1 runs two trials of every figure on the website.\n- cell() sent the generators a script cut off at an unescaped quote; fixed.\n\nSpec-Unaffected: perf scripts only.",
+          "timestamp": "2026-12-21T20:17:23-08:00",
+          "tree_id": "95b63f2ee5db992638cc9bb6e7d652565e0fa4d2",
+          "url": "https://github.com/GetFelix/felix/commit/1da567c3eab00eb62f7ab6cce202071312d5704b"
+        },
+        "date": 1797913631383,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 109,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 109.00\nmean: 109.40\nstdev: 1.14\ncv: 1.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 162,
+            "range": "4.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 162.00\nmean: 162.80\nstdev: 4.09\ncv: 2.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 209,
+            "range": "7.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 209.00\nmean: 209.60\nstdev: 7.23\ncv: 3.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 117,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 117.00\nmean: 117.20\nstdev: 1.10\ncv: 0.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 264,
+            "range": "5.26",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 264.00\nmean: 266.20\nstdev: 5.26\ncv: 1.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 509,
+            "range": "196.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 509.00\nmean: 563.20\nstdev: 196.15\ncv: 34.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
