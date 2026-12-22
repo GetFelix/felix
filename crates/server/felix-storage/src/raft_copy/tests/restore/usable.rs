@@ -4,8 +4,10 @@
 use super::*;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
 use crate::disk_log::durable_mark;
+use crate::encryption::Keyring;
 use crate::raft_log::tests::open_frames;
 use crate::raft_log::{reserved, state_file};
+use felix_keys::HybridPrivateKey;
 
 const LABEL: &str = "t/ns/raft/0";
 
@@ -73,6 +75,9 @@ async fn full_copy() -> TempDir {
     };
     LocalRecord.store(dir_path, &plan).expect("plan");
     std::fs::write(dir_path.join("producers.forgotten"), forgotten()).expect("forgotten");
+    let tenant = HybridPrivateKey::generate().expect("key");
+    let (keyring, _) = Keyring::create(b"scope", tenant.public_key(), 1).expect("keyring");
+    keyring.store(dir_path).expect("store");
     dir
 }
 
@@ -91,10 +96,11 @@ fn forgotten() -> Vec<u8> {
 /// [`full_copy`], and so in the test that damages and removes each. The
 /// markers whose presence alone matters are in [`markers`]. A log being
 /// replaced (`base-staging` and the files beside it) has a test of its own.
-const EVERY_FILE: [&str; 15] = [
+const EVERY_FILE: [&str; 16] = [
     "ballot",
     "engine",
     "frames.mark",
+    "keyring",
     "producers.forgotten",
     "raft-committed",
     "raft-copy",
@@ -310,6 +316,16 @@ async fn a_damaged_producer_table_is_refused() {
         std::fs::write(dir.path().join("producers.forgotten"), &forgotten()[..len]).expect("cut");
         cut(dir.path(), 28).await.expect_err("cut short");
     }
+}
+
+/// **A damaged keyring is refused**, as an open refuses it, though no segment
+/// of the copy is sealed.
+#[tokio::test]
+async fn a_damaged_keyring_is_refused() {
+    let whole = files(full_copy().await.path());
+    let dir = clone_of(&whole);
+    std::fs::write(dir.path().join("keyring"), b"torn").expect("write");
+    cut(dir.path(), 28).await.expect_err("damaged");
 }
 
 /// **A copy caught replacing its log is refused**: the open would drop the

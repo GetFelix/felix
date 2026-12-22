@@ -395,6 +395,7 @@ pub(crate) fn check_files(dir: &Path) -> io::Result<()> {
     super::alone::EpochRecord::load(&super::alone::LocalRecord, dir)?;
     highest_reservation(dir)?;
     carried_epoch(dir)?;
+    carried_keyring(dir)?;
     Ok(())
 }
 

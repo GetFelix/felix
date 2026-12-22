@@ -188,13 +188,15 @@ the leader's log. See
    Raft wrote the log), `raft-copy` (which copy this is), `ballot` (its vote)
    and `frames.mark` (how much of the log was synced).
 
-   The rest exist only once something wrote them, so the function copies the
-   ones it finds and cannot tell that one is missing: `raft-committed`,
+   The rest exist only once something wrote them: `raft-committed`,
    `raft-epoch`, `raft-floor`, `raft-purged`, `raft-reform-alone`,
    `raft-reserved`, `raft-reserved-carried`, `raft-snapshot`,
-   `raft-stopped`, `producers.forgotten` and `keyring`. Never leave one out
-   by hand. The check in step 4 finds one that is damaged, but not every one
-   that is missing.
+   `raft-stopped`, `producers.forgotten` and `keyring`.
+
+   Copy the whole directory, never a selection of it. The check in step 4
+   cannot notice every file that is missing. Without `producers.forgotten` a
+   record that a producer sends again can be taken as new, and without
+   `raft-floor` records that retention trimmed can come back.
 
    The function copies the small files first, so that none of them claims more
    than the segments copied after them hold, then a segment the broker has
