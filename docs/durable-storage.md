@@ -2548,8 +2548,10 @@ turn. A refusal is `OffsetMismatch` with the tail, and writes nothing.
   trim (`TrimOnCommitStream`), since a commit's state lives in its record.
   The broker reads the log below `expected` once for commit records, from
   where its last scan stopped, and the trim then lands only at `expected`.
-  A truncation forgets where the scan stopped, and a commit that arrives by
-  replication is noted as one appended here is.
+  A commit being appended refuses trims until its outcome is known, and one
+  refused for its `expected_offset` leaves them allowed. A truncation forgets
+  where the scan stopped, so the next one starts over. The rules are in
+  `docs/per-shard-raft.md`, "Atomic commits".
 - **Answered once the ring has it.** A trim on a `Quorum` stream is held from
   the ring until the committed mark passes it, as a publish is, and the call
   returns only after that. A no-op waits for the mark to reach `expected`.
@@ -2599,6 +2601,7 @@ only trims neither ends the read nor spins.
 > `a_no_op_trim_is_refused_when_its_tail_is_stale`,
 > `a_floor_past_the_trim_record_is_refused`,
 > `a_commit_stream_refuses_a_trim`,
+> `a_commit_off_its_offset_does_not_stop_a_trim`,
 > `a_trim_racing_a_publish_lands_in_one_order`,
 > `a_quorum_trim_is_answered_once_the_ring_has_it`,
 > `a_resume_below_the_floor_is_refused_before_the_ring_drops`,

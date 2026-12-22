@@ -3039,7 +3039,8 @@ one runs its own pass. A zero retention interval, valid while no stream
 sets retention, starts no timer. The pass judges only segments above the
 floor: the ones already hidden are taken as dropped without reading them,
 so an age bound does not reread them on every tick. A stream holding atomic commits
-refuses trims, so retention does not hide its records either. A Raft log
+refuses trims, so retention does not hide its records either. A commit still
+in flight refuses only the pass it overlaps ("Atomic commits" below). A Raft log
 never offloads, since only a purge may drop its segments, and a broker refuses
 to start with `FELIX_DURABLE_OFFLOAD_DIR` set.
 
@@ -3067,6 +3068,9 @@ every ten seconds. A slow `append` names its own `started_after`, `wrote`,
 > `the_leader_trims_what_the_streams_retention_drops`,
 > `retention_trims_a_shard_when_a_publish_lands_mid_pass`,
 > `a_member_not_leading_proposes_no_trim`,
+> `a_commit_off_its_offset_does_not_stop_trims`,
+> `a_commit_that_was_not_appended_does_not_stop_trims`,
+> `a_trim_overlapping_a_commit_that_lands_is_refused`,
 > `retention_writes_nothing_until_raft_head_trim_is_finalized`,
 > `a_zero_retention_interval_starts_no_timer`,
 > `a_raft_member_does_not_offload`;
@@ -5400,11 +5404,36 @@ on Raft waits for the fleet feature `raft_atomic_commit`, which needs
 `atomic_commit`. A new cluster starts with it finalized. Until the control
 plane finalizes it a clustered broker refuses a commit on a Raft shard with
 `invalid_request` and nothing proposed. A lone broker allows it from the
-start. The layout stays 5. A head trim on a stream holding commits is
-refused (`stream_has_commits`).
+start. The layout stays 5.
+
+A head trim on a stream holding commits is refused (`stream_has_commits`),
+a client's or retention's. The leader decides it so:
+
+- From just before a commit is proposed until its outcome is known, every
+  trim is refused, since the commit may land.
+- Once a commit lands, every later trim is refused.
+- A commit that was refused, or stored as a blank, wrote nothing and leaves
+  nothing behind. Trims go through again as soon as it is answered.
+- A commit whose outcome is never learned (the leader stepped down, or its
+  wait failed) is looked up in the log. The next trim reads the records
+  below the tail for a commit. One the group committed refuses trims for
+  good. One a later leader may still cut refuses that trim only, and the
+  next trim looks again. If the entry is not in the log yet, it can only
+  land at or above the tail the trim read, so above its floor.
+
+A trim does not read the whole log each time. The broker keeps how far it
+found no commit, up to what the group had committed, and reads on from
+there. A publisher's timeout settles nothing: the commit keeps refusing
+trims until the engine knows its outcome.
 
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
 > `an_atomic_commit_applies_whole_on_every_member`;
+> `crates/server/felix-broker/src/broker/trim/tests.rs`,
+> `a_refused_commit_leaves_another_in_flight_blocking_trims`,
+> `a_commit_of_unknown_outcome_blocks_trims_only_while_the_log_holds_it`,
+> `a_scan_cut_short_by_a_commit_in_flight_refuses_the_trim`,
+> `a_log_reset_under_a_scan_is_scanned_again`,
+> `a_reset_keeps_a_commit_in_flight_blocking_trims`;
 > `crates/server/felix-replication/src/raft/wire/tests.rs`,
 > `a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build`;
 > `services/felix-broker-service/src/serving/quic/streams/tests/raft_publish_if.rs`,
