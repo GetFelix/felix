@@ -44,6 +44,11 @@ fn ingress(leader: &str) -> Arc<IngressRouter> {
 
 /// Publish a view in which `leader` leads the shard at `generation`.
 fn show(ingress: &IngressRouter, leader: &str, generation: u64) {
+    show_at(ingress, leader, generation, 0);
+}
+
+/// [`show`], for `incarnation` of the stream.
+fn show_at(ingress: &IngressRouter, leader: &str, generation: u64, incarnation: u64) {
     let nodes: HashMap<String, NodeRef> = [(LOCAL, 7001), (OWNER, 7002), ("broker-c", 7003)]
         .into_iter()
         .map(|(id, port)| {
@@ -69,7 +74,7 @@ fn show(ingress: &IngressRouter, leader: &str, generation: u64) {
             state: "active".to_string(),
             successor: None,
             routing: Default::default(),
-            incarnation: 0,
+            incarnation,
             fence_storage_ids: Default::default(),
             member_storage_ids: Default::default(),
             pending_set: None,
@@ -489,10 +494,123 @@ async fn a_batch_for_an_in_memory_shard_without_a_group_is_refused() {
         .resolve_stream_handle("acme", "ns", "plant", 0)
         .await
         .expect("handle");
-    assert!(!handle.is_durable());
+    let stream = super::super::Resolved { handle };
+    assert!(!stream.handle.is_durable());
 
     let result = writes
-        .write_batch(&batch(0, 41, &["plant/a"]), &shard(), &handle, None, None)
+        .write_batch(&batch(0, 41, &["plant/a"]), &shard(), &stream, None, None)
         .await;
     assert_eq!(result, Err(WriteError::Refused(Refusal::NotOwner)));
+}
+
+/// A forwarding broker that registered the stream at incarnation 5 and
+/// routes it to `owner` at `routed`.
+async fn forwarding_at(
+    owner: &Arc<ScriptedOwner>,
+    routed: u64,
+    budget: Duration,
+) -> (
+    BrokerWrites<ScriptedOwner>,
+    Arc<Broker>,
+    Arc<IngressRouter>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let broker = broker(true, dir.path()).await;
+    broker.record_headers_when(|| true);
+    recreate(&broker, 0, 5).await;
+    let ingress = ingress(OWNER);
+    show_at(&ingress, OWNER, GENERATION, routed);
+    let engine = crate::shards::routing::StreamEngine::new(Some(Arc::clone(&ingress)));
+    let writes = BrokerWrites::new(
+        Arc::clone(&broker),
+        Arc::new(engine),
+        Duration::from_secs(1),
+    )
+    .with_forwarding(Arc::clone(owner), budget);
+    (writes, broker, ingress, dir)
+}
+
+/// Delete the stream, at incarnation `from`, and create it again at `to`.
+async fn recreate(broker: &Broker, from: u64, to: u64) {
+    let removed = broker
+        .remove_stream_from_catalog("acme", "ns", "plant", Some(from))
+        .await;
+    assert!(removed.expect("delete"));
+    let metadata = StreamMetadata {
+        durable: true,
+        incarnation: to,
+        ..StreamMetadata::default()
+    };
+    broker
+        .register_stream("acme", "ns", "plant", metadata)
+        .await
+        .expect("stream");
+}
+
+/// **A message whose answer was lost is never sent again under the
+/// incarnation of a stream created since.** The route is resolved again for
+/// each send, so the message keeps the stream it was first resolved to.
+#[tokio::test]
+async fn a_re_send_does_not_follow_the_route_to_a_stream_created_again() {
+    let owner = ScriptedOwner::new(std::iter::repeat_with(lost).take(64));
+    let (writes, broker, ingress, _dir) = forwarding_at(&owner, 5, Duration::from_secs(5)).await;
+
+    let write = writes.write(batch(2, 41, &["plant/a"]));
+    let meanwhile = async {
+        while owner.sent().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        recreate(&broker, 5, 6).await;
+        show_at(&ingress, OWNER, GENERATION, 6);
+    };
+    let (result, ()) = tokio::join!(write, meanwhile);
+
+    // The first send may have been written, so the client is not told that
+    // it was refused.
+    assert_eq!(
+        result,
+        Err(WriteError::OutcomeUnknown("forward_unanswered"))
+    );
+    let named: Vec<_> = owner
+        .sent()
+        .iter()
+        .map(|(_, publish)| publish.shard.incarnation)
+        .collect();
+    assert!(named.iter().all(|named| *named == Some(5)), "{named:?}");
+}
+
+/// **A route for another incarnation than the one registered here is not
+/// sent on**: the message waits for the two to agree and is refused as not
+/// written if they do not.
+#[tokio::test]
+async fn a_route_for_another_incarnation_is_waited_out() {
+    let owner = ScriptedOwner::new([ok()]);
+    let (writes, _broker, ingress, _dir) =
+        forwarding_at(&owner, 6, Duration::from_millis(300)).await;
+    assert_eq!(
+        writes.write(batch(0, 41, &["plant/a"])).await,
+        Err(WriteError::Refused(Refusal::NotOwner))
+    );
+    assert!(owner.sent().is_empty());
+
+    show_at(&ingress, OWNER, GENERATION, 5);
+    writes
+        .write(batch(0, 41, &["plant/a"]))
+        .await
+        .expect("written once the routes agree");
+}
+
+/// **An owner's `StaleRoute` is not final**: nothing was written, and the
+/// message is sent again once a view has caught up.
+#[tokio::test]
+async fn a_stale_route_is_sent_again() {
+    let stale = || std::iter::repeat_with(|| refused(ErrorCode::StaleRoute)).take(4);
+    let owner = ScriptedOwner::new(stale().chain([ok()]));
+    let (writes, _broker, _ingress, _dir) = forwarding_at(&owner, 5, Duration::from_secs(5)).await;
+    writes
+        .write(batch(0, 41, &["plant/a"]))
+        .await
+        .expect("written once the owner takes it");
+    assert_eq!(owner.sent().len(), 5);
 }

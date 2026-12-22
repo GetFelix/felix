@@ -22,6 +22,7 @@ fn placed(leader: &str, voters: &[&str]) -> Placed {
     Placed {
         leader: leader.to_string(),
         voters: voters.iter().map(|broker| broker.to_string()).collect(),
+        incarnation: INCARNATION,
     }
 }
 
@@ -186,4 +187,105 @@ fn placement_ignores_voters_from_another_epoch() {
         ..voters_on(&["broker-b"])
     });
     assert!(Placed::of(&moved).voters.is_empty());
+}
+
+/// Delete `orders` on every member and form its group again at `incarnation`.
+async fn created_again(members: &[Member], incarnation: u64) -> usize {
+    for member in members {
+        member
+            .broker
+            .delete_stream_through("t1", "ns", "orders", incarnation - 1)
+            .await
+            .expect("delete");
+        let orders = StreamMetadata {
+            durable: true,
+            incarnation,
+            replication_factor: Some(3),
+            consistency: ConsistencyLevel::Quorum,
+            ..StreamMetadata::default()
+        };
+        member
+            .broker
+            .register_stream("t1", "ns", "orders", orders)
+            .await
+            .expect("orders");
+    }
+    let all: Vec<_> = members.iter().map(|member| &member.shards).collect();
+    let again = ShardAssignment {
+        incarnation,
+        ..replicated()
+    };
+    form_on(&all, again).await;
+    served(members).await
+}
+
+/// **A forward to a leader outside placement names the stream created
+/// again, whether the leader was heard or read off the voters.** With the
+/// deleted stream's incarnation, or none, the owner could not tell the two
+/// streams apart (#3998). The address comes with it, for a follower and for
+/// a member the move removed (#3992).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_outside_placement_names_the_stream_created_again() {
+    const AGAIN: u64 = INCARNATION + 1;
+    let (net, members, _) = trio().await;
+    let leader = created_again(&members, AGAIN).await;
+    let orders = key("orders", 0);
+    let follower = &members[(leader + 1) % 3];
+    let other = &members[(leader + 2) % 3];
+    let leader = &members[leader];
+    let to_leader = |generation| {
+        Some(Dispatch::Forward {
+            node_id: leader.name.to_string(),
+            advertise_addr: addr_of(leader.name).expect("addr"),
+            generation,
+            incarnation: AGAIN,
+        })
+    };
+
+    // Placement leaves the leader out; the follower still hears it.
+    let mut moved = ShardAssignment {
+        incarnation: AGAIN,
+        ..replicated()
+    };
+    moved.leader = other.name.to_string();
+    moved.replicas = vec![follower.name.to_string(), other.name.to_string()];
+    follower
+        .shards
+        .take(&mut assignments([moved.clone()]))
+        .await;
+    let term = leader.shards.leading(&orders).expect("term");
+    until("the follower forwards to the leader it hears", || {
+        follower.shards.dispatch(&orders, &node_of) == to_leader(term)
+    })
+    .await;
+
+    // Removed, and told nothing more by the group: it goes by the voters.
+    isolate(&net, follower.name);
+    until("the removed member hears no leader", || {
+        follower.shards.runtime.hears_leader(&orders) == Some(false)
+    })
+    .await;
+    moved.leader = "broker-d".to_string();
+    moved.replicas = vec!["broker-d".to_string(), other.name.to_string()];
+    moved.raft_voters = Some(RaftVoters {
+        incarnation: AGAIN,
+        ..voters_on(&[leader.name])
+    });
+    follower
+        .shards
+        .take(&mut assignments([moved.clone()]))
+        .await;
+    assert!(EngineShards::placed_elsewhere(&*follower.shards, &orders));
+    assert_eq!(follower.shards.dispatch(&orders, &node_of), to_leader(0));
+
+    // The deleted stream's voters do not route the new one.
+    moved.raft_voters = Some(voters_on(&[leader.name]));
+    follower.shards.take(&mut assignments([moved])).await;
+    assert_eq!(
+        follower.shards.dispatch(&orders, &node_of),
+        Some(Dispatch::Unavailable(Reason::OwnerUnavailable(
+            "broker-d".to_string()
+        )))
+    );
+    stop(&members).await;
 }
