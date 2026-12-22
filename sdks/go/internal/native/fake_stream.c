@@ -32,7 +32,7 @@ uint32_t fake_shard_of(const char *stream, const uint8_t *key, size_t key_len) {
     return sum % fake_shards(stream);
 }
 
-static struct { char name[64]; uint32_t shard; fake_log log; } logs[64];
+static struct { char name[64]; uint32_t shard; fake_log log; } logs[256];
 
 fake_log *fake_log_of(const char *stream, uint32_t shard) {
     for (size_t i = 0; i < sizeof logs / sizeof *logs; i++) {
