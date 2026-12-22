@@ -24,6 +24,7 @@ use super::ack::read_ack;
 use super::{AckOutcome, Acked};
 use crate::answer::{self, Reply};
 use crate::connection::Renewal;
+use crate::frame_io::REFUSAL_WAIT;
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
 #[cfg(feature = "telemetry")]
@@ -490,9 +491,6 @@ pub(crate) async fn run_publisher_writer_with_limit(
     }
     result
 }
-
-/// How long a failed write waits for the refusal that explains it.
-const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn payload_len(frame: &[u8]) -> usize {
     frame.len().saturating_sub(felix_wire::FrameHeader::LEN)

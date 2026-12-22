@@ -162,3 +162,40 @@ async fn an_owner_that_lost_the_shard_sends_the_put_through_the_entry() -> Resul
     assert_eq!(entry.cache_requests(), 1);
     Ok(())
 }
+
+/// **An owner that would not read an oversized put still takes the next one.**
+/// The refusal ends the cache stream, so the connection holding it is replaced.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_oversized_put_does_not_spoil_the_owner() -> Result<()> {
+    let (entry, owner, cert) = entry_and_owner(success)?;
+    owner.limit_frames(16 * 1024);
+    let cluster = Client::connect_with_policy(
+        &[entry.addr],
+        "localhost",
+        build_client_config_with_overrides(cert, 1)?,
+        fast_policy(),
+    )
+    .await?;
+    let err = cluster
+        .cache_put(
+            "t1",
+            "default",
+            "sessions",
+            "alice",
+            vec![0; 64 * 1024].into(),
+            None,
+        )
+        .await
+        .expect_err("the owner does not read it");
+    let refusal = err.downcast_ref::<crate::BrokerError>().expect("coded");
+    assert_eq!(refusal.code, ErrorCode::LimitExceeded);
+    for _ in 0..16 {
+        cluster
+            .cache_put("t1", "default", "sessions", "alice", "v".into(), None)
+            .await?;
+    }
+    assert_eq!(owner.cache_requests(), 16);
+    assert_eq!(entry.cache_requests(), 0);
+    Ok(())
+}
