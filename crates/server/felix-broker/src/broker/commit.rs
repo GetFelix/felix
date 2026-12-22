@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::Broker;
-use super::publish::{Append, Attribution, Expected, PublishOutcome};
+use super::publish::{Append, Attribution, Expected, HeldCommit, PublishOutcome};
 use super::shards::StreamHandle;
 use crate::commit::{CommitRecord, StateOp, StateView};
 use crate::error::{BrokerError, Result};
@@ -131,13 +131,11 @@ impl Broker {
         if handle.log().is_none() {
             return Err(BrokerError::CommitNeedsDurableStream);
         }
-        // Before the proposal, as the hybrid sets it before its append, so a
-        // trim checked after this refuses.
-        handle
-            .state
-            .commits
-            .seen
-            .store(true, std::sync::atomic::Ordering::Release);
+        // Before the proposal, so a trim checked after this refuses.
+        let commit = HeldCommit {
+            ops,
+            in_flight: handle.state.commits.begin(),
+        };
         let expected = expected.map(|offset| Expected {
             offset,
             mismatch: Box::new(mismatch) as Box<dyn FnOnce(u64) -> E + Send>,
@@ -148,7 +146,7 @@ impl Broker {
             attribution,
             expected,
             None,
-            Some(ops),
+            Some(commit),
             stalled_after,
             propose,
         )

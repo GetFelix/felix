@@ -2,9 +2,11 @@
 
 use bytes::Bytes;
 use felix_broker::{BrokerError, StartPosition, StreamHandle};
+use felix_replication::engine::CommitError;
+use felix_replication::raft::AckAt;
 use felix_storage::log::{AppendOnlyLog, Retention};
 
-use super::super::retention::Pass;
+use super::super::retention::{COMMIT_UNSETTLED, Pass};
 use super::*;
 
 /// Long enough that only a test's own calls run a pass.
@@ -100,6 +102,53 @@ impl Bounded {
     async fn tail(&self) -> u64 {
         self.log.tail_offset().await.expect("tail")
     }
+
+    /// Hand the shard's group an atomic commit at `term`.
+    fn commit(
+        &self,
+        term: u64,
+        expected: Option<u64>,
+    ) -> felix_broker::ProposedPublish<CommitError> {
+        self.shards
+            .shard_for(&key("orders", 0))
+            .expect("a member")
+            .commit_at(
+                &self.broker,
+                &self.handle,
+                Some(term),
+                Bytes::from_static(b"event"),
+                Vec::new(),
+                None,
+                expected,
+                AckAt::Written,
+                Duration::from_secs(10),
+            )
+            .expect("proposed")
+    }
+
+    /// A client's trim to one past the shard's first record.
+    async fn client_trim(&self) -> Result<felix_broker::TrimOutcome, String> {
+        let (before, tail) = (self.log.readable_base() + 1, self.tail().await);
+        trim::trim(&self.broker, &self.engine, self.term, before, tail).await
+    }
+
+    /// Both kinds of trim are refused because of a commit, retention's for
+    /// the reason `why`.
+    async fn refuses_trims(&self, when: &str, why: &str) {
+        let refused = BrokerError::TrimOnCommitStream.to_string();
+        assert_eq!(self.client_trim().await, Err(refused), "{when}");
+        assert_eq!(self.pass().await, Pass::Refused(why.to_string()), "{when}");
+    }
+
+    /// Both kinds of trim go through.
+    async fn takes_trims(&self) {
+        // Both run before either is checked, so a failure shows both.
+        let (trimmed, pass) = (self.client_trim().await, self.pass().await);
+        assert!(
+            trimmed.is_ok() && matches!(pass, Pass::Trimmed(_)),
+            "a client's trim: {trimmed:?}, retention: {pass:?}"
+        );
+    }
 }
 
 async fn publish_one(
@@ -177,6 +226,70 @@ async fn retention_trims_a_shard_when_a_publish_lands_mid_pass() {
         matches!(pass, Pass::Trimmed(_)),
         "a publish landing mid-pass refused the trim: {pass:?}"
     );
+    shard.shards.runtime.shutdown().await;
+}
+
+/// **A commit refused for its `expected_offset` leaves the shard open to
+/// trims**, a client's and retention's: it wrote nothing, so the shard holds
+/// no commit.
+#[tokio::test]
+async fn a_commit_off_its_offset_does_not_stop_trims() {
+    let shard = Bounded::start(NO_TIMER, true).await;
+    shard.publish(64).await;
+    let tail = shard.tail().await;
+
+    let refused = shard.commit(shard.term, Some(tail - 1)).complete().await;
+
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail }));
+    assert_eq!(shard.tail().await, tail, "nothing was written");
+    shard.takes_trims().await;
+    shard.shards.runtime.shutdown().await;
+}
+
+/// **A commit the group refused to append leaves the shard open to trims**,
+/// as one off its offset does.
+#[tokio::test]
+async fn a_commit_that_was_not_appended_does_not_stop_trims() {
+    let shard = Bounded::start(NO_TIMER, true).await;
+    shard.publish(64).await;
+    let tail = shard.tail().await;
+
+    let refused = shard.commit(shard.term + 1, None).complete().await;
+
+    assert!(
+        matches!(refused, Err(CommitError::NotAppended { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(shard.tail().await, tail, "nothing was written");
+    shard.takes_trims().await;
+    shard.shards.runtime.shutdown().await;
+}
+
+/// **A trim overlapping a commit that lands is refused**, while the commit
+/// waits to be committed and after it was. The refused commit before it
+/// changes neither. Retention gives the two different reasons, so its timer,
+/// which logs a reason when it changes, still logs the lasting one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trim_overlapping_a_commit_that_lands_is_refused() {
+    let shard = Bounded::start(NO_TIMER, true).await;
+    shard.publish(64).await;
+    let tail = shard.tail().await;
+    let refused = shard.commit(shard.term, Some(tail - 1)).complete().await;
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail }));
+
+    let held = shard.log.hold_flushes().await;
+    let landing = tokio::spawn(shard.commit(shard.term, Some(tail)).complete());
+    shard
+        .refuses_trims("while the commit is in flight", COMMIT_UNSETTLED)
+        .await;
+    assert!(!landing.is_finished(), "committed while its flush was held");
+    drop(held);
+
+    let landed = landing.await.expect("joined").expect("committed");
+    assert_eq!(landed.offsets, Some((tail, tail)));
+    let landed = BrokerError::TrimOnCommitStream.to_string();
+    shard.refuses_trims("once the commit landed", &landed).await;
+    assert!(shard.log.head_trim().is_none(), "a trim was written");
     shard.shards.runtime.shutdown().await;
 }
 
