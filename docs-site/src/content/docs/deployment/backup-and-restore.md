@@ -85,8 +85,8 @@ the leader's log. See
   anyway once its log has gained 1 GiB, or once the broker's held logs have
   gained 5 GiB together and its own the most. The broker logs that and counts
   it in `felix_broker_raft_backup_holds_ended_total`. Asking again starts the
-  ten minutes over, but a cache that has waited twenty minutes snapshots
-  anyway, and a broker that restarts forgets the wait. Copy the caches within
+  ten minutes over, but a cache that has put a snapshot off for twenty minutes
+  takes it anyway, and a broker that restarts forgets the wait. Copy the caches within
   ten minutes, and check the copy (step 4 below), which finds one that was
   spoiled.
 
@@ -169,8 +169,8 @@ the leader's log. See
 
    `restore-point` holds no tenant key. On a cluster with an encryption root
    key ([`FELIX_ENCRYPTION_ROOT_KEY_FILE`](/reference/environment-variables/#felix_encryption_root_key_file))
-   it refuses to cut an encrypted copy, and the check says that it could not
-   check it.
+   it cannot check or restore an encrypted copy yet, and says so. Copying the
+   shard again does not help.
 
 5. **Back up the control plane's metadata** from a state taken at or after the
    point, so every stream and assignment the point names exists in it. That is

@@ -12,7 +12,7 @@
 use std::io;
 use std::path::Path;
 
-use super::{epoch_file, start};
+use super::{copy_file, epoch_file, start};
 use crate::disk_log::carried_floor;
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::inspect::{Action, ShardReport, Startup, inspect_shard};
@@ -57,6 +57,11 @@ pub async fn restore_copy(
     // Before the open, which can repair a torn tail and settle files: a
     // refused copy is left as it was found.
     let cut = judge(dir, label, point, term, &config, ends)?;
+    // No member ever opened here, so there is no log. The open below would
+    // start one that names no copy, which no broker opens.
+    if copy_file::load(dir)?.is_none() {
+        return Ok(());
+    }
     let log = FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)?;
     let done = match log.index_at_point(point) {
         Ok(at) if at == cut.at => log.restore_to(at, cut.below).await,
@@ -85,11 +90,13 @@ pub async fn restore_copy(
 /// entry there is of another term is refused: its leader lost the entry and a
 /// later leader wrote over it.
 ///
-/// Also refused: a copy marked poisoned, one whose snapshot, purged id and
-/// log leave entries out, one with a damaged record anywhere, and state past
-/// the point that no cut can take back. That is a stored snapshot or purged
-/// id at or past it, a retention floor past it, a re-form that started at or
-/// past it, or a re-form start that did not finish.
+/// Also refused: a copy a broker would not open, as its `raft-copy` file is
+/// missing, another file does not decode, a disk error poisoned it or a
+/// change of its log did not finish; one whose snapshot, purged id and log
+/// leave entries out; one with a damaged record anywhere; and state past the
+/// point that no cut can take back. That is a stored snapshot or purged id at
+/// or past it, a retention floor past it, or a re-form that started at or
+/// past it.
 ///
 /// It makes no keyring and reads none from `dir`: a sealed copy is refused as
 /// not checked unless `config` holds its keys.
@@ -126,6 +133,10 @@ fn refused(dir: &Path, label: &str, point: Offset, why: String) -> StorageError 
     )))
 }
 
+/// Copying again or an earlier point does not help, so this says neither.
+const ENCRYPTED: &str = "it is encrypted, and restore-point cannot check or restore an encrypted \
+                         copy yet (#4039)";
+
 /// Where a copy is cut.
 struct Cut {
     at: Index,
@@ -146,16 +157,15 @@ fn judge(
     if start::building(dir)? {
         return Err(refuse("a re-form start did not finish here".to_string()));
     }
+    if start::replaces_log(dir)? {
+        return Err(refuse(
+            "it is part way through replacing its log with another member's".to_string(),
+        ));
+    }
     let keyring = config.keyring();
     let keys = keyring.as_deref();
-    let sealed = || {
-        refuse(
-            "it is encrypted and its key was not given, so whether it can be is not known"
-                .to_string(),
-        )
-    };
     if keys.is_none() && (snapshot::sealed_in(dir)? || carried_floor::sealed_in(dir)?) {
-        return Err(sealed());
+        return Err(StorageError::Unsupported(ENCRYPTED));
     }
     // By offset first, for a clear reason when the copy lies wholly past the
     // point. The exact index is checked below: after the offset-rule marker
@@ -164,6 +174,13 @@ fn judge(
         return Err(refuse(why));
     }
     let report = inspect_shard(dir, config)?;
+    // A broker takes such a directory for another engine's and leaves the
+    // shard unserved.
+    if !report.segments.is_empty() && copy_file::load(dir)?.is_none() {
+        return Err(refuse(
+            "its `raft-copy` file is missing, so no broker opens it".to_string(),
+        ));
+    }
     if let Startup::Refuse(detail) = report.startup {
         return Err(refuse(detail.to_string()));
     }
@@ -182,7 +199,7 @@ fn judge(
         return Err(refuse(format!("segment {} is damaged", segment.id)));
     }
     if keys.is_none() && !report.unchecked.is_empty() {
-        return Err(sealed());
+        return Err(StorageError::Unsupported(ENCRYPTED));
     }
     let (at, generations) =
         entries_ending_at(dir, label, point, config, &report)?.map_err(refuse)?;

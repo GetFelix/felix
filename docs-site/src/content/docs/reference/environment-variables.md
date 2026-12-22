@@ -2314,8 +2314,10 @@ A broker opens its Raft shards one at a time, on the task that takes shard
 assignments. With this on, opening one large log holds up every other shard's
 opens and moves for as long as the log takes to read: about 17 minutes for
 500 GB at 500 MB/s. A shard that does not open is tried again after ten times
-what the failed open took, so one damaged log takes at most about a tenth of
-that task's time.
+what the failed open took, but after ten minutes at most, so a damaged log
+that takes 17 minutes to read holds the others up more than half the time
+until it is replaced. The wait is kept in memory: a restarted broker, or one the
+shard moves back to, tries at once.
 
 ### `FELIX_ENCRYPTION_ROOT_KEY_FILE`
 

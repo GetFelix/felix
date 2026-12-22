@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::*;
+use crate::disk_log::engine_marker;
 use crate::raft_log::RaftLog;
 use crate::raft_log::snapshot::{self, SnapshotId, StoredSnapshot};
-use crate::raft_log::tests::writes::append_flushed;
+use crate::raft_log::tests::writes::{append_flushed, vote};
 use crate::raft_log::tests::{Codec, Types, log_id, normal};
 
 mod usable;
@@ -39,9 +40,35 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         .collect()
 }
 
+/// [`restore_as_found`] for a log a test wrote with no copy file, which every
+/// member's directory has.
+async fn restore_copy(
+    root: &Path,
+    dir: &Path,
+    label: &str,
+    point: Offset,
+    term: Option<u64>,
+    config: LogConfig,
+    ends: Option<crate::raft_log::SnapshotEnd>,
+) -> crate::Result<()> {
+    if holds_log_without_copy(dir).expect("read") {
+        name_copy(dir);
+    }
+    restore_as_found(root, dir, label, point, term, config, ends).await
+}
+
+fn name_copy(dir: &Path) {
+    let copy = CopyFile {
+        copy: 7,
+        // Not the id of the root a restored copy opens under.
+        minted: StorageId::from_bytes([9; 16]),
+    };
+    copy_file::store(dir, &copy).expect("copy file");
+}
+
 /// [`super::restore_copy`], checking first that [`check_copy`] gives the same
 /// verdict and changes nothing.
-async fn restore_copy(
+async fn restore_as_found(
     root: &Path,
     dir: &Path,
     label: &str,
@@ -65,20 +92,48 @@ async fn restore_copy(
     restored
 }
 
-/// Open a clone of the cut copy as a member does and read what openraft
-/// reads at start: every entry above the purged id, and every one above the
-/// snapshot. `before` is the copy as the check saw it.
+/// Open a clone of the cut copy as a broker does, which moves it aside for a
+/// new copy id since a restore gives the root a new storage id. Then open what
+/// it moved, the base a re-form reads, and read what openraft reads at start:
+/// every entry above the purged id, and every one above the snapshot. `before`
+/// is the copy as the check saw it.
 async fn assert_a_member_opens(
     before: &BTreeMap<PathBuf, Vec<u8>>,
     cut: &Path,
     ends: Option<crate::raft_log::SnapshotEnd>,
 ) {
-    let dir = tempfile::tempdir().expect("dir");
+    let root = Root::new();
+    let dir = root.shard_dir();
+    std::fs::create_dir_all(&dir).expect("dir");
     for (path, bytes) in files(cut) {
-        std::fs::write(dir.path().join(path.file_name().expect("name")), bytes).expect("write");
+        std::fs::write(dir.join(path.file_name().expect("name")), bytes).expect("write");
     }
     let names = || before.keys().collect::<Vec<_>>();
-    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    // What a broker reads before it opens the copy.
+    engine_marker::claim_for_raft(&dir, SHARD).expect("claim");
+    assert!(
+        !holds_log_without_copy(&dir).expect("read"),
+        "{:?}",
+        names()
+    );
+    stopped(&dir).expect("the stop marker");
+    LocalRecord.load(&dir).expect("the plan");
+    let opened = root
+        .open()
+        .open_copy(SHARD, &dir, SHARD, config())
+        .await
+        .expect("a broker opens it");
+    let kept = opened.rotation.expect("another root's copy").kept;
+    opened.log.close().await.expect("close");
+    let Some(dir) = kept else {
+        assert!(
+            !files(cut).keys().any(|path| is_segment(path)),
+            "{:?}",
+            names()
+        );
+        return;
+    };
+    let log = super::frame_open(&dir, "t/ns/raft/0").expect("open");
     let raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
         log,
         Codec,
@@ -86,8 +141,8 @@ async fn assert_a_member_opens(
     )
     .expect("a Raft log");
     let snapshots = match ends {
-        Some(ends) => crate::raft_log::SnapshotStore::open_reading_ends(dir.path(), ends),
-        None => crate::raft_log::SnapshotStore::open(dir.path()),
+        Some(ends) => crate::raft_log::SnapshotStore::open_reading_ends(&dir, ends),
+        None => crate::raft_log::SnapshotStore::open(&dir),
     }
     .expect("snapshots");
     raft.start_after_snapshot(&snapshots).await.expect("start");
@@ -112,6 +167,12 @@ async fn assert_a_member_opens(
         );
     }
     raft.frame_store().close().await.expect("close");
+}
+
+/// Whether `path` is a segment under its live name.
+fn is_segment(path: &Path) -> bool {
+    let name = path.file_name().expect("name").to_string_lossy();
+    name.ends_with(".frames") && !name.starts_with("pending-")
 }
 
 /// A copy holding entries 0..=9 of term 1, all committed.
@@ -637,6 +698,7 @@ async fn a_point_at_an_epochs_first_offset_is_where_its_entry_starts() {
 #[tokio::test]
 async fn a_refused_cut_writes_nothing_to_the_copy() {
     let dir = committed_copy().await;
+    name_copy(dir.path());
     let mut newest: Vec<PathBuf> = std::fs::read_dir(dir.path())
         .expect("dir")
         .map(|entry| entry.expect("entry").path())

@@ -113,29 +113,53 @@ pub(crate) fn check_copies(
         );
     }
     let mut failed = 0;
+    let mut encrypted = 0;
     for cut in &plan {
         let shard = &cut.shard;
         if let Err(err) = check_one(cut, root, config) {
             failed += 1;
+            encrypted += usize::from(is_encrypted(&err));
             println!("{} {:?}: {err:#}", shard.label(), cut.kind);
         }
     }
     if failed > 0 {
         bail!(
-            "{failed} of {} logs in {} cannot be restored to point {:?}; copy them again, or \
-             take a new point",
+            "{failed} of {} logs in {} cannot be restored to point {:?}; {}",
             plan.len(),
             root.display(),
-            manifest.name
+            manifest.name,
+            advice(failed, encrypted)
         );
     }
     Ok(plan.len())
 }
 
+/// What to do about `failed` logs, `encrypted` of them refused for that.
+fn advice(failed: usize, encrypted: usize) -> String {
+    match encrypted {
+        0 => "copy them again, or take a new point".to_string(),
+        _ if encrypted == failed => {
+            "encrypted copies cannot be checked or restored yet".to_string()
+        }
+        _ => format!(
+            "{encrypted} are encrypted, and cannot be checked or restored yet; copy the others \
+             again, or take a new point"
+        ),
+    }
+}
+
+/// Whether a log was refused for being encrypted, which no other copy mends.
+fn is_encrypted(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<felix_storage::StorageError>(),
+        Some(felix_storage::StorageError::Unsupported(_))
+    )
+}
+
 fn check_one(cut: &Cut, root: &Path, config: &LogConfig) -> Result<()> {
     let shard = &cut.shard;
     let dir = log_dir(root, cut.kind, shard);
-    if !engine_marker::claimed_for_raft(&dir, &shard.label())? {
+    if !engine_marker::copied_from_raft(&dir, &shard.label())? {
         bail!(
             "{} is not a Raft copy, so it cannot be checked",
             dir.display()
@@ -195,7 +219,7 @@ pub(crate) async fn restore(
         // A Raft member's directory is never opened as a plain log; it is
         // cut where it lies, so a re-form at the point reads it as the base.
         let dir = log_dir(root, cut.kind, shard);
-        if engine_marker::claimed_for_raft(&dir, &shard.label())? {
+        if engine_marker::copied_from_raft(&dir, &shard.label())? {
             let config = storage
                 .as_ref()
                 .context("a Raft copy needs durable storage")?

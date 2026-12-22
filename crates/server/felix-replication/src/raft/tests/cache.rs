@@ -1346,6 +1346,35 @@ async fn a_held_log_past_its_bytes_snapshots() {
     cluster.stop().await;
 }
 
+/// **A log that reached its bound and then went quiet snapshots at once.**
+/// openraft asks again only as the log grows, so the check has to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_log_past_its_bytes_and_quiet_snapshots() {
+    let config = RuntimeConfig {
+        cache_snapshot_every: 8,
+        cache_log_keep: 2,
+        backup_hold: Duration::from_secs(3600),
+        backup_hold_shard_bytes: 64 << 10,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    for broker in BROKERS {
+        cluster.runtime(broker).hold_for_backup().await;
+    }
+    // Every member's size is read before the writes.
+    tokio::time::sleep(backup_hold::CHECK_EVERY + Duration::from_millis(500)).await;
+    const VALUE: &[u8] = &[7; 8 << 10];
+    // One request for a snapshot and not a second.
+    for sequence in 1..=12 {
+        write(&cluster, 10 * sequence, put("k", VALUE, sequence)).await;
+    }
+    for broker in BROKERS {
+        eventually(|| cluster.purged(broker, N).filter(|purged| *purged > 0)).await;
+    }
+    cluster.stop().await;
+}
+
 /// A member cut off until its leader has purged the entries it lacks gets
 /// the leader's snapshot from the leader, over the transport, and then
 /// holds what the others hold.

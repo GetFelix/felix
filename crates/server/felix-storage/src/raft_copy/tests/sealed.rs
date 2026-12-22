@@ -574,7 +574,8 @@ async fn a_sealed_copy_checked_without_its_key_is_refused() {
         ..config.clone()
     };
     let err = check(&plain, 4).expect_err("no key");
-    assert!(err.to_string().contains("its key was not given"), "{err}");
+    assert!(matches!(err, crate::StorageError::Unsupported(_)), "{err}");
+    assert!(err.to_string().contains("#4039"), "{err}");
     crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 4, Some(1), plain, None)
         .await
         .expect_err("a restore without the key");

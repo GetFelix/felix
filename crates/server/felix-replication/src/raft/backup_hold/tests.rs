@@ -120,18 +120,63 @@ async fn the_held_logs_together_are_bounded() {
     );
 }
 
-/// A member idle since an earlier point gets the whole hold after a new one.
+/// A later point holds a member for the whole length again, from the log it
+/// has then, once the earlier hold is over and what it owed is taken.
 #[tokio::test(start_paused = true)]
 async fn a_later_point_starts_a_new_hold() {
     let hold = hold();
-    let member = Arc::default();
+    let (owing, idle) = (Arc::default(), MemberHold::default());
     assert!(hold.extend());
-    assert!(hold.build(&member).is_none());
-    check_one(&hold, &member, 0);
+    assert!(hold.build(&owing).is_none());
+    hold.check(&[(&owing, 0), (&idle, 0)]);
+    tokio::time::advance(LENGTH).await;
+    drop(hold.build(&owing).expect("lapsed"));
+    let (_, again) = hold.check(&[(&owing, 0), (&idle, 0)]);
+    assert!(!again);
     tokio::time::advance(LENGTH * 5).await;
-    let _ = hold.extend();
-    assert!(hold.build(&member).is_none());
-    assert_eq!(check_one(&hold, &member, 50 * MIB).0, Found::default());
+    assert!(hold.extend());
+    assert!(hold.build(&owing).is_none());
+    let (found, _) = hold.check(&[(&owing, 50 * MIB), (&idle, 50 * MIB)]);
+    assert_eq!(found, [Found::default(); 2]);
+}
+
+/// **A point read just after each lapse does not start the bounds over**,
+/// whether or not a check saw the lapse: a cron job must not be able to keep
+/// a cache from ever snapshotting.
+#[tokio::test(start_paused = true)]
+async fn points_read_as_each_hold_lapses_cannot_outrun_the_bounds() {
+    for checked_at_lapse in [false, true] {
+        let hold = hold();
+        let member = Arc::default();
+        let (mut log, mut taken) = (0, 0);
+        for _ in 0..40 {
+            let _ = hold.extend();
+            // openraft's own request, put off or let through.
+            taken += u32::from(hold.build(&member).is_some());
+            check_one(&hold, &member, log);
+            log += MIB;
+            tokio::time::advance(LENGTH + Duration::from_millis(10)).await;
+            if checked_at_lapse {
+                // The next point lands before the snapshot this asks for.
+                check_one(&hold, &member, log);
+            }
+        }
+        assert!(taken >= 10, "{taken} snapshots in 40 holds");
+    }
+}
+
+/// **Nor the byte bound**: growth adds up over holds that follow at once.
+#[tokio::test(start_paused = true)]
+async fn growth_adds_up_over_holds_that_follow_at_once() {
+    let hold = hold();
+    let member = Arc::default();
+    let mut ended = Vec::new();
+    for round in 0..3 {
+        let _ = hold.extend();
+        ended.extend(check_one(&hold, &member, round * 5 * MIB).0.ended);
+        tokio::time::advance(LENGTH + Duration::from_millis(10)).await;
+    }
+    assert_eq!(ended, [(Bound::ShardBytes, 10 * MIB)]);
 }
 
 /// **A build let through before the hold is waited for**, so the offsets a

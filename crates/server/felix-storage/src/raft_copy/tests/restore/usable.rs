@@ -2,12 +2,10 @@
 //! restore never disagree.
 
 use super::*;
-use crate::StorageId;
-use crate::disk_log::VoteFile;
 use crate::disk_log::carried_floor::{self, CarriedFloor};
 use crate::disk_log::durable_mark;
-use crate::raft_log::state_file;
 use crate::raft_log::tests::open_frames;
+use crate::raft_log::{reserved, state_file};
 
 const LABEL: &str = "t/ns/raft/0";
 
@@ -22,8 +20,9 @@ fn stored(index: u64) -> StoredSnapshot {
     }
 }
 
-/// A closed copy with every file a member keeps: entries 0..=29 of term 1
-/// over many segments, a snapshot through 11 and the log purged behind it.
+/// A closed copy with every file a broker reads as it opens a shard
+/// ([`EVERY_FILE`]): entries 0..=29 of term 1 over many segments, a snapshot
+/// through 11, the log purged behind it, and an epoch started at index 5.
 async fn full_copy() -> TempDir {
     let dir = tempfile::tempdir().expect("dir");
     let mut raft = open_frames(&dir);
@@ -32,28 +31,97 @@ async fn full_copy() -> TempDir {
     snapshot::store_in(dir.path(), None, &stored(11)).expect("snapshot");
     raft.purge(log_id(1, 11)).await.expect("purge");
     raft.drain_flushes().await.expect("drain");
+    raft.save_vote(&vote(1, 7, true)).await.expect("vote");
     raft.save_committed(Some(log_id(1, 25)))
         .await
         .expect("save");
     raft.frame_store().close().await.expect("close");
-    copy_file::store(
-        dir.path(),
-        &CopyFile {
-            copy: 7,
-            minted: StorageId::from_bytes([1; 16]),
+    let dir_path = dir.path();
+    name_copy(dir_path);
+    engine_marker::claim_for_raft(dir_path, LABEL).expect("engine");
+    let floor = CarriedFloor {
+        offset: 12,
+        floor: 13,
+        headers: bytes::Bytes::new(),
+    };
+    carried_floor::raise(dir_path, None, floor).expect("floor");
+    reserved::store(dir_path, Index::new(64)).expect("reservation");
+    reserved::mark_carried(dir_path).expect("carried");
+    epoch_file::store(
+        dir_path,
+        &EpochFile {
+            incarnation: 0,
+            bases: vec![EpochBase::without_offsets(
+                Some(EpochLogId {
+                    index: 4,
+                    epoch: 0,
+                    term: 1,
+                }),
+                5,
+            )],
         },
     )
-    .expect("copy file");
+    .expect("epoch");
+    // Left from the epoch before, so it stops nothing.
+    state_file::store(dir_path, stop_file::FILE_NAME, &[b"stopped 0 4\n"]).expect("stop");
+    let plan = AlonePlan {
+        copy: 6,
+        minted: "00".repeat(16),
+        bases: Vec::new(),
+        start: serde_json::from_str("{}").expect("a start"),
+        last: Some(4),
+    };
+    LocalRecord.store(dir_path, &plan).expect("plan");
+    std::fs::write(dir_path.join("producers.forgotten"), forgotten()).expect("forgotten");
     dir
+}
+
+/// `producers.forgotten` with a base and no producer.
+fn forgotten() -> Vec<u8> {
+    let mut body = [0_u8; 8].to_vec();
+    body.extend_from_slice(&12_u64.to_be_bytes());
+    let mut file = 0x464C_5046_u32.to_be_bytes().to_vec();
+    file.extend_from_slice(&crate::segment::format::crc32(&[&body]).to_be_bytes());
+    file.extend_from_slice(&body);
+    file
+}
+
+/// Every file besides segments and their indexes that a broker reads as it
+/// opens a shard's directory. One that a new version adds belongs here and in
+/// [`full_copy`], and so in the test that damages and removes each. The
+/// markers whose presence alone matters are in [`markers`]. A log being
+/// replaced (`base-staging` and the files beside it) has a test of its own.
+const EVERY_FILE: [&str; 15] = [
+    "ballot",
+    "engine",
+    "frames.mark",
+    "producers.forgotten",
+    "raft-committed",
+    "raft-copy",
+    "raft-epoch",
+    "raft-floor",
+    "raft-purged",
+    "raft-reform-alone",
+    "raft-reserved",
+    "raft-reserved-carried",
+    "raft-snapshot",
+    "raft-stopped",
+    "segments",
+];
+
+/// The files whose presence alone changes what an open does.
+fn markers() -> [&'static str; 3] {
+    [
+        durable_mark::poison_file_name(),
+        crate::raft_copy::start::BUILDING,
+        crate::raft_log::adopted::FILE_NAME,
+    ]
 }
 
 fn segments(dir: &Path) -> Vec<PathBuf> {
     files(dir)
         .into_keys()
-        .filter(|path| {
-            let name = path.file_name().expect("name").to_string_lossy();
-            name.ends_with(".frames") && !name.starts_with("pending-")
-        })
+        .filter(|path| is_segment(path))
         .collect()
 }
 
@@ -66,7 +134,7 @@ fn clone_of(files: &BTreeMap<PathBuf, Vec<u8>>) -> TempDir {
 }
 
 async fn cut(dir: &Path, point: Offset) -> crate::Result<()> {
-    restore_copy(dir, dir, LABEL, point, Some(1), broker_config(), None).await
+    restore_as_found(dir, dir, LABEL, point, Some(1), broker_config(), None).await
 }
 
 /// **A log that starts after a gap is refused.** A snapshot that was being
@@ -153,6 +221,7 @@ async fn a_point_inside_a_provisional_segment_is_reached() {
 #[tokio::test]
 async fn an_unsynced_tail_past_the_point_is_cut() {
     let dir = committed_copy().await;
+    name_copy(dir.path());
     let segment = segments(dir.path()).pop().expect("a segment");
     let mut bytes = std::fs::read(&segment).expect("read");
     let len = bytes.len();
@@ -175,14 +244,20 @@ async fn an_unsynced_tail_past_the_point_is_cut() {
 #[tokio::test]
 async fn the_check_and_the_restore_agree_on_every_damaged_copy() {
     let dir = full_copy().await;
-    let floor = CarriedFloor {
-        offset: 12,
-        floor: 13,
-        headers: bytes::Bytes::new(),
-    };
-    carried_floor::raise(dir.path(), None, floor).expect("floor");
-    drop(VoteFile::open(dir.path()).expect("vote"));
     let whole = files(dir.path());
+    let names: BTreeSet<_> = whole
+        .keys()
+        .map(|path| path.file_name().expect("name").to_string_lossy())
+        .filter(|name| !name.starts_with("pending-") && !name.ends_with(".fidx"))
+        .map(|name| {
+            if name.ends_with(".frames") {
+                "segments".into()
+            } else {
+                name
+            }
+        })
+        .collect();
+    assert_eq!(Vec::from_iter(names), EVERY_FILE);
     let mut verdicts = Vec::new();
     // Inside the log, and its end.
     for point in [20, 30] {
@@ -193,11 +268,7 @@ async fn the_check_and_the_restore_agree_on_every_damaged_copy() {
             std::fs::remove_file(dir.path().join(path.file_name().expect("name"))).expect("remove");
             verdicts.push(cut(dir.path(), point).await.is_ok());
         }
-        for marker in [
-            durable_mark::poison_file_name(),
-            crate::raft_copy::start::BUILDING,
-            crate::raft_log::adopted::FILE_NAME,
-        ] {
+        for marker in markers() {
             let dir = clone_of(&whole);
             state_file::store(dir.path(), marker, &[]).expect("marker");
             verdicts.push(cut(dir.path(), point).await.is_ok());
@@ -214,4 +285,64 @@ async fn the_check_and_the_restore_agree_on_every_damaged_copy() {
         }
     }
     assert!(verdicts.contains(&true) && verdicts.contains(&false));
+}
+
+/// **A copy without its `raft-copy` file is refused**, since no broker opens
+/// a log that names no copy.
+#[tokio::test]
+async fn a_copy_without_its_copy_file_is_refused() {
+    let dir = full_copy().await;
+    std::fs::remove_file(dir.path().join("raft-copy")).expect("remove");
+    let err = cut(dir.path(), 28).await.expect_err("no copy id");
+    assert!(
+        err.to_string().contains("`raft-copy` file is missing"),
+        "{err}"
+    );
+}
+
+/// **A damaged table of forgotten producers is refused**, as an open refuses
+/// it, wherever it is cut short.
+#[tokio::test]
+async fn a_damaged_producer_table_is_refused() {
+    let whole = files(full_copy().await.path());
+    for len in 0..forgotten().len() {
+        let dir = clone_of(&whole);
+        std::fs::write(dir.path().join("producers.forgotten"), &forgotten()[..len]).expect("cut");
+        cut(dir.path(), 28).await.expect_err("cut short");
+    }
+}
+
+/// **A copy caught replacing its log is refused**: the open would drop the
+/// log that was cut and serve the other, or none.
+#[tokio::test]
+async fn a_copy_replacing_its_log_is_refused() {
+    let whole = files(full_copy().await.path());
+    for marker in [super::super::super::base_discard::DISCARD, ADOPTING] {
+        let dir = clone_of(&whole);
+        std::fs::write(dir.path().join(marker), b"").expect("marker");
+        let err = cut(dir.path(), 28).await.expect_err(marker);
+        assert!(err.to_string().contains("replacing its log"), "{err}");
+    }
+}
+
+/// **A damaged file in a copy moved aside earlier is refused** when the
+/// backup took it too: the open reads the reservation and the epoch of each.
+#[tokio::test]
+async fn a_damaged_earlier_copy_beside_it_is_refused() {
+    let whole = files(full_copy().await.path());
+    for name in ["raft-reserved", "raft-epoch"] {
+        let root = tempfile::tempdir().expect("root");
+        let dir = root.path().join("0");
+        let kept = root.path().join(".kept").join("0.0000000000000006");
+        for to in [&dir, &kept] {
+            std::fs::create_dir_all(to).expect("dir");
+            for (path, bytes) in &whole {
+                std::fs::write(to.join(path.file_name().expect("name")), bytes).expect("write");
+            }
+        }
+        assert_eq!(kept_copies(&dir).expect("read").len(), 1);
+        std::fs::write(kept.join(name), b"torn").expect("write");
+        let err = cut(&dir, 28).await.expect_err(name);
+        assert!(err.to_string().contains(name), "{err}");
+    }
 }
