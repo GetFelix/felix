@@ -123,6 +123,10 @@ pub(crate) fn holds_segments(dir: &Path) -> Result<bool> {
         Err(err) => return Err(err),
     }
     // A Raft group's frame log is a log too.
+    holds_frames(dir)
+}
+
+fn holds_frames(dir: &Path) -> Result<bool> {
     for entry in crate::fs::read_dir(dir)? {
         if let Some(name) = entry?.file_name().to_str()
             && crate::segment::frame::parse_frame_segment_file_name(name).is_some()
@@ -131,6 +135,20 @@ pub(crate) fn holds_segments(dir: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// [`claimed_for_raft`] for a copy of a directory, which can have lost its
+/// marker. Only Raft writes frame segments, so one that holds them without a
+/// marker is an error: opened as a record log it would read as empty.
+pub fn copied_from_raft(dir: &Path, label: &str) -> Result<bool> {
+    let marked = marked_raft(dir, label)?;
+    if !marked && holds_frames(dir)? {
+        return Err(refused(format!(
+            "{label}: {} holds a Raft log and no `{FILE_NAME}` file; copy it again",
+            dir.display()
+        )));
+    }
+    Ok(marked)
 }
 
 /// Refuse to open `dir` as a hybrid log when a Raft member wrote it.

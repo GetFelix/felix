@@ -240,7 +240,7 @@ segments would write every record twice. Here is how decoupled that leaves the
 Raft log from Felix's write path and format.
 
 **Durability stays where it is.** Fsync modes (`FsyncMode`,
-`crates/server/felix-storage/src/log/config.rs:565` `FsyncMode`), group commit
+`crates/server/felix-storage/src/log/config.rs:567` `FsyncMode`), group commit
 (`disk_log/sync.rs`, one flush serves every waiter), the flush itself
 (`disk_log/flush.rs:27` `flush`), the io_uring flusher (`io/uring_fsync.rs`),
 `F_FULLFSYNC` on macOS (`io.rs:334` `F_FULLFSYNC`) and preallocation (`io.rs:211` `preallocate`) all live
@@ -1388,7 +1388,7 @@ leader's lease must satisfy
     lease * (1 + ρ) / (1 - ρ) <= election_timeout_max
 
 so that the leader stops before any follower can vote for someone else. The
-engine sets the lease from `ρ` (`RuntimeConfig::clock_drift_ppm`, `raft/runtime.rs:93` `clock_drift_ppm`). The config refuses a lease that breaks the inequality.
+engine sets the lease from `ρ` (`RuntimeConfig::clock_drift_ppm`, `raft/runtime.rs:103` `clock_drift_ppm`). The config refuses a lease that breaks the inequality.
 
 **openraft settings.** `heartbeat_interval`, `election_timeout_min` and
 `election_timeout_max`, plus the follower-side vote refusal above. With its

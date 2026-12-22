@@ -1123,6 +1123,13 @@ impl CarriedFrom {
     }
 }
 
+/// Whether the forgotten producers saved in `dir` are sealed.
+#[cfg(feature = "raft")]
+pub(super) fn forgotten_sealed_in(dir: &Path) -> std::io::Result<bool> {
+    Ok(crate::state_file::load(dir, forgotten_file_name())?
+        .is_some_and(|bytes| crate::encryption::FileSeal::is_sealed(&bytes)))
+}
+
 /// The forgotten producers saved by [`store_forgotten`]; none when the file
 /// is absent. Unreadable is an error: the log does not have the answer, and
 /// opening without it could take a re-send as new. So is a file that holds

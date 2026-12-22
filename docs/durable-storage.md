@@ -1255,6 +1255,13 @@ stream starts empty; see [Deleting a stream](#deleting-a-stream).
 
 Invalid combinations fail at startup, not at the first publish.
 
+A shard's log is a Raft log of frames, and four settings of the record log do
+nothing for it: `FELIX_STORAGE_IO_URING`,
+`FELIX_STORAGE_COMPACTION_BYTES_PER_SEC`,
+`FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT` and
+`FELIX_DURABLE_MAX_OVERSHOOT_PERCENT`. A broker that sets one logs a warning at
+start that names it.
+
 Sealed segments are opened lazily: an open reads only each sealed segment's
 header and last index entry, and the first read that reaches a segment opens
 its file and loads its sparse index into a cache shared by every log opened
@@ -2135,6 +2142,10 @@ torn write over them is cut as before (`a_torn_last_write_is_cut`).
 
 ## Restoring to a backup point
 
+This section is about the record log. A Raft shard's copy is cut by
+`raft_copy::restore_copy`, and `raft_copy::check_copy` says, reading only,
+whether it could be: `restore-point --check` runs it on a copy just made.
+
 A backup point (see
 `docs-site/src/content/docs/deployment/backup-and-restore.md`) records one
 committed offset per shard log. The shard's directories are copied while its
@@ -2179,7 +2190,10 @@ one. A broker the restore skipped starts with an empty data directory.
 
 `felixctl data inspect segments <data-dir>` reports, read-only, without starting a broker, every shard's
 segments, whether their records and indexes verify, and what startup would do
-with each one. `felixctl data inspect records <data-dir> <tenant/namespace/name/shard> --offset N`
+with each one. It reads a Raft shard's frames through the same checks an open makes, and
+a directory it cannot read is an error. It takes no key, so it checks a sealed file's
+stored bytes and names it as not opened. For the record logs of releases before 0.8,
+`felixctl data inspect records <data-dir> <tenant/namespace/name/shard> --offset N`
 decodes the records around one offset: read-only, seeking with the sparse index (checked, not
 trusted), and stopping at the first record that does not verify. It runs the same recovery plan
 to tell a torn tail from damage and to leave out a rollover's leftover segments. See "A broker

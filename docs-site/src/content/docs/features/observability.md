@@ -336,6 +336,7 @@ The next section shows how to find it.
 Raft reports a stopped copy on the broker that holds it, as a count:
 
 ```prometheus
+felix_broker_raft_shards_open_failed                # copies this broker cannot open; opens are tried again with a backoff
 felix_broker_raft_shards_stopped_on_storage_error   # copies stopped by a storage error, such as a failed fsync
 felix_broker_raft_membership_stuck                  # groups this broker leads whose membership step cannot go through
 ```
@@ -455,6 +456,7 @@ under-replication alerts if you change `FELIX_SHARD_RESTORE_AFTER_MS`.
 | `FelixBrokerHeartbeatStale` | Heartbeat age over 10 s for 1 minute | warning | The broker is two beats from being declared down (default expiry 15 s). |
 | `FelixCredentialExpiring` | Less than 300 s left on the node credential, or already expired (a value of -1 means the token has no expiry and is ignored) | warning | The heartbeat carries it, so expiry stops the broker serving. Keep this below the token lifetime you issue. |
 | `FelixRevocationFeedStale` | No good revocation poll for 60 s | warning | A revoked token is still accepted for new sessions. |
+| `FelixRaftShardOpenFailed` | `felix_broker_raft_shards_open_failed` above 0 for 5 minutes | critical | This broker cannot open its copy of a shard, for example because the log is damaged. `felixctl inspect shard` shows the error. See [A broker will not start, or will not open a shard](/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard). |
 | `FelixRaftShardStopped` | `felix_broker_raft_shards_stopped_on_storage_error` above 0 for 15 minutes | critical | A copy stopped on a storage error is in no majority. `shard_inspect` on the broker shows the term and the error. |
 | `FelixRaftMembershipStuck` | `felix_broker_raft_membership_stuck` above 0 for 15 minutes | warning | A voter change does not go through, so a drain or a replacement does not finish. The broker log names the groups. |
 | `FelixRaftShardsOffPlacement` | `felix_broker_raft_shards_off_placement` above 0 for 1 hour | warning | A shard's voters are not the brokers placement names. Do not stop a drained broker while it holds. Raise the hour if copying your largest shard takes longer. |

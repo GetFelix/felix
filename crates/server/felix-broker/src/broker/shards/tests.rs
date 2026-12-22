@@ -398,9 +398,11 @@ mod engine_log {
                 index_spacing_bytes: 4096,
                 preallocate: false,
                 repair_checksum_tail: false,
+                verify_all: false,
                 keys: None,
             },
             fsync_mode: felix_storage::log::FsyncMode::None,
+            max_records_per_read: 10_000,
             sealed_cache: felix_storage::log::SealedFileCache::new(256),
         };
         let frames = FrameStore::open(dir.path(), "t1/ns/orders/0", config).expect("open");

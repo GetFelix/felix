@@ -55,9 +55,11 @@ impl Store for FrameStore {
                 index_spacing_bytes: 48,
                 preallocate: false,
                 repair_checksum_tail: false,
+                verify_all: false,
                 keys: None,
             },
             fsync_mode: FsyncMode::OnCommit,
+            max_records_per_read: 10_000,
             sealed_cache: crate::log::SealedFileCache::new(256),
         }
     }
