@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797929822012,
+  "lastUpdate": 1797931307384,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88972,6 +88972,58 @@ window.BENCHMARK_DATA = {
             "range": "37990.11",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1647114.99\nmean: 1639147.81\nstdev: 37990.11\ncv: 2.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb25467c93d37e956cc9b95a54e8d81e919f61b6",
+          "message": "Backups of busy caches, and reports for shards that cannot open (#4057)\n\nFour fixes, the same as on release/0.8. All of them are about copies and shards that fail without anyone being told.\n\n**A live backup of a busy cache can be restored (#4014).** The cache compacted its log while the copy was being made, so the copy could no longer reach the backup point. Taking a point now holds cache snapshots back for ten minutes. The hold ends early at 1 GiB of new log for a shard or 5 GiB for a broker.\n\n**`felixctl data restore-point --check DIR` tests a copy right after it is made (#4014).** It uses the same checks as the restore. It cannot notice every missing file. The runbook lists the files to copy.\n\n**Two storage settings work on Raft shards again (#4016).** These are `FELIX_DURABLE_VERIFY_ALL_ON_OPEN` and `FELIX_DURABLE_MAX_RECORDS_PER_READ`. The broker warns at start about four others that have no effect.\n\n**A shard that cannot open is reported (#4017).** There is a counter, a gauge, an alert, and the error in `felixctl inspect shard`. The broker retries less and less often, at most ten minutes apart, so one damaged log does not hold up the other shards.\n\n**`felixctl data inspect segments` checks Raft shards (#4018).** It used to call every one of them clean.\n\nReviewed in three rounds. On main the check also reads the keyring, and says that it cannot check encrypted copies yet (#4039).\n\nSpec-Unaffected: when a cache snapshot is taken, operator checks, metrics, settings and docs. Group membership, elections, commit and the lease rules do not change.",
+          "timestamp": "2026-12-22T09:15:29Z",
+          "tree_id": "2df190fd20d3f73e76662cca51c1efe86d9299b2",
+          "url": "https://github.com/GetFelix/felix/commit/eb25467c93d37e956cc9b95a54e8d81e919f61b6"
+        },
+        "date": 1797931306750,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 632236.9,
+            "range": "52273.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 632236.90\nmean: 653099.28\nstdev: 52273.81\ncv: 8.00%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 632236.9,
+            "range": "52273.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 632236.90\nmean: 653099.28\nstdev: 52273.81\ncv: 8.00%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 166014.22,
+            "range": "1974.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 166014.22\nmean: 165570.06\nstdev: 1974.93\ncv: 1.19%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1660142.17,
+            "range": "19749.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1660142.17\nmean: 1655700.60\nstdev: 19749.35\ncv: 1.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
