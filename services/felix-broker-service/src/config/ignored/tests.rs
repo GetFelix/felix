@@ -32,10 +32,7 @@ const ACTS_ELSEWHERE: &[(&str, &str)] = &[
 ];
 
 /// Settings a Raft shard does not act on yet, each with its issue.
-const OPEN_ISSUES: &[(&str, &str)] = &[
-    ("FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS", "#4015"),
-    ("FELIX_DURABLE_OFFLOAD_DIR", "#4009"),
-];
+const OPEN_ISSUES: &[(&str, &str)] = &[("FELIX_DURABLE_OFFLOAD_DIR", "#4009")];
 
 fn is_storage_setting(name: &str) -> bool {
     name.starts_with("FELIX_DURABLE_") || name.starts_with("FELIX_STORAGE_")

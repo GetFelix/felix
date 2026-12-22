@@ -42,7 +42,7 @@ impl StagingStore for FrameStore {
     type Config = FrameStoreConfig;
 
     fn open_staging(dir: &Path, label: String, config: &FrameStoreConfig) -> crate::Result<Self> {
-        FrameStore::open(dir, &label, *config)
+        FrameStore::open(dir, &label, config.clone())
     }
 
     fn close_staging(&self) -> impl Future<Output = crate::Result<()>> + Send {

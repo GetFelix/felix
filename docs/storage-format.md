@@ -993,7 +993,9 @@ control plane's metadata log still stores entries as records (see
 - **Sealed segments open by their tail.** Their index is loaded and only
   the frames after its last entry are checked, as for record segments; a
   missing or stale index, or a tail that does not check out, costs a full
-  scan.
+  scan. The index is then dropped. A read that needs it loads it again with
+  the same checks: see "Sealed segments are opened lazily" in
+  `docs/durable-storage.md`.
 - **Truncation goes from the end.** Segments wholly past the cut are
   removed newest first, each removal synced, then the segment holding the
   cut is cut at a frame boundary and synced. A crash leaves a prefix,

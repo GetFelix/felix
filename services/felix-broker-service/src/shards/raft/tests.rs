@@ -2443,7 +2443,7 @@ async fn an_open_member_holds_its_log_directory() {
     };
 
     let frames = felix_storage::raft_log::FrameStoreConfig::from(&config);
-    let second = felix_storage::raft_log::FrameStore::open(&dir, &label, frames);
+    let second = felix_storage::raft_log::FrameStore::open(&dir, &label, frames.clone());
     assert!(
         matches!(second, Err(felix_storage::StorageError::Io(ref err))
             if err.kind() == std::io::ErrorKind::ResourceBusy),
