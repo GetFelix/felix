@@ -56,7 +56,7 @@ felix_ab() {
   [ -n "${fsync}" ] && env="$(printf '%s' "${env}" | sed -E "s/FELIX_DURABLE_FSYNC_MODE=[a-z_]+/FELIX_DURABLE_FSYNC_MODE=${fsync}/")"
   if [ "${RESUME}" = 1 ] && [ -e "${OUT}/cells/$(tagged "${name}")/done" ]; then log "skip ${name} (done)"; return 0; fi
   nats_agent_on "${NATS_VM}" "nats-agent stop
-felix-agent wipe
+$(felix_clear_cmd)
 nats-agent trim" > "${OUT}/system/nats/ab-felix-prep.txt" 2>&1 || {
     echo "!! could not hand the broker to Felix; see ${OUT}/system/nats/ab-felix-prep.txt" >&2
     FAILED_CELLS="${FAILED_CELLS} ${name}"; return 0; }
@@ -66,7 +66,7 @@ nats-agent trim" > "${OUT}/system/nats/ab-felix-prep.txt" 2>&1 || {
   # shellcheck disable=SC2086 # FELIX_BEST_ENV is a list of KEY=VALUE words
   stage "${FELIX_BEST_REF}" ${env}
   # shellcheck disable=SC2046 # ingest_flags prints words
-  CELL_LOADGEN_ENV="${FELIX_BEST_CLIENT_ENV}" cell "${name}" "${NGEN}" \
+  CELL_LOADGEN_ENV="${FELIX_BEST_CLIENT_ENV}" felix_cell "${stream}" "${name}" "${NGEN}" \
     $(PAYLOAD="${p}" BATCH="${b}" IN_FLIGHT="${f}" ingest_flags "${stream}" "${AB_KEYS}" "${PUBS_PER_GEN}")
 }
 

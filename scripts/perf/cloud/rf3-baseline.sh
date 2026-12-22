@@ -19,8 +19,10 @@
 # Latency cells publish without a key, so all of it lands on shard 0. Both arms put that shard's
 # leader on this broker (zone 1, beside the generators); else placement decides the distance.
 : "${LAT_LEADER:=0}"
+: "${LF_WAIT_SECS:=45}"   # brokers pick up finalized features on their next control-plane contact
 
 CURRENT_ARM=""
+: "${ARM_DIR:=${OUT}/rf3}"   # campaign-final.sh keeps its own
 
 arm_of() { case "$1" in rf3-base-*) echo base ;; *) echo new ;; esac; }
 arm_build() { if [ "$1" = base ]; then echo "${BASELINE_SHA}"; else echo "${BUILD_SHA}"; fi; }
@@ -32,7 +34,7 @@ twin_of() { echo "rf3-${1#rf3-base-}"; }
 # record_arms: the builds OUT was measured with. Cells are keyed by name, so another build, or a
 # run that drops the baseline halfway, would mix results.
 record_arms() {
-  local f="${OUT}/rf3/arms" want
+  local f="${ARM_DIR}/arms" want
   if [ -z "${BASELINE_SHA}" ]; then
     [ ! -s "${f}" ] || { echo "!! ${OUT} holds a baseline comparison; set BASELINE_REF again or use a new OUT" >&2; return 1; }
     return 0
@@ -68,14 +70,14 @@ unpair_stale() {
 # ensure_arm_builds: both broker builds served by generator 0 and listed in the inventory (a
 # reseed installs what it lists), and both loadgens kept side by side on every generator.
 ensure_arm_builds() {
-  local arm sha channel
+  local arm sha
   for arm in new base; do
     sha="$(arm_build "${arm}")"
     if ! grep '^BROKER_LABELS=' "${here}/sessions/${SESSION}.env" | tr '"=' '  ' | grep -qw "${sha}" \
         || ! agent_on "${GENS[0]}" "test -s /srv/felix/${sha}/SHA256SUMS" >/dev/null 2>&1; then
       plog "build: ${arm} ${sha:0:8} is not on generator 0; deploy-ref.sh (15-25 min)"
-      SESSION="${SESSION}" "${here}/deploy-ref.sh" "${sha}" > "${OUT}/rf3/build-${arm}.txt" 2>&1 \
-        || { plog "FAIL build ${arm} (see ${OUT}/rf3/build-${arm}.txt)"; return 1; }
+      SESSION="${SESSION}" "${here}/deploy-ref.sh" "${sha}" > "${ARM_DIR}/build-${arm}.txt" 2>&1 \
+        || { plog "FAIL build ${arm} (see ${ARM_DIR}/build-${arm}.txt)"; return 1; }
     fi
   done
   for arm in new base; do
@@ -83,13 +85,9 @@ ensure_arm_builds() {
     par_on "${OUT}/system" lgcheck "test \"\$(cat /etc/felix/loadgen.arm-${arm}.ref)\" = ${sha}
 test -x /usr/local/bin/felix-loadgen.arm-${arm}" "${GENS[@]}" && continue
     if ! par_on "${OUT}/system" lgcheck "grep -q ${sha} /etc/felix/loadgen.ref" "${GENS[@]}"; then
-      # A release pins its own compiler, and rustup may be set not to fetch one on demand.
-      channel="$(git -C "${here}" show "${sha}:rust-toolchain.toml" 2>/dev/null | sed -n 's/^channel *= *"\(.*\)"/\1/p')"
-      [ -z "${channel}" ] || par_on "${OUT}/system" toolchain "sudo -u felix env HOME=/home/felix /home/felix/.cargo/bin/rustup toolchain install ${channel} --profile minimal --component rustfmt,clippy" "${GENS[@]}" \
-        || plog "WARN could not install Rust ${channel} on every generator"
       plog "build: ${arm} loadgen ${sha:0:8}"
-      SESSION="${SESSION}" "${here}/deploy-loadgen.sh" "${sha}" > "${OUT}/rf3/build-loadgen-${arm}.txt" 2>&1 \
-        || { plog "FAIL loadgen ${arm} (see ${OUT}/rf3/build-loadgen-${arm}.txt)"; return 1; }
+      SESSION="${SESSION}" "${here}/deploy-loadgen.sh" "${sha}" > "${ARM_DIR}/build-loadgen-${arm}.txt" 2>&1 \
+        || { plog "FAIL loadgen ${arm} (see ${ARM_DIR}/build-loadgen-${arm}.txt)"; return 1; }
     fi
     par_on "${OUT}/system" lgstash "grep -q ${sha} /etc/felix/loadgen.ref
 install -m 0755 /usr/local/bin/felix-loadgen /usr/local/bin/felix-loadgen.arm-${arm}
@@ -137,7 +135,7 @@ d = json.load(sys.stdin)
 print(\"__FEAT_BEGIN__serving=%d enabled=%s__FEAT_END__\" % (d[\"serving_nodes\"], \",\".join(sorted(d[\"enabled\"]))))'" 2>/dev/null | extract_between FEAT)"
     case "${out}" in "serving=${NBROKERS} "*) break ;; esac
   done
-  echo "${out}" > "${OUT}/rf3/features-${arm}.txt"
+  echo "${out}" > "${ARM_DIR}/features-${arm}.txt"
   case "${out}" in
     "serving=${NBROKERS} "*) ;;
     *) plog "FAIL ${arm}: fleet answered '${out:-nothing}', want ${NBROKERS} brokers serving"; return 1 ;;
@@ -150,9 +148,13 @@ print(\"__FEAT_BEGIN__serving=%d enabled=%s__FEAT_END__\" % (d[\"serving_nodes\"
 }
 
 # ------------------------------------------------------------- the switch
+# arm_streams: recreate what the seed made before the features were on. Durable cells
+# recreate their own stream.
+arm_streams() { reset_streams perf-quorum; }
+
 seed_arm_once() {
   local arm="$1" build="$2" log why vm files=()
-  log="${OUT}/rf3/reseed-${arm}-$(date +%H%M%S).txt"
+  log="${ARM_DIR}/reseed-${arm}-$(date +%H%M%S).txt"
   # Trimmed as well as wiped, so a block does not inherit the last one's worn blocks.
   par_on "${OUT}/system" armstop "felix-agent wipe
 fstrim /data || echo trim=failed" "${BROKER_VMS[@]}" || { plog "WARN ${arm}: could not wipe every broker"; return 1; }
@@ -173,8 +175,7 @@ fstrim /data || echo trim=failed" "${BROKER_VMS[@]}" || { plog "WARN ${arm}: cou
   fi
   arm_features_on "${arm}" || return 1
   sleep "${LF_WAIT_SECS}"
-  # The seed made this one before the features were on; durable cells recreate theirs.
-  reset_streams perf-quorum || return 1
+  arm_streams || return 1
   par_on "${OUT}/system" running "felix-agent snapshot --env --running" "${BROKER_VMS[@]}" "$(cp_vm)" || return 1
   for vm in "${BROKER_VMS[@]}" "$(cp_vm)"; do files+=("${OUT}/system/${vm}.running.txt"); done
   why="$(check_running "${build}" "${files[@]}")" || { plog "FAIL ${arm}: $(printf '%s' "${why}" | tr '\n' ';')"; return 1; }
@@ -191,7 +192,7 @@ seed_arm() {
     plog "arm ${arm} (${build:0:8}): wipe and seed, attempt ${try}"
     if seed_arm_once "${arm}" "${build}"; then
       CURRENT_ARM="${arm}"
-      plog "arm ${arm}: formed; $(cat "${OUT}/rf3/features-${arm}.txt")"
+      plog "arm ${arm}: formed; $(cat "${ARM_DIR}/features-${arm}.txt")"
       return 0
     fi
   done
@@ -240,7 +241,7 @@ echo \"__PIN_BEGIN__\$(head -n 1 /tmp/pin.plan) move=\${code}__PIN_END__\"" 2>/d
     if [ "${out}" = "leader=${want} inflight=0 move=-" ]; then
       placement_pause
       [ "${PLACEMENT_PAUSED}" = 1 ] || return 1
-      echo "${out}" > "${OUT}/rf3/last-lat-leader.txt"
+      echo "${out}" > "${ARM_DIR}/last-lat-leader.txt"
       return 0
     fi
     [ "$(date +%s)" -lt "${deadline}" ] || break
@@ -257,16 +258,16 @@ echo \"__PIN_BEGIN__\$(head -n 1 /tmp/pin.plan) move=\${code}__PIN_END__\"" 2>/d
 check_cell() {
   local name="$1" durable="$2" arm build dir vm line why="" syncs n=0 files=()
   arm="$(arm_of "${name}")"; build="$(arm_build "${arm}")"; dir="${OUT}/cells/${name}"
-  mv "${OUT}/rf3/${name}.cp.txt" "${dir}/$(cp_vm).before.txt" 2>/dev/null
+  mv "${ARM_DIR}/${name}.cp.txt" "${dir}/$(cp_vm).before.txt" 2>/dev/null
   for vm in "${BROKER_VMS[@]}" "$(cp_vm)"; do files+=("${dir}/${vm}.before.txt"); done
   why="$(check_running "${build}" "${files[@]}")"
   {
     echo "arm=${arm} build=${build}"
     for vm in "${BROKER_VMS[@]}" "$(cp_vm)"; do echo "${vm} running=$(running_ref "${dir}/${vm}.before.txt")"; done
     echo "loadgen=$(arm_loadgen "${arm}") $(cat "${OUT}"/system/*.lgarm.txt 2>/dev/null | grep '^lg\.sha256=' | sort -u | tr '\n' ' ')"
-    echo "features $(cat "${OUT}/rf3/features-${arm}.txt" 2>/dev/null)"
-    echo "replication $(cat "${OUT}/rf3/last-replication.txt" 2>/dev/null)"
-    case "${name}" in *-lat-*) echo "latency shard 0 $(cat "${OUT}/rf3/last-lat-leader.txt" 2>/dev/null)" ;; esac
+    echo "features $(cat "${ARM_DIR}/features-${arm}.txt" 2>/dev/null)"
+    echo "replication $(cat "${ARM_DIR}/last-replication.txt" 2>/dev/null)"
+    case "${name}" in *-lat-*) echo "latency shard 0 $(cat "${ARM_DIR}/last-lat-leader.txt" 2>/dev/null)" ;; esac
   } > "${dir}/identity.txt"
   for vm in "${BROKER_VMS[@]}"; do
     while IFS= read -r line; do

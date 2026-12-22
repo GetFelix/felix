@@ -10,6 +10,21 @@ nats_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 here="$(cd "${nats_dir}/.." && pwd)"
 # shellcheck source=scripts/perf/cloud/cells.sh
 source "${here}/cells.sh"
+# shellcheck source=scripts/perf/cloud/rf3-streams.sh
+source "${here}/rf3-streams.sh"
+
+# FELIX_RESET=recreate empties Felix's durable stream by recreating it, where a 0.8 broker would
+# not lead its shards after a wipe. The default, wipe, clears the whole directory.
+felix_clear_cmd() { if [ "${FELIX_RESET:-wipe}" = recreate ]; then echo "systemctl stop felix-broker"; else echo "felix-agent wipe"; fi; }
+felix_cell() {   # felix_cell <stream> <cell arguments>...
+  local stream="$1"
+  shift
+  if [ "${FELIX_RESET:-wipe}" = recreate ] && [ "${stream}" = perf-durable ]; then
+    WIPE_DURABLE=0 DURABLE_PREP=fresh_durable durable_cell "$@"
+  else
+    cell "$@"
+  fi
+}
 
 # Pinned releases, checked against the SHA256SUMS published with each.
 # https://github.com/nats-io/nats-server/releases/tag/v2.15.0

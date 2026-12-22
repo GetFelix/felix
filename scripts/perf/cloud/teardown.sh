@@ -11,3 +11,5 @@ source "${here}/lib.sh"
 group="felix-perf-${SESSION}"
 provider_check
 provider_teardown
+ledger="${SPEND_LEDGER:-${here}/sessions/logs/spend.log}"
+[ "${DRY_RUN:-0}" = 1 ] || [ ! -s "${ledger}" ] || echo "$(date +%s) ${SESSION} stop" >> "${ledger}"

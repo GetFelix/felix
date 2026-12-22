@@ -92,7 +92,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(got.stderr, "")
         self.assertNotIn("base", " ".join(self.cells(got.stdout)))
         self.assertNotIn("smoke", got.stdout)
-        self.assertIn("TEARDOWN_AFTER_H=12", self.dry("--print-provision").stdout)
+        self.assertIn("TEARDOWN_AFTER_H=3 ", self.dry("--print-provision").stdout)
 
     def test_every_baseline_cell_has_a_twin_and_blocks_alternate(self):
         names = self.cells(self.dry(BASELINE_REF=BASE, **SKIP).stdout)

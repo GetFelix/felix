@@ -279,9 +279,9 @@ validates it with the control plane's own OIDC validator.
   `RELEASE_URL` or the `RELEASE_TAG` release. Every generator **builds**
   `felix-loadgen` from `LOADGEN_REF` (default `main`) once, before any run.
 - **Budget guardrails**: everything is in the one group; `teardown.sh`
-  deletes it; `session.sh` stamps an `autoTeardownAfter` tag at +8h as the
-  backstop for a wedged session (enforce it with a subscription automation
-  rule, or just check the tag when you log in).
+  deletes it. On Azure, `session.sh` sets each VM's auto-shutdown time to
+  `TEARDOWN_AFTER_H` (8) hours ahead, at which Azure deallocates it. The
+  `autoTeardownAfter` tag only marks a group left behind; nothing acts on it.
 - **Honesty rules**: compare only within a session; keep the machines
   otherwise idle during `run.sh`; every published number cites the
   `session.json` beside it.
@@ -430,17 +430,33 @@ release write-up needs (all default to `0`/empty, which is the full plan):
 | `SKIP_DF=1` | Drop the shipped-defaults stage (`df`) and its paired `rab` arm. |
 | `SKIP_SW=1` | Drop the listener and receive-window sweeps. |
 | `SKIP_NATS_LAT=1` | Drop the NATS latency block. |
-| `BASELINE_REF=v0.6.2` | A paired baseline arm (the `rab` step): that release's broker and loadgen run interleaved with `BUILD_SHA` on the same VMs, so the delta is valid. The ref is resolved with local `git rev-parse`; a 40-char sha also works. `RELEASE_SHA` sets the same thing directly. Both arms run on the baseline release's loadgen, so only the broker differs. The baseline sha is recorded in `final/baseline-sha`; a resume with another `BASELINE_REF` into the same results dir is refused. |
+| `BASELINE_REF=v0.6.2` | A paired baseline arm (the `rab` step): that release's broker and loadgen run alternating with `BUILD_SHA` on the same VMs. See "The baseline arm" below. It needs `SKIP_GATE=1`. The ref is resolved with local `git rev-parse`; a 40-char sha also works. `RELEASE_SHA` sets the same thing directly. The baseline sha is recorded in `final/baseline-sha`; a resume with another `BASELINE_REF` into the same results dir is refused. |
 | `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
+| `SKIP_NATS_TUNE=1` | Drop the NATS stream-count tune; the pairings use `KEYS` (48) streams. |
+| `SKIP_M2_FF=1` | Drop the matrix's fire-and-forget cells, except the headline one. |
 
-The slimmed plan below is about 17 h of the default `MAX_HOURS=18`; retries
-would force a trim, so set `MAX_HOURS=22` for it.
+**The baseline arm.** `rab-rel-*` cells run the baseline and `rab-base-*` cells run
+`BUILD_SHA`, in blocks of new, old, old, new. Each arm has its own broker, control plane
+and `felix-loadgen`. One load generator for both would be fairer, but none works: a 0.8
+broker refuses the v0.6.2 client and a 0.8 client refuses a v0.6.2 broker, with one
+broker as with three. Each switch wipes the broker's data, restarts the control plane
+empty and seeds again. The checks and `identity.txt` are those of the cluster campaign
+([Paired baseline](#paired-baseline)). The arm runs first, so a baseline that does not
+work stops the campaign before the rest is paid for.
 
-A refresh with no gate, defaults stage, sweeps or NATS latency:
+**Durable cells** start on a stream that was just deleted and created again, on a trimmed
+disk. They do not wipe `/data/felix`: a 0.8 broker that loses its directory comes back as
+a new copy and cannot lead a shard whose only copy was the old one.
+
+**A $45 session.** These settings cover the single broker with its v0.6.2 arm, ten NATS
+pairings and the cluster with its baseline. The dry runs give $21.5 and $19.7, $41.2
+together, with provisioning, builds, setup and the smoke cells. Untrimmed it is $51.2.
 
 ```bash
-SESSION=<name> BUILD_SHA=<sha> SKIP_GATE=1 SKIP_DF=1 SKIP_SW=1 SKIP_NATS_LAT=1 \
-  BASELINE_REF=v0.6.2 RAB_ONLY_HEADLINE=1 ./campaign-final.sh --dry-run
+export BUILD_SHA=<sha> BASELINE_REF=v0.6.2
+SESSION=<single> SKIP_GATE=1 SKIP_DF=1 SKIP_SW=1 SKIP_NATS_LAT=1 RAB_ONLY_HEADLINE=1 MAX_HOURS=22 \
+  SKIP_NATS_TUNE=1 SKIP_M2_FF=1 CURVE_TRIALS=1 ./campaign-final.sh --dry-run --trim=8
+SESSION=<cluster> SKIP_LATP=1 SKIP_CACHE=1 SKIP_LF=1 SKIP_FAIL=1 ./campaign-rf3.sh --dry-run --trim=4
 ```
 
 It starts and repairs the deallocated session, runs the preflight, records
@@ -451,6 +467,26 @@ the sweeps, in that priority order. The dry run trims the plan to fit
 `sessions/logs/final-campaign.log`; results land in
 `sessions/<name>-final-results/`. Brokers and clients run at product defaults
 apart from the overrides listed at the top of the script.
+
+**Stopping and spending** (`campaign-lib.sh`, both campaigns):
+
+- Before it starts a VM, a campaign sets the auto-shutdown time of every VM in Azure,
+  which then deallocates them even if this machine is off. The time is `MAX_HOURS` ahead,
+  or when `MAX_SPEND` ($45) runs out if that is sooner. If a time cannot be set, the
+  campaign does not start. The subscription needs the `Microsoft.DevTestLab` resource
+  provider registered.
+- `sessions/logs/spend.log` records when each session started and stopped, and its price,
+  so one `MAX_SPEND` covers both campaigns. `session.sh` starts the clock when the VMs
+  exist. Use a new `SPEND_LEDGER` file for a new budget. These are list-price estimates,
+  not Azure's bill.
+- Before each cell and NATS block, the campaign stops if that work would pass the time.
+- On success, failure or a signal, the VMs in the inventory are deallocated, and the
+  campaign exits non-zero unless a listing shows all of them deallocated. A signal during
+  a cell is handled when the current remote call returns; a NATS block is stopped at once.
+- `NO_DEALLOC=1` keeps the VMs after a clean run for `KEEP_HOURS` (1). A failed run is
+  deallocated anyway.
+- Every `az` call is bounded: `RUNCMD_TIMEOUT` (900 s, 2700 s for builds) for
+  run-command and `AZ_TIMEOUT` (600 s) for the rest.
 
 **Exact conditions.** Every main-campaign Felix cell runs the durability
 profile, set explicitly on the broker: `FELIX_ACK_ON_COMMIT=1` (acked
@@ -566,26 +602,25 @@ for the session); `PRICE_BROKER`, `PRICE_GEN` and `PRICE_CP` override them (at
 $0.33, $0.172 and $0.086 the session is $1.76/h). The plan is trimmed until the estimate (cells, setup, the post-finalize restart
 and wait, stream recreations, one reserved full reset) leaves 45 minutes under
 `MAX_HOURS` (8); the dry run names what it dropped and prints the slack. Every
-`az` call is bounded (`RUNCMD_TIMEOUT` 900 s for run-command, `AZ_TIMEOUT` 600 s), and
-deallocation uses the inventory's explicit VM list and counts as done only when a
-listing shows every VM deallocated.
+`az` call is bounded, and the spend stop and deallocation are those described under
+[the final campaign driver](#the-final-campaign-driver).
 
 #### Paired baseline
 
 `BASELINE_REF=v0.6.2` measures that release on the same VMs in the same session,
-next to `BUILD_SHA`. Without it the campaign is unchanged.
+next to `BUILD_SHA`. Without it only `BUILD_SHA` is measured.
 
 ```bash
 export SESSION=<name> BUILD_SHA=<sha> BASELINE_REF=v0.6.2 SKIP_LATP=1 SKIP_CACHE=1 SKIP_LF=1 SKIP_FAIL=1
 ./campaign-rf3.sh --print-provision                                  # builds both releases while provisioning
 ./campaign-rf3.sh --dry-run
-MAT_TRIALS=0 LAT_TRIALS=0 NO_DEALLOC=1 ./campaign-rf3.sh             # smoke cells only; leaves the VMs running and billing
+MAT_TRIALS=0 LAT_TRIALS=0 NO_DEALLOC=1 ./campaign-rf3.sh             # smoke cells only; Azure stops the VMs after KEEP_HOURS
 nohup ./campaign-rf3.sh &                                            # the rest
 ```
 
 With those four steps skipped, the plan goes from 24 cells, 4.5 h and $9 to 52
-cells, 9.4 h and $19. The default `MAX_HOURS` is 11 with a baseline. The hours leave
-out the builds made while provisioning.
+cells, 9.4 h and $19. The default `MAX_HOURS` is 11 with a baseline. The last line of the
+dry run adds the time for provisioning and builds.
 
 **Order.** The `m` and `lat` cells run on both arms with the same flags; baseline
 cells are named `rf3-base-*`. A block is one trial of all of them on one arm, and the
@@ -622,6 +657,14 @@ Both durable acks mean two fsynced copies out of three, so an acked record survi
 loss of any one broker. v0.6.2 always waits for the leader's own fsync and 0.8 does not
 have to. State that next to any published comparison.
 
+An in-memory `Quorum` stream is one unreplicated copy in both versions, whatever its
+replication factor, so a page must not suggest that it is replicated. In December 2026
+`performance.html` says so on the card itself: "An in-memory stream keeps one copy of each
+record, on its shard's leader, and the shards are spread over the three brokers." But the
+card sits under the heading "Three brokers, three copies" and the status "0.6.0 · three
+brokers · replication factor 3", which suggest the opposite. Move the card out of that
+section, or limit both lines to durable streams.
+
 **Latency cells** publish without a key, which puts every record on shard 0. In both
 arms its leader is moved to broker 0 (`LAT_LEADER`), in the generators' zone;
 otherwise placement would decide how far each arm's requests travel.
@@ -638,8 +681,9 @@ between, a cell whose other half had not run is moved to `cells-unpaired/` and m
 again with it, because the VMs may be on other hosts. The campaign exits non-zero while
 any pair is incomplete.
 
-`python3 -m unittest scripts/perf/cloud/test_rf3_baseline.py` runs the plan and whole
-campaigns against a pretend cluster, with no cloud access.
+`python3 -m unittest scripts/perf/cloud/test_rf3_baseline.py` and `test_campaign_final.py`
+beside it run whole campaigns against a pretend cluster, with no cloud access. The second
+covers the timeouts, the spend stop and deallocation in both campaigns.
 
 ### What is committed, and what is not
 
@@ -764,7 +808,8 @@ Matched:
   Felix broker is stopped during NATS cells and NATS during Felix cells.
 - **Starting state.** Every NATS cell starts on an empty `/data/nats`, with
   `fstrim /data` and the page cache dropped. Felix durable cells wipe
-  `/data/felix` and drop the cache but do not trim; the cells in
+  `/data/felix` and drop the cache but do not trim (under `campaign-final.sh` they
+  recreate the stream and do trim); the cells in
   `interleave.sh` trim before both systems, so quote those when the drives'
   state could matter.
 - **Load.** 4 generators x `PUBS_PER_GEN` (16) publishers, the payload sizes
@@ -874,7 +919,8 @@ same thing the same way:
 Cells are `felix-lat-<pair>-p<size>-t<n>` and `nats-lat-<pair>-p<size>-t<n>`.
 Each trial runs Felix and NATS back to back, Felix first on odd trials and
 NATS first on even ones. With the default `TRIALS=3`, Felix goes first twice.
-Every cell starts from a wiped, trimmed store, with the other system stopped
+Every cell starts from a wiped, trimmed store (a recreated stream for Felix under
+`campaign-final.sh`), with the other system stopped
 and the NIC MTU the Felix cells recorded. NATS connects over TLS with the
 `install.sh` CA. The JetStream streams are R1, as Felix runs RF=1.
 

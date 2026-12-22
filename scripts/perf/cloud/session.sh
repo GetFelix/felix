@@ -170,6 +170,12 @@ BROKER_LOCAL_SSDS=${BROKER_LOCAL_SSDS}
 GINV
 fi
 echo ">> inventory: ${here}/sessions/${SESSION}.env"
+if [ "${CLOUD}" = azure ] && [ "${DRY_RUN:-0}" != 1 ]; then
+  # Billing has started, and provisioning can still fail or hang. A campaign adds its price.
+  mkdir -p "${here}/sessions/logs"
+  echo "$(date +%s) ${SESSION} start" >> "${SPEND_LEDGER:-${here}/sessions/logs/spend.log}"
+  provider_stop_after 3 || echo "!! could not set the VMs' auto-shutdown; they run until you stop them" >&2
+fi
 
 # Wait for cloud-init via run-command (not SSH): the loadgen writes the
 # felix-provisioned marker only after building the instrument, which is the
@@ -218,6 +224,9 @@ ASSIGNMENTS_OUT="${here}/sessions/${SESSION}-results/system/assignments.txt" \
 
 echo ">> auto-teardown backstop at +${TEARDOWN_AFTER_H:-8}h"
 provider_set_backstop "${TEARDOWN_AFTER_H:-8}"
+if [ "${CLOUD}" = azure ] && [ "${DRY_RUN:-0}" != 1 ]; then
+  provider_stop_after "${TEARDOWN_AFTER_H:-8}" || echo "!! could not set the VMs' auto-shutdown; they run until you stop them" >&2
+fi
 
 echo ">> ready. Next: a driver (session-a.sh / session-b.sh / session-c.sh) or run.sh, e.g."
 echo "   SESSION=${SESSION} ${here}/session-a.sh"

@@ -22,12 +22,34 @@ _az_subscription() {
 # The binary is looked up once: `command az` inside a function named az misbehaves in a
 # backgrounded function on bash 3.2 (macOS).
 _AZ_BIN=$(type -P az || true)
+#
+# A campaign exports RUNCMD_TIMEOUT and AZ_TIMEOUT (seconds) so a hung call cannot outlast the
+# loop that polls through it. The limits belong here because this function replaces any az a
+# caller defined. Unset, a call takes as long as it takes.
 az() {
+  local limit="${AZ_TIMEOUT:-}"
   _az_subscription || return 1
+  [ "${1:-} ${2:-}" != "vm run-command" ] || limit="${RUNCMD_TIMEOUT:-}"
   case "${1:-}" in
-    bicep|version) "${_AZ_BIN:?az is not installed}" "$@" ;;
-    *) "${_AZ_BIN:?az is not installed}" "$@" --subscription "${AZURE_SUBSCRIPTION_ID}" ;;
+    bicep|version) ;;
+    *) set -- "$@" --subscription "${AZURE_SUBSCRIPTION_ID}" ;;
   esac
+  set -- "${_AZ_BIN:?az is not installed}" "$@"
+  if [ -n "${limit}" ]; then with_timeout "${limit}" "$@"; else "$@"; fi
+}
+
+# with_timeout <secs> <cmd>...: the command, killed after secs. timeout(1) where there is one;
+# otherwise a background job and a killer.
+with_timeout() {
+  local secs="$1" p w rc
+  shift
+  if command -v timeout >/dev/null 2>&1; then timeout -k 10 "${secs}" "$@"; return $?; fi
+  if command -v gtimeout >/dev/null 2>&1; then gtimeout -k 10 "${secs}" "$@"; return $?; fi
+  "$@" & p=$!
+  ( sleep "${secs}"; kill "${p}" 2>/dev/null; sleep 5; kill -9 "${p}" 2>/dev/null ) >/dev/null 2>&1 & w=$!
+  wait "${p}"; rc=$?
+  kill "${w}" 2>/dev/null; wait "${w}" 2>/dev/null
+  return "${rc}"
 }
 
 # provider_check: fail early when the CLI is missing or no subscription is named.
@@ -156,6 +178,17 @@ provider_create_session() {
   cp_ip=$(jq -r .controlPlaneIp.value <<<"${deployment}")
   brokers=$(jq -r '.brokerIps.value | join(",")' <<<"${deployment}")
   loadgens=$(jq -r '.loadgenNames.value | join(" ")' <<<"${deployment}")
+}
+
+# provider_stop_after <hours>: Azure deallocates each VM then, whatever happens to this machine.
+# Its schedule is a time of day, so 23 h is the most.
+provider_stop_after() {
+  local h="$1" at vm
+  [ "${h}" -le 23 ] || h=23
+  at="$(date -u -v+"${h}"H +%H%M 2>/dev/null || date -u -d "+${h} hours" +%H%M)"
+  for vm in $(az vm list -g "${group}" --query '[].name' -o tsv); do
+    cli az vm auto-shutdown -g "${group}" -n "${vm}" --time "${at}" -o none || return 1
+  done
 }
 
 # provider_set_backstop <hours>: tag the group so a forgotten session is easy to find.

@@ -7,9 +7,10 @@
 #
 # --dry-run prints every cell, the estimated runtime and the cost, and touches
 # no VM. A live run starts and repairs the (deallocated) session, runs the
-# preflight, and deallocates the VMs when it ends, however it ends.
+# preflight, and deallocates the VMs when it ends, however it ends. campaign-lib.sh has the
+# spend stop and the stop time that Azure itself holds.
 #
-# Order: setup, stage 0 (gate), main-matrix headline cells, latency, NATS, the
+# Order: setup, the baseline arm (rab), stage 0 (gate), main-matrix headline cells, latency, NATS, the
 # rest of the matrix, sweeps.
 #   s0   BUILD_SHA broker against the preview.9 broker (P9_SHA), same client and
 #        loadgen (BUILD_SHA) for both, on the headline cells, 2 trials
@@ -34,8 +35,8 @@
 #   m2   the rest of the matrix: mem and on_commit x 256/4096/65536 B x batch
 #        1/64 x acked (64 in flight)/fire-and-forget, spread keys; plus plain
 #        keys for mem 256 B b1/b64 acked. 2 trials.
-#   rab  with RELEASE_SHA set: that build against BUILD_SHA, interleaved, both on
-#        the release loadgen (fire-and-forget, acked and durable 64-batch cells,
+#   rab  with RELEASE_SHA set: that build (rab-rel-*) against BUILD_SHA (rab-base-*),
+#        each with its own loadgen and control plane, on wiped data after each switch (fire-and-forget, acked and durable 64-batch cells,
 #        one-in-flight latency, shipped-defaults durable cells), 2 trials.
 #   sw   listener sweep (FELIX_QUIC_LISTENERS 1/2/4/8) and the receive-window
 #        check (default vs 32/64 MiB) on mem 4 KiB b64 fire-and-forget, 2 trials.
@@ -101,6 +102,8 @@ fi
 : "${SKIP_SW:=0}"        # 1 drops the listener and receive-window sweeps
 : "${RAB_ONLY_HEADLINE:=0}" # 1 keeps only the three headline shapes and the latency cells in the paired arm
 : "${SKIP_NATS_LAT:=0}"  # 1 drops the NATS latency block
+: "${SKIP_NATS_TUNE:=0}" # 1 drops the NATS stream-count tune; the pairings use KEYS streams
+: "${SKIP_M2_FF:=0}"     # 1 drops the fire-and-forget cells of the matrix, bar the headline one
 : "${PER:=16}"            # publishers per generator
 : "${KEYS:=48}"
 : "${NGEN:=4}"
@@ -132,6 +135,7 @@ fi
 : "${LGSWAP_X10:=10}"       # swapping the old/new loadgen on the generators
 : "${GATE_RETRY_ALLOW:=2}"  # gate cells allowed one rerun
 [ "${SKIP_GATE}" != 1 ] || GATE_RETRY_ALLOW=0
+: "${SWITCH_X10:=150}"      # baseline arm: one switch (wipe, reseed, finalize, checks)
 : "${MAX_HOURS:=18}"
 : "${TRIM_FORCE:=}"
 : "${PRICE_PER_HOUR:=1.55}"
@@ -146,6 +150,8 @@ BASE_B="FELIX_QUIC_LISTENERS=4 FELIX_DURABLE_FSYNC_MODE=on_commit ${DUR_PROFILE}
 DEFAULTS_B="FELIX_QUIC_LISTENERS=4 FELIX_DURABLE_FSYNC_MODE=on_commit FELIX_ACK_ON_COMMIT=0 FELIX_STORAGE_IO_URING=0"
 CLIENT_B="FELIX_UDP_RECV_BUFFER=25165824 FELIX_UDP_SEND_BUFFER=25165824 FELIX_MTU_UPPER_BOUND=3872"
 OUT="${OUT:-${here}/sessions/${SESSION}-final-results}"
+# shellcheck source=campaign-lib.sh
+source "${here}/campaign-lib.sh"
 
 # ------------------------------------------------------------------ the plan
 # Entry: name|step|kind|ref|benv|cenv|loadgen|stream|payload|batch|inflight|shards|gens|check-listeners
@@ -187,16 +193,59 @@ if [ -n "${BASELINE_REF}" ] && [ -z "${RELEASE_SHA}" ]; then
   else echo "!! BASELINE_REF ${BASELINE_REF} does not resolve in this checkout" >&2; exit 2; fi
 fi
 
+# The baseline arm uses the cluster campaign's switching and checks.
+BASELINE_SHA="${RELEASE_SHA}"
+BASELINE_LOADGEN_SHA="${RELEASE_SHA}"
+LOADGEN_SHA="${BUILD_SHA}"
+ARM_DIR="${OUT}/final"
+NBROKERS=1
+PLACEMENT_PAUSED=0
+# shellcheck source=rf3-baseline.sh
+source "${here}/rf3-baseline.sh"
+arm_of() { case "$1" in rab-rel-*) echo base ;; *) echo new ;; esac; }
+twin_of() { echo "rab-base-${1#rab-rel-}"; }
+
 TRIM=0
 OVER=0
 trim_has() { [ "${TRIM}" -ge "$1" ]; }
 
 AB_PAIRS_FULL="${AB_PAIRS}"
+# plan_rab: the release against BUILD_SHA, first in the plan so that a baseline which does not
+# work shows before the rest is paid for. Each arm runs its own broker, control plane and
+# loadgen, and a switch reseeds, so the arms alternate by trial: base rel rel base.
+plan_rab() {
+  local t s arm order lref lst lfs lg
+  for t in 1 2; do
+    order="base rel"; [ $((t % 2)) = 0 ] && order="rel base"
+    for arm in ${order}; do
+      lref="${BUILD_SHA}"; lg=new
+      [ "${arm}" = rel ] && { lref="${RELEASE_SHA}"; lg=rel; }
+      for s in "dur 4096 64 ack spread" "mem 4096 64 ff spread" "mem 256 1 ack spread" \
+               "mem 4096 64 ack spread" "mem 65536 64 ff spread" "mem 256 64 ff spread"; do
+        # shellcheck disable=SC2086 # a shape is a list of words
+        [ "${RAB_ONLY_HEADLINE}" = 1 ] && ! is_headline ${s} && [ "${s}" != "mem 4096 64 ack spread" ] && continue
+        set -- ${s}
+        ing "rab-${arm}-$(shape_label "$1" "$2" "$3" "$4" "$5")-t${t}" rab "${lref}" "${BASE_B}" "" "${lg}" "$1" "$2" "$3" "$(fl_of "$4")" "$5"
+      done
+      for s in "oncommit 256" "oncommit 4096" "inmem 256"; do
+        set -- ${s}
+        lfs=on_commit; lst=perf-durable
+        [ "$1" = inmem ] && { lfs=periodic; lst=perf; }
+        add "rab-${arm}-l1-$1-p$2-t${t}" rab lat "${lref}" "FELIX_QUIC_LISTENERS=4 FELIX_DURABLE_FSYNC_MODE=${lfs} ${DUR_PROFILE}" "" "${lg}" "${lst}" "$2" 1 ff none 1 0
+      done
+      [ "${SKIP_DF}" = 1 ] && continue
+      ing "rab-${arm}-defaults-dur-p256-b1-ack-t${t}" rab "${lref}" "${DEFAULTS_B}" "" "${lg}" dur 256 1 "${INFLIGHT}" spread
+      add "rab-${arm}-defaults-lat-dur-p256-t${t}" rab lat "${lref}" "${DEFAULTS_B}" "" "${lg}" perf-durable 256 1 ff none 1 0
+    done
+  done
+}
+
 build_plan() {
   local t m p b f k s pr n w order arm fl benv fs st
   PSTEP=(); PSPEC=()
   AB_PAIRS="${AB_PAIRS_FULL}"
   trim_has 9 && AB_PAIRS="$(printf '%s' "${AB_PAIRS_FULL}" | sed 's/per-b64//; s/  */ /g; s/^ //; s/ $//')"
+  [ -z "${RELEASE_SHA}" ] || plan_rab
   # s0: BUILD_SHA broker vs preview.9 broker, same client; arms alternate by shape and trial.
   # seq 1 0 prints "1 0" on macOS, so skipping goes through a guard and not a zero trial count.
   if [ "${SKIP_GATE}" != 1 ]; then
@@ -258,7 +307,7 @@ build_plan() {
   done
   # net: blocks run by their own scripts; one plan line each.
   add nats-install net block "" "" "" "" "" "" "" "" "" "" 0
-  add nats-tune net block "" "" "" "" "" "" "" "" "" "" 0
+  [ "${SKIP_NATS_TUNE}" = 1 ] || add nats-tune net block "" "" "" "" "" "" "" "" "" "" 0
   add nats-ab net block "" "" "" "" "" "" "" "" "" "" 0
   [ "${SKIP_NATS_LAT}" = 1 ] || add nats-lat net block "" "" "" "" "" "" "" "" "" "" 0
   # m2: everything but the headline cells.
@@ -266,6 +315,7 @@ build_plan() {
     for m in mem dur; do for p in 256 4096 65536; do for b in 1 64; do for f in ff "${INFLIGHT}"; do
       trim_has 1 && [ "${p}" = 65536 ] && [ "${b}" = 1 ] && continue
       is_headline "${m}" "${p}" "${b}" "$(flname "${f}")" spread && continue
+      [ "${SKIP_M2_FF}" = 1 ] && [ "${f}" = ff ] && continue
       trim_has 8 && [ "${p}" = 65536 ] && [ "${t}" -gt 1 ] && continue
       ing "m-$(shape_label "${m}" "${p}" "${b}" "${f}" spread)-t${t}" m2 "${BUILD_SHA}" "${BASE_B}" "" new "${m}" "${p}" "${b}" "${f}" spread
     done; done; done; done
@@ -294,37 +344,6 @@ build_plan() {
     done
   done
   fi
-  # rab: the release build against BUILD_SHA, both arms on the release loadgen
-  # (lg "rel") so only the broker differs; arms alternate by shape and trial.
-  [ -n "${RELEASE_SHA}" ] || return 0
-  local lref lst lfs
-  for t in 1 2; do
-    order="rel base"; [ $((t % 2)) = 0 ] && order="base rel"
-    for s in "mem 4096 64 ff spread" "mem 65536 64 ff spread" "mem 256 64 ff spread" \
-             "mem 4096 64 ack spread" "dur 4096 64 ack spread" "mem 256 1 ack spread"; do
-      [ "${RAB_ONLY_HEADLINE}" = 1 ] && ! is_headline ${s} && continue
-      set -- ${s}
-      for arm in ${order}; do
-        lref="${BUILD_SHA}"; [ "${arm}" = rel ] && lref="${RELEASE_SHA}"
-        ing "rab-${arm}-$(shape_label "$1" "$2" "$3" "$4" "$5")-t${t}" rab "${lref}" "${BASE_B}" "" rel "$1" "$2" "$3" "$(fl_of "$4")" "$5"
-      done
-    done
-    for s in "oncommit 256" "oncommit 4096" "inmem 256"; do
-      set -- ${s}
-      lfs=on_commit; lst=perf-durable
-      [ "$1" = inmem ] && { lfs=periodic; lst=perf; }
-      for arm in ${order}; do
-        lref="${BUILD_SHA}"; [ "${arm}" = rel ] && lref="${RELEASE_SHA}"
-        add "rab-${arm}-l1-$1-p$2-t${t}" rab lat "${lref}" "FELIX_QUIC_LISTENERS=4 FELIX_DURABLE_FSYNC_MODE=${lfs} ${DUR_PROFILE}" "" rel "${lst}" "$2" 1 ff none 1 0
-      done
-    done
-    [ "${SKIP_DF}" = 1 ] && continue
-    for arm in ${order}; do
-      lref="${BUILD_SHA}"; [ "${arm}" = rel ] && lref="${RELEASE_SHA}"
-      ing "rab-${arm}-defaults-dur-p256-b1-ack-t${t}" rab "${lref}" "${DEFAULTS_B}" "" rel dur 256 1 "${INFLIGHT}" spread
-      add "rab-${arm}-defaults-lat-dur-p256-t${t}" rab lat "${lref}" "${DEFAULTS_B}" "" rel perf-durable 256 1 ff none 1 0
-    done
-  done
 }
 fl_of() { [ "$1" = ff ] && echo ff || echo "${INFLIGHT}"; }
 
@@ -378,19 +397,23 @@ spec_x10() {
   else echo "${MIN_ING_X10}"; fi
 }
 compute_rem() {   # COST[i] = tenths of minutes for entry i; REM[i] = pending tenths of entries i..end
-  local i acc=0 c name kind ref benv lg stream key prevkey="" prevlg=""
+  local i acc=0 c name kind ref benv lg stream key prevkey="" prevlg="" arm prevarm=new
   M=${#PSPEC[@]}
   REM=(); COST=()
   for ((i = 0; i < M; i++)); do
     c="$(spec_x10 "${PSPEC[i]}")"
     IFS='|' read -r name _ kind ref benv _ lg stream _ <<<"${PSPEC[i]}"
+    if [ -n "${RELEASE_SHA}" ] && [ "${c}" -gt 0 ]; then
+      arm="$(arm_of "${name}")"
+      [ "${arm}" = "${prevarm}" ] || { c=$((c + SWITCH_X10)); prevkey=""; prevlg=""; }
+      prevarm="${arm}"
+    fi
     if [ "${kind}" = block ]; then
       prevkey=""   # a block leaves NATS on the broker; the next Felix cell restarts it
     else
       key="${ref}|${benv}"
       if [ "${c}" -gt 0 ]; then
-        # A durable cell restarts the broker for its wipe anyway (inside the base estimate).
-        [ "${stream}" != perf-durable ] && [ "${key}" != "${prevkey}" ] && c=$((c + RESTART_X10))
+        [ "${key}" != "${prevkey}" ] && c=$((c + RESTART_X10))
         [ "${lg}" != "${prevlg}" ] && [ -n "${prevlg}" ] && c=$((c + LGSWAP_X10))
       fi
       prevkey="${key}"; prevlg="${lg}"
@@ -476,12 +499,12 @@ if [ "${dry}" = 1 ]; then
   done
   echo
   echo "NATS block detail (run by nats/*.sh, resumable):"
-  echo "  nats-tune: STREAM_TUNE='${STREAM_TUNE}' x default,memory modes (nats/stream-tune.sh); best stream count becomes AB_STREAMS"
+  [ "${SKIP_NATS_TUNE}" = 1 ] || echo "  nats-tune: STREAM_TUNE='${STREAM_TUNE}' x default,memory modes (nats/stream-tune.sh); best stream count becomes AB_STREAMS"
   echo "  nats-ab: AB_PAIRS='${AB_PAIRS}' AB_PAYLOADS='${AB_PAYLOADS}' AB_TRIALS=${AB_TRIALS} (interleave.sh), Felix side at ${BUILD_SHA:0:8}, ${BASE_B}"
   [ "${SKIP_NATS_LAT}" = 1 ] || echo "  nats-lat: LAT_PAIRS='${LAT_PAIRS}' LAT_PAYLOADS='${LAT_PAYLOADS}' TRIALS=${NATS_LAT_TRIALS} (nats-latency.sh)"
   echo "  curve: in flight 64 reuses the matrix cells m-{mem,dur}-p{256,4096}-b1-ack-spread"
   echo
-  for s in s0 s0b df m1 lat net m2 sw rab; do
+  for s in rab s0 s0b df m1 lat net m2 sw; do
     n=0; x=0
     for ((i = 0; i < M; i++)); do
       [ "${PSTEP[i]}" = "${s}" ] || continue
@@ -500,6 +523,8 @@ if [ "${dry}" = 1 ]; then
   [ "${OVER}" = 1 ] && echo "!! WARNING: even the deepest trim exceeds ${MAX_HOURS} h; a live run refuses without --force"
   printf 'cells %d (%d plan lines), total about %s h, estimated cost $%s at $%s/h (budget %s h)\n' "${cells}" "${M}" "$(hours_of "${tot}")" \
     "$(awk -v x="${tot}" -v p="${PRICE_PER_HOUR}" 'BEGIN { printf "%.0f", x / 600 * p }')" "${PRICE_PER_HOUR}" "${MAX_HOURS}"
+  builds=1; [ -z "${RELEASE_SHA}" ] || builds=2; [ "${SKIP_GATE}" = 1 ] || builds=$((builds + 2))
+  whole_cost "${tot}" "${PRICE_PER_HOUR}" "${builds}"
   exit 0
 fi
 
@@ -510,23 +535,15 @@ fi
 [[ "${BUILD_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "!! BUILD_SHA must be a 40-char commit sha" >&2; exit 2; }
 [ -f "${here}/sessions/${SESSION}.env" ] || { echo "!! no sessions/${SESSION}.env" >&2; exit 2; }
 echo $$ > "${LOCK}"
-VMS_STARTED=0
-dealloc() {
-  [ "${VMS_STARTED}" = 1 ] && [ "${NO_DEALLOC:-0}" != 1 ] || return 0
-  local try left
-  for try in 1 2 3; do
-    # shellcheck disable=SC2046
-    az vm deallocate --ids $(az vm list -g "${GROUP}" --query '[].id' -o tsv) -o none
-    left="$(az vm list -g "${GROUP}" -d --query "[?powerState!='VM deallocated'].name" -o tsv 2>/dev/null)"
-    if [ -z "${left}" ]; then plog "${GROUP} deallocated (verified)"; return 0; fi
-    plog "WARN deallocate attempt ${try}: still running: $(echo "${left}" | tr '\n' ' ')"
-    sleep $((try * 30))
-  done
-  plog "FAIL deallocate: ${GROUP} STILL RUNNING ($(echo "${left}" | tr '\n' ' ')); stop it by hand"
+on_exit() {
+  local rc=$?
+  trap '' INT TERM HUP   # a second signal must not cut the deallocation short
+  release_vms "${rc}"; rc=$?
+  rm -f "${LOCK}"
+  exit "${rc}"
 }
-on_exit() { dealloc; rm -f "${LOCK}"; }
 trap on_exit EXIT
-trap 'plog "interrupted"; exit 143' INT TERM
+trap 'plog "interrupted"; exit 143' INT TERM HUP
 exec >> "${RUNOUT}" 2>&1
 
 cd "${here}" || exit 1
@@ -536,11 +553,15 @@ SESSION="${session}"
 export SESSION OUT BUILD_SHA
 mkdir -p "${OUT}/system" "${OUT}/final" "${here}/sessions/${SESSION}-results/system"
 # rab cells are keyed by name, so a different baseline would silently reuse the old cells.
-if [ -n "${RELEASE_SHA}" ]; then
+refuse=""
+if [ -n "${RELEASE_SHA}" ] && [ "${SKIP_GATE}" != 1 ]; then
+  refuse="the gate's old broker cannot run under the baseline's checks; set SKIP_GATE=1 with BASELINE_REF"
+elif [ -n "${RELEASE_SHA}" ]; then
   if [ -s "${OUT}/final/baseline-sha" ] && [ "$(cat "${OUT}/final/baseline-sha")" != "${RELEASE_SHA}" ]; then
-    echo "!! baseline ${RELEASE_SHA} differs from the recorded $(cat "${OUT}/final/baseline-sha") in ${OUT}; use a new OUT or delete the rab-* cells" >&2; exit 2
+    refuse="baseline ${RELEASE_SHA} differs from the recorded $(cat "${OUT}/final/baseline-sha") in ${OUT}; use a new OUT or delete the rab-* cells"
+  else
+    echo "${RELEASE_SHA}" > "${OUT}/final/baseline-sha"
   fi
-  echo "${RELEASE_SHA}" > "${OUT}/final/baseline-sha"
 fi
 
 eta() {   # eta <tenths of minutes from now> -> HH:MM UTC
@@ -554,6 +575,8 @@ die() { plog "FAIL $*"; plog DONE; exit 1; }
 source "${here}/lib.sh"
 BROKER_VM="$(broker_vm 0)"
 read -r -a GENS <<<"${LOADGENS}"
+VMS_STARTED=1   # session.sh leaves them up, so every way out from here deallocates them
+[ -z "${refuse}" ] || die "${refuse}"
 
 choose_trim
 if [ "${OVER}" = 1 ] && [ "${FORCE}" != 1 ]; then
@@ -596,20 +619,28 @@ do_preflight() {
 
 setup_session() {
   local down f
+  set_deadline "${MAX_HOURS}" "${PRICE_PER_HOUR}" || die "no stop time for the VMs"
   down="$(az vm list -g "${GROUP}" -d --query "[?powerState!='VM running'].name" -o tsv 2>/dev/null)"
   if [ -z "${down}" ] && [ -e "${OUT}/final/setup.ok" ]; then
-    VMS_STARTED=1
     plog "setup: session already running and prepared; skipping"
     return 0
   fi
   rm -f "${OUT}/final/setup.ok"
-  VMS_STARTED=1   # from here a failure must not leave VMs running
   plog "setup: starting ${GROUP}"
   # shellcheck disable=SC2046
   az vm start --ids $(az vm list -g "${GROUP}" --query '[].id' -o tsv) -o none || die "start ${GROUP}"
   run_on_str "${BROKER_VM}" 'systemctl stop felix-broker; /usr/local/sbin/felix-mount-data.sh >/tmp/mount.log 2>&1; echo __RUNOK__' >/dev/null 2>&1
   do_mtu > "${OUT}/final/mtu.txt" 2>&1
-  SESSION="${SESSION}" "${here}/reseed.sh" > "${OUT}/final/reseed.txt" 2>&1 || die "reseed (see ${OUT}/final/reseed.txt)"
+  if [ -n "${RELEASE_SHA}" ]; then
+    unpair_stale || die "could not set aside half-measured pairs"
+    compute_rem
+    ensure_builds
+    switch_arm new
+  else
+    SESSION="${SESSION}" "${here}/reseed.sh" > "${OUT}/final/reseed.txt" 2>&1 || die "reseed (see ${OUT}/final/reseed.txt)"
+    distribute_token || die "client token"
+    finalize_incarnations || die "finalize incarnations"
+  fi
   f="${OUT}/system/${BROKER_VM}.fio.txt"
   [ -f "${f}" ] && mv "${f}" "${f%.txt}.pre-final-$(date +%H%M).txt"
   SESSION="${SESSION}" "${here}/fio-baseline.sh" > "${OUT}/final/fio.txt" 2>&1
@@ -651,8 +682,10 @@ echo ${sha} > /etc/felix/loadgen.${tag}.ref" "${GENS[@]}" || die "stash loadgen 
 CURRENT_LG=""
 use_lg() {   # old|new: swap the generators' felix-loadgen
   [ "${CURRENT_LG}" = "$1" ] && return 0
-  par_on "${OUT}/system" "lguse" "cp /usr/local/bin/felix-loadgen.$1 /usr/local/bin/felix-loadgen" "${GENS[@]}" || return 1
   local sha="${BUILD_SHA}"; [ "$1" = old ] && sha="${OLD_LOADGEN}"; [ "$1" = rel ] && sha="${RELEASE_SHA}"
+  par_on "${OUT}/system" lgarm "test \"\$(cat /etc/felix/loadgen.$1.ref)\" = ${sha}
+cp /usr/local/bin/felix-loadgen.$1 /usr/local/bin/felix-loadgen
+echo \"lg.sha256=\$(sha256sum /usr/local/bin/felix-loadgen | cut -d' ' -f1)\"" "${GENS[@]}" || return 1
   echo "${sha}@${sha}" > "${here}/sessions/${SESSION}.loadgen-ref"
   CURRENT_LG="$1"
 }
@@ -696,11 +729,19 @@ echo "== data"; df -h /data 2>/dev/null; findmnt -no SOURCE,FSTYPE,OPTIONS /data
 
 # --------------------------------------------------------- cell machinery
 source "${here}/cells.sh"
+# shellcheck source=rf3-streams.sh
+source "${here}/rf3-streams.sh"
 export NATS_MTU=3900
-export SESSION CELL_SECS RESUME=1 WIPE_DURABLE=1 PROFILE=0 PROFILE_CELLS='^s0-profile' PROFILE_SECS=40
+# Durable cells start on a recreated stream, in the NATS scripts too; see fresh_durable.
+export FELIX_RESET=recreate STREAM_RF=1 STREAM_CONSISTENCY=Leader DURABLE_PREP=fresh_durable
+export SESSION CELL_SECS RESUME=1 WIPE_DURABLE=0 PROFILE=0 PROFILE_CELLS='^s0-profile' PROFILE_SECS=40
 export EXTRA_LOADGEN_ENV="${CLIENT_B}"
 export EXTRA_BROKER_ENV="FELIX_MTU_UPPER_BOUND=3872"   # applied last by merge_env
-NATS_ACTIVE=1   # unknown at start: stop NATS and wipe before the first Felix cell
+NATS_ACTIVE=1   # unknown at start: stop NATS before the first Felix cell
+[ -z "${RELEASE_SHA}" ] || SNAPSHOT_FLAGS="--env --running"
+arm_streams() { reset_streams perf perf-durable; }
+ensure_ready() { single_ready && repl_status > "${ARM_DIR}/last-replication.txt"; }
+use_arm_loadgen() { CURRENT_LG=""; if [ "$1" = base ]; then use_lg rel; else use_lg new; fi; }
 LOGGED="${OUT}/final/logged.txt"; touch "${LOGGED}"
 mark_logged() { echo "$1" >> "${LOGGED}"; }
 
@@ -773,7 +814,7 @@ ack_proof() {
 headline() {
   local dir="$1" a i d c
   case "$(basename "${dir}")" in
-    l1-*|*lat-*) echo "$(ackpcts "${dir}"); $(ack_proof "${dir}")"; return ;;
+    l1-*|*-l1-*|*lat-*) echo "$(ackpcts "${dir}"); $(ack_proof "${dir}")"; return ;;
   esac
   read -r a i d c <<<"$(cell_nums "${dir}")"
   if [ -z "${a}" ]; then echo "no steady window; $(ackpcts "${dir}"); $(ack_proof "${dir}")"; return; fi
@@ -788,22 +829,26 @@ metric() {   # metric <cell> <mem|dur>: the number the gate compares
 # stop_nats_for_felix: what interleave.sh and nats-latency.sh do before a Felix cell.
 stop_nats_for_felix() {
   agent_on "${BROKER_VM}" "systemctl stop nats 2>/dev/null || true
-felix-agent wipe
+systemctl stop felix-broker
 fstrim -v /data >/dev/null 2>&1 || true" > "${OUT}/system/final-prep.txt" 2>&1 || return 1
   CURRENT_REF=""; CURRENT_OVERRIDES=""
   NATS_ACTIVE=0
 }
 
 run_entry() {   # 0 ran, 2 already done, 1 could not start
-  local name step kind ref benv cenv lg stream p b f sh gens chk flags=() shv
+  local name step kind ref benv cenv lg stream p b f sh gens chk flags=() shv cppid="" durable=0
   IFS='|' read -r name step kind ref benv cenv lg stream p b f sh gens chk <<<"$1"
   is_done "${name}" && { log "skip ${name} (done)"; return 2; }
+  [ -z "${RELEASE_SHA}" ] || switch_arm "$(arm_of "${name}")"
   if [ "${NATS_ACTIVE}" = 1 ]; then
     stop_nats_for_felix || { echo "!! ${name}: prep failed; see ${OUT}/system/final-prep.txt" >&2; return 1; }
   fi
   use_lg "${lg}" || { echo "!! ${name}: could not install the ${lg} loadgen" >&2; return 1; }
   # shellcheck disable=SC2086 # benv is a list of KEY=VALUE words
   stage "${ref}" ${benv}
+  if [ -n "${RELEASE_SHA}" ]; then
+    ( agent_on "$(cp_vm)" "felix-agent snapshot --env --running" > "${ARM_DIR}/${name}.cp.txt" 2>&1 ) & cppid=$!
+  fi
   if [ "${kind}" = lat ]; then
     flags=(--scenario pubsub --stream "${stream}" --payload-bytes "${p}" --fanout 1 --batch 1 --warmup "${LAT_WARMUP}" --total "${LAT_TOTAL}")
   else
@@ -813,9 +858,14 @@ run_entry() {   # 0 ran, 2 already done, 1 could not start
     flags=($(SHARDS="${shv}" PAYLOAD="${p}" BATCH="${b}" IN_FLIGHT="${f}" ingest_flags "${stream}" "${KEYS}" "${PER}"))
   fi
   if [ "${stream}" = perf-durable ]; then
+    durable=1
     CELL_LOADGEN_ENV="${cenv}" durable_cell "${name}" "${gens}" "${flags[@]}"
   else
     CELL_LOADGEN_ENV="${cenv}" cell "${name}" "${gens}" "${flags[@]}"
+  fi
+  if [ -n "${RELEASE_SHA}" ]; then
+    wait "${cppid}"
+    ! is_done "${name}" || check_cell "${name}" "${durable}" || die "${name} did not run what it should have (see ${OUT}/cells/${name}/identity.txt)"
   fi
   [ "${chk}" = 0 ] || check_listeners "${chk}" || plog "WARN ${name} listeners != ${chk}"
   return 0
@@ -959,7 +1009,7 @@ run_block() {   # run_block <name> <rem-after-tenths>; done only when every expe
   local name="$1" wpid="" rc=0 miss pass
   case "${name}" in nats-install) ;; *) watch_cells "${name}" "$2" & wpid=$! ;; esac
   for pass in 1 2; do
-    block_exec "${name}" || { rc=1; break; }
+    run_child block_exec "${name}" || { rc=1; break; }
     miss="$(block_missing "${name}")"
     [ -z "${miss}" ] && break
     plog "WARN ${name} pass ${pass}: missing $(echo "${miss}" | wc -l | tr -d ' ') cells: $(echo "${miss}" | tr '\n' ' ')"
@@ -977,8 +1027,19 @@ run_block() {   # run_block <name> <rem-after-tenths>; done only when every expe
 setup_session
 refresh_client_token || distribute_token || die "client token"
 ensure_builds
+# A resumed run does not know which arm the last one stopped on.
+if [ -n "${RELEASE_SHA}" ] && [ -z "${CURRENT_ARM}" ]; then
+  arm=new
+  for ((i = 0; i < M; i++)); do
+    name="$(spec_name "${PSPEC[i]}")"
+    is_done "${name}" || { arm="$(arm_of "${name}")"; break; }
+  done
+  switch_arm "${arm}"
+fi
+if [ "${CURRENT_ARM:-new}" = new ]; then
 [ "${CURRENT_LG}" = new ] || use_lg new || die "install the new loadgen"
 if ! configure "${BUILD_SHA}" ${BASE_B}; then die "configure ${BUILD_SHA:0:8} (is it installed and the label the SHA?)"; fi
+fi
 agent_on "${BROKER_VM}" "systemctl stop nats 2>/dev/null || true" >/dev/null 2>&1 || true
 record_session final-campaign
 collect_facts
@@ -999,6 +1060,8 @@ for ((i = 0; i < M; i++)); do
   IFS='|' read -r _ _ kind _ <<<"${PSPEC[i]}"
   if [ "${kind}" = block ]; then
     if is_done "${name}"; then continue; fi
+    stop_if_over "${COST[i]}" "${name}"
+    [ -z "${RELEASE_SHA}" ] || switch_arm new
     plog "[$((i + 1))/${M}]  block ${name} start  ETA $(eta "${REM[i]}")"
     if run_block "${name}" "${REM[i + 1]}"; then
       consec=0
@@ -1009,6 +1072,7 @@ for ((i = 0; i < M; i++)); do
     fi
     continue
   fi
+  is_done "${name}" || stop_if_over "${COST[i]}" "${name}"
   run_entry "${PSPEC[i]}"; rc=$?
   [ "${rc}" = 2 ] && continue
   if is_done "${name}"; then
@@ -1016,6 +1080,12 @@ for ((i = 0; i < M; i++)); do
     plog "[$((i + 1))/${M}]  ${name}  $(headline "${OUT}/cells/${name}")  ETA $(eta "${REM[i + 1]}")"
     mark_logged "${name}"
   else
+    if [ "${step}" = rab ] && ! compgen -G "${OUT}/cells/${name:0:8}*/done" >/dev/null; then
+      plog "retry ${name}"
+      run_entry "${PSPEC[i]}"
+      is_done "${name}" || die "the first cell of an arm failed twice (${name}; see ${OUT}/cells/${name}); not paying for the rest"
+      continue
+    fi
     consec=$((consec + 1)); failed="${failed} ${name}"
     plog "[$((i + 1))/${M}]  FAIL ${name}  incomplete (see ${OUT}/cells/${name})  ETA $(eta "${REM[i + 1]}")"
     if [ "${consec}" -ge 3 ]; then
@@ -1034,6 +1104,7 @@ for ((i = 0; i < M && retried < 12; i++)); do
   IFS='|' read -r _ _ kind _ <<<"${PSPEC[i]}"
   [ "${kind}" = block ] && continue
   is_done "${name}" && continue
+  stop_if_over 150 "retrying ${name}"
   retried=$((retried + 1))
   plog "retry ${name}"
   run_entry "${PSPEC[i]}"
@@ -1043,4 +1114,6 @@ done
 # NATS leaves the broker running NATS; hand it back to Felix at the build so the VM ends as it began.
 if [ "${NATS_ACTIVE}" = 1 ]; then stop_nats_for_felix || true; fi
 python3 "${here}/summarize.py" "${OUT}" || true
+missing="$(unfinished_pairs)"
+[ -z "${missing}" ] || die "baseline pairs incomplete: ${missing}; re-run to finish them"
 plog "DONE"

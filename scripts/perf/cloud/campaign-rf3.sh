@@ -134,8 +134,6 @@ export MAP_FORWARDED_SENDS="forwarded_sends"    # null for fire-and-forget
 : "${BAL_WAIT_SECS:=600}"      # overall limit for moving leaders into balance
 : "${BAL_BATCH:=3}"            # moves started per round (move limits)
 : "${BAL_POLL_SECS:=15}"
-: "${RUNCMD_TIMEOUT:=900}"   # one az vm run-command; bounds every wait that polls through one
-: "${AZ_TIMEOUT:=600}"
 : "${SLACK_MIN:=45}"         # the honest estimate must leave this much under MAX_HOURS
 : "${DISK_MAX_PCT:=60}"
 # fio gate, a measured baseline: the harness job (256 KiB writes, one job, an
@@ -182,8 +180,8 @@ CLIENT_B="FELIX_UDP_RECV_BUFFER=25165824 FELIX_UDP_SEND_BUFFER=25165824 FELIX_MT
 OUT="${OUT:-${here}/sessions/${SESSION}-rf3-results}"
 
 if [ "${printprov}" = 1 ]; then
-  BROKER_REFS_ARG="${BUILD_SHA}"; TEARDOWN_ARG=12
-  [ -z "${BASELINE_SHA}" ] || { BROKER_REFS_ARG="'${BUILD_SHA} ${BASELINE_SHA}'"; TEARDOWN_ARG=16; }
+  BROKER_REFS_ARG="${BUILD_SHA}"
+  [ -z "${BASELINE_SHA}" ] || BROKER_REFS_ARG="'${BUILD_SHA} ${BASELINE_SHA}'"
   cat <<PROV
 # Provision (az calls; nothing here runs them for you). IDP_* come from session.env.
 # IDP_JWKS_URL must be exported, or session.sh's seed step fails; the campaign's
@@ -195,7 +193,7 @@ SESSION=${SESSION} LOCATION=${LOCATION} TIER=t2 \\
   BROKER_COUNT=3 BROKER_VM_SIZE=Standard_L4as_v4 USE_LOCAL_NVME=true \\
   LOADGEN_COUNT=4 LOADGEN_VM_SIZE=Standard_D4as_v5 CONTROLPLANE_VM_SIZE=Standard_D2as_v5 \\
   REPLICATION_FACTOR=3 SHARDS=${SHARDS} BROKER_LISTENERS=2 \\
-  BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=${TEARDOWN_ARG} \\
+  BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=3 \\
   ${here}/session.sh
 # BROKER_REFS builds the SHA on generator 0 and installs it on the three brokers and
 # the control plane; LOADGEN_REF builds the instrument on every generator (set
@@ -217,6 +215,8 @@ add() {
 }
 stream_of() { [ "$1" = dur ] && echo perf-durable-quorum || echo perf-quorum; }
 
+# shellcheck source=campaign-lib.sh
+source "${here}/campaign-lib.sh"
 # shellcheck source=rf3-baseline.sh
 source "${here}/rf3-baseline.sh"
 TRIM=0
@@ -353,6 +353,7 @@ hours_of() { awk -v x="$1" 'BEGIN { printf "%.1f", x / 600 }'; }
 # The cells, setup, one heavy reset held in reserve, token refreshes and the failover
 # teardown; the budget the trim must meet leaves SLACK_MIN under MAX_HOURS.
 total_x10() { echo $(( REM[0] + SETUP_MIN * 10 + HEAVY_MIN * 10 + 120 + BASE_SETUP_MIN * 10 )); }
+price_per_hour() { awk -v b="${PRICE_BROKER}" -v g="${PRICE_GEN}" -v c="${PRICE_CP}" -v nb="${NBROKERS}" -v ng="${NGEN}" 'BEGIN { printf "%.3f", nb * b + ng * g + c }'; }
 budget_x10() { echo $(( MAX_HOURS * 600 - SLACK_MIN * 10 )); }
 
 choose_trim() {
@@ -428,12 +429,13 @@ if [ "${dry}" = 1 ]; then
     [ "${n}" = 0 ] || printf 'step %-5s %3d plan lines  ~%s h\n' "${s}" "${n}" "$(hours_of "${x}")"
   done
   tot="$(total_x10)"
-  perh="$(awk -v b="${PRICE_BROKER}" -v g="${PRICE_GEN}" -v c="${PRICE_CP}" -v nb="${NBROKERS}" -v ng="${NGEN}" 'BEGIN { printf "%.3f", nb * b + ng * g + c }')"
+  perh="$(price_per_hour)"
   printf 'setup %d min (start, repair, reseed, fio gate, preflight); restarts %d min, stream recreations %d min each\n' "${SETUP_MIN}" "$((RESTART_X10 / 10))" "$((RESET_X10 / 10))"
   [ -z "${BASELINE_SHA}" ] || printf 'baseline: %d min per arm switch, %d min more setup; builds at provisioning are not counted\n' "$((SWITCH_X10 / 10))" "${BASE_SETUP_MIN}"
   [ "${OVER}" = 1 ] && echo "!! WARNING: even the deepest trim exceeds ${MAX_HOURS} h; a live run refuses without --force"
   printf 'cells %d, total about %s h incl. one reserved full reset (slack %s min under %s h), estimated cost $%s at $%s/h (%d x $%s + %d x $%s + $%s; budget %s h)\n' "${M}" "$(hours_of "${tot}")" "$(( (MAX_HOURS * 600 - tot) / 10 ))" "${MAX_HOURS}" \
     "$(awk -v x="${tot}" -v p="${perh}" 'BEGIN { printf "%.0f", x / 600 * p }')" "${perh}" "${NBROKERS}" "${PRICE_BROKER}" "${NGEN}" "${PRICE_GEN}" "${PRICE_CP}" "${MAX_HOURS}"
+  whole_cost "${tot}" "${perh}" "$([ -n "${BASELINE_SHA}" ] && echo 2 || echo 1)"
   exit 0
 fi
 
@@ -446,62 +448,16 @@ fi
 [ -z "${BASELINE_SHA}" ] || [[ "${BASELINE_LOADGEN_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "!! BASELINE_LOADGEN_SHA must be a 40-char commit sha" >&2; exit 2; }
 [ -f "${here}/sessions/${SESSION}.env" ] || { echo "!! no sessions/${SESSION}.env" >&2; exit 2; }
 echo $$ > "${LOCK}"
-VMS_STARTED=0
-# with_timeout <secs> <cmd>...: the command, killed after secs. timeout(1) where there
-# is one; otherwise a background job and a killer.
-with_timeout() {
-  local secs="$1" p w rc
-  shift
-  if command -v timeout >/dev/null 2>&1; then timeout "${secs}" "$@"; return $?; fi
-  if command -v gtimeout >/dev/null 2>&1; then gtimeout "${secs}" "$@"; return $?; fi
-  "$@" & p=$!
-  ( sleep "${secs}"; kill "${p}" 2>/dev/null; sleep 5; kill -9 "${p}" 2>/dev/null ) >/dev/null 2>&1 & w=$!
-  wait "${p}"; rc=$?
-  kill "${w}" 2>/dev/null; wait "${w}" 2>/dev/null
-  return "${rc}"
+on_exit() {
+  local rc=$?
+  trap '' INT TERM HUP   # a second signal must not cut the deallocation short
+  [ "${PLACEMENT_PAUSED:-0}" = 0 ] || [ "${VMS_STARTED}" = 0 ] || placement_resume
+  release_vms "${rc}"; rc=$?
+  rm -f "${LOCK}"
+  exit "${rc}"
 }
-# Every az call is bounded, and run-command (what run_on and agent_on use, in the
-# scripts this one starts too) gets RUNCMD_TIMEOUT, so a hung call cannot outlast
-# the deadline of the wait that polls through it.
-AZ_BIN="$(command -v az || true)"
-az() {
-  case "$1 $2" in
-    "vm run-command") with_timeout "${RUNCMD_TIMEOUT}" "${AZ_BIN}" "$@" ;;
-    *) with_timeout "${AZ_TIMEOUT}" "${AZ_BIN}" "$@" ;;
-  esac
-}
-export -f az with_timeout
-export AZ_BIN RUNCMD_TIMEOUT AZ_TIMEOUT
-
-# dealloc: by the explicit VM list from the inventory, never from a listing that
-# can fail. Done only when a listing succeeds and shows every one of them
-# deallocated; a failed or short listing is unverified and retried.
-dealloc() {
-  [ "${VMS_STARTED}" = 1 ] && [ "${NO_DEALLOC:-0}" != 1 ] || return 0
-  local try left listing names vm
-  names="$(for vm in ${BROKER_VMS[@]+"${BROKER_VMS[@]}"} "felixperf-controlplane" ${GENS[@]+"${GENS[@]}"}; do echo "${vm}"; done | sort -u)"
-  for try in 1 2 3 4; do
-    # shellcheck disable=SC2086
-    az vm deallocate --ids $(for n in ${names}; do printf '%s ' "$(az vm show -g "${GROUP}" -n "${n}" --query id -o tsv)"; done) -o none || plog "WARN deallocate call failed (attempt ${try})"
-    if listing="$(az vm list -g "${GROUP}" -d --query '[].[name,powerState]' -o tsv 2>/dev/null)" && [ -n "${listing}" ]; then
-      left=""
-      for vm in ${names}; do
-        printf '%s\n' "${listing}" | grep -q "^${vm}[[:space:]]VM deallocated$" || left="${left} ${vm}"
-      done
-      if [ -z "${left}" ]; then plog "${GROUP} deallocated (verified: $(echo "${names}" | wc -l | tr -d ' ') VMs)"; return 0; fi
-      plog "WARN deallocate attempt ${try}: not deallocated:${left}"
-    else
-      plog "WARN deallocate attempt ${try}: could not list the VMs; not verified"
-    fi
-    sleep $((try * 30))
-  done
-  plog "FAIL deallocate: ${GROUP} NOT VERIFIED DEALLOCATED (${names//$'\n'/ }); check and stop it by hand NOW"
-  echo "!!!! ${GROUP} may still be running and billing; deallocate it by hand" >&2
-  return 1
-}
-on_exit() { [ "${PLACEMENT_PAUSED:-0}" = 0 ] || [ "${VMS_STARTED:-0}" = 0 ] || placement_resume; dealloc; rm -f "${LOCK}"; }
 trap on_exit EXIT
-trap 'plog "interrupted"; exit 143' INT TERM
+trap 'plog "interrupted"; exit 143' INT TERM HUP
 exec >> "${RUNOUT}" 2>&1
 
 cd "${here}" || exit 1
@@ -518,11 +474,11 @@ eta() {   # eta <tenths of minutes from now> -> HH:MM UTC
 plog() { printf '%s UTC  %s\n' "$(date -u +%H:%M)" "$*" >> "${PLOG}"; printf '%s PROGRESS %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { plog "FAIL $*"; plog DONE; exit 1; }
 
-why="$(record_arms 2>&1)" || die "${why#!! }"
-
 # shellcheck source=lib.sh
 source "${here}/lib.sh"
 read -r -a GENS <<<"${LOADGENS}"
+VMS_STARTED=1   # session.sh leaves them up, so every way out from here deallocates them
+why="$(record_arms 2>&1)" || die "${why#!! }"
 
 choose_trim
 if [ "${OVER}" = 1 ] && [ "${FORCE}" != 1 ]; then
@@ -790,15 +746,14 @@ heavy_reset() {
 
 setup_session() {
   local down f vm
+  set_deadline "${MAX_HOURS}" "$(price_per_hour)" || die "no stop time for the VMs"
   down="$(az vm list -g "${GROUP}" -d --query "[?powerState!='VM running'].name" -o tsv 2>/dev/null)"
   if [ -z "${down}" ] && [ -e "${OUT}/rf3/setup.ok" ]; then
-    VMS_STARTED=1
     plog "setup: session already running and prepared; skipping"
     [ -z "${BASELINE_SHA}" ] || ensure_arm_builds || die "baseline builds"
     return 0
   fi
   rm -f "${OUT}/rf3/setup.ok"
-  VMS_STARTED=1   # from here a failure must not leave VMs running
   plog "setup: starting ${GROUP}"
   # shellcheck disable=SC2046
   az vm start --ids $(az vm list -g "${GROUP}" --query '[].id' -o tsv) -o none || die "start ${GROUP}"
@@ -915,12 +870,6 @@ for l in sys.stdin:
 # cell_nums <dir>: append ingress drops cores
 cell_nums() { python3 -I "${here}/summarize.py" --kv "$1" 2>/dev/null | kv_nums; }
 
-# snapval <file> <key>: an integer counter from a snapshot, 0 when absent.
-snapval() {
-  local v
-  v="$(sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1 | cut -d. -f1)"
-  case "${v}" in ''|*[!0-9]*) echo 0 ;; *) echo "${v}" ;; esac
-}
 
 # balance <dir>: each broker's process cores, append rate and forwarded share in
 # the cell, written to balance.txt. The spread line is max/min of cores.
@@ -1247,7 +1196,7 @@ PY
 ensure_felixctl() {
   agent_on "${GENS[0]}" "grep -q ${LOADGEN_SHA} /etc/felix/felixctl.ref 2>/dev/null && test -x /usr/local/bin/felixctl && echo have" 2>/dev/null | grep -q '^have' && return 0
   plog "building felixctl at ${LOADGEN_SHA:0:8} on ${GENS[0]}"
-  run_on_str "${GENS[0]}" "set -e
+  RUNCMD_TIMEOUT=2700 run_on_str "${GENS[0]}" "set -e
 H=/home/felix; D=\$H/felix
 as_felix() { sudo -u felix env HOME=\$H PATH=\$H/.cargo/bin:/usr/bin:/bin \"\$@\"; }
 as_felix git -C \$D fetch -q --depth 1 origin ${LOADGEN_SHA}
@@ -1396,6 +1345,7 @@ for ((i = 0; i < M; i++)); do
   [ "${skipstep}" = 1 ] && continue
   [ "${step}" = lf ] && [ "${LF_SKIP}" = 1 ] && continue
   IFS='|' read -r _ _ kind _ <<<"${PSPEC[i]}"
+  is_done "${name}" || stop_if_over "${COST[i]}" "${name}"
   run_entry "${PSPEC[i]}"; rc=$?
   [ "${rc}" = 2 ] && continue
   if [ "${kind}" = fin ]; then
@@ -1433,6 +1383,7 @@ for ((i = 0; i < M && retried < 10; i++)); do
   case "${kind}" in fin|fail) continue ;; esac
   [ "${step}" = lf ] && [ "${LF_SKIP}" = 1 ] && continue
   is_done "${name}" && continue
+  stop_if_over 150 "retrying ${name}"
   retried=$((retried + 1))
   plog "retry ${name}"
   run_entry "${PSPEC[i]}"
