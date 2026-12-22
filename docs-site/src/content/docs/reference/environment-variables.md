@@ -2145,33 +2145,18 @@ bound for longer between passes.
 
 ### `FELIX_DURABLE_OFFLOAD_DIR`
 
-**Description**: Copy each stream log's sealed segments to this directory, and
-let retention delete a segment locally only once its copy has been read back,
-checked by size and CRC-32, and recorded in the shard's `offload.manifest`.
-Copies are made on the retention timer (`FELIX_DURABLE_RETENTION_INTERVAL_SECONDS`),
-which runs whenever this is set, with or without a retention bound. Unset means
-no offload, which is the default. Cache, counter and consumer group logs never
-offload.
-
-Objects go under `<node id>/<shard directory>/`, so several brokers can share
-one directory. The node id is `FELIX_NODE_ID` when set; otherwise the broker
-generates one and keeps it in `node-id` under `FELIX_DURABLE_STORAGE_DIR`.
+**Description**: Refused. A broker does not start while this is set, with or
+without `FELIX_DURABLE_STORAGE_DIR`. In 0.7 it named a directory that sealed
+segments were copied to before retention deleted them. Shards on Raft cannot
+do that yet ([#2285](https://github.com/GetFelix/felix/issues/2285)), and a
+broker that ignored the setting would delete the only copy of each segment.
 
 **Type**: Directory path
 
-**Default**: unset (no offload)
+**Default**: unset. An empty value counts as unset.
 
-**Example**:
-```bash
-export FELIX_DURABLE_OFFLOAD_DIR="/mnt/felix-cold"
-```
-
-**Note**: Nothing reads the copies yet. A read below the local head still
-reports `CursorTooOld`. The directory is written through the `object_store`
-crate's local filesystem backend; other backends are not wired up. The
-directory is opened by the first copy, not at startup, so a missing or
-read-only mount does not stop the broker; until it is fixed, retention keeps
-every segment without a copy and the local disk grows.
+**What to do**: Unset it. Copies already in the directory stay as they are; see
+[Upgrading to 0.8](/release-notes/upgrading-to-0-8/#felix_durable_offload_dir-is-refused).
 
 ### `FELIX_DURABLE_INDEX_SPACING_BYTES`
 

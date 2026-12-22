@@ -13,7 +13,7 @@
 //! collection can be in the point on one shard and not on another. See the
 //! runbook, `docs-site/src/content/docs/deployment/backup-and-restore.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -61,6 +61,7 @@ impl BackupPoint<'_> {
             .context("build the HTTP client")?;
         for _ in 0..COLLECTION_ATTEMPTS {
             let snapshot = assignment_snapshot(admin).await?;
+            let in_memory = in_memory_shards(&snapshot.items, &stream_catalog(admin).await?);
             let nodes = node_addresses(admin).await?;
             // A Raft shard's leader is whichever member won its election, not
             // the broker placement names, so every broker is asked.
@@ -86,23 +87,31 @@ impl BackupPoint<'_> {
                 }
                 answers
             };
-            let mut shards = collect_rounds(round, &snapshot.items, BROKER_BACKOFF).await?;
+            let Collected {
+                mut shards,
+                mut left_out,
+            } = collect_rounds(round, &snapshot.items, &in_memory, BROKER_BACKOFF).await?;
             let after = assignment_snapshot(admin).await?;
-            if leadership_changed(&snapshot.items, &after.items) {
+            // A stream made durable meanwhile must be in the point.
+            if leadership_changed(&snapshot.items, &after.items)
+                || in_memory != in_memory_shards(&after.items, &stream_catalog(admin).await?)
+            {
                 continue;
             }
             shards.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            left_out.sort();
             return Ok(Manifest {
                 format_version: FORMAT_VERSION,
                 name: self.name.to_string(),
                 taken_at_millis,
                 metadata_version: snapshot.next_seq,
                 shards,
+                in_memory: left_out,
             });
         }
         bail!(
-            "shard leadership kept changing while offsets were read ({COLLECTION_ATTEMPTS} \
-             attempts); try again once placement is quiet"
+            "shard leadership or stream durability kept changing while offsets were read \
+             ({COLLECTION_ATTEMPTS} attempts); try again once placement is quiet"
         )
     }
 }
@@ -119,6 +128,19 @@ pub(crate) struct Manifest {
     /// control-plane metadata from a copy taken at or after it.
     pub(crate) metadata_version: u64,
     pub(crate) shards: Vec<PointShard>,
+    /// The shards of in-memory streams, which have nothing on disk to copy
+    /// or restore. A restore ignores them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) in_memory: Vec<InMemoryShard>,
+}
+
+/// A shard the point leaves out because its stream is in memory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct InMemoryShard {
+    pub(crate) tenant_id: String,
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+    pub(crate) shard: u32,
 }
 
 /// One shard in a backup point.
@@ -239,6 +261,15 @@ impl Assignment {
             self.shard,
         )
     }
+
+    fn left_out(&self) -> InMemoryShard {
+        InMemoryShard {
+            tenant_id: self.tenant_id.clone(),
+            namespace: self.namespace.clone(),
+            name: self.stream.clone(),
+            shard: self.shard,
+        }
+    }
 }
 
 fn stream_kind() -> String {
@@ -254,6 +285,49 @@ struct AssignmentSnapshot {
 async fn assignment_snapshot(admin: &Api) -> Result<AssignmentSnapshot> {
     serde_json::from_value(admin.get("/v1/shard-assignments/snapshot", &[]).await?)
         .context("read the shard assignment snapshot")
+}
+
+/// A stream as the control plane's catalog lists it.
+#[derive(Debug, Clone, Deserialize)]
+struct CatalogStream {
+    tenant_id: String,
+    namespace: String,
+    stream: String,
+    /// Read as durable when absent, so nothing is left out by mistake.
+    #[serde(default = "durable")]
+    durable: bool,
+}
+
+fn durable() -> bool {
+    true
+}
+
+async fn stream_catalog(admin: &Api) -> Result<Vec<CatalogStream>> {
+    #[derive(Deserialize)]
+    struct Snapshot {
+        items: Vec<CatalogStream>,
+    }
+    let snapshot: Snapshot = serde_json::from_value(admin.get("/v1/streams/snapshot", &[]).await?)
+        .context("read the stream snapshot")?;
+    Ok(snapshot.items)
+}
+
+/// The assigned shards whose stream the catalog says is not durable. The
+/// catalog decides, because a broker that says nothing about a shard may just
+/// not have opened it. A shard the catalog does not list is not in the set,
+/// and neither is a cache, which is always durable.
+fn in_memory_shards(assigned: &[Assignment], catalog: &[CatalogStream]) -> BTreeSet<InMemoryShard> {
+    let in_memory: HashSet<(&str, &str, &str)> = catalog
+        .iter()
+        .filter(|s| !s.durable)
+        .map(|s| (&*s.tenant_id, &*s.namespace, &*s.stream))
+        .collect();
+    assigned
+        .iter()
+        .filter(|a| a.kind == "stream")
+        .filter(|a| in_memory.contains(&(&*a.tenant_id, &*a.namespace, &*a.stream)))
+        .map(Assignment::left_out)
+        .collect()
 }
 
 /// Where a node can be reached: its client address, else its internal one.
@@ -384,16 +458,25 @@ type Key<'a> = (&'a str, &'a str, &'a str, &'a str, u32);
 /// Every broker's answer in one round, or why it gave none.
 type Round = Vec<(String, Result<BrokerOffsets>)>;
 
+/// What one collection found: an entry per durable shard, and the in-memory
+/// shards that have none.
+#[derive(Debug)]
+struct Collected {
+    shards: Vec<PointShard>,
+    left_out: Vec<InMemoryShard>,
+}
+
 /// Ask every broker, round after round, until every assigned shard has an
-/// entry. Which shards the Raft engine runs is decided again each round
+/// entry or is one of `in_memory`. Which shards the Raft engine runs is decided again each round
 /// from that round's answers: a shard no broker listed a Raft member of
 /// yet would otherwise be sent to placement's leader for good, which never
 /// leads it (#2995).
 async fn collect_rounds<F, Fut>(
     mut round: F,
     assigned: &[Assignment],
+    in_memory: &BTreeSet<InMemoryShard>,
     backoff: Duration,
-) -> Result<Vec<PointShard>>
+) -> Result<Collected>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Round>,
@@ -401,8 +484,8 @@ where
     let mut backoff = backoff;
     let mut last = String::new();
     for attempt in 1..=BROKER_ATTEMPTS {
-        match match_round(assigned, &round().await) {
-            Ok(shards) => return Ok(shards),
+        match match_round(assigned, in_memory, &round().await) {
+            Ok(collected) => return Ok(collected),
             Err(missing) => last = missing.join(", "),
         }
         if attempt < BROKER_ATTEMPTS {
@@ -417,7 +500,14 @@ where
 /// the newest term, each other shard from placement's leader. A broker
 /// that did not answer is left out: a Raft shard it leads has no leader
 /// this round, and a hybrid shard it leads is missing.
-fn match_round(assigned: &[Assignment], round: &Round) -> Result<Vec<PointShard>, Vec<String>> {
+///
+/// An `in_memory` shard is left out unless a broker lists a Raft member of
+/// it: that shard has a log on disk, whatever the catalog says now.
+fn match_round(
+    assigned: &[Assignment],
+    in_memory: &BTreeSet<InMemoryShard>,
+    round: &Round,
+) -> Result<Collected, Vec<String>> {
     let answers: Vec<(String, &BrokerOffsets)> = round
         .iter()
         .filter_map(|(id, answer)| answer.as_ref().ok().map(|offsets| (id.clone(), offsets)))
@@ -425,6 +515,9 @@ fn match_round(assigned: &[Assignment], round: &Round) -> Result<Vec<PointShard>
     let raft = raft_keys(assigned, &answers);
     let (on_raft, hybrid): (Vec<&Assignment>, Vec<&Assignment>) =
         assigned.iter().partition(|a| raft.contains(&a.key()));
+    let (left_out, hybrid): (Vec<&Assignment>, Vec<&Assignment>) = hybrid
+        .into_iter()
+        .partition(|a| a.kind == "stream" && in_memory.contains(&a.left_out()));
     let mut missing = Vec::new();
     let mut shards = match_raft(&on_raft, &answers).unwrap_or_else(|gone| {
         missing.extend(gone);
@@ -452,7 +545,10 @@ fn match_round(assigned: &[Assignment], round: &Round) -> Result<Vec<PointShard>
         }
     }
     if missing.is_empty() {
-        Ok(shards)
+        Ok(Collected {
+            shards,
+            left_out: left_out.into_iter().map(Assignment::left_out).collect(),
+        })
     } else {
         Err(missing)
     }
@@ -462,7 +558,7 @@ fn match_round(assigned: &[Assignment], round: &Round) -> Result<Vec<PointShard>
 fn raft_keys<'a>(
     assigned: &'a [Assignment],
     answers: &[(String, &BrokerOffsets)],
-) -> std::collections::HashSet<Key<'a>> {
+) -> HashSet<Key<'a>> {
     assigned
         .iter()
         .map(Assignment::key)
@@ -563,10 +659,9 @@ fn majority_answered(members: &[&RaftMember]) -> Result<(), String> {
     else {
         return Err("no answering member reports its voters".to_string());
     };
-    let answered: std::collections::BTreeSet<&Voter> =
-        members.iter().filter_map(|m| m.member.as_ref()).collect();
+    let answered: BTreeSet<&Voter> = members.iter().filter_map(|m| m.member.as_ref()).collect();
     for set in &newest.voters {
-        let set: std::collections::BTreeSet<&Voter> = set.iter().collect();
+        let set: BTreeSet<&Voter> = set.iter().collect();
         let heard = set.intersection(&answered).count();
         if heard * 2 <= set.len() {
             return Err(format!(
@@ -681,6 +776,14 @@ fn render_summary(manifest: &Manifest) -> String {
         &["SHARD", "LEADER", "GENERATION", "RECORDS", "COUNTERS"],
         rows,
     ));
+    if !manifest.in_memory.is_empty() {
+        let names: Vec<String> = manifest
+            .in_memory
+            .iter()
+            .map(|s| format!("{}/{}/{}/{}", s.tenant_id, s.namespace, s.name, s.shard))
+            .collect();
+        out.push_str(&format!("\nleft out, in memory only: {}", names.join(", ")));
+    }
     out
 }
 

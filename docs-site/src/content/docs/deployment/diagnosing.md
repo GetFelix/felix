@@ -1,6 +1,6 @@
 ---
 title: "Diagnosing a Cluster"
-description: "What to look at, in order, when a shard will not serve, a follower falls behind, a subscriber misses records or lags, a client is refused, local disk fills while offload is on, or a broker will not start."
+description: "What to look at, in order, when a shard will not serve, a follower falls behind, a subscriber misses records or lags, a client is refused, a broker's disk fills, or a broker will not start."
 ---
 
 This page is for a live cluster that is misbehaving. [Troubleshooting](/reference/troubleshooting/) covers the failures people hit getting a broker or client running. Sections are organised by what you see. Each one says what to run, in
@@ -123,6 +123,35 @@ the loss for it. When every copy of a shard is gone,
 gives up its log. It is refused until every broker placed in the group is
 declared dead, and every record the group held is lost. See
 [`felixctl raft`](/reference/felixctl/#felixctl-raft).
+
+## A shard has lost its majority
+
+**What you see.** `felix_shards_without_majority` is above zero on the control
+plane (the `FelixShardsWithoutMajority` alert), and the control-plane log says
+`durable shards have no majority of their voters on serving brokers`. Writes to
+those shards fail. `felix_shards_unplaceable` stays at zero, because placement
+keeps the shards on the brokers that hold their records.
+
+**What to run.**
+
+```bash
+felixctl node ls
+felixctl placement replication
+```
+
+**How to read it.** The log line names the shards. `placement replication`
+lists, under `UNAVAILABLE`, the brokers each one is missing. More than half of
+a shard's voters must be on serving brokers. A voter that came back on an empty
+disk does not count: it has a new copy id and no vote.
+
+The control plane goes by which brokers are serving, so it does not see a
+group whose brokers are all up and cannot elect, for example because they
+cannot reach each other.
+
+**What to do.** Bring the brokers back with their disks. The shards serve again
+once a majority is up. If the brokers are gone for good, re-form the groups
+from the copies that survive, as under
+[A shard has no leader](#a-shard-has-no-leader).
 
 ## A shard cannot be placed
 
@@ -408,46 +437,44 @@ keyrings only its own copy of the tenant keys can open. On each broker,
 needed the version when it was retired; the broker keeps the version, rewraps
 those keyrings and logs each directory, then drops it.
 
-## Local disk is filling while offload is on
+## A broker's disk is filling
 
-**What you see.** With `FELIX_DURABLE_OFFLOAD_DIR` set, a broker's data disk
-keeps growing although the streams have a retention bound, and the broker logs:
+**What you see.** A broker's data disk keeps growing, writes are refused as the
+disk fills (the `FelixStorageFull` alert), or retention passes fail (the
+`FelixRetentionFailing` alert).
 
-```
-offload pass failed; un-copied segments stay on local disk until it succeeds
-retention is keeping segments past their bound until offload can copy them; local disk will keep growing
-```
-
-**What to run.** On the broker's `/metrics`:
+**What to run.** On each broker's `/metrics`, and in its data directory:
 
 ```bash
-curl -s http://broker-a:8080/metrics | grep felix_storage_offload_
+curl -s http://broker-a:8080/metrics |
+  grep -E 'felix_broker_raft_retention_trims_refused_total|felix_storage_full_total'
+du -sh /var/lib/felix/* | sort -h | tail
 ```
 
-**How to read it.** Retention deletes a segment only once its copy is verified
-and recorded, and it keeps waiting however long that takes.
-`felix_storage_offload_failing_logs` is the number of shard logs whose last
-offload pass failed, `felix_storage_offload_held_bytes` the bytes retention
-is keeping for want of a copy, and `felix_storage_offload_failures_total`
-rises once per failed pass. The log lines name the shard, the directory and
-the error. They repeat at most every 30 seconds at first, backing off to every
-15 minutes. Publishes and reads are not affected until the disk is full.
+**How to read it.** The biggest directories name the shards that hold the
+space. Each stream shard's leader hides what retention drops, and every
+member then deletes the segments below it.
+`felix_broker_raft_retention_trims_refused_total` counts the leader's passes
+that could not do that, and the broker log names the shard and the reason.
+`felix_storage_full_total` counts writes refused on a full disk. Nothing of
+them was written.
 
 **Likely causes.**
 
-- The offload directory's mount is missing, so the directory cannot be created.
-- The mount is read-only, or the broker's user cannot write to it.
-- The offload volume is full.
+- The stream has no retention bound, and the broker sets none. Nothing is
+  deleted until one of them does.
+- The cluster has not finalized
+  [`raft_stream_purge`](/deployment/upgrades/#raft_stream_purge). Until then
+  retention hides records and frees no disk.
+- The stream holds atomic commits, which refuse trims.
+- A copy is behind but still answers. The shard's leader keeps its own log
+  until that copy has the records. The other members do not wait, and neither
+  does the leader for a copy that has stopped answering.
 
-**What to do.** Fix the offload directory. The next pass, one
-`FELIX_DURABLE_RETENTION_INTERVAL_SECONDS` later, copies the backlog oldest
-first, logs `offload is copying again`, and retention deletes what it was
-holding; `felix_storage_offload_held_bytes` drops back to 0. If the data disk
-will fill before the directory can be fixed, unset `FELIX_DURABLE_OFFLOAD_DIR`
-and restart the broker: retention then deletes without waiting for a copy, and
-the segments it deletes are not offloaded. Once the disk is full, writes to
-it are refused (`felix_storage_full_total`). See
-[Durable storage](/architecture/durable-storage/).
+**What to do.** Set a bound or fix the cause above, and the next pass frees the
+space. If the disk is already full, add space first: a member needs room to
+write before it can move on. See
+[Disk](/deployment/production/#disk) for sizing.
 
 ## A broker will not start, or will not open a shard
 
@@ -458,8 +485,7 @@ it are refused (`felix_storage_full_total`). See
 - The broker runs, but `felixctl inspect shard` says the shard is `failed` with
   the open error, and `felix_broker_shard_open_failures_total` rises.
 - The broker started and logged `repaired a torn tail in the active segment`,
-  or `felix_storage_recovery_truncated_bytes` moved, and you want to know what
-  was dropped.
+  and you want to know what was dropped.
 
 For example:
 
