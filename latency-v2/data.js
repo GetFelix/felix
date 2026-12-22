@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797901069668,
+  "lastUpdate": 1797904832473,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112530,6 +112530,72 @@ window.BENCHMARK_DATA = {
             "range": "83.39",
             "unit": "us",
             "extra": "trials: 5\nmedian: 556.00\nmean: 565.60\nstdev: 83.39\ncv: 14.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b2a6879cd3cc630e41c0c5f6cf99a855788f1b3d",
+          "message": "Restore backup points, alerts and operator checks on Raft shards (#4036)\n\nFive operator-facing things that worked in v0.7.3 and did not on Raft shards.\n\n- **#4008:** `felixctl backup-point` no longer fails when the cluster has in-memory streams. The control plane's catalog says which streams are in memory, and the manifest names the shards it left out. A durable shard that no broker vouches for still fails the point.\n- **#4009:** a broker refuses to start with `FELIX_DURABLE_OFFLOAD_DIR` set. 0.8 never copied anything there, so retention deleted records the operator believed were archived. The docs now say 0.8 has no offload.\n- **#4010:** the backup runbook names the files a Raft shard has. The backup tests run its copy function straight from the page.\n  The steps for a control plane that lost a majority of its volumes are gone: nobody had run them, and they could cost an operator the best remaining copy. The page now says what to keep and that #4034 tracks a tested procedure.\n- **#4011:** the check before removing a broker also waits until the replacement copies vote.\n- **#4012:** a critical alert fires when a durable shard has no majority (`felix_shards_without_majority`), and the retention alert reads the Raft metric. A CI check now rejects an alert or panel that reads a metric nothing records.\n\n**Upgrade note:** a deployment that sets `FELIX_DURABLE_OFFLOAD_DIR` must unset it before starting 0.8. Copies already in that directory are left alone.\n\nThe same changes as #4023, for main, where a copied shard also keeps its keyring.\n\nSpec-Unaffected: operator tooling, configuration checks, metrics and docs; no modelled step changes.",
+          "timestamp": "2026-12-22T01:49:19Z",
+          "tree_id": "50b79b49cfe051d601784b45a3b7e2540b7aa1da",
+          "url": "https://github.com/GetFelix/felix/commit/b2a6879cd3cc630e41c0c5f6cf99a855788f1b3d"
+        },
+        "date": 1797904809578,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 142,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 141.80\nstdev: 0.45\ncv: 0.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 197,
+            "range": "3.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 197.00\nmean: 196.60\nstdev: 3.85\ncv: 1.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 245,
+            "range": "14.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 245.00\nmean: 252.20\nstdev: 14.38\ncv: 5.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 184,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 183.60\nstdev: 1.14\ncv: 0.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 373,
+            "range": "9.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 373.00\nmean: 371.20\nstdev: 9.60\ncv: 2.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 706,
+            "range": "729.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 706.00\nmean: 942.80\nstdev: 729.38\ncv: 77.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
