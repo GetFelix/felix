@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797914958020,
+  "lastUpdate": 1797922695428,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88868,6 +88868,58 @@ window.BENCHMARK_DATA = {
             "range": "18654.54",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1675140.93\nmean: 1676700.60\nstdev: 18654.54\ncv: 1.11%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eef10557410b6f11952825589e738a75a302fcb3",
+          "message": "storage: a slow Raft log append says whether it wrote or waited (#4050) (#4055)\n\nFixes #4050.\n\nFrameStore ignored the clock it was given, so the slow-append warning read\nstarted_after and wrote as 0 and put everything in polled_late. wrote is now\nthe time in the log's file writes, and started_after the wait for a pool\nthread, a lock or a pending seal.\n\na_follower_core_never_waits_on_a_pending_seal keeps its 500 ms bound and uses\nthe split: a slow disk write is tried again, up to three tries, and any other\nwait fails at once. Every try over the bound is printed.\n\nSpec-Unaffected: timing for a log line and tests; no protocol step changes.",
+          "timestamp": "2026-12-22T06:47:20Z",
+          "tree_id": "2c302c6db16e5224d8a040064309c857e45e3ad0",
+          "url": "https://github.com/GetFelix/felix/commit/eef10557410b6f11952825589e738a75a302fcb3"
+        },
+        "date": 1797922694822,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 365814.79,
+            "range": "32464.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 365814.79\nmean: 352894.85\nstdev: 32464.23\ncv: 9.20%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 365814.79,
+            "range": "32464.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 365814.79\nmean: 352894.85\nstdev: 32464.23\ncv: 9.20%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82851.73,
+            "range": "902.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82851.73\nmean: 82645.43\nstdev: 902.03\ncv: 1.09%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 828517.31,
+            "range": "9020.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 828517.31\nmean: 826454.30\nstdev: 9020.32\ncv: 1.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
