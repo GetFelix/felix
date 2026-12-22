@@ -13,7 +13,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use bytes::Bytes;
-use felix_broker::{StreamHandle, TrimFailed};
+use felix_broker::{BrokerError, StreamHandle, TrimFailed};
 use felix_replication::raft::AckAt;
 use felix_storage::raft_log::FrameStore;
 
@@ -26,6 +26,10 @@ const TRIM_WITHIN: Duration = Duration::from_secs(30);
 /// Retention passes on a Raft shard's leader that could not trim: the trim
 /// was refused or failed. Logged when the reason changes.
 pub(crate) const RETENTION_TRIMS_REFUSED: &str = "felix_broker_raft_retention_trims_refused_total";
+
+/// Why a pass was refused while a commit may still land.
+pub(super) const COMMIT_UNSETTLED: &str =
+    "an atomic commit on the shard is not settled yet; the next pass tries again";
 
 /// What one retention pass did.
 #[derive(Debug, PartialEq, Eq)]
@@ -167,6 +171,11 @@ impl RaftShards {
                 TrimFailed::Engine(err) => err.to_string(),
                 TrimFailed::Broker(err) => err.to_string(),
             }),
+            // Not the permanent refusal's text, so that one is still logged
+            // if the commit lands.
+            Err(BrokerError::TrimOnCommitStream) if !stream.holds_commit() => {
+                Err(COMMIT_UNSETTLED.to_string())
+            }
             Err(err) => Err(err.to_string()),
         };
         match outcome {

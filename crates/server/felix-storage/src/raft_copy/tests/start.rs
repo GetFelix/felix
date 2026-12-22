@@ -1451,6 +1451,7 @@ async fn frame_log_of(dir: &Path, entries: &[crate::raft_log::tests::TestEntry])
             keys: None,
         },
         fsync_mode: crate::log::FsyncMode::OnCommit,
+        sealed_cache: crate::log::SealedFileCache::new(256),
     };
     let store = FrameStore::open(dir, "t/ns/raft/0", config).expect("open");
     let mut raft = RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process())

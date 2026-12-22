@@ -44,7 +44,7 @@ felix_lat() {
   local name="$1" stream="$2" fsync="$3" p="$4"
   if [ "${RESUME}" = 1 ] && [ -e "${OUT}/cells/$(tagged "${name}")/done" ]; then log "skip ${name} (done)"; return 0; fi
   nats_agent_on "${NATS_VM}" "nats-agent stop
-felix-agent wipe
+$(felix_clear_cmd)
 nats-agent trim" > "${OUT}/system/nats/lat-felix-prep.txt" 2>&1 || {
     echo "!! could not hand the broker to Felix; see ${OUT}/system/nats/lat-felix-prep.txt" >&2
     FAILED_CELLS="${FAILED_CELLS} ${name}"; return 0; }
@@ -53,7 +53,7 @@ nats-agent trim" > "${OUT}/system/nats/lat-felix-prep.txt" 2>&1 || {
   CURRENT_REF=""; CURRENT_OVERRIDES=""
   # shellcheck disable=SC2086 # FELIX_LAT_ENV is a list of KEY=VALUE words
   stage "${FELIX_LAT_REF}" ${FELIX_LAT_ENV} FELIX_DURABLE_FSYNC_MODE="${fsync}"
-  CELL_LOADGEN_ENV="${FELIX_LAT_CLIENT_ENV}" cell "${name}" 1 --scenario pubsub --stream "${stream}" \
+  CELL_LOADGEN_ENV="${FELIX_LAT_CLIENT_ENV}" felix_cell "${stream}" "${name}" 1 --scenario pubsub --stream "${stream}" \
     --payload-bytes "${p}" --fanout 1 --batch 1 --warmup "${LAT_WARMUP}" --total "${LAT_TOTAL}"
 }
 
@@ -138,7 +138,7 @@ pair() {
     core) nmode=default; nkind=core ;;
     *) echo "!! unknown pair ${pr}" >&2; return 0 ;;
   esac
-  local fname="felix-lat-${pr}-p${p}-t${t}" nname="nats-lat-${pr}-p${p}-t${t}"
+  local fname="felix-lat-${FELIX_LABEL:+${FELIX_LABEL}-}${pr}-p${p}-t${t}" nname="nats-lat-${pr}-p${p}-t${t}"
   if [ -z "${fstream}" ]; then
     nats_lat "${nname}" "${nmode}" "${nkind}" "${p}"
   elif [ "${first}" = 1 ]; then

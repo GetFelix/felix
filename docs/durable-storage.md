@@ -1260,12 +1260,42 @@ header and last index entry, and the first read that reaches a segment opens
 its file and loads its sparse index into a cache shared by every log opened
 with the same `LogConfig::sealed_cache` (a provider's logs together when it
 is unset), bounded by `LogConfig::max_open_sealed_segments` (default 256 for a
-standalone log; the broker sets 4,096 through
+standalone log; the broker sets 1,024 through
 `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` and shares one cache across all its
-logs; least recently used evicted). A read in flight when a segment is
-deleted, truncated or its log closed may still use the handle it opened, but
-never caches it. Retention chooses segments and deletes their files outside the
-segment lock; the lock is held only to drop them from the list.
+logs; least recently used evicted). The loaded indexes are also held to 1 MiB
+for each segment the cache may hold, all together, so 1 GiB on a broker at the
+default. That bounds the cache alone: the index of each log's active segment,
+and the indexes that reads in flight hold, come on top. A read in flight when a
+segment is deleted, truncated or its log closed may still use the handle it
+opened, but never caches it.
+
+A Raft shard's log (`<id>.frames` segments) shares the cache and its bound,
+and keeps only the sparse index there: each read opens the segment's file and
+closes it again. An index takes about 6 MiB for each GiB of small entries at
+the default spacing, and less for entries larger than 4 KiB, so at the default
+setting the 1 MiB for each segment starts to limit the cache at about 170 GiB of
+small entries. What a read needs of it depends on the read:
+
+- Appends, and reads of the active segment and of the segment being sealed,
+  use the index their writer holds. A read that starts at a sealed segment's
+  first entry, or past its last index entry, needs no index either.
+- A page read from inside a sealed segment loads its index on the blocking
+  pool, with the log's lock let go. Readers that arrive meanwhile wait for
+  that one load. The index is checked as it is at open, and one that is
+  missing or stale is rebuilt from the frames and written back. If a damaged
+  frame stops the rebuild, a file that still ends at the entry it should is used
+  as it is, and only the reads that reach the damage fail. With no such file,
+  every read from inside the segment that needs the index fails.
+- Looking up one entry (its offset, or the entry that holds an offset) loads
+  nothing. It takes the index from the cache or searches the file in place. If
+  the file is missing or cut short, the lookup walks the frames and has the index
+  loaded and repaired in the background.
+
+A purge, a truncation or a snapshot install drops the removed segments' indexes,
+and no load still running can put them back.
+
+Retention chooses segments and deletes their files outside the segment lock;
+the lock is held only to drop them from the list.
 
 ### Opening and closing shards
 
@@ -2548,8 +2578,10 @@ turn. A refusal is `OffsetMismatch` with the tail, and writes nothing.
   trim (`TrimOnCommitStream`), since a commit's state lives in its record.
   The broker reads the log below `expected` once for commit records, from
   where its last scan stopped, and the trim then lands only at `expected`.
-  A truncation forgets where the scan stopped, and a commit that arrives by
-  replication is noted as one appended here is.
+  A commit being appended refuses trims until its outcome is known, and one
+  refused for its `expected_offset` leaves them allowed. A truncation forgets
+  where the scan stopped, so the next one starts over. The rules are in
+  `docs/per-shard-raft.md`, "Atomic commits".
 - **Answered once the ring has it.** A trim on a `Quorum` stream is held from
   the ring until the committed mark passes it, as a publish is, and the call
   returns only after that. A no-op waits for the mark to reach `expected`.
@@ -2599,6 +2631,7 @@ only trims neither ends the read nor spins.
 > `a_no_op_trim_is_refused_when_its_tail_is_stale`,
 > `a_floor_past_the_trim_record_is_refused`,
 > `a_commit_stream_refuses_a_trim`,
+> `a_commit_off_its_offset_does_not_stop_a_trim`,
 > `a_trim_racing_a_publish_lands_in_one_order`,
 > `a_quorum_trim_is_answered_once_the_ring_has_it`,
 > `a_resume_below_the_floor_is_refused_before_the_ring_drops`,

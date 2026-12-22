@@ -109,6 +109,12 @@ impl PeerCapabilities {
     ///
     /// [`HelloOk::raft_control`]: super::HelloOk::raft_control
     pub const RAFT_CONTROL_PORT: Self = Self(1 << 31);
+    /// Compares the incarnation a forward names with the Raft group it
+    /// serves the forward through, and refuses another one's. A peer with
+    /// `FORWARD_INCARNATION` alone reads the name and may ignore it on a
+    /// Raft shard, as the 0.8 previews do. Offered so that a later release
+    /// can require it; nothing asks for it yet.
+    pub const RAFT_FORWARD_INCARNATION: Self = Self(1 << 32);
 
     /// What every 0.8 broker offers as a listener, whatever its
     /// configuration. A caller refuses a peer whose `HelloOk` lacks any of
