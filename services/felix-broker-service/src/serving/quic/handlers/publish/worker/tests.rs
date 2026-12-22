@@ -1569,6 +1569,7 @@ mod on_raft {
                     None,
                     false,
                     (0, records),
+                    (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS),
                     &waiting,
                 )
             };

@@ -80,6 +80,10 @@ pub(crate) fn build_tracked_publish_context(
         // than the waiter's -- see `BrokerConfig::forward_budget`.
         forward_budget: config.forward_budget(),
         waiting: Arc::default(),
+        event_frame: (
+            config.event_batch_max_bytes.min(CLAIM_MAX_BYTES),
+            config.event_batch_max_events.min(CLAIM_MAX_RECORDS),
+        ),
         work: work.clone(),
     });
     for (index, partition) in scheduler.partitions().iter().enumerate() {
@@ -241,6 +245,8 @@ struct LaneWork {
     quorum_timeout: Duration,
     forward_budget: Duration,
     waiting: Arc<Waiting>,
+    /// Most payload bytes and records one event frame carries.
+    event_frame: (usize, usize),
     work: TaskTracker,
 }
 
@@ -548,15 +554,25 @@ impl LaneWork {
     ) {
         let mut bytes = payload_bytes(payloads);
         let mut records = payloads.len();
-        let records_publishers = self.broker.records_publishers();
+        // An in-memory stream names the publisher to its subscribers whether or
+        // not durable ones record it.
+        let one_publisher = !handle.is_durable() || self.broker.records_publishers();
+        // An in-memory batch stays within one event frame, which every
+        // subscriber shares. A larger one is encoded again for each of them.
+        let limits = if handle.is_durable() {
+            (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS)
+        } else {
+            self.event_frame
+        };
         let taken = lane.take_more(CLAIM_MAX_JOBS - 1, |next, _| {
             let joins = joins_raft_proposal(
                 next,
                 handle,
                 term,
                 publisher,
-                records_publishers,
+                one_publisher,
                 (bytes, records),
+                limits,
                 &self.waiting,
             );
             if joins {
@@ -919,11 +935,11 @@ fn group_in_memory() -> bool {
 ///   the group moved past is refused, and must be refused alone.
 /// - it has no headers and at least one record. A batch stores headers one
 ///   per record; an empty publish claims no offset.
-/// - its publisher is the first's, when publishers are recorded: a batch
-///   stores one publisher on every record.
-/// - the proposal stays within [`CLAIM_MAX_BYTES`], far below the Raft
-///   record limit, and [`CLAIM_MAX_RECORDS`], so joining cannot make the
-///   batch too large. A first publish past either is proposed alone, and
+/// - its publisher is the first's, when `one_publisher`: a batch carries one
+///   publisher for every record.
+/// - the proposal stays within the limits, at most [`CLAIM_MAX_BYTES`], far
+///   below the Raft record limit, and [`CLAIM_MAX_RECORDS`], so joining
+///   cannot make the batch too large. A first publish past either is proposed alone, and
 ///   refused alone if the group cannot take it.
 /// - its connection has no idempotent batch waiting for a turn on the
 ///   shard: its later publishes queue behind that batch ([`Waiting`]).
@@ -934,13 +950,15 @@ fn group_in_memory() -> bool {
 /// member is answered at the point it would be alone. Every refusal of one
 /// publish (authorisation, quotas, rates, payload size) happens at
 /// admission, before it is queued.
+#[allow(clippy::too_many_arguments)]
 fn joins_raft_proposal(
     next: &PublishJob,
     handle: &felix_broker::StreamHandle,
     term: u64,
     publisher: Option<&Bytes>,
-    records_publishers: bool,
+    one_publisher: bool,
     (bytes, records): (usize, usize),
+    (max_bytes, max_records): (usize, usize),
     waiting: &Waiting,
 ) -> bool {
     let PublishTarget::Resolved {
@@ -956,9 +974,9 @@ fn joins_raft_proposal(
         && *generation == term
         && next.headers.is_none()
         && !next.payloads.is_empty()
-        && (!records_publishers || next.publisher.as_ref() == publisher)
-        && bytes + payload_bytes(&next.payloads) <= CLAIM_MAX_BYTES
-        && records + next.payloads.len() <= CLAIM_MAX_RECORDS
+        && (!one_publisher || next.publisher.as_ref() == publisher)
+        && bytes + payload_bytes(&next.payloads) <= max_bytes
+        && records + next.payloads.len() <= max_records
         && place_of(next).is_none_or(|place| !waiting.holds(place))
 }
 

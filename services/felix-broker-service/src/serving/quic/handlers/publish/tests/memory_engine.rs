@@ -82,11 +82,46 @@ async fn a_publish_to_an_engine_served_in_memory_shard_lands_in_its_group() {
     assert_eq!(next_index(&served).await, before + 2, "the group missed it");
 }
 
-/// **Publishes queued on an in-memory shard's lane are written together**:
-/// every publisher is answered, and subscribers get one delivery with the
-/// records in the order they were queued.
-#[tokio::test]
-async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
+/// Queue one publish per entry on the shard's lane, then wait for every
+/// answer. Nothing runs in between, so all are queued behind the first.
+async fn queue_together(
+    ctx: &PublishContext,
+    handle: &felix_broker::StreamHandle,
+    generation: u64,
+    publishes: &[(Vec<Bytes>, Option<&'static str>)],
+) -> Vec<anyhow::Result<Option<u64>>> {
+    let mut waiting = Vec::new();
+    for (payloads, publisher) in publishes {
+        let (response, answer) = oneshot::channel();
+        ctx.scheduler
+            .send(PublishJob {
+                headers: None,
+                target: PublishTarget::Resolved {
+                    handle: handle.clone(),
+                    shard: Some(ticks()),
+                    generation,
+                },
+                payloads: payloads.clone(),
+                response: Some(response.into()),
+                acked_on_enqueue: false,
+                admission_permit: None,
+                publisher: publisher.map(|name| Bytes::from_static(name.as_bytes())),
+            })
+            .await;
+        waiting.push(answer);
+    }
+    let mut answers = Vec::new();
+    for answer in waiting {
+        answers.push(answer.await.expect("answered"));
+    }
+    answers
+}
+
+/// What subscribers get for `publishes` queued together: each delivery's
+/// records and publisher.
+async fn deliveries(
+    publishes: &[(Vec<Bytes>, Option<&'static str>)],
+) -> Vec<(Vec<Bytes>, Option<Bytes>)> {
     let (served, ctx) = served().await;
     let handle = served
         .broker
@@ -99,36 +134,84 @@ async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
         .await
         .expect("subscribed")
         .into_parts();
-    let sent: Vec<Bytes> = (0..8).map(|n| Bytes::from(format!("tick-{n}"))).collect();
-    let mut answers = Vec::new();
-    for payload in &sent {
-        let (response, answer) = oneshot::channel();
-        ctx.scheduler
-            .send(PublishJob {
-                headers: None,
-                target: PublishTarget::Resolved {
-                    handle: handle.clone(),
-                    shard: Some(ticks()),
-                    generation: 5,
-                },
-                payloads: vec![payload.clone()],
-                response: Some(response.into()),
-                acked_on_enqueue: false,
-                admission_permit: None,
-                publisher: None,
-            })
-            .await;
-        answers.push(answer);
-    }
-    for answer in answers {
-        let answer: anyhow::Result<Option<u64>> = answer.await.expect("answered");
+    for answer in queue_together(&ctx, &handle, 5, publishes).await {
         assert!(answer.is_ok(), "refused: {answer:?}");
     }
-    let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+    let records: usize = publishes.iter().map(|(payloads, _)| payloads.len()).sum();
+    let mut got = Vec::new();
+    let mut seen = 0;
+    while seen < records {
+        let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("delivered in time")
+            .expect("subscription open");
+        seen += envelope.len();
+        got.push((envelope.payloads().to_vec(), envelope.publisher().cloned()));
+    }
+    got
+}
+
+fn tick(n: usize) -> Bytes {
+    Bytes::from(format!("tick-{n}"))
+}
+
+/// **Publishes queued on an in-memory shard's lane are written together**:
+/// every publisher is answered, and subscribers get one delivery with the
+/// records in the order they were queued.
+#[tokio::test]
+async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
+    let sent: Vec<_> = (0..8).map(|n| (vec![tick(n)], None)).collect();
+    let got = deliveries(&sent).await;
+    assert_eq!(got, [((0..8).map(tick).collect(), None)]);
+}
+
+/// **A record is never delivered under another publisher's name**, with
+/// publisher recording off, as it is by default: an in-memory stream names
+/// the publisher either way.
+#[tokio::test]
+async fn queued_in_memory_publishes_keep_their_publisher() {
+    let got = deliveries(&[
+        (vec![tick(0)], Some("alice")),
+        (vec![tick(1)], Some("alice")),
+        (vec![tick(2)], Some("bob")),
+        (vec![tick(3)], Some("alice")),
+    ])
+    .await;
+    let alice = Some(Bytes::from_static(b"alice"));
+    let bob = Some(Bytes::from_static(b"bob"));
+    assert_eq!(
+        got,
+        [
+            (vec![tick(0), tick(1)], alice.clone()),
+            (vec![tick(2)], bob),
+            (vec![tick(3)], alice),
+        ]
+    );
+}
+
+/// **Full batches are not joined past one event frame**, so subscribers keep
+/// sharing one encoded frame.
+#[tokio::test]
+async fn queued_in_memory_batches_stay_within_an_event_frame() {
+    let frame = BrokerConfig::default().event_batch_max_events;
+    let batch = |from: usize| (from..from + frame).map(tick).collect::<Vec<_>>();
+    let got = deliveries(&[(batch(0), None), (batch(frame), None)]).await;
+    assert_eq!(got, [(batch(0), None), (batch(frame), None)]);
+}
+
+/// **A refused group answers every publish in it.**
+#[tokio::test]
+async fn a_refused_in_memory_group_answers_every_member() {
+    let (served, ctx) = served().await;
+    let handle = served
+        .broker
+        .resolve_stream_handle("t1", "ns", "ticks", 0)
         .await
-        .expect("delivered in time")
-        .expect("subscription open");
-    assert_eq!(envelope.payloads(), sent.as_slice());
+        .expect("handle");
+    let sent: Vec<_> = (0..4).map(|n| (vec![tick(n)], None)).collect();
+    let answers = queue_together(&ctx, &handle, 4, &sent).await;
+    assert_eq!(answers.len(), 4);
+    assert!(answers.iter().all(Result::is_err), "{answers:?}");
 }
 
 /// **A memory group refuses every offset-bearing request**, with the
