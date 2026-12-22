@@ -456,6 +456,9 @@ async fn a_cache_op_routed_to_the_deleted_cache_does_not_reach_the_new_one() {
 /// What waits at the owner while the stream and the cache are created again.
 #[derive(Debug, Clone, Copy)]
 enum Waiting {
+    /// Guarded twice. The handle, resolved after the wait, is the new
+    /// stream's and refuses first, so this fails only without both that check
+    /// and the group being held from the check on.
     Publish,
     Put,
 }
