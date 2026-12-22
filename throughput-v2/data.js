@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797940206626,
+  "lastUpdate": 1797962654341,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89076,6 +89076,58 @@ window.BENCHMARK_DATA = {
             "range": "33219.41",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1243126.69\nmean: 1225955.99\nstdev: 33219.41\ncv: 2.71%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bad702436150997423eb487c9269bff27f29b2e4",
+          "message": "storage: count appends on Raft logs, and read builds that don't (#4063) (#4064)\n\nRaft logs now report felix_storage_append_records_total, felix_storage_append_bytes_total and felix_storage_append_batch_records, as record logs do. The perf reports fall back to accepted publish bytes, labelled as such, for builds declared to have no counter.\n\nCloses #4063.\n\nSpec-Unaffected: metrics and perf reporting only; nothing written to disk or sent changes.",
+          "timestamp": "2026-12-22T17:56:16Z",
+          "tree_id": "9d5dc342e85dffa9931d46ee660b84138850ad2f",
+          "url": "https://github.com/GetFelix/felix/commit/bad702436150997423eb487c9269bff27f29b2e4"
+        },
+        "date": 1797962653528,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 616543.71,
+            "range": "13106.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 616543.71\nmean: 610947.58\nstdev: 13106.80\ncv: 2.15%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 616543.71,
+            "range": "13106.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 616543.71\nmean: 610947.58\nstdev: 13106.80\ncv: 2.15%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 152354.64,
+            "range": "9507.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 152354.64\nmean: 147898.47\nstdev: 9507.48\ncv: 6.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1523546.38,
+            "range": "95074.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1523546.38\nmean: 1478984.71\nstdev: 95074.77\ncv: 6.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
