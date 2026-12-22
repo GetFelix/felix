@@ -18,8 +18,8 @@ use felix_storage::log::{FsyncMode, LogConfig, SealedFileCache};
 /// Sealed segments kept open at once across every log the broker opens
 /// (`FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS`). A read that misses costs an
 /// open and a sparse index load, so catch-up readers walking many shards
-/// want room. A slot costs one descriptor and, at the default segment size,
-/// up to about 1 MiB of loaded sparse index.
+/// want room. A slot costs up to 1 MiB of loaded sparse index and, for a log
+/// without Raft, one descriptor.
 pub(crate) const DEFAULT_MAX_OPEN_SEALED_SEGMENTS: usize = 1024;
 
 /// Durable storage settings resolved from the environment.

@@ -175,6 +175,7 @@ pub(crate) fn frame_config(fsync_mode: FsyncMode) -> FrameStoreConfig {
             repair_checksum_tail: false,
         },
         fsync_mode,
+        sealed_cache: crate::log::SealedFileCache::new(256),
     }
 }
 
