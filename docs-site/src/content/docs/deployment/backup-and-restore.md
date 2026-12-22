@@ -184,10 +184,19 @@ the leader's log. See
 
    A shard's records are in its `.frames` files. The small files say what the
    group may assume about them. Every shard that has had a leader has these
-   four, and the function refuses a copy without them: `engine` (without it
-   the restore does not read the directory as a Raft copy), `raft-copy` (which
-   copy this is), `ballot` (its vote) and `frames.mark` (how much of the log
-   was synced).
+   four, and the function refuses a copy without them: `engine` (which says
+   Raft wrote the log), `raft-copy` (which copy this is), `ballot` (its vote)
+   and `frames.mark` (how much of the log was synced).
+
+   The rest exist only once something wrote them: `raft-committed`,
+   `raft-epoch`, `raft-floor`, `raft-purged`, `raft-reform-alone`,
+   `raft-reserved`, `raft-reserved-carried`, `raft-snapshot`,
+   `raft-stopped` and `producers.forgotten`.
+
+   Copy the whole directory, never a selection of it. The check in step 4
+   cannot notice every file that is missing. Without `producers.forgotten` a
+   record that a producer sends again can be taken as new, and without
+   `raft-floor` records that retention trimmed can come back.
 
    The function copies the small files first, so that none of them claims more
    than the segments copied after them hold, then a segment the broker has
