@@ -1334,6 +1334,36 @@ impl RaftShards {
         }
     }
 
+    /// Close the open members of every shard of `kind` named `name`, at
+    /// incarnation `through` or an earlier one. A stream and a cache may share
+    /// a name, so the kind is part of the match.
+    async fn close_members_through(
+        &self,
+        kind: ShardKind,
+        tenant_id: &str,
+        namespace: &str,
+        name: &str,
+        through: u64,
+    ) {
+        let mut open = self.open.lock().await;
+        let closing: Vec<ShardKey> = open
+            .iter()
+            .filter(|(key, member)| {
+                key.kind == kind
+                    && key.tenant_id == tenant_id
+                    && key.namespace == namespace
+                    && key.stream == name
+                    && member.incarnation <= through
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in closing {
+            if let Some(member) = open.remove(&key) {
+                self.close_member(&key, member).await;
+            }
+        }
+    }
+
     /// [`Self::close_member`], and for a stream shard its stream too, which
     /// ends its readers; a later open starts from the log again.
     async fn close_with_stream(&self, key: &ShardKey, member: Member) {
@@ -2451,24 +2481,8 @@ impl felix_broker::EngineLogs for RaftShards {
         through: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            {
-                let mut open = self.open.lock().await;
-                let closing: Vec<ShardKey> = open
-                    .iter()
-                    .filter(|(key, member)| {
-                        key.tenant_id == tenant_id
-                            && key.namespace == namespace
-                            && key.stream == stream
-                            && member.incarnation <= through
-                    })
-                    .map(|(key, _)| key.clone())
-                    .collect();
-                for key in closing {
-                    if let Some(member) = open.remove(&key) {
-                        self.close_member(&key, member).await;
-                    }
-                }
-            }
+            self.close_members_through(ShardKind::Stream, tenant_id, namespace, stream, through)
+                .await;
             // A cluster member's memory groups follow the control plane's
             // assignments; a standalone broker's have only this to go by.
             if self.alone.load(Ordering::Acquire) {
@@ -2487,9 +2501,11 @@ impl felix_broker::EngineLogs for RaftShards {
         through: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            // As for a stream: a standalone broker's logless caches are
-            // memory groups, closed here before a later incarnation's
-            // writes could reach the old group.
+            // As for a stream: closed here, not on the feed's next pass, before
+            // a later incarnation's writes could reach the old group.
+            self.close_members_through(ShardKind::Cache, tenant_id, namespace, cache, through)
+                .await;
+            // A standalone broker's logless caches are memory groups.
             if self.alone.load(Ordering::Acquire) {
                 self.memory
                     .close_through(tenant_id, namespace, cache, ShardKind::Cache, through)
