@@ -560,7 +560,10 @@ impl OwnedShardEvent {
                 shard,
                 event: event.into(),
             },
-            felix_client::ShardEvent::ShardLost { shard, error } => Self::Lost { shard, error },
+            felix_client::ShardEvent::ShardLost { shard, error } => Self::Lost {
+                shard,
+                error: error.to_string(),
+            },
             felix_client::ShardEvent::ShardRecovered { shard } => Self::Recovered { shard },
             felix_client::ShardEvent::ShardMoved { shard, moved } => Self::Moved { shard, moved },
             felix_client::ShardEvent::StreamDeleted { shard } => Self::Deleted { shard },

@@ -72,8 +72,8 @@ pub use follow::{ClusterCacheWatch, ClusterSubscription};
 pub use retry::ReconnectPolicy;
 pub use seeds::Seed;
 pub use sharded::{
-    ShardEvent, ShardOffsets, ShardedCacheWatch, ShardedCacheWatchItem, ShardedGroup,
-    ShardedGroupRecord, ShardedSubscription,
+    Missed, ShardError, ShardEvent, ShardOffsets, ShardedCacheWatch, ShardedCacheWatchItem,
+    ShardedGroup, ShardedGroupRecord, ShardedSubscription,
 };
 
 pub(crate) use follow::resume_position;

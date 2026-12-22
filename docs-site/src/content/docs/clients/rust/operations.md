@@ -54,6 +54,11 @@ while let Some(item) = subscription.next().await {
 }
 ```
 
+`error` keeps its cause, so `error.downcast_ref::<BrokerError>()` works on it.
+`error.missed()` is `None` when the shard resumes where it stopped. Otherwise
+records are gone: `Missed::Range` gives their offsets, and `Missed::Unknown` is an
+in-memory stream, which has none.
+
 This needs a broker advertising `FEATURE_STREAM_SHARDS`, because the shard count
 comes from asking one, and `FEATURE_REDIRECT` to follow each shard to its owner.
 A shard whose owner is still opening it (`not_ready`, as a promoted leader
@@ -62,7 +67,9 @@ backoff; the call fails only if some shard is still refused after the last attem
 
 **Ordering is per shard only.** Merging cannot restore an order that never
 existed. To resume, keep a vector of offsets: `positions()` returns one offset per
-shard, and `resubscribe_sharded` takes it back. See
+shard that has delivered something, and `resubscribe_sharded` takes it back. To
+cover a shard that has delivered nothing yet too, keep `resume_offsets()` and pass
+it to `subscribe_sharded_from`. See
 [Multi-node client](https://github.com/GetFelix/felix/blob/main/docs/multi-node-client.md)
 for the full contract.
 
