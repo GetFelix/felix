@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{FramePending, FrameStore, Inner};
-use crate::disk_log::{FrameProducers, Refused};
+use crate::disk_log::{FrameProducers, Refused, WriteClock};
 use crate::log::{AppendRecord, FsyncMode, Index, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy};
 use crate::raft_log::entry_frame::{frame_from_record, frame_ref};
 use crate::raft_log::frame_log::{FrameLog, Wrote, offset_after};
@@ -50,6 +50,29 @@ pub(super) const ADMIT_LEAST: Duration = Duration::from_millis(2);
 /// The least a sync must cover for the rate it shows to count: a small
 /// sync's time is mostly the flush's fixed cost.
 pub(super) const RATE_SAMPLE_BYTES: u64 = 1 << 20;
+
+/// The clock of an append that leaves its caller's thread, and when it was
+/// handed over.
+pub(super) struct Submitted {
+    clock: Arc<WriteClock>,
+    at: std::time::Instant,
+}
+
+impl Submitted {
+    fn at(clock: &Arc<WriteClock>, at: std::time::Instant) -> Self {
+        Self {
+            clock: Arc::clone(clock),
+            at,
+        }
+    }
+
+    /// The append is done and `wrote` of it was the file writes. The rest
+    /// was a wait: for a thread, a lock or a seal.
+    fn finish(self, wrote: Duration) {
+        self.clock
+            .add(self.at.elapsed().saturating_sub(wrote), wrote);
+    }
+}
 
 /// What one pass of an append wrote.
 pub(super) enum AppendStep {
@@ -454,12 +477,19 @@ impl FrameStore {
         first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
+        clock: Option<&Arc<WriteClock>>,
     ) -> Appended<FramePending> {
-        let mut step = match self.inner.append_inline(first, records, writers) {
+        let at = std::time::Instant::now();
+        let inline_times = clock.map(|clock| (&**clock, at));
+        let mut step = match self
+            .inner
+            .append_inline(first, records, writers, inline_times)
+        {
             Ok(step) => step,
             Err((records, writers)) => {
                 let inner = Arc::clone(&self.inner);
-                felix_common::blocking::spawn(move || inner.append(first, records, writers))
+                let times = clock.map(|clock| Submitted::at(clock, at));
+                felix_common::blocking::spawn(move || inner.append(first, records, writers, times))
                     .await
                     .unwrap_or_else(|err| {
                         Err(refusal(StorageError::Io(io::Error::other(err)), None))
@@ -486,6 +516,9 @@ impl FrameStore {
                 } => {
                     #[cfg(test)]
                     self.inner.ceiling.note_stop();
+                    // From here, so a wait for the seal counts as one.
+                    let at = std::time::Instant::now();
+                    let times = clock.map(|clock| Submitted::at(clock, at));
                     // The Raft core awaits this append, so it writes on past
                     // the ceiling rather than wait for the seal's flush. The
                     // leader's proposer holds new writes instead
@@ -506,7 +539,7 @@ impl FrameStore {
                     }
                     let inner = Arc::clone(&self.inner);
                     step = felix_common::blocking::spawn(move || {
-                        inner.append_rest(rest, records, holds_trim, !settled)
+                        inner.append_rest(rest, records, holds_trim, !settled, times)
                     })
                     .await
                     .unwrap_or_else(|err| {
@@ -522,6 +555,15 @@ impl FrameStore {
 }
 
 impl Inner {
+    /// Sleep out [`FrameStore::delay_next_write`], once.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn stall_write(&self) {
+        let delay = self.write_delay.swap(0, Ordering::AcqRel);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+
     /// Count the records in frames just written, for the group-commit
     /// fan-in. Blanks, membership changes, trims and group writes hold none;
     /// a batch entry holds several.
@@ -551,6 +593,7 @@ impl Inner {
         first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
+        times: Option<Submitted>,
     ) -> std::result::Result<AppendStep, Refused> {
         let _fence = match self.fenced() {
             Ok(fence) => fence,
@@ -570,7 +613,20 @@ impl Inner {
             Ok(frames) => frames,
             Err(err) => return Err(refusal(StorageError::Io(err), None)),
         };
-        match self.write_frames(&mut log, None, &frames, &records, &digests) {
+        let mut wrote = Duration::ZERO;
+        let written = self.write_frames(
+            &mut log,
+            None,
+            &frames,
+            &records,
+            &digests,
+            Some(&mut wrote),
+        );
+        // Before the reply, so the caller reads its own write.
+        if let Some(times) = times {
+            times.finish(wrote);
+        }
+        match written {
             Ok(written) => Ok(written.step(&log, records)),
             Err((error, kept)) => Err(refusal(error, kept.then_some(records))),
         }
@@ -588,6 +644,7 @@ impl Inner {
         first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
+        times: Option<(&WriteClock, std::time::Instant)>,
     ) -> std::result::Result<std::result::Result<AppendStep, Refused>, (Vec<AppendRecord>, WrittenBy)>
     {
         if !self.inline.allow(&records) {
@@ -624,8 +681,13 @@ impl Inner {
             return Err((records, writers));
         };
         let began = std::time::Instant::now();
-        let written = self.write_frames(&mut log, Some(producers), &frames, &records, &digests);
-        self.inline.note_write(began.elapsed());
+        let written =
+            self.write_frames(&mut log, Some(producers), &frames, &records, &digests, None);
+        let wrote = began.elapsed();
+        self.inline.note_write(wrote);
+        if let Some((clock, submitted)) = times {
+            clock.add(began.saturating_duration_since(submitted), wrote);
+        }
         #[cfg(test)]
         self.inline_appends.fetch_add(1, Ordering::Relaxed);
         Ok(match written {
@@ -636,7 +698,8 @@ impl Inner {
 
     /// Write `frames`, made from `records`, at the log's next index. An
     /// error comes with whether the log is unchanged, in which case the
-    /// caller gets the records back to retry.
+    /// caller gets the records back to retry. `wrote`, when given, gets the
+    /// time the file writes took, without the locks after them.
     pub(super) fn write_frames(
         &self,
         log: &mut FrameLog,
@@ -644,15 +707,23 @@ impl Inner {
         frames: &[FrameRef<'_>],
         records: &[AppendRecord],
         digests: &[u64],
+        wrote: Option<&mut Duration>,
     ) -> std::result::Result<Written, (StorageError, bool)> {
         let first = log.next_index();
         let sealing = log.sealing();
         let passed = self.ceiling.is_passed(sealing);
-        let wrote = match if passed {
+        let began = wrote.is_some().then(std::time::Instant::now);
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.stall_write();
+        let appended = if passed {
             log.append_past_ceiling(frames)
         } else {
             log.append_until_sealed(frames)
-        } {
+        };
+        if let (Some(wrote), Some(began)) = (wrote, began) {
+            *wrote = began.elapsed();
+        }
+        let wrote = match appended {
             Ok(wrote) => wrote,
             // Refused before anything was written: the log is as it was,
             // and the same append would be refused again.
@@ -743,7 +814,9 @@ impl Inner {
         records: Vec<AppendRecord>,
         holds_trim: bool,
         past_ceiling: bool,
+        times: Option<Submitted>,
     ) -> std::result::Result<AppendStep, Refused> {
+        let mut took = Duration::ZERO;
         let step = (|| {
             let _fence = self.fenced()?;
             let mut log = self.log.write();
@@ -759,10 +832,13 @@ impl Inner {
             if past_ceiling && let Some(seal) = sealing {
                 self.ceiling.pass(seal);
             }
+            let began = std::time::Instant::now();
             let wrote = match past_ceiling {
-                true => log.append_past_ceiling(&rest)?,
-                false => log.append_until_sealed(&rest)?,
+                true => log.append_past_ceiling(&rest),
+                false => log.append_until_sealed(&rest),
             };
+            took = began.elapsed();
+            let wrote = wrote?;
             let done = match wrote {
                 Wrote::All => rest.len(),
                 Wrote::Until { frames: done, .. } => done,
@@ -784,6 +860,9 @@ impl Inner {
             };
             Ok(written.step(&log, records))
         })();
+        if let Some(times) = times {
+            times.finish(took);
+        }
         step.map_err(|error| {
             self.poison(format!("the rest of an append failed ({error})"));
             refusal(error, None)

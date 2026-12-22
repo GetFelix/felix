@@ -3100,6 +3100,8 @@ floor"). A log call that outlasts a heartbeat is counted in
 `felix_storage_raft_log_slow_calls_total` by `call` and warned of at most
 every ten seconds. A slow `append` names its own `started_after`, `wrote`,
 `backed_off` and `polled_late` (the answer waiting for the group's thread).
+`wrote` is time in the file writes, so a slow disk shows there; a wait for a
+pool thread, a lock or a pending seal is in `started_after`.
 
 > `services/felix-broker-service/src/shards/raft/tests/retention.rs`,
 > `the_leader_trims_what_the_streams_retention_drops`,

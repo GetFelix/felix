@@ -238,6 +238,9 @@ struct Inner {
     closed: AtomicBool,
     /// Fails the next sync, for a test.
     fail_next_sync: AtomicBool,
+    /// See [`FrameStore::delay_next_write`], in milliseconds.
+    #[cfg(any(test, feature = "fault-injection"))]
+    write_delay: AtomicU64,
     /// Fails the first sync that reaches past this index, for a test.
     fail_sync_past: AtomicU64,
     /// Leaves out the poison marker, as a failed write of it would.
@@ -386,6 +389,8 @@ impl FrameStore {
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             fail_next_sync: AtomicBool::new(false),
+            #[cfg(any(test, feature = "fault-injection"))]
+            write_delay: AtomicU64::new(0),
             fail_sync_past: AtomicU64::new(u64::MAX),
             fail_poison_marker: AtomicBool::new(false),
             dir_lock: parking_lot::Mutex::new(Some(lock)),
@@ -1095,6 +1100,15 @@ impl FrameStore {
 /// Writes a test needs to put records in a frame log without a Raft log.
 #[cfg(any(test, feature = "fault-injection"))]
 impl FrameStore {
+    /// Make the next write take `delay` longer, as a stalled disk does. Not
+    /// an API.
+    #[doc(hidden)]
+    pub fn delay_next_write(&self, delay: Duration) {
+        self.inner
+            .write_delay
+            .store(delay.as_millis() as u64, Ordering::Release);
+    }
+
     /// Append `records` at `first`, written by `generation`. Not an API.
     #[doc(hidden)]
     pub async fn append_for_tests(
@@ -2064,9 +2078,9 @@ impl RaftStore for FrameStore {
         first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
-        _clock: Option<&Arc<WriteClock>>,
+        clock: Option<&Arc<WriteClock>>,
     ) -> Appended<FramePending> {
-        self.append_at(first, records, writers).await
+        self.append_at(first, records, writers, clock).await
     }
 
     fn sync_target(&self, pending: &FramePending) -> Option<Index> {
