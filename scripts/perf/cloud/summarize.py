@@ -20,12 +20,20 @@ length, both count the ramp and the tail where some generators have stopped,
 and misread an unfair split. Cells without a series are marked legacy and
 keep only the older numbers, which are also kept beside the new ones.
 
+Some released brokers never count an append on a Raft stream. A durable cell
+whose counter stayed at zero is invalid, unless its build is declared to have
+no counter: NO_APPEND_COUNTER_REFS="<sha or prefix> ...", set for the run
+(cells.sh records it in meta.env) or when summarizing older results. Such a
+cell is read from the publish bytes the broker accepted, marked
+append_counter=missing, and left without append figures.
+
 The loadgen's throughput is an enqueue rate for fire-and-forget publishes.
 Standard library only, so it runs anywhere the drivers do.
 """
 
 import csv
 import json
+import os
 import re
 import statistics
 import sys
@@ -41,6 +49,8 @@ BASE_KNOBS = {
 }
 CLIENT_PORTS = range(5000, 5064)
 NA_FLAG_PCT = 5.0
+ZERO_APPEND = ("append counter stayed at zero while the broker accepted publishes "
+               "(a build without the counter is named in NO_APPEND_COUNTER_REFS)")
 TRIM = 0.10
 
 
@@ -398,8 +408,49 @@ def cell_row(cdir):
     for k in SS_COLS:
         row[k] = ss.get(k)
     row["ss_records_s"], row["ss_payload_mb_s"] = records_rate(cdir, brokers, row)
+    row["append_counter"] = ""
+    stuck = append_stayed_zero(cdir, brokers, row)
+    if stuck and not declared_no_counter(meta, row["build_sha"]):
+        row["append_counter"] = "zero"
+        row["done"] = False
+        row["invalid"] = "; ".join(filter(None, (row["invalid"], ZERO_APPEND)))
+    elif stuck:
+        row["append_counter"] = "missing"
+        # Left empty rather than zero, so nothing averages or compares them.
+        for k in APPEND_COLS:
+            row[k] = None
+        accepted = row.get("ss_publish_mb_s")
+        payload = num(row, "payload_bytes")
+        row["ss_payload_mb_s"] = accepted
+        row["ss_records_s"] = accepted * 1e6 / payload if accepted and payload else None
     row["results"] = sum(1 for g in gens if (cdir / f"{g}.run.txt").exists() and loadgen_json(cdir / f"{g}.run.txt"))
     return row
+
+
+def declared_no_counter(meta, build_sha):
+    """Whether the run, or whoever is summarizing it, said this cell's build
+    has no append counter. build_sha is the brokers' short commits."""
+    if meta.get("append_counter") == "none":
+        return True
+    builds = [meta.get("ref", ""), *filter(None, build_sha.split(","))]
+    return any(b.startswith(r) or (len(b) >= 12 and r.startswith(b))
+               for r in os.environ.get("NO_APPEND_COUNTER_REFS", "").split() for b in builds)
+
+
+def append_stayed_zero(cdir, brokers, row):
+    """A durable Felix cell whose brokers accepted publish bytes while their
+    append counter stood still."""
+    if "durable" not in row.get("stream", "") or row.get("scenario", "").startswith("nats"):
+        return False
+    appended, accepted = [], []
+    for b in brokers:
+        before = kv_lines(cdir / f"{b}.before.txt")
+        after = kv_lines(cdir / f"{b}.after.txt")
+        appended.append(delta(before, after, "m.append_bytes"))
+        accepted.append(delta(before, after, "m.publish_bytes"))
+    if None in appended or None in accepted:
+        return False
+    return sum(appended) == 0 and sum(accepted) > 0
 
 
 def records_rate(cdir, brokers, row):
@@ -439,6 +490,8 @@ KEEP_UNDONE = {"cell", "done", "group", "trial", "ref", "arm", "invalid", "gener
 SS_COLS = ("ss_window", "ss_all_gens_secs", "ss_secs", "ss_steps", "ss_append_mb_s", "ss_ingress_mb_s",
            "ss_publish_mb_s", "ss_datagrams_s", "ss_drops_s", "ss_cores")
 
+APPEND_COLS = ("ss_append_mb_s", "snap_append_mb_s", "broker_append_mb_s", "broker_append_peak_mb_s", "broker_append_gb")
+
 
 def snap_rate(cdir, brokers):
     """Append MB/s from the before/after snapshots over the whole cell, the
@@ -466,6 +519,13 @@ def cell_console_line(cdir):
     fair = f"; gens {r['gen_mb_s']} (max/min {fmt(r['gen_fairness'], 2)})" if r["gen_mb_s"] else ""
     if r["ss_na_pct"] and r["ss_na_pct"] > NA_FLAG_PCT:
         fair += f"; !! {r['ss_na_pct']:.0f}% of samples were failed scrapes"
+    if r["append_counter"] == "missing" and r["ss_publish_mb_s"] is not None:
+        return (
+            f"no append counter: accepted publish {fmt(r['ss_publish_mb_s'])} MB/s, payload, not bytes on disk "
+            f"({fmt(r['ss_records_s'], 0)} records/s), ingress {fmt(r['ss_ingress_mb_s'])} MB/s, "
+            f"drops {fmt(r['ss_drops_s'], 0)}/s, cores {fmt(r['ss_cores'], 2)} over {fmt(r['ss_secs'], 0)}s "
+            f"({r['ss_window']}){fair}; client sum {fmt(r['client_mb_s'])} MB/s"
+        )
     if r["legacy"] or r["ss_append_mb_s"] is None:
         why = "legacy, no series" if r["legacy"] else f"no steady window ({r['ss_window']})"
         if not r["legacy"] and r["client_msg_s"]:
@@ -500,9 +560,22 @@ def main():
     if len(sys.argv) > 2 and sys.argv[1] == "--kv":
         # Machine-readable steady-state numbers for the drivers; empty when there is no window.
         r = cell_row(Path(sys.argv[2]))
-        if r and not r["legacy"] and r["ss_append_mb_s"] is not None:
-            for k in ("ss_append_mb_s", "ss_ingress_mb_s", "ss_drops_s", "ss_cores"):
+        if r and r["append_counter"] == "zero":
+            print("append_counter=zero")
+            return
+        have = "ss_publish_mb_s" if r and r["append_counter"] else "ss_append_mb_s"
+        if r and not r["legacy"] and r[have] is not None:
+            for k in ("ss_append_mb_s", "ss_ingress_mb_s", "ss_drops_s", "ss_cores", "ss_publish_mb_s"):
                 print(f"{k}={r[k] if r[k] is not None else ''}")
+            if r["append_counter"]:
+                print(f"append_counter={r['append_counter']}")
+        return
+    if len(sys.argv) > 2 and sys.argv[1] == "--declared-no-counter":
+        cdir = Path(sys.argv[2])
+        brokers = {p.name.split(".")[0] for p in cdir.glob("felixperf-broker-*.before.txt")}
+        shas = [kv_lines(cdir / f"{b}.before.txt").get("bin.broker.ref", "").split()[1:2] for b in brokers]
+        build_sha = ",".join(s[0][:12] for s in shas if s)
+        print("1" if declared_no_counter(kv_lines(cdir / "meta.env"), build_sha) else "0")
         return
     if len(sys.argv) > 2 and sys.argv[1] == "--cell":
         line = cell_console_line(Path(sys.argv[2]))
@@ -550,10 +623,18 @@ def main():
     lines += [
         "## Cells",
         "",
+        *([
+            "**Some durable cells have no append counter** (`of` reads `accepted (no append counter)`). "
+            "Their MB/s is the publish payload the brokers accepted, not what they wrote to disk. Do not "
+            "compare it with `append` rows; compare two builds on the `accepted MB/s` column instead, not `payload MB/s`, which for a build "
+            "that counts appends includes every replica's copy.",
+            "",
+        ] if any(r.get("append_counter") == "missing" for r in rows) else []),
         "Append and ingress MB/s are steady state: the median one-second rate, summed over brokers, "
         "over the window every generator was running less its first and last 10%. Append counts "
         "record bytes (header included); ingress counts UDP bytes (IP/UDP headers included) on the "
-        "client listener ports. Drops/s is UDP RcvbufErrors averaged over that window; cores is "
+        "client listener ports. Accepted is the publish payload the brokers took in, once however many "
+        "replicas there are. Drops/s is UDP RcvbufErrors averaged over that window; cores is "
         "broker process CPU. Records/s and payload MB/s divide the steady append rate by the mean "
         "appended record size and multiply by the payload, so per-record overhead (Felix's record header, "
         "NATS's subject and metadata) does not count as throughput; compare systems on these. Fair is the fastest generator's MB/s over the slowest's. The old "
@@ -564,28 +645,33 @@ def main():
         "`legacy` marks cells recorded without a series; `client only` marks pubsub cells that published for under "
         "half the run, where the client rate is the number. Spread is (max-min)/mean over trials.",
         "",
-        "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | accepted MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for g, rs in groups.items():
         ok = [r for r in rs if r["done"]]
         if not ok:
             why = "; ".join(sorted({r["invalid"] for r in rs if r["invalid"]})) or "did not finish"
-            lines.append(f"| {g} | 0/{len(rs)} | {rs[0]['ref']} {rs[0]['arm']} | no valid trial: {why.replace('|', '/')} |" + " - |" * 17)
+            lines.append(f"| {g} | 0/{len(rs)} | {rs[0]['ref']} {rs[0]['arm']} | no valid trial: {why.replace('|', '/')} |" + " - |" * 18)
             continue
         use = ok
         bm, _ = spread([r["broker_append_mb_s"] for r in use])
-        legacy = all(r["legacy"] or r["ss_append_mb_s"] is None for r in use)
-        client_only = legacy and all(str(r["ss_window"] or "").startswith("publish ") for r in use)
-        sa, ss = spread([r["ss_append_mb_s"] for r in use])
         # The headline is what the stream does with the bytes: appended to the
         # log when durable, accepted when in memory (where append is always 0).
         durable = "durable" in str(use[0].get("stream") or "")
-        metric = "append" if durable else "ingress"
-        sh, shs = spread([r["ss_append_mb_s" if durable else "ss_ingress_mb_s"] for r in use])
+        metric, key = ("append", "ss_append_mb_s") if durable else ("ingress", "ss_ingress_mb_s")
+        # One trial without the counter moves the whole group, so a mean never
+        # mixes the two.
+        if any(r["append_counter"] for r in use):
+            metric, key = "accepted (no append counter)", "ss_publish_mb_s"
+        legacy = all(r["legacy"] or r[key] is None for r in use)
+        client_only = legacy and all(str(r["ss_window"] or "").startswith("publish ") for r in use)
+        sa, ss = spread([r["ss_append_mb_s"] for r in use])
+        sh, shs = spread([r[key] for r in use])
         rr, _ = spread([r["ss_records_s"] for r in use])
         rp, _ = spread([r["ss_payload_mb_s"] for r in use])
         si, _ = spread([r["ss_ingress_mb_s"] for r in use])
+        ac, _ = spread([r["ss_publish_mb_s"] for r in use])
         sd, _ = spread([r["ss_drops_s"] for r in use])
         sc, _ = spread([r["ss_cores"] for r in use])
         sf, _ = spread([r["gen_fairness"] for r in use])
@@ -609,7 +695,7 @@ def main():
             knobs += " client:" + r0["loadgen_env"]
         lines.append(
             f"| {g}{na_note} | {len(ok)}/{len(rs)} | {' '.join(filter(None, (r0['arm'], r0['ref'], r0['build_sha'])))} | {knobs} | "
-            f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%)'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
+            f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%)'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(ac)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
             f"{fmt(bm)} / {fmt(cm)} | {fmt(p50, 0)} / {fmt(p99, 0)} | {fmt(sm, 2)} | {fmt(fi)} | "
             f"{fmt(cpu, 0)} | {fmt(lcpu, 0)} | {fmt(rb, 0)} | {r0['port_share']} |"
         )
