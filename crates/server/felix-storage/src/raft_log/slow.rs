@@ -14,11 +14,57 @@ pub(super) struct SlowCalls {
     /// Set by [`super::RaftLog::warn_slow_calls`]; nothing is timed before.
     threshold: std::sync::OnceLock<Duration>,
     pub(super) warned: parking_lot::Mutex<Option<Instant>>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    kept: parking_lot::Mutex<Vec<SlowCall>>,
 }
+
+/// A call that took at least [`KEEP`], kept for tests to read.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Debug, Clone, Copy)]
+pub struct SlowCall {
+    pub call: &'static str,
+    pub began: Instant,
+    pub took: Duration,
+    /// An append's split, as its warning names it. Zero for other calls.
+    pub started_after: Duration,
+    pub wrote: Duration,
+    pub backed_off: Duration,
+    pub polled_late: Duration,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+const KEEP: Duration = Duration::from_millis(20);
+/// The most calls one log keeps.
+#[cfg(any(test, feature = "fault-injection"))]
+const KEEP_MOST: usize = 1024;
 
 impl SlowCalls {
     pub(super) fn set(&self, threshold: Duration) {
         let _ = self.threshold.set(threshold);
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn kept(&self) -> Vec<SlowCall> {
+        self.kept.lock().clone()
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn keep(&self, timed: &Timed<'_>, took: Duration) {
+        let mut kept = self.kept.lock();
+        if took < KEEP || kept.len() >= KEEP_MOST {
+            return;
+        }
+        let split =
+            |of: fn(&WriteTimes) -> Duration| timed.write.as_ref().map_or(Duration::ZERO, of);
+        kept.push(SlowCall {
+            call: timed.call,
+            began: timed.began,
+            took,
+            started_after: split(|write| write.started_after),
+            wrote: split(|write| write.wrote),
+            backed_off: split(|write| write.backed_off),
+            polled_late: split(WriteTimes::polled_late),
+        });
     }
 
     /// Time `call` until the returned guard drops.
@@ -47,7 +93,8 @@ pub(super) struct Timed<'a> {
 pub(super) struct WriteTimes {
     /// From the first try to the last answer, polled.
     pub(super) waited: Duration,
-    /// Waiting for the append thread (or a blocking-pool thread) to start.
+    /// Waiting for the append thread (or a blocking-pool thread) to start,
+    /// and in a frame log for a lock or a pending seal.
     /// Near zero for a write made on the caller's thread.
     pub(super) started_after: Duration,
     /// Writing, on that thread.
@@ -91,6 +138,8 @@ impl Drop for Timed<'_> {
             return;
         };
         let took = self.began.elapsed();
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.slow.keep(self, took);
         if took <= threshold {
             return;
         }

@@ -361,6 +361,10 @@ fn replica_row(
             "tail": own.tail,
             "accepted_generation": own.accepted_generation,
         });
+        // The leader sees only a member that does not answer.
+        if own.phase == "failed" {
+            row["own"]["detail"] = json!(own.detail);
+        }
     }
     row
 }
@@ -453,6 +457,7 @@ pub(crate) fn render(report: &Value) -> String {
         };
         let state = match replica.get("halted") {
             Some(halted) => format!("{state} ({})", text(halted)),
+            None if own["phase"] == "failed" => format!("failed ({})", text(&own["detail"])),
             None => state,
         };
         rows.push(vec![

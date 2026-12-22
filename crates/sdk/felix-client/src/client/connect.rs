@@ -18,7 +18,7 @@ use super::Connection;
 use super::cache::CacheWorkers;
 use super::discovery::ask_stream_routing;
 use crate::auth::{FETCH_TIMEOUT, TokenProvider};
-use crate::cache::{CacheWorker, run_cache_worker_with_limit};
+use crate::cache::{CacheWorker, Ended, refuse_queued, run_cache_worker_with_limit};
 use crate::config::{
     CACHE_WORKER_QUEUE_DEPTH, ClientConfig, ClientRuntimeConfig, cache_transport_config,
     event_transport_config, shared_transport_config,
@@ -677,35 +677,55 @@ pub(super) fn stream_widths(
 }
 
 /// Open one cache stream as `credentials` and start the worker that owns it.
+///
+/// When the broker ends the stream over a frame it would not read, the worker
+/// opens another in its place and goes on with its queue.
 pub(super) async fn open_cache_worker(
-    node: &NodeConnections,
+    node: &Arc<NodeConnections>,
     credentials: &Arc<Credentials>,
     counts: &Arc<Vec<AtomicUsize>>,
     worker_connections: &mut Vec<QuicConnection>,
     max_frame_bytes: usize,
 ) -> Result<CacheWorker> {
     let opened = node.open_as(credentials).await?;
-    let renewal = opened.renewal(max_frame_bytes);
-    let OpenedStream {
-        send, recv, lease, ..
-    } = opened;
-    let conn_index = lease.slot();
+    let conn_index = opened.lease.slot();
     debug!(conn_index, "client cache stream authenticated");
-    note_connection(worker_connections, lease.connection());
-    let (tx, rx) = mpsc::channel(CACHE_WORKER_QUEUE_DEPTH);
+    note_connection(worker_connections, opened.lease.connection());
+    let (tx, mut rx) = mpsc::channel(CACHE_WORKER_QUEUE_DEPTH);
     let counts = Arc::clone(counts);
+    let node = Arc::clone(node);
+    let credentials = Arc::clone(credentials);
     tokio::spawn(async move {
-        let _lease = lease;
-        run_cache_worker_with_limit(
-            conn_index,
-            send,
-            recv,
-            rx,
-            counts,
-            max_frame_bytes,
-            Some(renewal),
-        )
-        .await
+        let mut opened = opened;
+        loop {
+            let renewal = opened.renewal(max_frame_bytes);
+            let OpenedStream {
+                send, recv, lease, ..
+            } = opened;
+            let ended = run_cache_worker_with_limit(
+                conn_index,
+                send,
+                recv,
+                &mut rx,
+                &counts,
+                max_frame_bytes,
+                Some(renewal),
+            )
+            .await;
+            // Before the next open, which would not count its place as free.
+            drop(lease);
+            if !matches!(ended, Ended::FrameRefused) {
+                break;
+            }
+            opened = match node.open_as(&credentials).await {
+                Ok(next) => next,
+                Err(err) => {
+                    debug!(conn_index, error = %err, "could not replace a cache stream");
+                    break;
+                }
+            };
+        }
+        refuse_queued(rx).await;
     });
     Ok(CacheWorker { tx, conn_index })
 }

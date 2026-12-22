@@ -145,7 +145,8 @@ async fn two_current_brokers_learn_each_others_capabilities() {
         .union(PeerCapabilities::RECORD_HEADERS)
         .union(PeerCapabilities::SEQUENCED_FORWARDS)
         .union(PeerCapabilities::PLAIN_SEQUENCED_FORWARDS)
-        .union(PeerCapabilities::RECORD_SEQUENCED_FORWARDS);
+        .union(PeerCapabilities::RECORD_SEQUENCED_FORWARDS)
+        .union(PeerCapabilities::RAFT_FORWARD_INCARNATION);
     assert_eq!(theirs, offered);
     assert_eq!(pool.known_capabilities().get(PEER), Some(offered));
     // A caller reads an identity whether or not it gives one, replaces
@@ -482,6 +483,95 @@ async fn a_broker_from_before_the_baseline_is_refused() {
     assert!(err.to_string().contains("predates 0.8"), "{err}");
     pool.shutdown().await;
     old.stop();
+}
+
+/// **A 0.8 preview owner, which offers the baseline and no more, is still a
+/// peer**, so a roll from a preview is not cut off by
+/// `RAFT_FORWARD_INCARNATION`. A forward that names an incarnation reaches
+/// it too.
+#[tokio::test]
+async fn an_owner_without_the_raft_incarnation_check_is_still_forwarded_to() {
+    let server = QuicServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        crate::peer::tls::server_config(None, false).expect("server config"),
+        config().quic_transport(),
+    )
+    .expect("bind");
+    let addr = server.local_addr().expect("addr");
+    let task = tokio::spawn(async move {
+        let connection = server.accept().await.expect("accept");
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            tokio::spawn(async move {
+                while let Some((_, frame)) = read_raw(&mut recv).await {
+                    let message = InternalMessage::decode(frame).expect("decodes");
+                    let correlation_id = message.correlation_id();
+                    let answer = match message {
+                        InternalMessage::Hello(_) => InternalMessage::HelloOk(HelloOk {
+                            correlation_id,
+                            node_id: PEER.to_string(),
+                            capabilities: Some(PeerCapabilities::BASELINE),
+                            identity: None,
+                            incarnation: None,
+                            raft_layouts: None,
+                            raft_control: None,
+                        }),
+                        _ => InternalMessage::ForwardPublishOk(ForwardPublishOk {
+                            correlation_id,
+                            first_offset: 1,
+                            last_offset: 1,
+                        }),
+                    };
+                    if write_frame(&mut send, &answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let pool = pool(config());
+    let theirs = pool.capabilities(PEER, addr).await.expect("handshake");
+    assert!(!theirs.contains(PeerCapabilities::RAFT_FORWARD_INCARNATION));
+    let mut named = forward();
+    let InternalMessage::ForwardPublish(publish) = &mut named else {
+        panic!("not a publish");
+    };
+    publish.shard.incarnation = Some(7);
+    let answer = pool.request(PEER, addr, named).await.expect("answered");
+    assert!(matches!(answer, InternalMessage::ForwardPublishOk(_)));
+    pool.shutdown().await;
+    task.abort();
+}
+
+/// **A listener answers a caller that offers a bit it does not know**, as a
+/// 0.8 preview must for a bit added since.
+#[tokio::test]
+async fn an_unknown_capability_bit_does_not_fail_the_handshake() {
+    let (listener, noted) = listener_noting().await;
+    let client = QuicClient::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        crate::peer::tls::client_config(None, false).expect("client config"),
+        TransportConfig::default(),
+    )
+    .expect("bind");
+    let connection = client
+        .connect(listener.addr, crate::peer::tls::INTERNAL_SERVER_NAME)
+        .await
+        .expect("connect");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open");
+    let offered = PeerCapabilities::BASELINE.union(PeerCapabilities::from_bits(1 << 63));
+    let hello = InternalMessage::Hello(Hello {
+        correlation_id: 5,
+        node_id: "broker-new".to_string(),
+        capabilities: Some(offered),
+    });
+    write_frame(&mut send, &hello).await.expect("write");
+    let (kind, _) = read_raw(&mut recv).await.expect("an answer");
+    assert_eq!(kind, Kind::HelloCapableOk as u16);
+    assert_eq!(noted.get("broker-new"), Some(offered));
+
+    connection.close(0u32.into(), b"done");
+    listener.stop().await;
 }
 
 /// **A responder that gives no identity reads as `None`.**

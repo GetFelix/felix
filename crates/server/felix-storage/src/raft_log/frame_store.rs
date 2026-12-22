@@ -66,9 +66,6 @@ pub(crate) use watermarks::{COMMITTED_FILE, saved_committed, store_committed};
 use watermarks::{CommitMark, DurableMark, load_committed};
 use writer::{Ceiling, Pacing};
 
-/// The most records one client read returns: a record log's default.
-const MAX_RECORDS_PER_READ: usize = 10_000;
-
 /// How many entries a read takes from the log at a time, so a read of a long
 /// log stops near its budget. Sized by the last step's entries: 64 entries of
 /// one small record are a few KiB, but 64 batch entries can be megabytes,
@@ -116,6 +113,8 @@ impl ReadStep {
 pub struct FrameStoreConfig {
     pub frames: FrameLogConfig,
     pub fsync_mode: FsyncMode,
+    /// The most records one client read returns.
+    pub max_records_per_read: usize,
     /// Holds the sealed segments' indexes that reads load. Every log opened
     /// with a clone of it shares its bound.
     pub sealed_cache: SealedFileCache,
@@ -123,17 +122,49 @@ pub struct FrameStoreConfig {
 
 impl From<&LogConfig> for FrameStoreConfig {
     /// The settings a frame log takes from a record log's. The one place a
-    /// group's [`LogConfig`] becomes a frame store's.
+    /// group's [`LogConfig`] becomes a frame store's. Every field is named,
+    /// so a new setting cannot be left off without deciding so here. One a
+    /// broker variable sets and that is unused here must be warned about at
+    /// start (`config/ignored.rs` in the broker service).
     fn from(config: &LogConfig) -> Self {
+        let LogConfig {
+            segment_size_bytes,
+            index_spacing_bytes,
+            fsync_mode,
+            max_records_per_read,
+            preallocate_segments,
+            repair_checksum_tail,
+            verify_all_on_open,
+            keys,
+            // Both read by `SealedFiles::for_config` below.
+            max_open_sealed_segments: _,
+            sealed_cache: _,
+            // The store prepares the next segment ahead and bounds the
+            // active one's growth itself.
+            rollover_threshold_percent: _,
+            max_overshoot_percent: _,
+            // The group's leader trims.
+            retention_bytes: _,
+            retention_age: _,
+            retention_check_interval: _,
+            retention_hold: _,
+            offload: _,
+            raft_log: _,
+            // What `keys` was opened from.
+            keyrings: _,
+            tenant: _,
+        } = config;
         Self {
             frames: FrameLogConfig {
-                segment_bytes: config.segment_size_bytes,
-                index_spacing_bytes: config.index_spacing_bytes,
-                preallocate: config.preallocate_segments,
-                repair_checksum_tail: config.repair_checksum_tail,
-                keys: config.keys.clone(),
+                segment_bytes: *segment_size_bytes,
+                index_spacing_bytes: *index_spacing_bytes,
+                preallocate: *preallocate_segments,
+                repair_checksum_tail: *repair_checksum_tail,
+                verify_all: *verify_all_on_open,
+                keys: keys.clone(),
             },
-            fsync_mode: config.fsync_mode,
+            fsync_mode: *fsync_mode,
+            max_records_per_read: *max_records_per_read,
             sealed_cache: SealedFileCache(SealedFiles::for_config(config)),
         }
     }
@@ -238,6 +269,9 @@ struct Inner {
     closed: AtomicBool,
     /// Fails the next sync, for a test.
     fail_next_sync: AtomicBool,
+    /// See [`FrameStore::delay_next_write`], in milliseconds.
+    #[cfg(any(test, feature = "fault-injection"))]
+    write_delay: AtomicU64,
     /// Fails the first sync that reaches past this index, for a test.
     fail_sync_past: AtomicU64,
     /// Leaves out the poison marker, as a failed write of it would.
@@ -386,6 +420,8 @@ impl FrameStore {
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             fail_next_sync: AtomicBool::new(false),
+            #[cfg(any(test, feature = "fault-injection"))]
+            write_delay: AtomicU64::new(0),
             fail_sync_past: AtomicU64::new(u64::MAX),
             fail_poison_marker: AtomicBool::new(false),
             dir_lock: parking_lot::Mutex::new(Some(lock)),
@@ -513,61 +549,14 @@ impl FrameStore {
         Ok(index)
     }
 
-    /// Whether an entry of `generation` ends where the entry at index
-    /// `point` starts. That entry took the offset below the cut, or is a
-    /// blank after it that took none: a backup point names the term of the
-    /// last entry its leader acknowledged, which may be either. Several
-    /// entries end there only after the offset-rule marker; before it this
-    /// reads the entry at `point - 1` alone. `purged` stands in when the
-    /// walk passes the log's start.
-    async fn ends_with_generation(
-        &self,
-        point: Index,
-        generation: u64,
-        purged: Option<u64>,
-    ) -> Result<bool> {
-        self.blocking(move |inner| {
-            inner.check_usable()?;
-            let log = inner.log.read();
-            let mut at = point;
-            while let Some(index) = at.prev()
-                && index >= log.oldest_index()
-            {
-                let Some(frame) = log
-                    .read_held(index, index.next())?
-                    .into_iter()
-                    .find(|frame| frame.index == index)
-                else {
-                    return Ok(false);
-                };
-                if frame.generation == generation {
-                    return Ok(true);
-                }
-                if frame.end_offset() != Some(frame.base_offset) {
-                    return Ok(false);
-                }
-                at = index;
-            }
-            Ok(at > Index::ZERO && purged == Some(generation))
-        })
-        .await
-    }
-
     /// Cut the log back to `point`, an index (see [`Self::index_at_point`]),
-    /// and save `point` as one past the committed index, raised or lowered: a restore goes back in time
-    /// on purpose. Refused with [`StorageError::OutsideLog`] when the log
-    /// ends before `point` or begins after it, and with nothing written
-    /// unless an entry ending at `point` was written by `generation` (see
-    /// [`Self::ends_with_generation`]). `purged`
-    /// is the generation of the purged or snapshotted id at `point - 1`,
-    /// which stands in when the log starts at `point`. Running it again is
-    /// a no-op.
-    pub(crate) async fn restore_to(
-        &self,
-        point: Index,
-        generation: Option<u64>,
-        purged: Option<u64>,
-    ) -> Result<()> {
+    /// and save `point` as one past the committed index, raised or lowered:
+    /// a restore goes back in time on purpose. Refused with
+    /// [`StorageError::OutsideLog`] when the log ends before `point` or
+    /// begins after it. `purged` is the generation of the purged or
+    /// snapshotted id at `point - 1`, which stands in when the log starts at
+    /// `point`. Running it again is a no-op.
+    pub(crate) async fn restore_to(&self, point: Index, purged: Option<u64>) -> Result<()> {
         let (base, tail) = self.inner.positions.bounds();
         if point > tail || point < base {
             return Err(StorageError::OutsideLog {
@@ -586,21 +575,6 @@ impl FrameStore {
             Some(_) => purged.unwrap_or(0),
             None => 0,
         };
-        if let Some(expect) = generation
-            && !self.ends_with_generation(point, expect, purged).await?
-        {
-            let why = if below == 0 {
-                "no record of its term, so this copy cannot show it holds the point".to_string()
-            } else {
-                format!(
-                    "the entry below {point} is of generation {below}, but the point's is {expect}; this copy holds another leader's entries there"
-                )
-            };
-            return Err(StorageError::Io(io::Error::other(format!(
-                "{}: {why}",
-                self.inner.label
-            ))));
-        }
         // On disk before anything is cut, so a restore interrupted between
         // the two can be run again.
         self.blocking(move |inner| {
@@ -745,6 +719,13 @@ impl FrameStore {
 
     pub fn carried_floor(&self) -> Option<CarriedFloor> {
         self.inner.head.lock().carried()
+    }
+
+    /// The bytes the log's segments take on disk, without what the active
+    /// one has reserved.
+    pub fn segment_bytes(&self) -> u64 {
+        let (sealed, active) = self.inner.log.read().sealed_sizes();
+        sealed.iter().map(|(_, bytes)| bytes).sum::<u64>() + active
     }
 
     /// See [`DiskLog::retention_cut`](crate::DiskLog::retention_cut): where
@@ -1095,6 +1076,15 @@ impl FrameStore {
 /// Writes a test needs to put records in a frame log without a Raft log.
 #[cfg(any(test, feature = "fault-injection"))]
 impl FrameStore {
+    /// Make the next write take `delay` longer, as a stalled disk does. Not
+    /// an API.
+    #[doc(hidden)]
+    pub fn delay_next_write(&self, delay: Duration) {
+        self.inner
+            .write_delay
+            .store(delay.as_millis() as u64, Ordering::Release);
+    }
+
     /// Append `records` at `first`, written by `generation`. Not an API.
     #[doc(hidden)]
     pub async fn append_for_tests(
@@ -1689,7 +1679,7 @@ impl Inner {
         // A client read is capped as a record log's is; the Raft log reads
         // by its own budget.
         let cap = if skip {
-            MAX_RECORDS_PER_READ
+            self.config.max_records_per_read
         } else {
             usize::MAX
         };
@@ -2064,9 +2054,9 @@ impl RaftStore for FrameStore {
         first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
-        _clock: Option<&Arc<WriteClock>>,
+        clock: Option<&Arc<WriteClock>>,
     ) -> Appended<FramePending> {
-        self.append_at(first, records, writers).await
+        self.append_at(first, records, writers, clock).await
     }
 
     fn sync_target(&self, pending: &FramePending) -> Option<Index> {
@@ -2438,7 +2428,7 @@ fn build_spare(inner: &Arc<Inner>) {
 
 /// The re-form epochs in `dir`'s `raft-epoch`, by index: the frame log
 /// finds their offsets where their bases end.
-fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
+pub(crate) fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
     let Some(file) = crate::raft_copy::epoch_file::load(dir)? else {
         return Ok(Vec::new());
     };

@@ -132,7 +132,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 utoipa = "6.0.0"
 # `~3.0`: parsing defaults can change in a minor release, and they decide what
 # a config file means. Moving to 3.1 should be a deliberate bump.
-serde-saphyr = { version = "~3.0", default-features = false }
+serde-saphyr = { version = "~3.1", default-features = false }
 bytes = "1"
 # Pinned exactly: a version change is a reviewed update with the storage suite
 # and crash-point tests re-run, never a lockfile refresh. See
@@ -161,7 +161,7 @@ arc-swap = "1"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"
-casbin = { version = "2.20.0", default-features = false, features = ["runtime-tokio", "incremental"] }
+casbin = { version = "3.0.0", default-features = false, features = ["runtime-tokio", "incremental"] }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
 clap_mangen = "0.3"

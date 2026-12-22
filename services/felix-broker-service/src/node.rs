@@ -74,6 +74,9 @@ where
     for warning in felix_common::env_registry::unrecognised_warnings() {
         tracing::warn!("{warning}");
     }
+    for warning in config::ignored_settings() {
+        tracing::warn!("{warning}");
+    }
 
     // Configuration is resolved from environment variables (and optionally a YAML file).
     // Keep this early so the remainder of startup is entirely driven by `config`.

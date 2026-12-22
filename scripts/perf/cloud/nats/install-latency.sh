@@ -10,6 +10,8 @@
 set -euo pipefail
 # shellcheck source=scripts/perf/cloud/nats/nats-lib.sh
 source "$(cd "$(dirname "$0")" && pwd)/nats-lib.sh"
+# A build from scratch outlasts a campaign's limit for one call.
+[ -z "${RUNCMD_TIMEOUT:-}" ] || export RUNCMD_TIMEOUT=2700
 
 ref="${1:-${NATS_LAT_REF:-$(git -C "${nats_dir}" rev-parse --abbrev-ref HEAD)}}"
 sha="$(git ls-remote https://github.com/GetFelix/felix "refs/heads/${ref}" "${ref}" | awk 'NR==1{print $1}')"

@@ -3,7 +3,6 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
@@ -12,8 +11,8 @@ use felix_wire::{AckMode, Frame, Message, binary};
 
 use super::MAX_TEST_FRAME_BYTES;
 use super::checks::{
-    ensure_auth_ok, ensure_cache_expired, ensure_cache_value, ensure_event_order,
-    ensure_ok_response, parse_cache_get_response, parse_subscribe_response,
+    CACHE_TTL, PAST_CACHE_TTL, ensure_auth_ok, ensure_cache_expired, ensure_cache_value,
+    ensure_event_order, ensure_ok_response, parse_cache_get_response, parse_subscribe_response,
 };
 use super::fixture::AuthFixture;
 use super::frames::{handle_event_frame, read_frame};
@@ -105,7 +104,7 @@ pub(crate) async fn run_cache(
             key: "conformance-key".to_string(),
             value: Bytes::from_static(b"value"),
             request_id: None,
-            ttl_ms: Some(100),
+            ttl_ms: Some(CACHE_TTL.as_millis() as u64),
         },
     )
     .await?;
@@ -117,7 +116,7 @@ pub(crate) async fn run_cache(
     let value = cache_get(connection, auth, "conformance-key").await?;
     ensure_cache_value(value.clone(), Bytes::from_static(b"value"), "cache get")?;
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(PAST_CACHE_TTL).await;
     let expired = cache_get(connection, auth, "conformance-key").await?;
     ensure_cache_expired(expired, "cache entry should be expired")?;
     Ok(())

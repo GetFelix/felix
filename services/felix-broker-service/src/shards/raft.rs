@@ -13,7 +13,6 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +27,7 @@ use felix_replication::engine::{TermHook, TermStart};
 use felix_replication::raft::{
     GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
 };
+use felix_router::NodeAt;
 use felix_storage::log::{FsyncMode, LogConfig};
 use felix_storage::raft_copy::{CopyRoot, EpochBase, holds_log_without_copy};
 use felix_storage::raft_log::FrameStore;
@@ -44,6 +44,7 @@ mod fleet_wait;
 pub(crate) mod floor;
 mod groups;
 pub(crate) mod memory;
+mod open_failures;
 pub(crate) mod reform_survey;
 mod restart;
 pub(crate) use restart::StoppedCopy;
@@ -79,6 +80,9 @@ pub(crate) const LED_OFF_PLACEMENT: &str = "felix_broker_raft_shards_led_off_pla
 /// rejoined a working group since.
 pub(crate) const STOPPED_ON_STORAGE_ERROR: &str =
     "felix_broker_raft_shards_stopped_on_storage_error";
+
+/// Raft shards whose copy here could not be opened on the last pass.
+pub(crate) const OPEN_FAILED: &str = "felix_broker_raft_shards_open_failed";
 
 /// This broker's Raft members of stream shards.
 pub(crate) struct RaftShards {
@@ -142,6 +146,10 @@ pub(crate) struct RaftShards {
     /// Why each copy a storage error stopped here stopped, for the gauge and
     /// `shard_inspect`. A client is told only that it stopped.
     stopped_copies: parking_lot::Mutex<HashMap<ShardKey, StoppedCopy>>,
+    /// Why each copy that could not be opened here could not, until it opens
+    /// or placement no longer names this broker, for the gauge and
+    /// `shard_inspect`.
+    failed_opens: parking_lot::Mutex<open_failures::OpenFailures>,
     /// This broker's part of each applied re-form plan, from the latest
     /// `start` survey, keyed by shard with the incarnation and the epoch it
     /// starts. The feed pass starts a stopped copy from it.
@@ -391,6 +399,7 @@ impl RaftShards {
             held_warn: parking_lot::Mutex::default(),
             restarts: parking_lot::Mutex::default(),
             stopped_copies: parking_lot::Mutex::default(),
+            failed_opens: parking_lot::Mutex::default(),
             reform_starts: Arc::default(),
             root: std::sync::OnceLock::new(),
             targets: parking_lot::Mutex::default(),
@@ -625,6 +634,12 @@ impl RaftShards {
         Some(StoppedCopy { term, error })
     }
 
+    /// Why this broker's copy of `shard` could not be opened on the last pass
+    /// that tried.
+    pub(crate) fn open_failure(&self, shard: &ShardKey) -> Option<String> {
+        self.failed_opens.lock().error(shard).map(str::to_string)
+    }
+
     /// The term this broker serves `shard` in, or `None` while it may not
     /// take writes. Answered by the member (`raft/lead.rs` in
     /// felix-replication), which serves a term only once `Leading` has
@@ -795,6 +810,21 @@ impl RaftShards {
             tracing::warn!(shard = ?key, first_index, "started an abandoned Raft shard empty at its epoch's first index");
         }
         Ok(started)
+    }
+
+    /// Record that opening `assignment`'s copy failed: counted, and kept for
+    /// the gauge and `shard_inspect`. A copy its group left behind on a broker
+    /// that placement no longer names is not a failure, since the shard is
+    /// served without it.
+    fn note_open_failure(&self, assignment: &ShardAssignment, err: &anyhow::Error) {
+        let placed = brokers_of(assignment).contains(self.local.as_str());
+        if err.is::<LeftBehind>() && !placed {
+            return;
+        }
+        super::lifecycle::metrics::record_open_failure();
+        self.failed_opens
+            .lock()
+            .failed(assignment, format!("{err:#}"));
     }
 
     async fn open_member(
@@ -1400,7 +1430,7 @@ impl RaftShards {
         }
         // Read without cloning the member's metrics: a forwarded publish
         // asks this every time.
-        let Some((leader_hint, term)) = self.runtime.leader_hint(key) else {
+        let Some((leader_hint, term)) = raft.leader_hint() else {
             return Followed::ByPlacement;
         };
         // The hint, not the heard leader: a restarted follower forwards at
@@ -1423,7 +1453,11 @@ impl RaftShards {
             }
             // Electing, or elected here and still moving to the tail.
             None => Followed::Electing,
-            Some(broker) => Followed::Leader { broker, term },
+            Some(broker) => Followed::Leader {
+                broker,
+                term,
+                incarnation: raft.incarnation(),
+            },
         }
     }
 
@@ -1433,20 +1467,21 @@ impl RaftShards {
     fn dispatch_without_member(
         &self,
         key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+        nodes: &dyn Fn(&str) -> Option<NodeAt>,
     ) -> Option<Dispatch> {
         let placed = self.placed.lock().get(key).cloned()?;
         // Placed here and a voter: the member is still opening, or its open
         // failed and the next feed pass tries again.
-        let Some(to) = placed.route(&self.local) else {
+        let live = |broker: &str| nodes(broker).is_some_and(|node| node.live);
+        let Some(to) = placed.route(&self.local, &live) else {
             return Some(Dispatch::Unavailable(Reason::NotReady));
         };
         Some(match nodes(to) {
-            Some(advertise_addr) => Dispatch::Forward {
+            Some(node) => Dispatch::Forward {
                 node_id: to.to_string(),
-                advertise_addr,
+                advertise_addr: node.addr,
                 generation: 0,
-                incarnation: 0,
+                incarnation: placed.incarnation,
             },
             None => Dispatch::Unavailable(Reason::OwnerUnavailable(to.to_string())),
         })
@@ -1613,10 +1648,7 @@ fn admitted(assignment: &ShardAssignment) -> (BTreeSet<String>, BTreeSet<String>
         current.extend(pending.replicas.iter().cloned());
     }
     let mut blank = current.clone();
-    if let Some(voters) = &assignment.raft_voters
-        && voters.incarnation == assignment.incarnation
-        && voters.epoch == assignment.group_epoch()
-    {
+    if let Some(voters) = assignment.reported_voters() {
         blank.extend(voters.members.keys().cloned());
     }
     (blank, current)
@@ -1626,8 +1658,13 @@ fn admitted(assignment: &ShardAssignment) -> (BTreeSet<String>, BTreeSet<String>
 enum Followed {
     /// This broker leads and serves the term.
     Leads(u64),
-    /// Another broker leads, as far as the member here was told.
-    Leader { broker: String, term: u64 },
+    /// Another broker leads, as far as the member here was told, the group
+    /// of the stream or cache at `incarnation`.
+    Leader {
+        broker: String,
+        term: u64,
+        incarnation: u64,
+    },
     /// No leader yet, or elected here and not serving its term yet.
     Electing,
     /// No member here can say: route by placement.
@@ -1643,22 +1680,21 @@ pub(crate) struct Placed {
     /// The brokers holding the voters the group's leader last reported for
     /// the shard's incarnation and epoch. Empty before any report.
     pub(crate) voters: BTreeSet<String>,
+    /// The incarnation of the stream or cache this placement is for, which a
+    /// forward routed by it names.
+    pub(crate) incarnation: u64,
 }
 
 impl Placed {
     fn of(assignment: &ShardAssignment) -> Self {
         let voters = assignment
-            .raft_voters
-            .as_ref()
-            .filter(|voters| {
-                voters.incarnation == assignment.incarnation
-                    && voters.epoch == assignment.group_epoch()
-            })
+            .reported_voters()
             .map(|voters| voters.members.keys().cloned().collect())
             .unwrap_or_default();
         Self {
             leader: assignment.leader.clone(),
             voters,
+            incarnation: assignment.incarnation,
         }
     }
 
@@ -1668,11 +1704,19 @@ impl Placed {
     /// set placement names the destination before the group has added it,
     /// and the destination answers not ready until it hears the leader
     /// (#3011), so the request goes to a reported voter, which knows the
-    /// leader. A voter placed here whose member is not open yet answers not
-    /// ready, as it is the one that will serve.
-    pub(crate) fn route(&self, local: &str) -> Option<&str> {
+    /// leader: a `live` one if there is one, as naming a voter that is down
+    /// refuses a request the others would answer. A voter placed here whose
+    /// member is not open yet answers not ready, as it is the one that will
+    /// serve.
+    pub(crate) fn route(&self, local: &str, live: &dyn Fn(&str) -> bool) -> Option<&str> {
         let leader = Some(self.leader.as_str()).filter(|leader| !leader.is_empty());
-        let others = || self.voters.iter().map(String::as_str).find(|v| *v != local);
+        let voters = || {
+            self.voters
+                .iter()
+                .map(String::as_str)
+                .filter(|v| *v != local)
+        };
+        let others = || voters().find(|v| live(v)).or_else(|| voters().next());
         match leader {
             _ if self.voters.is_empty() => leader.filter(|leader| *leader != local),
             Some(leader) if leader != local && self.voters.contains(leader) => Some(leader),
@@ -2025,7 +2069,12 @@ impl EngineShards for RaftShards {
                         }
                         continue;
                     }
-                    if !self.restarts.lock().due(key) {
+                    if !self.restarts.lock().due(key)
+                        || !self
+                            .failed_opens
+                            .lock()
+                            .due(assignment, brokers.contains(self.local.as_str()))
+                    {
                         if keep {
                             short.push(held());
                         }
@@ -2046,13 +2095,23 @@ impl EngineShards for RaftShards {
                         if self.held_warn.lock().due(key) {
                             tracing::warn!(shard = ?key, error = %err, "a Raft member waits for its disk to take writes again before it opens");
                         }
+                        self.failed_opens
+                            .lock()
+                            .failed(assignment, format!("the disk takes no writes: {err}"));
                         if keep {
                             short.push(held());
                         }
                         continue;
                     }
-                    match self.open_member(key, assignment, root).await {
+                    let tries = self.failed_opens.lock().tries(assignment);
+                    let asked = tokio::time::Instant::now();
+                    let opened = self.open_member(key, assignment, root).await;
+                    if let Err(err) = &opened {
+                        self.note_open_failure(assignment, err);
+                    }
+                    match opened {
                         Ok(member) => {
+                            self.failed_opens.lock().opened(key);
                             self.carried_over.lock().remove(key);
                             self.held_warn.lock().clear(key);
                             self.restarts.lock().reopened(key);
@@ -2087,7 +2146,6 @@ impl EngineShards for RaftShards {
                         // Also tried again on the next pass; counted with
                         // the stream shards that hit the same limit.
                         Err(err) if super::lifecycle::out_of_files(&err) => {
-                            super::lifecycle::metrics::record_open_failure();
                             super::lifecycle::metrics::record_open_file_limit();
                             if self.held_warn.lock().due(key) {
                                 tracing::warn!(shard = ?key, error = %format!("{err:#}"), "could not open a Raft shard: the open-file limit is exhausted; opening on a later pass");
@@ -2110,7 +2168,9 @@ impl EngineShards for RaftShards {
                             continue;
                         }
                         Err(err) => {
-                            tracing::warn!(shard = ?key, error = %format!("{err:#}"), "could not open a Raft shard");
+                            let took = asked.elapsed();
+                            self.failed_opens.lock().back_off(assignment, tries, took);
+                            tracing::warn!(shard = ?key, error = %format!("{err:#}"), took_ms = took.as_millis(), "could not open a Raft shard");
                             if keep {
                                 short.push(held());
                             }
@@ -2163,6 +2223,11 @@ impl EngineShards for RaftShards {
                 stopped.len()
             };
             metrics::gauge!(STOPPED_ON_STORAGE_ERROR).set(stopped as f64);
+            let failed = self.failed_opens.lock().settle(|key| {
+                let (assignment, _) = fed.get(key).filter(|_| !open.contains_key(key))?;
+                Some(brokers_of(assignment).contains(self.local.as_str()))
+            });
+            metrics::gauge!(OPEN_FAILED).set(failed as f64);
             // Kept only for the incarnation the member runs: a version counts
             // within one stream incarnation.
             let targets = fed
@@ -2277,11 +2342,7 @@ impl EngineShards for RaftShards {
         })
     }
 
-    fn dispatch(
-        &self,
-        key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
-    ) -> Option<Dispatch> {
+    fn dispatch(&self, key: &ShardKey, nodes: &dyn Fn(&str) -> Option<NodeAt>) -> Option<Dispatch> {
         if let Some(dispatch) = self.memory.dispatch(key) {
             return Some(dispatch);
         }
@@ -2289,12 +2350,16 @@ impl EngineShards for RaftShards {
             Followed::ByPlacement => self.dispatch_without_member(key, nodes)?,
             Followed::Leads(term) => Dispatch::Local { generation: term },
             Followed::Electing => Dispatch::Unavailable(Reason::NotReady),
-            Followed::Leader { broker, term } => match nodes(&broker) {
-                Some(advertise_addr) => Dispatch::Forward {
+            Followed::Leader {
+                broker,
+                term,
+                incarnation,
+            } => match nodes(&broker) {
+                Some(node) => Dispatch::Forward {
                     node_id: broker,
-                    advertise_addr,
+                    advertise_addr: node.addr,
                     generation: term,
-                    incarnation: 0,
+                    incarnation,
                 },
                 None => Dispatch::Unavailable(Reason::OwnerUnavailable(broker)),
             },
@@ -2348,31 +2413,37 @@ impl EngineShards for RaftShards {
     /// a hybrid one on placement's leader, which does not lead it (#2995),
     /// and a leader left out would hide its term from the collector's
     /// newest-term check.
-    fn backup_members(&self) -> Vec<super::routing::BackupMember> {
-        self.runtime
-            .held_groups()
-            .into_iter()
-            .filter_map(|group| {
-                let key = (*group.shard).clone();
-                let status = self.runtime.status(&key)?;
-                let (voter_sets, membership_at) = self.runtime.voter_sets(&key)?;
-                let acked = (self.leading(&key) == Some(status.term))
-                    .then(|| self.runtime.led_acked_end(&key))
-                    .flatten()
-                    .filter(|(term, _, _)| *term == status.term)
-                    .map(|(_, last, end)| (last, end));
-                Some(super::routing::BackupMember {
-                    key,
-                    incarnation: group.epoch,
-                    member: status.member,
-                    term: status.term,
-                    voter_sets,
-                    membership_at,
-                    committed_end: acked.map(|(_, end)| end),
-                    end_term: acked.map(|(last, _)| last.term),
+    fn backup_members<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Vec<super::routing::BackupMember>> + Send + 'a>> {
+        Box::pin(async move {
+            // Before any end is read, so no later cache snapshot covers more.
+            self.runtime.hold_for_backup().await;
+            self.runtime
+                .held_groups()
+                .into_iter()
+                .filter_map(|group| {
+                    let key = (*group.shard).clone();
+                    let status = self.runtime.status(&key)?;
+                    let (voter_sets, membership_at) = self.runtime.voter_sets(&key)?;
+                    let acked = (self.leading(&key) == Some(status.term))
+                        .then(|| self.runtime.led_acked_end(&key))
+                        .flatten()
+                        .filter(|(term, _, _)| *term == status.term)
+                        .map(|(_, last, end)| (last, end));
+                    Some(super::routing::BackupMember {
+                        key,
+                        incarnation: group.epoch,
+                        member: status.member,
+                        term: status.term,
+                        voter_sets,
+                        membership_at,
+                        committed_end: acked.map(|(_, end)| end),
+                        end_term: acked.map(|(last, _)| last.term),
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     fn leads_unheard(&self, key: &ShardKey) -> bool {

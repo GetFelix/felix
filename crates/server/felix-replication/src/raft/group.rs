@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use bytes::Bytes;
 
+use super::backup_hold::{BackupHold, MemberHold};
 use super::cache::{Answer, CacheCommand, CacheWatch, MARK_RETRY_MICROS, WatchSignal};
 use super::codec::ShardCodec;
 use super::commit::{self, Commits, SkipClaim, Skips};
@@ -84,6 +85,8 @@ pub(crate) struct Group {
     log: RaftLog<ShardTypes, ShardCodec, FrameStore>,
     /// Where the next stream snapshot is to be written, for a purge.
     purge_at: machine::PurgeAt,
+    /// This member's part in a backup's hold on cache snapshots.
+    backup_hold: Arc<MemberHold>,
     pace: Arc<Pace>,
     lease: Arc<Lease>,
     /// Empty for a member that started with no vote on disk.
@@ -679,6 +682,9 @@ impl Hold {
 /// the next interval, across every group: a label per group would be a label
 /// per shard.
 pub(super) const DROPPED_TICKS_TOTAL: &str = "felix_broker_raft_dropped_ticks_total";
+/// Cache shards whose snapshots a backup held back until their hold reached a
+/// bound, by which bound.
+pub(super) const BACKUP_HOLDS_ENDED_TOTAL: &str = "felix_broker_raft_backup_holds_ended_total";
 /// Gap snapshots a learner refused although it held its re-formed base, by
 /// why the base does not match.
 pub(super) const HELD_BASE_REFUSALS_TOTAL: &str = "felix_broker_raft_held_base_refusals_total";
@@ -776,6 +782,8 @@ pub(crate) struct Host {
     /// See [`super::GroupRuntime::propose_cache_batch_entries_when`]. `None`
     /// never packs cache writes.
     pub(crate) cache_batch_entries: Option<machine::CarryOffsets>,
+    /// See [`super::GroupRuntime::hold_for_backup`].
+    pub(crate) backup_hold: Arc<BackupHold>,
     /// The group thread its tasks run on. `None` runs them on the runtime
     /// the group is opened on.
     pub(crate) thread: Option<Placed>,
@@ -834,6 +842,7 @@ impl Group {
             carry_offsets,
             batch_entries,
             cache_batch_entries,
+            backup_hold,
             thread,
         } = host;
         // Leader restore makes a member lead without an election, which a
@@ -916,6 +925,7 @@ impl Group {
         if let Some(gate) = carry_offsets {
             machine.carry_offsets_when(gate);
         }
+        let backup_hold = machine.hold_for_backup(backup_hold);
         let purge_at = machine.purging(log.reader());
         #[cfg(test)]
         let apply_hold = Arc::clone(&machine.hold);
@@ -996,6 +1006,7 @@ impl Group {
             raft,
             log,
             purge_at,
+            backup_hold,
             pace,
             lease,
             hold,
@@ -1437,6 +1448,22 @@ impl Group {
         if !to.is_empty() {
             let _ = self.raft.trigger().reset_backoff(to).await;
         }
+    }
+
+    pub(crate) fn backup_hold(&self) -> &Arc<MemberHold> {
+        &self.backup_hold
+    }
+
+    /// The size of the log's segments on disk.
+    pub(crate) fn log_bytes(&self) -> u64 {
+        self.log.frame_store().segment_bytes()
+    }
+
+    /// Ask openraft for a snapshot, whatever its policy says. It may be put
+    /// off all the same, or lost to a core that is busy.
+    pub(crate) async fn snapshot_now(&self) {
+        const ASK_WITHIN: Duration = Duration::from_millis(100);
+        let _ = tokio::time::timeout(ASK_WITHIN, self.raft.trigger().snapshot()).await;
     }
 
     /// If this member leads, heartbeat now, whatever its gap.
@@ -3795,6 +3822,12 @@ impl Group {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn raft(&self) -> &Raft<ShardTypes, Machine> {
         &self.raft
+    }
+
+    /// The log calls that held this member's core for a while.
+    #[cfg(test)]
+    pub(crate) fn slow_calls(&self) -> Vec<felix_storage::raft_log::SlowCall> {
+        self.log.slow_calls()
     }
 }
 

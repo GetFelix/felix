@@ -1,4 +1,5 @@
 use felix_storage::log::Index;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use felix_broker::{ConsistencyLevel, StreamMetadata};
@@ -1761,14 +1762,22 @@ async fn a_backup_point_reads_the_leaders_acknowledged_end() {
     for payload in [&b"one"[..], b"two", b"three"] {
         acknowledged = members[1].publish(term, payload).await;
     }
-    until("every member holds the group", || {
-        members
-            .iter()
-            .all(|member| member.shards.backup_members().len() == 1)
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for member in &members {
+            while member.shards.backup_members().await.len() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     })
-    .await;
+    .await
+    .expect("every member holds the group");
     for (at, member) in members.iter().enumerate() {
-        let [read] = member.shards.backup_members().try_into().expect("one");
+        let [read] = member
+            .shards
+            .backup_members()
+            .await
+            .try_into()
+            .expect("one");
         assert_eq!(read.key, orders);
         assert_eq!(read.incarnation, INCARNATION);
         // What the collector counts a majority against (#3179).
@@ -1816,7 +1825,7 @@ async fn a_member_the_copy_id_report_leaves_out_is_still_in_a_backup_point() {
     moved.replicas = vec!["broker-b".to_string()];
     shards.take(&mut assignments([moved])).await;
     assert!(shards.held_copies().is_empty(), "off placement");
-    let [read] = shards.backup_members().try_into().expect("listed");
+    let [read] = shards.backup_members().await.try_into().expect("listed");
     assert_eq!(read.key, orders);
     assert_eq!(read.incarnation, INCARNATION);
     assert_eq!(read.term, term);
@@ -1829,14 +1838,19 @@ async fn a_member_the_copy_id_report_leaves_out_is_still_in_a_backup_point() {
     reformed.raft_bases = Some(reformed_once());
     shards.take(&mut assignments([reformed])).await;
     assert!(shards.held_copies().is_empty(), "left behind");
-    assert!(shards.backup_members().is_empty(), "closed");
+    assert!(shards.backup_members().await.is_empty(), "closed");
     shards.shutdown().await;
 }
 
 /// The end the leader of `orders` gives a backup point.
-fn backup_end(member: &Member) -> u64 {
+async fn backup_end(member: &Member) -> u64 {
     use crate::shards::routing::EngineShards;
-    let [read] = member.shards.backup_members().try_into().expect("one");
+    let [read] = member
+        .shards
+        .backup_members()
+        .await
+        .try_into()
+        .expect("one");
     read.committed_end.expect("the leader gives an end")
 }
 
@@ -1859,7 +1873,7 @@ async fn a_backup_point_covers_a_write_answered_before_its_commit() {
     let answered = members[leader].publish_within(term, b"q1", Duration::from_secs(10));
     let offset = answered.await.expect("answered before its commit");
     assert!(members[leader].bound() <= offset, "it committed");
-    let end = backup_end(&members[leader]);
+    let end = backup_end(&members[leader]).await;
     assert!(end > offset, "{end} <= acknowledged {offset}");
     drop(held);
     stop(&members).await;
@@ -1875,7 +1889,7 @@ async fn a_backup_point_covers_a_write_answered_on_the_lease() {
         members[leader].bound() <= offset,
         "committed with nobody reachable"
     );
-    let end = backup_end(&members[leader]);
+    let end = backup_end(&members[leader]).await;
     assert!(end > offset, "{end} <= acknowledged {offset}");
     net.cut.lock().clear();
     stop(&members).await;
@@ -2693,12 +2707,23 @@ impl Member {
         broker: Arc<Broker>,
         fleet: Arc<felix_common::fleet::FleetGate>,
     ) -> Self {
+        Self::assemble_with(net, name, root, broker, fleet, timers())
+    }
+
+    fn assemble_with(
+        net: &Arc<Loopback>,
+        name: &'static str,
+        root: tempfile::TempDir,
+        broker: Arc<Broker>,
+        fleet: Arc<felix_common::fleet::FleetGate>,
+        config: RuntimeConfig,
+    ) -> Self {
         let sender = Arc::new(Sender {
             from: name.to_string(),
             net: Arc::clone(net),
         });
         let runtime =
-            GroupRuntime::start(name, timers(), sender as Arc<dyn RaftTransport>).expect("runtime");
+            GroupRuntime::start(name, config, sender as Arc<dyn RaftTransport>).expect("runtime");
         net.runtimes
             .lock()
             .insert(name.to_string(), runtime.clone());
@@ -2878,6 +2903,11 @@ pub(crate) fn addr_of(name: &str) -> Option<SocketAddr> {
     Some(SocketAddr::from(([10, 0, 0, at as u8 + 1], 7001)))
 }
 
+/// [`addr_of`], for a broker the cluster reports live.
+pub(crate) fn node_of(name: &str) -> Option<NodeAt> {
+    addr_of(name).map(|addr| NodeAt { addr, live: true })
+}
+
 /// **A follower sends a request to the leader its group elected, and a
 /// broker with no member sends it to the placement's leader.** Neither
 /// reads the hybrid's routes, which never saw the shard.
@@ -2891,10 +2921,10 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         node_id: members[leader].name.to_string(),
         advertise_addr: addr_of(members[leader].name).expect("addr"),
         generation: term,
-        incarnation: 0,
+        incarnation: INCARNATION,
     };
     until("the follower knows its leader", || {
-        EngineShards::dispatch(&*follower.shards, &orders, &addr_of) == Some(to_leader.clone())
+        EngineShards::dispatch(&*follower.shards, &orders, &node_of) == Some(to_leader.clone())
     })
     .await;
     assert_eq!(
@@ -2928,12 +2958,12 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         None
     );
     assert_eq!(
-        EngineShards::dispatch(&*outside.shards, &orders, &addr_of),
+        EngineShards::dispatch(&*outside.shards, &orders, &node_of),
         Some(Dispatch::Forward {
             node_id: "broker-a".to_string(),
             advertise_addr: addr_of("broker-a").expect("addr"),
             generation: 0,
-            incarnation: 0,
+            incarnation: INCARNATION,
         })
     );
     assert_eq!(
@@ -3003,10 +3033,10 @@ async fn a_restarted_follower_forwards_before_it_hears_its_leader() {
         node_id: leader.name.to_string(),
         advertise_addr: addr_of(leader.name).expect("addr"),
         generation: term,
-        incarnation: 0,
+        incarnation: INCARNATION,
     };
     until("the restarted follower forwards to its leader", || {
-        EngineShards::dispatch(&*restarted.shards, &orders, &addr_of) == Some(to_leader.clone())
+        EngineShards::dispatch(&*restarted.shards, &orders, &node_of) == Some(to_leader.clone())
     })
     .await;
     assert!(!EngineShards::serves_reads(&*restarted.shards, &orders));
@@ -3027,6 +3057,7 @@ async fn a_shard_placed_here_with_no_member_open_is_not_ready() {
         Placed {
             leader: "broker-a".to_string(),
             voters: Default::default(),
+            incarnation: INCARNATION,
         },
     );
 
@@ -3053,6 +3084,7 @@ async fn an_mqtt_reader_of_a_leaderless_raft_member_waits() {
         Placed {
             leader: "broker-a".to_string(),
             voters: Default::default(),
+            incarnation: INCARNATION,
         },
     );
     let reads = crate::serving::mqtt::BrokerReads::new(Arc::clone(&broker), Some(ingress(&shards)));
@@ -3700,8 +3732,11 @@ fn a_member_counts_written_entries_only_on_a_relaxed_run_the_fleet_allows() {
 }
 
 mod alone_in_cluster;
+mod backup_copy;
+mod commit_trims;
 mod delete_fence;
 mod diskless;
+mod failed_open;
 mod fleet_wait;
 mod groups;
 mod purge;
@@ -3813,7 +3848,7 @@ async fn a_leaderless_member_placement_moved_off_routes_by_placement() {
         "still open"
     );
     assert!(EngineShards::placed_elsewhere(&*removed.shards, &orders));
-    match EngineShards::dispatch(&*removed.shards, &orders, &addr_of) {
+    match EngineShards::dispatch(&*removed.shards, &orders, &node_of) {
         Some(Dispatch::Forward { node_id, .. }) => assert_eq!(node_id, members[other].name),
         dispatched => panic!("not routed by placement: {dispatched:?}"),
     }

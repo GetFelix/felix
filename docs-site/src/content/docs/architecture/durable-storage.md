@@ -445,13 +445,14 @@ Startup cost is bounded: the active segment is always scanned in full, sealed
 segments only past their last index entry. Every read verifies the checksum of
 every record it returns, so bit rot in cold data is still caught, though when it
 is read rather than at boot. Set `FELIX_DURABLE_VERIFY_ALL_ON_OPEN=true` to trade
-startup time for eager detection.
+startup time for eager detection: the broker then checks every record of a
+shard's log before it opens the shard, and does not open one that is damaged.
 
 Recovery plans every repair before it makes any, and
 `felixctl data inspect segments` runs that plan alone: it reports what startup would
 do with a data directory, read-only, without a broker, and
-`felixctl data inspect records` decodes the records around one offset the same
-way. See
+`felixctl data inspect records` decodes the records around one offset of a log
+that a release before 0.8 wrote. See
 [Diagnosing a cluster](/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard).
 
 Anything that deletes segments does it one synced unlink at a time, in an

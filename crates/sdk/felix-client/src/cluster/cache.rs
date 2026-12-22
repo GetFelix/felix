@@ -16,7 +16,6 @@ use anyhow::Result;
 use bytes::Bytes;
 
 use super::{Attempt, Client, Next, StreamKey, expired, next_step, wants_reconnect};
-use crate::BrokerError;
 use crate::cache::{CacheConditionResult, LeaseWrite, VersionedValue};
 use crate::client::Connection;
 use felix_wire::CacheCondition;
@@ -293,7 +292,7 @@ impl Client {
         Fut: Future<Output = Result<T>>,
     {
         if let Some((shard, node_id, owner)) = self.cache_owner(cache_key, key).await {
-            let err = match request(Arc::clone(&owner)).await {
+            let err = match request(owner).await {
                 Ok(answer) => return Ok(answer),
                 Err(err) => err,
             };
@@ -301,9 +300,6 @@ impl Client {
                 routed: true,
                 ..Attempt::default()
             };
-            if ended_stream(&err) {
-                self.nodes.forget(&owner).await;
-            }
             // Asked again next time, so a moved shard's new owner is found.
             self.cache_routes.write().await.remove(cache_key);
             if !read && next_step(&err, attempt) != Next::Reroute {
@@ -364,8 +360,7 @@ impl Client {
         .await
     }
 
-    /// `request` once through the broker in use. When that broker is gone, or
-    /// stopped reading the cache stream over a frame it would not take, the
+    /// `request` once through the broker in use. When that broker is gone the
     /// connection is replaced before the error is returned, so the next try
     /// goes to another one.
     async fn through_entry<T, F, Fut>(&self, request: F) -> Result<T>
@@ -376,7 +371,7 @@ impl Client {
         let client = self.client().await;
         let err = match request(Arc::clone(&client)).await {
             Ok(answer) => return Ok(answer),
-            Err(err) if !wants_reconnect(&err) && !ended_stream(&err) => return Err(err),
+            Err(err) if !wants_reconnect(&err) => return Err(err),
             Err(err) => err,
         };
         match self.reconnect(&client).await {
@@ -473,10 +468,3 @@ impl Client {
 
 /// Each shard's owner, indexed by shard: its node id and client address.
 pub(super) type CacheOwners = Vec<Option<(String, SocketAddr)>>;
-
-/// Whether the refusal closed the cache stream the request was on. A
-/// [`Connection`] does not open another in its place.
-fn ended_stream(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<BrokerError>()
-        .is_some_and(BrokerError::ended_stream)
-}
