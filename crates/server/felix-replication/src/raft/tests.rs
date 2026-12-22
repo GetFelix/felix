@@ -2554,7 +2554,7 @@ async fn holds_and_hears_leader_agree_with_status() {
         runtime.holds(&shard(n)) == status.is_some()
             && runtime.hears_leader(&shard(n))
                 == status.as_ref().map(|status| status.leader.is_some())
-            && runtime.leader_hint(&shard(n))
+            && runtime.group(&shard(n)).map(|group| group.leader_hint())
                 == status.map(|status| (status.leader_hint, status.term))
     };
 

@@ -25,6 +25,7 @@ use tempfile::TempDir;
 use super::*;
 
 mod client_certs;
+mod incarnation;
 mod memory_group;
 
 const TENANT: &str = "t1";
@@ -35,6 +36,25 @@ const LOCAL: &str = "broker-a";
 const GENERATION: u64 = 4;
 const TEST_PRIVATE_KEY: [u8; 32] = [10u8; 32];
 
+fn public_key() -> [u8; 32] {
+    Ed25519SigningKey::from_bytes(&TEST_PRIVATE_KEY)
+        .verifying_key()
+        .to_bytes()
+}
+
+fn jwks() -> Jwks {
+    Jwks {
+        keys: vec![Jwk {
+            kty: "OKP".to_string(),
+            kid: "k1".to_string(),
+            alg: "EdDSA".to_string(),
+            use_field: KeyUse::Sig,
+            crv: Some("Ed25519".to_string()),
+            x: Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key())),
+        }],
+    }
+}
+
 /// The owner's view of the tenant's keys, and tokens minted against them.
 struct Credentials {
     issuer: FelixTokenIssuer,
@@ -43,18 +63,7 @@ struct Credentials {
 
 impl Credentials {
     fn new() -> Self {
-        let signing_key = Ed25519SigningKey::from_bytes(&TEST_PRIVATE_KEY);
-        let public_key = signing_key.verifying_key().to_bytes();
-        let jwks = Jwks {
-            keys: vec![Jwk {
-                kty: "OKP".to_string(),
-                kid: "k1".to_string(),
-                alg: "EdDSA".to_string(),
-                use_field: KeyUse::Sig,
-                crv: Some("Ed25519".to_string()),
-                x: Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key)),
-            }],
-        };
+        let jwks = jwks();
         let mut materials = HashMap::new();
         materials.insert(
             TENANT.to_string(),
@@ -62,7 +71,7 @@ impl Credentials {
                 kid: "k1".to_string(),
                 alg: jsonwebtoken::Algorithm::EdDSA,
                 private_key: TEST_PRIVATE_KEY,
-                public_key,
+                public_key: public_key(),
                 jwks: jwks.clone(),
             },
         );
@@ -845,6 +854,16 @@ async fn a_forwarded_conditional_put_answers_with_its_outcome() {
 #[tokio::test]
 async fn a_forward_for_another_incarnation_is_refused_and_writes_nothing() {
     let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
+    let created_again = StreamMetadata {
+        durable: true,
+        shards: 1,
+        incarnation: 5,
+        ..Default::default()
+    };
+    broker
+        .register_stream(TENANT, NAMESPACE, STREAM, created_again)
+        .await
+        .expect("stream");
     let credentials = Credentials::new();
     let handler = handler_routed(
         Arc::clone(&broker),

@@ -1460,7 +1460,7 @@ finishes, and a start that cannot keep them fails (#2640):
 - a voter's saved commit is at or above the base's end, which the gap
   clause of the vouch rule relies on.
 
-`check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:596`
+`check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:630`
 `check_started`), after the steps that save the commit and the reservation,
 and before the `reform-building` marker goes. A start opens a `DiskLog`
 only: no start path opens a frame log.
@@ -4639,6 +4639,14 @@ holds the shard. A publish routed at a
 term the broker no longer serves is refused with nothing written. Readers
 at every level are bound by the commit index. A forwarded publish is
 checked against the term the owner serves now, not the one the sender saw.
+It names the stream's incarnation, and the owner refuses it with `StaleRoute`
+if its group is for another one: a stream created again starts its terms over
+("Naming the stream incarnation" in `docs/internal-protocol.md`).
+
+> `services/felix-broker-service/src/serving/forward/owner/tests/incarnation.rs`,
+> `a_publish_routed_to_the_deleted_stream_does_not_reach_the_new_one`,
+> `a_cache_op_routed_to_the_deleted_cache_does_not_reach_the_new_one` and
+> `a_recreation_between_the_check_and_the_proposal_is_not_written_to`.
 
 `FELIX_ACK_ON_COMMIT` does not apply to a shard on Raft. With it set to `0`
 a stream that is not on Raft, such as an in-memory one, is acknowledged when the publish is queued; a Raft
@@ -4688,14 +4696,14 @@ assignment feed, so the feed never says that the move finished. While the
 voters a broker holds leave out placement's leader, its shard watch takes a
 snapshot again, on the schedule withheld targets use ("Where a target comes
 from"), and requests go to the new leader once a snapshot shows it voting.
-Without that, the brokers outside the new set, the one the move removed among
-them, would send clients to a voter of the old set until the shard's placement
-next changed (#3992).
+Otherwise the brokers outside the new set would send clients to a voter of the
+old one until the shard's placement next changed (#3992).
 
 > `services/felix-broker-service/src/shards/raft/tests/seat_move.rs`,
 > `a_destination_with_no_member_forwards_to_a_reported_voter`,
 > `routes_skip_a_placed_leader_that_is_not_a_voter`,
-> `routes_prefer_a_live_voter_mid_move`.
+> `routes_prefer_a_live_voter_mid_move`,
+> `a_forward_outside_placement_names_the_stream_created_again`.
 > `services/felix-broker-service/src/shards/watch/tests.rs`,
 > `a_finished_moves_voters_are_read_again`,
 > `a_newly_waiting_shard_restarts_the_reread_backoff`.
@@ -6570,16 +6578,16 @@ ends it writes no change, so a target read while withheld would never be
 sent again. A Raft broker's watch therefore takes a snapshot while a
 stream or cache shard it holds no target for is withheld: first after one sync
 interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`), then twice as long each
-time up to 30 seconds. The backoff is per shard, so one that has been stuck
-for hours does not slow the reads for one that starts waiting now, and a
-shard that stops and starts again within 30 seconds carries its backoff on. A
-snapshot that fails is tried again on the same backoff. Long polls go on in
-between, so placement changes still arrive at once. A shard whose target is
-already held keeps it through a withheld view and starts no re-reads. The same
-re-reads bring in the voters a move ended on. Each one reads every assignment
-and runs a routing pass (`felix_broker_shard_watch_withheld_rereads_total`).
-One stuck shard costs each broker that every 30 seconds; a steady stream of
-moves can cost it up to once per sync interval.
+time up to 30 seconds. The backoff is per shard, so a stuck shard does not
+slow the reads for another, and a shard that stops and starts again within 30
+seconds carries its backoff on. A snapshot that fails is tried again on the
+same backoff. Long polls go on in between, so placement changes still arrive
+at once. A shard whose target is already held keeps it through a withheld view
+and starts no re-reads. The same re-reads bring in the voters a move ended on.
+Each one reads every assignment and runs a routing pass
+(`felix_broker_shard_watch_withheld_rereads_total`). One stuck shard costs
+each broker that every 30 seconds; a steady stream of moves can cost it up to
+once per sync interval.
 
 A copy id report the control plane refused while the view was withheld goes
 again on the first tick after the view stops withholding, instead of waiting
