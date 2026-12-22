@@ -192,7 +192,7 @@ async fn a_publish_with_no_copy_here_waits_for_an_unreachable_owner() {
     assert_eq!(sent[0], sent[1], "the re-send is the same batch");
 
     let owner = Scripted::new(std::iter::repeat_with(unreachable).take(64));
-    let spent = writes(&sender, &owner, Duration::from_millis(300));
+    let spent = writes(&sender, &owner, Duration::from_secs(2));
     assert_eq!(
         spent.write(batch(&sender, 1, &["b"])).await,
         Err(WriteError::Refused(Refusal::NotOwner))
@@ -249,5 +249,48 @@ async fn a_publish_with_no_copy_here_does_not_reach_a_stream_created_again() {
     for forward in owner.sent() {
         assert_eq!(forward.shard.incarnation, Some(OLD), "sent to the new one");
     }
+    sender.stop().await;
+}
+
+/// **An owner in a region this broker cannot forward to is refused at once.**
+/// Waiting for the budget cannot make the region reachable.
+#[tokio::test]
+async fn a_publish_with_no_copy_here_for_an_unroutable_region_is_refused_at_once() {
+    let credentials = Credentials::new();
+    let sender = Sender::new(([127, 0, 0, 1], 1).into(), &credentials).await;
+    let router = Arc::new(ShardRouter::new(
+        "broker-b",
+        "us-west-2",
+        RegionRouter::new("us-west-2".to_string()),
+    ));
+    let node = NodeRef {
+        node_id: LOCAL.to_string(),
+        advertise_addr: ([127, 0, 0, 1], 1).into(),
+        region: "eu-west-1".to_string(),
+        live: true,
+    };
+    let nodes: HashMap<String, NodeRef> = [(LOCAL.to_string(), node)].into_iter().collect();
+    router.publish(RoutingTable::default(), &nodes);
+    let ingress = crate::shards::routing::IngressRouter::new(router);
+    ingress.set_engine_shards(
+        Arc::clone(&sender.shards) as Arc<dyn crate::shards::routing::EngineShards>
+    );
+    let engine = StreamEngine::new(Some(Arc::new(ingress)));
+    engine.set_raft(Arc::clone(&sender.shards));
+    let owner = Scripted::new([]);
+    let writes = BrokerWrites::new(
+        Arc::clone(&sender.broker),
+        Arc::new(engine),
+        Duration::from_secs(1),
+    )
+    .with_forwarding(Arc::clone(&owner), Duration::from_secs(10));
+
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        writes.write(batch(&sender, 0, &["a"])).await,
+        Err(WriteError::Refused(Refusal::NotOwner))
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "waited");
+    assert_eq!(owner.sent().len(), 0);
     sender.stop().await;
 }

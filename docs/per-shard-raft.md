@@ -4882,7 +4882,7 @@ broker that still names a leader that has died, or one elected that has not
 opened its term: the forward fails with nothing written and is sent again
 until the next leader takes it or the budget is spent. A refusal
 that waiting cannot change, such as an anonymous connection's message for
-a shard led elsewhere, is answered at once. If a message partway through a
+a shard led elsewhere or a leader in a region this broker cannot forward to, is answered at once. If a message partway through a
 batch fails, the messages before it are acknowledged and only it and the
 ones after it get the refusal, or the closed connection when their outcome
 is unknown.

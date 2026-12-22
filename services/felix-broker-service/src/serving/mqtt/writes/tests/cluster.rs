@@ -440,6 +440,62 @@ async fn a_raft_followers_message_for_an_unreachable_leader_waits_for_the_next()
     fixture::stop(&members).await;
 }
 
+/// **A follower whose leader is in a region it cannot forward to refuses the
+/// message at once.** Waiting for the budget cannot make the region
+/// reachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_followers_message_for_an_unroutable_region_is_refused_at_once() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let (_net, members, leader) = fixture::trio().await;
+    let orders = fixture::key("orders", 0);
+    let follower = &members[(leader + 1) % 3];
+    fixture::until("the follower knows its leader", || {
+        matches!(
+            EngineShards::dispatch(&*follower.shards, &orders, &fixture::node_of),
+            Some(Dispatch::Forward { .. })
+        )
+    })
+    .await;
+    follower.broker.record_headers_when(|| true);
+    let (router, ingress) = fixture::routes(&follower.shards);
+    let nodes: HashMap<String, NodeRef> = members
+        .iter()
+        .map(|member| {
+            let node = NodeRef {
+                node_id: member.name.to_string(),
+                advertise_addr: fixture::addr_of(member.name).expect("addr"),
+                region: "eu-west-1".to_string(),
+                live: true,
+            };
+            (member.name.to_string(), node)
+        })
+        .collect();
+    router.publish(felix_router::RoutingTable::default(), &nodes);
+    let engine = crate::shards::routing::StreamEngine::new(Some(ingress));
+    engine.set_raft(Arc::clone(&follower.shards));
+    let owner = ScriptedOwner::new([]);
+    let writes = BrokerWrites::new(
+        Arc::clone(&follower.broker),
+        Arc::new(engine),
+        Duration::from_secs(1),
+    )
+    .with_forwarding(Arc::clone(&owner), Duration::from_secs(10));
+    let mut message = batch(0, 41, &["plant/a"]);
+    message.tenant_id = "t1".into();
+    message.target.stream = "orders".into();
+
+    let started = Instant::now();
+    assert_eq!(
+        writes.write(message).await,
+        Err(WriteError::Refused(Refusal::NotOwner))
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "waited");
+    assert_eq!(owner.sent().len(), 0);
+    fixture::stop(&members).await;
+}
+
 /// A shard this broker is named for but has not opened is not written here.
 #[tokio::test]
 async fn a_shard_not_open_here_is_refused_as_not_owner() {

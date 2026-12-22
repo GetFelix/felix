@@ -317,7 +317,7 @@ async fn pipelined_qos1_on_a_raft_shard_survives_a_deposed_leader_in_order() {
 /// others forward. Over MQTT 3.1.1 and 5.0, at QoS 0 and QoS 1.
 #[serial]
 #[tokio::test]
-async fn a_publish_through_every_broker_reaches_a_stream_only_one_holds() {
+async fn a_publish_through_every_broker_on_a_raft_shard_only_one_holds_is_stored_once() {
     if !super::raft::opted_in() {
         return;
     }
