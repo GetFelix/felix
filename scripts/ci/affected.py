@@ -35,10 +35,10 @@ FULL = re.compile(
     r"|^scripts/ci/(affected\.py|test_affected\.py|fixtures/)"
 )
 
-# Paths only `checks`, `spec-pairing` or the docs, formal and dotnet switches
+# Paths only `checks`, `spec-pairing` or the docs, formal, dotnet and go switches
 # read; those keep their own triggers in ci.yml.
 OTHER_JOBS = re.compile(
-    r"^docs/|^docs-site/|\.md$|^sdks/dotnet/|^demos/|^githooks/|^\.devcontainer/"
+    r"^docs/|^docs-site/|\.md$|^sdks/(dotnet|go)/|^demos/|^githooks/|^\.devcontainer/"
     r"|^\.github/(workflows/|ISSUE_TEMPLATE/|dependabot\.yml$|companions\.txt$)"
     r"|^(\.gitignore|clippy\.toml|deny\.toml|LICENSE.*)$"
     r"|^scripts/(check_|test_check_|changelog_|test_changelog_|perf/|check-|check_tla\.sh$)"
