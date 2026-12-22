@@ -12,10 +12,11 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use felix_wire::Message;
 use quinn::{RecvStream, SendStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tracing::debug;
 
 use super::{CacheConditionResult, LeaseToken, LeaseWrite, VersionedValue};
+use crate::answer::{self, Reply};
 use crate::connection::Renewal;
 use crate::frame_io::{read_frame_cache_timed_into_with_limit, write_frame_parts};
 #[cfg(feature = "telemetry")]
@@ -30,7 +31,7 @@ pub(crate) enum CacheRequest {
     Put {
         request_id: u64,
         message: Message,
-        response: oneshot::Sender<Result<()>>,
+        response: Reply<()>,
     },
     /// A request answered with `CacheValue`: a read, or a delete reporting what
     /// it removed. One variant because the exchange is identical — only the
@@ -38,7 +39,7 @@ pub(crate) enum CacheRequest {
     Get {
         request_id: u64,
         message: Message,
-        response: oneshot::Sender<Result<Option<Bytes>>>,
+        response: Reply<Option<Bytes>>,
     },
     /// A request answered with `CounterValue`: an add reporting the sum it
     /// produced, or a read of the current one. Same exchange, different
@@ -46,21 +47,34 @@ pub(crate) enum CacheRequest {
     Counter {
         request_id: u64,
         message: Message,
-        response: oneshot::Sender<Result<Option<i64>>>,
+        response: Reply<Option<i64>>,
     },
     /// A get that wants the value's version too.
     Versioned {
         request_id: u64,
         message: Message,
-        response: oneshot::Sender<Result<Option<VersionedValue>>>,
+        response: Reply<Option<VersionedValue>>,
     },
     /// A conditional put or delete, answered with `CacheConditionResult`
     /// and, for a put that asked, a lease token.
     Conditional {
         request_id: u64,
         message: Message,
-        response: oneshot::Sender<Result<LeaseWrite>>,
+        response: Reply<LeaseWrite>,
     },
+}
+
+impl CacheRequest {
+    fn refuse(self, message: &'static str) {
+        let refusal = anyhow::anyhow!(message);
+        match self {
+            Self::Put { response, .. } => drop(response.send(Err(refusal))),
+            Self::Get { response, .. } => drop(response.send(Err(refusal))),
+            Self::Counter { response, .. } => drop(response.send(Err(refusal))),
+            Self::Versioned { response, .. } => drop(response.send(Err(refusal))),
+            Self::Conditional { response, .. } => drop(response.send(Err(refusal))),
+        }
+    }
 }
 
 pub(crate) async fn run_cache_worker_with_limit(
@@ -125,8 +139,32 @@ pub(crate) async fn run_cache_worker_with_limit(
             break;
         }
     }
+    // Still queued, so never written: refused rather than dropped, which would
+    // read as a lost answer.
+    rx.close();
+    while let Some(request) = rx.recv().await {
+        request.refuse("the cache stream closed; nothing was sent");
+    }
     let _ = send.finish();
     debug!(conn_index, "cache worker exited");
+}
+
+/// Whether `message` may change something on the broker.
+pub(crate) fn is_write(message: &Message) -> bool {
+    !matches!(
+        message,
+        Message::CacheGet { .. } | Message::CounterGet { .. }
+    )
+}
+
+/// What a failure after the request went out means. A coded refusal says what
+/// happened to it; nothing else does, so a write is then in doubt.
+fn after_send(err: anyhow::Error, write: bool) -> anyhow::Error {
+    if write && !err.is::<crate::error::BrokerError>() {
+        answer::lost(format!("{err:#}"))
+    } else {
+        err
+    }
 }
 
 async fn handle_cache_request(
@@ -302,76 +340,85 @@ async fn cache_round_trip(
     let encode_start = crate::telemetry::t_now_if(sample);
     #[cfg(not(feature = "telemetry"))]
     let _ = encode_start;
+    let write = is_write(&message);
     let frame = message.encode().context("encode message")?;
     #[cfg(feature = "telemetry")]
     if let Some(start) = encode_start {
         let encode_ns = start.elapsed().as_nanos() as u64;
         timings::record_cache_encode_ns(encode_ns);
     }
-    let write_start = crate::telemetry::t_now_if(sample);
-    #[cfg(not(feature = "telemetry"))]
-    let _ = write_start;
-    write_frame_parts(send, &frame).await?;
-    #[cfg(feature = "telemetry")]
-    if let Some(start) = write_start {
-        let write_ns = start.elapsed().as_nanos() as u64;
-        timings::record_cache_write_ns(write_ns);
-    }
-    let frame =
-        match read_frame_cache_timed_into_with_limit(recv, sample, frame_scratch, max_frame_bytes)
-            .await?
+    let answer: Result<(Option<Bytes>, Option<u64>)> = async {
+        let write_start = crate::telemetry::t_now_if(sample);
+        #[cfg(not(feature = "telemetry"))]
+        let _ = write_start;
+        write_frame_parts(send, &frame).await?;
+        #[cfg(feature = "telemetry")]
+        if let Some(start) = write_start {
+            let write_ns = start.elapsed().as_nanos() as u64;
+            timings::record_cache_write_ns(write_ns);
+        }
+        let frame = match read_frame_cache_timed_into_with_limit(
+            recv,
+            sample,
+            frame_scratch,
+            max_frame_bytes,
+        )
+        .await?
         {
             Some(frame) => frame,
             None => return Err(anyhow::anyhow!("cache response closed")),
         };
-    let decode_start = crate::telemetry::t_now_if(sample);
-    #[cfg(not(feature = "telemetry"))]
-    let _ = decode_start;
-    let response = Message::decode(frame).context("decode message")?;
-    #[cfg(feature = "telemetry")]
-    if let Some(start) = decode_start {
-        let decode_ns = start.elapsed().as_nanos() as u64;
-        timings::record_cache_decode_ns(decode_ns);
-    }
-    match response {
-        Message::CacheOk {
-            request_id: resp_id,
-        } => {
-            if resp_id != request_id {
-                return Err(anyhow::anyhow!("cache put request id mismatch"));
-            }
-            Ok((None, None))
+        let decode_start = crate::telemetry::t_now_if(sample);
+        #[cfg(not(feature = "telemetry"))]
+        let _ = decode_start;
+        let response = Message::decode(frame).context("decode message")?;
+        #[cfg(feature = "telemetry")]
+        if let Some(start) = decode_start {
+            let decode_ns = start.elapsed().as_nanos() as u64;
+            timings::record_cache_decode_ns(decode_ns);
         }
-        Message::Ok => Err(anyhow::anyhow!(
-            "cache response missing request id (protocol violation)"
-        )),
-        Message::CacheValue {
-            value,
-            request_id: resp_id,
-            version,
-            ..
-        } => {
-            if let Some(resp_id) = resp_id
-                && resp_id != request_id
-            {
-                return Err(anyhow::anyhow!("cache get request id mismatch"));
+        match response {
+            Message::CacheOk {
+                request_id: resp_id,
+            } => {
+                if resp_id != request_id {
+                    return Err(anyhow::anyhow!("cache put request id mismatch"));
+                }
+                Ok((None, None))
             }
-            Ok((value, version))
+            Message::Ok => Err(anyhow::anyhow!(
+                "cache response missing request id (protocol violation)"
+            )),
+            Message::CacheValue {
+                value,
+                request_id: resp_id,
+                version,
+                ..
+            } => {
+                if let Some(resp_id) = resp_id
+                    && resp_id != request_id
+                {
+                    return Err(anyhow::anyhow!("cache get request id mismatch"));
+                }
+                Ok((value, version))
+            }
+            Message::Error {
+                message,
+                code,
+                retry,
+                detail,
+            } => Err(crate::error::refused(
+                "cache error",
+                message,
+                code,
+                retry,
+                detail,
+            )),
+            other => Err(anyhow::anyhow!("cache response unexpected: {other:?}")),
         }
-        Message::Error {
-            message,
-            code,
-            retry,
-            detail,
-        } => Err(crate::error::refused(
-            "cache error",
-            message,
-            code,
-            retry,
-            detail,
-        )),
-        other => Err(anyhow::anyhow!("cache response unexpected: {other:?}")),
     }
+    .await;
+    answer.map_err(|err| after_send(err, write))
 }
 
 /// The counter exchange: identical plumbing, a `CounterValue` answer.
@@ -384,39 +431,48 @@ async fn counter_round_trip(
     frame_scratch: &mut BytesMut,
     max_frame_bytes: usize,
 ) -> Result<Option<i64>> {
+    let write = is_write(&message);
     let frame = message.encode().context("encode message")?;
-    write_frame_parts(send, &frame).await?;
-    let frame =
-        match read_frame_cache_timed_into_with_limit(recv, sample, frame_scratch, max_frame_bytes)
-            .await?
+    let answer: Result<Option<i64>> = async {
+        write_frame_parts(send, &frame).await?;
+        let frame = match read_frame_cache_timed_into_with_limit(
+            recv,
+            sample,
+            frame_scratch,
+            max_frame_bytes,
+        )
+        .await?
         {
             Some(frame) => frame,
             None => return Err(anyhow::anyhow!("counter response closed")),
         };
-    match Message::decode(frame).context("decode message")? {
-        Message::CounterValue {
-            value,
-            request_id: resp_id,
-        } => {
-            if resp_id != request_id {
-                return Err(anyhow::anyhow!("counter request id mismatch"));
+        match Message::decode(frame).context("decode message")? {
+            Message::CounterValue {
+                value,
+                request_id: resp_id,
+            } => {
+                if resp_id != request_id {
+                    return Err(anyhow::anyhow!("counter request id mismatch"));
+                }
+                Ok(value)
             }
-            Ok(value)
+            Message::Error {
+                message,
+                code,
+                retry,
+                detail,
+            } => Err(crate::error::refused(
+                "counter error",
+                message,
+                code,
+                retry,
+                detail,
+            )),
+            other => Err(anyhow::anyhow!("counter response unexpected: {other:?}")),
         }
-        Message::Error {
-            message,
-            code,
-            retry,
-            detail,
-        } => Err(crate::error::refused(
-            "counter error",
-            message,
-            code,
-            retry,
-            detail,
-        )),
-        other => Err(anyhow::anyhow!("counter response unexpected: {other:?}")),
     }
+    .await;
+    answer.map_err(|err| after_send(err, write))
 }
 
 /// The conditional-write exchange: a `CacheConditionResult` answer.
@@ -429,47 +485,56 @@ async fn conditional_round_trip(
     frame_scratch: &mut BytesMut,
     max_frame_bytes: usize,
 ) -> Result<LeaseWrite> {
+    let write = is_write(&message);
     let frame = message.encode().context("encode message")?;
-    write_frame_parts(send, &frame).await?;
-    let frame =
-        match read_frame_cache_timed_into_with_limit(recv, sample, frame_scratch, max_frame_bytes)
-            .await?
+    let answer: Result<LeaseWrite> = async {
+        write_frame_parts(send, &frame).await?;
+        let frame = match read_frame_cache_timed_into_with_limit(
+            recv,
+            sample,
+            frame_scratch,
+            max_frame_bytes,
+        )
+        .await?
         {
             Some(frame) => frame,
             None => return Err(anyhow::anyhow!("cache response closed")),
         };
-    match Message::decode(frame).context("decode message")? {
-        Message::CacheConditionResult {
-            applied,
-            version,
-            request_id: resp_id,
-            lease_token,
-            lease_refused,
-        } => {
-            if resp_id != request_id {
-                return Err(anyhow::anyhow!("cache condition request id mismatch"));
+        match Message::decode(frame).context("decode message")? {
+            Message::CacheConditionResult {
+                applied,
+                version,
+                request_id: resp_id,
+                lease_token,
+                lease_refused,
+            } => {
+                if resp_id != request_id {
+                    return Err(anyhow::anyhow!("cache condition request id mismatch"));
+                }
+                Ok(LeaseWrite {
+                    result: CacheConditionResult { applied, version },
+                    token: lease_token.map(|lease| LeaseToken {
+                        token: lease.token,
+                        expires_at: lease.expires_at,
+                    }),
+                    token_refused: lease_refused,
+                })
             }
-            Ok(LeaseWrite {
-                result: CacheConditionResult { applied, version },
-                token: lease_token.map(|lease| LeaseToken {
-                    token: lease.token,
-                    expires_at: lease.expires_at,
-                }),
-                token_refused: lease_refused,
-            })
+            Message::Error {
+                message,
+                code,
+                retry,
+                detail,
+            } => Err(crate::error::refused(
+                "cache error",
+                message,
+                code,
+                retry,
+                detail,
+            )),
+            other => Err(anyhow::anyhow!("cache response unexpected: {other:?}")),
         }
-        Message::Error {
-            message,
-            code,
-            retry,
-            detail,
-        } => Err(crate::error::refused(
-            "cache error",
-            message,
-            code,
-            retry,
-            detail,
-        )),
-        other => Err(anyhow::anyhow!("cache response unexpected: {other:?}")),
     }
+    .await;
+    answer.map_err(|err| after_send(err, write))
 }

@@ -3,7 +3,8 @@
 //!
 //! It advertises every frame flag and only `FEATURE_ERROR_CODES`,
 //! `FEATURE_IDEMPOTENT_PRODUCER`, `FEATURE_STREAM_SHARDS` (every stream has
-//! [`STREAM_SHARDS`]), `FEATURE_ATOMIC_COMMIT`, `FEATURE_CONSUMER_GROUP` and `FEATURE_SHARD_OWNERS`
+//! [`STREAM_SHARDS`]), `FEATURE_ATOMIC_COMMIT`, `FEATURE_COUNTERS`,
+//! `FEATURE_CONSUMER_GROUP` and `FEATURE_SHARD_OWNERS`
 //! (answered from [`StubBroker::set_cache_owners`]), so a
 //! [`Client`](crate::Client) skips discovery and sends its
 //! publishes as acked binary batches, answered here with coded binary acks.
@@ -209,6 +210,12 @@ impl StubBroker {
             .count()
     }
 
+    /// Take each cache request from now on and drop its stream without an
+    /// answer.
+    pub(super) fn leave_cache_unanswered(&self) {
+        self.seen.cache_unanswered.store(true, Ordering::SeqCst);
+    }
+
     /// Cache requests it was sent.
     pub(super) fn cache_requests(&self) -> usize {
         self.seen.cache_requests.load(Ordering::SeqCst)
@@ -354,6 +361,8 @@ struct Seen {
     ack_durability: Arc<Mutex<Option<felix_wire::AckDurability>>>,
     /// Answer `EXT_RECORD_HEADERS` to a client that offered it.
     record_headers: Arc<AtomicBool>,
+    /// Take each cache request, then drop its stream without an answer.
+    cache_unanswered: Arc<AtomicBool>,
     /// The record headers blocks of each acked batch, in arrival order.
     blocks: Arc<Mutex<Vec<Vec<Option<bytes::Bytes>>>>>,
     /// What each `Auth` offered.
@@ -389,6 +398,7 @@ impl Default for Seen {
             head_trim: Arc::default(),
             ack_durability: Arc::default(),
             record_headers: Arc::default(),
+            cache_unanswered: Arc::default(),
             blocks: Arc::default(),
             offers: Arc::default(),
             named: Arc::default(),
@@ -533,6 +543,7 @@ async fn serve_stream(
                             | felix_wire::FEATURE_SHARD_OWNERS
                             | felix_wire::FEATURE_RECORD_TIMESTAMPS
                             | felix_wire::FEATURE_ATOMIC_COMMIT
+                            | felix_wire::FEATURE_COUNTERS
                             | felix_wire::FEATURE_CONSUMER_GROUP
                             | felix_wire::FEATURE_GROUP_ADMIN
                             | felix_wire::FEATURE_PUBLISH_CONDITIONAL
@@ -689,6 +700,16 @@ async fn serve_stream(
                     Message::ShardOwnersView { owners, request_id },
                 )
                 .await?;
+            }
+            Message::CachePut { .. }
+            | Message::CachePutIf { .. }
+            | Message::CacheDelete { .. }
+            | Message::CounterAdd { .. }
+            | Message::CacheGet { .. }
+                if seen.cache_unanswered.load(Ordering::SeqCst) =>
+            {
+                seen.cache_requests.fetch_add(1, Ordering::SeqCst);
+                return Err(anyhow::anyhow!("stub drops the stream"));
             }
             // The script's error is the answer; anything else is success.
             Message::CachePut { request_id, .. } => {

@@ -8,11 +8,11 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use felix_wire::AckMode;
-use tokio::sync::oneshot;
 
 use super::widths::Width;
 use super::writer::PublishRequest;
 use super::{AckOutcome, Publisher};
+use crate::answer;
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
 #[cfg(feature = "telemetry")]
@@ -85,7 +85,7 @@ impl Publisher {
                 .fetch_add(stats.reallocs, Ordering::Relaxed);
         }
         let permit = self.inner.admission.acquire(bytes.len()).await?;
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         #[cfg(feature = "telemetry")]
         let enqueue_start = crate::telemetry::t_now_if(sample);
         worker
@@ -109,7 +109,7 @@ impl Publisher {
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await.map_err(answer_dropped)?;
+        let answer = response_rx.await;
         cancelled.answered();
         answer
     }
@@ -157,7 +157,7 @@ impl Publisher {
             t_histogram!("felix_client_encode_ns").record(encode_ns as f64);
         }
         let permit = self.inner.admission.acquire(bytes.len()).await?;
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         #[cfg(feature = "telemetry")]
         let enqueue_start = crate::telemetry::t_now_if(sample);
         worker
@@ -181,7 +181,7 @@ impl Publisher {
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await.map_err(answer_dropped)?;
+        let answer = response_rx.await;
         cancelled.answered();
         self.forget_width_if_gone(tenant_id, namespace, stream, key, &answer);
         answer
@@ -216,7 +216,7 @@ impl Publisher {
             &vec![None; payloads.len()],
         )?;
         let permit = self.inner.admission.acquire(bytes.len()).await?;
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         worker
             .tx
             .send(PublishRequest::BinaryBytes {
@@ -232,21 +232,15 @@ impl Publisher {
             .await
             .context("enqueue publish to a named shard")?;
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await.map_err(answer_dropped)?;
+        let answer = response_rx.await;
         cancelled.answered();
         answer
     }
 }
 
-/// The error of a publish whose writer stopped without answering it, as when
-/// [`Publisher::finish`] times out and aborts the writer. It had been handed
-/// over, so it may have been written.
-pub(super) fn answer_dropped(_: oneshot::error::RecvError) -> anyhow::Error {
-    crate::AckLost {
-        reason: "the publish stream was stopped before the broker answered".to_string(),
-    }
-    .into()
-}
+/// Why a publish has no answer when its writer stopped first, as when
+/// [`Publisher::finish`] times out and aborts the writer.
+pub(super) const WRITER_STOPPED: &str = "the publish stream was stopped before the broker answered";
 
 /// Counts a publish whose caller went away between the enqueue and the answer.
 ///

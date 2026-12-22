@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use felix_transport::{QuicClient, QuicServer, TransportConfig};
 use felix_wire::{AckMode, Message};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc};
 
 use super::{acked_request_id, binary_request, test_publish_permit};
 use crate::publish::writer::{
@@ -72,7 +72,7 @@ async fn acked_publishes_pipeline_without_waiting_per_ack() -> Result<()> {
             .acquire_many_owned(64)
             .await
             .context("admission")?;
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = crate::answer::for_write("the writer stopped");
         tx.send(binary_request(
             AckMode::PerBatch,
             Some(request_id),
@@ -86,20 +86,20 @@ async fn acked_publishes_pipeline_without_waiting_per_ack() -> Result<()> {
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for response in responses {
-            response.await.context("worker dropped response")??;
+            response.await?;
         }
         Ok::<_, anyhow::Error>(())
     })
     .await
     .context("acked publishes did not pipeline (inline ack wait deadlocks this server)")??;
 
-    let (finish_tx, finish_rx) = oneshot::channel();
+    let (finish_tx, finish_rx) = crate::answer::for_write("the writer stopped");
     tx.send(PublishRequest::Finish {
         response: finish_tx,
     })
     .await
     .context("queue finish")?;
-    finish_rx.await.context("finish dropped")??;
+    finish_rx.await?;
     worker.await.context("join worker")??;
     server_task.await.context("join server")??;
     Ok(())
@@ -153,7 +153,7 @@ async fn acks_answered_out_of_order_reach_their_own_requests() -> Result<()> {
 
     let mut responses = Vec::new();
     for request_id in 1..=3u64 {
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = crate::answer::for_write("the writer stopped");
         tx.send(binary_request(
             AckMode::PerBatch,
             Some(request_id),
@@ -170,8 +170,7 @@ async fn acks_answered_out_of_order_reach_their_own_requests() -> Result<()> {
         answers.push(
             tokio::time::timeout(std::time::Duration::from_secs(10), response)
                 .await
-                .context("no answer")?
-                .context("worker dropped response")?,
+                .context("no answer")?,
         );
     }
     let refusal = answers[0].as_ref().expect_err("request 1 was refused");
@@ -179,13 +178,13 @@ async fn acks_answered_out_of_order_reach_their_own_requests() -> Result<()> {
     assert!(answers[1].is_ok(), "request 2: {:?}", answers[1]);
     assert!(answers[2].is_ok(), "request 3: {:?}", answers[2]);
 
-    let (finish_tx, finish_rx) = oneshot::channel();
+    let (finish_tx, finish_rx) = crate::answer::for_write("the writer stopped");
     tx.send(PublishRequest::Finish {
         response: finish_tx,
     })
     .await
     .context("queue finish")?;
-    finish_rx.await.context("finish dropped")??;
+    finish_rx.await?;
     worker.await.context("join worker")??;
     server_task.await.context("join server")??;
     Ok(())
@@ -263,7 +262,7 @@ async fn run_publisher_writer_publish_batch_no_ack_ok() -> Result<()> {
     let (tx, rx) = mpsc::channel(4);
     let writer_task = tokio::spawn(run_publisher_writer(client_send, client_recv, rx, 1024));
 
-    let (response_tx, response_rx) = oneshot::channel();
+    let (response_tx, response_rx) = crate::answer::for_write("the writer stopped");
     tx.send(binary_request(
         AckMode::None,
         None,
@@ -273,7 +272,7 @@ async fn run_publisher_writer_publish_batch_no_ack_ok() -> Result<()> {
     .await
     .context("send request")?;
 
-    let response = response_rx.await.context("response dropped");
+    let response = response_rx.await;
     drop(tx);
     let writer_result = writer_task.await.context("writer join");
     let _ = shutdown_tx.send(());
@@ -318,7 +317,7 @@ async fn run_publisher_writer_binary_bytes_success() -> Result<()> {
     let payloads = vec![b"p1".to_vec(), b"p2".to_vec()];
     let (bytes, _) =
         felix_wire::binary::encode_publish_batch_bytes_with_stats("t1", "ns", "s", &payloads)?;
-    let (response_tx, response_rx) = oneshot::channel();
+    let (response_tx, response_rx) = crate::answer::for_write("the writer stopped");
     tx.send(PublishRequest::BinaryBytes {
         bytes,
         item_count: payloads.len(),
@@ -332,7 +331,7 @@ async fn run_publisher_writer_binary_bytes_success() -> Result<()> {
     .await
     .context("send binary request")?;
 
-    let response = response_rx.await.context("response dropped");
+    let response = response_rx.await;
     drop(tx);
     let writer_result = writer_task.await.context("writer join");
     let _ = shutdown_tx.send(());
@@ -375,7 +374,7 @@ async fn run_publisher_writer_non_publish_message_ok() -> Result<()> {
     let (tx, rx) = mpsc::channel(2);
     let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
-    let (resp_tx, resp_rx) = oneshot::channel();
+    let (resp_tx, resp_rx) = crate::answer::for_write("the writer stopped");
     tx.send(binary_request(
         AckMode::None,
         None,
@@ -386,7 +385,7 @@ async fn run_publisher_writer_non_publish_message_ok() -> Result<()> {
     .context("send error message")?;
     drop(tx);
 
-    resp_rx.await.context("response dropped")??;
+    resp_rx.await?;
     writer_task.await.context("writer join")??;
     let _ = shutdown_tx.send(());
     server_task.await.context("server join")??;
@@ -396,9 +395,9 @@ async fn run_publisher_writer_non_publish_message_ok() -> Result<()> {
 #[tokio::test]
 async fn drain_publish_queue_returns_errors() {
     let (tx, mut rx) = mpsc::channel::<PublishRequest>(4);
-    let (resp_tx1, resp_rx1) = oneshot::channel();
-    let (resp_tx2, resp_rx2) = oneshot::channel();
-    let (resp_tx3, resp_rx3) = oneshot::channel();
+    let (resp_tx1, resp_rx1) = crate::answer::for_write("the writer stopped");
+    let (resp_tx2, resp_rx2) = crate::answer::for_write("the writer stopped");
+    let (resp_tx3, resp_rx3) = crate::answer::for_write("the writer stopped");
 
     tx.send(binary_request(
         AckMode::None,
@@ -427,9 +426,9 @@ async fn drain_publish_queue_returns_errors() {
 
     drain_publish_queue(&mut rx, "closed").await;
 
-    let err1 = resp_rx1.await.expect("resp1").expect_err("expected error");
-    let err2 = resp_rx2.await.expect("resp2").expect_err("expected error");
-    let err3 = resp_rx3.await.expect("resp3").expect_err("expected error");
+    let err1 = resp_rx1.await.expect_err("expected error");
+    let err2 = resp_rx2.await.expect_err("expected error");
+    let err3 = resp_rx3.await.expect_err("expected error");
     assert!(err1.to_string().contains("closed"));
     assert!(err2.to_string().contains("closed"));
     assert!(err3.to_string().contains("closed"));
@@ -445,7 +444,7 @@ async fn a_width_is_declared_once_ahead_of_its_batches() -> Result<()> {
     let addr = server.local_addr()?;
     // Held open until the writer is done, so the writer's own close is not
     // raced by the connection going away.
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server_task = tokio::spawn(async move {
         let connection = server.accept().await?;
         let (mut send, mut recv) = connection.accept_bi().await?;
@@ -494,7 +493,7 @@ async fn a_width_is_declared_once_ahead_of_its_batches() -> Result<()> {
         &[b"p".to_vec()],
     )?;
     for declared in [Some(&four), Some(&four), None, Some(&two), Some(&two)] {
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = crate::answer::for_write("the writer stopped");
         tx.send(PublishRequest::BinaryBytes {
             bytes: batch.clone(),
             item_count: 1,
@@ -507,7 +506,7 @@ async fn a_width_is_declared_once_ahead_of_its_batches() -> Result<()> {
         })
         .await
         .context("send binary request")?;
-        response_rx.await.context("response dropped")??;
+        response_rx.await?;
     }
     drop(tx);
     writer_task.await.context("writer join")??;

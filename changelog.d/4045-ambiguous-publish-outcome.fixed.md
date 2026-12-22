@@ -9,5 +9,8 @@
   later call. A `PublishRefused` can still be downcast in Rust. In Python and
   TypeScript the call reports the unknown outcome and the next call the refusal.
 - A publish still waiting for its acknowledgement when `finish` times out now
-  reports an unknown outcome (#4045). It read as a lost connection, or as a
-  plain error.
+  reports an unknown outcome, with record headers too (#4045). It read as a lost
+  connection, or as a plain error.
+- A cache write or counter add that was sent and got no answer now reports an
+  unknown outcome, in every client (#4045). It read as a plain error, and an add
+  repeated after one counts twice.

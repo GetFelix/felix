@@ -100,7 +100,7 @@ async fn a_publish_queued_behind_a_finish_was_not_sent() -> Result<()> {
 #[tokio::test]
 async fn a_timed_out_finish_leaves_every_publish_in_doubt() -> Result<()> {
     type Publishing = std::pin::Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send>>;
-    let ways: [fn(Arc<Client>) -> Publishing; 3] = [
+    let ways: [fn(Arc<Client>) -> Publishing; 4] = [
         |client| {
             Box::pin(async move {
                 let ack = AckMode::PerBatch;
@@ -119,6 +119,18 @@ async fn a_timed_out_finish_leaves_every_publish_in_doubt() -> Result<()> {
         },
         |client| {
             Box::pin(async move {
+                let headers = crate::RecordHeaders {
+                    key: None,
+                    headers: vec![("trace-id".to_string(), "abc".into())],
+                };
+                let ack = AckMode::PerBatch;
+                client
+                    .publish_with_headers("t1", "default", "orders", headers, b"x".to_vec(), ack)
+                    .await
+            })
+        },
+        |client| {
+            Box::pin(async move {
                 let producer = client.client().await.idempotent_producer().await?;
                 producer
                     .publish("t1", "default", "orders", b"x".to_vec())
@@ -129,6 +141,7 @@ async fn a_timed_out_finish_leaves_every_publish_in_doubt() -> Result<()> {
     for (index, way) in ways.into_iter().enumerate() {
         let (server_config, cert) = build_server_config()?;
         let broker = StubBroker::start_with(server_config, ok)?;
+        broker.honour_record_headers();
         let mut config = default_config(cert)?;
         config.finish_timeout = Duration::from_millis(300);
         let client = Arc::new(

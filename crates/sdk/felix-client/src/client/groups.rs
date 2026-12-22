@@ -705,10 +705,7 @@ impl Connection {
     ) -> Result<Message> {
         let lost = |err: anyhow::Error| -> anyhow::Error {
             if lost_means_unknown {
-                crate::AckLost {
-                    reason: format!("{err:#}"),
-                }
-                .into()
+                crate::answer::lost(format!("{err:#}"))
             } else {
                 err
             }

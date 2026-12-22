@@ -1185,9 +1185,9 @@ forwarding it to the key's owner, so there is no shard to name.
   A condition that does not hold is `FELIX_STATUS_OK` with `applied` false, not
   an error.
 - `felix_client_counter_add` returns the new value. `felix_client_counter_get`
-  reports `has_value` false for a counter that does not exist. An add cancelled
-  after it may have been sent is `FELIX_STATUS_OUTCOME_UNKNOWN`: read the counter
-  before repeating it.
+  reports `has_value` false for a counter that does not exist. An add that is
+  cancelled, or loses its connection, after it may have been sent is
+  `FELIX_STATUS_OUTCOME_UNKNOWN`: read the counter before repeating it.
 
 A watch is one handle, `FelixCacheWatch`, read with `felix_cache_watch_next` like
 a subscription: one read pending at a time, a timeout that leaves it usable, and
@@ -1515,6 +1515,9 @@ returned, and they do not wait for each other's answers.
   until then. A cancel after the batch was handed over reports
   `FELIX_STATUS_OUTCOME_UNKNOWN` and the batch is still sent, so settle it the
   same way.
+- The producer retries inside a call. If one attempt may have landed and the
+  next is refused, the call reports `FELIX_STATUS_OUTCOME_UNKNOWN`, and the next
+  call reports the refusal. The batch may still be in the log.
 - A refusal (for example, the shard forgot the producer) ends the producer on
   that stream, and its message says why. `felix_producer_abandon_in_doubt`
   numbers the stream afresh under a new id; a batch given up that way may land
