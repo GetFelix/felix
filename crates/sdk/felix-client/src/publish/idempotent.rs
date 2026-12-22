@@ -37,14 +37,15 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 use super::routing::{StreamKey as RoutingStreamKey, StreamKeyRef as RoutingStreamKeyRef};
 use super::{StreamWidths, Width};
+use crate::answer::{self, Answer, Reply};
 use crate::client::Connection;
 use crate::cluster::{Attempt, Client, Doubt, Doubts, Next, Retrying, Unsettled, last_attempt};
-use crate::{AckLost, PublishRefusalReason, PublishRefused};
+use crate::{PublishRefusalReason, PublishRefused};
 
 /// Publishes that can wait for the driver before a caller waits to submit.
 const QUEUED: usize = 32;
@@ -122,24 +123,10 @@ impl IdempotentProducer {
         namespace: &str,
         stream: &str,
     ) -> Result<()> {
-        let (answer, answered) = oneshot::channel();
-        let request = Request {
-            tenant_id: tenant_id.to_string(),
-            namespace: namespace.to_string(),
-            stream: stream.to_string(),
-            routing_key: None,
-            batches: Vec::new(),
-            abandon: true,
-            answer,
-        };
-        self.requests
-            .send(request)
+        self.hand_off_abandon(tenant_id, namespace, stream)
+            .await?
+            .done()
             .await
-            .map_err(|_| anyhow::anyhow!("this producer's task has stopped"))?;
-        answered
-            .await
-            .map_err(|_| anyhow::anyhow!("this producer's task stopped"))?
-            .map(|_| ())
     }
 
     /// The id this producer's batches to `stream` go out under. The first
@@ -317,7 +304,7 @@ impl IdempotentProducer {
     ) -> Result<Vec<Option<u64>>> {
         self.hand_off(tenant_id, namespace, stream, routing_key, batches, false)
             .await?
-            .answer()
+            .answered
             .await
     }
 
@@ -375,7 +362,10 @@ impl IdempotentProducer {
         batches: Vec<Vec<Vec<u8>>>,
         abandon: bool,
     ) -> Result<Handed> {
-        let (answer, answered) = oneshot::channel();
+        let (answer, answered) = answer::for_write(
+            "this producer's task stopped before the batch was answered; \
+             call producer_init for a fresh producer",
+        );
         let request = Request {
             tenant_id: tenant_id.to_string(),
             namespace: namespace.to_string(),
@@ -396,29 +386,19 @@ impl IdempotentProducer {
 /// A call the producer's task has been handed, not yet answered. Dropping it
 /// does not stop the call.
 pub struct Handed {
-    answered: oneshot::Receiver<Result<Vec<Option<u64>>>>,
+    answered: Answer<Vec<Option<u64>>>,
 }
 
 impl Handed {
-    /// The offsets of the batches the call sent, in order.
-    async fn answer(self) -> Result<Vec<Option<u64>>> {
-        self.answered.await.map_err(|_| {
-            anyhow::Error::new(AckLost {
-                reason: "this producer's task stopped before the batch was answered".to_string(),
-            })
-            .context("call producer_init for a fresh producer")
-        })?
-    }
-
     /// The log offset of a single batch's first record, as
     /// [`IdempotentProducer::publish_batch`] returns it.
     pub async fn offset(self) -> Result<Option<u64>> {
-        Ok(self.answer().await?.first().copied().flatten())
+        Ok(self.answered.await?.first().copied().flatten())
     }
 
     /// Whether the call succeeded.
     pub async fn done(self) -> Result<()> {
-        self.answer().await.map(|_| ())
+        self.answered.await.map(|_| ())
     }
 }
 
@@ -431,7 +411,7 @@ struct Request {
     batches: Vec<Vec<Vec<u8>>>,
     /// Give up on the stream's batches in doubt instead of sending any.
     abandon: bool,
-    answer: oneshot::Sender<Result<Vec<Option<u64>>>>,
+    answer: Reply<Vec<Option<u64>>>,
 }
 
 /// The task that sends a producer's batches and owns its sequences.

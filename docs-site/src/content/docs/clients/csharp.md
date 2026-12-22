@@ -646,7 +646,8 @@ long? now = await cache.CounterGetAsync("hits");                   // null if ne
   `PutIfAbsentAsync`, `PutIfVersionAsync` and `DeleteIfVersionAsync` return a `ConditionalResult`: a
   condition that does not hold is `Applied` false with the current `Version` when the broker reports
   it, not an exception.
-- Puts are safe to repeat. A write cancelled after it may have been sent fails with `OutcomeUnknown`.
+- Puts are safe to repeat. A write that is cancelled, or loses its connection, after it may have been sent
+  fails with `OutcomeUnknown`.
   A counter add is not idempotent, so after `OutcomeUnknown` read the counter before adding again.
   A counter saturates at `long.MaxValue` and `long.MinValue` instead of wrapping.
 - Strings handed to the library (tenant, namespace, stream, group, cache, key, prefix, token,
@@ -842,6 +843,8 @@ await producer.PublishBatchesAsync("t1", "default", "orders", [[payloadA, payloa
   the batch may have landed. **Call again with the same payloads and key** to settle it. A different
   batch is refused without being sent until then. A cancel after the batch was handed over fails with
   `OutcomeUnknown` and the batch is still sent, so settle it the same way.
+- The producer retries inside a call. If one attempt may have landed and the next is refused, the call
+  fails with `OutcomeUnknown`, and the next call fails with the refusal. The batch may still be in the log.
 - A refusal (for example, the shard forgot the producer) ends the producer on that stream and the
   message says why. `AbandonInDoubtAsync` numbers the stream afresh under a new id; a batch given up
   that way may land twice. `GetId()` and `GetIdFor(...)` read the ids.

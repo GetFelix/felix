@@ -1108,7 +1108,8 @@ const current = await client.counterGet("t1", "default", "limits", "user:42:reqs
 
 `counterAdd` takes a signed delta and returns the sum including it.
 `counterGet` returns `null` for a counter that was never written, which is not
-the same as zero. A retry after a lost acknowledgement counts twice. Counters
+the same as zero. An add whose answer is lost fails with `OutcomeUnknownError`:
+read the counter before adding again, or it may count twice. Counters
 need a durable broker that advertises `FEATURE_COUNTERS`.
 
 Cache and counter calls go to the key's shard owner when the client knows it,

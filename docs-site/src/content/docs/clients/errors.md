@@ -66,7 +66,7 @@ These come from the client, before or after the broker is involved.
 | Situation | Rust | Python and TypeScript | C# | C |
 | --- | --- | --- | --- | --- |
 | The broker is unreachable or the connection dropped | `SubscriptionLost` on a subscription; a `Client` reconnects | `ConnectionError` | `Connection` | `FELIX_STATUS_CONNECTION` |
-| The publish was sent and the acknowledgement was lost | `AckLost` | `OutcomeUnknownError` | `OutcomeUnknown` | `FELIX_STATUS_OUTCOME_UNKNOWN` |
+| A publish, commit, cache write or counter add was sent and its answer was lost | `AckLost` | `OutcomeUnknownError` | `OutcomeUnknown` | `FELIX_STATUS_OUTCOME_UNKNOWN` |
 | A start offset was trimmed or is past the tail | `SubscribeCursorError` | `CursorError` | `Cursor`, with `Cursor` details | `FELIX_STATUS_CURSOR` |
 | An idempotent producer was refused | `PublishRefused` | `PublishRefusedError` with `reason` | n/a | n/a |
 | A subscription fell behind and records were dropped | `SubscriptionLagged` | n/a, the client resubscribes | `Lagged` on a range; otherwise n/a | `FELIX_STATUS_LAGGED` on a range; otherwise n/a |

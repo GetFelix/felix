@@ -214,14 +214,14 @@ pub struct SubscriptionLost {
     pub reason: String,
 }
 
-/// A publish was written, but the connection failed before its
-/// acknowledgement arrived.
+/// A publish, commit, cache write or counter add was sent, and no answer to it
+/// arrived.
 ///
-/// The broker may have appended the record, so the outcome is unknown, the
-/// same fact an `outcome_unknown` retry class states. Resend only an
-/// idempotent publish. Recover it from an `anyhow::Error` with `downcast_ref`.
+/// The broker may have applied it, so the outcome is unknown, the same fact an
+/// `outcome_unknown` retry class states. Resend only an idempotent write.
+/// Recover it from an `anyhow::Error` with `downcast_ref`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("publish acknowledgement lost, the write may have been applied: {reason}")]
+#[error("acknowledgement lost, the write may have been applied: {reason}")]
 pub struct AckLost {
     /// What the transport reported.
     pub reason: String,
