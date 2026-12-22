@@ -8,7 +8,9 @@ use felix_client::{Connection, Subscription};
 use felix_wire::{AckMode, StartPosition};
 use rustls::pki_types::CertificateDer;
 
-use super::checks::{ensure_cache_expired, ensure_cache_value, ensure_client_event};
+use super::checks::{
+    CACHE_TTL, PAST_CACHE_TTL, ensure_cache_expired, ensure_cache_value, ensure_client_event,
+};
 use super::fixture::{AuthFixture, build_client_config};
 
 /// A durable stream of its own, so the range checks know every offset in it.
@@ -55,7 +57,7 @@ pub(crate) async fn run_client_cache(
             "primary",
             "client-key",
             Bytes::from_static(b"value"),
-            Some(100),
+            Some(CACHE_TTL.as_millis() as u64),
         )
         .await?;
     let value = client
@@ -66,7 +68,7 @@ pub(crate) async fn run_client_cache(
         Bytes::from_static(b"value"),
         "client cache get",
     )?;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(PAST_CACHE_TTL).await;
     let expired = client
         .cache_get("t1", "default", "primary", "client-key")
         .await?;
