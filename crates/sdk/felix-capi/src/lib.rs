@@ -92,8 +92,8 @@ pub use commit::{
 pub use error::{
     FELIX_CURSOR_IN_FUTURE, FELIX_CURSOR_TOO_OLD, FELIX_RETRY_AFTER, FELIX_RETRY_FATAL,
     FELIX_RETRY_NOW, FELIX_RETRY_OUTCOME_UNKNOWN, FELIX_RETRY_REDIRECT, FelixBrokerError,
-    FelixCursorError, FelixRetry, felix_last_broker_error, felix_last_cursor_error,
-    felix_last_error_message, felix_last_lag_error,
+    FelixCursorError, FelixRetry, FelixShardLoss, felix_last_broker_error, felix_last_cursor_error,
+    felix_last_error_message, felix_last_lag_error, felix_last_shard_loss,
 };
 pub use event::{
     FELIX_SKIP_LOST_IN_REFORM, FELIX_SKIP_REMOVED, FELIX_SKIP_SKIPPED_BY_REFORM,
@@ -141,8 +141,9 @@ pub use sharded::{
     FELIX_SHARD_LOST, FELIX_SHARD_MOVED, FELIX_SHARD_NONE, FELIX_SHARD_RECORD,
     FELIX_SHARD_RECOVERED, FELIX_SHARD_STREAM_DELETED, FelixShardItemCallback, FelixShardItemKind,
     FelixShardedSubscribeCallback, FelixShardedSubscription, felix_client_resubscribe_sharded,
-    felix_client_subscribe_sharded, felix_sharded_next, felix_sharded_positions,
-    felix_sharded_shards, felix_sharded_subscription_free,
+    felix_client_subscribe_sharded, felix_client_subscribe_sharded_from, felix_sharded_next,
+    felix_sharded_positions, felix_sharded_resume_offsets, felix_sharded_shards,
+    felix_sharded_subscription_free,
 };
 pub use status::{
     FELIX_STATUS_AUTH, FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_CONNECTION,

@@ -79,6 +79,27 @@ pub struct FelixBrokerError {
     pub limit_bytes: u64,
 }
 
+/// Why a shard of a sharded subscription was lost, and what that skips. See
+/// `felix_last_shard_loss`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FelixShardLoss {
+    /// What a failed call with the same cause would report, such as
+    /// `FELIX_STATUS_CONNECTION`. Never `FELIX_STATUS_OK`.
+    pub status: FelixStatus,
+    /// Whether records are missed for good. When false the shard resumes where
+    /// it stopped.
+    pub missed: bool,
+    /// Whether the missed offsets are known, so `first` and `end` are
+    /// meaningful. They are not on an in-memory stream, which misses what is
+    /// published until the shard recovers.
+    pub has_range: bool,
+    /// The first missed offset.
+    pub first: u64,
+    /// The offset after the last missed one, where the shard goes on.
+    pub end: u64,
+}
+
 /// A broker's refusal, held until the thread's next Felix call.
 #[derive(Debug, Clone)]
 pub(crate) struct BrokerDetail {
@@ -116,6 +137,8 @@ pub(crate) struct Details {
     pub(crate) broker: Option<Box<BrokerDetail>>,
     /// The first dropped offset, for `FELIX_STATUS_LAGGED`.
     pub(crate) resume_from: Option<u64>,
+    /// For a `FELIX_SHARD_LOST` item. Boxed as `broker` is.
+    pub(crate) loss: Option<Box<FelixShardLoss>>,
 }
 
 impl Details {
@@ -131,6 +154,7 @@ impl Details {
             resume_from: (status == FELIX_STATUS_LAGGED)
                 .then(|| find::<SubscriptionLagged>(err).map(|lag| lag.resume_from))
                 .flatten(),
+            loss: None,
         }
     }
 }
@@ -169,6 +193,7 @@ thread_local! {
             cursor: None,
             broker: None,
             resume_from: None,
+            loss: None,
         })
     };
 }
@@ -287,6 +312,33 @@ pub unsafe extern "C" fn felix_last_lag_error(out_resume_from: *mut u64) -> bool
         unsafe { out_resume_from.write(offset) };
     }
     resume_from.is_some()
+}
+
+/// Fill `out` with why a shard was lost and return true, inside the callback of
+/// `felix_sharded_next` that received `FELIX_SHARD_LOST`. Returns false,
+/// leaving `out` untouched, anywhere else.
+///
+/// In that callback `felix_last_broker_error`, `felix_last_cursor_error` and
+/// `felix_last_lag_error` also describe the loss, although the callback's
+/// status is `FELIX_STATUS_OK`.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `FelixShardLoss`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_shard_loss(out: *mut FelixShardLoss) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let loss = LAST_DETAILS
+        .try_with(|slot| slot.borrow().loss.clone())
+        .unwrap_or(None);
+    let Some(loss) = loss else {
+        return false;
+    };
+    // SAFETY: non-null, and the caller promises it is writable.
+    unsafe { out.write(*loss) };
+    true
 }
 
 /// The message for the last call on this thread that did not return

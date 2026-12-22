@@ -1015,6 +1015,23 @@ call again with larger buffers if that exceeds `cap`. Pass the result to
 the rest start at `start` (a shard listed twice is
 `FELIX_STATUS_INVALID_ARGUMENT`).
 
+A shard that has delivered nothing is not in that map, so a restart skips or
+repeats its records, depending on `start`. `felix_sharded_resume_offsets` lists
+every shard, with the first offset not handed out yet, and
+`felix_client_subscribe_sharded_from` takes it. The arguments are the same. On an
+in-memory stream there are no offsets and the list is empty.
+
+Inside the callback that received `FELIX_SHARD_LOST`, `felix_last_shard_loss`
+says why the shard was lost and what that skips:
+
+- `status` is what a failed call with the same cause would report. The
+  `felix_last_broker_error`, `felix_last_cursor_error` and `felix_last_lag_error`
+  calls describe the loss too.
+- `missed` is false when the shard resumes where it stopped. When it is true,
+  records are gone. `first` and `end` give their offsets if `has_range` is set. An
+  in-memory stream has no offsets and misses what is published until the shard
+  recovers.
+
 ## Consumer groups
 
 Every group call names one shard and goes to the broker that leads it, following
