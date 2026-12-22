@@ -297,6 +297,31 @@ impl ShardAssignment {
         }
     }
 
+    /// Whether enough of this record's group is on serving brokers to elect a
+    /// leader and commit: a majority of the voters its leader last reported.
+    /// A voter known to have come back under another copy id does not count,
+    /// since the new copy has no vote. With no report to go by, the brokers
+    /// placed stand in for the voters.
+    pub(crate) fn has_serving_majority(&self, serving: &dyn Fn(&str) -> bool) -> bool {
+        let (up, voters) = match self.formed_voters() {
+            Some(Some(voters)) => (
+                voters
+                    .members
+                    .iter()
+                    .filter(|(node, copy)| {
+                        serving(node) && self.raft.copy_ids.get(*node).is_none_or(|id| id == *copy)
+                    })
+                    .count(),
+                voters.members.len(),
+            ),
+            _ => {
+                let set = self.raft_set();
+                (set.iter().filter(|node| serving(node)).count(), set.len())
+            }
+        };
+        up * 2 > voters
+    }
+
     /// `None` when this record's group has not formed; otherwise the voters
     /// its leader reported at this incarnation and epoch, if any.
     fn formed_voters(&self) -> Option<Option<&RaftVoters>> {

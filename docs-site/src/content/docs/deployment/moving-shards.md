@@ -51,6 +51,12 @@ t1/ns/orders/5  fenced  drain     broker-2  broker-1     0     1789999990000
 
 If placement is paused, a line above the table says so.
 
+For durable shards this lists only an operator's leader moves. It does not show
+a drain, a balance move or a copy being replaced, and prints `no moves in
+progress` during them. Follow those with `felix_shard_moves_waiting` on the
+control plane and `felix_broker_raft_shards_off_placement` on the brokers; see
+[Removing a broker](/deployment/scaling/#removing-a-broker).
+
 ## Restoring the replication factor
 
 ```bash
@@ -112,8 +118,9 @@ says `no live node can take this shard: the copy on broker-2 is halted
 (diverged)`.
 
 A shard that stays in this list past the delay has nowhere to go. Every live
-broker outside its set may be at `max_shards` or in a region the stream may not
-use. The restore may also be waiting for a move slot, or placement may be
+broker outside its set may be in a region the stream may not use. `max_shards`
+does not hold a restore back: a copy that replaces a lost one, or fills a short
+set, goes on a broker even past its cap. The restore may also be waiting for a move slot, or placement may be
 paused. `plan` says which.
 
 ## What placement would do next
