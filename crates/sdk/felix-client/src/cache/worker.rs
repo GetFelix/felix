@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
-use felix_wire::Message;
+use felix_wire::{Frame, Message};
 use quinn::{RecvStream, SendStream};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -18,7 +18,9 @@ use tracing::debug;
 use super::{CacheConditionResult, LeaseToken, LeaseWrite, VersionedValue};
 use crate::answer::{self, Reply};
 use crate::connection::Renewal;
-use crate::frame_io::{read_frame_cache_timed_into_with_limit, write_frame_parts};
+use crate::frame_io::{
+    read_frame_cache_timed_into_with_limit, refusal_after_failed_write, write_frame_parts,
+};
 #[cfg(feature = "telemetry")]
 use crate::timings;
 
@@ -143,7 +145,7 @@ pub(crate) async fn run_cache_worker_with_limit(
     // read as a lost answer.
     rx.close();
     while let Some(request) = rx.recv().await {
-        request.refuse("the cache stream closed; nothing was sent");
+        request.refuse("the cache stream lost its connection; nothing was sent");
     }
     let _ = send.finish();
     debug!(conn_index, "cache worker exited");
@@ -155,6 +157,33 @@ pub(crate) fn is_write(message: &Message) -> bool {
         message,
         Message::CacheGet { .. } | Message::CounterGet { .. }
     )
+}
+
+/// Write a request. An error means the broker does not have all of it and so
+/// cannot have applied it: the broker's refusal when it sent one, which it does
+/// before it stops reading a frame over its limit, else the write's own error.
+async fn send_request(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    frame: &Frame,
+    scratch: &mut BytesMut,
+    max_frame_bytes: usize,
+    refused_as: &'static str,
+) -> Result<()> {
+    let Err(failed) = write_frame_parts(send, frame).await else {
+        return Ok(());
+    };
+    match refusal_after_failed_write(recv, scratch, max_frame_bytes).await {
+        Some(Message::Error {
+            message,
+            code,
+            retry,
+            detail,
+        }) => Err(crate::error::refused(
+            refused_as, message, code, retry, detail,
+        )),
+        _ => Err(failed),
+    }
 }
 
 /// What a failure after the request went out means. A coded refusal says what
@@ -317,10 +346,13 @@ async fn handle_cache_request(
 /// Whether the stream can take the next request after `err`.
 ///
 /// A refusal the broker sent back is a whole answer, so the stream is still in
-/// step and the worker keeps going. Anything else may have left half a frame
-/// on it, so the worker stops.
+/// step and the worker keeps going, unless it refused to read the frame.
+/// Anything else may have left half a frame on it, so the worker stops.
 fn stream_outcome(err: &anyhow::Error) -> Result<()> {
-    if err.downcast_ref::<crate::error::BrokerError>().is_some() {
+    if err
+        .downcast_ref::<crate::error::BrokerError>()
+        .is_some_and(|refusal| !refusal.ended_stream())
+    {
         Ok(())
     } else {
         Err(anyhow::anyhow!("cache stream failed"))
@@ -347,16 +379,24 @@ async fn cache_round_trip(
         let encode_ns = start.elapsed().as_nanos() as u64;
         timings::record_cache_encode_ns(encode_ns);
     }
+    let write_start = crate::telemetry::t_now_if(sample);
+    #[cfg(not(feature = "telemetry"))]
+    let _ = write_start;
+    send_request(
+        send,
+        recv,
+        &frame,
+        frame_scratch,
+        max_frame_bytes,
+        "cache error",
+    )
+    .await?;
+    #[cfg(feature = "telemetry")]
+    if let Some(start) = write_start {
+        let write_ns = start.elapsed().as_nanos() as u64;
+        timings::record_cache_write_ns(write_ns);
+    }
     let answer: Result<(Option<Bytes>, Option<u64>)> = async {
-        let write_start = crate::telemetry::t_now_if(sample);
-        #[cfg(not(feature = "telemetry"))]
-        let _ = write_start;
-        write_frame_parts(send, &frame).await?;
-        #[cfg(feature = "telemetry")]
-        if let Some(start) = write_start {
-            let write_ns = start.elapsed().as_nanos() as u64;
-            timings::record_cache_write_ns(write_ns);
-        }
         let frame = match read_frame_cache_timed_into_with_limit(
             recv,
             sample,
@@ -433,8 +473,16 @@ async fn counter_round_trip(
 ) -> Result<Option<i64>> {
     let write = is_write(&message);
     let frame = message.encode().context("encode message")?;
+    send_request(
+        send,
+        recv,
+        &frame,
+        frame_scratch,
+        max_frame_bytes,
+        "counter error",
+    )
+    .await?;
     let answer: Result<Option<i64>> = async {
-        write_frame_parts(send, &frame).await?;
         let frame = match read_frame_cache_timed_into_with_limit(
             recv,
             sample,
@@ -487,8 +535,16 @@ async fn conditional_round_trip(
 ) -> Result<LeaseWrite> {
     let write = is_write(&message);
     let frame = message.encode().context("encode message")?;
+    send_request(
+        send,
+        recv,
+        &frame,
+        frame_scratch,
+        max_frame_bytes,
+        "cache error",
+    )
+    .await?;
     let answer: Result<LeaseWrite> = async {
-        write_frame_parts(send, &frame).await?;
         let frame = match read_frame_cache_timed_into_with_limit(
             recv,
             sample,

@@ -321,6 +321,12 @@ impl BrokerError {
     pub fn limit_bytes(&self) -> Option<u64> {
         self.detail.as_ref()?.limit_bytes
     }
+
+    /// Whether the broker left the frame unread, and so stopped reading the
+    /// stream it was on.
+    pub(crate) fn ended_stream(&self) -> bool {
+        self.reason() == Some(felix_wire::limit_reason::FRAME_TOO_LARGE)
+    }
 }
 
 impl std::fmt::Display for BrokerError {

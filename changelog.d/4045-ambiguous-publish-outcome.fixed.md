@@ -13,4 +13,8 @@
   connection, or as a plain error.
 - A cache write or counter add that was sent and got no answer now reports an
   unknown outcome, in every client (#4045). It read as a plain error, and an add
-  repeated after one counts twice.
+  repeated after one counts twice. One that could not be sent is still a
+  connection error. One over the broker's frame limit has the broker's
+  `limit_exceeded` code, and the next write is not affected.
+- A commit or `publish_if` whose request could not be sent is a connection error
+  now, not an unknown outcome (#4045).
