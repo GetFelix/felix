@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797904832473,
+  "lastUpdate": 1797909496286,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112596,6 +112596,72 @@ window.BENCHMARK_DATA = {
             "range": "729.38",
             "unit": "us",
             "extra": "trials: 5\nmedian: 706.00\nmean: 942.80\nstdev: 729.38\ncv: 77.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cd6157355cac31a392e60be063e2ce9036b922e0",
+          "message": "storage: bound the index memory of Raft logs (#4037)\n\nA Raft log kept the index of every sealed segment in memory for as long as it was open: about 6 MiB per retained GiB with 1 KiB records, so about 6 GiB for 1 TiB. The chart gives a broker 4 GiB.\n\nSealed indexes now go through the broker-wide sealed-segment cache:\n\n- `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` acts on Raft logs again.\n- All loaded indexes together are also held to 1 MiB per slot, so 1 GiB at the default of 1,024. The docs say to lower the setting on small pods.\n- A cold read loads the index off the async threads and without holding the log's lock, once for all waiting readers. It is checked as at open, and rebuilt if missing or stale.\n- Appends and reads of the active segment load nothing.\n\n| Entry size | Memory per retained GiB before | After opening |\n|---|---|---|\n| 1 KiB | 6.06 MiB | 0.05 MiB |\n| 4 KiB | 5.94 MiB | 1.45 MiB |\n| 64 KiB | 0.38 MiB | 0.00 MiB |\n\nThe same change as #4031, for main, where the log can be encrypted.",
+          "timestamp": "2026-12-21T19:06:41-08:00",
+          "tree_id": "6d24ef0627798fa52c187c81764f676a7cec2d33",
+          "url": "https://github.com/GetFelix/felix/commit/cd6157355cac31a392e60be063e2ce9036b922e0"
+        },
+        "date": 1797909461513,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 63.60\nstdev: 0.55\ncv: 0.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 112,
+            "range": "2.41",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 112.00\nmean: 112.60\nstdev: 2.41\ncv: 2.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 133,
+            "range": "82.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 133.00\nmean: 169.60\nstdev: 82.45\ncv: 48.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 80.40\nstdev: 1.14\ncv: 1.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 183,
+            "range": "87.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 233.60\nstdev: 87.00\ncv: 37.25%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 626,
+            "range": "1023.98",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 626.00\nmean: 1123.60\nstdev: 1023.98\ncv: 91.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
