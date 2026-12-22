@@ -188,7 +188,8 @@ cmd_counters_install() {
 
 # snapshot [--env]: the counters a cell is diffed on. --env adds the running
 # binary and its full FELIX_* environment, which is what makes a row
-# attributable to a build and a configuration.
+# attributable to a build and a configuration. --env --running adds the build
+# the process was started from.
 cmd_snapshot() {
   echo "__SNAP_BEGIN__"
   echo "t=$(date +%s.%N)"
@@ -246,6 +247,11 @@ cmd_snapshot() {
         echo "bin.$kind.ref=$(cat "$(dirname "$bin")/REF" 2>/dev/null || echo unknown)"
       fi
     done
+    if [ "${2:-}" = "--running" ]; then
+      # The links above say what the next start runs; this is the process itself.
+      exe=$(readlink "/proc/${pid:-none}/exe" || true)
+      echo "run.ref=$(cat "$(dirname "$exe")/REF" 2>/dev/null || echo "unknown $exe")"
+    fi
     if [ -n "$pid" ]; then
       # Nothing secret is expected here (the node token is a file), but redact
       # by name anyway: results are committed.

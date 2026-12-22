@@ -32,6 +32,7 @@
 #   PROFILE_SECS=40          how long a profile records
 #   PROFILE_LEAD_SECS=10     ingest cells: start recording this long after the
 #                            shared start, inside the publishing window
+#   SNAPSHOT_FLAGS=--env     options of the broker snapshot before each cell
 #   SETTLE_SECS=8            pause after brokers report ready
 #   START_DELAY_SECS=45      ingest cells: every generator starts publishing this
 #                            long after the cell launches, at the same instant
@@ -324,7 +325,7 @@ cell() {
   } > "${dir}/meta.env"
   log "cell ${name} (${ngen} gen): $*"
 
-  par_on "${dir}" before "felix-agent snapshot --env
+  par_on "${dir}" before "felix-agent snapshot ${SNAPSHOT_FLAGS:---env}
 felix-agent sampler-start '${name}'" "${BROKER_VMS[@]}" || rc=1
   par_on "${dir}" armed "felix-agent sampler-start '${name}'" "${gens[@]}" || true
   # Launching generators through run-command staggers them by seconds, so an

@@ -570,6 +570,77 @@ and wait, stream recreations, one reserved full reset) leaves 45 minutes under
 deallocation uses the inventory's explicit VM list and counts as done only when a
 listing shows every VM deallocated.
 
+#### Paired baseline
+
+`BASELINE_REF=v0.6.2` measures that release on the same VMs in the same session,
+next to `BUILD_SHA`. Without it the campaign is unchanged.
+
+```bash
+export SESSION=<name> BUILD_SHA=<sha> BASELINE_REF=v0.6.2 SKIP_LATP=1 SKIP_CACHE=1 SKIP_LF=1 SKIP_FAIL=1
+./campaign-rf3.sh --print-provision                                  # builds both releases while provisioning
+./campaign-rf3.sh --dry-run
+MAT_TRIALS=0 LAT_TRIALS=0 NO_DEALLOC=1 ./campaign-rf3.sh             # smoke cells only; leaves the VMs running and billing
+nohup ./campaign-rf3.sh &                                            # the rest
+```
+
+With those four steps skipped, the plan goes from 24 cells, 4.5 h and $9 to 52
+cells, 9.4 h and $19. The default `MAX_HOURS` is 11 with a baseline. The hours leave
+out the builds made while provisioning.
+
+**Order.** The `m` and `lat` cells run on both arms with the same flags; baseline
+cells are named `rf3-base-*`. A block is one trial of all of them on one arm, and the
+blocks run baseline, new, new, baseline, so drift over the session falls on both arms
+about equally. Two short smoke cells per arm come first, and the campaign stops there
+if either arm fails them twice. The other steps run on `BUILD_SHA` only.
+
+**Switching arms.** The brokers are wiped and trimmed, the control plane restarts
+empty on the arm's build, and the tenant and streams are created again. Before
+measuring, all three brokers must be serving, every process must run the arm's build,
+the arm's fleet features must be on and every shard fully replicated. A failed switch
+is tried once more, then the campaign stops.
+
+**Load generator.** Each arm uses the `felix-loadgen` of its own release
+(`BASELINE_LOADGEN_SHA` overrides the baseline's). No build speaks to both: a 0.8
+client refuses a broker without the 0.8 baseline, and a 0.8 broker refuses an older
+client. The difference between arms therefore includes the client. `loadgen_ref` in
+each cell's `meta.env` names the one used.
+
+**Fleet features.** A new v0.6.2 cluster turns on nine fleet features at its first
+registration, but only if no stream or cache exists yet. This harness creates its
+caches first, so it finalizes the same nine itself (`BASELINE_FEATURES`). Without
+`majority_ack`, a v0.6.2 Quorum ack also waits for a control-plane report. A 0.8
+control plane enables its own set, and the campaign checks a sample of it.
+
+**What a Quorum ack means.**
+
+| Stream | v0.6.2, finalized | 0.8 |
+|---|---|---|
+| Durable, `on_commit` | The leader and at least one follower have fsynced the record | Any two of the three brokers have fsynced it; the leader may be the one that has not |
+| In memory | The shard's leader has written its only copy; nothing is replicated or fsynced | Same |
+
+Both durable acks mean two fsynced copies out of three, so an acked record survives the
+loss of any one broker. v0.6.2 always waits for the leader's own fsync and 0.8 does not
+have to. State that next to any published comparison.
+
+**Latency cells** publish without a key, which puts every record on shard 0. In both
+arms its leader is moved to broker 0 (`LAT_LEADER`), in the generators' zone;
+otherwise placement would decide how far each arm's requests travel.
+
+**Checks on each cell.** `identity.txt` records the build each broker process and the
+control plane were running, the load generator, the enabled features, the leaders and
+each broker's fsync count. A wrong build, a broker setting missing from the process
+environment, or a durable cell that flushed on fewer than two brokers discards the
+cell and stops the campaign.
+
+**Resuming.** Run the same command again. `rf3/arms` holds both commits, and a resume
+with other builds or without the baseline is refused. If the VMs were stopped in
+between, a cell whose other half had not run is moved to `cells-unpaired/` and measured
+again with it, because the VMs may be on other hosts. The campaign exits non-zero while
+any pair is incomplete.
+
+`python3 -m unittest scripts/perf/cloud/test_rf3_baseline.py` runs the plan and whole
+campaigns against a pretend cluster, with no cloud access.
+
 ### What is committed, and what is not
 
 `sessions/<name>-results/` and `sessions/*-findings.md` **are tracked**. They
