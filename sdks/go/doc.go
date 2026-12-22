@@ -3,7 +3,8 @@
 //
 // It binds libfelix, the C library over the Rust client, through cgo.
 // Reconnection, redirects, retries and offsets are the Rust client's. Building
-// needs a C compiler, CGO_ENABLED=1 and libfelix; see README.md.
+// needs a C compiler, CGO_ENABLED=1 and libfelix, which build-native.sh builds
+// from this repository.
 //
 // # Contexts
 //
