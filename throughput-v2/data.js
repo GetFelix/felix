@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797901074158,
+  "lastUpdate": 1797904836854,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88608,6 +88608,58 @@ window.BENCHMARK_DATA = {
             "range": "4462.54",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 841862.04\nmean: 840805.28\nstdev: 4462.54\ncv: 0.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b2a6879cd3cc630e41c0c5f6cf99a855788f1b3d",
+          "message": "Restore backup points, alerts and operator checks on Raft shards (#4036)\n\nFive operator-facing things that worked in v0.7.3 and did not on Raft shards.\n\n- **#4008:** `felixctl backup-point` no longer fails when the cluster has in-memory streams. The control plane's catalog says which streams are in memory, and the manifest names the shards it left out. A durable shard that no broker vouches for still fails the point.\n- **#4009:** a broker refuses to start with `FELIX_DURABLE_OFFLOAD_DIR` set. 0.8 never copied anything there, so retention deleted records the operator believed were archived. The docs now say 0.8 has no offload.\n- **#4010:** the backup runbook names the files a Raft shard has. The backup tests run its copy function straight from the page.\n  The steps for a control plane that lost a majority of its volumes are gone: nobody had run them, and they could cost an operator the best remaining copy. The page now says what to keep and that #4034 tracks a tested procedure.\n- **#4011:** the check before removing a broker also waits until the replacement copies vote.\n- **#4012:** a critical alert fires when a durable shard has no majority (`felix_shards_without_majority`), and the retention alert reads the Raft metric. A CI check now rejects an alert or panel that reads a metric nothing records.\n\n**Upgrade note:** a deployment that sets `FELIX_DURABLE_OFFLOAD_DIR` must unset it before starting 0.8. Copies already in that directory are left alone.\n\nThe same changes as #4023, for main, where a copied shard also keeps its keyring.\n\nSpec-Unaffected: operator tooling, configuration checks, metrics and docs; no modelled step changes.",
+          "timestamp": "2026-12-22T01:49:19Z",
+          "tree_id": "50b79b49cfe051d601784b45a3b7e2540b7aa1da",
+          "url": "https://github.com/GetFelix/felix/commit/b2a6879cd3cc630e41c0c5f6cf99a855788f1b3d"
+        },
+        "date": 1797904836098,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 345951.77,
+            "range": "47422.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 345951.77\nmean: 321057.88\nstdev: 47422.06\ncv: 14.77%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 345951.77,
+            "range": "47422.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 345951.77\nmean: 321057.88\nstdev: 47422.06\ncv: 14.77%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84977.91,
+            "range": "1561.29",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84977.91\nmean: 84874.36\nstdev: 1561.29\ncv: 1.84%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 849779.12,
+            "range": "15612.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 849779.12\nmean: 848743.61\nstdev: 15612.87\ncv: 1.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
