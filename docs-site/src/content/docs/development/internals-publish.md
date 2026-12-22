@@ -212,7 +212,7 @@ do not mean more concurrent callers contending on shared stream state.
    | Job | Ordered, on the lane | Handed to its own task |
    |---|---|---|
    | Durable publish | the proposal to the stream's Raft group, for it and the durable publishes queued behind it | the group's commit, the answers, fanout |
-   | Ephemeral publish | fence check, `claim_publish`, the answer, fanout (on `Block`: fanout first) | on `Quorum` only: quorum wait, the answer |
+   | Ephemeral publish, with those queued behind it that can join | fence check, `claim_publish`, the answers, fanout (on `Block`: fanout first) | on `Quorum` only: quorum wait, the answer |
    | Idempotent publish | sequence check and append (offsets taken), off the executor | device flush, quorum wait, the answer |
    | Forward | the whole round trip, off the executor | nothing |
 
@@ -230,7 +230,11 @@ do not mean more concurrent callers contending on shared stream state.
 
    An in-memory publish takes the ones queued behind it by the same rules.
    They are one write to the shard's memory group and one fanout, and each
-   publish still gets its own answer.
+   publish still gets its own answer. Two limits are tighter: a group stays
+   within one event frame (`FELIX_EVENT_BATCH_MAX_EVENTS` and
+   `FELIX_EVENT_BATCH_MAX_BYTES`), so subscribers share one encoded frame,
+   and every publish in it has the same publisher, because an in-memory
+   stream always tells subscribers who published.
 
    Failures follow what the members share. A refused or failed proposal, or
    a commit wait that times out, fails every publish in the batch, because
