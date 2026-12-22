@@ -233,6 +233,11 @@ jq -e '.acked_sends > 0 and ((.acked_throughput_msg_s // .throughput_msg_s) > 0)
 jq -e --argjson want "$want_cluster" '.cluster == $want' "$out" >/dev/null \
   || { echo "::error::$label: asked for cluster=$want_cluster but the loadgen ran cluster=$(jq -c .cluster "$out")" >&2; exit 1; }
 
+if [ "$engine" = raft ]; then
+  grouped=false; [[ "${BROKER_ENV:-}" != *GROUP_IN_MEMORY=1* ]] || grouped=true
+  grep -E "experiment: grouped in-memory publishes" <<<"$log" | grep -qE "on(=|\":)$grouped" \
+    || { echo "::error::$label: the broker does not report grouping $grouped" >&2; exit 1; }
+fi
 want=${EXPECT_ORDERED:-}
 if [ -n "$want" ]; then
   grep -E "experiment: ordered publish answers" <<<"$log" | grep -qE "on(=|\":)$want" \
