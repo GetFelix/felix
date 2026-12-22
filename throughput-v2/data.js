@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797904836854,
+  "lastUpdate": 1797909500001,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88660,6 +88660,58 @@ window.BENCHMARK_DATA = {
             "range": "15612.87",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 849779.12\nmean: 848743.61\nstdev: 15612.87\ncv: 1.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cd6157355cac31a392e60be063e2ce9036b922e0",
+          "message": "storage: bound the index memory of Raft logs (#4037)\n\nA Raft log kept the index of every sealed segment in memory for as long as it was open: about 6 MiB per retained GiB with 1 KiB records, so about 6 GiB for 1 TiB. The chart gives a broker 4 GiB.\n\nSealed indexes now go through the broker-wide sealed-segment cache:\n\n- `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` acts on Raft logs again.\n- All loaded indexes together are also held to 1 MiB per slot, so 1 GiB at the default of 1,024. The docs say to lower the setting on small pods.\n- A cold read loads the index off the async threads and without holding the log's lock, once for all waiting readers. It is checked as at open, and rebuilt if missing or stale.\n- Appends and reads of the active segment load nothing.\n\n| Entry size | Memory per retained GiB before | After opening |\n|---|---|---|\n| 1 KiB | 6.06 MiB | 0.05 MiB |\n| 4 KiB | 5.94 MiB | 1.45 MiB |\n| 64 KiB | 0.38 MiB | 0.00 MiB |\n\nThe same change as #4031, for main, where the log can be encrypted.",
+          "timestamp": "2026-12-21T19:06:41-08:00",
+          "tree_id": "6d24ef0627798fa52c187c81764f676a7cec2d33",
+          "url": "https://github.com/GetFelix/felix/commit/cd6157355cac31a392e60be063e2ce9036b922e0"
+        },
+        "date": 1797909498795,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 576672.16,
+            "range": "22328.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 576672.16\nmean: 579574.33\nstdev: 22328.58\ncv: 3.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 576672.16,
+            "range": "22328.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 576672.16\nmean: 579574.33\nstdev: 22328.58\ncv: 3.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 131946.18,
+            "range": "8044.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 131946.18\nmean: 128706.86\nstdev: 8044.88\ncv: 6.25%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1319461.77,
+            "range": "80448.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1319461.77\nmean: 1287068.56\nstdev: 80448.79\ncv: 6.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
