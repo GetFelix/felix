@@ -73,7 +73,8 @@ pub(crate) fn init_observability(service_name: &str) -> PrometheusHandle {
 /// - `/live`: liveness probe returning "ok".
 /// - `/ready`: readiness probe, gated on `readiness`.
 /// - `/replication/halted`: replicas replication has stopped for.
-/// - `/backup/offsets`: the committed offsets a backup point records.
+/// - `/backup/offsets`: the committed offsets a backup point records. Reading
+///   it holds cache snapshots back for a while.
 ///
 /// Runs until `shutdown` resolves, then stops accepting new requests and lets
 /// in-flight ones finish. Returns an I/O error if serving fails.
@@ -88,7 +89,7 @@ pub(crate) async fn serve_metrics<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    // Read-only for the same reason `/replication/halted` is.
+    // Unauthenticated, so what `/backup/offsets` holds back is bounded.
     let router = health_router(handle, readiness, halted).merge(backup::router(backup));
     axum::serve(listener, router.into_make_service())
         .with_graceful_shutdown(shutdown)
@@ -192,7 +193,7 @@ fn health_router(
         )
         // Read-only, and deliberately so: this listener has no authentication
         // (#125, #126), so it may carry things worth knowing and nothing worth
-        // doing. Discarding a replica's log is the obvious next step from here
+        // doing. `/backup/offsets` is the one exception. Discarding a replica's log is the obvious next step from here
         // and does not belong on an unauthenticated port.
         .route(
             "/replication/halted",

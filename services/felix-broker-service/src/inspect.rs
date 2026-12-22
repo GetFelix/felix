@@ -58,11 +58,14 @@ A shard you name, shards with findings, and with --segments every shard, get
 their segments listed. --json prints one line per shard.
 
 Exits 0 when every shard opens as it is, 6 when startup would repair one, 7
-when it would refuse one or a record fails its checksum, 2 for bad arguments
-and 5 when the directory or shard is not there.
+when it would refuse one or a record fails its checksum, 1 when a shard's
+directory could not be read, 2 for bad arguments and 5 when the directory or
+shard is not there.
 
-`records` decodes the records around one offset of one shard, so you can look
-at what a position `segments` named actually holds. It seeks with the sparse
+`records` does not read the log of a Raft shard, which is every durable shard
+this version writes, and exits 1 for one. For a log an older release wrote, it
+decodes the records around one offset of one shard, so you can look at what a
+position `segments` named actually holds. It seeks with the sparse
 index and decodes up to --around records (default 10, at most 1000, or 100
 with --payload) on each side of --offset. --damage reads the shard from its
 start instead and centres the window on the first record that fails. Each row
@@ -210,9 +213,11 @@ fn inspect(args: &Args) -> Result<(Vec<Value>, bool), (u8, String)> {
     let shards = select(args)?;
     let mut reports = Vec::with_capacity(shards.len());
     for shard in &shards {
-        let report = inspect_shard(&shard.path, &config)
-            .map_err(|err| (1, format!("read {}: {err}", shard.path.display())))?;
-        reports.push(shard_json(shard, &report));
+        // One directory that cannot be read does not hide the others.
+        reports.push(match inspect_shard(&shard.path, &config) {
+            Ok(report) => shard_json(shard, &report),
+            Err(err) => unreadable_json(shard, &err.to_string()),
+        });
     }
     Ok((reports, args.shard.is_some()))
 }
@@ -328,6 +333,18 @@ fn shard_json(shard: &ShardDir, report: &ShardReport) -> Value {
     })
 }
 
+/// A shard whose directory could not be read, so nothing is known of it.
+fn unreadable_json(shard: &ShardDir, error: &str) -> Value {
+    json!({
+        "store": shard.store.name(),
+        "dir": shard.name,
+        "path": shard.path.display().to_string(),
+        "startup": { "verdict": "unreadable", "detail": error },
+        "actions": [],
+        "segments": [],
+    })
+}
+
 fn action_json(action: &Action) -> Value {
     match action {
         Action::RemoveSegment { segment, reason } => json!({
@@ -359,6 +376,7 @@ fn action_json(action: &Action) -> Value {
             "cause": cause.to_string(),
         }),
         Action::CreateFirstSegment => json!({ "action": "create_first_segment" }),
+        Action::ReplaceCopy => json!({ "action": "replace_copy" }),
     }
 }
 
@@ -487,6 +505,7 @@ fn summary(report: &Value) -> String {
             startup["position"],
             text(&startup["detail"])
         ),
+        "unreadable" => format!("not checked: {}", text(&startup["detail"])),
         "repair" => {
             let repairs: Vec<String> = report["actions"]
                 .as_array()
@@ -535,6 +554,9 @@ fn describe(action: &Value) -> String {
             text(&action["cause"])
         ),
         "create_first_segment" => "start an empty log".to_string(),
+        "replace_copy" => "move the copy aside, which a storage error poisoned, and open empty \
+                           under a new copy id"
+            .to_string(),
         other => other.to_string(),
     }
 }
@@ -576,7 +598,12 @@ fn details(report: &Value) -> String {
             ]
         })
         .collect();
-    if rows.is_empty() {
+    if report["startup"]["verdict"] == "unreadable" {
+        out.push(format!(
+            "  not checked: {}",
+            text(&report["startup"]["detail"])
+        ));
+    } else if rows.is_empty() {
         out.push("  no segments".to_string());
     } else {
         let table = table(
@@ -624,14 +651,15 @@ fn details(report: &Value) -> String {
     out.join("\n")
 }
 
-/// The exit status and why: 7 for anything damaged, else 6 for anything
-/// repaired, else 0.
+/// The exit status and why: 7 for anything damaged, else 1 for anything
+/// that could not be read, else 6 for anything repaired, else 0.
 fn verdict(reports: &[Value]) -> (u8, Option<String>) {
     let count = |pick: &dyn Fn(&Value) -> bool| reports.iter().filter(|r| pick(r)).count();
     let refused = count(&|r| r["startup"]["verdict"] == "refuse");
     let rotted = count(&unexplained_damage);
     let repaired = count(&|r| r["startup"]["verdict"] == "repair");
-    if refused + rotted > 0 {
+    let unreadable = count(&|r| r["startup"]["verdict"] == "unreadable");
+    if refused + rotted + unreadable > 0 {
         let mut parts = Vec::new();
         if refused > 0 {
             parts.push(format!("startup would refuse {}", shards(refused)));
@@ -642,7 +670,15 @@ fn verdict(reports: &[Value]) -> (u8, Option<String>) {
                 shards(rotted)
             ));
         }
-        return (EXIT_DAMAGED, Some(parts.join("; ")));
+        if unreadable > 0 {
+            parts.push(format!("{} could not be checked", shards(unreadable)));
+        }
+        let code = if refused + rotted > 0 {
+            EXIT_DAMAGED
+        } else {
+            1
+        };
+        return (code, Some(parts.join("; ")));
     }
     if repaired > 0 {
         return (

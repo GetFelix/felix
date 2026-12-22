@@ -72,6 +72,17 @@ groups:
           summary: "Broker {{ $labels.instance }} has not polled principal revocations for {{ $value | humanizeDuration }}"
           description: "A revoked token is accepted for new sessions until it expires. Check the control plane."
           runbook_url: "https://docs.getfelix.dev/features/observability/#alert-rules"
+      - alert: FelixRaftShardOpenFailed
+        # The open is tried again at least once a minute unless it is slow,
+        # which outlasts a failure that clears by itself.
+        expr: felix_broker_raft_shards_open_failed > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Broker {{ $labels.instance }} cannot open {{ $value }} of its Raft shard copies"
+          description: "The copy is in no majority, and a shard with one copy is down. felixctl inspect shard shows the error; felixctl data inspect segments checks the files."
+          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard"
       - alert: FelixRaftShardStopped
         # The broker reopens the copy once the disk takes writes; this outlasts that.
         expr: felix_broker_raft_shards_stopped_on_storage_error > 0

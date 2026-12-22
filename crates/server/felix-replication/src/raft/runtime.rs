@@ -22,6 +22,7 @@ use openraft::raft::{VoteRequest, VoteResponse};
 use openraft::{Config, SnapshotPolicy, Vote};
 use tokio_util::sync::CancellationToken;
 
+use super::backup_hold::{self, BackupHold};
 use super::executor::GroupThreads;
 use super::group::driver::MembershipProgress;
 use super::group::placed::{self, Placement};
@@ -82,6 +83,15 @@ pub struct RuntimeConfig {
     /// log, so a member a little behind catches up from the log and only
     /// one further behind is sent the snapshot.
     pub cache_log_keep: u64,
+    /// How long after [`GroupRuntime::hold_for_backup`] a cache shard's
+    /// member puts its snapshots off, and so keeps its log.
+    pub backup_hold: Duration,
+    /// The bytes a member's log may gain under that hold before the member
+    /// snapshots all the same.
+    pub backup_hold_shard_bytes: u64,
+    /// The bytes all held logs on a broker may gain together. Past it the
+    /// one that gained most snapshots, then the next.
+    pub backup_hold_broker_bytes: u64,
     /// How long after a majority's last answer a leader still acknowledges
     /// a `Leader` write on its own log. A follower promises its leader
     /// `election_max` on its own clock, so the lease must end before that
@@ -161,6 +171,12 @@ impl Default for RuntimeConfig {
             election_max: Duration::from_secs(2),
             cache_snapshot_every: 16_384,
             cache_log_keep: 1_024,
+            backup_hold: Duration::from_secs(600),
+            // Anyone who reaches the metrics port can start a hold, so all of
+            // them together take at most a tenth of the 50 GiB volume the
+            // Helm chart gives a broker, and one busy cache a fifth of that.
+            backup_hold_shard_bytes: 1 << 30,
+            backup_hold_broker_bytes: 5 << 30,
             // A quarter under the follower's promise, which holds for
             // clocks up to 10% off.
             lease: Duration::from_millis(1500),
@@ -714,6 +730,8 @@ struct Inner {
     batch_entries: OnceLock<super::machine::CarryOffsets>,
     /// See [`GroupRuntime::propose_cache_batch_entries_when`].
     cache_batch_entries: OnceLock<super::machine::CarryOffsets>,
+    /// See [`GroupRuntime::hold_for_backup`].
+    backup_hold: Arc<BackupHold>,
     /// See [`RuntimeConfig::group_threads`].
     threads: Option<GroupThreads>,
     /// See [`start_cache_threads`].
@@ -838,6 +856,11 @@ impl GroupRuntime {
                 carry_offsets: OnceLock::new(),
                 batch_entries: OnceLock::new(),
                 cache_batch_entries: OnceLock::new(),
+                backup_hold: Arc::new(BackupHold::new(backup_hold::Limits {
+                    length: config.backup_hold,
+                    shard_bytes: config.backup_hold_shard_bytes,
+                    broker_bytes: config.backup_hold_broker_bytes,
+                })),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
                 cache_threads: start_cache_threads(config.cache_threads),
@@ -877,6 +900,32 @@ impl GroupRuntime {
     /// counts.
     pub fn stand_after(&self, registered: CancellationToken) {
         let _ = self.inner.stands_after.set(registered);
+    }
+
+    /// Put this broker's cache snapshots off for
+    /// [`RuntimeConfig::backup_hold`], then wait a few seconds at most for
+    /// any already being built. Call it before reading the ends a backup
+    /// point is made of: a snapshot past the point would leave the copy with
+    /// nothing to cut back to.
+    ///
+    /// A member whose log reaches a bound under the hold snapshots all the
+    /// same, which is logged and counted. A follower too far behind for its
+    /// leader's log is sent the leader's last snapshot.
+    pub async fn hold_for_backup(&self) {
+        if self.inner.backup_hold.extend() {
+            tokio::spawn(check_holds(Arc::downgrade(&self.inner)));
+        }
+        let groups = self.inner.registry.ticked();
+        let built = async {
+            for group in groups.iter() {
+                group.backup_hold().built().await;
+            }
+        };
+        if tokio::time::timeout(BUILD_WAIT, built).await.is_err() {
+            tracing::warn!(
+                "a cache snapshot was still being built when a backup point was read; check the copy with restore-point --check"
+            );
+        }
     }
 
     /// Stream snapshots of members opened from here on carry the offset
@@ -1194,6 +1243,7 @@ impl GroupRuntime {
             carry_offsets: inner.carry_offsets.get().cloned(),
             batch_entries: inner.batch_entries.get().cloned(),
             cache_batch_entries: inner.cache_batch_entries.get().cloned(),
+            backup_hold: Arc::clone(&inner.backup_hold),
             thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {
@@ -1989,4 +2039,46 @@ impl GroupRuntime {
 /// holds no vote and no entry. Either one alone means a group got there.
 pub(super) fn blank(answer: &VoteResponse<ShardTypes>) -> bool {
     answer.vote.leader_id.term == 0 && answer.last_log_id.is_none()
+}
+
+/// The longest a backup point waits for snapshots already being built, under
+/// the ten seconds `felixctl backup-point` waits for the answer.
+const BUILD_WAIT: Duration = Duration::from_secs(5);
+
+/// Check the backup hold of every cache member while one is on, and have
+/// those it no longer holds take the snapshot they put off. Ends once the
+/// hold is over and none owes one, or the runtime stops.
+async fn check_holds(inner: std::sync::Weak<Inner>) {
+    loop {
+        let Some(inner) = inner.upgrade() else { return };
+        let ticked = inner.registry.ticked();
+        let groups: Vec<_> = ticked
+            .iter()
+            .filter(|group| matches!(group.id.shard.kind, ShardKind::Cache))
+            .collect();
+        let members: Vec<_> = groups
+            .iter()
+            .map(|group| (&**group.backup_hold(), group.log_bytes()))
+            .collect();
+        let (found, again) = inner.backup_hold.check(&members);
+        for (group, found) in groups.into_iter().zip(found) {
+            if let Some((bound, grown)) = found.ended {
+                metrics::counter!(super::group::BACKUP_HOLDS_ENDED_TOTAL, "reason" => bound.name())
+                    .increment(1);
+                tracing::warn!(shard = ?group.id.shard, reason = bound.name(), grown_bytes = grown, "a cache shard's snapshots could be held back for a backup no longer; check a copy that was under way with restore-point --check");
+            }
+            if found.due {
+                group.snapshot_now().await;
+            }
+        }
+        if !again {
+            return;
+        }
+        let stop = inner.stop.clone();
+        drop(inner);
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(backup_hold::CHECK_EVERY) => {}
+        }
+    }
 }

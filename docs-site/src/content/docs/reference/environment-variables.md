@@ -2236,6 +2236,9 @@ thread. Linux only.
 
 **Default**: `0`
 
+**Status**: No effect on a broker. Every durable shard keeps a Raft log, which
+does not sync through this ring. A broker that sets it logs a warning at start.
+
 **Example**:
 ```bash
 export FELIX_STORAGE_IO_URING="1"
@@ -2256,6 +2259,10 @@ against its own budget.
 
 **Default**: `67108864` (64 MiB/s)
 
+**Status**: No effect on a broker. A cache shard keeps a Raft log and writes
+snapshots of its state in place of compacting it. A broker that sets it logs a
+warning at start.
+
 **Example**:
 ```bash
 export FELIX_STORAGE_COMPACTION_BYTES_PER_SEC="16777216"
@@ -2268,7 +2275,9 @@ unparseable value falls back to the default with a warning.
 
 ### `FELIX_DURABLE_VERIFY_ALL_ON_OPEN`
 
-**Description**: Checksum every record of every segment at startup.
+**Description**: Checksum every record of every segment before a shard opens.
+A shard with a damaged record does not open: `felixctl inspect shard` shows it
+as `failed` with the error, and `FelixRaftShardOpenFailed` fires.
 
 **Type**: Boolean
 
@@ -2283,6 +2292,15 @@ export FELIX_DURABLE_VERIFY_ALL_ON_OPEN="true"
 over all data on disk. The active segment is always fully scanned regardless, and
 every read verifies the records it returns, so bit rot in cold data is still
 caught, just when it is read rather than at boot.
+
+A broker opens its Raft shards one at a time, on the task that takes shard
+assignments. With this on, opening one large log holds up every other shard's
+opens and moves for as long as the log takes to read: about 17 minutes for
+500 GB at 500 MB/s. A shard that does not open is tried again after ten times
+what the failed open took, but after ten minutes at most, so a damaged log
+that takes 17 minutes to read holds the others up more than half the time
+until it is replaced. The wait is kept in memory: a restarted broker, or one the
+shard moves back to, tries at once.
 
 ## Next Steps
 
@@ -2451,8 +2469,8 @@ absent. They are listed in that script rather than here.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT` | `100` | Percentage of the segment size at which the next segment is prepared in the background. `100` turns background rollover off: it measured worse than rolling inline where fsync reaches the device. |
-| `FELIX_DURABLE_MAX_OVERSHOOT_PERCENT` | `100` | With background rollover on, how far past its size a segment may grow while its replacement is prepared. Past it, appends roll inline. It bounds the newest segment, which recovery scans in full. |
+| `FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT` | `100` | No effect: a shard's log always prepares its next segment ahead. A broker that sets it logs a warning at start. |
+| `FELIX_DURABLE_MAX_OVERSHOOT_PERCENT` | `100` | No effect: a shard's log sets how far a segment may outgrow its size from how fast it is written. A broker that sets it logs a warning at start. |
 | `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` | `1024` | Most sealed segments whose index the broker keeps in memory at once, across every durable log it holds (streams, caches, counters, groups). The first read from inside a segment loads its index, and the least recently used one is dropped to make room. The setting also bounds the memory: all loaded indexes together take at most 1 MiB for each slot, so 1 GiB at the default, reached at about 170 GiB of small records. Indexes held by active segments and by running reads are not counted. Logs that do not run on Raft keep the segment's file open too. A read that misses pays an index load, so raise it when many catch-up readers walk different shards, and lower it on a broker with a small memory limit. The broker holds it to a quarter of the open-file limit, and its open-file check counts the result; see [Open files](/deployment/production/#open-files). |
 | `FELIX_DURABLE_REPAIR_CHECKSUM_TAIL` | `false` | Truncate a complete last record whose checksum fails, instead of refusing to start. A torn write and bit rot on an acknowledged record look the same, so the default refuses. Records cut short by end of file are repaired either way. |
 

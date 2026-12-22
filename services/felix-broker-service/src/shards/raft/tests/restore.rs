@@ -46,6 +46,7 @@ async fn publish_under_a_point(
         member
             .shards
             .backup_members()
+            .await
             .into_iter()
             .find(|read| read.key == *key)
             .and_then(point_of)
@@ -366,6 +367,7 @@ async fn a_cache_group_restored_at_a_backup_point_re_forms_at_it() {
     let (point, end_term) = members[leader]
         .shards
         .backup_members()
+        .await
         .into_iter()
         .find(|read| read.key == sessions)
         .and_then(point_of)

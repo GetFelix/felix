@@ -21,16 +21,17 @@ fn segment_header(first_index: u64, base_offset: u64) -> [u8; FRAME_SEGMENT_HEAD
 const LABEL: &str = "t/ns/raft/0";
 
 /// Small segments, so a log of a dozen entries spans several.
-fn config() -> FrameLogConfig {
+pub(super) fn config() -> FrameLogConfig {
     FrameLogConfig {
         segment_bytes: FRAME_SEGMENT_HEADER_LEN + 150,
         index_spacing_bytes: 48,
         preallocate: false,
         repair_checksum_tail: false,
+        verify_all: false,
     }
 }
 
-const START: LogStart = LogStart {
+pub(super) const START: LogStart = LogStart {
     index: Index::new(1),
     offset: 1,
 };
@@ -117,7 +118,7 @@ fn new_dir() -> TempDir {
     tempdir().expect("dir")
 }
 
-fn filled(dir: &Path, to: u64) -> FrameLog {
+pub(super) fn filled(dir: &Path, to: u64) -> FrameLog {
     let mut log = open(dir, None).expect("open");
     append(&mut log, &history(1, to)).expect("append");
     log
@@ -585,6 +586,35 @@ fn a_sealed_segment_is_checked_after_its_last_index_entry_and_on_reads() {
     let err = log
         .read_range(Index::new(1), Index::new(2))
         .expect_err("the read checks it");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+}
+
+/// **`verify_all` checks every sealed frame at open** and refuses the rot an
+/// ordinary open leaves for the read that reaches it.
+#[test]
+fn verify_all_refuses_rot_in_a_sealed_segments_first_frame() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    let strict = || {
+        let config = FrameLogConfig {
+            verify_all: true,
+            ..config()
+        };
+        FrameLog::open(dir.path(), LABEL, config, START, None, &[])
+    };
+    let log = strict().expect("a sound log opens");
+    assert_eq!(entries(&log, 1, 21), history(1, 20));
+    drop(log);
+
+    let path = segment_path(dir.path(), Index::new(firsts[1]));
+    let mut bytes = std::fs::read(&path).expect("read");
+    bytes[FRAME_SEGMENT_HEADER_LEN as usize + 46] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+    drop(open(dir.path(), None).expect("opens without reading it"));
+    let err = strict().expect_err("every frame is checked");
     assert!(matches!(err, StorageError::Corruption(_)), "{err}");
 }
 

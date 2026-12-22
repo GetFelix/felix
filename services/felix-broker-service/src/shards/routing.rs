@@ -313,11 +313,11 @@ impl IngressRouter {
     }
 
     /// [`EngineShards::backup_members`] of the engine that runs shards here.
-    pub(crate) fn engine_backup_members(&self) -> Vec<BackupMember> {
-        self.engine_shards
-            .get()
-            .map(|engine| engine.backup_members())
-            .unwrap_or_default()
+    pub(crate) async fn engine_backup_members(&self) -> Vec<BackupMember> {
+        match self.engine_shards.get() {
+            Some(engine) => engine.backup_members().await,
+            None => Vec::new(),
+        }
     }
 
     /// Publish new routes.
@@ -747,8 +747,10 @@ pub trait EngineShards: Send + Sync {
 
     /// Every member this engine runs here, for a backup point: its term, and
     /// its committed end while it leads and serves that term.
-    fn backup_members(&self) -> Vec<BackupMember> {
-        Vec::new()
+    fn backup_members<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Vec<BackupMember>> + Send + 'a>> {
+        Box::pin(std::future::ready(Vec::new()))
     }
 
     /// Hands over the feed's wake, for an engine that learns something

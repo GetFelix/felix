@@ -1,9 +1,13 @@
 //! `GET /backup/offsets`: the committed offset of every log of every shard
 //! this broker leads, for `felixctl backup-point`.
 //!
-//! Read-only, like `/replication/halted` beside it, because this listener has
-//! no authentication. It says how far each shard is committed and nothing
-//! more; the records themselves are copied off the disk by the operator.
+//! This listener has no authentication, and this route does one thing besides
+//! answering: it holds back the snapshots of the cache shards here for a
+//! while, so a copy made next can be cut back to the point. The hold is
+//! bounded in time and in bytes (`raft/backup_hold.rs` in `felix-replication`),
+//! so a caller cannot fill the disk with it. The answer says how far each
+//! shard is committed and nothing more; the records themselves are copied off
+//! the disk by the operator.
 //! See `docs-site/src/content/docs/deployment/backup-and-restore.md`.
 
 use std::sync::Arc;
@@ -39,7 +43,7 @@ impl BackupOffsets {
         // the base's end. Every member is listed with its term, so the
         // collector can tell a deposed leader that has not heard yet from
         // the current one.
-        let mut members = ingress.engine_backup_members();
+        let mut members = ingress.engine_backup_members().await;
         members.sort_by(|a, b| a.key.cmp(&b.key));
         for member in &members {
             let key = &member.key;

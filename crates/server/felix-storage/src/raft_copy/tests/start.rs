@@ -1377,8 +1377,10 @@ async fn frame_log_of(dir: &Path, entries: &[crate::raft_log::tests::TestEntry])
             index_spacing_bytes: 48,
             preallocate: false,
             repair_checksum_tail: false,
+            verify_all: false,
         },
         fsync_mode: crate::log::FsyncMode::OnCommit,
+        max_records_per_read: 10_000,
         sealed_cache: crate::log::SealedFileCache::new(256),
     };
     let store = FrameStore::open(dir, "t/ns/raft/0", config).expect("open");

@@ -352,6 +352,17 @@ impl CopyRoot {
     }
 }
 
+/// Decode every file of the copy in `dir`, and of the copies rotations moved
+/// aside from it, that an open decodes and the log does not: a damaged one
+/// fails the open. Reads only.
+pub(crate) fn check_files(dir: &Path) -> io::Result<()> {
+    super::stop_file::stopped(dir)?;
+    super::alone::EpochRecord::load(&super::alone::LocalRecord, dir)?;
+    highest_reservation(dir)?;
+    carried_epoch(dir)?;
+    Ok(())
+}
+
 /// The highest reservation among the copy in `dir` (its own
 /// `raft-reserved` counts, not only the kept copies') and every copy
 /// rotations moved aside from it, or `None` when none took one. A re-form
