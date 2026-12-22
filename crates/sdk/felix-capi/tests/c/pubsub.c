@@ -1165,7 +1165,7 @@ struct reader {
   FelixSubscription *sub;
   const char *const *expected;
   int count, next;
-  uint64_t offsets[16];
+  uint64_t offsets[128];
   bool offsets_present;
 };
 
@@ -1255,6 +1255,10 @@ static int read_expected(FelixSubscription *sub, const char *const *expected,
                      .expected = expected,
                      .count = count,
                      .offsets_present = true};
+  if ((size_t)count > sizeof r.offsets / sizeof *r.offsets) {
+    CHECK(false, "reading %d events is more than a reader holds", count);
+    return false;
+  }
   waiter_init(&r.done);
   FelixStatus status = felix_subscription_next(sub, WAIT_MS, NULL, on_read, &r);
   if (status == FELIX_STATUS_OK) {
