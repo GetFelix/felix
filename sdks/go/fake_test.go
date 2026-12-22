@@ -613,6 +613,7 @@ func TestALostShardSaysWhatItMissed(t *testing.T) {
 		"trimmed":   {ErrDropped, RetryFatal, &MissedRange{}, "d"},
 		"mem-cut":   {ErrDropped, RetryFatal, nil, "bcd"},
 		"mem-drop":  {ErrDropped, RetryFatal, nil, "bcd"},
+		"mem-moved": {ErrDropped, RetryFatal, nil, "bcd"},
 	} {
 		stream := c.Stream("t", "n", name)
 		sub := subscribe(t, stream)
@@ -705,13 +706,61 @@ func TestSubscribeReadsEveryShard(t *testing.T) {
 	send("c", 0, 1, 2)
 	// Shard 2 delivered nothing, and its record was published while nobody was
 	// subscribed. StartLatest must not skip it.
-	sub = subscribe(t, wide, ResumeAfter(positions), StartLatest())
+	sub = subscribe(t, wide, ResumeFrom(positions), StartLatest())
 	defer sub.Close()
 	if got := collect(sub, 3); got[0] != "c" || got[1] != "c" || got[2] != "c" {
 		t.Fatal(got)
 	}
 	if after := sub.Positions(); after[0] != positions[0]+1 || after[1] != positions[1]+1 || after[2] != 1 {
 		t.Fatal(positions, after)
+	}
+}
+
+// A durable shard resumes at its offset on the new broker, so nothing was missed.
+func TestAMovedDurableShardIsNotAnError(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	stream := c.Stream("t", "n", "moved")
+	sub := subscribe(t, stream)
+	defer sub.Close()
+	publish(t, stream, "a", "b")
+	for _, want := range []string{"a", "b"} {
+		ev, err := sub.Next(t.Context())
+		if err != nil || string(ev.Payload) != want {
+			t.Fatalf("got %v, %v, want %s", ev, err, want)
+		}
+	}
+}
+
+// Positions and a position built by hand both name the next event, so resuming
+// neither repeats the handled one nor skips the one after it.
+func TestResumeFromDeliversExactlyTheNextEvent(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	stream := c.Stream("t", "n", fresh("resume"))
+	sub := subscribe(t, stream)
+	defer sub.Close()
+	publish(t, stream, "a", "b", "c")
+	handled, err := sub.Next(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset, _ := handled.Offset()
+	for name, positions := range map[string]Positions{
+		"Positions": sub.Positions(),
+		"by hand":   {handled.Shard: offset + 1},
+	} {
+		resumed := subscribe(t, stream, ResumeFrom(positions))
+		ev, err := resumed.Next(t.Context())
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if next, _ := ev.Offset(); string(ev.Payload) != "b" || next != offset+1 {
+			t.Errorf("%s: resumed with %s at %d after offset %d", name, ev.Payload, next, offset)
+		}
+		resumed.Close()
 	}
 }
 

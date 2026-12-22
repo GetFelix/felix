@@ -44,7 +44,8 @@ func (f watchFrom) applyKeyWatch(o *watchOptions) { from := uint64(f); o.from = 
 func WatchFrom(offset uint64) KeyWatchOption { return watchFrom(offset) }
 
 // WatchPositions is where to resume a watch: for each shard, the first offset
-// not delivered yet. It is not a [Positions], which holds the last delivered.
+// not delivered yet. It is a separate type from [Positions] because the offsets
+// of a cache are not those of a stream.
 type WatchPositions map[uint32]uint64
 
 func (p WatchPositions) applyWatch(o *watchOptions) { o.positions = p }

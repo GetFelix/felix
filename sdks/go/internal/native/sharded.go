@@ -64,6 +64,7 @@ func (s *ShardedSubscription) Positions() (map[uint32]uint64, *Failure) {
 const (
 	ShardRecord        = C.FELIX_SHARD_RECORD
 	ShardLost          = C.FELIX_SHARD_LOST
+	ShardMoved         = C.FELIX_SHARD_MOVED
 	ShardStreamDeleted = C.FELIX_SHARD_STREAM_DELETED
 )
 

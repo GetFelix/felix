@@ -17,6 +17,7 @@
      trimmed   the next two records were removed
      no-access the broker refuses the token
      lag       carries on after the last event
+     moved     another broker takes the shard over, as for mem-moved
    Names that start with "mem" are in memory: their events have no offsets, and
    "mem-cut" and "mem-drop" end for good after the first event.
    Every other stream stores what is published and delivers it. A publish with
@@ -485,7 +486,7 @@ struct FelixShardedSubscription {
     fake_object o;
     char stream[64];
     uint32_t turn, deleted;
-    int trouble; /* How far the "cut" stream is through its lost connection. */
+    int trouble; /* 0 before shard 0 is lost or moves, 1 while lost, 2 after. */
     uint64_t next[MAX_SHARDS];
     atomic_bool reading;
 };
@@ -580,8 +581,6 @@ static const char *lose_shard(FelixShardedSubscription *s) {
 }
 
 static bool next_of_all_step(fake_job *job) {
-    static const FelixShardItemKind trouble[] = {FELIX_SHARD_LOST, FELIX_SHARD_MOVED,
-                                                 FELIX_SHARD_RECOVERED};
     FelixShardedSubscription *s = (FelixShardedSubscription *)job->handle;
     FelixStatus status = FELIX_STATUS_OK;
     FelixShardItemKind kind = FELIX_SHARD_NONE;
@@ -592,10 +591,15 @@ static bool next_of_all_step(fake_job *job) {
         status = FELIX_STATUS_CANCELLED;
     } else if (is(s->stream, "ended") || (is(s->stream, "wide-deleted") && s->deleted == shards)) {
         status = FELIX_STATUS_CLOSED;
+    } else if (s->turn > 0 && s->trouble == 0 && (is(s->stream, "moved") || is(s->stream, "mem-moved"))) {
+        kind = FELIX_SHARD_MOVED;
+        s->trouble = 2;
     } else if (s->turn > 0 && s->trouble == 0 && (message = lose_shard(s))) {
-        kind = trouble[s->trouble++];
-    } else if (s->trouble > 0 && s->trouble < 3) {
-        kind = trouble[s->trouble++];
+        kind = FELIX_SHARD_LOST;
+        s->trouble = 1;
+    } else if (s->trouble == 1) {
+        kind = FELIX_SHARD_RECOVERED;
+        s->trouble = 2;
     } else {
         for (uint32_t i = 0; i < shards && !event; i++) {
             shard = (s->turn + i) % shards;

@@ -362,7 +362,7 @@ func TestFixtureSubscribeReadsEveryShard(t *testing.T) {
 	sub.Close()
 
 	send(8, 10)
-	resumed, err := stream.Subscribe(t.Context(), ResumeAfter(sub.Positions()), StartLatest())
+	resumed, err := stream.Subscribe(t.Context(), ResumeFrom(sub.Positions()), StartLatest())
 	if err != nil {
 		t.Fatal(err)
 	}

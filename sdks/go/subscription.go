@@ -12,7 +12,7 @@ import (
 )
 
 // SubscribeOption changes a [Stream.Subscribe]: [StartLatest],
-// [StartEarliest] or [ResumeAfter].
+// [StartEarliest] or [ResumeFrom].
 type SubscribeOption interface{ applySubscribe(*subscribeOptions) }
 
 // ShardSubscribeOption changes a [Stream.SubscribeShard]: [StartLatest],
@@ -21,7 +21,7 @@ type ShardSubscribeOption interface{ applyShardSubscribe(*native.Range) }
 
 type subscribeOptions struct {
 	start int32
-	after Positions
+	from  Positions
 }
 
 // Start is a place to start reading that means the same on every shard.
@@ -75,16 +75,19 @@ type Positions map[uint32]uint64
 
 type resumeOption Positions
 
-func (p resumeOption) applySubscribe(o *subscribeOptions) { o.after = Positions(p) }
+func (p resumeOption) applySubscribe(o *subscribeOptions) { o.from = Positions(p) }
 
-// ResumeAfter carries on from [Subscription.Positions] of an earlier
-// subscription. A shard that is not in positions starts where [StartLatest] or
-// [StartEarliest] says. With StartLatest it misses what was published since, and
-// with StartEarliest it can deliver events a second time.
+// ResumeFrom starts each shard at its offset in positions, which come from
+// [Subscription.Positions] of an earlier subscription. To build one by hand, use
+// the offset of the last handled event plus one.
+//
+// A shard that is not in positions starts where [StartLatest] or [StartEarliest]
+// says. With StartLatest it misses what was published since, and with
+// StartEarliest it can deliver events a second time.
 //
 // Subscribing fails with [ErrCursor] when a shard's offset has been removed
 // since. [Error.Cursor] says where that shard can start.
-func ResumeAfter(positions Positions) SubscribeOption { return resumeOption(positions) }
+func ResumeFrom(positions Positions) SubscribeOption { return resumeOption(positions) }
 
 // Event is one delivered record. It belongs to the caller.
 type Event struct {
@@ -146,7 +149,7 @@ const (
 //
 // An in-memory stream has nothing to resume from. It misses what is published to
 // a shard while that shard moves or reconnects, and what it is too slow to read.
-// Next reports each of these except a move.
+// Next reports each of these.
 //
 // All shards share one queue, so a slow reader slows every shard, not only the
 // busy one. Read quickly and hand slow work to other goroutines, or give each
@@ -175,9 +178,9 @@ func (s *Stream) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 	for _, opt := range opts {
 		opt.applySubscribe(&o)
 	}
-	shards := make([]uint32, 0, len(o.after))
-	offsets := make([]uint64, 0, len(o.after))
-	for shard, offset := range o.after {
+	shards := make([]uint32, 0, len(o.from))
+	offsets := make([]uint64, 0, len(o.from))
+	for shard, offset := range o.from {
 		shards, offsets = append(shards, shard), append(offsets, offset)
 	}
 	sub, failure := s.client.SubscribeAll(ctx, &s.name, shards, offsets, o.start)
@@ -207,9 +210,9 @@ func (s *Stream) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 // context loses nothing: the next call returns the event. Concurrent calls take
 // turns, and each event goes to one of them.
 //
-// When a shard is lost, one call returns an error that says which and why. The
-// client reopens that shard for as long as it takes while the others go on, so
-// calling Next again is right after any of them:
+// When a shard is lost, or one of an in-memory stream moves, one call returns an
+// error that says which and why. The client reopens that shard for as long as it
+// takes while the others go on, so calling Next again is right after any of them:
 //
 //   - Class [RetryNow]: the shard resumes where it stopped.
 //   - [ErrDropped]: records were missed. [Error.Missed] says which, when that is
@@ -247,13 +250,32 @@ func (s *Subscription) Next(ctx context.Context) (*Event, error) {
 				return event, nil
 			case native.ShardLost:
 				return nil, s.lost(item.Shard, item.Loss)
+			case native.ShardMoved:
+				if err := s.moved(item.Shard); err != nil {
+					return nil, err
+				}
 			case native.ShardStreamDeleted:
 				// The other shards can still hold events to read.
 				s.deleted = true
 			}
-			// A shard that moved or came back needs nothing from the caller.
+			// A shard that came back needs nothing from the caller.
 		}
 	})
+}
+
+// moved is the error for a shard that another broker took over, or nil when the
+// shard resumes at an offset there and so misses nothing.
+func (s *Subscription) moved(shard uint32) *Error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, resumes := s.positions[shard]; resumes {
+		return nil
+	}
+	return &Error{
+		Op:      fmt.Sprintf("%s, shard %d", s.op, shard),
+		Code:    ErrDropped,
+		Message: "the shard moved to another broker",
+	}
 }
 
 // lost is the error for a shard that is being reopened.
@@ -290,7 +312,7 @@ func (s *Subscription) Events(ctx context.Context) iter.Seq2[*Event, error] {
 // Shards is how many shards the subscription reads.
 func (s *Subscription) Shards() uint32 { return s.shards }
 
-// Positions says where to resume with [ResumeAfter]. It covers every event
+// Positions says where to resume with [ResumeFrom]. It covers every event
 // [Subscription.Next] has returned, handled or not, and still works after
 // Close. A shard that has delivered nothing is at the offset it began at, so
 // nothing is skipped or repeated on it. Records reported as missed count as
