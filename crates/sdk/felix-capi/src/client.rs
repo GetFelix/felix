@@ -15,8 +15,10 @@ use tokio_util::task::TaskTracker;
 use crate::boundary::{Failure, guard, guard_void, optional_str, required_str};
 use crate::cancel::{FelixCancelToken, user_token};
 use crate::completion::{Completion, Deliver, user_cancelled};
-use crate::groups::spawn_read;
-use crate::status::{FELIX_STATUS_CANCELLED, FELIX_STATUS_OK, FelixStatus};
+use crate::groups::{Done, FelixDoneCallback, spawn_read};
+use crate::status::{
+    FELIX_STATUS_CANCELLED, FELIX_STATUS_CONNECTION, FELIX_STATUS_OK, FelixStatus,
+};
 use crate::token::{FelixTokenFetch, FelixTokenRelease, TokenSource, provider};
 use crate::tuning::{FelixPublishSharding, FelixSubQueuePolicy, Tuning};
 
@@ -564,10 +566,11 @@ impl ConnectOptions {
 /// `addrs` is one `host:port`, or several separated by commas; any reachable
 /// one is enough and the rest are discovered. A name is resolved again whenever
 /// no broker the client knows answers; one that does not resolve now completes
-/// with `FELIX_STATUS_INVALID_ARGUMENT`. `tenant_id` and `token` are the
-/// credentials. `server_name` is the name the broker certificate must carry,
-/// `"localhost"` when null. `ca_file` is a PEM file of CA certificates to
-/// trust; when null the operating system's trust store is used.
+/// with `FELIX_STATUS_CONNECTION`, since a lookup can fail for a moment.
+/// `tenant_id` and `token` are the credentials. `server_name` is the name the
+/// broker certificate must carry, `"localhost"` when null. `ca_file` is a PEM
+/// file of CA certificates to trust; when null the operating system's trust
+/// store is used.
 ///
 /// `options` is null for the defaults, or a `FelixConnectOptions` with its
 /// `size` set. A broker that does not negotiate an option leaves it absent on
@@ -773,6 +776,10 @@ pub unsafe extern "C" fn felix_client_connect(
 /// once and a library thread finishes the teardown. Subscriptions made from
 /// it keep working until they are freed.
 ///
+/// Records published with `FELIX_ACK_NONE` complete once queued, and freeing
+/// the client drops any still in the queue. Call `felix_client_flush` first to
+/// keep them.
+///
 /// # Safety
 ///
 /// `client` is null or a pointer from a connect callback that has not been
@@ -786,6 +793,49 @@ pub unsafe extern "C" fn felix_client_free(client: *mut FelixClient) {
             drop(unsafe { Box::from_raw(client) });
         }
     });
+}
+
+/// Write out every publish already accepted by this client, then stop
+/// publishing through it.
+///
+/// `callback` runs with `FELIX_STATUS_OK` once each of them has been written
+/// and, if it asked for one, acknowledged. Call it before `felix_client_free`
+/// after `FELIX_ACK_NONE` publishes. `FELIX_ACK_NONE` still gets no answer
+/// from the broker, so this says the records were sent, not that they were
+/// accepted.
+///
+/// **Publishing through `client` ends here.** Later publishes fail, those of
+/// an idempotent producer made from it included; everything else keeps
+/// working. A client made from it with `felix_client_with_identity` publishes
+/// on its own streams and needs a flush of its own. The wait is bounded by
+/// `finish_timeout_ms`, after which the call fails.
+///
+/// `cancel` is null or a token that stops the wait: the call then completes
+/// with `FELIX_STATUS_CANCELLED` and queued records may be lost.
+///
+/// # Safety
+///
+/// `client` is a live client, `cancel` is null or a live token, and
+/// `callback` is safe to call with `user_data` from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_client_flush(
+    client: *const FelixClient,
+    cancel: *const FelixCancelToken,
+    callback: FelixDoneCallback,
+    user_data: *mut c_void,
+) -> FelixStatus {
+    guard(|| {
+        // SAFETY: null or a live client, per the contract above.
+        let client =
+            unsafe { client.as_ref() }.ok_or_else(|| Failure::invalid("client is null"))?;
+        // SAFETY: null or a live token, per the contract above.
+        let user = unsafe { user_token(cancel) };
+        let done = Completion::<Done>::new(callback, user_data)?;
+        let cluster = Arc::clone(client.cluster());
+        let finish = async move { cluster.finish().await };
+        spawn_read(client, user, done, finish, |()| Done);
+        Ok(FELIX_STATUS_OK)
+    })
 }
 
 /// The addresses a client would try, ready to hand to C.
@@ -892,20 +942,24 @@ fn parse_addrs(addrs: &str) -> Result<Vec<Seed>, Failure> {
     Ok(seeds)
 }
 
-/// Resolve every name once, so one that does not resolve now is the
-/// caller's bad argument rather than a connection failure. Done on the
-/// runtime: a lookup can take seconds.
+/// Resolve every name once, so one that does not resolve now is named in the
+/// error. It is a connection failure, worth retrying: a short DNS outage looks
+/// the same as a wrong name. Done on the runtime: a lookup can take seconds.
 async fn resolve_names(seeds: &[Seed]) -> Result<(), Failure> {
     for seed in seeds {
         if let Seed::Name(name) = seed {
             tokio::net::lookup_host(name.as_str())
                 .await
-                .map_err(|err| Failure::invalid(format!("could not resolve {name:?}: {err}")))?
+                .map_err(|err| unresolved(format!("could not resolve {name:?}: {err}")))?
                 .next()
-                .ok_or_else(|| Failure::invalid(format!("{name:?} resolved to no addresses")))?;
+                .ok_or_else(|| unresolved(format!("{name:?} resolved to no addresses")))?;
         }
     }
     Ok(())
+}
+
+fn unresolved(message: String) -> Failure {
+    Failure::new(FELIX_STATUS_CONNECTION, message)
 }
 
 fn invalid(err: anyhow::Error) -> Failure {

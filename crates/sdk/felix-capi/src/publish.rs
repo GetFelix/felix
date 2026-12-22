@@ -170,9 +170,8 @@ impl Recorded {
         Self { count, pieces }
     }
 
-    /// `FELIX_STATUS_OK` when every record was accepted, else the status and
-    /// message of the first record that failed.
-    fn summary(&self) -> (FelixStatus, Option<String>) {
+    /// The failure of the first record that was not accepted, if any.
+    fn first_failure(&self) -> Option<Failure> {
         let first_failed = self
             .pieces
             .iter()
@@ -182,21 +181,23 @@ impl Recorded {
             })
             .min_by_key(|(first, _)| *first);
         if let Some((_, failure)) = first_failed {
-            return (failure.status, Some(failure.message.clone()));
+            return Some(failure.clone());
         }
         let covered: usize = self.pieces.iter().map(|piece| piece.records.len()).sum();
         if covered < self.count {
-            return (
+            return Some(Failure::new(
                 FELIX_STATUS_ERROR,
-                Some(NO_OUTCOME.to_string_lossy().into_owned()),
-            );
+                NO_OUTCOME.to_string_lossy(),
+            ));
         }
-        (FELIX_STATUS_OK, None)
+        None
     }
 
     pub(crate) fn report(self, done: Completion<Self>) {
-        let (status, message) = self.summary();
-        done.with_status(status, message, self);
+        match self.first_failure() {
+            Some(failure) => done.with_failure(failure, self),
+            None => done.ok(self),
+        }
     }
 }
 
@@ -624,11 +625,10 @@ pub(crate) fn spawn_write<V, T, F>(
         }
         tokio::select! {
             biased;
-            () = cancelled(&handle, user.as_ref()) => done.fail(Failure {
-                status: FELIX_STATUS_OUTCOME_UNKNOWN,
-                message: "the write was cancelled after it may have been sent".to_string(),
-                cursor: None,
-            }),
+            () = cancelled(&handle, user.as_ref()) => done.fail(Failure::new(
+                FELIX_STATUS_OUTCOME_UNKNOWN,
+                "the write was cancelled after it may have been sent",
+            )),
             outcome = write => report(done, outcome),
         }
     });

@@ -706,11 +706,17 @@ sharing a key share a shard and stay in order; a null key sends it to shard 0.
 second write (a record the broker refused without applying is still sent once
 more, to the shard's current owner). `FELIX_DELIVERY_AT_LEAST_ONCE` reconnects and sends it again, so
 the record is certain to land and may land twice. The ack mode is
-`FELIX_ACK_NONE` (complete once the record is sent), `FELIX_ACK_PER_MESSAGE` or
+`FELIX_ACK_NONE` (complete once the record is queued), `FELIX_ACK_PER_MESSAGE` or
 `FELIX_ACK_PER_BATCH`. The callback's `has_offset` is false with
 `FELIX_ACK_NONE`, on a stream without a log, or when the broker acknowledged
 before writing. A non-null `key` with a zero length is the empty key, which is a
 key like any other.
+
+`felix_client_free` drops the records that `FELIX_ACK_NONE` publishes left in the
+queue. Call `felix_client_flush` first: it completes once everything queued has
+been written. Publishing through that client ends there, and later publishes
+fail. The broker still does not answer such a publish, so a flush tells you the
+records were sent, not that they were accepted.
 
 The batch calls take the payloads end to end in one buffer, with an array of
 lengths:
@@ -867,6 +873,21 @@ After a read reports `FELIX_STATUS_CLOSED`, `felix_subscription_close_reason`
 says whether the broker ended the stream (`FELIX_CLOSE_ENDED`) or it was deleted
 (`FELIX_CLOSE_STREAM_DELETED`). A live subscription reports `FELIX_CLOSE_OPEN`.
 
+A read can also fail, and then the close reason says what to do.
+`FELIX_CLOSE_OPEN` means the next read tries again. `FELIX_CLOSE_FAILED` means the
+subscription is over and may have missed records, so subscribe again. That happens
+where the library has no offset to resume from or is not asked to:
+
+| Subscription | What failed | Status | Subscribe again |
+| --- | --- | --- | --- |
+| in-memory stream | it fell behind and records were dropped | `FELIX_STATUS_DROPPED` | from the tail; the records are gone |
+| in-memory stream | the connection was lost | `FELIX_STATUS_CONNECTION` | from the tail; records may be missing |
+| range | it fell behind | `FELIX_STATUS_LAGGED` | after the last event, or from `felix_last_lag_error` if there was none |
+| range | anything else | the failure's own | after the last event |
+
+An in-memory subscription can also miss records when its shard moves. It follows
+the shard and carries on from the tail there, and nothing reports the gap.
+
 `felix_client_offset_for_time` finds the first offset on a shard at or after a
 time in microseconds, to subscribe from with `FELIX_START_OFFSET`. The callback's
 `has_offset` is false when no record is that recent yet; subscribe with
@@ -968,8 +989,8 @@ static FelixStatus export_range(const FelixClient *client, uint64_t start, uint6
 
 A range below the committed tail is read from disk and never joins fanout. A range past the tail follows
 live delivery and stops at `end`. Unlike `felix_client_subscribe`, a range is not followed to another
-broker and does not resubscribe after falling behind: a read then fails, or the subscription closes with
-`FELIX_CLOSE_ENDED`. Subscribe again from the offset after the last event. It needs a durable stream.
+broker and does not resubscribe after falling behind: a read then fails, with `FELIX_STATUS_LAGGED` if it
+fell behind, or the subscription closes with `FELIX_CLOSE_ENDED`. Subscribe again from the offset after the last event. It needs a durable stream.
 
 ### All shards
 
@@ -1872,8 +1893,8 @@ is not one is `FELIX_STATUS_INVALID_ARGUMENT`. `FelixSubscriptionFilter.size` is
 | `FELIX_STATUS_CANCELLED` | 3 | cancelled through its token or by freeing its handle; nothing left behind | |
 | `FELIX_STATUS_INVALID_ARGUMENT` | 10 | a null pointer, non-UTF-8 string or out-of-range value; nothing was sent | no |
 | `FELIX_STATUS_PANIC` | 11 | the library panicked; a bug worth reporting | |
-| `FELIX_STATUS_ERROR` | 20 | a failure with no more specific class | see message |
-| `FELIX_STATUS_CONNECTION` | 21 | broker unreachable, connection lost mid-call, or broker shutting down | yes |
+| `FELIX_STATUS_ERROR` | 20 | a failure with no more specific class | see [`felix_last_broker_error`](#what-the-broker-said) |
+| `FELIX_STATUS_CONNECTION` | 21 | broker unreachable, its name did not resolve, connection lost mid-call, or broker shutting down | yes |
 | `FELIX_STATUS_AUTH` | 22 | token rejected or missing the permission | no |
 | `FELIX_STATUS_NOT_FOUND` | 23 | no such tenant, namespace, stream or cache | see message |
 | `FELIX_STATUS_CURSOR` | 24 | the start offset is not available: retention or a head trim discarded it, or it is past the tail; [`felix_last_cursor_error`](#when-a-start-offset-is-refused) says where to resume | no; resume from `available` |
@@ -1881,9 +1902,54 @@ is not one is `FELIX_STATUS_INVALID_ARGUMENT`. `FelixSubscriptionFilter.size` is
 | `FELIX_STATUS_OVERLOADED` | 26 | the broker is shedding load; nothing applied | yes, after a pause |
 | `FELIX_STATUS_OUTCOME_UNKNOWN` | 27 | the write may or may not have been applied | only if idempotent |
 | `FELIX_STATUS_UNSUPPORTED` | 28 | the broker did not advertise record headers; nothing sent | no |
+| `FELIX_STATUS_LAGGED` | 29 | a range fell behind and records were dropped; `felix_last_lag_error` gives the first of them | subscribe again |
+| `FELIX_STATUS_DROPPED` | 30 | a subscription to an in-memory stream fell behind and records were dropped | subscribe again; the records are gone |
+
+Libraries before 0.9.0 reported three of these differently. A lagged range and an
+in-memory drop were `FELIX_STATUS_ERROR`. A name that does not resolve at connect
+was `FELIX_STATUS_INVALID_ARGUMENT`. An at-least-once publish whose first attempt
+lost its acknowledgement, and whose later attempts then failed, reported the last
+failure; it is now `FELIX_STATUS_OUTCOME_UNKNOWN`.
 
 These are the same classes as the
 [other clients' errors](/clients/python/#errors-you-can-act-on).
+
+### What the broker said
+
+The status sums up a refusal. `felix_last_broker_error` gives the broker's own
+account, which tells apart the codes that share `FELIX_STATUS_ERROR` and carries
+the wait it asks for. It fills a `FelixBrokerError`:
+
+- `code` is the [error code](/reference/error-codes/), such as
+  `invalid_request`.
+- `retry` is what you may do: `FELIX_RETRY_NOW`, `FELIX_RETRY_AFTER`,
+  `FELIX_RETRY_REDIRECT`, `FELIX_RETRY_OUTCOME_UNKNOWN` or `FELIX_RETRY_FATAL`.
+- `has_retry_after` and `retry_after_ms` are the wait the broker suggests.
+- `reason` says more about the code, or is null.
+- `has_limit` and `limit_bytes` are the limit a request exceeded.
+
+Read it inside the callback that receives the status, and copy the strings you
+keep. It returns false when no broker refused the call: the connection was lost,
+or the library itself refused an argument.
+
+```c
+void on_published(void *user_data, FelixStatus status, const char *message,
+                  bool has_offset, uint64_t offset) {
+  (void)user_data;
+  (void)has_offset;
+  (void)offset;
+  if (status == FELIX_STATUS_OK) return;
+  FelixBrokerError why;
+  if (!felix_last_broker_error(&why)) {
+    fprintf(stderr, "publish: %s\n", message ? message : "failed");
+    return;
+  }
+  fprintf(stderr, "the broker refused it: %s\n", why.code);
+  if (why.retry == FELIX_RETRY_AFTER && why.has_retry_after) {
+    fprintf(stderr, "try again in %" PRIu64 " ms\n", why.retry_after_ms);
+  }
+}
+```
 
 ### When a start offset is refused
 
@@ -1947,7 +2013,8 @@ These rules hold for any managed binding, C# included.
   `FelixConnectOptions.ack_on_commit` and `.no_publish_shard_streams`,
   `FelixSubscriptionFilter.has_shard` and `.dropping`,
   `FelixGroupPosition.moved`, `FelixGroupRecord.has_timestamp`,
-  `FelixGroupInfo.has_committed`, `FelixWatchItem` (`has_shard`, `has_value`,
+  `FelixGroupInfo.has_committed`, `FelixBrokerError.has_retry_after` and
+  `.has_limit`, `FelixWatchItem` (`has_shard`, `has_value`,
   `has_resume_from`) and `FelixStateValue`.
 - An empty `fixed` array is a null pointer, which `felix_client_publish` reads as
   no key, so pass an empty key from a non-empty buffer.
