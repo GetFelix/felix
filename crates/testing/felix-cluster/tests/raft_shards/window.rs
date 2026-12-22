@@ -12,8 +12,9 @@ use felix_cluster::{Cluster, ClusterConfig, Fault};
 use felix_wire::AckMode;
 
 use super::{
-    STREAM, Sent, allow_follower_reads, assert_holds_acknowledged, leader_among, leader_within,
-    membership_changes, metric, opted_in, publish_tried, raft_cluster, stored_set, voters_become,
+    STREAM, Sent, allow_follower_reads, assert_holds_acknowledged,
+    assert_leader_holds_acknowledged, leader_among, leader_within, membership_changes, metric,
+    opted_in, publish_tried, raft_cluster, stored_set, voters_become,
 };
 
 /// Which survivor of the kills the leader sent the grown voter set to.
@@ -222,11 +223,16 @@ async fn kill_inside_the_voter_change(reached: Reached) {
         destination.clone(),
         old.clone(),
     ];
-    let leader = leader_among(&cluster, &everyone).await;
+    let first = leader_among(&cluster, &everyone).await;
+    // The move goes on once both are back, so `first` can lose its seat
+    // before the replay below opens on it.
+    let leader = assert_leader_holds_acknowledged(&cluster, &everyone, &sent).await;
     if reached == Reached::Survivor {
-        assert_ne!(leader, short, "the follower missing records leads");
+        // Still cut off, so neither of them can be `short`.
+        for leader in [&first, &leader] {
+            assert_ne!(*leader, short, "the follower missing records leads");
+        }
     }
-    assert_holds_acknowledged(&cluster, &leader, &sent).await;
     cluster.heal_all().await.expect("heal the cut");
 
     // The move may finish, or be given up while the destination was down;

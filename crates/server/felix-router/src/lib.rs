@@ -10,6 +10,6 @@ mod shard;
 
 pub use region::{BridgeSpecError, RegionRouter, parse_bridges};
 pub use shard::{
-    NodeRef, PendingChange, Placed, PlacedSet, PriorSet, Readmitted, Resolution, Route, Routes,
-    RoutingTable, ShardKey, ShardKind, ShardRouter, StreamPlacement, Unavailable,
+    NodeAt, NodeRef, PendingChange, Placed, PlacedSet, PriorSet, Readmitted, Resolution, Route,
+    Routes, RoutingTable, ShardKey, ShardKind, ShardRouter, StreamPlacement, Unavailable,
 };

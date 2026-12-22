@@ -256,6 +256,24 @@ pub struct RaftPublish(Option<felix_broker::ProposedPublish<CommitError>>);
 #[derive(Clone)]
 pub(crate) struct RaftShard(felix_replication::raft::RaftShard);
 
+impl RaftShard {
+    /// The incarnation of the stream or cache this group belongs to.
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.0.incarnation()
+    }
+
+    /// The term this broker serves the group in, as [`StreamEngine::raft_term`]
+    /// answers it, but never another group's.
+    pub(crate) fn open_term(&self) -> Option<u64> {
+        self.0.open_term()
+    }
+
+    /// The group itself, for cache operations.
+    pub(crate) fn group(&self) -> &felix_replication::raft::RaftShard {
+        &self.0
+    }
+}
+
 impl RaftPublish {
     /// Arm no deadline for the answer: the caller answers a publish still
     /// unsettled after `timeout` with [`Self::timed_out`] itself, as
@@ -370,6 +388,11 @@ impl StreamEngine {
         self.raft
             .get()
             .is_some_and(|raft| raft.memory().serves(shard))
+    }
+
+    /// The incarnation `shard`'s memory group here serves, if one does.
+    pub(crate) fn memory_incarnation(&self, shard: &ShardKey) -> Option<u64> {
+        self.raft.get()?.memory().incarnation(shard)
     }
 
     /// The runtime holding `shard`'s memory group, when one serves it here.
@@ -731,29 +754,55 @@ impl StreamEngine {
         attribution: felix_broker::Attribution,
         timeout: Duration,
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
-        {
-            let raft = self.raft_shard(shard)?.0;
-            // As for a plain publish: only the term the write was routed at.
-            if raft.open_term() != Some(term) {
-                return Some(Err(RaftRefusal::NotLeading { term }));
-            }
-            let proposed = raft.publish_idempotent(
-                broker,
-                handle,
-                term,
-                turn,
-                sequence,
-                payloads,
-                attribution,
-                reuse,
-                timeout,
-            );
-            Some(
-                proposed
-                    .map(RaftIdempotentPublish)
-                    .map_err(RaftRefusal::Broker),
-            )
+        let raft = self.raft_shard(shard)?;
+        Some(self.publish_idempotent_to_raft(
+            &raft,
+            broker,
+            handle,
+            term,
+            turn,
+            sequence,
+            reuse,
+            payloads,
+            attribution,
+            timeout,
+        ))
+    }
+
+    /// [`Self::publish_idempotent_on_raft`] to the group
+    /// [`Self::raft_shard`] found.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_idempotent_to_raft(
+        &self,
+        raft: &RaftShard,
+        broker: &felix_broker::Broker,
+        handle: &felix_broker::StreamHandle,
+        term: u64,
+        turn: felix_broker::ProducerTurn,
+        sequence: u64,
+        reuse: felix_broker::SequenceReuse,
+        payloads: Vec<bytes::Bytes>,
+        attribution: felix_broker::Attribution,
+        timeout: Duration,
+    ) -> Result<RaftIdempotentPublish, RaftRefusal> {
+        // As for a plain publish: only the term the write was routed at.
+        if raft.open_term() != Some(term) {
+            return Err(RaftRefusal::NotLeading { term });
         }
+        let proposed = raft.0.publish_idempotent(
+            broker,
+            handle,
+            term,
+            turn,
+            sequence,
+            payloads,
+            attribution,
+            reuse,
+            timeout,
+        );
+        proposed
+            .map(RaftIdempotentPublish)
+            .map_err(RaftRefusal::Broker)
     }
 }
 
@@ -777,28 +826,54 @@ impl StreamEngine {
         reuse: felix_broker::SequenceReuse,
         timeout: Duration,
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
-        {
-            let raft = self.raft_shard(shard)?.0;
-            if raft.open_term() != Some(term) {
-                return Some(Err(RaftRefusal::NotLeading { term }));
-            }
-            let proposed = raft.publish_records_idempotent(
-                broker,
-                handle,
-                term,
-                turn,
-                first_sequence,
-                payloads,
-                attribution,
-                reuse,
-                timeout,
-            );
-            Some(
-                proposed
-                    .map(RaftIdempotentPublish)
-                    .map_err(RaftRefusal::Broker),
-            )
+        let raft = self.raft_shard(shard)?;
+        Some(self.publish_records_idempotent_to_raft(
+            &raft,
+            broker,
+            handle,
+            term,
+            turn,
+            first_sequence,
+            payloads,
+            attribution,
+            reuse,
+            timeout,
+        ))
+    }
+
+    /// [`Self::publish_records_idempotent_on_raft`] to the group
+    /// [`Self::raft_shard`] found.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_records_idempotent_to_raft(
+        &self,
+        raft: &RaftShard,
+        broker: &felix_broker::Broker,
+        handle: &felix_broker::StreamHandle,
+        term: u64,
+        turn: felix_broker::ProducerTurn,
+        first_sequence: u64,
+        payloads: Vec<bytes::Bytes>,
+        attribution: felix_broker::Attribution,
+        reuse: felix_broker::SequenceReuse,
+        timeout: Duration,
+    ) -> Result<RaftIdempotentPublish, RaftRefusal> {
+        if raft.open_term() != Some(term) {
+            return Err(RaftRefusal::NotLeading { term });
         }
+        let proposed = raft.0.publish_records_idempotent(
+            broker,
+            handle,
+            term,
+            turn,
+            first_sequence,
+            payloads,
+            attribution,
+            reuse,
+            timeout,
+        );
+        proposed
+            .map(RaftIdempotentPublish)
+            .map_err(RaftRefusal::Broker)
     }
 }
 

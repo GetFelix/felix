@@ -312,6 +312,115 @@ async fn pipelined_qos1_on_a_raft_shard_survives_a_deposed_leader_in_order() {
     pipelined_across(Fault::Pause).await;
 }
 
+/// **A message published through any broker is stored once**, with fewer
+/// copies of the stream than brokers: only one of the three holds it, and the
+/// others forward. Over MQTT 3.1.1 and 5.0, at QoS 0 and QoS 1.
+#[serial]
+#[tokio::test]
+async fn a_publish_through_every_broker_on_a_raft_shard_only_one_holds_is_stored_once() {
+    if !super::raft::opted_in() {
+        return;
+    }
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: vec![StreamSpec::quorum(STREAM, 1, 1).mounted_at("plant/")],
+        tcp_listeners: vec![(
+            "FELIX_MQTT_LISTEN".to_string(),
+            "127.0.0.1:{port}".to_string(),
+        )],
+        broker_env: vec![
+            ("FELIX_MQTT_TLS".to_string(), "false".to_string()),
+            super::raft::engine(),
+        ],
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    cluster
+        .finalize_fleet_features(
+            &["record_headers", "raft_record_headers"],
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("finalize the headers features");
+    let nodes = cluster.node_ids();
+    let leader = super::raft::leader_among(&cluster, &nodes).await;
+    let (tenant, token) = (cluster.tenant_id.clone(), cluster.client_token());
+
+    let mut sent = Vec::new();
+    for (at, node) in nodes.iter().enumerate() {
+        let port = cluster
+            .node(node)
+            .and_then(|node| node.tcp_port("FELIX_MQTT_LISTEN"))
+            .expect("an MQTT port");
+        // Each connection sends one message at QoS 0, then one at QoS 1.
+        let first = at as u32 * 4;
+        let acked = publish_both_v5(&tenant, &token, port, first).await;
+        assert!(acked, "5.0 through {node}, led by {leader}");
+        let acked = publish_both_v4(&tenant, &token, port, first + 2).await;
+        assert!(acked, "3.1.1 through {node}, led by {leader}");
+        sent.extend(first..first + 4);
+    }
+
+    let stored = read_back(&cluster, &leader).await;
+    let expected: Vec<String> = sent.iter().map(|i| format!("m{i}")).collect();
+    assert_eq!(stored, expected);
+    cluster.shutdown().await;
+}
+
+/// Publish `m{i}` at QoS 0 and the next at QoS 1 on one MQTT 5.0 connection.
+/// Whether the second was acknowledged, which the first is written before.
+async fn publish_both_v5(tenant: &str, token: &str, port: u16, i: u32) -> bool {
+    let mut options = MqttOptions::new(format!("device-{i}-{port}"), "127.0.0.1", port);
+    options.set_credentials(tenant, token);
+    let (client, mut events) = AsyncClient::new(options, 10);
+    for (i, qos) in [(i, QoS::AtMostOnce), (i + 1, QoS::AtLeastOnce)] {
+        let topic = format!("plant/line/{i}");
+        let queued = client.publish(topic, qos, false, format!("m{i}")).await;
+        queued.expect("queued");
+    }
+    let acked = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match events.poll().await {
+                Ok(Event::Incoming(Packet::PubAck(ack))) => {
+                    return ack.reason == PubAckReason::Success;
+                }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await;
+    let _ = client.disconnect().await;
+    acked.unwrap_or(false)
+}
+
+/// [`publish_both_v5`] over MQTT 3.1.1, whose `PUBACK` is always success.
+async fn publish_both_v4(tenant: &str, token: &str, port: u16, i: u32) -> bool {
+    use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
+
+    let mut options = MqttOptions::new(format!("device-{i}-{port}"), "127.0.0.1", port);
+    options.set_credentials(tenant, token);
+    let (client, mut events) = AsyncClient::new(options, 10);
+    for (i, qos) in [(i, QoS::AtMostOnce), (i + 1, QoS::AtLeastOnce)] {
+        let topic = format!("plant/line/{i}");
+        let queued = client.publish(topic, qos, false, format!("m{i}")).await;
+        queued.expect("queued");
+    }
+    let acked = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match events.poll().await {
+                Ok(Event::Incoming(Packet::PubAck(_))) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await;
+    let _ = client.disconnect().await;
+    acked.unwrap_or(false)
+}
+
 enum Fault {
     Kill,
     Pause,

@@ -87,12 +87,24 @@ pub(crate) async fn apply(
         let runtime = engine.memory_runtime(shard)?;
         return Some(in_memory(runtime, shard, term, key, request));
     };
+    Some(apply_to(&raft, shard, term, key, request, timeout).await)
+}
+
+/// [`apply`] to the group the caller looked up, and to no other.
+pub(crate) async fn apply_to(
+    raft: &felix_replication::raft::RaftShard,
+    shard: &ShardKey,
+    term: u64,
+    key: &str,
+    request: &CacheRequest,
+    timeout: Duration,
+) -> Result<Answered, NotServed> {
     // Only the term the operation was routed at, as for a publish. A
     // member that leads a later term answers once routing has seen it.
-    if engine.raft_term(shard) != Some(term) {
-        return Some(Err(NotServed::Refused(RaftRefusal::NotLeading { term })));
+    if raft.open_term() != Some(term) {
+        return Err(NotServed::Refused(RaftRefusal::NotLeading { term }));
     }
-    Some(on_group(&raft, shard, key, request, timeout).await)
+    on_group(raft, shard, key, request, timeout).await
 }
 
 /// [`apply`] on `shard`'s memory group, which checks the generation itself.
