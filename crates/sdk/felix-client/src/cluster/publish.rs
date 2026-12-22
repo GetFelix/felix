@@ -8,7 +8,7 @@ use anyhow::Result;
 use felix_wire::{AckMode, RecordHeaders};
 
 use super::retry::Pace;
-use super::{Attempt, Client, Next, Retrying, ShardKey, next_step, wants_reconnect};
+use super::{Attempt, Client, Doubt, Next, Retrying, ShardKey, next_step, wants_reconnect};
 use crate::client::Connection;
 use crate::publish::{AckOutcome, Blocks, IdempotentProducer, Width, split_records};
 
@@ -212,7 +212,9 @@ impl Client {
     /// whose consumers tolerate that, which is what `AtLeastOnce` means.
     ///
     /// Returns the log offset of the attempt that was acknowledged, when there
-    /// is one; see [`Self::publish`].
+    /// is one; see [`Self::publish`]. When every attempt fails and any of them
+    /// may have been written, the error is one [`crate::outcome_unknown`]
+    /// accepts, whatever the last attempt failed with.
     pub async fn publish_at_least_once(
         &self,
         tenant_id: &str,
@@ -223,6 +225,7 @@ impl Client {
     ) -> Result<Option<u64>> {
         let started = std::time::Instant::now();
         let mut last: Option<anyhow::Error> = None;
+        let mut doubt: Option<Doubt> = None;
         let mut retrying = Retrying::default();
         let mut at_least = Duration::ZERO;
         let mut client = self.client().await;
@@ -250,12 +253,13 @@ impl Client {
             match publish_once(&client, tenant_id, namespace, stream, payload.clone(), ack).await {
                 Ok(acked) => return Ok(acked.offset),
                 Err(err) => {
+                    doubt = Doubt::of(&err).or(doubt);
                     let attempt = Attempt {
                         resend_ambiguous: true,
                         ..Attempt::default()
                     };
                     match retrying.next(&err, attempt) {
-                        Next::Fail => return Err(err.context("not retried")),
+                        Next::Fail => return Err(Doubt::settle(doubt, err).context("not retried")),
                         // Never produced: this path does not use the owner cache.
                         Next::Reroute => at_least = Duration::ZERO,
                         Next::Backoff { at_least: asked } => at_least = asked,
@@ -265,14 +269,13 @@ impl Client {
             }
         }
 
-        Err(last
-            .unwrap_or_else(|| anyhow::anyhow!("publish failed"))
-            .context(format!(
-                "gave up after {:?} and at most {} attempts across {} endpoints",
-                started.elapsed(),
-                self.policy.attempts.max(1),
-                self.endpoints.read().await.len()
-            )))
+        let last = last.unwrap_or_else(|| anyhow::anyhow!("publish failed"));
+        Err(Doubt::settle(doubt, last).context(format!(
+            "gave up after {:?} and at most {} attempts across {} endpoints",
+            started.elapsed(),
+            self.policy.attempts.max(1),
+            self.endpoints.read().await.len()
+        )))
     }
 
     /// A producer whose publishes land once, however many times they are

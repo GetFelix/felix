@@ -43,7 +43,7 @@ use tokio::task::JoinHandle;
 use super::routing::{StreamKey as RoutingStreamKey, StreamKeyRef as RoutingStreamKeyRef};
 use super::{StreamWidths, Width};
 use crate::client::Connection;
-use crate::cluster::{Attempt, Client, Next, Retrying};
+use crate::cluster::{Attempt, Client, Doubt, Next, Retrying};
 use crate::{PublishRefusalReason, PublishRefused};
 
 /// Publishes that can wait for the driver before a caller waits to submit.
@@ -738,6 +738,7 @@ impl Driver {
                 // Whether an earlier attempt may have landed. A refusal that
                 // applied nothing says so only of its own attempt.
                 let mut ambiguous = false;
+                let mut doubt: Option<Doubt> = None;
                 let mut client = cluster.client().await;
                 for attempt in 0..policy.attempts.max(1) {
                     if attempt > 0
@@ -782,6 +783,7 @@ impl Driver {
                         return (acked, Err(refused_unapplied(err, !ambiguous)));
                     }
                     ambiguous |= !applied_nothing(&err);
+                    doubt = Doubt::of(&err).or(doubt);
                     // A leader remembered now was either used for this attempt
                     // or learned by following a refusal during it, so the error
                     // came from that leader.
@@ -805,16 +807,15 @@ impl Driver {
                     last = Some(err);
                 }
                 let sequence = first + acked.len() as u64;
+                let last = last.unwrap_or_else(|| anyhow::anyhow!("publish failed"));
                 (
                     acked,
-                    Err(last
-                        .unwrap_or_else(|| anyhow::anyhow!("publish failed"))
-                        .context(format!(
-                            "gave up after {:?} and at most {} attempts; sequence {sequence} \
+                    Err(Doubt::settle(doubt, last).context(format!(
+                        "gave up after {:?} and at most {} attempts; sequence {sequence} \
                              was not advanced; re-send the same batch under it",
-                            started.elapsed(),
-                            policy.attempts.max(1),
-                        ))),
+                        started.elapsed(),
+                        policy.attempts.max(1),
+                    ))),
                 )
             }
         }

@@ -1,4 +1,5 @@
 mod ack_durability;
+mod ambiguous_publish;
 mod auth_failure;
 mod batch;
 mod batch_copies;

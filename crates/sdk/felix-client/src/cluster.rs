@@ -78,7 +78,7 @@ pub use sharded::{
 
 pub(crate) use follow::resume_position;
 pub(crate) use retry::{
-    Attempt, Next, Retrying, expired, next_step, route_went_stale, wants_reconnect,
+    Attempt, Doubt, Next, Retrying, expired, next_step, route_went_stale, wants_reconnect,
 };
 
 use std::collections::HashMap;
