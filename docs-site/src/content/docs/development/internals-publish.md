@@ -228,6 +228,10 @@ do not mean more concurrent callers contending on shared stream state.
    so nothing overtakes it. `felix_broker_publish_claim_jobs` reports the
    group sizes.
 
+   An in-memory publish takes the ones queued behind it by the same rules.
+   They are one write to the shard's memory group and one fanout, and each
+   publish still gets its own answer.
+
    Failures follow what the members share. A refused or failed proposal, or
    a commit wait that times out, fails every publish in the batch, because
    none of them can have succeeded without the others. Every member gets the

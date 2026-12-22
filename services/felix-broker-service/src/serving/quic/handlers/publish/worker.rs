@@ -528,7 +528,7 @@ impl LaneWork {
     }
 
     /// Move the plain publishes queued on `lane` behind the one being
-    /// proposed into its proposal, as many as fit. They become one batch:
+    /// proposed, or written in memory, into its batch, as many as fit. They become one batch:
     /// consecutive offsets, one answer at the point the last record reaches,
     /// sliced per publish by [`settle_group`].
     ///
@@ -662,7 +662,7 @@ impl LaneWork {
 
     /// An ephemeral stream's publish has no flush to wait for, so it runs on
     /// the executor; only a quorum wait is handed off.
-    async fn publish_in_memory(&self, job: PublishJob, lane: LaneGuard) {
+    async fn publish_in_memory(&self, mut job: PublishJob, lane: LaneGuard) {
         let PublishTarget::Resolved {
             handle,
             shard,
@@ -672,6 +672,28 @@ impl LaneWork {
         else {
             unreachable!("only local publishes are written here")
         };
+        let mut payloads = std::mem::take(&mut job.payloads);
+        let mut members = vec![GroupMember {
+            response: job.response.take(),
+            acked_on_enqueue: job.acked_on_enqueue,
+            records: payloads.len(),
+        }];
+        // Held until the fanout is done, as each job's own would be.
+        let mut permits = Vec::new();
+        // What queued behind this publish while the lane was busy is written
+        // with it, so its publishers are answered together.
+        if shard.is_some() && job.headers.is_none() && !payloads.is_empty() {
+            self.take_queued_on_raft(
+                handle,
+                *generation,
+                &lane,
+                job.publisher.as_ref(),
+                &mut payloads,
+                &mut members,
+                &mut permits,
+            );
+            metrics::histogram!(PUBLISH_CLAIM_JOBS).record(members.len() as f64);
+        }
         // The authoritative lease check. Everything
         // between admission and here can take arbitrarily long -- a full
         // queue, a slow fsync, a suspended process -- so a lease that was
@@ -683,7 +705,7 @@ impl LaneWork {
                 .write_in_memory(
                     shard.as_ref(),
                     *generation,
-                    &job.payloads,
+                    &payloads,
                     job.headers.as_deref(),
                 )
                 .await
@@ -694,12 +716,7 @@ impl LaneWork {
             Ok(turn) => turn,
             Err(refused) => {
                 drop(lane);
-                settle(
-                    job.response,
-                    job.acked_on_enqueue,
-                    shard.as_ref(),
-                    Err(refused),
-                );
+                settle_group(members, shard.as_ref(), Err(refused));
                 return;
             }
         };
@@ -707,25 +724,18 @@ impl LaneWork {
         // level, and before the fanout, as a durable publish is. The lane and
         // the group's turn are held until the fanout is done: they keep an
         // in-memory stream's deliveries in publish order.
-        let response = job.response;
-        let acked_on_enqueue = job.acked_on_enqueue;
         let turn_ref = &turn;
         let answer = |published: felix_broker::Result<felix_broker::PublishOutcome>| {
             let result = published
                 .map(|outcome| first_offset(&outcome))
                 .map_err(Into::into);
-            settle(
-                response,
-                acked_on_enqueue,
-                shard.as_ref(),
-                turn_ref.answer(result),
-            );
+            settle_group(members, shard.as_ref(), turn_ref.answer(result));
         };
         match self
             .broker
             .claim_publish(
                 handle,
-                &job.payloads,
+                &payloads,
                 job.publisher.as_ref(),
                 job.headers.as_deref(),
             )
@@ -740,6 +750,7 @@ impl LaneWork {
         }
         drop(turn);
         drop(lane);
+        drop(permits);
     }
 
     async fn publish_idempotent(&self, job: PublishJob, lane: LaneGuard) {
@@ -839,7 +850,7 @@ const CLAIM_MAX_BYTES: usize = 1024 * 1024;
 /// Raft proposal takes. Past it the whole proposal would be refused.
 const CLAIM_MAX_RECORDS: usize = felix_replication::raft::MAX_BATCH_RECORDS;
 
-/// Publishes per Raft proposal. Close to 1 means the lanes are not backing up.
+/// Publishes per Raft proposal or in-memory write. Close to 1 means the lanes are not backing up.
 const PUBLISH_CLAIM_JOBS: &str = "felix_broker_publish_claim_jobs";
 
 /// One publish in a proposal that carries several.

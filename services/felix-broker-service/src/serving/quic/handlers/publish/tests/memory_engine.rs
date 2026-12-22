@@ -82,6 +82,55 @@ async fn a_publish_to_an_engine_served_in_memory_shard_lands_in_its_group() {
     assert_eq!(next_index(&served).await, before + 2, "the group missed it");
 }
 
+/// **Publishes queued on an in-memory shard's lane are written together**:
+/// every publisher is answered, and subscribers get one delivery with the
+/// records in the order they were queued.
+#[tokio::test]
+async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
+    let (served, ctx) = served().await;
+    let handle = served
+        .broker
+        .resolve_stream_handle("t1", "ns", "ticks", 0)
+        .await
+        .expect("handle");
+    let (mut receiver, _guard) = served
+        .broker
+        .subscribe("t1", "ns", "ticks", 0)
+        .await
+        .expect("subscribed")
+        .into_parts();
+    let sent: Vec<Bytes> = (0..8).map(|n| Bytes::from(format!("tick-{n}"))).collect();
+    let mut answers = Vec::new();
+    for payload in &sent {
+        let (response, answer) = oneshot::channel();
+        ctx.scheduler
+            .send(PublishJob {
+                headers: None,
+                target: PublishTarget::Resolved {
+                    handle: handle.clone(),
+                    shard: Some(ticks()),
+                    generation: 5,
+                },
+                payloads: vec![payload.clone()],
+                response: Some(response.into()),
+                acked_on_enqueue: false,
+                admission_permit: None,
+                publisher: None,
+            })
+            .await;
+        answers.push(answer);
+    }
+    for answer in answers {
+        let answer: anyhow::Result<Option<u64>> = answer.await.expect("answered");
+        assert!(answer.is_ok(), "refused: {answer:?}");
+    }
+    let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+        .await
+        .expect("delivered in time")
+        .expect("subscription open");
+    assert_eq!(envelope.payloads(), sent.as_slice());
+}
+
 /// **A memory group refuses every offset-bearing request**, with the
 /// refusal an in-memory stream always gave, and appends nothing for it.
 #[tokio::test]
