@@ -3823,6 +3823,12 @@ impl Group {
     pub(crate) fn raft(&self) -> &Raft<ShardTypes, Machine> {
         &self.raft
     }
+
+    /// The log calls that held this member's core for a while.
+    #[cfg(test)]
+    pub(crate) fn slow_calls(&self) -> Vec<felix_storage::raft_log::SlowCall> {
+        self.log.slow_calls()
+    }
 }
 
 /// One read-index round, asked of the core after every read that shares it

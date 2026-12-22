@@ -73,6 +73,9 @@ pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 /// of everything generic over [`LogTypes`].
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
 pub use reader::LogReader;
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use slow::SlowCall;
 pub use snapshot::{
     CarriedEnd, SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore,
     StagedSnapshot, StoredReader, StoredSnapshot,
@@ -607,6 +610,14 @@ where
     /// it; a later one is ignored.
     pub fn warn_slow_calls(&self, threshold: std::time::Duration) {
         self.shared.slow.set(threshold);
+    }
+
+    /// The calls openraft made that took 20 ms or more, once
+    /// [`Self::warn_slow_calls`] was called. Not an API.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn slow_calls(&self) -> Vec<SlowCall> {
+        self.shared.slow.kept()
     }
 
     /// A reader of this log. It sees entries appended after it was made.

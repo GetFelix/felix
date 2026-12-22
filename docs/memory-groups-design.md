@@ -191,7 +191,7 @@ tests for the move:
 
 Nothing openraft can use. `RaftLog` is a log of records read as an
 openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
-opens on yet (`raft_log.rs:144` `RaftLog`,
+opens on yet (`raft_log.rs:147` `RaftLog`,
 `raft_log/store.rs:73` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:27` `AppendOnlyLog`), and `RaftLog` holds the
