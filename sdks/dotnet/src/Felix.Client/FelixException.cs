@@ -20,6 +20,18 @@ public sealed class FelixException : Exception
     public CursorDetails? Cursor { get; private init; }
 
     /// <summary>
+    /// What the broker said when it refused the call. Null when no broker did: a lost connection, an
+    /// argument refused here, or a broker too old to send codes.
+    /// </summary>
+    public BrokerErrorDetails? Broker { get; private init; }
+
+    /// <summary>
+    /// For <see cref="FelixStatus.Lagged"/>: the first dropped offset. Subscribe again after the last event
+    /// received, or from here if none was. Null for any other status.
+    /// </summary>
+    public long? ResumeFrom { get; private init; }
+
+    /// <summary>
     /// Whether the same call can be tried again and nothing was applied: the
     /// broker was unreachable, the shard was moving, or the broker was shedding load.
     /// </summary>
@@ -46,14 +58,48 @@ public sealed class FelixException : Exception
         // Read here, where the status is seen: the details are the calling thread's, valid in the
         // native callback or right after the call that returned the status.
         var cursor = code == FelixStatus.Cursor ? Native.NativeMethods.LastCursor() : null;
-        return string.IsNullOrEmpty(message)
-            ? new FelixException(code, $"felix call failed ({code})") { Cursor = cursor }
-            : new FelixException(code, message) { FromNative = true, Cursor = cursor };
+        var fromNative = !string.IsNullOrEmpty(message);
+        return new FelixException(code, fromNative ? message! : $"felix call failed ({code})")
+        {
+            FromNative = fromNative,
+            Cursor = cursor,
+            Broker = Native.NativeMethods.LastBroker(),
+            ResumeFrom = code == FelixStatus.Lagged ? Native.NativeMethods.LastLag() : null,
+        };
     }
 
     /// <summary>Whether the message came from the native call rather than being made up here.</summary>
     internal bool FromNative { get; private init; }
 }
+
+/// <summary>What the broker says a caller may do after a refusal.</summary>
+public enum RetryClass
+{
+    /// <summary>Nothing was applied; sending the request again is safe.</summary>
+    Retry = 1,
+    /// <summary>Nothing was applied; wait first, for <see cref="BrokerErrorDetails.RetryAfter"/> when given.</summary>
+    RetryAfter = 2,
+    /// <summary>Nothing was applied; another broker has to take the request. Safe to send again.</summary>
+    Redirect = 3,
+    /// <summary>It may have been applied. Send it again only if it is idempotent.</summary>
+    OutcomeUnknown = 4,
+    /// <summary>Sending it again will fail the same way.</summary>
+    Fatal = 5,
+}
+
+/// <summary>A broker's refusal as it sent it.</summary>
+/// <param name="Code">The error code, such as <c>invalid_request</c>. A newer broker can send one this library
+/// does not know; <paramref name="Retry"/> still says what to do.</param>
+/// <param name="Retry">What the caller may do.</param>
+/// <param name="RetryAfter">How long the broker suggests waiting, when it did.</param>
+/// <param name="Reason">More about the code, such as why a shard is unavailable, when the broker said.</param>
+/// <param name="LimitBytes">The limit the request exceeded, when the broker named one.</param>
+public sealed record BrokerErrorDetails(
+    string Code,
+    RetryClass Retry,
+    TimeSpan? RetryAfter,
+    string? Reason,
+    long? LimitBytes);
 
 /// <summary>Why a start offset was refused.</summary>
 public enum CursorReason

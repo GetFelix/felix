@@ -34,11 +34,21 @@ public class NativeLoadTests
     [NativeFact]
     public async Task ConnectToNothingFailsWithATypedError()
     {
-        // Port 1 is never a broker. A name that does not resolve is refused up front;
-        // an address nothing listens on is a connection failure.
+        // Port 1 is never a broker.
         var error = await Assert.ThrowsAsync<FelixException>(() => FelixClient.ConnectAsync(
             new FelixClientOptions { Addrs = ["127.0.0.1:1"], TenantId = "t", Token = "x" }));
-        Assert.True(error.Status is FelixStatus.Connection or FelixStatus.Error or FelixStatus.InvalidArgument, error.Status.ToString());
+        Assert.True(error.Status is FelixStatus.Connection or FelixStatus.Error, error.Status.ToString());
+        Assert.Null(error.Broker);
+    }
+
+    // A lookup can fail for a moment, so it must not read as a bad argument.
+    [NativeFact]
+    public async Task ANameThatDoesNotResolveIsRetryable()
+    {
+        var error = await Assert.ThrowsAsync<FelixException>(() => FelixClient.ConnectAsync(
+            new FelixClientOptions { Addrs = ["no-such-host.invalid:5000"], TenantId = "t", Token = "x" }));
+        Assert.Equal(FelixStatus.Connection, error.Status);
+        Assert.True(error.IsRetryable);
     }
 
     [Theory]

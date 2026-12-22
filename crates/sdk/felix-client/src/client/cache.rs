@@ -8,11 +8,13 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_wire::Message;
-use tokio::sync::oneshot;
 
 use super::Connection;
 use super::connect::open_cache_worker;
-use crate::cache::{CacheConditionResult, CacheRequest, CacheWorker, LeaseWrite, VersionedValue};
+use crate::answer::{self, Reply};
+use crate::cache::{
+    CacheConditionResult, CacheRequest, CacheWorker, LeaseWrite, VersionedValue, is_write,
+};
 use felix_wire::CacheCondition;
 
 impl Connection {
@@ -48,30 +50,12 @@ impl Connection {
             request_id: Some(request_id),
             ttl_ms,
         };
-        let (response_tx, response_rx) = oneshot::channel();
-        let (worker, conn_index) = self.cache_worker().await?;
-        worker
-            .tx
-            .send(CacheRequest::Put {
-                request_id,
-                message,
-                response: response_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("cache worker closed"))?;
-
-        // Track the connection since it counts as inflight.
-        let current = self.cache_conn_counts[conn_index].fetch_add(1, Ordering::Relaxed) + 1;
-        t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
-            .set(current as f64);
-        t_counter!(
-            "felix_client_cache_conn_ops_total",
-            "conn" => conn_index.to_string()
-        )
-        .increment(1);
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("cache put response dropped"))?
+        self.cache_exchange(message, |message, response| CacheRequest::Put {
+            request_id,
+            message,
+            response,
+        })
+        .await
     }
 
     /// The value stored under `key`, or `None` when there is none.
@@ -91,30 +75,12 @@ impl Connection {
             key: key.to_string(),
             request_id: Some(request_id),
         };
-        let (response_tx, response_rx) = oneshot::channel();
-        let (worker, conn_index) = self.cache_worker().await?;
-        worker
-            .tx
-            .send(CacheRequest::Get {
-                request_id,
-                message,
-                response: response_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("cache worker closed"))?;
-
-        // Now it's *actually* enqueued, so it counts as inflight.
-        let current = self.cache_conn_counts[conn_index].fetch_add(1, Ordering::Relaxed) + 1;
-        t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
-            .set(current as f64);
-        t_counter!(
-            "felix_client_cache_conn_ops_total",
-            "conn" => conn_index.to_string()
-        )
-        .increment(1);
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("cache get response dropped"))?
+        self.cache_exchange(message, |message, response| CacheRequest::Get {
+            request_id,
+            message,
+            response,
+        })
+        .await
     }
 
     /// Remove a key, reporting the value it held.
@@ -136,29 +102,12 @@ impl Connection {
             key: key.to_string(),
             request_id: Some(request_id),
         };
-        let (response_tx, response_rx) = oneshot::channel();
-        let (worker, conn_index) = self.cache_worker().await?;
-        worker
-            .tx
-            .send(CacheRequest::Get {
-                request_id,
-                message,
-                response: response_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("cache worker closed"))?;
-
-        let current = self.cache_conn_counts[conn_index].fetch_add(1, Ordering::Relaxed) + 1;
-        t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
-            .set(current as f64);
-        t_counter!(
-            "felix_client_cache_conn_ops_total",
-            "conn" => conn_index.to_string()
-        )
-        .increment(1);
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("cache delete response dropped"))?
+        self.cache_exchange(message, |message, response| CacheRequest::Get {
+            request_id,
+            message,
+            response,
+        })
+        .await
     }
 
     /// The value stored under `key` with its version, or `None` when there is
@@ -179,16 +128,12 @@ impl Connection {
             key: key.to_string(),
             request_id: Some(request_id),
         };
-        let (response_tx, response_rx) = oneshot::channel();
-        self.enqueue_cache(CacheRequest::Versioned {
+        self.cache_exchange(message, |message, response| CacheRequest::Versioned {
             request_id,
             message,
-            response: response_tx,
+            response,
         })
-        .await?;
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("cache get response dropped"))?
+        .await
     }
 
     /// Store `value` under `key` only if the key's current entry meets
@@ -303,16 +248,29 @@ impl Connection {
     }
 
     async fn conditional(&self, message: Message, request_id: u64) -> Result<LeaseWrite> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.enqueue_cache(CacheRequest::Conditional {
+        self.cache_exchange(message, |message, response| CacheRequest::Conditional {
             request_id,
             message,
-            response: response_tx,
+            response,
         })
-        .await?;
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("cache response dropped"))?
+        .await
+    }
+
+    /// Hand `message` to a cache worker, as the request `build` makes of it,
+    /// and wait for the answer.
+    async fn cache_exchange<T>(
+        &self,
+        message: Message,
+        build: impl FnOnce(Message, Reply<T>) -> CacheRequest,
+    ) -> Result<T> {
+        const STOPPED: &str = "the cache stream was stopped before the broker answered";
+        let (response, answer) = if is_write(&message) {
+            answer::for_write(STOPPED)
+        } else {
+            answer::for_read(STOPPED)
+        };
+        self.enqueue_cache(build(message, response)).await?;
+        answer.await
     }
 
     /// Hand a request to a cache worker and count it as in flight.
@@ -397,28 +355,12 @@ impl Connection {
     }
 
     async fn counter_round_trip(&self, message: Message, request_id: u64) -> Result<Option<i64>> {
-        let (response_tx, response_rx) = oneshot::channel();
-        let (worker, conn_index) = self.cache_worker().await?;
-        worker
-            .tx
-            .send(CacheRequest::Counter {
-                request_id,
-                message,
-                response: response_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("cache worker closed"))?;
-        let current = self.cache_conn_counts[conn_index].fetch_add(1, Ordering::Relaxed) + 1;
-        t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
-            .set(current as f64);
-        t_counter!(
-            "felix_client_cache_conn_ops_total",
-            "conn" => conn_index.to_string()
-        )
-        .increment(1);
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("counter response dropped"))?
+        self.cache_exchange(message, |message, response| CacheRequest::Counter {
+            request_id,
+            message,
+            response,
+        })
+        .await
     }
 
     async fn cache_worker(&self) -> Result<(&CacheWorker, usize)> {

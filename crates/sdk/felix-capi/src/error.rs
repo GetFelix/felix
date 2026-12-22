@@ -7,7 +7,11 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_char};
 use std::ptr;
 
-use felix_client::{CursorErrorReason, SubscribeCursorError};
+use felix_client::{
+    BrokerError, CursorErrorReason, RetryClass, SubscribeCursorError, SubscriptionLagged,
+};
+
+use crate::status::{FELIX_STATUS_CURSOR, FELIX_STATUS_LAGGED, FelixStatus};
 
 /// The offset was discarded by retention or a head trim.
 pub const FELIX_CURSOR_TOO_OLD: u32 = 0;
@@ -36,6 +40,105 @@ pub struct FelixCursorError {
     pub trim_headers_len: usize,
 }
 
+/// What a caller may do after a broker's refusal.
+pub type FelixRetry = u32;
+
+/// Nothing was applied; sending the request again is safe.
+pub const FELIX_RETRY_NOW: FelixRetry = 1;
+/// Nothing was applied; wait before sending again, for `retry_after_ms` when
+/// the broker gave one.
+pub const FELIX_RETRY_AFTER: FelixRetry = 2;
+/// Nothing was applied; another broker has to take the request. The client
+/// follows these itself, so one seen here is one it could not follow. Safe to
+/// send again.
+pub const FELIX_RETRY_REDIRECT: FelixRetry = 3;
+/// It may have been applied. Send it again only if it is idempotent.
+pub const FELIX_RETRY_OUTCOME_UNKNOWN: FelixRetry = 4;
+/// Sending it again will fail the same way.
+pub const FELIX_RETRY_FATAL: FelixRetry = 5;
+
+/// The broker's own account of a refusal. See `felix_last_broker_error`.
+#[repr(C)]
+pub struct FelixBrokerError {
+    /// The broker's error code, such as `"invalid_request"` or
+    /// `"limit_exceeded"`. Never null. A newer broker can send one this
+    /// library does not know; `retry` still says what to do.
+    pub code: *const c_char,
+    /// What the caller may do, a `FELIX_RETRY_*` value.
+    pub retry: FelixRetry,
+    /// Whether the broker suggested a wait, so `retry_after_ms` is meaningful.
+    pub has_retry_after: bool,
+    /// How long the broker suggests waiting before sending again.
+    pub retry_after_ms: u64,
+    /// More about the code, such as why a shard is unavailable
+    /// (`"not_ready"`). Null when the broker gave none.
+    pub reason: *const c_char,
+    /// Whether the broker named a limit, so `limit_bytes` is meaningful.
+    pub has_limit: bool,
+    /// The limit the request exceeded, in bytes.
+    pub limit_bytes: u64,
+}
+
+/// A broker's refusal, held until the thread's next Felix call.
+#[derive(Debug, Clone)]
+pub(crate) struct BrokerDetail {
+    code: CString,
+    retry: FelixRetry,
+    retry_after_ms: Option<u64>,
+    reason: Option<CString>,
+    limit_bytes: Option<u64>,
+}
+
+impl From<&BrokerError> for BrokerDetail {
+    fn from(err: &BrokerError) -> Self {
+        let detail = err.detail.as_ref();
+        Self {
+            code: c_string(err.code.as_str()),
+            retry: match err.retry {
+                RetryClass::Retry => FELIX_RETRY_NOW,
+                RetryClass::RetryAfter => FELIX_RETRY_AFTER,
+                RetryClass::Redirect => FELIX_RETRY_REDIRECT,
+                RetryClass::OutcomeUnknown => FELIX_RETRY_OUTCOME_UNKNOWN,
+                RetryClass::Fatal => FELIX_RETRY_FATAL,
+            },
+            retry_after_ms: detail.and_then(|detail| detail.retry_after_ms),
+            reason: err.reason().map(c_string),
+            limit_bytes: err.limit_bytes(),
+        }
+    }
+}
+
+/// The facts behind a failure that a status and a message cannot carry.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Details {
+    pub(crate) cursor: Option<CursorDetail>,
+    /// Boxed to keep `Failure`, which every call returns, small.
+    pub(crate) broker: Option<Box<BrokerDetail>>,
+    /// The first dropped offset, for `FELIX_STATUS_LAGGED`.
+    pub(crate) resume_from: Option<u64>,
+}
+
+impl Details {
+    /// What `err` carries. The cursor and the resume offset go with their own
+    /// `status` only: a coded broker error wins over one elsewhere in the
+    /// chain, as it does for the status.
+    pub(crate) fn of(err: &anyhow::Error, status: FelixStatus) -> Self {
+        Self {
+            cursor: (status == FELIX_STATUS_CURSOR)
+                .then(|| find::<SubscribeCursorError>(err).map(CursorDetail::from))
+                .flatten(),
+            broker: find::<BrokerError>(err).map(|broker| Box::new(broker.into())),
+            resume_from: (status == FELIX_STATUS_LAGGED)
+                .then(|| find::<SubscriptionLagged>(err).map(|lag| lag.resume_from))
+                .flatten(),
+        }
+    }
+}
+
+fn find<E: std::error::Error + Send + Sync + 'static>(err: &anyhow::Error) -> Option<&E> {
+    err.chain().find_map(|cause| cause.downcast_ref::<E>())
+}
+
 /// A refused cursor, held until the thread's next Felix call.
 #[derive(Debug, Clone)]
 pub(crate) struct CursorDetail {
@@ -61,7 +164,13 @@ impl From<&SubscribeCursorError> for CursorDetail {
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
-    static LAST_CURSOR: RefCell<Option<CursorDetail>> = const { RefCell::new(None) };
+    static LAST_DETAILS: RefCell<Details> = const {
+        RefCell::new(Details {
+            cursor: None,
+            broker: None,
+            resume_from: None,
+        })
+    };
 }
 
 /// Fill `out` with why the last call on this thread failed with
@@ -82,10 +191,10 @@ pub unsafe extern "C" fn felix_last_cursor_error(out: *mut FelixCursorError) -> 
     if out.is_null() {
         return false;
     }
-    LAST_CURSOR
+    LAST_DETAILS
         .try_with(|slot| {
             let slot = slot.borrow();
-            let Some(cursor) = slot.as_ref() else {
+            let Some(cursor) = slot.cursor.as_ref() else {
                 return false;
             };
             let (has_trim_headers, trim_headers, trim_headers_len) = match &cursor.trim_headers {
@@ -108,6 +217,78 @@ pub unsafe extern "C" fn felix_last_cursor_error(out: *mut FelixCursorError) -> 
         .unwrap_or(false)
 }
 
+/// Fill `out` with what the broker said when it refused the last call on this
+/// thread, and return true. Returns false, leaving `out` untouched, when the
+/// last call succeeded or failed without a broker's code: a lost connection,
+/// an argument refused here, or a broker too old to send codes.
+///
+/// The status is a summary of this. A code without a status of its own
+/// (`invalid_request`, `limit_exceeded`, `stale_width`, `stale_claim`) arrives
+/// as `FELIX_STATUS_ERROR`, and only this says which it was and whether
+/// sending the request again can help. A failed batch reports the refusal of
+/// the record its status came from.
+///
+/// Call it where the status is seen, as for `felix_last_cursor_error`. The
+/// strings in `out` are valid until the next Felix call on the thread, or
+/// until the callback returns; copy them to keep them.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `FelixBrokerError`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_broker_error(out: *mut FelixBrokerError) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    LAST_DETAILS
+        .try_with(|slot| {
+            let slot = slot.borrow();
+            let Some(broker) = slot.broker.as_ref() else {
+                return false;
+            };
+            // SAFETY: non-null, and the caller promises it is writable.
+            unsafe {
+                out.write(FelixBrokerError {
+                    code: broker.code.as_ptr(),
+                    retry: broker.retry,
+                    has_retry_after: broker.retry_after_ms.is_some(),
+                    retry_after_ms: broker.retry_after_ms.unwrap_or(0),
+                    reason: broker.reason.as_ref().map_or(ptr::null(), |r| r.as_ptr()),
+                    has_limit: broker.limit_bytes.is_some(),
+                    limit_bytes: broker.limit_bytes.unwrap_or(0),
+                });
+            }
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// Write the first dropped offset to `out_resume_from` when the last call on
+/// this thread failed with `FELIX_STATUS_LAGGED`, and return true. Returns
+/// false, leaving it untouched, otherwise.
+///
+/// To carry on without a gap, subscribe again after the last event received,
+/// or from this offset if none was. Call it where the status is seen, as for
+/// `felix_last_cursor_error`.
+///
+/// # Safety
+///
+/// `out_resume_from` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_lag_error(out_resume_from: *mut u64) -> bool {
+    if out_resume_from.is_null() {
+        return false;
+    }
+    let resume_from = LAST_DETAILS
+        .try_with(|slot| slot.borrow().resume_from)
+        .unwrap_or(None);
+    if let Some(offset) = resume_from {
+        // SAFETY: non-null, and the caller promises it is writable.
+        unsafe { out_resume_from.write(offset) };
+    }
+    resume_from.is_some()
+}
+
 /// The message for the last call on this thread that did not return
 /// `FELIX_STATUS_OK`, or null if that call succeeded.
 ///
@@ -125,17 +306,23 @@ pub extern "C" fn felix_last_error_message() -> *const c_char {
 }
 
 pub(crate) fn set_last_error(message: String) {
-    // An interior NUL would truncate the C string; replace it rather than
-    // lose the message.
-    let message = CString::new(message.replace('\0', "\u{FFFD}")).unwrap_or_default();
+    let message = c_string(&message);
     let _ = LAST_ERROR.try_with(|slot| *slot.borrow_mut() = Some(message));
 }
 
 pub(crate) fn clear_last_error() {
     let _ = LAST_ERROR.try_with(|slot| *slot.borrow_mut() = None);
-    set_last_cursor(None);
+    set_last_details(Details::default());
 }
 
-pub(crate) fn set_last_cursor(cursor: Option<CursorDetail>) {
-    let _ = LAST_CURSOR.try_with(|slot| *slot.borrow_mut() = cursor);
+pub(crate) fn set_last_details(details: Details) {
+    let _ = LAST_DETAILS.try_with(|slot| *slot.borrow_mut() = details);
 }
+
+/// An interior NUL would truncate the C string, so it is replaced.
+pub(crate) fn c_string(text: &str) -> CString {
+    CString::new(text.replace('\0', "\u{FFFD}")).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests;

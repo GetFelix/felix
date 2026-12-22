@@ -146,11 +146,7 @@ impl<T> Drop for Lease<T> {
 }
 
 fn closed() -> Failure {
-    Failure {
-        status: FELIX_STATUS_CLOSED,
-        message: "the producer is closed".to_string(),
-        cursor: None,
-    }
+    Failure::new(FELIX_STATUS_CLOSED, "the producer is closed".to_string())
 }
 
 impl Deliver for Box<FelixProducer> {
@@ -535,14 +531,10 @@ pub unsafe extern "C" fn felix_producer_close(
                 let started = Instant::now();
                 let held = tokio::time::timeout(limit, slot.sole(taken))
                     .await
-                    .map_err(|_| Failure {
-                        status: FELIX_STATUS_TIMEOUT,
-                        message: format!(
+                    .map_err(|_| Failure::new(FELIX_STATUS_TIMEOUT, format!(
                             "the producer still had calls pending after {} ms, so it was stopped",
                             limit.as_millis()
-                        ),
-                        cursor: None,
-                    })?;
+                        )))?;
                 held.close_within(limit.saturating_sub(started.elapsed()))
                     .await
                     .map_err(Failure::from)
@@ -744,11 +736,10 @@ async fn run_call<V, T, H, A, AF>(
 }
 
 fn unknown() -> Failure {
-    Failure {
-        status: FELIX_STATUS_OUTCOME_UNKNOWN,
-        message: "the write was cancelled after it may have been sent".to_string(),
-        cursor: None,
-    }
+    Failure::new(
+        FELIX_STATUS_OUTCOME_UNKNOWN,
+        "the write was cancelled after it may have been sent".to_string(),
+    )
 }
 
 /// A batch's payloads. An empty batch has no sequence to take, so the call

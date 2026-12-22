@@ -840,7 +840,9 @@ export declare class Handed {
  * same payloads and key to settle it; a different batch is rejected without
  * being sent until then. A promise you stop waiting for (a timeout race) does
  * not cancel the batch, which is then in doubt too. A `PublishRefusedError`
- * ends the producer on that stream.
+ * ends the producer on that stream. If it follows an attempt that may have
+ * landed, the call rejects with `OutcomeUnknownError` and the next call rejects
+ * with the refusal.
  */
 export declare class Producer {
   /** The id the broker assigned this producer. */

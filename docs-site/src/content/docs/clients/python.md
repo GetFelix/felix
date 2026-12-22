@@ -619,6 +619,10 @@ with client.producer() as producer:
   lands once. A different batch raises without being sent until the first one
   settles. After `publish_batches` fails, the batches already acknowledged stay
   acknowledged; call again with the same batches to send only the rest.
+- **`OutcomeUnknownError` can hide a refusal.** The producer retries inside a
+  call. If one attempt may have landed and the next is refused, the call raises
+  `OutcomeUnknownError`, and the next call raises the `PublishRefusedError`.
+  The batch may still be in the log.
 - **A refusal ends the producer on that stream.** `PublishRefusedError` means the
   broker will not append and a re-send cannot mend it. `err.reason` is
   `sequence_gap` (`err.expected` is the sequence it wanted), `unknown_producer`,
@@ -1152,7 +1156,8 @@ current = client.counter_get("t1", "default", "limits", "user:42:reqs")   # int 
 
 `counter_add` takes a signed delta and returns the sum including it.
 `counter_get` returns `None` for a counter that was never written, which is not
-the same as zero. A retry after a lost acknowledgement counts twice. Counters
+the same as zero. An add whose answer is lost fails with `OutcomeUnknownError`:
+read the counter before adding again, or it may count twice. Counters
 need a durable broker that advertises `FEATURE_COUNTERS`.
 
 Cache and counter calls go to the key's shard owner when the client knows it,

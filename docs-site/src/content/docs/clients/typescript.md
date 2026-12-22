@@ -517,6 +517,9 @@ await producer.publishBatches("t1", "default", "orders", [
   until the first one settles. After `publishBatches` fails, the batches already
   acknowledged stay acknowledged; call again with the same batches to send only
   the rest.
+- The producer retries inside a call. If one attempt may have landed and the
+  next is refused, the call rejects with `OutcomeUnknownError`, and the next
+  call rejects with the `PublishRefusedError`. The batch may still be in the log.
 - A refusal ends the producer on that stream. `PublishRefusedError` means the
   broker will not append and a re-send cannot fix it. `err.reason` is
   `"sequence_gap"` (`err.expected` is the sequence it wanted),
@@ -1105,7 +1108,8 @@ const current = await client.counterGet("t1", "default", "limits", "user:42:reqs
 
 `counterAdd` takes a signed delta and returns the sum including it.
 `counterGet` returns `null` for a counter that was never written, which is not
-the same as zero. A retry after a lost acknowledgement counts twice. Counters
+the same as zero. An add whose answer is lost fails with `OutcomeUnknownError`:
+read the counter before adding again, or it may count twice. Counters
 need a durable broker that advertises `FEATURE_COUNTERS`.
 
 Cache and counter calls go to the key's shard owner when the client knows it,

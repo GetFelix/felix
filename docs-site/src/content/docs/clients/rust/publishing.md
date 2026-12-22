@@ -607,6 +607,11 @@ if let Err(err) = producer.publish("acme", "prod", "orders", payload).await {
 }
 ```
 
+The producer retries inside a call, so a refusal can follow an attempt whose
+answer was lost. `felix_client::outcome_unknown(&err)` is then true as well, and
+the batch may be in the log. Check it before publishing the batch again under a
+new producer, or it can land twice.
+
 On a durable stream the producer's sequences are stored in the log and
 replicated, so they survive a failover, a planned move and a restart. On an
 in-memory stream they are the leader's alone: a new leader answers

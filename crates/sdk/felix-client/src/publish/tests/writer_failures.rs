@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use bytes::BytesMut;
 use felix_transport::{QuicClient, QuicServer, TransportConfig};
 use felix_wire::{AckMode, Message};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use super::{acked_request_id, binary_request, binary_request_to, test_publish_permit};
 use crate::publish::writer::{PublishRequest, run_publisher_writer};
@@ -43,8 +43,8 @@ async fn run_publisher_writer_error_drains_queue() -> Result<()> {
     let (tx, rx) = mpsc::channel(4);
     let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
-    let (resp_tx1, resp_rx1) = oneshot::channel();
-    let (resp_tx2, resp_rx2) = oneshot::channel();
+    let (resp_tx1, resp_rx1) = crate::answer::for_write("the writer stopped");
+    let (resp_tx2, resp_rx2) = crate::answer::for_write("the writer stopped");
     tx.send(binary_request(
         AckMode::PerMessage,
         Some(1),
@@ -63,9 +63,9 @@ async fn run_publisher_writer_error_drains_queue() -> Result<()> {
     .context("send request2")?;
     drop(tx);
 
-    let err1 = resp_rx1.await.context("resp1 drop")?.expect_err("err1");
+    let err1 = resp_rx1.await.expect_err("err1");
     assert!(!err1.to_string().is_empty());
-    let err2 = resp_rx2.await.context("resp2 drop")?.expect_err("err2");
+    let err2 = resp_rx2.await.expect_err("err2");
     assert!(!err2.to_string().is_empty());
 
     let writer_err = writer_task.await.context("writer join")?;
@@ -114,8 +114,8 @@ async fn run_publisher_writer_ack_mismatch_drains_queue() -> Result<()> {
     let (tx, rx) = mpsc::channel(4);
     let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
-    let (resp_tx1, resp_rx1) = oneshot::channel();
-    let (resp_tx2, resp_rx2) = oneshot::channel();
+    let (resp_tx1, resp_rx1) = crate::answer::for_write("the writer stopped");
+    let (resp_tx2, resp_rx2) = crate::answer::for_write("the writer stopped");
     tx.send(binary_request(
         AckMode::PerMessage,
         Some(9),
@@ -134,9 +134,9 @@ async fn run_publisher_writer_ack_mismatch_drains_queue() -> Result<()> {
     .context("send request2")?;
     drop(tx);
 
-    let err1 = resp_rx1.await.context("resp1 drop")?.expect_err("err1");
+    let err1 = resp_rx1.await.expect_err("err1");
     assert!(err1.to_string().contains("publish failed"));
-    let err2 = resp_rx2.await.context("resp2 drop")?.expect_err("err2");
+    let err2 = resp_rx2.await.expect_err("err2");
     assert!(err2.to_string().contains("publish failed"));
 
     let writer_err = writer_task.await.context("writer join")?;
@@ -176,8 +176,8 @@ async fn run_publisher_writer_binary_bytes_write_error_drains_queue() -> Result<
     let payloads = vec![b"p1".to_vec()];
     let (bytes, _) =
         felix_wire::binary::encode_publish_batch_bytes_with_stats("t1", "ns", "s", &payloads)?;
-    let (resp_tx1, resp_rx1) = oneshot::channel();
-    let (resp_tx2, resp_rx2) = oneshot::channel();
+    let (resp_tx1, resp_rx1) = crate::answer::for_write("the writer stopped");
+    let (resp_tx2, resp_rx2) = crate::answer::for_write("the writer stopped");
     tx.send(PublishRequest::BinaryBytes {
         bytes,
         item_count: payloads.len(),
@@ -195,9 +195,9 @@ async fn run_publisher_writer_binary_bytes_write_error_drains_queue() -> Result<
         .context("send finish request")?;
     drop(tx);
 
-    let err1 = resp_rx1.await.context("resp1 drop")?.expect_err("err1");
+    let err1 = resp_rx1.await.expect_err("err1");
     assert!(!err1.to_string().is_empty());
-    let err2 = resp_rx2.await.context("resp2 drop")?.expect_err("err2");
+    let err2 = resp_rx2.await.expect_err("err2");
     assert!(!err2.to_string().is_empty());
 
     let writer_err = writer_task.await.context("writer join")?;
@@ -230,8 +230,8 @@ async fn run_publisher_writer_send_closed_drains_queue() -> Result<()> {
     let (tx, rx) = mpsc::channel(4);
     let writer_task = tokio::spawn(run_publisher_writer(client_send, client_recv, rx, 1024));
 
-    let (resp_tx1, resp_rx1) = oneshot::channel();
-    let (resp_tx2, resp_rx2) = oneshot::channel();
+    let (resp_tx1, resp_rx1) = crate::answer::for_write("the writer stopped");
+    let (resp_tx2, resp_rx2) = crate::answer::for_write("the writer stopped");
     tx.send(binary_request(
         AckMode::PerMessage,
         Some(7),
@@ -245,9 +245,9 @@ async fn run_publisher_writer_send_closed_drains_queue() -> Result<()> {
         .context("send finish request")?;
     drop(tx);
 
-    let err1 = resp_rx1.await.context("resp1 drop")?.expect_err("err1");
+    let err1 = resp_rx1.await.expect_err("err1");
     assert!(!err1.to_string().is_empty());
-    let err2 = resp_rx2.await.context("resp2 drop")?.expect_err("err2");
+    let err2 = resp_rx2.await.expect_err("err2");
     assert!(!err2.to_string().is_empty());
 
     let writer_err = writer_task.await.context("writer join")?;
@@ -285,8 +285,8 @@ async fn run_publisher_writer_publish_batch_error_drains_queue() -> Result<()> {
     let (tx, rx) = mpsc::channel(4);
     let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
-    let (resp_tx1, resp_rx1) = oneshot::channel();
-    let (resp_tx2, resp_rx2) = oneshot::channel();
+    let (resp_tx1, resp_rx1) = crate::answer::for_write("the writer stopped");
+    let (resp_tx2, resp_rx2) = crate::answer::for_write("the writer stopped");
     tx.send(binary_request(
         AckMode::PerMessage,
         Some(99),
@@ -305,9 +305,9 @@ async fn run_publisher_writer_publish_batch_error_drains_queue() -> Result<()> {
     .context("send request2")?;
     drop(tx);
 
-    let err1 = resp_rx1.await.context("resp1 drop")?.expect_err("err1");
+    let err1 = resp_rx1.await.expect_err("err1");
     assert!(!err1.to_string().is_empty());
-    let err2 = resp_rx2.await.context("resp2 drop")?.expect_err("err2");
+    let err2 = resp_rx2.await.expect_err("err2");
     assert!(!err2.to_string().is_empty());
 
     let writer_err = writer_task.await.context("writer join")?;
@@ -368,7 +368,7 @@ async fn a_refused_publish_leaves_the_stream_serving_later_ones() -> Result<()> 
         let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
         let publish = |stream: &str, request_id| {
-            let (response, answer) = oneshot::channel();
+            let (response, answer) = crate::answer::for_write("the writer stopped");
             let request = binary_request_to(
                 stream,
                 AckMode::PerMessage,
@@ -381,17 +381,13 @@ async fn a_refused_publish_leaves_the_stream_serving_later_ones() -> Result<()> 
 
         let (request, answer) = publish("absent", 1);
         tx.send(request).await.context("send refused publish")?;
-        let err = answer
-            .await
-            .context("refusal dropped")?
-            .expect_err("refused");
+        let err = answer.await.expect_err("refused");
         assert!(err.to_string().contains("absent"), "{err:#}");
 
         let (request, answer) = publish("present", 2);
         tx.send(request).await.context("send later publish")?;
         answer
             .await
-            .context("later answer dropped")?
             .expect("a publish to another stream was answered with the refusal");
 
         drop(tx);
@@ -427,7 +423,7 @@ async fn a_publish_written_then_dropped_reports_a_lost_ack() -> Result<()> {
     let (tx, rx) = mpsc::channel(4);
     let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
-    let (response, answer) = oneshot::channel();
+    let (response, answer) = crate::answer::for_write("the writer stopped");
     tx.send(binary_request(
         AckMode::PerMessage,
         Some(1),
@@ -436,7 +432,7 @@ async fn a_publish_written_then_dropped_reports_a_lost_ack() -> Result<()> {
     ))
     .await
     .context("send request")?;
-    let err = answer.await.context("response dropped")?.unwrap_err();
+    let err = answer.await.unwrap_err();
     assert!(err.is::<crate::AckLost>(), "{err:#}");
     drop(tx);
     let _ = writer_task.await;

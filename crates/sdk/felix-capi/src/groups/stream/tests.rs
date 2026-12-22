@@ -71,11 +71,7 @@ fn positions_arrive_indexed_by_shard() {
         ]));
     Completion::<Positions>::new(Some(positioned), data)
         .unwrap()
-        .fail(Failure {
-            status: FELIX_STATUS_AUTH,
-            message: "denied".to_string(),
-            cursor: None,
-        });
+        .fail(Failure::new(FELIX_STATUS_AUTH, "denied".to_string()));
     let calls = calls.into_inner().unwrap();
     assert_eq!(calls[0].0, FELIX_STATUS_OK);
     assert_eq!(calls[0].2, Some(vec![(4, true), (9, false)]));

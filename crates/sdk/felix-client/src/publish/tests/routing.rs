@@ -115,7 +115,7 @@ async fn separate_clients_spread_one_stream_across_the_pool() {
 /// queue and drops it.
 async fn kill_worker(publisher: &crate::publish::Publisher, index: usize) {
     let worker = &publisher.inner.workers[index];
-    let (response, answered) = tokio::sync::oneshot::channel();
+    let (response, answered) = crate::answer::for_write("the writer stopped");
     worker
         .tx
         .send(crate::publish::writer::PublishRequest::Finish { response })

@@ -58,11 +58,10 @@ fn success_calls_back_once_without_a_message() {
 #[test]
 fn a_failure_carries_its_own_message() {
     let calls = Mutex::new(Vec::new());
-    completion(&calls).fail(Failure {
-        status: FELIX_STATUS_NOT_FOUND,
-        message: "unknown stream".to_string(),
-        cursor: None,
-    });
+    completion(&calls).fail(Failure::new(
+        FELIX_STATUS_NOT_FOUND,
+        "unknown stream".to_string(),
+    ));
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].status, FELIX_STATUS_NOT_FOUND);

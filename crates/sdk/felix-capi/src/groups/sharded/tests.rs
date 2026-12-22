@@ -81,11 +81,7 @@ fn an_empty_poll_is_ok_and_a_failure_has_no_records() {
         .ok(ShardedPolled(Vec::new()));
     Completion::<ShardedPolled>::new(Some(polled), data)
         .unwrap()
-        .fail(Failure {
-            status: FELIX_STATUS_AUTH,
-            message: "denied".to_string(),
-            cursor: None,
-        });
+        .fail(Failure::new(FELIX_STATUS_AUTH, "denied".to_string()));
     let calls = calls.into_inner().unwrap();
     assert_eq!(calls[0].2, Some(Vec::new()));
     assert_eq!(calls[1].0, FELIX_STATUS_AUTH);
