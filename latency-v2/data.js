@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797800598318,
+  "lastUpdate": 1797901069668,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112464,6 +112464,72 @@ window.BENCHMARK_DATA = {
             "range": "156.40",
             "unit": "us",
             "extra": "trials: 5\nmedian: 522.00\nmean: 504.00\nstdev: 156.40\ncv: 31.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e1eb710755b5ef55bb79180a80edd7b99f4dd9a",
+          "message": "broker: restore three guarantees Raft shards lost since 0.7.3 (#4022)\n\nThree things v0.7.3 got right and Raft shards in 0.8 did not. Each was reproduced with a test that fails without its fix.\n\n- **#4001:** on a standalone broker, a cache write right after a delete and re-create could be acknowledged and then lost. Registering the new cache now closes the old one's durable members first. A write that arrives before the new group opens gets a retryable refusal.\n- **#4003:** deleting a stream closed an older cache of the same name. The close now matches the kind as well as the name.\n- **#4002:** idempotent batches left the ingress byte budgets before their commit was answered, so slow followers could let memory grow. They now hold their budget until the answer, like plain publishes and like v0.7.3.\n\n**Behaviour to know about:** a producer that pipelines more than 16 MiB on one connection while commits are slow now sees backpressure. The 0.8 previews let it through.\n\n\n\nSpec-Unaffected: catalog deletes, ingress admission and placement re-reads only; no modelled step changes.",
+          "timestamp": "2026-12-22T00:32:36Z",
+          "tree_id": "3d32deab5ff174b0f2fce57e66a1d047aa5127f0",
+          "url": "https://github.com/GetFelix/felix/commit/5e1eb710755b5ef55bb79180a80edd7b99f4dd9a"
+        },
+        "date": 1797901044590,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 144,
+            "range": "1.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 144.00\nmean: 143.40\nstdev: 1.34\ncv: 0.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 199,
+            "range": "6.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 199.00\nmean: 203.60\nstdev: 6.80\ncv: 3.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 257,
+            "range": "129.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 257.00\nmean: 338.20\nstdev: 129.94\ncv: 38.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 185,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 185.00\nmean: 185.20\nstdev: 0.84\ncv: 0.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 371,
+            "range": "7.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 371.00\nmean: 369.60\nstdev: 7.09\ncv: 1.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 556,
+            "range": "83.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 556.00\nmean: 565.60\nstdev: 83.39\ncv: 14.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
