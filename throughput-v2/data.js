@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797909500001,
+  "lastUpdate": 1797913680690,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88712,6 +88712,58 @@ window.BENCHMARK_DATA = {
             "range": "80448.79",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1319461.77\nmean: 1287068.56\nstdev: 80448.79\ncv: 6.25%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1da567c3eab00eb62f7ab6cce202071312d5704b",
+          "message": "perf: paired baseline arm for the RF=3 cloud campaign (#4051)\n\n* perf: paired baseline arm for the RF=3 cloud campaign\n\nBASELINE_REF=v0.6.2 measures that release beside BUILD_SHA on the same\nthree-broker VMs, in blocks ordered baseline, new, new, baseline. Each arm\nruns its own brokers, control plane and load generator on wiped data. The\ncampaign stops on a wrong build, a setting that was not applied or an arm\nthat did not form its cluster.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: own loadgen per single-broker arm, spend stop and verified teardown\n\ncampaign-final.sh runs each side of the BASELINE_REF arm with its own\nloadgen, broker and control plane, on wiped data. Durable cells recreate\ntheir stream: a single 0.8 broker cannot lead its shards after a wipe.\n\nBoth campaigns set an auto-shutdown time on every VM before starting one,\nstop at MAX_SPEND, and deallocate with verification on every way out. The\naz timeouts move to the provider, whose own az() used to replace them.\n\nSpec-Unaffected: perf scripts only.\n\n* perf: fail closed on cloud spend, and drop cells that a restart or failed send spoiled\n\n- session.sh writes the ledger entry before the deployment, the template carries the\n  auto-shutdown schedules, and any exit before they are confirmed deletes the group.\n- One ledger outside the checkout, one campaign at a time, idle disks counted.\n- A cell counts only if every broker and the control plane was the same process before\n  and after it and no send failed. The summary has no numbers for a group without one.\n- Cells and files are named v062 and v080. A PASS/FAIL smoke check comes before any\n  measured cell. PAGE_ONLY=1 runs two trials of every figure on the website.\n- cell() sent the generators a script cut off at an unescaped quote; fixed.\n\nSpec-Unaffected: perf scripts only.",
+          "timestamp": "2026-12-21T20:17:23-08:00",
+          "tree_id": "95b63f2ee5db992638cc9bb6e7d652565e0fa4d2",
+          "url": "https://github.com/GetFelix/felix/commit/1da567c3eab00eb62f7ab6cce202071312d5704b"
+        },
+        "date": 1797913679917,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 441270.52,
+            "range": "26484.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 441270.52\nmean: 437164.88\nstdev: 26484.45\ncv: 6.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 441270.52,
+            "range": "26484.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 441270.52\nmean: 437164.88\nstdev: 26484.45\ncv: 6.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 101651.47,
+            "range": "770.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 101651.47\nmean: 101403.79\nstdev: 770.17\ncv: 0.76%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1016514.75,
+            "range": "7701.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1016514.75\nmean: 1014037.91\nstdev: 7701.70\ncv: 0.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
