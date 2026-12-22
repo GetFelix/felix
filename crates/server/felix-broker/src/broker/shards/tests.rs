@@ -2158,3 +2158,39 @@ mod engine_log {
         assert_eq!(receiver.lag_ended(), Some(2), "resumes where it stood");
     }
 }
+
+/// **A shard still opening when its stream is created again is not installed
+/// for the new one.** Its state belongs to the deleted stream.
+#[tokio::test]
+async fn a_shard_opened_across_a_re_creation_is_not_installed() {
+    let broker = Broker::new(EphemeralCache::new().into());
+    broker.register_tenant("t1").await.expect("tenant");
+    broker
+        .register_namespace("t1", "ns")
+        .await
+        .expect("namespace");
+    let at = |incarnation| StreamMetadata {
+        shards: 2,
+        incarnation,
+        ..Default::default()
+    };
+    broker
+        .register_stream("t1", "ns", "ticks", at(5))
+        .await
+        .expect("stream");
+    let opening = broker.build_stream_state("t1", "ns", "ticks", 1, None, &at(5), false);
+    broker
+        .register_stream("t1", "ns", "ticks", at(6))
+        .await
+        .expect("created again");
+
+    let installed = broker
+        .install_stream_state("t1", "ns", "ticks", 1, opening, false)
+        .await;
+    assert!(installed.is_err());
+    let handle = broker
+        .resolve_stream_handle("t1", "ns", "ticks", 1)
+        .await
+        .expect("opened afresh");
+    assert_eq!(handle.incarnation(), 6);
+}
