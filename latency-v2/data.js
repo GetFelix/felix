@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797914506423,
+  "lastUpdate": 1797914954069,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112794,6 +112794,72 @@ window.BENCHMARK_DATA = {
             "range": "135.16",
             "unit": "us",
             "extra": "trials: 5\nmedian: 352.00\nmean: 386.40\nstdev: 135.16\ncv: 34.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b5cd9047d618d49c8dcfc638f02083bb6002a24e",
+          "message": "build(deps): bump the cargo-minor-and-patch group across 1 directory with 8 updates (#4044)\n\n* build(deps): bump the cargo-minor-and-patch group across 1 directory with 8 updates\n\nBumps the cargo-minor-and-patch group with 8 updates in the / directory:\n\n| Package | From | To |\n| --- | --- | --- |\n| [aws-lc-rs](https://github.com/aws/aws-lc-rs) | `1.19.0` | `1.20.0` |\n| [serde-saphyr](https://github.com/bourumir-wyngs/serde-saphyr) | `3.0.0` | `3.1.0` |\n| [tokio](https://github.com/tokio-rs/tokio) | `1.54.1` | `1.54.2` |\n| [tracing](https://github.com/tokio-rs/tracing) | `0.1.44` | `0.1.45` |\n| [tracing-subscriber](https://github.com/tokio-rs/tracing) | `0.3.23` | `0.3.24` |\n| [object_store](https://github.com/apache/arrow-rs-object-store) | `0.14.2` | `0.14.3` |\n| [socket2](https://github.com/rust-lang/socket2) | `0.6.5` | `0.6.7` |\n| [chrono](https://github.com/chronotope/chrono) | `0.4.45` | `0.4.46` |\n\n\n\nUpdates `aws-lc-rs` from 1.19.0 to 1.20.0\n- [Release notes](https://github.com/aws/aws-lc-rs/releases)\n- [Commits](https://github.com/aws/aws-lc-rs/compare/v1.19.0...v1.20.0)\n\nUpdates `serde-saphyr` from 3.0.0 to 3.1.0\n- [Release notes](https://github.com/bourumir-wyngs/serde-saphyr/releases)\n- [Changelog](https://github.com/bourumir-wyngs/serde-saphyr/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/bourumir-wyngs/serde-saphyr/compare/3.0.0...3.1.0)\n\nUpdates `tokio` from 1.54.1 to 1.54.2\n- [Release notes](https://github.com/tokio-rs/tokio/releases)\n- [Commits](https://github.com/tokio-rs/tokio/compare/tokio-1.54.1...tokio-1.54.2)\n\nUpdates `tracing` from 0.1.44 to 0.1.45\n- [Release notes](https://github.com/tokio-rs/tracing/releases)\n- [Commits](https://github.com/tokio-rs/tracing/compare/tracing-0.1.44...tracing-0.1.45)\n\nUpdates `tracing-subscriber` from 0.3.23 to 0.3.24\n- [Release notes](https://github.com/tokio-rs/tracing/releases)\n- [Commits](https://github.com/tokio-rs/tracing/compare/tracing-subscriber-0.3.23...tracing-subscriber-0.3.24)\n\nUpdates `object_store` from 0.14.2 to 0.14.3\n- [Release notes](https://github.com/apache/arrow-rs-object-store/releases)\n- [Changelog](https://github.com/apache/arrow-rs-object-store/blob/main/CHANGELOG-old.md)\n- [Commits](https://github.com/apache/arrow-rs-object-store/compare/v0.14.2...v0.14.3)\n\nUpdates `socket2` from 0.6.5 to 0.6.7\n- [Release notes](https://github.com/rust-lang/socket2/releases)\n- [Changelog](https://github.com/rust-lang/socket2/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/rust-lang/socket2/compare/v0.6.5...v0.6.7)\n\nUpdates `chrono` from 0.4.45 to 0.4.46\n- [Release notes](https://github.com/chronotope/chrono/releases)\n- [Changelog](https://github.com/chronotope/chrono/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/chronotope/chrono/commits)\n\n---\nupdated-dependencies:\n- dependency-name: aws-lc-rs\n  dependency-version: 1.20.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: cargo-minor-and-patch\n- dependency-name: serde-saphyr\n  dependency-version: 3.1.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: cargo-minor-and-patch\n- dependency-name: tokio\n  dependency-version: 1.54.2\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: tracing\n  dependency-version: 0.1.45\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: tracing-subscriber\n  dependency-version: 0.3.24\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: object_store\n  dependency-version: 0.14.3\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: socket2\n  dependency-version: 0.6.7\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: chrono\n  dependency-version: 0.4.46\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n\n* build(deps): re-lock the crates outside the workspace\n\nSpec-Unaffected: lockfiles only, no modelled behaviour changes.\n\n---------\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\nCo-authored-by: Gabriel Loewen <gabrielloewen@outlook.com>",
+          "timestamp": "2026-12-22T04:42:56Z",
+          "tree_id": "fadeb274799c60ee6ab1862d748bc4060a950384",
+          "url": "https://github.com/GetFelix/felix/commit/b5cd9047d618d49c8dcfc638f02083bb6002a24e"
+        },
+        "date": 1797914937543,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 63.80\nstdev: 0.45\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 89,
+            "range": "34.68",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 104.00\nstdev: 34.68\ncv: 33.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 115,
+            "range": "60.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 141.60\nstdev: 60.21\ncv: 42.52%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "5.18",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 84.60\nstdev: 5.18\ncv: 6.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 183,
+            "range": "631.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 507.40\nstdev: 631.24\ncv: 124.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 308,
+            "range": "1157.62",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 308.00\nmean: 1054.40\nstdev: 1157.62\ncv: 109.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
