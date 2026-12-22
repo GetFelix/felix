@@ -99,6 +99,18 @@ async fn a_missing_oldest_segment_is_refused() {
     assert!(err.to_string().contains("entries 12 to "), "{err}");
 }
 
+/// A shard nothing was written to is cut at 0, and nowhere else.
+#[tokio::test]
+async fn an_empty_copy_is_cut_at_its_start() {
+    let empty = || tempfile::tempdir().expect("dir");
+    let at = async |point| {
+        let dir = empty();
+        restore_copy(dir.path(), LABEL, point, None, broker_config(), None).await
+    };
+    at(0).await.expect("nothing to cut");
+    at(1).await.expect_err("nothing there");
+}
+
 /// **A copy marked poisoned is refused by both**, as an open refuses it.
 #[tokio::test]
 async fn a_poisoned_copy_is_refused() {

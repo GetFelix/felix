@@ -193,6 +193,10 @@ fn entries_ending_at(
     config: &LogConfig,
     report: &ShardReport,
 ) -> Result<std::result::Result<(Index, Vec<u64>), String>> {
+    // A shard nothing was written to: the cut opens an empty log.
+    if report.segments.is_empty() && point == 0 {
+        return Ok(Ok((Index::ZERO, Vec::new())));
+    }
     let around: Vec<(Index, Offset)> = report
         .segments
         .iter()
