@@ -288,6 +288,7 @@ pub(crate) mod frames {
                 keys: None,
             },
             fsync_mode: FsyncMode::None,
+            sealed_cache: felix_storage::log::SealedFileCache::new(256),
         };
         FrameStore::open(dir, "t/ns/raft/0", config).expect("open")
     }

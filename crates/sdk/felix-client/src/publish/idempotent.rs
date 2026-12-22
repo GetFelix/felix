@@ -43,8 +43,8 @@ use tokio::task::JoinHandle;
 use super::routing::{StreamKey as RoutingStreamKey, StreamKeyRef as RoutingStreamKeyRef};
 use super::{StreamWidths, Width};
 use crate::client::Connection;
-use crate::cluster::{Attempt, Client, Doubt, Next, Retrying};
-use crate::{PublishRefusalReason, PublishRefused};
+use crate::cluster::{Attempt, Client, Doubt, Doubts, Next, Retrying, Unsettled, last_attempt};
+use crate::{AckLost, PublishRefusalReason, PublishRefused};
 
 /// Publishes that can wait for the driver before a caller waits to submit.
 const QUEUED: usize = 32;
@@ -178,7 +178,9 @@ impl IdempotentProducer {
     /// acknowledge the second without appending it. Re-send until it succeeds,
     /// or replace the producer. A [`PublishRefused`] ends this producer on the
     /// stream: every later call fails with the same reason, because the
-    /// broker no longer knows where this producer is.
+    /// broker no longer knows where this producer is. When an earlier attempt
+    /// may have appended the batch, [`crate::outcome_unknown`] is true of the
+    /// refusal too.
     ///
     /// Returns the log offset of the batch's first record, from the ack that
     /// settled it; a re-send the leader already held reports where the batch
@@ -401,10 +403,10 @@ impl Handed {
     /// The offsets of the batches the call sent, in order.
     async fn answer(self) -> Result<Vec<Option<u64>>> {
         self.answered.await.map_err(|_| {
-            anyhow::anyhow!(
-                "this producer's task stopped before the batch was answered, so it may or may \
-                 not have been appended; call producer_init for a fresh producer"
-            )
+            anyhow::Error::new(AckLost {
+                reason: "this producer's task stopped before the batch was answered".to_string(),
+            })
+            .context("call producer_init for a fresh producer")
         })?
     }
 
@@ -525,7 +527,9 @@ impl Driver {
                 .publish_on_shard(&mut cursors, &key, routing_key, batches)
                 .await;
             let result = result.map_err(|err| {
-                if super::routing::width_went_stale(&err) && in_doubt_on(&cursors, &key) {
+                if super::routing::width_went_stale(last_attempt(&err))
+                    && in_doubt_on(&cursors, &key)
+                {
                     err.context(
                         "the stream's width changed while a batch on it was in doubt, so it \
                          was not re-sent: under the new width it could not be told apart from \
@@ -599,10 +603,13 @@ impl Driver {
         let mut batches = batches;
         // A re-send of batches in doubt stays in doubt whatever its answer:
         // the first send may have landed.
-        let resending = matches!(cursors.get(key), Some(Cursor::InDoubt { .. }));
-        let (first, doubted) = match cursors.get(key) {
-            None => (0, Vec::new()),
-            Some(Cursor::Next(sequence)) => (*sequence, Vec::new()),
+        let (resending, earlier) = match cursors.get(key) {
+            Some(Cursor::InDoubt { doubt, .. }) => (true, doubt.clone()),
+            _ => (false, None),
+        };
+        let (first, in_doubt, doubted) = match cursors.get(key) {
+            None => (0, 0, Vec::new()),
+            Some(Cursor::Next(sequence)) => (*sequence, 0, Vec::new()),
             Some(Cursor::InDoubt {
                 sequence,
                 routing_key: pending_key,
@@ -639,7 +646,7 @@ impl Driver {
                     );
                 }
                 let overlap = pending.len().min(batches.len());
-                (*sequence, pending[overlap..].to_vec())
+                (*sequence, overlap, pending[overlap..].to_vec())
             }
             Some(Cursor::Ended(refused)) => {
                 return Err(refused.clone()).context("this producer was ended on the stream");
@@ -665,11 +672,18 @@ impl Driver {
                         batches: doubted,
                         settled: Vec::new(),
                         abandoned: false,
+                        doubt: earlier,
                     },
                 );
                 Ok(acked)
             }
             Err(err) => {
+                // A re-send that is refused cleanly says nothing of the send
+                // before it, unless that one's batches are all answered.
+                let err = match &earlier {
+                    Some(doubt) if acked.len() < in_doubt => doubt.clone().settle(err),
+                    _ => err,
+                };
                 // Anything short of a terminal refusal may have landed: a
                 // timeout, a dropped connection, or a not-leader refusal that
                 // ended a run of retries whose earlier attempts went unanswered.
@@ -697,6 +711,7 @@ impl Driver {
                             batches: unsettled,
                             settled: batches,
                             abandoned: false,
+                            doubt: Doubt::of(&err),
                         }
                     }
                 };
@@ -729,7 +744,7 @@ impl Driver {
             Source::Cluster(cluster) => {
                 let started = std::time::Instant::now();
                 let policy = cluster.policy();
-                let mut last: Option<anyhow::Error> = None;
+                let mut last: Option<Unsettled> = None;
                 let mut retrying = Retrying::default();
                 let mut acked = Vec::new();
                 // What the last failure asked for: `None` goes again at once
@@ -738,7 +753,7 @@ impl Driver {
                 // Whether an earlier attempt may have landed. A refusal that
                 // applied nothing says so only of its own attempt.
                 let mut ambiguous = false;
-                let mut doubt: Option<Doubt> = None;
+                let mut doubts = Doubts::default();
                 let mut client = cluster.client().await;
                 for attempt in 0..policy.attempts.max(1) {
                     if attempt > 0
@@ -758,7 +773,7 @@ impl Driver {
                         // next refusal name the new one.
                         self.leaders.lock().await.remove(key);
                         if let Err(err) = cluster.reconnect(&client).await {
-                            last = Some(err.context("no broker answered"));
+                            last = Some(doubts.failed(err.context("no broker answered")));
                             continue;
                         }
                         client = cluster.client().await;
@@ -775,15 +790,17 @@ impl Driver {
                     acked.extend(settled);
                     let err = match result {
                         Ok(()) => return (acked, Ok(())),
-                        Err(err) => err,
+                        Err(err) => doubts.failed(err),
                     };
                     // Retrying under the width the batch is numbered by
                     // cannot help: the next call learns the stream's width.
                     if is_stale_width(&err) {
-                        return (acked, Err(refused_unapplied(err, !ambiguous)));
+                        return (
+                            acked,
+                            Err(refused_unapplied(doubts.settle(err), !ambiguous)),
+                        );
                     }
                     ambiguous |= !applied_nothing(&err);
-                    doubt = Doubt::of(&err).or(doubt);
                     // A leader remembered now was either used for this attempt
                     // or learned by following a refusal during it, so the error
                     // came from that leader.
@@ -797,7 +814,7 @@ impl Driver {
                     match retrying.next(&err, attempt) {
                         // A typed refusal or a fatal code is the broker's
                         // answer, and no other broker answers it differently.
-                        Next::Fail => return (acked, Err(err)),
+                        Next::Fail => return (acked, Err(doubts.settle(err))),
                         Next::Reroute => {
                             self.leaders.lock().await.remove(key);
                             wait = None;
@@ -807,10 +824,10 @@ impl Driver {
                     last = Some(err);
                 }
                 let sequence = first + acked.len() as u64;
-                let last = last.unwrap_or_else(|| anyhow::anyhow!("publish failed"));
+                let last = last.unwrap_or_else(|| doubts.failed(anyhow::anyhow!("publish failed")));
                 (
                     acked,
-                    Err(Doubt::settle(doubt, last).context(format!(
+                    Err(doubts.settle(last).context(format!(
                         "gave up after {:?} and at most {} attempts; sequence {sequence} \
                              was not advanced; re-send the same batch under it",
                         started.elapsed(),
@@ -1135,6 +1152,8 @@ enum Cursor {
         settled: Vec<Vec<Vec<u8>>>,
         /// Their caller stopped waiting before it heard they were in doubt.
         abandoned: bool,
+        /// Why the first of them may have landed, when an attempt said so.
+        doubt: Option<Doubt>,
     },
     Ended(PublishRefused),
 }

@@ -856,6 +856,16 @@ fn binary_ack(request_id: u64, answer: Message) -> Result<bytes::Bytes> {
         Message::PublishOk { offset, .. } => felix_wire::binary::encode_publish_ack_bytes_at(
             request_id, None, None, None, offset, None,
         )?,
+        // Only a JSON frame can say it, as from a real broker.
+        Message::PublishRefused {
+            reason, message, ..
+        } => Message::PublishRefused {
+            request_id,
+            reason,
+            message,
+        }
+        .encode()?
+        .encode(),
         _ => felix_wire::binary::encode_publish_ack_bytes(request_id, None)?,
     };
     Ok(bytes)

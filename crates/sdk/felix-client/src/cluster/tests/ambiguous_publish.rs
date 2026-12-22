@@ -7,31 +7,32 @@ use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
-use felix_wire::{AckMode, ErrorCode, Message};
+use felix_wire::{AckMode, ErrorCode, Message, PublishRefusalReason};
 
 use super::connections::{default_config, policy};
 use super::stub_broker::StubBroker;
 use crate::cluster::Client;
-use crate::outcome_unknown;
+use crate::{PublishRefused, outcome_unknown};
 
 /// A broker whose first publish answer is ambiguous and the rest are `then`.
 async fn doubtful(then: &ErrorCode) -> Result<(StubBroker, Arc<Client>)> {
     let then = then.clone();
     let answered = AtomicUsize::new(0);
-    connect(move |id| {
-        let code = match answered.fetch_add(1, Ordering::SeqCst) {
-            0 => ErrorCode::QuorumTimeout,
-            _ => then.clone(),
-        };
-        Message::PublishError {
-            request_id: id,
-            message: format!("refused with {code}"),
-            retry: Some(code.default_retry()),
-            code: Some(code),
-            detail: None,
-        }
+    connect(move |id| match answered.fetch_add(1, Ordering::SeqCst) {
+        0 => coded(id, ErrorCode::QuorumTimeout),
+        _ => coded(id, then.clone()),
     })
     .await
+}
+
+fn coded(id: u64, code: ErrorCode) -> Message {
+    Message::PublishError {
+        request_id: id,
+        message: format!("refused with {code}"),
+        retry: Some(code.default_retry()),
+        code: Some(code),
+        detail: None,
+    }
 }
 
 async fn connect(
@@ -129,17 +130,116 @@ async fn a_later_clean_refusal_does_not_hide_the_doubt() -> Result<()> {
     Ok(())
 }
 
-/// The producer keeps the batch in doubt either way; the error agrees.
+/// The producer keeps the batch in doubt either way; the error agrees. The
+/// refusals are the three ways its run ends: out of attempts, on a width no
+/// retry can fix, and on a fatal code.
 #[tokio::test]
 #[serial_test::serial]
 async fn an_idempotent_producer_reports_the_doubt_too() -> Result<()> {
-    let (broker, client) = doubtful(&ErrorCode::ShardUnavailable).await?;
+    for then in [
+        ErrorCode::ShardUnavailable,
+        ErrorCode::StaleWidth,
+        ErrorCode::Forbidden,
+    ] {
+        let (broker, client) = doubtful(&then).await?;
+        let producer = client.idempotent_producer().await?;
+        let err = producer
+            .publish("t1", "default", "orders", b"x".to_vec())
+            .await
+            .expect_err("refused");
+        assert!(broker.publishes() > 1, "{then}");
+        assert!(outcome_unknown(&err), "{then}: {err:#}");
+        assert!(format!("{err:#}").contains(&then.to_string()), "{err:#}");
+    }
+    Ok(())
+}
+
+fn refused(id: u64) -> Message {
+    Message::PublishRefused {
+        request_id: id,
+        reason: PublishRefusalReason::UnknownProducer,
+        message: "no such producer".into(),
+    }
+}
+
+/// The first attempt may have been written before the broker forgot the
+/// producer. The refusal still ends the producer and can still be downcast.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_typed_refusal_does_not_hide_the_doubt() -> Result<()> {
+    let answered = AtomicUsize::new(0);
+    let (broker, client) = connect(move |id| match answered.fetch_add(1, Ordering::SeqCst) {
+        0 => coded(id, ErrorCode::QuorumTimeout),
+        _ => refused(id),
+    })
+    .await?;
+    let producer = client.idempotent_producer().await?;
+    let publish = || producer.publish("t1", "default", "orders", b"x".to_vec());
+    let err = publish().await.expect_err("refused");
+    assert!(outcome_unknown(&err), "{err:#}");
+    let refusal = err.downcast_ref::<PublishRefused>().expect("the refusal");
+    assert_eq!(refusal.reason, PublishRefusalReason::UnknownProducer);
+
+    let sent = broker.publishes();
+    let err = publish().await.expect_err("the producer is over");
+    assert!(err.is::<PublishRefused>(), "{err:#}");
+    assert_eq!(broker.publishes(), sent, "nothing more is sent");
+
+    let (_broker, client) = connect(refused).await?;
     let producer = client.idempotent_producer().await?;
     let err = producer
         .publish("t1", "default", "orders", b"x".to_vec())
         .await
         .expect_err("refused");
-    assert!(broker.publishes() > 1);
+    assert!(!outcome_unknown(&err), "{err:#}");
+    Ok(())
+}
+
+/// A batch in doubt that the caller sends again is still in doubt when the
+/// second call is refused cleanly.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_clean_refusal_of_a_resend_keeps_the_doubt_of_the_call_before() -> Result<()> {
+    let forbidden = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let says = Arc::clone(&forbidden);
+    let (_broker, client) = connect(move |id| {
+        coded(
+            id,
+            match says.load(Ordering::SeqCst) {
+                false => ErrorCode::QuorumTimeout,
+                true => ErrorCode::Forbidden,
+            },
+        )
+    })
+    .await?;
+    let producer = client.idempotent_producer().await?;
+    let publish = || producer.publish("t1", "default", "orders", b"x".to_vec());
+    let err = publish().await.expect_err("in doubt");
+    assert!(outcome_unknown(&err), "{err:#}");
+    forbidden.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let err = publish().await.expect_err("refused");
+        assert!(outcome_unknown(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("forbidden"), "{err:#}");
+    }
+    Ok(())
+}
+
+/// Stopping the producer's task mid-publish leaves the batch in doubt.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_stopped_producer_leaves_its_batch_in_doubt() -> Result<()> {
+    let (broker, client) = connect(|id| coded(id, ErrorCode::Forbidden)).await?;
+    broker.hold_acks();
+    let producer = client.idempotent_producer().await?;
+    let handed = producer
+        .hand_off_batch("t1", "default", "orders", None, vec![b"x".to_vec()])
+        .await?;
+    producer
+        .close_within(Duration::from_millis(200))
+        .await
+        .expect_err("still waiting");
+    let err = handed.offset().await.expect_err("no answer");
     assert!(outcome_unknown(&err), "{err:#}");
     Ok(())
 }

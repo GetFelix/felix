@@ -13,6 +13,7 @@ mod producers;
 mod purge;
 mod reads;
 mod seal;
+mod sealed_index;
 mod writeback;
 
 use crate::log::Index;
