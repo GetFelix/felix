@@ -1419,11 +1419,9 @@ fn read_u64(buf: &[u8], at: usize) -> u64 {
 }
 
 /// A frame segment's file name ends in this; the stem is its first index.
-#[cfg(any(feature = "raft", feature = "sim"))]
 pub(crate) const FRAME_SEGMENT_SUFFIX: &str = ".frames";
 
 /// The first index a frame segment's file name names, if it is one.
-#[cfg(any(feature = "raft", feature = "sim"))]
 pub(crate) fn parse_frame_segment_file_name(name: &str) -> Option<Index> {
     name.strip_suffix(FRAME_SEGMENT_SUFFIX)?
         .parse()
