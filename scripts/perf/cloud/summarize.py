@@ -254,6 +254,9 @@ def cell_row(cdir):
     row["group"] = re.sub(r"-t\d+(?=-|$)", "", cdir.name)
     row["trial"] = int(trials[-1]) if trials else 1
     row["ref"] = meta.get("ref", "")
+    row["arm"] = meta.get("arm", "")
+    inv = cdir / "invalid.txt"
+    row["invalid"] = "; ".join(inv.read_text(errors="replace").split("\n")).strip("; ") if inv.exists() else ""
     flags = parse_args(meta.get("args", ""))
     gens = meta.get("generators", "").split()
     row["generators"] = len(gens)
@@ -325,6 +328,7 @@ def cell_row(cdir):
     row["port_imbalance"] = (max(ports.values()) / min(ports.values())) if len(ports) > 1 else None
 
     client_mb, client_msg, p50, p99, dp50, lcpu = [], [], None, None, None, []
+    failed_sends, retries = [], []
     gp50 = gp99 = None
     gen_times, gen_rates, pub_secs = [], [], []
     for g in gens:
@@ -337,6 +341,8 @@ def cell_row(cdir):
             gen_times.append((gs, ge))
         if not j:
             continue
+        failed_sends.append(j.get("failed_sends"))
+        retries.append(j.get("publish_retries"))
         # pubsub is sized by record count, not time: how long it actually
         # published, so a run that is mostly drain is not read as steady.
         if j.get("scenario") == "pubsub" and j.get("publish_throughput_msg_s"):
@@ -359,6 +365,7 @@ def cell_row(cdir):
             dl = j.get("delivery_latency_us")
             if dl:
                 dp50 = dl.get("p50")
+    row["failed_sends"], row["publish_retries"] = fsum(failed_sends), fsum(retries)
     row["client_mb_s"] = fsum(client_mb)
     row["client_msg_s"] = fsum(client_msg)
     row["lat_p50_us"], row["lat_p99_us"], row["delivery_p50_us"] = p50, p99, dp50
@@ -424,6 +431,11 @@ def records_rate(cdir, brokers, row):
     return recs, (recs * payload / 1e6 if payload else None)
 
 
+# What an unfinished or invalid cell may still say about itself.
+KEEP_UNDONE = {"cell", "done", "group", "trial", "ref", "arm", "invalid", "generators", "scenario", "stream", "payload_bytes",
+               "batch", "in_flight", "concurrency", "keys", "fanout", "loadgen_env", *BASE_KNOBS.values(), "other_overrides",
+               "build_sha", "failed_sends", "publish_retries"}
+
 SS_COLS = ("ss_window", "ss_all_gens_secs", "ss_secs", "ss_steps", "ss_append_mb_s", "ss_ingress_mb_s",
            "ss_publish_mb_s", "ss_datagrams_s", "ss_drops_s", "ss_cores")
 
@@ -448,6 +460,8 @@ def cell_console_line(cdir):
     r = cell_row(cdir)
     if not r:
         return ""
+    if r["invalid"]:
+        return f"not valid: {r['invalid']}"
     old = f"sampler append {fmt(r['broker_append_mb_s'])}, snapshots {fmt(r['snap_append_mb_s'])}, client sum {fmt(r['client_mb_s'])} MB/s"
     fair = f"; gens {r['gen_mb_s']} (max/min {fmt(r['gen_fairness'], 2)})" if r["gen_mb_s"] else ""
     if r["ss_na_pct"] and r["ss_na_pct"] > NA_FLAG_PCT:
@@ -500,6 +514,8 @@ def main():
     if not rows:
         print(f"no cells under {root}/cells")
         return
+    # A failed trial's rates look like results once they are in a table.
+    rows = [r if r["done"] else {k: v if k in KEEP_UNDONE else None for k, v in r.items()} for r in rows]
     cols = list(rows[0].keys())
     with open(root / "cells.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -553,7 +569,11 @@ def main():
     ]
     for g, rs in groups.items():
         ok = [r for r in rs if r["done"]]
-        use = ok or rs
+        if not ok:
+            why = "; ".join(sorted({r["invalid"] for r in rs if r["invalid"]})) or "did not finish"
+            lines.append(f"| {g} | 0/{len(rs)} | {rs[0]['ref']} {rs[0]['arm']} | no valid trial: {why.replace('|', '/')} |" + " - |" * 17)
+            continue
+        use = ok
         bm, _ = spread([r["broker_append_mb_s"] for r in use])
         legacy = all(r["legacy"] or r["ss_append_mb_s"] is None for r in use)
         client_only = legacy and all(str(r["ss_window"] or "").startswith("publish ") for r in use)
@@ -588,7 +608,7 @@ def main():
         if r0["loadgen_env"]:
             knobs += " client:" + r0["loadgen_env"]
         lines.append(
-            f"| {g}{na_note} | {len(ok)}/{len(rs)} | {r0['ref']} {r0['build_sha']} | {knobs} | "
+            f"| {g}{na_note} | {len(ok)}/{len(rs)} | {' '.join(filter(None, (r0['arm'], r0['ref'], r0['build_sha'])))} | {knobs} | "
             f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%)'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
             f"{fmt(bm)} / {fmt(cm)} | {fmt(p50, 0)} / {fmt(p99, 0)} | {fmt(sm, 2)} | {fmt(fi)} | "
             f"{fmt(cpu, 0)} | {fmt(lcpu, 0)} | {fmt(rb, 0)} | {r0['port_share']} |"
