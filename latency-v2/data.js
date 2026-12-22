@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797929818779,
+  "lastUpdate": 1797931302926,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -112992,6 +112992,72 @@ window.BENCHMARK_DATA = {
             "range": "640.92",
             "unit": "us",
             "extra": "trials: 5\nmedian: 333.00\nmean: 745.40\nstdev: 640.92\ncv: 85.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb25467c93d37e956cc9b95a54e8d81e919f61b6",
+          "message": "Backups of busy caches, and reports for shards that cannot open (#4057)\n\nFour fixes, the same as on release/0.8. All of them are about copies and shards that fail without anyone being told.\n\n**A live backup of a busy cache can be restored (#4014).** The cache compacted its log while the copy was being made, so the copy could no longer reach the backup point. Taking a point now holds cache snapshots back for ten minutes. The hold ends early at 1 GiB of new log for a shard or 5 GiB for a broker.\n\n**`felixctl data restore-point --check DIR` tests a copy right after it is made (#4014).** It uses the same checks as the restore. It cannot notice every missing file. The runbook lists the files to copy.\n\n**Two storage settings work on Raft shards again (#4016).** These are `FELIX_DURABLE_VERIFY_ALL_ON_OPEN` and `FELIX_DURABLE_MAX_RECORDS_PER_READ`. The broker warns at start about four others that have no effect.\n\n**A shard that cannot open is reported (#4017).** There is a counter, a gauge, an alert, and the error in `felixctl inspect shard`. The broker retries less and less often, at most ten minutes apart, so one damaged log does not hold up the other shards.\n\n**`felixctl data inspect segments` checks Raft shards (#4018).** It used to call every one of them clean.\n\nReviewed in three rounds. On main the check also reads the keyring, and says that it cannot check encrypted copies yet (#4039).\n\nSpec-Unaffected: when a cache snapshot is taken, operator checks, metrics, settings and docs. Group membership, elections, commit and the lease rules do not change.",
+          "timestamp": "2026-12-22T09:15:29Z",
+          "tree_id": "2df190fd20d3f73e76662cca51c1efe86d9299b2",
+          "url": "https://github.com/GetFelix/felix/commit/eb25467c93d37e956cc9b95a54e8d81e919f61b6"
+        },
+        "date": 1797931272546,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 64.20\nstdev: 0.45\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 95,
+            "range": "3.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 95.00\nmean: 96.20\nstdev: 3.96\ncv: 4.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 121,
+            "range": "21.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 131.40\nstdev: 21.57\ncv: 16.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "1.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 80.00\nstdev: 1.22\ncv: 1.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 200,
+            "range": "26.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 200.00\nmean: 199.40\nstdev: 26.58\ncv: 13.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 422,
+            "range": "156.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 422.00\nmean: 468.60\nstdev: 156.65\ncv: 33.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
