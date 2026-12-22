@@ -14,6 +14,7 @@ mod raft_dead_voter;
 mod raft_drain;
 mod raft_elected;
 mod raft_leaders;
+mod raft_majority;
 mod raft_seat_rules;
 mod raft_short_placement;
 mod raft_top_up;

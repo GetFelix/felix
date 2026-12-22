@@ -616,6 +616,9 @@ impl LaneWork {
         match proposed {
             Ok(proposed) => {
                 // Answered first, then the delivery is finished on this task.
+                // The permit is held until then, as a plain publish's is, so a
+                // batch waiting for its commit counts against the budgets.
+                let permit = job.admission_permit.take();
                 self.work.spawn(async move {
                     proposed
                         .complete_then(|result| {
@@ -628,6 +631,7 @@ impl LaneWork {
                             );
                         })
                         .await;
+                    drop(permit);
                 });
             }
             Err(err) => settle(job.response, job.acked_on_enqueue, Some(&shard), Err(err)),

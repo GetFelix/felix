@@ -80,10 +80,14 @@ async fn stop_and_plan(
     use felix_broker::EngineLogs;
     let record = record(members, key);
     let gone = &members[leader];
-    gone.shards
-        .close_through(&key.tenant_id, &key.namespace, &key.stream, INCARNATION)
-        .await;
-    if key.kind == ShardKind::Stream {
+    if key.kind == ShardKind::Cache {
+        gone.shards
+            .close_cache_through(&key.tenant_id, &key.namespace, &key.stream, INCARNATION)
+            .await;
+    } else {
+        gone.shards
+            .close_through(&key.tenant_id, &key.namespace, &key.stream, INCARNATION)
+            .await;
         gone.broker
             .close_stream_shard(&key.tenant_id, &key.namespace, &key.stream, key.shard, None)
             .await

@@ -98,9 +98,9 @@ broker disk        ~  sum over shards on the broker of (shard log on disk)
 shards on a broker ~  stream shards x replication factor / brokers
 ```
 
-Take the ingest figure from `rate(felix_storage_append_bytes_total[5m])`. It
-counts encoded bytes with record headers, so it is the right input and
-payload byte rates understate it. The active segment is never deleted, so a
+Take the ingest figure from `rate(felix_publish_bytes_total[5m])`. It counts
+payload bytes, and the log adds a header to every record, so allow more than
+it reads when records are small. The active segment is never deleted, so a
 log never settles below `FELIX_DURABLE_SEGMENT_BYTES` (256 MiB by default),
 which matters when you have many small shards. Retention runs every
 `FELIX_DURABLE_RETENTION_INTERVAL_SECONDS` (60), so usage overshoots between
@@ -108,15 +108,17 @@ passes.
 
 Leave room for three things the formula leaves out:
 
-- **A Quorum follower that is down.** Retention keeps records a majority has
-  not acknowledged, so a shard grows past its bound until the follower returns.
+- **A copy that is behind.** A shard's leader keeps the records a copy still
+  needs for as long as that copy answers, so the shard grows past its bound on
+  the leader until the copy has caught up. It does not wait for a copy that has
+  stopped answering.
 - **Copies in flight.** A move, a restore or a drain copies a whole shard log
   to another broker. Placement starts a bounded number per pass; keep free
   space for a few shard logs on every broker.
-- **Failing offload.** With `FELIX_DURABLE_OFFLOAD_DIR`, retention cannot delete
-  a segment until its archived copy is read back. `felix_storage_offload_held_bytes`
-  is the space this is costing. See
-  [Local disk is filling while offload is on](/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on).
+- **Retention that cannot trim.** A shard's leader that cannot hide what
+  retention drops counts `felix_broker_raft_retention_trims_refused_total`, and
+  the shard grows until a pass succeeds. See
+  [A broker's disk is filling](/deployment/diagnosing/#a-brokers-disk-is-filling).
 
 Log-backed caches compact rather than evict, at up to
 `FELIX_STORAGE_COMPACTION_BYTES_PER_SEC`. The other storage knobs are under
