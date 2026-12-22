@@ -27,6 +27,7 @@ use super::*;
 mod client_certs;
 mod incarnation;
 mod memory_group;
+mod mqtt_no_copy;
 
 const TENANT: &str = "t1";
 const NAMESPACE: &str = "ns";
