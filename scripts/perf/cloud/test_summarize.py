@@ -26,7 +26,7 @@ INGRESS_PER_S = 60_000_000
 APPEND_PER_S = 55_000_000
 
 
-def cell(root, name, *, append, stream="perf-durable", ref="c" * 40, publish=PUBLISH_PER_S):
+def cell(root, name, *, append, stream="perf-durable", ref="c" * 40, publish=PUBLISH_PER_S, brokers=1):
     """A 100 s cell on one broker, one generator. `append` is the broker's
     append bytes a second, 0 for a build that does not count them."""
     d = Path(root) / "cells" / name
@@ -35,14 +35,17 @@ def cell(root, name, *, append, stream="perf-durable", ref="c" * 40, publish=PUB
         f"cell={name}\nref={ref}\ngenerators=g\nargs=--scenario ingest --stream {stream} --payload-bytes {PAYLOAD}\n")
     (d / "done").write_text("")
     (d / "g.run.txt").write_text('gen.start=10\ngen.end=90\nLOADGEN_JSON {"throughput_mb_s": 50}\n')
-    for when, t in (("before", 0), ("after", 100)):
-        (d / f"felixperf-broker-0.{when}.txt").write_text(
-            f"t={t}\nm.append_bytes={t * append}\nm.append_records={t * append // PAYLOAD}\n"
-            f"m.publish_bytes={t * publish}\n")
-    rows = [f"{t}\t0\t{t * append}\t{t * publish}\t0\t0\t{t * INGRESS_PER_S}" for t in range(101)]
-    (d / "felixperf-broker-0.series.tsv").write_text(
-        "# hz=100\nt\tproc_ticks\tappend_bytes\tpublish_bytes\tudp_in\tudp_rcvbuf_errors\tport.5000.bytes\n"
-        + "\n".join(rows) + "\n")
+    # Each broker leads an equal share of the publishes and appends a copy of all of them.
+    publish //= brokers
+    for i in range(brokers):
+        for when, t in (("before", 0), ("after", 100)):
+            (d / f"felixperf-broker-{i}.{when}.txt").write_text(
+                f"t={t}\nm.append_bytes={t * append}\nm.append_records={t * append // PAYLOAD}\n"
+                f"m.publish_bytes={t * publish}\n")
+        rows = [f"{t}\t0\t{t * append}\t{t * publish}\t0\t0\t{t * INGRESS_PER_S}" for t in range(101)]
+        (d / f"felixperf-broker-{i}.series.tsv").write_text(
+            "# hz=100\nt\tproc_ticks\tappend_bytes\tpublish_bytes\tudp_in\tudp_rcvbuf_errors\tport.5000.bytes\n"
+            + "\n".join(rows) + "\n")
     return d
 
 
@@ -108,6 +111,27 @@ class NoAppendCounter(unittest.TestCase):
         self.assertEqual(rows["old"][5:8], ["50.0 (-%)", "accepted (no append counter)", "-"])
         self.assertEqual(rows["new"][5:8], ["55.0 (-%)", "append", "55.0"])
         self.assertIn("Do not compare it with `append` rows", text)
+
+    def test_replicas_do_not_inflate_the_column_builds_are_compared_on(self):
+        cell(self.root, "new-t1", append=APPEND_PER_S, brokers=3)
+        cell(self.root, "old-t1", append=0)
+        script(self.root)
+        lines = [[c.strip() for c in line.split("|")] for line in (self.root / "summary.md").read_text().splitlines()
+                 if line.startswith(("| cell ", "| old ", "| new "))]
+        head, rows = lines[0], {r[1]: r for r in lines[1:]}
+        accepted, payload = head.index("accepted MB/s"), head.index("payload MB/s")
+        self.assertEqual((rows["new"][accepted], rows["old"][accepted]), ("50.0", "50.0"))
+        self.assertEqual((rows["new"][payload], rows["old"][payload]), ("165.0", "50.0"))
+
+    def test_the_gate_table_states_what_it_left_out(self):
+        self.declare("")
+        cell(self.root, "s0-p9-x-t1", append=APPEND_PER_S)
+        cell(self.root, "s0-new-x-t1", append=0)
+        table = v060_tables.gate(v060_tables.load(self.root))
+        self.assertIn("| x | - | - | NOT VALID: 1 of 2 trials not valid, left out |", table)
+        cell(self.root, "s0-new-x-t2", append=APPEND_PER_S)
+        table = v060_tables.gate(v060_tables.load(self.root))
+        self.assertIn("+0.0% (1 of 3 trials not valid, left out)", table)
 
     def test_the_gate_table_compares_like_with_like(self):
         cell(self.root, "s0-p9-x-t1", append=0)

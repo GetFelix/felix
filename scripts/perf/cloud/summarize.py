@@ -626,13 +626,15 @@ def main():
         *([
             "**Some durable cells have no append counter** (`of` reads `accepted (no append counter)`). "
             "Their MB/s is the publish payload the brokers accepted, not what they wrote to disk. Do not "
-            "compare it with `append` rows; compare two builds on the `payload MB/s` column instead.",
+            "compare it with `append` rows; compare two builds on the `accepted MB/s` column instead, not `payload MB/s`, which for a build "
+            "that counts appends includes every replica's copy.",
             "",
         ] if any(r.get("append_counter") == "missing" for r in rows) else []),
         "Append and ingress MB/s are steady state: the median one-second rate, summed over brokers, "
         "over the window every generator was running less its first and last 10%. Append counts "
         "record bytes (header included); ingress counts UDP bytes (IP/UDP headers included) on the "
-        "client listener ports. Drops/s is UDP RcvbufErrors averaged over that window; cores is "
+        "client listener ports. Accepted is the publish payload the brokers took in, once however many "
+        "replicas there are. Drops/s is UDP RcvbufErrors averaged over that window; cores is "
         "broker process CPU. Records/s and payload MB/s divide the steady append rate by the mean "
         "appended record size and multiply by the payload, so per-record overhead (Felix's record header, "
         "NATS's subject and metadata) does not count as throughput; compare systems on these. Fair is the fastest generator's MB/s over the slowest's. The old "
@@ -643,14 +645,14 @@ def main():
         "`legacy` marks cells recorded without a series; `client only` marks pubsub cells that published for under "
         "half the run, where the client rate is the number. Spread is (max-min)/mean over trials.",
         "",
-        "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | accepted MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for g, rs in groups.items():
         ok = [r for r in rs if r["done"]]
         if not ok:
             why = "; ".join(sorted({r["invalid"] for r in rs if r["invalid"]})) or "did not finish"
-            lines.append(f"| {g} | 0/{len(rs)} | {rs[0]['ref']} {rs[0]['arm']} | no valid trial: {why.replace('|', '/')} |" + " - |" * 17)
+            lines.append(f"| {g} | 0/{len(rs)} | {rs[0]['ref']} {rs[0]['arm']} | no valid trial: {why.replace('|', '/')} |" + " - |" * 18)
             continue
         use = ok
         bm, _ = spread([r["broker_append_mb_s"] for r in use])
@@ -669,6 +671,7 @@ def main():
         rr, _ = spread([r["ss_records_s"] for r in use])
         rp, _ = spread([r["ss_payload_mb_s"] for r in use])
         si, _ = spread([r["ss_ingress_mb_s"] for r in use])
+        ac, _ = spread([r["ss_publish_mb_s"] for r in use])
         sd, _ = spread([r["ss_drops_s"] for r in use])
         sc, _ = spread([r["ss_cores"] for r in use])
         sf, _ = spread([r["gen_fairness"] for r in use])
@@ -692,7 +695,7 @@ def main():
             knobs += " client:" + r0["loadgen_env"]
         lines.append(
             f"| {g}{na_note} | {len(ok)}/{len(rs)} | {' '.join(filter(None, (r0['arm'], r0['ref'], r0['build_sha'])))} | {knobs} | "
-            f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%)'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
+            f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%)'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(ac)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
             f"{fmt(bm)} / {fmt(cm)} | {fmt(p50, 0)} / {fmt(p99, 0)} | {fmt(sm, 2)} | {fmt(fi)} | "
             f"{fmt(cpu, 0)} | {fmt(lcpu, 0)} | {fmt(rb, 0)} | {r0['port_share']} |"
         )

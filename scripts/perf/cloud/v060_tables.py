@@ -66,6 +66,7 @@ def load(root):
         ack, dl = latencies(d) if done else (None, None)
         groups.setdefault(group, []).append({
             "done": done,
+            "invalid": bool(r.get("invalid")),
             "payload": r.get("ss_publish_mb_s"),
             "wire": r.get("ss_ingress_mb_s"),
             "append": r.get("ss_append_mb_s"),
@@ -130,10 +131,14 @@ def gate(groups):
             key, label = "payload", label + " (accepted payload: no append counter)"
         n = [t[key] for t in groups[g] if t["done"] and t[key]]
         o = [t[key] for t in old if t["done"] and t[key]]
+        bad = sum(t["invalid"] for t in groups[g] + old)
+        left_out = f"{bad} of {len(groups[g] + old)} trials not valid, left out" if bad else ""
         if not n or not o:
+            if bad:
+                rows.append(f"| {label} | - | - | NOT VALID: {left_out} |")
             continue
-        rows.append(f"| {label} | {st.median(o):.0f} | {st.median(n):.0f} | "
-                    f"{100 * (st.median(n) / st.median(o) - 1):+.1f}% |")
+        change = f"{100 * (st.median(n) / st.median(o) - 1):+.1f}%" + (f" ({left_out})" if left_out else "")
+        rows.append(f"| {label} | {st.median(o):.0f} | {st.median(n):.0f} | {change} |")
     return "\n".join(rows)
 
 

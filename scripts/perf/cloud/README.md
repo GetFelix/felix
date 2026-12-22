@@ -409,9 +409,11 @@ before/after delta by the cell's length both miss by a wide margin; those older
 figures stay in the table for comparison, and cells recorded before the series
 existed are marked `legacy`. A durable cell whose append counter stayed at zero
 while publishes were accepted is not valid. A build with no append counter on
-Raft streams (v0.8.0, for one) must be named in
-`NO_APPEND_COUNTER_REFS="<sha or prefix> ..."`, for the run or when
-summarizing results already recorded. Its durable cells then report accepted
+Raft streams (v0.8.0, for one) must be named by commit SHA, or a prefix of it,
+since that is how cells label builds; a tag name does not match. Set it before
+any run that includes such a build, for example
+`NO_APPEND_COUNTER_REFS="be0c1bad2" ./campaign-final.sh`, or the run's gate
+fails; results already recorded take it when summarized. Its durable cells then report accepted
 publish payload MB/s, labelled `accepted (no append counter)`: not what it
 wrote to disk, so compare it only with another build's accepted payload.
 Fire-and-forget publishes also make the client's
