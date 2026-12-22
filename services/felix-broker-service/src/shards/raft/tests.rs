@@ -1761,14 +1761,22 @@ async fn a_backup_point_reads_the_leaders_acknowledged_end() {
     for payload in [&b"one"[..], b"two", b"three"] {
         acknowledged = members[1].publish(term, payload).await;
     }
-    until("every member holds the group", || {
-        members
-            .iter()
-            .all(|member| member.shards.backup_members().len() == 1)
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for member in &members {
+            while member.shards.backup_members().await.len() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     })
-    .await;
+    .await
+    .expect("every member holds the group");
     for (at, member) in members.iter().enumerate() {
-        let [read] = member.shards.backup_members().try_into().expect("one");
+        let [read] = member
+            .shards
+            .backup_members()
+            .await
+            .try_into()
+            .expect("one");
         assert_eq!(read.key, orders);
         assert_eq!(read.incarnation, INCARNATION);
         // What the collector counts a majority against (#3179).
@@ -1816,7 +1824,7 @@ async fn a_member_the_copy_id_report_leaves_out_is_still_in_a_backup_point() {
     moved.replicas = vec!["broker-b".to_string()];
     shards.take(&mut assignments([moved])).await;
     assert!(shards.held_copies().is_empty(), "off placement");
-    let [read] = shards.backup_members().try_into().expect("listed");
+    let [read] = shards.backup_members().await.try_into().expect("listed");
     assert_eq!(read.key, orders);
     assert_eq!(read.incarnation, INCARNATION);
     assert_eq!(read.term, term);
@@ -1829,14 +1837,19 @@ async fn a_member_the_copy_id_report_leaves_out_is_still_in_a_backup_point() {
     reformed.raft_bases = Some(reformed_once());
     shards.take(&mut assignments([reformed])).await;
     assert!(shards.held_copies().is_empty(), "left behind");
-    assert!(shards.backup_members().is_empty(), "closed");
+    assert!(shards.backup_members().await.is_empty(), "closed");
     shards.shutdown().await;
 }
 
 /// The end the leader of `orders` gives a backup point.
-fn backup_end(member: &Member) -> u64 {
+async fn backup_end(member: &Member) -> u64 {
     use crate::shards::routing::EngineShards;
-    let [read] = member.shards.backup_members().try_into().expect("one");
+    let [read] = member
+        .shards
+        .backup_members()
+        .await
+        .try_into()
+        .expect("one");
     read.committed_end.expect("the leader gives an end")
 }
 
@@ -1859,7 +1872,7 @@ async fn a_backup_point_covers_a_write_answered_before_its_commit() {
     let answered = members[leader].publish_within(term, b"q1", Duration::from_secs(10));
     let offset = answered.await.expect("answered before its commit");
     assert!(members[leader].bound() <= offset, "it committed");
-    let end = backup_end(&members[leader]);
+    let end = backup_end(&members[leader]).await;
     assert!(end > offset, "{end} <= acknowledged {offset}");
     drop(held);
     stop(&members).await;
@@ -1875,7 +1888,7 @@ async fn a_backup_point_covers_a_write_answered_on_the_lease() {
         members[leader].bound() <= offset,
         "committed with nobody reachable"
     );
-    let end = backup_end(&members[leader]);
+    let end = backup_end(&members[leader]).await;
     assert!(end > offset, "{end} <= acknowledged {offset}");
     net.cut.lock().clear();
     stop(&members).await;

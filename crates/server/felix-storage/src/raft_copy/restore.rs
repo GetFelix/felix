@@ -14,7 +14,7 @@ use std::path::Path;
 
 use super::{epoch_file, start};
 use crate::disk_log::dir_lock::DirLock;
-use crate::disk_log::inspect::{ShardReport, Startup, inspect_shard};
+use crate::disk_log::inspect::{Action, ShardReport, Startup, inspect_shard};
 use crate::error::{Result, StorageError};
 use crate::log::Index;
 use crate::log::{LogConfig, Offset};
@@ -26,20 +26,13 @@ use crate::raft_log::{
 /// through the truncation path and the saved commit is set to the entry
 /// below it, raised or lowered. Offline only, with no member open on `dir`.
 ///
-/// `term` is the term the point records for the entry below it. The cut is
-/// refused, with nothing written, when that entry is of another term: the
-/// copy's leader lost the entry and a later leader wrote over it.
+/// Refused, with nothing written, when [`check_copy`] refuses it: it reads
+/// the whole copy first. The saved vote is kept: it names a term, never an
+/// index, and the re-form after a restore starts a new epoch whatever it is.
+/// Running it again, after a crash part way or once it finished, is a no-op.
 ///
-/// Also refused, with nothing written, when the copy holds state past the
-/// point that no cut can take back: a stored snapshot or purged id at or
-/// past it, a retention floor past it, a re-form that started at or past
-/// it, or a re-form start that did not finish. The saved vote is kept: it
-/// names a term, never an index, and the re-form after a restore starts a
-/// new epoch whatever it is. Running it again, after a crash part way or
-/// once it finished, is a no-op.
-///
-/// `ends` reads the offset after a stored snapshot from its data, as the
-/// group's snapshot store does; `None` for data that carries none.
+/// # Errors
+/// Why the copy cannot be cut, or could not be.
 pub async fn restore_copy(
     dir: &Path,
     label: &str,
@@ -51,34 +44,46 @@ pub async fn restore_copy(
     // Before the checks, so the copy cut is the one checked.
     crate::io::create_dir_all_durable(dir)?;
     let lock = DirLock::take(dir)?;
-    let refuse = |why: String| {
-        StorageError::Io(io::Error::other(format!(
-            "{label}: cannot cut the Raft copy in {} back to {point}: {why}",
-            dir.display()
-        )))
-    };
-    if start::building(dir)? {
-        return Err(refuse("a re-form start did not finish here".to_string()));
-    }
+    let config = judged(&config);
     // Before the open, which can repair a torn tail and settle files: a
-    // refused copy is left as it was found. Only offsets are compared here,
-    // since after the offset-rule marker an index can be past the offset
-    // its entry starts at. `cut_to` checks again against the exact index.
-    if let Some(why) = ends_past_the_point(dir, point, ends)? {
-        return Err(refuse(why));
-    }
+    // refused copy is left as it was found.
+    let cut = judge(dir, label, point, term, &config, ends)?;
     let log = FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)?;
-    let cut = cut_to(&log, dir, point, term, refuse).await;
+    let done = match log.index_at_point(point) {
+        Ok(at) if at == cut.at => log.restore_to(at, cut.below).await,
+        // Cutting anywhere but where the check looked would drop or keep
+        // entries it never judged.
+        Ok(at) => Err(refused(
+            dir,
+            label,
+            point,
+            format!(
+                "the check read the cut at index {}, the log at {at}",
+                cut.at
+            ),
+        )),
+        Err(err) => Err(err),
+    };
     log.close().await?;
-    cut
+    done
 }
 
 /// Whether [`restore_copy`] would cut the copy in `dir` back to `point`,
-/// found by reading alone, for a copy just made. A cut refused here is
-/// refused there.
+/// found by reading alone, for a copy just made. The two share one decision:
+/// a copy this passes is one the restore cuts, with the same `config`.
 ///
-/// It also reads every segment in full, so it refuses a copy with a damaged
-/// record that a cut would not reach.
+/// `term` is the term the point records for the entry below it. A copy whose
+/// entry there is of another term is refused: its leader lost the entry and a
+/// later leader wrote over it.
+///
+/// Also refused: a copy marked poisoned, one whose snapshot, purged id and
+/// log leave entries out, one with a damaged record anywhere, and state past
+/// the point that no cut can take back. That is a stored snapshot or purged
+/// id at or past it, a retention floor past it, a re-form that started at or
+/// past it, or a re-form start that did not finish.
+///
+/// `ends` reads the offset after a stored snapshot from its data, as the
+/// group's snapshot store does; `None` for data that carries none.
 ///
 /// # Errors
 /// Why the copy cannot be cut, or cannot be read.
@@ -90,21 +95,61 @@ pub fn check_copy(
     config: &LogConfig,
     ends: Option<SnapshotEnd>,
 ) -> Result<()> {
-    let refuse = |why: String| {
-        StorageError::Io(io::Error::other(format!(
-            "{label}: the Raft copy in {} cannot be cut back to {point}: {why}",
-            dir.display()
-        )))
-    };
+    judge(dir, label, point, term, &judged(config), ends).map(drop)
+}
+
+/// `config` as the cut opens the copy: the judge has read every segment in
+/// full by then, so the open need not.
+fn judged(config: &LogConfig) -> LogConfig {
+    LogConfig {
+        verify_all_on_open: false,
+        ..config.clone()
+    }
+}
+
+fn refused(dir: &Path, label: &str, point: Offset, why: String) -> StorageError {
+    StorageError::Io(io::Error::other(format!(
+        "{label}: cannot cut the Raft copy in {} back to {point}: {why}",
+        dir.display()
+    )))
+}
+
+/// Where a copy is cut.
+struct Cut {
+    at: Index,
+    /// The generation of the newest purged or snapshot id below `at`.
+    below: Option<u64>,
+}
+
+/// Where `point` cuts the copy in `dir`, or why it cannot. Reads only.
+fn judge(
+    dir: &Path,
+    label: &str,
+    point: Offset,
+    term: Option<u64>,
+    config: &LogConfig,
+    ends: Option<SnapshotEnd>,
+) -> Result<Cut> {
+    let refuse = |why: String| refused(dir, label, point, why);
     if start::building(dir)? {
         return Err(refuse("a re-form start did not finish here".to_string()));
     }
+    // By offset first, for a clear reason when the copy lies wholly past the
+    // point. The exact index is checked below: after the offset-rule marker
+    // an index can be past the offset its entry starts at.
     if let Some(why) = ends_past_the_point(dir, point, ends)? {
         return Err(refuse(why));
     }
     let report = inspect_shard(dir, config)?;
     if let Startup::Refuse(detail) = report.startup {
-        return Err(StorageError::Corruption(detail));
+        return Err(refuse(detail.to_string()));
+    }
+    if report.actions.contains(&Action::ReplaceCopy) {
+        return Err(refuse(
+            "a disk error poisoned it, so a member replaces it instead of opening it; copy \
+             another member's"
+                .to_string(),
+        ));
     }
     let damaged = report
         .segments
@@ -113,94 +158,73 @@ pub fn check_copy(
     if let Some(segment) = damaged {
         return Err(refuse(format!("segment {} is damaged", segment.id)));
     }
-    let Some((at, generations)) = entries_ending_at(dir, label, point, &report)? else {
-        return Err(refuse(
-            "it ends before the point, or no entry ends there".to_string(),
-        ));
-    };
+    let (at, generations) =
+        entries_ending_at(dir, label, point, config, &report)?.map_err(refuse)?;
     if let Some(why) = past_the_point(dir, at, point)? {
         return Err(refuse(why));
     }
+    let below = id_below(dir, at)?;
     if let Some(term) = term {
         let expect = generation_of(term).map_err(StorageError::Io)?;
-        let held = generations.contains(&expect)
-            || (generations.is_empty() && id_below(dir, at)? == Some(expect));
-        if !held {
+        // The ids speak only for the entry below the log's first.
+        let at_start = report
+            .segments
+            .first()
+            .is_some_and(|first| first.base_offset == Some(point));
+        if !generations.contains(&expect) && !(at_start && below == Some(expect)) {
             return Err(refuse(format!(
-                "the entry below it is not of the point's term {term}"
+                "no entry of the point's term {term} ends there; this copy holds another \
+                 leader's entries"
             )));
         }
     }
-    Ok(())
+    Ok(Cut { at, below })
 }
 
 /// Where `point` cuts the log `report` describes, and the generations of the
 /// entries that end there: one that holds records, then any blanks above it.
-/// None of them when the log starts at the point. `None` when the point is
-/// outside the log or inside an entry.
+/// None of them when the log or an epoch starts at the point. The inner error
+/// says why no cut can end there.
+#[allow(clippy::type_complexity)]
 fn entries_ending_at(
     dir: &Path,
     label: &str,
     point: Offset,
+    config: &LogConfig,
     report: &ShardReport,
-) -> Result<Option<(Index, Vec<u64>)>> {
-    let mut found: Option<(Index, Vec<u64>)> = None;
-    for segment in &report.segments {
-        let (Some(base), Some(next)) = (segment.base_offset, segment.next_offset) else {
-            continue;
-        };
-        if point < base || point > next {
-            continue;
-        }
-        let first = Index::new(segment.id);
-        // An entry of this segment that starts at the point has nothing
-        // below it here, so the log or an epoch starts at the point.
-        let (at, generations) = found.get_or_insert_with(|| (first, Vec::new()));
-        for (index, generation) in frame_log::entries_ending_at(dir, label, first, point)? {
-            *at = index.next();
-            generations.push(generation);
-        }
-    }
-    let Some((at, generations)) = found else {
-        return Ok(None);
-    };
-    let starts = report
+) -> Result<std::result::Result<(Index, Vec<u64>), String>> {
+    let around: Vec<(Index, Offset)> = report
         .segments
         .iter()
-        .any(|segment| segment.base_offset == Some(point));
-    Ok((starts || !generations.is_empty()).then_some((at, generations)))
-}
-
-/// [`restore_copy`] on the opened log: the point is an offset, and only the
-/// log can say which entry starts there, so every check below reads the
-/// index it finds.
-async fn cut_to(
-    log: &FrameStore,
-    dir: &Path,
-    point: Offset,
-    term: Option<u64>,
-    refuse: impl Fn(String) -> StorageError,
-) -> Result<()> {
-    let at = log.index_at_point(point);
-    // A point below the log is past nothing it holds, but a snapshot or a
-    // purge may say why: checked from index 0, either refuses.
-    let checked = match &at {
-        Err(StorageError::OutsideLog { offset, base, .. }) if offset < base => Index::ZERO,
-        Err(_) => return at.map(drop),
-        Ok(at) => *at,
+        .filter_map(|segment| {
+            let (base, next) = (segment.base_offset?, segment.next_offset?);
+            (base <= point && point <= next).then_some((Index::new(segment.id), base))
+        })
+        .collect();
+    let Some(&(first, _)) = around.first() else {
+        let base = report.segments.first().and_then(|s| s.base_offset);
+        let next = report.segments.last().and_then(|s| s.next_offset);
+        return Ok(Err(match (base, next) {
+            (Some(base), _) if point < base => {
+                format!("it starts at offset {base}, past the point")
+            }
+            (_, Some(next)) if point > next => {
+                format!("it ends at offset {next}, before the point")
+            }
+            _ => "a re-form left a gap there".to_string(),
+        }));
     };
-    if let Some(why) = past_the_point(dir, checked, point)? {
-        return Err(refuse(why));
+    let firsts: Vec<Index> = around.iter().map(|&(first, _)| first).collect();
+    let frames = FrameStoreConfig::from(config).frames;
+    let entries = frame_log::entries_ending_at(dir, label, &frames, &firsts, point)?;
+    // With no entry ending there, the segment starts at the point: the log
+    // or an epoch does.
+    if entries.is_empty() && !around.iter().any(|&(_, base)| base == point) {
+        return Ok(Err(format!("offset {point} is not where an entry starts")));
     }
-    let at = at?;
-    match term {
-        Some(term) => {
-            let generation = generation_of(term).map_err(StorageError::Io)?;
-            let purged = id_below(dir, at)?;
-            log.restore_to(at, Some(generation), purged).await
-        }
-        None => log.restore_to(at, None, None).await,
-    }
+    let at = entries.last().map_or(first, |(index, _)| index.next());
+    let generations = entries.into_iter().map(|(_, generation)| generation);
+    Ok(Ok((at, generations.collect())))
 }
 
 /// The generation of the newest purged or snapshot id below `point`, an

@@ -16,7 +16,8 @@ struct Live {
     first: Index,
 }
 
-/// Report on the log in `dir`, whose re-form epochs are `gaps`.
+/// Report on the log in `dir`, whose re-form epochs are `gaps`, and the
+/// index after its last entry when it can be read that far.
 ///
 /// # Errors
 /// When a file cannot be read, or when an open would refuse the log for a
@@ -26,7 +27,7 @@ pub(crate) fn examine(
     label: &str,
     config: &FrameLogConfig,
     gaps: Vec<EpochGap>,
-) -> Result<ShardReport> {
+) -> Result<(ShardReport, Option<Index>)> {
     let mark = mark::load(dir);
     let mut epochs = Epochs {
         known: Vec::new(),
@@ -38,33 +39,10 @@ pub(crate) fn examine(
         startup: Startup::Clean,
         actions: Vec::new(),
     };
-    let mut live: Vec<Live> = segment_firsts(dir)?
-        .into_iter()
-        .map(|first| Live {
-            path: segment_path(dir, first),
-            first,
-        })
-        .collect();
-    if let Some(newest) = live.last().map(|live| live.first)
-        && unfinished(dir, newest)?
-    {
-        live.pop();
-        report.actions.push(Action::RemoveSegment {
-            segment: newest.get(),
-            reason: "no whole header, its creation never finished",
-        });
-    }
-    let provisional = provisional_files(dir)?;
-    let newest = live.last().map(|live| live.first);
-    if let Some((path, header)) = adoptable(dir, label, config, &provisional, newest)? {
-        live.push(Live {
-            path,
-            first: header.first_index,
-        });
-    }
+    let live = live_segments(dir, label, config, &mut report.actions)?;
     let Some((active, sealed)) = live.split_last() else {
         report.actions.push(Action::CreateFirstSegment);
-        return Ok(report);
+        return Ok((report, None));
     };
 
     let mut refused = None;
@@ -89,6 +67,10 @@ pub(crate) fn examine(
         unsynced_from: mark::unsynced_from(mark, active.first),
     };
     let scan = scan_at(&active.path, label, config, active.first, repair);
+    let next = scan.as_ref().ok().map(|scan| match &scan.last_header {
+        Some(last) => last.index.next(),
+        None => active.first,
+    });
     report
         .segments
         .push(view_of(dir, active, scan.as_ref().map_err(as_corruption))?);
@@ -122,35 +104,83 @@ pub(crate) fn examine(
             }
         }
     }
-    Ok(report)
+    Ok((report, next))
 }
 
-/// The index and generation of each entry of the segment at `first` that ends
-/// at offset `point`: at most one with records, then blanks. A torn tail ends
-/// the segment.
+/// The segments an open settles on: the live ones without a newest it never
+/// finished creating, then a provisional one it would give a live name.
+fn live_segments(
+    dir: &Path,
+    label: &str,
+    config: &FrameLogConfig,
+    actions: &mut Vec<Action>,
+) -> Result<Vec<Live>> {
+    let mut live: Vec<Live> = segment_firsts(dir)?
+        .into_iter()
+        .map(|first| Live {
+            path: segment_path(dir, first),
+            first,
+        })
+        .collect();
+    if let Some(newest) = live.last().map(|live| live.first)
+        && unfinished(dir, newest)?
+    {
+        live.pop();
+        actions.push(Action::RemoveSegment {
+            segment: newest.get(),
+            reason: "no whole header, its creation never finished",
+        });
+    }
+    let provisional = provisional_files(dir)?;
+    let newest = live.last().map(|live| live.first);
+    if let Some((path, header)) = adoptable(dir, label, config, &provisional, newest)? {
+        live.push(Live {
+            path,
+            first: header.first_index,
+        });
+    }
+    Ok(live)
+}
+
+/// The index and generation of each entry of the segments at `firsts` that
+/// ends at offset `point`: at most one with records, then blanks. The newest
+/// segment ends where an open would cut it.
 pub(crate) fn entries_ending_at(
     dir: &Path,
     label: &str,
-    first: Index,
+    config: &FrameLogConfig,
+    firsts: &[Index],
     point: Offset,
 ) -> Result<Vec<(Index, u64)>> {
-    let path = segment_path(dir, first);
-    // Only `end` matters: it is before the part a crash left unfinished.
-    let whole = TailRepair::default();
-    let scan = scan_frames(&path, first.get(), label, u64::MAX, whole)?;
-    let end = scan.valid_bytes;
-    let reader = FrameReader::open(&path, first.get(), label)?;
-    let mut indexes = Vec::new();
-    let all = (first, Index::new(u64::MAX));
-    reader.index_bases(&scan.index, all.0, all.1, end, |index, _, next| {
-        if next == Some(point) {
-            indexes.push(index);
+    let live = live_segments(dir, label, config, &mut Vec::new())?;
+    let mut entries = Vec::new();
+    for (at, segment) in live.iter().enumerate() {
+        let first = segment.first;
+        if !firsts.contains(&first) {
+            continue;
         }
-    })?;
-    let mut entries = Vec::with_capacity(indexes.len());
-    for index in indexes {
-        if let Some(frame) = reader.frame_at_index(&scan.index, index, end)? {
-            entries.push((index, frame.generation));
+        let repair = if at + 1 == live.len() {
+            TailRepair {
+                checksum_tail: config.repair_checksum_tail,
+                unsynced_from: mark::unsynced_from(mark::load(dir), first),
+            }
+        } else {
+            TailRepair::default()
+        };
+        let scan = scan_at(&segment.path, label, config, first, repair)?;
+        let end = scan.valid_bytes;
+        let reader = FrameReader::open(&segment.path, first.get(), label)?;
+        let mut indexes = Vec::new();
+        let last = Index::new(u64::MAX);
+        reader.index_bases(&scan.index, first, last, end, |index, _, next| {
+            if next == Some(point) {
+                indexes.push(index);
+            }
+        })?;
+        for index in indexes {
+            if let Some(frame) = reader.frame_at_index(&scan.index, index, end)? {
+                entries.push((index, frame.generation));
+            }
         }
     }
     Ok(entries)

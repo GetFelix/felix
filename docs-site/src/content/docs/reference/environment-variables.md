@@ -2308,6 +2308,13 @@ over all data on disk. The active segment is always fully scanned regardless, an
 every read verifies the records it returns, so bit rot in cold data is still
 caught, just when it is read rather than at boot.
 
+A broker opens its Raft shards one at a time, on the task that takes shard
+assignments. With this on, opening one large log holds up every other shard's
+opens and moves for as long as the log takes to read: about 17 minutes for
+500 GB at 500 MB/s. A shard that does not open is tried again after ten times
+what the failed open took, so one damaged log takes at most about a tenth of
+that task's time.
+
 ## Next Steps
 
 - **Full configuration details**: [Configuration Reference](/reference/configuration/)

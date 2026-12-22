@@ -44,6 +44,7 @@ mod fleet_wait;
 pub(crate) mod floor;
 mod groups;
 pub(crate) mod memory;
+mod open_failures;
 pub(crate) mod reform_survey;
 mod restart;
 pub(crate) use restart::StoppedCopy;
@@ -146,8 +147,9 @@ pub(crate) struct RaftShards {
     /// `shard_inspect`. A client is told only that it stopped.
     stopped_copies: parking_lot::Mutex<HashMap<ShardKey, StoppedCopy>>,
     /// Why each copy that could not be opened here could not, until it opens
-    /// or its shard leaves this broker, for the gauge and `shard_inspect`.
-    failed_opens: parking_lot::Mutex<HashMap<ShardKey, String>>,
+    /// or placement no longer names this broker, for the gauge and
+    /// `shard_inspect`.
+    failed_opens: parking_lot::Mutex<open_failures::OpenFailures>,
     /// This broker's part of each applied re-form plan, from the latest
     /// `start` survey, keyed by shard with the incarnation and the epoch it
     /// starts. The feed pass starts a stopped copy from it.
@@ -635,7 +637,7 @@ impl RaftShards {
     /// Why this broker's copy of `shard` could not be opened on the last pass
     /// that tried.
     pub(crate) fn open_failure(&self, shard: &ShardKey) -> Option<String> {
-        self.failed_opens.lock().get(shard).cloned()
+        self.failed_opens.lock().error(shard).map(str::to_string)
     }
 
     /// The term this broker serves `shard` in, or `None` while it may not
@@ -810,21 +812,19 @@ impl RaftShards {
         Ok(started)
     }
 
-    /// Record how opening `key` went: a failure is counted and kept for the
-    /// gauge and `shard_inspect`. A copy its group left behind on a broker
+    /// Record that opening `assignment`'s copy failed: counted, and kept for
+    /// the gauge and `shard_inspect`. A copy its group left behind on a broker
     /// that placement no longer names is not a failure, since the shard is
     /// served without it.
-    fn note_open(&self, key: &ShardKey, brokers: &BTreeSet<&str>, err: Option<&anyhow::Error>) {
-        let failed =
-            err.filter(|err| !err.is::<LeftBehind>() || brokers.contains(self.local.as_str()));
-        let Some(err) = failed else {
-            self.failed_opens.lock().remove(key);
+    fn note_open_failure(&self, assignment: &ShardAssignment, err: &anyhow::Error) {
+        let placed = brokers_of(assignment).contains(self.local.as_str());
+        if err.is::<LeftBehind>() && !placed {
             return;
-        };
+        }
         super::lifecycle::metrics::record_open_failure();
         self.failed_opens
             .lock()
-            .insert(key.clone(), format!("{err:#}"));
+            .failed(assignment, format!("{err:#}"));
     }
 
     async fn open_member(
@@ -2022,7 +2022,7 @@ impl EngineShards for RaftShards {
                         }
                         continue;
                     }
-                    if !self.restarts.lock().due(key) {
+                    if !self.restarts.lock().due(key) || !self.failed_opens.lock().due(assignment) {
                         if keep {
                             short.push(held());
                         }
@@ -2045,16 +2045,21 @@ impl EngineShards for RaftShards {
                         }
                         self.failed_opens
                             .lock()
-                            .insert(key.clone(), format!("the disk takes no writes: {err}"));
+                            .failed(assignment, format!("the disk takes no writes: {err}"));
                         if keep {
                             short.push(held());
                         }
                         continue;
                     }
+                    let tries = self.failed_opens.lock().tries(assignment);
+                    let asked = tokio::time::Instant::now();
                     let opened = self.open_member(key, assignment, root).await;
-                    self.note_open(key, &brokers, opened.as_ref().err());
+                    if let Err(err) = &opened {
+                        self.note_open_failure(assignment, err);
+                    }
                     match opened {
                         Ok(member) => {
+                            self.failed_opens.lock().opened(key);
                             self.carried_over.lock().remove(key);
                             self.held_warn.lock().clear(key);
                             self.restarts.lock().reopened(key);
@@ -2099,7 +2104,9 @@ impl EngineShards for RaftShards {
                             continue;
                         }
                         Err(err) => {
-                            tracing::warn!(shard = ?key, error = %format!("{err:#}"), "could not open a Raft shard");
+                            let took = asked.elapsed();
+                            self.failed_opens.lock().back_off(assignment, tries, took);
+                            tracing::warn!(shard = ?key, error = %format!("{err:#}"), took_ms = took.as_millis(), "could not open a Raft shard");
                             if keep {
                                 short.push(held());
                             }
@@ -2152,11 +2159,10 @@ impl EngineShards for RaftShards {
                 stopped.len()
             };
             metrics::gauge!(STOPPED_ON_STORAGE_ERROR).set(stopped as f64);
-            let failed = {
-                let mut failed = self.failed_opens.lock();
-                failed.retain(|key, _| fed.contains_key(key) && !open.contains_key(key));
-                failed.len()
-            };
+            let failed = self.failed_opens.lock().settle(|key| {
+                let (assignment, _) = fed.get(key).filter(|_| !open.contains_key(key))?;
+                Some(brokers_of(assignment).contains(self.local.as_str()))
+            });
             metrics::gauge!(OPEN_FAILED).set(failed as f64);
             // Kept only for the incarnation the member runs: a version counts
             // within one stream incarnation.
@@ -2343,33 +2349,37 @@ impl EngineShards for RaftShards {
     /// a hybrid one on placement's leader, which does not lead it (#2995),
     /// and a leader left out would hide its term from the collector's
     /// newest-term check.
-    fn backup_members(&self) -> Vec<super::routing::BackupMember> {
-        // Before any end is read, so no later cache snapshot covers more.
-        self.runtime.hold_for_backup();
-        self.runtime
-            .held_groups()
-            .into_iter()
-            .filter_map(|group| {
-                let key = (*group.shard).clone();
-                let status = self.runtime.status(&key)?;
-                let (voter_sets, membership_at) = self.runtime.voter_sets(&key)?;
-                let acked = (self.leading(&key) == Some(status.term))
-                    .then(|| self.runtime.led_acked_end(&key))
-                    .flatten()
-                    .filter(|(term, _, _)| *term == status.term)
-                    .map(|(_, last, end)| (last, end));
-                Some(super::routing::BackupMember {
-                    key,
-                    incarnation: group.epoch,
-                    member: status.member,
-                    term: status.term,
-                    voter_sets,
-                    membership_at,
-                    committed_end: acked.map(|(_, end)| end),
-                    end_term: acked.map(|(last, _)| last.term),
+    fn backup_members<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Vec<super::routing::BackupMember>> + Send + 'a>> {
+        Box::pin(async move {
+            // Before any end is read, so no later cache snapshot covers more.
+            self.runtime.hold_for_backup().await;
+            self.runtime
+                .held_groups()
+                .into_iter()
+                .filter_map(|group| {
+                    let key = (*group.shard).clone();
+                    let status = self.runtime.status(&key)?;
+                    let (voter_sets, membership_at) = self.runtime.voter_sets(&key)?;
+                    let acked = (self.leading(&key) == Some(status.term))
+                        .then(|| self.runtime.led_acked_end(&key))
+                        .flatten()
+                        .filter(|(term, _, _)| *term == status.term)
+                        .map(|(_, last, end)| (last, end));
+                    Some(super::routing::BackupMember {
+                        key,
+                        incarnation: group.epoch,
+                        member: status.member,
+                        term: status.term,
+                        voter_sets,
+                        membership_at,
+                        committed_end: acked.map(|(_, end)| end),
+                        end_term: acked.map(|(last, _)| last.term),
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     fn leads_unheard(&self, key: &ShardKey) -> bool {

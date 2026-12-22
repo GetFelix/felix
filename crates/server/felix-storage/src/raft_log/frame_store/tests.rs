@@ -1317,19 +1317,19 @@ async fn a_restore_point_is_bounded_by_the_logs_indexes() {
         .await
         .expect("entries 6, 7");
 
-    let past = store.restore_to(Index::new(9), Some(1), None).await;
+    let past = store.restore_to(Index::new(9), None).await;
     assert!(
         matches!(past, Err(StorageError::OutsideLog { .. })),
         "{past:?}"
     );
     store
-        .restore_to(Index::new(8), Some(1), None)
+        .restore_to(Index::new(8), None)
         .await
         .expect("the tail is in the log");
     assert_eq!(RaftStore::committed(&store).0, Index::new(8));
     assert_eq!(store.tail_index_now(), Index::new(8));
     store
-        .restore_to(Index::new(4), None, Some(1))
+        .restore_to(Index::new(4), Some(1))
         .await
         .expect("the first index is in the log");
     assert_eq!(store.tail_index_now(), Index::new(4));

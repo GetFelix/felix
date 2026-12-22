@@ -80,10 +80,13 @@ the leader's log. See
 - **Cache snapshots wait ten minutes for the copy.** A snapshot past the
   point would leave the copy with nothing to cut back to. So a broker that is
   asked for its offsets stops snapshotting its caches for ten minutes, and
-  their logs grow by everything written in that time: leave disk for it. It
-  still snapshots when a follower needs one to catch up, and a broker that
-  restarts forgets the wait. Asking again starts the ten minutes over, but a
-  cache that has waited twenty minutes snapshots anyway. Copy the caches within
+  their logs grow by everything written in that time:
+  [leave disk for it](/deployment/production/#disk). A cache shard snapshots
+  anyway once its log has gained 1 GiB, or once the broker's held logs have
+  gained 5 GiB together and its own the most. The broker logs that and counts
+  it in `felix_broker_raft_backup_holds_ended_total`. Asking again starts the
+  ten minutes over, but a cache that has waited twenty minutes snapshots
+  anyway, and a broker that restarts forgets the wait. Copy the caches within
   ten minutes, and check the copy (step 4 below), which finds one that was
   spoiled.
 
@@ -147,9 +150,11 @@ the leader's log. See
      --point nightly-2026-09-27.backup-point.json --node broker-1
    ```
 
-   It reads the copy, changes nothing, and runs the checks the restore runs.
-   It also verifies the checksum of every record, so a damaged copy is found
-   too. When every shard can be restored it says so and exits 0:
+   It reads the copy, changes nothing, and decides as the restore does: a
+   copy it passes is one the restore cuts. It verifies the checksum of every
+   record, and that the snapshot and the log of each shard leave no entry out
+   between them. Run it with the broker's `FELIX_DURABLE_*` settings if you
+   changed them. When every shard can be restored it says so and exits 0:
 
    ```text
    all 3 logs in /backups/nightly-2026-09-27/broker-1 can be restored to point "nightly-2026-09-27"
@@ -157,8 +162,10 @@ the leader's log. See
 
    Otherwise it names each shard that cannot, with the reason, and exits 1. If
    the reason is that a snapshot covers the point, or that the log was purged,
-   take a new point and copy again. For a copy that is short or damaged,
-   copying that shard again is enough.
+   take a new point and copy again. For a copy that is short, damaged or
+   missing entries, copying that shard again is enough. A copy that a disk
+   error poisoned is refused too: copy it again once the broker has replaced
+   its own.
 
 5. **Back up the control plane's metadata** from a state taken at or after the
    point, so every stream and assignment the point names exists in it. That is
@@ -247,7 +254,8 @@ offset gap above). Run these in order.
    moved on cannot be cut back. It also refuses when the record below the
    point was written in another term than the point records: the leader
    lost a `Leader` write and a newer leader wrote over it before the copy.
-   Take a new point and copy again.
+   Take a new point and copy again. The restore makes every check that
+   `--check` makes, so it reads each copy in full before it cuts it.
 
 4. **Start every broker.** The Raft shards stay "not ready" and wait for a
    re-form; nothing is lost by waiting.

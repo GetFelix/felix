@@ -90,6 +90,7 @@ use openraft::storage::LogState;
 use openraft::type_config::alias::LogIdOf;
 
 use self::flush_queue::FlushQueue;
+use self::frame_log::EpochGap;
 use self::hide::{Bounds, Covering, PastSnapshot};
 pub(crate) use self::store::RaftStore;
 use self::store::Setup;
@@ -697,6 +698,41 @@ pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>
             })
         })
         .transpose()
+}
+
+/// The entries a member opening `dir` would look for and not find, as the
+/// first of them and the first held after it. `held` is where the segments
+/// start and end, `purged` and `snapshot` the indexes the saved purged id and
+/// the stored snapshot name, and `gaps` the re-form epochs' starts. The frame log opens over such a hole, since
+/// nothing in it says where it once began; openraft does not.
+///
+/// A purge follows the snapshot that covers it, so in a sound copy the
+/// snapshot reaches the purged id and the segments start at or below the
+/// entry after it. A copy whose files were read before and after a purge
+/// holds an older id.
+pub(crate) fn missing_entries(
+    dir: &std::path::Path,
+    held: (Index, Index),
+    purged: Option<Index>,
+    snapshot: Option<Index>,
+    gaps: &[EpochGap],
+) -> io::Result<Option<(Index, Index)>> {
+    let after = |index: Option<Index>| index.map_or(Index::ZERO, Index::next);
+    if after(purged) > after(snapshot) {
+        return Ok(Some((after(snapshot), after(purged))));
+    }
+    let (first, tail) = held;
+    // The member purges such a log through its snapshot at open. An adopted
+    // base is hidden until an install purges over it.
+    if tail <= after(snapshot) || (purged.is_none() && adopted::held(dir)?) {
+        return Ok(None);
+    }
+    let starts = gaps.iter().map(|gap| gap.first).filter(|&at| at < tail);
+    Ok(starts
+        .chain([first])
+        .filter(|&at| at > after(purged))
+        .max()
+        .map(|at| (after(purged), at)))
 }
 
 /// The last entry `log` holds as a Raft log, or the purged id when it holds

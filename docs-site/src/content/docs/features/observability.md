@@ -343,7 +343,7 @@ The next section shows how to find it.
 Raft reports a stopped copy on the broker that holds it, as a count:
 
 ```prometheus
-felix_broker_raft_shards_open_failed                # copies this broker cannot open; each open is tried again
+felix_broker_raft_shards_open_failed                # copies this broker cannot open; opens are tried again with a backoff
 felix_broker_raft_shards_stopped_on_storage_error   # copies stopped by a storage error, such as a failed fsync
 felix_broker_raft_membership_stuck                  # groups this broker leads whose membership step cannot go through
 ```

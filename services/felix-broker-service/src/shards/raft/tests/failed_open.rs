@@ -53,7 +53,9 @@ async fn a_damaged_log_is_counted_and_shown_with_its_error() {
     let broker = broker(root.path()).await;
     let shards = shards(&broker);
     let engine = engine(&shards);
+    // Past any wait after a failed open.
     let pass = || async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
         shards
             .take(&mut assignments([assigned(orders.clone(), INCARNATION)]))
             .await;
@@ -67,12 +69,20 @@ async fn a_damaged_log_is_counted_and_shown_with_its_error() {
     let error = engine.open_failure(&orders).expect("the failure is kept");
     assert!(error.contains("checksum mismatch"), "{error}");
 
-    // Tried and counted again on the next pass, still one shard.
+    // A pass right after does not read the log again.
+    shards
+        .take(&mut assignments([assigned(orders.clone(), INCARNATION)]))
+        .await;
+    assert_eq!(gauges.get(failures), Some(1.0));
+    assert_eq!(gauges.get(OPEN_FAILED), Some(1.0));
+
+    // Tried and counted again once its wait is over, still one shard.
     pass().await;
     assert_eq!(gauges.get(failures), Some(2.0));
     assert_eq!(gauges.get(OPEN_FAILED), Some(1.0));
 
     repair();
+    pass().await;
     pass().await;
     assert!(shards.shard_for(&orders).is_some(), "the shard opened");
     assert_eq!(engine.open_failure(&orders), None);
@@ -109,5 +119,54 @@ async fn a_failed_shard_that_leaves_is_forgotten() {
     shards.take(&mut assignments([])).await;
     assert_eq!(engine.open_failure(&orders), None);
     assert_eq!(gauges.get(OPEN_FAILED), Some(0.0));
+    shards.shutdown().await;
+}
+
+/// **A damaged copy whose shard moved away is no longer reported.** The feed
+/// still carries the shard while other brokers hold it, and nothing opens the
+/// copy here again, so the alert would never clear.
+#[tokio::test]
+async fn a_failed_copy_placement_moved_away_from_is_not_reported() {
+    let gauges = Gauges::default();
+    let _recorder = metrics::set_default_local_recorder(&gauges);
+    let root = tempfile::tempdir().expect("tempdir");
+    let orders = key("orders", 0);
+    let dir = {
+        let broker = broker(root.path()).await;
+        let shards = shards(&broker);
+        lead_orders(&shards).await;
+        for sequence in 0..4 {
+            write_batch(&shards, &orders, 7, sequence, b"record").await;
+        }
+        shards.shutdown().await;
+        orders_dir(&broker)
+    };
+    drop(damage_log(&dir));
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let engine = engine(&shards);
+    let here = assigned(orders.clone(), INCARNATION);
+    shards.take(&mut assignments([here.clone()])).await;
+    assert_eq!(gauges.get(OPEN_FAILED), Some(1.0));
+
+    let moved = ShardAssignment {
+        leader: "broker-b".to_string(),
+        replicas: vec!["broker-b".to_string()],
+        generation: 2,
+        ..here.clone()
+    };
+    shards.take(&mut assignments([moved])).await;
+    assert_eq!(engine.open_failure(&orders), None);
+    assert_eq!(gauges.get(OPEN_FAILED), Some(0.0));
+
+    // Moved back before it was mended, it is missed again.
+    shards
+        .take(&mut assignments([ShardAssignment {
+            generation: 3,
+            ..here
+        }]))
+        .await;
+    assert!(engine.open_failure(&orders).is_some());
+    assert_eq!(gauges.get(OPEN_FAILED), Some(1.0));
     shards.shutdown().await;
 }

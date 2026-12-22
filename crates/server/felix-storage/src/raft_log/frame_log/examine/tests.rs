@@ -29,7 +29,7 @@ fn copy_of(files: &BTreeMap<PathBuf, Vec<u8>>, to: &Path) {
 /// Checks on the way that the examiner changed nothing.
 fn both(dir: &Path, config: &FrameLogConfig) -> (Result<ShardReport>, Result<FrameLog>) {
     let before = tree(dir);
-    let report = examine(dir, LABEL, config, Vec::new());
+    let report = examine(dir, LABEL, config, Vec::new()).map(|(report, _)| report);
     assert_eq!(tree(dir), before, "the examination changed the directory");
     let opened = tempdir().expect("dir");
     copy_of(&before, opened.path());
