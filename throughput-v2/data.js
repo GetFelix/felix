@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797922695428,
+  "lastUpdate": 1797929822012,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -88920,6 +88920,58 @@ window.BENCHMARK_DATA = {
             "range": "9020.32",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 828517.31\nmean: 826454.30\nstdev: 9020.32\ncv: 1.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7760b33bf2b7042268894fa0fc7ef8ca85fdbc6d",
+          "message": "build(deps): bump casbin from 2.20.0 to 3.0.0 (#3996)\n\ncasbin 3.0.0 for the control plane's role checks. Five new tests pin what must be denied: non-members, an empty policy and other tenants among them.\n\nSpec-Unaffected: a dependency version and tests.",
+          "timestamp": "2026-12-22T08:49:32Z",
+          "tree_id": "2d081a83141bbdf9856b30bacb14753cfec2fb33",
+          "url": "https://github.com/GetFelix/felix/commit/7760b33bf2b7042268894fa0fc7ef8ca85fdbc6d"
+        },
+        "date": 1797929821279,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 729581.74,
+            "range": "79065.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 729581.74\nmean: 711334.01\nstdev: 79065.05\ncv: 11.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 729581.74,
+            "range": "79065.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 729581.74\nmean: 711334.01\nstdev: 79065.05\ncv: 11.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 164711.5,
+            "range": "3799.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 164711.50\nmean: 163914.78\nstdev: 3799.01\ncv: 2.32%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1647114.99,
+            "range": "37990.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1647114.99\nmean: 1639147.81\nstdev: 37990.11\ncv: 2.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
