@@ -5,7 +5,7 @@ use felix_broker::Broker;
 use felix_replication::raft::GroupRuntime;
 use tokio_util::sync::CancellationToken;
 
-use super::super::tests::{broker, key, open_root, until};
+use super::super::tests::{INCARNATION, broker, cache_broker, key, open_root, until};
 use super::*;
 use crate::serving::quic::handlers::publish::{
     Authority, PublishRoute, StreamHandleCache, resolve_route, shard_key_at,
@@ -459,6 +459,111 @@ async fn a_recreated_stream_keeps_what_it_acknowledged_before_the_next_pass() {
         vec![(0, b(b"a")), (1, b(b"b")), (2, b(b"c"))],
         "a record acknowledged to the new incarnation was lost, or its offset used again"
     );
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// A cache operation on key `k` of `sessions`, routed and applied as a
+/// client's is.
+async fn sessions(
+    engine: &StreamEngine,
+    request: crate::serving::forward::CacheRequest,
+) -> anyhow::Result<Option<bytes::Bytes>> {
+    let answer = crate::serving::cache_routing::apply_cache_request(
+        (engine, Duration::from_secs(10)),
+        None,
+        None,
+        &crate::serving::forward::ForwardCredential::from(""),
+        "t1",
+        "ns",
+        "sessions",
+        "k",
+        request,
+        None,
+    )
+    .await?;
+    Ok(answer.value)
+}
+
+/// **A durable cache deleted and created again between two feed passes never
+/// answers from the deleted cache.** The delete closes the old member at
+/// once, so a put before the next pass is refused and can be sent again. The
+/// old group would have acknowledged it, and lost it at the next pass.
+#[tokio::test]
+async fn a_recreated_durable_cache_keeps_what_it_acknowledged_before_the_next_pass() {
+    use crate::serving::cache_routing::put_request;
+    use crate::serving::forward::CacheRequest;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = cache_broker(root.path(), "sessions").await;
+    // Fed by hand, so the delete and the create fall between two passes.
+    let (shards, engine) = members(&broker, Arc::new(fleet_of_one()));
+    begin(&shards);
+    let cache = ShardKey {
+        kind: ShardKind::Cache,
+        ..key("sessions", 0)
+    };
+    let feed_until_led = async || {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut placed = shards.standalone_assignments().await;
+            shards.take(&mut placed).await;
+            shards.answered(Some(tokio::time::Instant::now()), None);
+            if shards.leading(&cache).is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out: the cache to be led"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let put = |value: &'static [u8]| put_request(bytes::Bytes::from_static(value), None);
+    feed_until_led().await;
+    sessions(&engine, put(b"old")).await.expect("put");
+    let log = shards.log_of(&cache).await.expect("open member");
+
+    assert!(
+        broker
+            .remove_cache_from_catalog("t1", "ns", "sessions", Some(INCARNATION))
+            .await
+            .expect("deleted")
+    );
+    let closed_with_the_delete = log.is_closed();
+    broker
+        .register_cache(
+            "t1",
+            "ns",
+            "sessions",
+            felix_broker::CacheMetadata {
+                incarnation: INCARNATION + 1,
+                replication_factor: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("created again");
+
+    let read = sessions(&engine, CacheRequest::Get).await;
+    let written = sessions(&engine, put(b"new")).await;
+    feed_until_led().await;
+    let kept = sessions(&engine, CacheRequest::Get).await.expect("read");
+
+    let expected = written.is_ok().then(|| bytes::Bytes::from_static(b"new"));
+    assert_eq!(kept, expected, "an acknowledged put was lost");
+    if let Err(err) = &written {
+        let refusal = crate::serving::quic::client_error::ClientError::from_anyhow(err);
+        assert_eq!(refusal.retry(), felix_wire::RetryClass::Retry, "{err}");
+    }
+    assert!(
+        !matches!(&read, Ok(Some(value)) if value == "old"),
+        "read the deleted cache's value"
+    );
+    assert!(
+        closed_with_the_delete,
+        "the member's log outlived its directory"
+    );
+    sessions(&engine, put(b"again")).await.expect("served");
     EngineShards::shutdown(&*shards).await;
 }
 

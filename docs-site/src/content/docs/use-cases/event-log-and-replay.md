@@ -191,8 +191,7 @@ with everything else.
 
 ### How Felix differs
 
-Kafka has broader retention and compaction options, offload that can be read
-back, exactly-once semantics between topics, and the ecosystem. Felix puts the
+Kafka has broader retention and compaction options, tiered storage, exactly-once semantics between topics, and the ecosystem. Felix puts the
 log, the live fanout, the cache and the queues on the same offsets, and has a
 Kafka listener so kcat or a partition-assigning client can still read the log
 (see [Coming from Kafka](/use-cases/kafka-migration/)). Pick Kafka when you need
@@ -221,10 +220,8 @@ and no offsets.
 bound on the stream. Streams are not compacted by key, so a stream grows until
 retention trims it.
 
-**Replay reaches what is local.** Tiered storage is partial: sealed segments can
-be offloaded to a directory, verified and recorded before retention may delete
-them, but nothing reads the copies back yet, and there is no cloud backend. Size
-retention for the history you need to replay.
+**Replay reaches what is local.** There is no tiered storage yet: a segment
+retention drops is gone. Size retention for the history you need to replay.
 
 **Record times are the broker's clock.** They come from the broker that led when
 the record was written, so a clock that steps back makes an offset-for-time lookup
