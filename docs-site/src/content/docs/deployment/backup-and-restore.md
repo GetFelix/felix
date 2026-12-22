@@ -184,10 +184,17 @@ the leader's log. See
 
    A shard's records are in its `.frames` files. The small files say what the
    group may assume about them. Every shard that has had a leader has these
-   four, and the function refuses a copy without them: `engine` (without it
-   the restore does not read the directory as a Raft copy), `raft-copy` (which
-   copy this is), `ballot` (its vote) and `frames.mark` (how much of the log
-   was synced).
+   four, and the function refuses a copy without them: `engine` (which says
+   Raft wrote the log), `raft-copy` (which copy this is), `ballot` (its vote)
+   and `frames.mark` (how much of the log was synced).
+
+   The rest exist only once something wrote them, so the function copies the
+   ones it finds and cannot tell that one is missing: `raft-committed`,
+   `raft-epoch`, `raft-floor`, `raft-purged`, `raft-reform-alone`,
+   `raft-reserved`, `raft-reserved-carried`, `raft-snapshot`,
+   `raft-stopped`, `producers.forgotten` and `keyring`. Never leave one out
+   by hand. The check in step 4 finds one that is damaged, but not every one
+   that is missing.
 
    The function copies the small files first, so that none of them claims more
    than the segments copied after them hold, then a segment the broker has
@@ -195,8 +202,8 @@ the leader's log. See
    segments once. A small or prepared file may be renamed away before it is
    read, and only that is skipped; any other failed `cp` fails the copy. A
    changed `raft-purged` means the broker dropped the start of the log during
-   the copy, and a changed `keyring` that an encrypted shard's data keys changed. The `.fidx` indexes are left out because the broker rebuilds
-   them.
+   the copy, and a changed `keyring` that an encrypted shard's data keys
+   changed. The `.fidx` indexes are left out because the broker rebuilds them.
 
    The copy may run past the point: records are never rewritten in place, so
    the bytes below the point are final, and whatever lands after them is cut
